@@ -13,6 +13,12 @@ if (args is ["--postgresql-progress-controls"] or ["--postgresql-progress-verify
     catch (Exception) { Console.Error.WriteLine("Progress control refused; content withheld."); return 1; }
 }
 
+if (args is ["--configured-corrective-wait-controls"])
+{
+    try { ConfiguredCorrectiveWaitControls.Run(); return 0; }
+    catch (Exception) { Console.Error.WriteLine("Corrective wait controls failed; content withheld."); return 1; }
+}
+
 if (args is ["--configured-reporting-controls"])
 {
     ConfiguredReportingControls.Run();

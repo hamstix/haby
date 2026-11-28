@@ -149,21 +149,31 @@ internal static class ConfiguredCorrectiveCases
         if (accepted.Status != CommitStatus.Committed) { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectiveCommit); throw new InvalidOperationException("Configured corrective acceptance refused."); }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.SubmitWait);
-        if ((await client.SubmitGenerationAsync(new() { DeploymentId = original.DeploymentId, Generation = accepted.Commit.Generation }, cancellationToken: token)).Outcome != "submitted")
-        { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectiveSubmit); throw new InvalidOperationException("Configured corrective continuation refused."); }
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token); deadline.CancelAfter(TimeSpan.FromSeconds(30));
-        var iteration = 0;
-        while (true)
+        using (var waitDiagnostics = new ConfiguredCorrectiveWaitDiagnostics(token))
         {
-            var ready = await client.WaitGenerationAsync(new()
+            try
             {
-                DeploymentId = original.DeploymentId,
-                Generation = accepted.Commit.Generation,
-                RequestId = "configured-corrected-" + iteration++,
-                Settings = new() { MaximumRounds = 1 }
-            }, cancellationToken: deadline.Token);
-            if (ready.CurrentReady && ready.CurrentApplied && ready.RetirementCompleted) break;
-            await Task.Delay(100, deadline.Token);
+                if ((await client.SubmitGenerationAsync(new() { DeploymentId = original.DeploymentId, Generation = accepted.Commit.Generation }, cancellationToken: token)).Outcome != "submitted")
+                { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectiveSubmit); throw new InvalidOperationException("Configured corrective continuation refused."); }
+                waitDiagnostics.Submitted();
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token); deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                waitDiagnostics.Link(deadline.Token);
+                var iteration = 0;
+                while (true)
+                {
+                    var ready = await client.WaitGenerationAsync(new()
+                    {
+                        DeploymentId = original.DeploymentId,
+                        Generation = accepted.Commit.Generation,
+                        RequestId = "configured-corrected-" + iteration++,
+                        Settings = new() { MaximumRounds = 1 }
+                    }, cancellationToken: deadline.Token);
+                    waitDiagnostics.Reply(ready.CurrentReady, ready.CurrentApplied, ready.RetirementCompleted, ready.CompletionReason);
+                    if (ready.CurrentReady && ready.CurrentApplied && ready.RetirementCompleted) break;
+                    await Task.Delay(100, deadline.Token);
+                }
+            }
+            catch (Exception error) { waitDiagnostics.Failed(error); throw; }
         }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.Retirement);
