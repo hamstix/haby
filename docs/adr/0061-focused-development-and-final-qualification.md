@@ -1,11 +1,16 @@
 # ADR-061: Focused development, nightly regression and release qualification
 
-- Status: Accepted; amended 2026-11-24
+- Status: Accepted; amended 2026-11-24 and 2026-11-30
 - Original date: 2026-11-18
 - Implementation: Policy acceptance is not workflow deployment. [Issue #297](https://github.com/hamstix/haby/issues/297) implements this amendment separately from frozen issue #263.
 - Supersedes: The original full-qualification-before-every-merge requirement in this ADR and conflicting merge-gate wording in ADR-056 and development guides, after the safe mechanical transition below.
 
 ## Context
+
+The 2026-11-30 amendment below is the latest accepted policy. Until its separate
+implementation is deployed, distinguish existing workflow behavior from that policy.
+After deployment it supersedes ALL per-PR PostgreSQL requirements below, including
+targeted tests, fixed smoke and shared/sensitive/unknown-change full fallback.
 
 Repeated complete PostgreSQL and installed qualification campaigns delay feedback
 on narrow changes. A development merge and a release are different decisions.
@@ -139,3 +144,79 @@ Provider, Workload lifecycle, CLI or compatibility requirement. Coordinate its
 bounded implementation with active work; preserve the next functional priority
 for pre-Commit import correction and do not revive the frozen #263 campaign as a
 prerequisite. Docs acceptance alone declares neither P3 completion nor a release.
+
+## Accepted amendment 2026-11-30: PostgreSQL outside individual-PR gates
+
+### Decision and tradeoff
+
+Remove PostgreSQL integration execution and its prerequisite status from ordinary
+individual-PR CI and individual-PR merge qualification completely. There is no
+targeted, smoke, sensitive-change or unknown-impact exception returning PostgreSQL
+to these gates. Branch names, labels or discretionary filters are not the boundary;
+the execution purpose (individual PR versus nightly/block/release) is explicit.
+
+Keep build, fast/unit tests, contracts, serialization, validation, authorization and
+orchestration tests. Use EF InMemory only for behavior it can represent; it does not
+prove relational queries/constraints, PostgreSQL semantics, transactions or locking.
+Prefer pure domain/application tests without EF where suitable. Do not undertake a
+bulk test rewrite or remove real PostgreSQL regression coverage as a prerequisite.
+
+Local focused PostgreSQL remains an optional developer diagnostic/regression tool,
+not a mandatory merge gate. Preserve any actual observed failure and repair known
+defects; this policy does not turn failed evidence into success. Other non-PostgreSQL
+checks (including relevant Native AOT and Kubernetes qualification) remain unchanged.
+The maintainer accepts that some PostgreSQL regressions may first appear nightly.
+
+### Full qualification boundaries
+
+Run the complete PostgreSQL regression nightly on captured main, after an explicitly
+defined LARGE functional block, and before release/installation. For example,
+issues #328 through #331 TOGETHER are one block; none of their individual PRs requires
+the full or targeted PostgreSQL gate. Define block membership and final candidate
+before declaring completion; do not redefine each issue/fix commit as a large block.
+These are qualification boundaries, not per-PR gating disguised as block checks.
+
+Full checks use exact candidate SHA/tree and honest executed-case accounting.
+Canceled, missing or incomplete results are not passes. Triage nightly failures with
+an owner; confirmed defects block release and affected functionality, not unrelated
+development automatically. Integrity/security regressions require immediate action
+on the affected path. Full release qualification remains unchanged.
+
+### Two-hour limit and parallel failure handling
+
+Test execution is bounded to 120 minutes from actual execution start, with existing
+tighter limits retained and finite cleanup/evidence handling. Queue time is not test
+execution time. Do not silently reset the limit through unchanged retries. Exceeding
+it is SuspectedHang, not proof of a particular cause or permission to waive a gate.
+
+When a mandatory parallel qualification for the SAME exact candidate fails, preserve
+bounded available evidence and cancel remaining no-longer-useful test runs once.
+Do not wait for their deadline. Preserve failure reporting/cleanup and distinguish
+cancelled siblings from passed tests. Do not cancel unrelated SHA/nightly runs.
+Verify uncertain cancellation before repeating a write. Coordinator continuation must
+survive restart and not await repeated user permission for these agreed actions.
+
+### Implementation and independent architect verification
+
+Implement immediately after PR #333, in a separate scoped issue using the
+[implementation/review card](../development/postgresql-block-qualification.md).
+Do not silently change #333's current qualification in flight. Reconcile the
+separately authorized two-hour/fail-fast change without duplicate implementations.
+
+Update ordinary/reusable workflows, installed merge controls, report schemas, check
+evaluation and all relevant guidance. No downstream reusable workflow, required
+status, selector or unknown-change fallback may secretly require PostgreSQL for a
+single PR. Keep mechanically enforced truthful non-PG gates; never report unexecuted
+PostgreSQL as passed or reuse release-ready labels. Retain nightly/block/release
+full routes and do not weaken unaffected checks.
+
+If repository protection settings need mutation, prepare exact settings and obtain
+explicit maintainer approval; this decision is not authorization to bypass protection.
+The control change itself uses the safe existing transition rules until deployment.
+
+After the coordinator reports implementation complete, the architect independently
+checks actual merged workflows/control code and representative executed evidence:
+an ordinary code PR and its installed merge qualification execute NO PostgreSQL,
+including sensitive/unknown changes; full nightly/block/release paths remain intact.
+Do not accept updated documentation or a developer claim alone. Record exact SHA,
+tests, observed job routing, limits and any unperformed full execution distinctly.
