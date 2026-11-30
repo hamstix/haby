@@ -5,7 +5,7 @@
   "nativePerPlatform": 116,
   "regularFullRetainsQualification": false,
   "nightlyAndReleaseRetainFullQualification": true,
-  "currentPostgresql": 1450,
+  "currentPostgresql": 1451,
   "currentFast": 2221,
   "currentKubernetesApiObjects": 29,
   "currentKubernetesDurableActions": 36,
@@ -4100,6 +4100,7 @@
     {"method":"Haby.PostgreSql.IntegrationTests.DurableDeploymentPlanningTests.Competing_corrective_commits_from_independent_instances_have_one_durable_winner","case":"845a19d1d000ca240cf7790d35e30dd94a0a3b99517aa4b73aa794c7484eaeb0","suite":"functional","gate":"postgresql-integration","trigger":"every-change-full","addedFor319":true},
     {"method":"Haby.PostgreSql.IntegrationTests.DurableDeploymentPlanningTests.Corrective_winner_during_old_retirement_read_prevents_old_revocations_and_Applied","case":"f7b12dc12ff99619e3682b7dbf9214a62262cb4a076c1a65bce5a6045ec5f05f","suite":"functional","gate":"postgresql-integration","trigger":"every-change-full","addedFor319":true},
     {"method":"Haby.PostgreSql.IntegrationTests.DurableDeploymentPlanningTests.Actual_retirement_start_refuses_new_handoff_and_fresh_wait_finishes_exact_progress","case":"801982a58515b9a23960d42f7e3b242a843c069d6738aa8093062a954997a864","suite":"functional","gate":"postgresql-integration","trigger":"every-change-full","addedFor319":true},
-    {"method":"Haby.Kubernetes.Tests.DeploymentRecipientTests.Confirmed_CREATE_recipient_proof_uses_actual_receipt_UID_without_relaxing_UPDATE_identity","case":"343f62a7bd65c355bb503b407f50f9f98043613121179b024c0964d58dc21e36","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true}
+    {"method":"Haby.Kubernetes.Tests.DeploymentRecipientTests.Confirmed_CREATE_recipient_proof_uses_actual_receipt_UID_without_relaxing_UPDATE_identity","case":"343f62a7bd65c355bb503b407f50f9f98043613121179b024c0964d58dc21e36","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.PostgreSql.IntegrationTests.DurableDeploymentPlanningTests.Required_authority_after_result_fixture_reaches_original_assertions_without_reentrant_gate","case":"6057a1311afa12ff47cac266017b56e7dcbd653330221a1106ca12af51b3e676","suite":"functional","gate":"postgresql-integration","trigger":"every-change-full","addedFor319":true}
   ]
 }

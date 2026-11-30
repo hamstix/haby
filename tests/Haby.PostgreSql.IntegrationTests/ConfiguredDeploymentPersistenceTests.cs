@@ -159,6 +159,10 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(initial ? null : (long?)1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
     }
 
+    [Fact]
+    public Task Required_authority_after_result_fixture_reaches_original_assertions_without_reentrant_gate() =>
+        Required_authority_blocks_new_submission_but_cannot_erase_an_already_dispatched_receipt("after-result");
+
     [Theory]
     [InlineData("missing")]
     [InlineData("before-intent")]
@@ -180,19 +184,56 @@ public sealed partial class DurableDeploymentPlanningTests
         if (boundary != "missing") await new InternalRuntimePublicationPreparation(publication).PrepareAsync(scenario.Commit, "tester", default);
         var requiredIndex = boundary.EndsWith("-first", StringComparison.Ordinal) ? 0 : 1;
         var bindingRevoke = boundary.EndsWith("-binding", StringComparison.Ordinal);
-        async Task RevokeRequired()
+        using var caseDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        async Task<T> RunFixtureAsync<T>(Func<CancellationToken, ValueTask<T>> operation, TimeSpan bound)
         {
-            var current = (await publication.ReadAsync(requests[requiredIndex].Key, default))!;
-            if (bindingRevoke)
-                await publication.ApplyAsync(requests[requiredIndex] with { Key = "binding-revoke", Operation = RuntimePublicationOperation.RevokeBinding,
-                    Revision = null, ExpectedToken = current.CurrentBinding.Token, Origin = null }, default);
-            else await publication.ApplyAsync(Revoke(requests[requiredIndex], current.CurrentPermission!.Token), default);
+            using var operationDeadline = CancellationTokenSource.CreateLinkedTokenSource(caseDeadline.Token);
+            var pending = operation(operationDeadline.Token).AsTask();
+            try { return await pending.WaitAsync(bound); }
+            catch (TimeoutException)
+            {
+                operationDeadline.Cancel();
+                caseDeadline.Cancel();
+                try { await pending.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (TimeoutException) { throw new TimeoutException("Fixture operation did not drain after cancellation; cleanup is unconfirmed."); }
+                catch { /* The canceled operation has drained; retain the primary timeout. */ }
+                throw;
+            }
+        }
+        async Task RevokeRequired(bool ownsDeploymentGate = false)
+        {
+            var current = (await publication.ReadAsync(requests[requiredIndex].Key, caseDeadline.Token))!;
+            var request = bindingRevoke
+                ? requests[requiredIndex] with { Key = "binding-revoke", Operation = RuntimePublicationOperation.RevokeBinding,
+                    Revision = null, ExpectedToken = current.CurrentBinding.Token, Origin = null }
+                : Revoke(requests[requiredIndex], current.CurrentPermission!.Token);
+            // Fault hooks execute inside the existing deployment gate. Only that fixture
+            // seam calls the owner-held core; ordinary calls retain public serialization.
+            if (ownsDeploymentGate) await publication.ApplyCoreAsync(request, caseDeadline.Token);
+            else await publication.ApplyAsync(request, caseDeadline.Token);
+        }
+        if (boundary == "after-result")
+        {
+            var gate = services.GetRequiredService<DurableOperationSerialization>();
+            var entered = false;
+            await RunFixtureAsync(outerToken => gate.RunDeploymentAsync(scenario.Commit.DeploymentId, async () =>
+            {
+                using var canceledWaiter = CancellationTokenSource.CreateLinkedTokenSource(outerToken);
+                var oldFixture = gate.RunDeploymentAsync(scenario.Commit.DeploymentId,
+                    () => { entered = true; return ValueTask.FromResult(true); }, canceledWaiter.Token).AsTask();
+                Assert.False(oldFixture.IsCompleted);
+                Assert.False(entered);
+                canceledWaiter.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => oldFixture).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(entered);
+                return true;
+            }, outerToken), TimeSpan.FromSeconds(10));
         }
         if (boundary.StartsWith("before-intent", StringComparison.Ordinal)) await RevokeRequired();
         var actions = ConfiguredActions(services, deployment, identity, point =>
         {
             if (point == (boundary == "after-marker" ? InternalActionFault.AfterMarkerCommit : InternalActionFault.AfterExternalResult) &&
-                boundary is "after-marker" or "after-result") RevokeRequired().GetAwaiter().GetResult();
+                boundary is "after-marker" or "after-result") RevokeRequired(ownsDeploymentGate: true).GetAwaiter().GetResult();
         });
         if (boundary == "missing" || boundary.StartsWith("before-intent", StringComparison.Ordinal))
             await Assert.ThrowsAsync<InvalidDataException>(async () => await actions.AcceptAsync(scenario.Commit, RuntimeSubject, deployment.Contract.Action, "configured", default));
@@ -207,8 +248,8 @@ public sealed partial class DurableDeploymentPlanningTests
             }
             else
             {
-                Assert.Equal(InternalActionOutcome.Confirmed, (await actions.ExecuteAsync(key, default)).Outcome);
-                Assert.Equal(InternalActionOutcome.Confirmed, (await ConfiguredActions(services, deployment, identity).ExecuteAsync(key, default)).Outcome);
+                Assert.Equal(InternalActionOutcome.Confirmed, (await RunFixtureAsync(token => actions.ExecuteAsync(key, token), TimeSpan.FromSeconds(35))).Outcome);
+                Assert.Equal(InternalActionOutcome.Confirmed, (await RunFixtureAsync(token => ConfiguredActions(services, deployment, identity).ExecuteAsync(key, token), TimeSpan.FromSeconds(35))).Outcome);
                 Assert.Equal(1, deployment.Writes);
             }
         }
