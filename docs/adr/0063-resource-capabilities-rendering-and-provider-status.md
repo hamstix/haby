@@ -368,6 +368,12 @@ Provider JSON fields and identity semantics remain adapter-owned.
 
 ### 21. Authorized consumers and exact provenance
 
+[ADR-067](0067-credentialless-import-and-shared-resource-delivery.md) accepts a
+separate capability-checked extension to confirmed Import/Provision producers.
+The Reference restriction below describes the original bounded path; ordinary
+Import/Provision do not gain shared delivery merely from that decision. The new
+extension must prove the complete mode-specific producer and authorization chain.
+
 Accepting the Provider application reference explicitly permits consumers admitted
 through the normal Reference pipeline. Application Resource declarations and
 Component Bindings/configurationSlot select those consumers; operators do not

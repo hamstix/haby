@@ -39,6 +39,10 @@ EF Core arrange/act/assert contexts.
 
 ### Provenance and lifecycle authority
 
+[ADR-067](0067-credentialless-import-and-shared-resource-delivery.md) additionally
+accepts an explicit credentialless public import variant. It does not weaken
+credential-bearing protected intake or fabricate a Resource-owned credential.
+
 Record Imported provenance, the actual import operation/evidence and exact
 revision. Do not invent CREATE receipts, successful CREATE attempts or generated
 credentials. Attachment, use and lifecycle authority are separate concepts.

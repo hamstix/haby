@@ -304,6 +304,12 @@ capabilities, not prerequisites for this milestone.
 - [ ] Prove both direct Haby configuration cutover and adoption with the existing image/source followed by an explicit Application update to Haby delivery. Stop the previous workload manager before takeover; keep the previous configuration source until consumers move. Prepare new configuration/access before new Pods start; operational metadata alone must not roll Pods, but explicit Pod-template changes such as selecting a ServiceAccount may roll Pods even while retaining the old source. Resource stage pauses at ResourcesReady, and full completion still requires target readiness/retirement.
 - [ ] Qualify the full public migration against existing PostgreSQL and real Kubernetes objects, preserving data/passwords, object UIDs and Service network identity; cover explicit authority, drift, partial progress, uncertainty and restart. Architecture acceptance is not runtime or P3-completion evidence.
 
+### Accepted credentialless import and shared database credentials
+
+- [x] Accept [ADR-067](docs/adr/0067-credentialless-import-and-shared-resource-delivery.md): one Resource with confirmed physical identity, exact Provider configuration and explicitly permitted shared ApplicationDelivery; typed driver formatting resolves material only at authorized delivery. No separate access Resource or multi-output expression mechanism.
+- [ ] Deliver [#334](https://github.com/hamstix/haby/issues/334): public durable credentialless Import through an explicit capability-validated variant; preserve protected credential-bearing import and exact replay, without dummy password/owner.
+- [ ] Then deliver [#335](https://github.com/hamstix/haby/issues/335): complete mode-aware shared delivery for confirmed Import/Provision producers, including materialization provenance, current revocation, static/runtime authorization, exact pins and typed builder qualification. Follow the [two code/review cards](docs/development/credentialless-import-shared-delivery.md); no new production Provider or mutation/lifecycle powers. These separate tasks do not reprioritize or silently expand #319, #325 or adoption.
+
 ### Accepted P3 execution order
 
 The earlier #252 -> #253 -> operational UPDATE -> CLI ordering is historical.
