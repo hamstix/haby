@@ -187,8 +187,9 @@ internal static class ConfiguredCorrectiveCases
                 waitDiagnostics.Failed(error, awaitSite);
                 if (awaitSite is ConfiguredCorrectiveWaitDiagnostics.AwaitSite.WaitRpc or ConfiguredCorrectiveWaitDiagnostics.AwaitSite.PollDelay)
                 {
-                    var snapshot = adapterScope.Close() is not null && accepted.Commit.DeploymentId == original.DeploymentId
-                        ? await ConfiguredCorrectivePodSnapshot.CaptureAsync(admin, previous, image, lifetime) : default;
+                    var runtimeFingerprint = adapterScope.CloseSample()?.RuntimeFingerprint;
+                    var snapshot = runtimeFingerprint is not null && accepted.Commit.DeploymentId == original.DeploymentId
+                        ? await ConfiguredCorrectivePodSnapshot.CaptureAsync(admin, previous, image, runtimeFingerprint, lifetime) : default;
                     waitDiagnostics.PodSnapshot(snapshot);
                 }
                 throw;

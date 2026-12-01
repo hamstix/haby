@@ -1,5 +1,8 @@
 using System.Net;
 using System.Text.Json.Nodes;
+using Haby.Application;
+using Haby.Configuration.Contracts;
+using Haby.Domain;
 using Haby.Kubernetes;
 using k8s;
 using k8s.Models;
@@ -12,12 +15,32 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
 {
     private const string Image = "registry.invalid/protected-corrected:v2";
 
-    private static (DeploymentReceipt Receipt, V1ReplicaSetList Sets, V1PodList Pods) Fixture()
+    private static (DeploymentReceipt Receipt, string Fingerprint, V1ReplicaSetList Sets, V1PodList Pods) Fixture()
     {
-        var intent = ConfiguredDeploymentTests.Intent();
+        var intent = ConfiguredDeploymentTests.Intent() with { Owner = Guid.CreateVersion7() };
         var obj = DeploymentReadinessTests.ReadyObject(intent);
         var receipt = DeploymentObjects.Receipt(obj, intent, ConfirmationSource.Response);
-        var corrected = DeploymentObjects.Create(intent with { Target = intent.Target with { Image = Image } });
+        var runtime = intent.Target.Runtime!;
+        var originalBootstrap = RuntimeBootstrapCodec.Decode(runtime.Bootstrap);
+        var bootstrap = originalBootstrap with { Documents = originalBootstrap.Documents.SetItem("settings", Guid.CreateVersion7().ToString("D")) };
+        var target = intent with
+        {
+            ExpectedUid = receipt.Uid,
+            LastConfirmed = receipt.Projection,
+            Target = intent.Target with { Image = Image, Runtime = runtime with { Bootstrap = RuntimeBootstrapCodec.Encode(bootstrap) } }
+        };
+        var corrected = DeploymentObjects.Create(target);
+        var actual = DeploymentReadinessTests.ReadyObject(target);
+        var saved = DeploymentObjects.Receipt(actual, target, ConfirmationSource.Response);
+        var observed = DeploymentReadiness.Evaluate(actual, target, saved);
+        var deployment = ApplicationDeploymentId.Parse(target.Owner.ToString());
+        var subject = new ProviderInput.Workload(ManifestLocalId.Create(target.Component), ManifestLocalId.Create(target.Workload));
+        var context = new InternalActionContext(new(deployment, DeploymentGeneration.Create(target.TargetGeneration), OperationId.Create("fixture")),
+            null!, subject, null!, null!, "fixture", target.Operation, target.ManagedWorkload, null);
+        var observer = new ConfiguredCorrectiveAdapterObservation();
+        using var scope = observer.Open(deployment, target.TargetGeneration, subject);
+        scope.Returned(context, DeploymentIntents.Encode(target), DeploymentIntents.Encode(saved), observed);
+        var fingerprint = Assert.IsType<string>(scope.CloseSample()?.RuntimeFingerprint);
         var prior = DeploymentObjects.Create(intent);
         V1ObjectMeta Metadata(string name, string kind, string ownerName, string ownerUid) => new()
         {
@@ -51,7 +74,7 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
             Spec = prior.Spec.Template.Spec
         };
         oldPod.Metadata.DeletionTimestamp = DateTime.UtcNow;
-        return (receipt, new() { Metadata = new() { ResourceVersion = "1" }, Items = [current, old] },
+        return (receipt, fingerprint, new() { Metadata = new() { ResourceVersion = "1" }, Items = [current, old] },
             new() { Metadata = new() { ResourceVersion = "2" }, Items = [pod, oldPod] });
     }
 
@@ -66,7 +89,7 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
     [InlineData("Terminating")]
     public void Separates_replacement_from_the_old_terminating_replica(string expected)
     {
-        var (receipt, sets, pods) = Fixture();
+        var (receipt, fingerprint, sets, pods) = Fixture();
         var replacement = pods.Items[0];
         var status = replacement.Status.ContainerStatuses[0];
         switch (expected)
@@ -80,7 +103,7 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
             case "Terminating": replacement.Metadata.DeletionTimestamp = DateTime.UtcNow; break;
         }
 
-        Assert.Equal(expected + " true true", Classify(receipt, Image, sets, pods).Record);
+        Assert.Equal(expected + " true true", Classify(receipt, Image, fingerprint, sets, pods).Record);
     }
 
     [Theory]
@@ -96,7 +119,7 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
     [InlineData("wrong-probe")]
     public void Refuses_uncertain_or_inconsistent_ownership_and_state(string defect)
     {
-        var (receipt, sets, pods) = Fixture();
+        var (receipt, fingerprint, sets, pods) = Fixture();
         switch (defect)
         {
             case "recreated": sets.Items[0].Metadata.OwnerReferences[0].Uid = "protected-recreated-deployment"; break;
@@ -116,7 +139,7 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
                 break;
         }
 
-        Assert.Equal("Unknown unknown unknown", Classify(receipt, Image, sets, pods).Record);
+        Assert.Equal("Unknown unknown unknown", Classify(receipt, Image, fingerprint, sets, pods).Record);
     }
 
     [Theory]
@@ -127,7 +150,7 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
     [InlineData("read-error", 1)]
     public async Task Caps_requests_and_preserves_existing_cleanup_admission(string mode, int expectedRequests)
     {
-        var (receipt, sets, pods) = Fixture();
+        var (receipt, fingerprint, sets, pods) = Fixture();
         using var outer = new CancellationTokenSource();
         var clock = new AdjustableClock();
         using var lifetime = new ConfiguredLifecycle(outer.Token, clock, _ => { });
@@ -147,7 +170,7 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
         });
         using var admin = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, transport);
 
-        var result = await CaptureAsync(admin, receipt, Image, lifetime);
+        var result = await CaptureAsync(admin, receipt, Image, fingerprint, lifetime);
         Assert.Equal(mode == "ordinary" ? "RunningUnready true true" : "Unknown unknown unknown", result.Record);
         Assert.Equal(expectedRequests, requests.Count);
         Assert.All(requests, query =>
@@ -169,12 +192,12 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
     [Fact]
     public async Task Diagnostic_deadline_cancels_the_list_without_canceling_outer_or_cleanup()
     {
-        var (receipt, _, _) = Fixture();
+        var (receipt, fingerprint, _, _) = Fixture();
         using var transport = new BlockingList();
         using var admin = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, transport);
         using var lifetime = new ConfiguredLifecycle(report: _ => { });
 
-        Assert.Equal("Unknown unknown unknown", (await CaptureAsync(admin, receipt, Image, lifetime)).Record);
+        Assert.Equal("Unknown unknown unknown", (await CaptureAsync(admin, receipt, Image, fingerprint, lifetime)).Record);
         Assert.Equal(1, transport.Calls);
         Assert.True(transport.Canceled);
         Assert.False(lifetime.Token.IsCancellationRequested);
@@ -182,6 +205,36 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
         using var cleanup = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
         Assert.False(cleanup.Token.IsCancellationRequested);
         cleanup.Complete();
+    }
+
+    [Theory]
+    [InlineData("ReplicaSet", "account")]
+    [InlineData("ReplicaSet", "automount")]
+    [InlineData("ReplicaSet", "bootstrap")]
+    [InlineData("ReplicaSet", "token-audience")]
+    [InlineData("ReplicaSet", "token-mount")]
+    [InlineData("Pod", "account")]
+    [InlineData("Pod", "automount")]
+    [InlineData("Pod", "bootstrap")]
+    [InlineData("Pod", "token-audience")]
+    [InlineData("Pod", "token-mount")]
+    public void Refuses_drift_in_either_corrected_runtime_projection(string layer, string defect)
+    {
+        var (receipt, fingerprint, sets, pods) = Fixture();
+        var replacement = pods.Items[0];
+        replacement.Spec = KubernetesJson.Deserialize<V1PodSpec>(KubernetesJson.Serialize(replacement.Spec));
+        var spec = layer == "ReplicaSet" ? sets.Items[0].Spec.Template.Spec : replacement.Spec;
+        var main = spec.Containers.Single();
+        switch (defect)
+        {
+            case "account": spec.ServiceAccountName = "protected-wrong-service-account"; break;
+            case "automount": spec.AutomountServiceAccountToken = true; break;
+            case "bootstrap": main.Env.Single(x => x.Name == RuntimeBootstrap.Variable).Value = receipt.Projection.Runtime!.Bootstrap; break;
+            case "token-audience": spec.Volumes.Single().Projected.Sources.Single().ServiceAccountToken.Audience = "protected-wrong-audience"; break;
+            case "token-mount": main.VolumeMounts.Single().SubPath = "protected-subpath"; break;
+        }
+
+        Assert.Equal("Unknown unknown unknown", Classify(receipt, Image, fingerprint, sets, pods).Record);
     }
 
     private sealed class BlockingList : DelegatingHandler

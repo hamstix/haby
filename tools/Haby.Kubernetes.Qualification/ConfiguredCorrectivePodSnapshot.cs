@@ -1,6 +1,9 @@
+using Haby.Configuration.Contracts;
 using Haby.Kubernetes;
 using k8s;
 using k8s.Models;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Nodes;
 
 internal static class ConfiguredCorrectivePodSnapshot
@@ -17,7 +20,7 @@ internal static class ConfiguredCorrectivePodSnapshot
             $"{State} {(Old ? "true" : "false")} {(Terminating ? "true" : "false")}";
     }
 
-    internal static async Task<Result> CaptureAsync(Kubernetes admin, DeploymentReceipt previous, string image, ConfiguredLifecycle lifetime)
+    internal static async Task<Result> CaptureAsync(Kubernetes admin, DeploymentReceipt previous, string image, string runtimeFingerprint, ConfiguredLifecycle lifetime)
     {
         try
         {
@@ -34,7 +37,7 @@ internal static class ConfiguredCorrectivePodSnapshot
             token.ThrowIfCancellationRequested();
             var pods = await admin.CoreV1.ListNamespacedPodAsync(previous.Namespace, labelSelector: selector, limit: Limit, cancellationToken: token);
             token.ThrowIfCancellationRequested();
-            return Classify(previous, image, sets, pods);
+            return Classify(previous, image, runtimeFingerprint, sets, pods);
         }
         catch (Exception)
         {
@@ -43,9 +46,9 @@ internal static class ConfiguredCorrectivePodSnapshot
         }
     }
 
-    internal static Result Classify(DeploymentReceipt previous, string image, V1ReplicaSetList sets, V1PodList pods)
+    internal static Result Classify(DeploymentReceipt previous, string image, string runtimeFingerprint, V1ReplicaSetList sets, V1PodList pods)
     {
-        if (image == previous.Projection.Image || sets.Items is null || pods.Items is null ||
+        if (runtimeFingerprint.Length != 64 || image == previous.Projection.Image || sets.Items is null || pods.Items is null ||
             !Complete(sets.Metadata, sets.Items.Count) || !Complete(pods.Metadata, pods.Items.Count)) return default;
 
         var byUid = new Dictionary<string, V1ReplicaSet>(StringComparer.Ordinal);
@@ -65,7 +68,8 @@ internal static class ConfiguredCorrectivePodSnapshot
             if (container is null) return default;
             if (container.Image == image)
             {
-                if (current is not null || !MatchesCorrectedContainer(container, previous.Projection)) return default;
+                if (current is not null || !MatchesCorrectedContainer(container, previous.Projection) ||
+    RuntimeFingerprint(template!.Spec, container, previous.Uid) != runtimeFingerprint) return default;
                 current = set;
             }
             else if (container.Image != previous.Projection.Image) return default;
@@ -88,7 +92,8 @@ internal static class ConfiguredCorrectivePodSnapshot
                 continue;
             }
 
-            if (replacement is not null || container?.Image != image || !MatchesCorrectedContainer(container, previous.Projection)) return default;
+            if (replacement is not null || container?.Image != image || !MatchesCorrectedContainer(container, previous.Projection) ||
+    RuntimeFingerprint(pod.Spec, container, previous.Uid) != runtimeFingerprint) return default;
             replacement = pod;
         }
 
@@ -110,6 +115,44 @@ internal static class ConfiguredCorrectivePodSnapshot
         var ready = pod.Status?.Conditions?.Where(x => x.Type == "Ready").ToArray() ?? [];
         if (ready.Length > 1 || (ready.Length == 1 && ready[0].Status is not ("True" or "False" or "Unknown"))) return Replacement.Unknown;
         return matches[0].Ready && ready is [{ Status: "True" }] ? Replacement.Ready : Replacement.RunningUnready;
+    }
+
+    internal static string? ExpectedRuntimeFingerprint(DeploymentIntent target)
+    {
+        if (target.ExpectedUid is null || target.Target.Runtime is null) return null;
+        try
+        {
+            // Derive the exact account, bootstrap and token objects from the production projection writer.
+            var spec = DeploymentObjects.Create(target).Spec.Template.Spec;
+            var main = ManagedContainer(spec.Containers, target.Target.Container);
+            return main is null ? null : RuntimeFingerprint(spec, main, target.ExpectedUid);
+        }
+        catch (Exception) { return null; }
+    }
+
+    private static string? RuntimeFingerprint(V1PodSpec? spec, V1Container main, string uid)
+    {
+        const string tokenName = "haby-runtime-token";
+        const string tokenPath = "/var/run/haby/runtime";
+        if (spec is null || string.IsNullOrEmpty(spec.ServiceAccountName) || spec.AutomountServiceAccountToken != false ||
+            (spec.ServiceAccount is not null && spec.ServiceAccount != spec.ServiceAccountName) ||
+            main.EnvFrom is { Count: > 0 }) return null;
+
+        var bootstrap = main.Env?.Where(x => x.Name == RuntimeBootstrap.Variable).Take(2).ToArray();
+        var volumes = spec.Volumes?.Where(x => x.Name == tokenName).Take(2).ToArray();
+        var mounts = main.VolumeMounts?.Where(x => x.Name == tokenName).Take(2).ToArray();
+        if (bootstrap is not [{ Value.Length: > 0, ValueFrom: null } variable] ||
+            volumes is not [{ Projected: not null } volume] ||
+            mounts is not [{ MountPath: tokenPath, ReadOnlyProperty: true } mount]) return null;
+
+        if (main.VolumeMounts!.Any(x => x != mount && (string.IsNullOrEmpty(x.MountPath) ||
+                x.MountPath == tokenPath || x.MountPath.StartsWith(tokenPath + "/", StringComparison.Ordinal) ||
+                tokenPath.StartsWith(x.MountPath.TrimEnd('/') + "/", StringComparison.Ordinal))) ||
+            spec.Containers.Where(x => x != main).Concat(spec.InitContainers ?? [])
+                .Any(x => x.VolumeMounts?.Any(m => m.Name == tokenName) == true)) return null;
+
+        var json = KubernetesJson.Serialize(new { uid, main.Image, spec.ServiceAccountName, variable, volume, mount });
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
     }
 
     private static bool MatchesCorrectedContainer(V1Container container, DeploymentProjection previous)

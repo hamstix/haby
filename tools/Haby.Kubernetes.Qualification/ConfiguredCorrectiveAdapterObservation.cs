@@ -4,7 +4,7 @@ using Haby.Application;
 using Haby.Domain;
 using Haby.Kubernetes;
 
-// Qualification-only scope. Store predicate flags, never the input, receipt or observation payload.
+// Qualification-only scope. Retain flags and a private projection fingerprint.
 internal sealed class ConfiguredCorrectiveAdapterObservation
 {
     [Flags]
@@ -14,6 +14,8 @@ internal sealed class ConfiguredCorrectiveAdapterObservation
         Available = 64, Unavailable = 128, AvailableCondition = 256, ProgressingCondition = 512,
         ReplicaFailureCondition = 1024, ProgressDeadlineCondition = 2048
     }
+
+    internal readonly record struct Sample(Unmet Flags, string? RuntimeFingerprint);
 
     private readonly object gate = new();
     private Scope? active;
@@ -37,7 +39,7 @@ internal sealed class ConfiguredCorrectiveAdapterObservation
     internal sealed class Scope(ConfiguredCorrectiveAdapterObservation owner, ApplicationDeploymentId deployment,
         long generation, ProviderInput.Workload workload) : IDisposable
     {
-        private Unmet? latest;
+        private Sample? latest;
 
         internal bool Matches(InternalActionContext context) => context.Key.DeploymentId == deployment &&
             context.Key.Generation.Value == generation && context.Subject == workload;
@@ -51,7 +53,9 @@ internal sealed class ConfiguredCorrectiveAdapterObservation
             }
         }
 
-        internal Unmet? Close()
+        internal Unmet? Close() => CloseSample()?.Flags;
+
+        internal Sample? CloseSample()
         {
             lock (owner.gate)
             {
@@ -66,7 +70,7 @@ internal sealed class ConfiguredCorrectiveAdapterObservation
     internal static string Terminal(Unmet? bits) => bits is { } value && (int)value is >= 0 and <= 0xfff
         ? ((int)value).ToString("x3", CultureInfo.InvariantCulture) : "unknown";
 
-    private static Unmet? Classify(InternalActionContext context, ProviderInput.Workload workload, string intent, string receipt, RolloutObservation result)
+    private static Sample? Classify(InternalActionContext context, ProviderInput.Workload workload, string intent, string receipt, RolloutObservation result)
     {
         if (result.Evidence is null || result.Contract != DeploymentReadiness.Contract) return null;
         try
@@ -78,7 +82,7 @@ internal sealed class ConfiguredCorrectiveAdapterObservation
                 !DeploymentReadiness.Validate(intent, receipt, result)) return null;
             var evidence = JsonSerializer.Deserialize(result.Evidence, ReadinessMetadata.Default.DeploymentStatusEvidence);
             if (evidence is null) return null;
-            return (evidence.Paused ? Unmet.Paused : Unmet.None) |
+            var flags = (evidence.Paused ? Unmet.Paused : Unmet.None) |
                 (evidence.Deleting ? Unmet.Deleting : Unmet.None) |
                 (evidence.ObservedGeneration < evidence.Generation ? Unmet.Controller : Unmet.None) |
                 (evidence.Total != evidence.Desired ? Unmet.Total : Unmet.None) |
@@ -87,6 +91,8 @@ internal sealed class ConfiguredCorrectiveAdapterObservation
                 (evidence.Available != evidence.Desired ? Unmet.Available : Unmet.None) |
                 (evidence.Unavailable != 0 ? Unmet.Unavailable : Unmet.None) |
                 (Unmet)(evidence.ConditionFlags << 8);
+            var fingerprint = evidence.Uid == target.ExpectedUid ? ConfiguredCorrectivePodSnapshot.ExpectedRuntimeFingerprint(target) : null;
+            return new(flags, fingerprint);
         }
         catch (Exception error) when (error is JsonException or InvalidDataException or InvalidOperationException or ArgumentException or FormatException or OverflowException)
         {
