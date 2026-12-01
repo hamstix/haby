@@ -4,6 +4,7 @@ using System.Globalization;
 // configured child process, including non-token PostgreSQL work, at 240 seconds.
 internal sealed class ConfiguredLifecycle : IDisposable
 {
+    internal enum Handoff { InitialBatch, Restart, Revocation, Blocked, Corrective, UpdateApplied, RestartDeleted }
     internal enum Kind { Functional, Delivery, Drain, NamespaceCleanup, ReleaseCleanup, NativeCli }
     private readonly TimeProvider clock;
     private readonly Action<string> report;
@@ -49,6 +50,9 @@ internal sealed class ConfiguredLifecycle : IDisposable
         if (Remaining == TimeSpan.Zero) throw new OperationCanceledException(Token);
         complete = true;
     }
+    internal void Mark(Handoff stage) =>
+        report("Q243 configured handoff " + stage + " " + Milliseconds(clock.GetElapsedTime(origin), 240000));
+
     internal static Exception Combine(Exception? primary, IReadOnlyCollection<Exception> cleanup) =>
         new AggregateException(primary is null ? cleanup : new[] { primary }.Concat(cleanup));
     private static TimeSpan Positive(TimeSpan value) => value > TimeSpan.Zero ? value : TimeSpan.Zero;

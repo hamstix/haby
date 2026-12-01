@@ -400,6 +400,7 @@ internal static class ConfiguredDeploymentCases
                         x.GetProperty("originalRequestReady"u8).GetBoolean() && x.GetProperty("originalRequestApplied"u8).GetBoolean() &&
                         !x.GetProperty("currentReady"u8).GetBoolean() && !x.GetProperty("currentApplied"u8).GetBoolean()), "B04-native-batch-replay-history-is-not-fresh-ready");
             });
+            lifetime.Mark(ConfiguredLifecycle.Handoff.InitialBatch);
             requests.Clear(); var beforeRestart = reviews;
             await WithHost(async () =>
             {
@@ -417,6 +418,7 @@ internal static class ConfiguredDeploymentCases
                     observed.Members[0].Deadline == rolloutReady.Members[0].Deadline && deploymentWrites == expectedDeploymentWrites,
                     "R02-reconstructed-observer-original-attempt-deadline-zero-writes");
             });
+            lifetime.Mark(ConfiguredLifecycle.Handoff.Restart);
             requests.Clear(); Interlocked.Exchange(ref revokeNextRead, 1);
             await WithHost(async () =>
             {
@@ -441,6 +443,7 @@ internal static class ConfiguredDeploymentCases
                 await verify.RuntimeIdentityBindings.CountAsync(token) == expectedDeploymentWrites && !await verify.ConfigurationAccess.AnyAsync(token), "C11-Applied-preserves-publications-and-stable-identities");
             Check(await verify.GenerationStageCheckpoints.CountAsync(x => x.Stage == "RetirementCompleted", token) == expectedDeploymentWrites,
                 "A03-revocation-keeps-historical-completion-without-regrant");
+            lifetime.Mark(ConfiguredLifecycle.Handoff.Revocation);
             // A separate accepted configured Application has a listening healthy process but an
             // intentionally failing readiness endpoint. No desired-state UPDATE or probe repair.
             await WithHost(async () =>
@@ -493,6 +496,7 @@ internal static class ConfiguredDeploymentCases
                     deploymentWrites == 3, "R07-failing-configured-readiness-probe-blocks-fresh-Ready-Applied");
                 confirmedDrain.Add(blockedReceipt ?? throw new InvalidOperationException("Confirmed fixture Deployment receipt required."));
             });
+            lifetime.Mark(ConfiguredLifecycle.Handoff.Blocked);
             await WithHost(async () =>
             {
                 using var channel = GrpcChannel.ForAddress(LocalOperatorEndpoint(activeHost!.Urls.Single()), new GrpcChannelOptions
@@ -503,6 +507,7 @@ internal static class ConfiguredDeploymentCases
                     environment = (await read.Environments.AsNoTracking().SingleAsync(token)).EnvironmentId;
                 confirmedDrain.Add(await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime));
             });
+            lifetime.Mark(ConfiguredLifecycle.Handoff.Corrective);
             await WithHost(() => ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
                 identity, deployment, configurationPreparation, requests, async ct =>
                 {
@@ -522,13 +527,16 @@ internal static class ConfiguredDeploymentCases
             var cleanup = new List<Exception>();
             if (ownedNamespace is not null)
             {
+                var cleanupStage = "NamespaceOwnership";
                 try
                 {
                     Console.WriteLine("Q243 configured cleanup-namespace start");
                     using var budget = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
                     if (drainOwnershipRefused) throw new InvalidOperationException("Namespace deletion refused after drain ownership conflict.");
                     if (drainReceipts is not null) _ = await ConfiguredFixtureDrain.VerifyOwnedAsync(admin, ownedNamespace, drainReceipts, budget.Token);
+                    cleanupStage = "NamespaceDelete";
                     await admin.CoreV1.DeleteNamespaceAsync(ns, new V1DeleteOptions { Preconditions = new() { Uid = ownedNamespace.Metadata.Uid } }, cancellationToken: budget.Token);
+                    cleanupStage = "NamespaceAbsence";
                     while (true)
                     {
                         try { await admin.CoreV1.ReadNamespaceAsync(ns, cancellationToken: budget.Token); }
@@ -539,7 +547,7 @@ internal static class ConfiguredDeploymentCases
                     Console.WriteLine("PASS configured-owned-namespace-absent");
                     budget.Complete();
                 }
-                catch (Exception error) { Console.WriteLine("Q243 configured cleanup-namespace failed"); Console.WriteLine(ConfiguredRetirementDiagnostics.Failure("NamespaceCleanup", error)); cleanup.Add(error); }
+                catch (Exception error) { Console.WriteLine("Q243 configured cleanup-namespace failed"); Console.WriteLine(ConfiguredRetirementDiagnostics.Failure(cleanupStage, error)); cleanup.Add(error); }
             }
             Console.WriteLine("Q243 configured cleanup-catalog start");
             try { await ((Xunit.IAsyncLifetime)postgres).DisposeAsync(); Console.WriteLine("Q243 configured cleanup-catalog completed"); Console.WriteLine("PASS configured-owned-catalog-cleanup"); }

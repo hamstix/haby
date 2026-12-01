@@ -423,7 +423,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
         'runtime-mount-drift','runtime-mount-collision','runtime-token-injection','ports-shape','port-shape','port-identity',
         'port-drift','probe-drift','removed-resource-present','removed-port-present','removed-probe-present',
         'removed-node-selector-present','removed-pull-secret-present','operation-marker','unknown')
-    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k28Snapshot=$false
+    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k28Snapshot=$false;$handoffs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach($line in (($Output+"`n"+$ErrorOutput) -split "`r?`n")){
         if($line -cin $passes){$records.Add($line)}
         elseif($line.StartsWith('Q243 ',[StringComparison]::Ordinal)){
@@ -466,6 +466,11 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 if($Mode -cne 'configured' -or $parts.Count -ne 4 -or $parts[3] -cnotin @('Output','Termination')){return $invalid}
                 $hasFailure=$true
                 $records.Add('Diagnostic workload: configured cli-tail '+$parts[3])
+            }elseif($parts[2] -ceq 'handoff'){
+                if($Mode -cne 'configured' -or $parts.Count -ne 5 -or
+                    $parts[3] -cnotin @('InitialBatch','Restart','Revocation','Blocked','Corrective','UpdateApplied','RestartDeleted') -or
+                    $parts[4] -cnotmatch '^(0|[1-9][0-9]{0,5})$' -or [int]$parts[4] -gt 240000 -or !$handoffs.Add($parts[3])){return $invalid}
+                $records.Add('Diagnostic workload: configured handoff '+($parts[3..4] -join ' '))
             }elseif($parts[2] -ceq 'budget'){
                 if($Mode -cne 'configured' -or $parts.Count -ne 9 -or
                     $parts[3] -cnotin @('Overall','Functional','Delivery','Drain','NamespaceCleanup','ReleaseCleanup','NativeCli') -or
@@ -506,12 +511,12 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                         ($parts[6] -ceq 'unknown' -or ($parts[6] -cmatch '^(0|[1-9][0-9]{0,5})$' -and [int]$parts[6] -le 240000)) -and
                         $parts[7] -cmatch '^(unknown|0|[1-9]|[1-9][0-9]|1[0-7][0-9]|180)$' -and
                         $parts[8] -cin @('true','false') -and $parts[9] -cin @('Canceled','Api','Data','Timeout','Condition','Unknown')
-                }elseif($phase -cin @('WaitThrew','Primary','ReleaseCleanup','NamespaceCleanup','DrainCleanup','HeldReadThrew','Unknown')){
+                }elseif($phase -cin @('WaitThrew','Primary','ReleaseCleanup','NamespaceCleanup','NamespaceOwnership','NamespaceDelete','NamespaceAbsence','DrainCleanup','HeldReadThrew','Unknown')){
                     $shape=$parts.Count -eq 5 -and $parts[4] -cin @('Canceled','Api','Data','Timeout','Condition','Unknown')
                 }elseif($phase -ceq 'OwnedFinalizer'){$shape=$parts.Count -eq 5 -and $parts[4] -cin @('true','false','unknown')}
                 elseif($phase -ceq 'Condition'){$shape=$parts.Count -eq 6 -and $parts[4] -cin @('U09Ready','U09NotApplied','U09OldRecipients','U09HeldUid','U09Terminating','U11Ready','U11Applied','U11Generation','Unknown') -and $parts[5] -cin @('true','false')}
                 if(!$shape){return $invalid}
-                if($phase -cin @('WaitThrew','Primary','ReleaseCleanup','NamespaceCleanup','RecipientWaitExpired','DrainOwnershipRefused','DrainExhausted','DrainCleanup','DrainCall','HeldReadThrew','MembersOverflow') -or ($phase -ceq 'Condition' -and $parts[5] -ceq 'false')){$hasFailure=$true}
+                if($phase -cin @('WaitThrew','Primary','ReleaseCleanup','NamespaceCleanup','NamespaceOwnership','NamespaceDelete','NamespaceAbsence','RecipientWaitExpired','DrainOwnershipRefused','DrainExhausted','DrainCleanup','DrainCall','HeldReadThrew','MembersOverflow') -or ($phase -ceq 'Condition' -and $parts[5] -ceq 'false')){$hasFailure=$true}
                 $records.Add('Diagnostic workload: '+$line.Substring(5))
             }elseif($parts[2] -ceq 'update'){
                 if($Mode -cne 'configured' -or $parts.Count -lt 5){return $invalid}
