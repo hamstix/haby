@@ -6,6 +6,7 @@ $names = @('HABY_TEST_PEER_CONTROL','HABY_TEST_CANDIDATE','HABY_TEST_PURPOSE','G
 $previous = @{}
 foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name) }
 try {
+    $dotnetExecutable = @(Get-Command dotnet -CommandType Application -ErrorAction Stop)[0].Source
     $mock = Join-Path $directory 'fetch.mjs'
     @'
 const candidate='a'.repeat(40), repository={full_name:'example/project'};
@@ -25,7 +26,7 @@ globalThis.fetch=async url=>new Response(JSON.stringify(url.includes('/jobs?')?{
     $env:NODE_OPTIONS = '--import ' + ([Uri]$mock).AbsoluteUri
     Push-Location $directory
     try {
-        $result = Invoke-HabyOwnedTestProcess -File (Get-Command dotnet -CommandType Application).Source -Arguments @('--version') `
+        $result = Invoke-HabyOwnedTestProcess -File $dotnetExecutable -Arguments @('--version') `
             -StandardOutputPath (Join-Path $directory 'stdout.log') -StandardErrorPath (Join-Path $directory 'stderr.log') -Deadline (New-HabyTestExecutionDeadline 30)
         if ($result.ExitCode -ne 130) { throw 'Default PostgreSQL test child bypassed mandatory peer cancellation.' }
         $outcome = Get-Content '.artifacts/test-control/88-1-postgresql-integration/outcome.json' -Raw | ConvertFrom-Json
@@ -33,13 +34,13 @@ globalThis.fetch=async url=>new Response(JSON.stringify(url.includes('/jobs?')?{
         foreach ($purpose in @('nightly','diagnostic')) {
             $env:HABY_TEST_PURPOSE = $purpose
             $env:GITHUB_JOB = $purpose
-            $result = Invoke-HabyOwnedTestProcess -File (Get-Command dotnet -CommandType Application).Source -Arguments @('--version') `
+            $result = Invoke-HabyOwnedTestProcess -File $dotnetExecutable -Arguments @('--version') `
                 -StandardOutputPath (Join-Path $directory ($purpose+'.out')) -StandardErrorPath (Join-Path $directory ($purpose+'.err')) -Deadline (New-HabyTestExecutionDeadline 30)
             if ($result.ExitCode -ne 0) { throw 'Independent nightly/diagnostic was canceled by a mandatory peer.' }
         }
         $env:HABY_TEST_PURPOSE = 'release'
         Remove-Item Env:GH_TOKEN
-        $result = Invoke-HabyOwnedTestProcess -File (Get-Command dotnet -CommandType Application).Source -Arguments @('--version') `
+        $result = Invoke-HabyOwnedTestProcess -File $dotnetExecutable -Arguments @('--version') `
             -StandardOutputPath (Join-Path $directory 'missing-token.out') -StandardErrorPath (Join-Path $directory 'missing-token.err') -Deadline (New-HabyTestExecutionDeadline 30)
         if ($result.ExitCode -ne 125) { throw 'Required PostgreSQL peer control silently disabled without a token.' }
 

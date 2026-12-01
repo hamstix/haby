@@ -50,7 +50,7 @@ function Invoke-HabyPostgreSqlSuites {
                 if ($TestProcessInvoker) {
                     $testResult = & $TestProcessInvoker (Get-Command dotnet -ErrorAction Stop).Source $testArguments $stdoutPath $stderrPath $executionDeadline
                 } else {
-                    $dotnet = (Get-Command dotnet -CommandType Application -ErrorAction Stop).Source
+                    $dotnet = @(Get-Command dotnet -CommandType Application -ErrorAction Stop)[0].Source
                     $testResult = Invoke-HabyOwnedTestProcess -File $dotnet -Arguments $testArguments -StandardOutputPath $stdoutPath -StandardErrorPath $stderrPath -Deadline $executionDeadline
                 }
                 $exitCode = [int]$testResult.ExitCode; $testSeconds = $watch.Elapsed.TotalSeconds

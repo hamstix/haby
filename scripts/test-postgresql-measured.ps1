@@ -138,7 +138,7 @@ try {
             if ($TestProcessInvoker) {
                 $testResult = & $TestProcessInvoker (Get-Command dotnet -ErrorAction Stop).Source $arguments $stdout $stderr $executionDeadline
             } else {
-                $dotnet = (Get-Command dotnet -CommandType Application -ErrorAction Stop).Source
+                $dotnet = @(Get-Command dotnet -CommandType Application -ErrorAction Stop)[0].Source
                 $testResult = Invoke-HabyOwnedTestProcess -File $dotnet -Arguments $arguments -StandardOutputPath $stdout -StandardErrorPath $stderr -Deadline $executionDeadline
             }
             $code = [int]$testResult.ExitCode

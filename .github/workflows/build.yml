@@ -124,7 +124,7 @@ jobs:
       - name: Verify default PostgreSQL child peer-control wiring
         if: steps.routing.outputs.full == 'true'
         shell: pwsh
-        run: ./scripts/test-postgresql-peer-control.ps1
+        run: ./scripts/test-postgresql-peer-control-resolution.ps1
 
       - name: Verify shared elapsed execution deadline
         if: steps.routing.outputs.full == 'true'

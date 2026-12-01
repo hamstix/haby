@@ -18,7 +18,7 @@ function Invoke-HabyAnonymousReflectionPrecheck {
         $arguments = @('test', $Project, '--no-build', '--no-restore', '--artifacts-path', $Artifacts, '--filter', ('FullyQualifiedName=' + $method), '--logger', 'trx;LogFileName=focused.trx', '--results-directory', $raw)
         $stdout = Join-Path $raw 'test.stdout.log'; $stderr = Join-Path $raw 'test.stderr.log'
         if ($TestProcessInvoker) { $run = & $TestProcessInvoker (Get-Command dotnet -ErrorAction Stop).Source $arguments $stdout $stderr $ExecutionDeadline }
-        else { $run = Invoke-HabyOwnedTestProcess -File (Get-Command dotnet -CommandType Application -ErrorAction Stop).Source -Arguments $arguments -StandardOutputPath $stdout -StandardErrorPath $stderr -Deadline $ExecutionDeadline }
+        else { $run = Invoke-HabyOwnedTestProcess -File (@(Get-Command dotnet -CommandType Application -ErrorAction Stop)[0].Source) -Arguments $arguments -StandardOutputPath $stdout -StandardErrorPath $stderr -Deadline $ExecutionDeadline }
         $testExit = [int]$run.ExitCode
         if ($run.Outcome -eq 'SuspectedHang') {
             [pscustomobject]@{ outcome = 'SuspectedHang'; elapsedMilliseconds = $run.ElapsedMilliseconds; limitSeconds = $ExecutionDeadline.LimitSeconds
