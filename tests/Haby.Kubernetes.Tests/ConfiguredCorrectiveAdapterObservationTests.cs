@@ -47,8 +47,18 @@ public sealed class ConfiguredCorrectiveAdapterObservationTests
             "condition-progressing" => evidence with { ConditionFlags = 2 },
             "condition-replica-failure" => evidence with { ConditionFlags = 4 },
             "condition-deadline" => evidence with { ConditionFlags = 10 },
-            "all" => evidence with { Paused = true, Deleting = true, ObservedGeneration = 0, Total = 0, Updated = 0,
-                Ready = 0, Available = 0, Unavailable = 1, ConditionFlags = 15 },
+            "all" => evidence with
+            {
+                Paused = true,
+                Deleting = true,
+                ObservedGeneration = 0,
+                Total = 0,
+                Updated = 0,
+                Ready = 0,
+                Available = 0,
+                Unavailable = 1,
+                ConditionFlags = 15
+            },
             _ => evidence
         };
         var capture = new ConfiguredCorrectiveAdapterObservation();
