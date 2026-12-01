@@ -85,12 +85,14 @@ use `export HABY_TEST_SOURCE_ROOT="$PWD"`. Data-only schema/corpus tests read co
 test assets instead of searching output ancestors. See the
 [suite/gate and qualification guide](docs/development/197-suite-routing.md) for
 `full`/`functional`/`infrastructure-qualification`, Host group limits, complete
-accounting and the Windows-to-hosted workflow. After installed #297 transition, regular PR Build runs deterministic relevant real
-PostgreSQL plus the fixed two-fact smoke, both published Native AOT targets and
-other applicable current contours. Shared/sensitive/unknown changes broaden to
-both full PostgreSQL suites. Nightly runs both suites on captured main; full
-exact-candidate Final remains mandatory before release or actual installation.
-The #297 implementation candidate itself still requires the previous full gates.
+accounting and the Windows-to-hosted workflow. After installed #337 transition, individual-PR Build and trusted Merge qualification
+never execute or require the PostgreSQL integration job: no smoke, targeted or
+shared/sensitive/unknown fallback. Both published Native AOT targets and all other
+applicable non-PostgreSQL contours remain required. Full PostgreSQL runs nightly,
+at declared large-block completion and before release/installation on the exact
+candidate SHA/tree. Local focused PostgreSQL is optional diagnostic evidence.
+Until deployment, existing installed controls remain authoritative; preserve all
+failed/cancelled evidence and do not bypass settings.
 See [selection and transition](docs/development/297-nightly-postgresql.md). The accepted #253 exception routes proven ordinary documentation through
 mandatory lightweight `validate`: routing controls, added whitespace checks and
 practical local Markdown link validation, without SDK setup or solution execution.

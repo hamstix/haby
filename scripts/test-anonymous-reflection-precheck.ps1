@@ -48,7 +48,14 @@ try {
         $script:focusedCalls = 0; $script:fullCalls = 0
         $raw = Join-Path $directory ($mode+'-raw'); $safe = Join-Path $directory ($mode+'-safe')
         New-Item -ItemType Directory -Path $raw,$safe | Out-Null
-        $result = Invoke-HabyPostgreSqlSuites -Project unused -Artifacts unused -Private $raw -Safe $safe -Coverage $cases -Suites @('functional','infrastructure-qualification') -MapPath "$PSScriptRoot/../tests/Haby.PostgreSql.IntegrationTests/coverage-map.json" -PlanPath $plan -ServerLimit 4 -HostLimit 2 -AnonymousReflectionPrecheck -Source ('0'*40)
+        $testProcessInvoker = {
+            param($File, [string[]]$Arguments, $StandardOutputPath, $StandardErrorPath, $Deadline)
+            & dotnet @Arguments *> $StandardOutputPath
+            $code = $global:LASTEXITCODE
+            [pscustomobject]@{ ExitCode = $code; Outcome = $(if ($code -eq 0) { 'passed' } else { 'failed' }); ElapsedMilliseconds = 1L
+                GracefulRequested = $false; ForcedTermination = $false; TerminationConfirmed = $true; Cleanup = 'unconfirmed' }
+        }.GetNewClosure()
+        $result = Invoke-HabyPostgreSqlSuites -Project unused -Artifacts unused -Private $raw -Safe $safe -Coverage $cases -Suites @('functional','infrastructure-qualification') -MapPath "$PSScriptRoot/../tests/Haby.PostgreSql.IntegrationTests/coverage-map.json" -PlanPath $plan -ServerLimit 4 -HostLimit 2 -AnonymousReflectionPrecheck -Source ('0'*40) -TestProcessInvoker $testProcessInvoker
         Require ($script:focusedCalls -eq 1) 'Named precheck was repeated or omitted.'
         Require ($result.precheck.scope -ceq 'partial') 'Focused evidence claimed full scope.'
         $expectedExit = if ($mode -ceq 'passed') { 0 } elseif ($mode -in @('failure','missing','malformed')) { 17 } else { 1 }

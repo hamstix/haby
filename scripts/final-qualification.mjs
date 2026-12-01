@@ -137,23 +137,25 @@ export function assertResults(results) {
     { code: 'workflow-outcome', gate: missing, member: 'workflow-result', outcome: outcome(results[missing]) });
 }
 
-export function assertJobs(jobs) {
-  for (const name of ['build / validate', 'build / Native AOT (win-x64)', 'build / Native AOT (linux-x64)', 'build / postgresql-integration',
+export function assertJobs(jobs, purpose = 'release') {
+  requireThat(['merge', 'release'].includes(purpose), 'Unknown qualification purpose.');
+  for (const name of ['build / validate', 'build / Native AOT (win-x64)', 'build / Native AOT (linux-x64)', ...(purpose === 'release' ? ['build / postgresql-integration'] : []),
     'api / qualification', 'workloads / configured-deployment', 'workloads / durable-actions', 'workloads / deployment-kernel']) {
     requireThat(jobs.filter(job => job.name === name && job.status === 'completed' && job.conclusion === 'success').length === 1, 'Required job is missing, canceled, skipped or failed.',
       { code: 'job-outcome', gate: name, member: 'job-result', outcome: outcome(jobs.find(job => job.name === name)?.conclusion) });
   }
 }
 
-export function artifactNames(identity, attempt) {
+export function artifactNames(identity, attempt, purpose = 'release') {
+  requireThat(['merge', 'release'].includes(purpose), 'Unknown artifact purpose.');
   requireThat(Number.isSafeInteger(attempt) && attempt > 0, 'Invalid run attempt.');
   const ref = identity.merge;
   return {
     fast: `fast-inventory-${ref}-${attempt}`,
     windows: `native-inventory-win-x64-${ref}-${attempt}`,
     linux: `native-inventory-linux-x64-${ref}-${attempt}`,
-    postgresql: `postgresql-timing-${ref}-${attempt}`,
-    composition: `operator-composition-sample-${ref}-${attempt}`,
+    ...(purpose === 'release' ? { postgresql: `postgresql-timing-${ref}-${attempt}`,
+      composition: `operator-composition-sample-${ref}-${attempt}` } : {}),
     provider: 'kubernetes-qualification',
     configured: `kubernetes-configured-deployment-${ref}`,
     durable: `kubernetes-durable-actions-${ref}-${attempt}`,
@@ -187,6 +189,7 @@ function counts(files, prefix, expected) {
   requireThat(files.has(`${prefix}results.trx`), 'Sanitized test results missing.', { code: 'missing-member', gate: files.qualificationGate, member: `${prefix}results.trx` });
 }
 function gate(files, prefix, identity, name, expected) {
+  requireThat(expected.length > 0, 'Required gate inventory is empty.');
   const value = json(files, `${prefix}gate.json`);
   requireThat(value.source === identity.merge && value.status === 'complete' && value.gate === name &&
     value.cases === expected.length && value.dirty !== true, 'Gate source/completeness mismatch.', { code: 'gate-incomplete', gate: name, member: `${prefix}gate.json` });
@@ -213,9 +216,9 @@ function cleanup(text, identity, marker, gate = 'kubernetes-provider-access', me
 
 // Read only the compact, existing per-gate reports and the candidate's existing
 // coverage plan. Never import, execute or print candidate artifacts.
-export function validateEvidence(identity, plan, artifacts, attempt, selection = null) {
+export function validateEvidence(identity, plan, artifacts, attempt, selection = null, purpose = 'release') {
   requireThat(Array.isArray(plan.entries) && plan.entries.length > 0, 'Coverage plan is missing.', { code: 'coverage-plan-incomplete', gate: 'control', member: 'suite-gate-map.json' });
-  const names = artifactNames(identity, attempt);
+  const names = artifactNames(identity, attempt, purpose);
   const gates = { fast: 'validate', windows: 'Native AOT (win-x64)', linux: 'Native AOT (linux-x64)', postgresql: 'postgresql-integration', composition: 'postgresql-integration', provider: 'kubernetes-provider-access', configured: 'kubernetes-configured-deployment', durable: 'kubernetes-durable-actions', kernel: 'kubernetes-deployment-kernel' };
   const files = key => {
     requireThat(artifacts.has(names[key]), 'Required qualification artifact is missing.', { code: 'missing-artifact', gate: gates[key], member: names[key] });
@@ -238,7 +241,7 @@ export function validateEvidence(identity, plan, artifacts, attempt, selection =
     }
     summary.push({ gate: name, cases: rows.length, status: 'complete' });
   }
-  summary.push(...validatePostgreSqlEvidence(identity, plan, artifacts, attempt, selection));
+  if (purpose === 'release') summary.push(...validatePostgreSqlEvidence(identity, plan, artifacts, attempt, selection));
   for (const [key, name, markers] of [
     ['kernel', 'kubernetes-deployment-kernel', ['PASS kernel-cleanup-ownership', 'PASS kernel-namespace-absence-after-UID-delete']],
     ['durable', 'kubernetes-durable-actions', ['PASS durable-owned-catalog-cleanup']],

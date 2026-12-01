@@ -1,0 +1,89 @@
+name: Large-block PostgreSQL regression
+run-name: Haby tests ${{ inputs.expected_head }} block
+on:
+  workflow_dispatch:
+    inputs:
+      block:
+        description: Previously declared large work block; never one issue or repair
+        type: choice
+        options: [workload-adoption-328-331]
+        required: true
+      expected_head:
+        description: Exact current main candidate SHA at block completion
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: block-postgresql-${{ github.run_id }}
+  cancel-in-progress: false
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    outputs:
+      source: ${{ steps.capture.outputs.source }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - id: capture
+        env:
+          BLOCK: ${{ inputs.block }}
+          EXPECTED_HEAD: ${{ inputs.expected_head }}
+        run: |
+          node --input-type=module -e "
+          import { appendFileSync, readFileSync } from 'node:fs';
+          import { git } from './scripts/ci-change-routing.mjs';
+          if (process.env.GITHUB_REF !== 'refs/heads/main' || !/^[0-9a-f]{40}$/.test(process.env.EXPECTED_HEAD) || process.env.EXPECTED_HEAD !== process.env.GITHUB_SHA) throw Error('Exact installed main required.');
+          const blocks=JSON.parse(readFileSync('docs/development/postgresql-blocks.json','utf8'));
+          const block=blocks[process.env.BLOCK];
+          if (!block || block.issues.length < 2) throw Error('Previously declared large block required.');
+          const declaration=git('.', 'log','--format=%H','--diff-filter=A','--','docs/development/postgresql-blocks.json').trim().split(/\s+/).at(-1);
+          if (!/^[0-9a-f]{40}$/.test(declaration) || declaration === process.env.EXPECTED_HEAD) throw Error('Block must be declared before its completion candidate.');
+          git('.', 'merge-base','--is-ancestor',declaration,process.env.EXPECTED_HEAD);
+          appendFileSync(process.env.GITHUB_OUTPUT,'source='+process.env.EXPECTED_HEAD+'\n');
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY,'Declared block '+process.env.BLOCK+'; issues '+block.issues.join(', ')+'; declaration '+declaration+'; source '+process.env.EXPECTED_HEAD+'; tree '+git('.','rev-parse',process.env.EXPECTED_HEAD+'^{tree}').trim()+'. No release credit.\n');"
+  regression:
+    needs: capture
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      candidate: ${{ needs.capture.outputs.source }}
+      purpose: block
+  report:
+    needs: [capture, regression]
+    if: always() && needs.capture.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: .block-evidence
+      - name: Verify complete exact-source inventory and cleanup
+        id: verify
+        continue-on-error: true
+        env:
+          SOURCE: ${{ needs.capture.outputs.source }}
+          RESULT: ${{ needs.regression.result }}
+          HABY_FULL_PURPOSE: block
+          HABY_FULL_BLOCK: ${{ inputs.block }}
+        run: node ./scripts/nightly-postgresql.mjs "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.block-evidence" "$SOURCE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RESULT" block-postgresql-summary.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: block-postgresql-${{ needs.capture.outputs.source }}-${{ github.run_attempt }}
+          path: block-postgresql-summary.json
+          if-no-files-found: error
+      - name: Preserve incomplete or failed qualification
+        if: always() && steps.verify.outcome != 'success'
+        run: exit 1

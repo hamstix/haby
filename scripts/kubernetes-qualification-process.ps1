@@ -18,8 +18,12 @@ function Wait-QualificationOutput([Threading.Tasks.Task[]]$Tasks,[Diagnostics.St
     if(![Threading.Tasks.Task]::WaitAll($Tasks,5000)){throw (New-QualificationProcessFailure 'output-drain-deadline' $Clock.ElapsedMilliseconds)}
 }
 function Invoke-QualificationProcess {
-    param([string]$File, [string[]]$Arguments, [int]$TimeoutSeconds = 30)
+    param([string]$File, [string[]]$Arguments, [int]$TimeoutSeconds = 30, [switch]$TestExecution)
     $info = [Diagnostics.ProcessStartInfo]::new()
+    if ($TestExecution -and $env:GITHUB_ACTIONS -eq 'true') {
+        $Arguments = @((Join-Path $PSScriptRoot 'test-execution-control.mjs'), $File) + $Arguments
+        $File = Resolve-QualificationExecutable 'node'
+    }
     $info.FileName = $File
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true

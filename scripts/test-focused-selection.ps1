@@ -81,11 +81,18 @@ try {
         $xml = '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><TestDefinitions><UnitTest id="one"><TestMethod className="'+$class+'" name="Control" /></UnitTest></TestDefinitions><Results><UnitTestResult testId="one" testName="'+$script:chosen+'" outcome="'+$outcome+'" duration="00:00:00.1" startTime="2026-11-18T12:00:00Z" endTime="2026-11-18T12:00:00.1Z" /></Results><ResultSummary><Counters total="1" passed="'+$passed+'" failed="'+$failed+'" notExecuted="'+$skipped+'" /></ResultSummary></TestRun>'
         $xml | Set-Content -LiteralPath (Join-Path $args[$index+1] 'full.trx')
     }
+    $testProcessInvoker = {
+        param($File, [string[]]$Arguments, $StandardOutputPath, $StandardErrorPath, $Deadline)
+        & dotnet @Arguments *> $StandardOutputPath
+        $code = $global:LASTEXITCODE
+        [pscustomobject]@{ ExitCode = $code; Outcome = $(if ($code -eq 0) { 'passed' } else { 'failed' }); ElapsedMilliseconds = 1L
+            GracefulRequested = $false; ForcedTermination = $false; TerminationConfirmed = $true; Cleanup = 'unconfirmed' }
+    }.GetNewClosure()
     foreach ($script:scenario in @('passed', 'failed', 'canceled', 'missing', 'zero', 'wrong', 'skipped')) {
         $script:commands = [Collections.Generic.List[object]]::new()
         $raw = Join-Path $directory ($script:scenario + '-private'); $safe = Join-Path $directory ($script:scenario + '-safe')
         New-Item -ItemType Directory -Path $raw, $safe | Out-Null
-        $result = Invoke-HabyPostgreSqlSuites -Project unused -Artifacts unused -Private $raw -Safe $safe -Coverage $coverage -Suites @('functional','infrastructure-qualification') -MapPath "$PSScriptRoot/../tests/Haby.PostgreSql.IntegrationTests/coverage-map.json" -PlanPath $plan -TestCase $script:chosen -ExternalFocused
+        $result = Invoke-HabyPostgreSqlSuites -Project unused -Artifacts unused -Private $raw -Safe $safe -Coverage $coverage -Suites @('functional','infrastructure-qualification') -MapPath "$PSScriptRoot/../tests/Haby.PostgreSql.IntegrationTests/coverage-map.json" -PlanPath $plan -TestCase $script:chosen -ExternalFocused -TestProcessInvoker $testProcessInvoker
         Require ($result.groups.Count -eq 1 -and $result.groups[0].suite -ceq 'functional') 'Focused run launched an unrelated suite.'
         Require ($script:commands.Count -eq $(if ($script:scenario -in @('zero', 'wrong')) { 1 } else { 2 })) 'Focused discovery/execution call count changed.'
         if ($script:scenario -eq 'passed') { Require ($result.exitCode -eq 0 -and $result.groups[0].outcome -ceq 'passed') 'Focused pass was lost.' }

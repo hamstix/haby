@@ -1,4 +1,5 @@
 name: Build
+run-name: Haby tests ${{ inputs.candidate || github.sha }} ${{ inputs.purpose || 'merge' }}
 
 on:
   workflow_call:
@@ -7,10 +8,10 @@ on:
         description: Immutable tested commit supplied by installed trusted control
         required: true
         type: string
-      postgresql-selection:
-        description: Trusted installed merge-control selection JSON; absent means full
+      purpose:
+        description: Explicit execution purpose; merge never executes PostgreSQL
         required: false
-        default: ''
+        default: merge
         type: string
   push:
     branches: [main]
@@ -19,13 +20,18 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   HABY_TEST_SOURCE_ROOT: ${{ github.workspace }}
+  HABY_TEST_CANDIDATE: ${{ inputs.candidate || github.sha }}
+  HABY_TEST_PURPOSE: ${{ inputs.purpose || 'merge' }}
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 165
     outputs:
       full: ${{ steps.routing.outputs.full }}
       # Legacy alias only: ordinary expensive routing is NOT activated here.
@@ -39,11 +45,24 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Admit explicit execution purpose and exact source
+        env:
+          PURPOSE: ${{ inputs.purpose || 'merge' }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          node --input-type=module -e "
+          import { execFileSync } from 'node:child_process';
+          if (!['merge','nightly','block','release'].includes(process.env.PURPOSE)) throw Error('Unknown execution purpose.');
+          if (process.env.CANDIDATE && (!/^[0-9a-f]{40}$/.test(process.env.CANDIDATE) || execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim() !== process.env.CANDIDATE)) throw Error('Exact candidate checkout required.');"
+
       - name: Verify fail-closed CI routing and documentation controls
-        run: node --test ./scripts/test-ci-change-routing.mjs ./scripts/test-postgresql-relevance.mjs ./scripts/test-merge-qualification.mjs
+        run: node ./scripts/test-execution-control.mjs node --test ./scripts/test-ci-change-routing.mjs ./scripts/test-postgresql-relevance.mjs ./scripts/test-merge-qualification.mjs ./scripts/test-pr-qualification-policy.mjs
+
+      - name: Verify test execution/cancellation controls
+        run: node ./scripts/test-execution-control.mjs node --test ./scripts/test-test-execution-control.mjs
 
       - name: Verify installed final control isolation and fail-closed reduction
-        run: node --test ./scripts/test-final-qualification.mjs
+        run: node ./scripts/test-execution-control.mjs node --test ./scripts/test-final-qualification.mjs
 
       - name: Verify exact PostgreSQL union accounting without runtime
         shell: pwsh
@@ -78,7 +97,7 @@ jobs:
 
       - name: Test
         if: steps.routing.outputs.full == 'true'
-        run: dotnet test ./HamstixHaby.slnx --no-build --artifacts-path ./.artifacts --logger trx --results-directory ./.artifacts/fast/private
+        run: node ./scripts/test-execution-control.mjs dotnet test ./HamstixHaby.slnx --no-build --artifacts-path ./.artifacts --logger trx --results-directory ./.artifacts/fast/private
 
       - name: Verify fast case and parameter gate inventory
         if: always() && steps.routing.outputs.full == 'true'
@@ -100,6 +119,11 @@ jobs:
             .artifacts/fast/safe/results.trx
           if-no-files-found: error
           retention-days: 14
+
+      - name: Verify shared elapsed execution deadline
+        if: steps.routing.outputs.full == 'true'
+        shell: pwsh
+        run: ./scripts/test-execution-deadline.ps1
 
       - name: Verify PostgreSQL timing artifact safety and failure propagation
         if: steps.routing.outputs.full == 'true'
@@ -157,12 +181,22 @@ jobs:
         if: steps.routing.outputs.full == 'true'
         run: git diff --check --exit-code
 
+      - name: Publish bounded test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-control-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   # Fixed names exist even when job conditions skip before matrix expansion.
   native-aot-windows:
     needs: validate
     if: needs.validate.outputs.runtime == 'true'
     name: Native AOT (win-x64)
     runs-on: windows-latest
+    timeout-minutes: 165
     env:
       HABY_NATIVE_RID: win-x64
       HABY_NATIVE_EXECUTABLE: habyctl.exe
@@ -229,9 +263,9 @@ jobs:
       - name: Execute published help and version
         run: |
           $cli = (Resolve-Path ./.artifacts/aot/${{ env.HABY_NATIVE_RID }}/${{ env.HABY_NATIVE_EXECUTABLE }}).Path
-          & $cli --help
+          node ./scripts/test-execution-control.mjs $cli --help
           if ($LASTEXITCODE -ne 0) { throw "Native AOT help failed: $LASTEXITCODE" }
-          & $cli --version
+          node ./scripts/test-execution-control.mjs $cli --version
           if ($LASTEXITCODE -ne 0) { throw "Native AOT version failed: $LASTEXITCODE" }
       - name: Test published binary against disposable loopback hosts
         run: |
@@ -243,7 +277,7 @@ jobs:
             $composition = if ($IsWindows) { 'Haby.Cli.Composition.exe' } else { 'Haby.Cli.Composition' }
             $env:HABY_AOT_COMPOSITION_PATH = (Resolve-Path ./.artifacts/cli-composition/${{ env.HABY_NATIVE_RID }}/$composition).Path
           }
-          dotnet test ./tests/Haby.Cli.Tests/Haby.Cli.Tests.csproj -c Release --filter FullyQualifiedName~CliLoopbackTests -p:TreatWarningsAsErrors=true --logger trx --results-directory ./.artifacts/native-results/${{ env.HABY_NATIVE_RID }}/private
+          node ./scripts/test-execution-control.mjs dotnet test ./tests/Haby.Cli.Tests/Haby.Cli.Tests.csproj -c Release --filter FullyQualifiedName~CliLoopbackTests -p:TreatWarningsAsErrors=true --logger trx --results-directory ./.artifacts/native-results/${{ env.HABY_NATIVE_RID }}/private
           if ($LASTEXITCODE -ne 0) { throw "Native AOT loopback tests failed: $LASTEXITCODE" }
       - name: Verify published-native case and parameter gate inventory
         if: always()
@@ -273,11 +307,21 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Publish bounded test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-control-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   native-aot-linux:
     needs: validate
     if: needs.validate.outputs.runtime == 'true'
     name: Native AOT (linux-x64)
     runs-on: ubuntu-latest
+    timeout-minutes: 165
     env:
       HABY_NATIVE_RID: linux-x64
       HABY_NATIVE_EXECUTABLE: habyctl
@@ -287,6 +331,7 @@ jobs:
   dependency-review:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 165
     permissions:
       contents: read
     steps:
@@ -301,10 +346,20 @@ jobs:
           fail-on-severity: moderate
           deny-licenses: GPL-2.0, GPL-3.0, AGPL-1.0, AGPL-3.0
 
+      - name: Publish bounded test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-control-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   postgresql-integration:
     needs: validate
-    if: needs.validate.outputs.runtime == 'true' && (github.event_name != 'push' || inputs.candidate != '')
+    if: needs.validate.outputs.runtime == 'true' && github.event_name != 'pull_request' && inputs.candidate != '' && (inputs.purpose == 'nightly' || inputs.purpose == 'release' || inputs.purpose == 'block')
     runs-on: ubuntu-latest
+    timeout-minutes: 165
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -328,22 +383,8 @@ jobs:
           HABY_AOT_CLI_REQUIRED: '1'
           HABY_IMPORT_REHEARSAL_ISOLATED_PROFILE: '1'
           HABY_AOT_CLI_PATH: ${{ github.workspace }}/.artifacts/aot/linux-x64/habyctl
-          TRUSTED_SELECTION: ${{ inputs.postgresql-selection }}
-          CANDIDATE: ${{ inputs.candidate }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          $selectionPath = Join-Path $PWD '.artifacts/postgresql-selection.json'
-          if ($env:TRUSTED_SELECTION) {
-            [IO.File]::WriteAllText($selectionPath, $env:TRUSTED_SELECTION)
-          } elseif (-not $env:CANDIDATE -and $env:PR_BASE) {
-            node ./scripts/postgresql-relevance.mjs $PWD $env:PR_BASE (git rev-parse HEAD) $selectionPath
-            if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL selection unavailable.' }
-          }
-          if ((Test-Path $selectionPath) -and (Get-Content $selectionPath -Raw | ConvertFrom-Json).scope -ceq 'targeted') {
-            ./scripts/test-postgresql-measured.ps1 -Docker -SelectionPath $selectionPath -ResultsDirectory ./.artifacts/postgresql-measurement
-          } else {
-            ./scripts/test-postgresql-measured.ps1 -Docker -Suite full -AnonymousReflectionPrecheck -ResultsDirectory ./.artifacts/postgresql-measurement
-          }
+          ./scripts/test-postgresql-measured.ps1 -Docker -Suite full -AnonymousReflectionPrecheck -ResultsDirectory ./.artifacts/postgresql-measurement
       - name: Publish external composition executable bytes
         if: success()
         uses: actions/upload-artifact@v4
@@ -358,6 +399,8 @@ jobs:
         with:
           name: postgresql-timing-${{ inputs.candidate || github.sha }}-${{ github.run_attempt }}
           path: |
+            .artifacts/postgresql-measurement/safe/execution-deadline.json
+            .artifacts/postgresql-measurement/safe/anonymous-reflection-precheck/execution-deadline.json
             .artifacts/postgresql-measurement/safe/measurement.json
             .artifacts/postgresql-measurement/safe/preflight.json
             .artifacts/postgresql-measurement/safe/resources.json
@@ -391,4 +434,12 @@ jobs:
             .artifacts/postgresql-measurement/safe/infrastructure-qualification/resources.json
             .artifacts/postgresql-measurement/safe/infrastructure-qualification/setup.csv
           if-no-files-found: error
+          retention-days: 14
+      - name: Publish bounded test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-control-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
           retention-days: 14

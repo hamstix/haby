@@ -1,4 +1,5 @@
 name: Nightly PostgreSQL regression
+run-name: Haby tests ${{ github.sha }} nightly
 
 on:
   schedule:
@@ -54,8 +55,10 @@ jobs:
     uses: ./.github/workflows/build.yml
     permissions:
       contents: read
+      actions: read
     with:
       candidate: ${{ needs.capture.outputs.source }}
+      purpose: nightly
   report:
     needs: [capture, regression]
     if: always() && needs.capture.result == 'success'
