@@ -112,7 +112,7 @@ jobs:
           $updates = @($lines | Where-Object { $_ -cmatch '^PASS configured-U[0-9]{2}-[a-zA-Z0-9-]+$' } | ForEach-Object { $_.Substring(16,3) })
           $expectedConfigured = @(1..6 | ForEach-Object { 'C{0:d2}' -f $_ }) + @('C13','C07','C12') + @(8..11 | ForEach-Object { 'C{0:d2}' -f $_ })
           if (($ids -join ',') -cne ($expectedConfigured -join ',') -or
-              ($readiness -join ',') -cne (@('R01','R04','R06','R05','R02','R03','R07') -join ',') -or
+              ($readiness -join ',') -cne (@('R01','R04','R06','R05','R02','R03','R07','R08') -join ',') -or
               ($completion -join ',') -cne (@('A01','A02','A03') -join ',') -or
               ($batch -join ',') -cne (@('B01','B02','B03','B04') -join ',') -or
               ($updates -join ',') -cne ((1..12 | ForEach-Object { 'U{0:d2}' -f $_ }) -join ',') -or
