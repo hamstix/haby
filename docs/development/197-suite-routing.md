@@ -1,11 +1,12 @@
 # Functional suites and infrastructure qualification
 
 > Current policy: [ADR-061](../adr/0061-focused-development-and-final-qualification.md)
-> and [#297 selection/transition](297-nightly-postgresql.md) distinguish targeted
-> merge qualification, nightly full PostgreSQL and full release/install Final.
-> Earlier every-change/full-merge descriptions below are historical inventory
-> and remain effective only until the reviewed #297 implementation is installed.
-> The implementation candidate itself receives the old full qualification.
+> and [#337 routing/transition](postgresql-block-qualification.md) remove the
+> PostgreSQL integration job from every individual-PR and installed Merge route,
+> including smoke/targeted and unknown fallback. All non-PostgreSQL gates remain.
+> Full nightly, declared-large-block and exact release/install Final retain all
+> PostgreSQL cases. Earlier every-change/smoke/full-merge descriptions below are
+> historical inventory, superseded when #337 is installed.
 
 Issue #237 declares 1759 fast, 1148 PostgreSQL total, 104 native cases per platform
 and 24 configured-consumer assertions. Its additions are 17 fast, 27 functional,
@@ -165,7 +166,7 @@ allowlist entries.
 
 ## Heavy Host group bound
 
-`HABY_TEST_POSTGRESQL_SERVERS` remains 2–8, default 4. The additional
+`HABY_TEST_POSTGRESQL_SERVERS` remains 2вЂ“8, default 4. The additional
 `HABY_TEST_HOST_GROUPS` is 1 through **server limit minus one**, default
 `min(2, server limit minus one)`. Invalid values fail preflight; no fixture waits
 for a permit. Configuration, Generation, Operator Host and checkpoint classes use
@@ -272,8 +273,8 @@ functional obligations. Infrastructure changes therefore always trigger the
 qualification destination without a duplicate PR job.
 
 The additional **Infrastructure qualification** workflow runs on Monday at
-07:23 Moscow time (04:23 UTC), or through **Actions → Infrastructure qualification
-→ Run workflow**. Maintainers own failures and any explicit cleanup. It selects
+07:23 Moscow time (04:23 UTC), or through **Actions в†’ Infrastructure qualification
+в†’ Run workflow**. Maintainers own failures and any explicit cleanup. It selects
 only qualification and reports partial-scope completion; it is not a replacement
 for Build. The scheduled/manual workflow becomes available on main after merge;
 the required full job supplies this PR's actual qualification execution evidence.

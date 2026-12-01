@@ -63,8 +63,10 @@ public sealed class ProviderConnectionStatusTests
         var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await observing.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.True(cancellation.IsCancellationRequested);
         Assert.Equal(cancellation.Token, canceled.CancellationToken);
-        fixture.Probe.Run = (_, _) => throw new InvalidDataException("password=private");
-        result = await fixture.Service.ObserveAsync("staging", "selected", default);
+        // Redaction uses the normal probe budget independently of the timeout scenario.
+        var redaction = new Fixture();
+        redaction.Probe.Run = (_, _) => throw new InvalidDataException("password=private");
+        result = await redaction.Service.ObserveAsync("staging", "selected", default);
         Assert.Equal(ProviderConnectionOutcome.ConfigurationUnavailable, result.Items[0].Result.Outcome);
         Assert.DoesNotContain("private", result.Items[0].Result.ToString());
         var capacity = new Fixture();

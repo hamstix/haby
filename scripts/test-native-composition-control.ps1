@@ -24,6 +24,14 @@ function Invoke-Block([string]$Body, [string]$Rid) {
     $body = $body.Replace('$IsWindows', $(if ($Rid -ceq 'win-x64') { '$true' } else { '$false' }))
     & ([scriptblock]::Create($body))
 }
+# The inline workflow now calls the separately tested owned-process wrapper.
+# Keep this fixture focused on its fake dotnet/native composition boundary.
+function node {
+    if ($args.Count -lt 3 -or $args[0] -cne './scripts/test-execution-control.mjs' -or
+        $args[1] -cne 'dotnet' -or $args[2] -cne 'test') { throw 'Unexpected execution-control command.' }
+    $forward = @($args | Select-Object -Skip 2)
+    & dotnet @forward
+}
 function global:git { '1111111111111111111111111111111111111111' }
 function global:dotnet {
     if ($args[0] -ceq '--version') { '10.0.404'; return }

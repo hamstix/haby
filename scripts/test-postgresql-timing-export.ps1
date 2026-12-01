@@ -64,7 +64,14 @@ function global:dotnet {
         }
     } else { $global:LASTEXITCODE = 0 }
 }
-& $env:HABY_TIMING_TEST_RUNNER -ResultsDirectory $env:HABY_TIMING_TEST_DESTINATION
+$testInvoker = {
+    param($File, [string[]]$Arguments, $StandardOutputPath, $StandardErrorPath, $Deadline)
+    & dotnet @Arguments *> $StandardOutputPath
+    $code = $global:LASTEXITCODE
+    [pscustomobject]@{ ExitCode = $code; Outcome = $(if ($code -eq 0) { 'passed' } else { 'failed' }); ElapsedMilliseconds = 1L
+        GracefulRequested = $false; ForcedTermination = $false; TerminationConfirmed = $true; Cleanup = 'not-applicable' }
+}
+& $env:HABY_TIMING_TEST_RUNNER -ResultsDirectory $env:HABY_TIMING_TEST_DESTINATION -TestProcessInvoker $testInvoker
 exit $LASTEXITCODE
 '@ | Set-Content $child
     $env:HABY_TIMING_TEST_RUNNER = Join-Path $PSScriptRoot 'test-postgresql-measured.ps1'

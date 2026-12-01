@@ -8,7 +8,7 @@ import {qualificationFixture} from './qualification-test-fixture.mjs';
 import {validateEvidence,validatePostgreSqlEvidence} from './final-qualification.mjs';
 import {publish,prepare} from './merge-qualification.mjs';
 const sha=c=>c.repeat(40);
-const identity={repository:'example/project',control:sha('b'),pr:17,head:sha('a'),base:sha('b'),merge:sha('c'),tree:sha('d'),purpose:'merge',scope:'full',classification:{before:sha('b'),after:sha('c'),tree:sha('d'),route:'full',changedEntries:1,documentation:'passed'}};
+const identity={repository:'example/project',control:sha('b'),pr:17,head:sha('a'),base:sha('b'),merge:sha('c'),tree:sha('d'),purpose:'merge',postgresql:'not-run-by-policy',scope:'full',classification:{before:sha('b'),after:sha('c'),tree:sha('d'),route:'full',changedEntries:1,documentation:'passed'}};
 function focused() {
  const f=qualificationFixture(identity); const content=f.artifacts.get(f.names.postgresql);
  const rows=f.plan.entries.filter(row=>row.gate==='postgresql-integration' && row.suite==='functional');
@@ -17,7 +17,7 @@ function focused() {
  f.put('postgresql','counts.json',{total:1,passed:1,failed:0,skipped:0});
  return {...f,selection:{scope:'targeted',cases:rows}};
 }
-test('targeted PostgreSQL can satisfy merge validator but never default full release validator',()=>{
+test('optional targeted diagnostic validation never supplies default full release credit',()=>{
  const f=focused();assert.equal(validateEvidence(identity,f.plan,f.artifacts,1,f.selection)[3].status,'targeted-complete');
  assert.throws(()=>validateEvidence(identity,f.plan,f.artifacts,1));
  assert.throws(()=>validatePostgreSqlEvidence(identity,f.plan,f.artifacts,1));
@@ -35,7 +35,7 @@ test('nightly both suites full validator rejects missing qualification and no su
 test('merge publication checks separate context, artifact invocation and current candidate',async()=>{
  const root=mkdtempSync(join(tmpdir(),'haby-merge-'));
  try {
-  const path=join(root,'summary.json');writeFileSync(path,JSON.stringify({...identity,qualification:'merge-only-not-release',outcome:'verified',runId:42,attempt:1}));
+  const path=join(root,'summary.json');writeFileSync(path,JSON.stringify({...identity,qualification:'merge-only-not-release',postgresqlScope:'not-run-by-policy',scope:'merge-non-postgresql',outcome:'verified',runId:42,attempt:1}));
   let actual;
   const api={rest:{actions:{getArtifact:async()=>({data:{id:7,name:'merge-control-42-1',workflow_run:{id:42},expired:false,size_in_bytes:100}})},
    pulls:{get:async()=>({data:{state:'open',number:17,head:{sha:identity.head},base:{ref:'main',repo:{full_name:identity.repository}},merge_commit_sha:identity.merge}})},
@@ -62,5 +62,5 @@ test('nightly cancellation, missing/unknown invocation and malformed identity ca
  const workflow=readFileSync(new URL('../.github/workflows/infrastructure-qualification.yml',import.meta.url),'utf8');
  assert(workflow.includes('nightly_full_rehearsal'));assert(workflow.includes('uses: ./.github/workflows/nightly-postgresql.yml'));
  const build=readFileSync(new URL('../.github/workflows/build.yml',import.meta.url),'utf8');
- assert(build.includes("github.event_name != 'push' || inputs.candidate != ''"));
+ assert(build.includes("github.event_name != 'pull_request'"));
 });

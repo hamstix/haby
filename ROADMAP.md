@@ -310,6 +310,13 @@ capabilities, not prerequisites for this milestone.
 - [ ] Deliver [#334](https://github.com/hamstix/haby/issues/334): public durable credentialless Import through an explicit capability-validated variant; preserve protected credential-bearing import and exact replay, without dummy password/owner.
 - [ ] Then deliver [#335](https://github.com/hamstix/haby/issues/335): complete mode-aware shared delivery for confirmed Import/Provision producers, including materialization provenance, current revocation, static/runtime authorization, exact pins and typed builder qualification. Follow the [two code/review cards](docs/development/credentialless-import-shared-delivery.md); no new production Provider or mutation/lifecycle powers. These separate tasks do not reprioritize or silently expand #319, #325 or adoption.
 
+### Accepted PostgreSQL qualification policy (2026-12-01)
+
+- [x] Accept the latest [ADR-061 amendment](docs/adr/0061-focused-development-and-final-qualification.md): NO PostgreSQL integration in individual-PR CI or merge qualification, including targeted/smoke and sensitive/unknown full fallback. Other non-PG checks remain unchanged; local focused PostgreSQL is optional diagnostic work.
+- [ ] Under the 2026-12-01 priority override, immediately implement [issue #337](https://github.com/hamstix/haby/issues/337): the [policy change and independent review card](docs/development/postgresql-block-qualification.md) across ordinary/reusable workflows and installed merge controls. Earlier targeted/smoke/fallback descriptions below describe the previous implementation, not the new target. Do not bypass protection or relabel skipped tests as passed.
+- [ ] Preserve full PostgreSQL nightly, at completion of agreed LARGE blocks (for example #328-331 together), and before release/installation. Keep the 120-minute test limit and same-candidate failed-peer cancellation. No per-issue full-regression requirement disguised as a block boundary.
+- [ ] After the coordinator reports implementation complete, the architect verifies actual merged routing/control code AND representative ordinary PR/installed merge execution, plus retained full nightly/block/release routes. A documentation-only report does not complete this item.
+
 ### Accepted P3 execution order
 
 The earlier #252 -> #253 -> operational UPDATE -> CLI ordering is historical.
@@ -471,7 +478,7 @@ not implement shell completion or publish a NuGet SDK.
 Dynamic managed DLL loading, runtime provider protocols and WebAssembly execution
 are not introduced.
 
-## Accepted validation policy - 2026-11-24
+## Historical validation policy - 2026-11-24 (superseded by #337)
 
 [ADR-061](docs/adr/0061-focused-development-and-final-qualification.md) now separates
 merge readiness from release readiness. This amendment supersedes earlier roadmap
@@ -491,11 +498,12 @@ the safe mechanical gate transition is deployed.
   the [nightly/merge guide](docs/development/297-nightly-postgresql.md).
   Frozen #263 remains historical context, not an execution dependency.
 
-The Merge/Final/nightly controls are deployed. Merge uses deterministic relevant
+The #297 Merge/Final/nightly controls were deployed. Its historical Merge used deterministic relevant
 real PostgreSQL coverage plus the fixed smoke set, full shared/sensitive/unknown
 fallback and both Native AOT targets; release/install Final remains full exact-candidate
 qualification. A development merge or ancestor nightly is not installation credit.
-No bypass, retroactive approval or remote protection change is authorized. The
+The December 1 policy above supersedes this per-PR PostgreSQL requirement after
+#337 installation. No bypass, retroactive approval or remote protection change is authorized. The
 completed #296 pre-Commit import correction and #297 do not introduce a new
 infrastructure prerequisite for functional P3 work.
 

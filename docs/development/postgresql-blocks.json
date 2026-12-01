@@ -1,0 +1,6 @@
+{
+  "workload-adoption-328-331": {
+    "issues": [328, 329, 330, 331],
+    "boundary": "Complete the four accepted workload-adoption slices together before #320. Individual PRs and repair commits are not block boundaries."
+  }
+}

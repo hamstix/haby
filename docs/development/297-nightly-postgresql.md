@@ -1,4 +1,68 @@
-# Nightly PostgreSQL and exact merge selection (#297)
+# PostgreSQL scheduling and exact qualification (#297 / #337)
+
+## Current December 1 policy and #337 transition
+
+[#337](https://github.com/hamstix/haby/issues/337) supersedes #297's per-PR
+PostgreSQL requirement. Individual-PR Build and installed Merge never execute or
+require the PostgreSQL integration job, including smoke/targeted or shared, mixed,
+sensitive and unknown-change full fallback. The Build caller declares `purpose`:
+`merge` (default), `nightly`, `block` or `release`. Only the latter three, with an
+immutable candidate and outside pull_request, admit the full PostgreSQL job.
+There is no selection input on hosted Build/Merge; local selectors remain optional
+diagnostic tools. Invalid candidate/classification still fails admission.
+
+Merge keeps fast/native/API/workload job identities and complete non-PostgreSQL
+artifact inventories. Its report says `merge-non-postgresql`,
+`postgresqlScope: not-run-by-policy`, `merge-only-not-release`; it never marks
+unexecuted PostgreSQL as passed. The PostgreSQL-owned composition artifact remains
+required by full routes only. Final defaults to full validation; it cannot accept
+Merge's seven non-PostgreSQL inventories as full release evidence.
+
+Nightly uses captured immutable main and the existing full measured harness.
+`block-postgresql.yml` provides the full end-of-block route on exact installed
+main plus expected SHA. The versioned [block declaration](postgresql-blocks.json)
+declares #328-331 together, before implementation; it is not one campaign per PR.
+The declaration must precede the completion candidate. Both routes verify complete
+functional/infrastructure case accounting, original failures and cleanup against
+the exact source/tree. Missing, canceled, zero, incomplete or stale results fail.
+Full Final remains mandatory before release/installation. No new live campaign
+is needed merely to prove no PostgreSQL runs in an individual PR.
+
+Actual PostgreSQL test execution shares one monotonic 7200-second deadline across
+named precheck and both suites, beginning immediately before the first test process.
+Fast/native test processes share a per-job monotonic journal; existing Kubernetes
+180/240-second harness and 15-minute job limits remain tighter. New Build and
+infrastructure jobs have a finite 165-minute outer preparation/test/report bound.
+Preparation before the first test is excluded; suite intervals never reset the
+execution deadline. Expiry is `SuspectedHang`/exit 124, not a cause or pass.
+
+The read-only cooperative controller checks exact repository, candidate and
+allowlisted workflow/job identity. Only terminal `failure`/`timed_out` mandatory
+peers with overlapping runs trigger cancellation. Nightly and unrelated candidates,
+reporting/cleanup jobs and optional focused contours are excluded. It writes bounded
+identity/status evidence before stopping only its owned test child once, records
+`cancelled-peer`/exit 130, and leaves enclosing cleanup/export/upload steps alive.
+Restart reads live state before using a terminal journal; an uncertain prior kill
+never targets a new process. Build and Kubernetes PR jobs use the same synthetic
+merge SHA for checkout, run title and peer identity. PostgreSQL default children
+receive explicit `HABY_TEST_PEER_CONTROL=required`; the hosted helper selects one
+Node executable and preserves the caller working directory. Manual full
+infrastructure qualification participates with read-only Actions permission;
+focused diagnostics and scheduled infrastructure remain independent like nightly. No Actions cancel-run write or repository settings
+mutation is used. Missing/failed monitoring is a closed outcome, never green.
+
+Current public main branch rules expose only creation/deletion requirements;
+no check-context settings transition is proposed. All existing non-PostgreSQL
+context names remain. Until this reviewed implementation is installed, existing
+trusted controls remain authoritative; no bypass or retry of #333 is authorized.
+The [persistent architect follow-up](postgresql-block-qualification.md#coordinator-completion-and-architect-follow-up)
+requires actual merged-code and executed PR/Merge evidence after completion.
+
+## Historical #297 implementation
+
+The following records the November 24 implementation and local diagnostic
+selectors. Its per-PR smoke/targeted/fallback requirements are superseded by #337
+at installation; case identities and historical evidence are retained.
 
 This implementation separates targeted merge evidence from full release/install
 qualification under [ADR-061](../adr/0061-focused-development-and-final-qualification.md).

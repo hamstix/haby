@@ -422,7 +422,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
         'runtime-mount-drift','runtime-mount-collision','runtime-token-injection','ports-shape','port-shape','port-identity',
         'port-drift','probe-drift','removed-resource-present','removed-port-present','removed-probe-present',
         'removed-node-selector-present','removed-pull-secret-present','operation-marker','unknown')
-    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false
+    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k28Snapshot=$false
     foreach($line in (($Output+"`n"+$ErrorOutput) -split "`r?`n")){
         if($line -cin $passes){$records.Add($line)}
         elseif($line.StartsWith('Q243 ',[StringComparison]::Ordinal)){
@@ -524,6 +524,14 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 }
                 if(!$shape){return $invalid}
                 if($state -cin @('failure','Failed')){$hasFailure=$true}
+                $records.Add('Diagnostic workload: '+$line.Substring(5))
+            }elseif($parts[2] -ceq 'k28'){
+                if($Mode -cne 'kernel' -or $parts.Count -ne 15 -or $k28Snapshot -or
+                    $parts[3] -cnotin $outcomes -or $parts[4] -cnotin $codes -or
+                    $parts[5] -cnotin $outcomes -or $parts[6] -cnotin $codes -or
+                    $parts[13] -cnotin @('true','false') -or $parts[14] -cnotin @('true','false')){return $invalid}
+                foreach($index in 7..12){if($parts[$index] -cnotmatch '^([0-3]|u)$'){return $invalid}}
+                $k28Snapshot=$true
                 $records.Add('Diagnostic workload: '+$line.Substring(5))
             }elseif($parts[2] -cin @('k14','k24')){
                 $replacementPhases=if($parts[2] -ceq 'k14'){@('initial-create','uid-delete','absence-poll','replacement-create','old-uid-observe','assertion')}else{@('uid-delete','absence-poll','replacement-create')}

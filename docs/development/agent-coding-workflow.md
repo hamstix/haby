@@ -102,12 +102,12 @@ explicitly changes its role and the current branch owner hands off ownership.
 
 Each coding slice has these artifacts:
 
-1. **Slice issue or task card** — scope and acceptance contract.
-2. **Topic branch** — one short-lived branch created from current `main`.
-3. **Implementation handoff** — summary of changes, tests and limitations.
-4. **Draft pull request** — the visible review boundary.
-5. **Independent review report** — findings tied to files, tests or contracts.
-6. **Merged pull request** — squash-merged permanent result.
+1. **Slice issue or task card** вЂ” scope and acceptance contract.
+2. **Topic branch** вЂ” one short-lived branch created from current `main`.
+3. **Implementation handoff** вЂ” summary of changes, tests and limitations.
+4. **Draft pull request** вЂ” the visible review boundary.
+5. **Independent review report** вЂ” findings tied to files, tests or contracts.
+6. **Merged pull request** вЂ” squash-merged permanent result.
 
 A GitHub issue is recommended for every implementation slice. A small
 documentation-only correction may use a task card in the coordinating session,
@@ -387,13 +387,13 @@ without correctness or maintainability impact should not block the slice.
 
 ### Finding severity
 
-- **P0** — security, data loss, secret disclosure or destructive correctness
+- **P0** вЂ” security, data loss, secret disclosure or destructive correctness
   failure; merge is forbidden.
-- **P1** — accepted contract violation, broken invariant or missing essential
+- **P1** вЂ” accepted contract violation, broken invariant or missing essential
   test; merge is forbidden.
-- **P2** — maintainability or robustness issue that should normally be fixed in
+- **P2** вЂ” maintainability or robustness issue that should normally be fixed in
   the current PR.
-- **P3** — optional improvement or future follow-up; does not block merge when
+- **P3** вЂ” optional improvement or future follow-up; does not block merge when
   explicitly recorded.
 
 ### Exit criteria
@@ -752,11 +752,15 @@ state that explicitly and list any residual risks separately.
 
 ## PostgreSQL qualification scheduling
 
-Follow [#297 selection/transition](297-nightly-postgresql.md). Exact independent
-review and architect merge approval remain separate. After installation, use the
-trusted Merge qualification outcome for relevant real PostgreSQL plus fixed smoke
-and current applicable contours; broad shared/sensitive changes remain full.
-Full nightly is pinned main regression, not a prerequisite to every intervening
-merge. Full Final is exact release/install readiness. Before #297 installation,
-its implementation candidate retains previous full requirements. Coordinator
-artifacts are acquired once and shared with the independent reviewer.
+Follow the [#337 implementation/verification card](postgresql-block-qualification.md)
+and [route guide](297-nightly-postgresql.md). Individual PR and installed Merge
+qualification never execute or require the PostgreSQL integration job: no smoke,
+targeted or shared/sensitive/unknown full fallback. All other non-PostgreSQL gates,
+exact independent review and architect approval remain separate and effective.
+Full nightly runs on captured main; full declared-large-block and exact Final
+retain all PostgreSQL cases. Local focused PostgreSQL is optional diagnosis.
+Until deployment, existing trusted controls remain authoritative. Preserve failures;
+no bypass, settings mutation or unchanged retry. Acquire coordinator artifacts once
+and share them with the reviewer. After merge, the architect must independently
+verify ordinary PR/installed Merge absence and retained full routes on actual
+merged SHA; documentation or author claims never complete that persistent follow-up.
