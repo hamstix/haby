@@ -62,7 +62,7 @@ internal static class ConfiguredCorrectiveCases
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.InitialPlanCommit);
         var databaseName = "haby319_" + Guid.NewGuid().ToString("N");
-        var envelope = template.DeepClone();
+        var envelope = ConfiguredSurgeFixture.CopyForOverlappingRollout(template);
         envelope["manifest"]!["metadata"]!["id"] = "corrective-" + Guid.NewGuid().ToString("N")[..12];
         envelope["applicationVersion"] = "configured-initial-bad-image";
         envelope["manifest"]!["spec"]!["resources"] = new JsonObject

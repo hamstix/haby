@@ -350,7 +350,7 @@ internal static class ConfiguredDeploymentCases
                     Check((await completed.ApplicationDeployments.AsNoTracking().SingleAsync(token)).AppliedGeneration == source.Generation &&
                         proof.FreshReady.Members.Length == 1 && proof.Publications.Length == 2, "A01-native-wait-exact-retirement-proof-and-Applied");
                 }
-                var disabledEnvelope = configuredEnvelope.DeepClone();
+                var disabledEnvelope = ConfiguredSurgeFixture.CopyForOverlappingRollout(configuredEnvelope);
                 var disabledProperties = disabledEnvelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
                 disabledProperties["ports"] = new System.Text.Json.Nodes.JsonObject();
                 disabledProperties["probes"] = new System.Text.Json.Nodes.JsonObject();
