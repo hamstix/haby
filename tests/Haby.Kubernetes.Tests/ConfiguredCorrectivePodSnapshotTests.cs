@@ -107,6 +107,50 @@ public sealed class ConfiguredCorrectivePodSnapshotTests
     }
 
     [Theory]
+    [InlineData("cpu", "UnscheduledCpu")]
+    [InlineData("preemption", "UnscheduledCpu")]
+    [InlineData("ambiguous-suffix", "Unscheduled")]
+    [InlineData("memory", "UnscheduledMemory")]
+    [InlineData("both", "UnscheduledCpuMemory")]
+    [InlineData("other", "Unscheduled")]
+    [InlineData("mixed-unknown", "Unscheduled")]
+    [InlineData("unanchored", "Unscheduled")]
+    [InlineData("missing", "Unscheduled")]
+    [InlineData("duplicate", "Unscheduled")]
+    [InlineData("wrong-status", "Unscheduled")]
+    [InlineData("wrong-reason", "Unscheduled")]
+    [InlineData("oversized", "Unscheduled")]
+    [InlineData("assigned", "RunningUnready")]
+    public void Reports_only_closed_scheduling_indications_for_the_verified_replacement(string mode, string expected)
+    {
+        var (receipt, fingerprint, sets, pods) = Fixture();
+        var replacement = pods.Items[0];
+        replacement.Spec.NodeName = mode == "assigned" ? "protected-node" : null;
+        var condition = new V1PodCondition
+        {
+            Type = "PodScheduled",
+            Status = mode == "wrong-status" ? "True" : "False",
+            Reason = mode == "wrong-reason" ? "SchedulingGated" : "Unschedulable",
+            Message = mode switch
+            {
+                "preemption" => "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.",
+                "ambiguous-suffix" => "0/1 nodes are available: 1 Insufficient cpu. protected-suffix.",
+                "memory" => "0/1 nodes are available: 1 Insufficient memory.",
+                "both" => "0/1 nodes are available: 1 Insufficient cpu, 1 Insufficient memory.",
+                "other" => "0/1 nodes are available: 1 protected-constraint.",
+                "mixed-unknown" => "0/1 nodes are available: 1 Insufficient cpu, 1 protected-constraint.",
+                "unanchored" => "protected-text: 0/1 nodes are available: 1 Insufficient cpu.",
+                "oversized" => "0/1 nodes are available: 1 Insufficient cpu." + new string('x', 8192),
+                _ => "0/1 nodes are available: 1 Insufficient cpu."
+            }
+        };
+        if (mode != "missing") replacement.Status.Conditions.Add(condition);
+        if (mode == "duplicate") replacement.Status.Conditions.Add(condition);
+
+        Assert.Equal(expected + " true true", Classify(receipt, Image, fingerprint, sets, pods).Record);
+    }
+
+    [Theory]
     [InlineData("recreated")]
     [InlineData("dangling")]
     [InlineData("mixed")]

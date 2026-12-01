@@ -22,7 +22,7 @@ foreach($bad in @('Q243 configured corrective protected-secret Complete','Q243 c
 if((Read-QualificationWorkloadEvidence kernel "Q243 kernel entry start`nQ243 kernel corrective Setup Complete" '').Status -cne 'invalid'){throw 'Corrective evidence accepted in wrong contour.'}
 $success=@($phases | ForEach-Object {"Q243 configured corrective $_ Complete"})
 $worst=@($success)+@('Q243 configured corrective OidProof Rejected CopiedProof','Q243 configured corrective OidProof Failed')
-$worst+=@('Q243 configured corrective Submitted','Q243 configured corrective Wait false false false recipient-evidence-incomplete Unavailable observation-unavailable LastAdapter fff','Q243 configured corrective Failure RpcResourceExhausted PollDelay PodSnapshot RunningUnready true true')
+$worst+=@('Q243 configured corrective Submitted','Q243 configured corrective Wait false false false recipient-evidence-incomplete Unavailable observation-unavailable LastAdapter fff','Q243 configured corrective Failure RpcResourceExhausted PollDelay PodSnapshot UnscheduledCpuMemory true true')
 if($worst.Count -ne 14 -or 241+$worst.Count -gt 256){throw 'Corrective bounded suffix exceeds prior negative envelope.'}
 $prefix=("Q243 configured entry start`n"*242)
 if((Read-QualificationWorkloadEvidence configured ($prefix+($worst -join "`n")) '').Status -cne 'valid'){throw '256 record boundary changed.'}
@@ -55,12 +55,12 @@ if('Q243 configured corrective Failure LinkedCanceled PollDelay' -cnotin $cases[
     'Q243 configured corrective Wait unknown unknown unknown unknown unknown unknown LastAdapter 07c' -cnotin $cases['adapter'] -or
     'Q243 configured corrective Failure RpcOther WaitRpc' -cnotin $cases['rpcOther']){throw 'Closed failure site or latest member category lost.'}
 if('Q243 configured corrective Failure RpcUnavailable WaitRpc PodSnapshot RunningUnready true true' -cnotin $cases['podSnapshot']){throw 'Closed Pod snapshot replaced or not emitted.'}
-foreach($snapshot in @('Unknown unknown unknown','Absent false false','Unscheduled true false','Waiting false true',
+foreach($snapshot in @('Unknown unknown unknown','Absent false false','Unscheduled true false','UnscheduledCpu true false','UnscheduledMemory false false','UnscheduledCpuMemory true true','Waiting false true',
     'ImagePull true true','RunningUnready true true','Ready false false','Exited true false','Terminating false true')){
     $line="Q243 configured corrective Failure LinkedCanceled WaitRpc PodSnapshot $snapshot"
     if((Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`n"+$line) '').Status -cne 'valid'){throw 'Closed Pod snapshot rejected.'}
 }
-foreach($snapshot in @('protected-id true false','Unknown true true','Ready unknown false','Terminating false false','Exited false false protected-message')){
+foreach($snapshot in @('protected-id true false','UnscheduledProtected true false','unscheduledcpu true false','UnscheduledCpu true false protected-text','Unknown true true','Ready unknown false','Terminating false false','Exited false false protected-message')){
     $line="Q243 configured corrective Failure LinkedCanceled WaitRpc PodSnapshot $snapshot"
     if((Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`n"+$line) '').Status -cne 'invalid'){throw 'Open or contradictory Pod snapshot accepted.'}
 }

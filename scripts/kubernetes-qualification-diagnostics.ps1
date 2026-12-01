@@ -450,7 +450,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                         if($parts[5] -ceq 'Unknown' -or $parts[6] -cne 'PodSnapshot'){return $invalid}
                         if($parts[7] -ceq 'Unknown'){
                             if($parts[8] -cne 'unknown' -or $parts[9] -cne 'unknown'){return $invalid}
-                        }elseif($parts[7] -cnotin @('Absent','Unscheduled','Waiting','ImagePull','RunningUnready','Ready','Exited','Terminating') -or
+                        }elseif($parts[7] -cnotin @('Absent','Unscheduled','UnscheduledCpu','UnscheduledMemory','UnscheduledCpuMemory','Waiting','ImagePull','RunningUnready','Ready','Exited','Terminating') -or
                             $parts[8] -cnotin @('true','false') -or $parts[9] -cnotin @('true','false') -or
                             ($parts[7] -ceq 'Terminating' -and $parts[9] -cne 'true')){return $invalid}
                     }

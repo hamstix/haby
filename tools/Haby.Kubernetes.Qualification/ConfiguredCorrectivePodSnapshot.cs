@@ -12,7 +12,7 @@ internal static class ConfiguredCorrectivePodSnapshot
     private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan CleanupReserve = TimeSpan.FromSeconds(40);
 
-    internal enum Replacement { Unknown, Absent, Unscheduled, Waiting, ImagePull, RunningUnready, Ready, Exited, Terminating }
+    internal enum Replacement { Unknown, Absent, Unscheduled, UnscheduledCpu, UnscheduledMemory, UnscheduledCpuMemory, Waiting, ImagePull, RunningUnready, Ready, Exited, Terminating }
 
     internal readonly record struct Result(Replacement State, bool Old, bool Terminating)
     {
@@ -104,7 +104,7 @@ internal static class ConfiguredCorrectivePodSnapshot
     private static Replacement State(V1Pod pod, string container)
     {
         if (pod.Metadata.DeletionTimestamp is not null) return Replacement.Terminating;
-        if (string.IsNullOrEmpty(pod.Spec.NodeName)) return Replacement.Unscheduled;
+        if (string.IsNullOrEmpty(pod.Spec.NodeName)) return SchedulingIndication(pod.Status?.Conditions);
         var matches = pod.Status?.ContainerStatuses?.Where(x => x.Name == container).ToArray() ?? [];
         if (matches.Length != 1 || matches[0].State is not { } state) return Replacement.Unknown;
         if ((state.Waiting is not null ? 1 : 0) + (state.Running is not null ? 1 : 0) + (state.Terminated is not null ? 1 : 0) != 1)
@@ -115,6 +115,34 @@ internal static class ConfiguredCorrectivePodSnapshot
         var ready = pod.Status?.Conditions?.Where(x => x.Type == "Ready").ToArray() ?? [];
         if (ready.Length > 1 || (ready.Length == 1 && ready[0].Status is not ("True" or "False" or "Unknown"))) return Replacement.Unknown;
         return matches[0].Ready && ready is [{ Status: "True" }] ? Replacement.Ready : Replacement.RunningUnready;
+    }
+
+    private static Replacement SchedulingIndication(IList<V1PodCondition>? conditions)
+    {
+        if (conditions is not { Count: > 0 and <= Limit } ||
+            conditions.Where(x => x.Type == "PodScheduled").Take(2).ToArray() is not
+                [{ Status: "False", Reason: "Unschedulable", Message: { Length: > 0 and <= 256 } message }])
+            return Replacement.Unscheduled;
+
+        // Only recognize fixed messages from the single-node fixture. Unknown text is never emitted.
+        const string prefix = "0/1 nodes are available: ";
+        const string noVictims = " preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.";
+        const string notHelpful = " preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.";
+        if (!message.StartsWith(prefix, StringComparison.Ordinal)) return Replacement.Unscheduled;
+        var reason = message.AsSpan(prefix.Length);
+        if (reason.EndsWith(noVictims, StringComparison.Ordinal))
+            reason = reason[..^noVictims.Length];
+        else if (reason.EndsWith(notHelpful, StringComparison.Ordinal))
+            reason = reason[..^notHelpful.Length];
+
+        return reason switch
+        {
+            "1 Insufficient cpu." => Replacement.UnscheduledCpu,
+            "1 Insufficient memory." => Replacement.UnscheduledMemory,
+            "1 Insufficient cpu, 1 Insufficient memory." or "1 Insufficient memory, 1 Insufficient cpu." =>
+                Replacement.UnscheduledCpuMemory,
+            _ => Replacement.Unscheduled
+        };
     }
 
     internal static string? ExpectedRuntimeFingerprint(DeploymentIntent target)

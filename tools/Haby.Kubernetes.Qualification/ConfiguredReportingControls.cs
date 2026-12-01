@@ -124,7 +124,7 @@ internal static class ConfiguredReportingControls
         using (var corrective = new ConfiguredCorrectiveDiagnostics())
         { corrective.Enter(ConfiguredCorrectiveDiagnostics.Phase.OidProof); corrective.Reject(ConfiguredCorrectiveDiagnostics.Result.CopiedProof); }
         Console.WriteLine(ConfiguredCorrectiveWaitDiagnostics.FailureRecord(ConfiguredCorrectiveWaitDiagnostics.FailureKind.RpcResourceExhausted,
-            ConfiguredCorrectiveWaitDiagnostics.AwaitSite.PollDelay, new(ConfiguredCorrectivePodSnapshot.Replacement.RunningUnready, true, true)));
+            ConfiguredCorrectiveWaitDiagnostics.AwaitSite.PollDelay, new(ConfiguredCorrectivePodSnapshot.Replacement.UnscheduledCpuMemory, true, true)));
         var negative = new ConfiguredRetirementDiagnostics.Output();
         for (var i = 0; i < 256; i++)
         {
