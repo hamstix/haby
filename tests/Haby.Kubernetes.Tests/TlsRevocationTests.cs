@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Formats.Asn1;
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -23,10 +24,7 @@ public sealed class TlsRevocationTests(Xunit.Abstractions.ITestOutputHelper outp
         await using var crl = await LocalCrlEndpoint.Start();
         using var ca = TlsPolicyTests.Authority();
         using var leaf = TlsPolicyTests.Leaf(ca, distributionPoint: crl.Address.AbsoluteUri);
-        var builder = new CertificateRevocationListBuilder();
-        if (revoked) builder.AddEntry(leaf);
-        crl.Content = builder.Build(ca, 1, DateTimeOffset.UtcNow.AddMinutes(10), HashAlgorithmName.SHA256,
-            RSASignaturePadding.Pkcs1, DateTimeOffset.UtcNow.AddMinutes(-1));
+        crl.Content = BuildCrl(ca, leaf, revoked, DateTimeOffset.UtcNow);
         await using var endpoint = await LocalTlsEndpoint.Start(leaf);
         var handler = new KubernetesPreflightHandler(new(), new Secrets());
         var configuration = new KubernetesProviderConfiguration(endpoint.Address, ca.ExportCertificatePem(),
@@ -70,6 +68,39 @@ public sealed class TlsRevocationTests(Xunit.Abstractions.ITestOutputHelper outp
             $"TLS_REVOCATION Phase={phase}; ElapsedMilliseconds={elapsed.ElapsedMilliseconds}; Outcome={result.Outcome}; Diagnostic={result.ConnectionDiagnostic}; CallerCancelled={timeout.IsCancellationRequested}; " +
             $"CrlStarted={Volatile.Read(ref crl.Requests)}; CrlCompleted={Volatile.Read(ref crl.Completed)}; CrlHttpStatus={Volatile.Read(ref crl.ResponseStatus)}; CrlContentLength={Volatile.Read(ref crl.ResponseLength)}; " +
             $"CrlAvailable={Volatile.Read(ref crl.Available)}; TlsApplicationRequests={Volatile.Read(ref endpoint.Requests)}");
+    }
+
+    [Fact]
+    public void Revoked_fixture_DER_records_revocation_within_leaf_validity_before_CRL_issuance()
+    {
+        using var ca = TlsPolicyTests.Authority();
+        using var leaf = TlsPolicyTests.Leaf(ca);
+        var notBefore = new DateTimeOffset(leaf.NotBefore.ToUniversalTime());
+        var now = notBefore.AddMinutes(1);
+        var tbs = new AsnReader(BuildCrl(ca, leaf, revoked: true, now), AsnEncodingRules.DER).ReadSequence().ReadSequence();
+        _ = tbs.ReadInteger(); // version
+        _ = tbs.ReadEncodedValue(); // signature algorithm
+        _ = tbs.ReadEncodedValue(); // issuer
+        var issue = ReadTime(tbs);
+        var next = ReadTime(tbs);
+        var entry = tbs.ReadSequence().ReadSequence();
+        Assert.Equal(leaf.SerialNumberBytes.ToArray(), entry.ReadIntegerBytes().ToArray());
+        var revocation = ReadTime(entry);
+
+        Assert.InRange(revocation, notBefore, issue);
+        Assert.True(issue < now && now < next);
+        Assert.True(revocation < new DateTimeOffset(leaf.NotAfter.ToUniversalTime()));
+
+        static DateTimeOffset ReadTime(AsnReader value) => value.PeekTag().HasSameClassAndValue(Asn1Tag.UtcTime)
+            ? value.ReadUtcTime() : value.ReadGeneralizedTime();
+    }
+
+    private static byte[] BuildCrl(X509Certificate2 ca, X509Certificate2 leaf, bool revoked, DateTimeOffset now)
+    {
+        var builder = new CertificateRevocationListBuilder();
+        var thisUpdate = now.AddMinutes(-1);
+        if (revoked) builder.AddEntry(leaf, thisUpdate);
+        return builder.Build(ca, 1, now.AddMinutes(10), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1, thisUpdate);
     }
 
     private enum DiagnosticPhase { Online, Offline, NoCheck }
