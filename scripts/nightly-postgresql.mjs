@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { git } from './ci-change-routing.mjs';
 import { artifactNames, readArtifacts, validatePostgreSqlEvidence } from './final-qualification.mjs';
 export function nightly(root, directory, source, runId, attempt, result) {
-  const report = { source, tree:null, runId, attempt, ref:process.env.GITHUB_REF ?? null,event:process.env.GITHUB_EVENT_NAME ?? null,integrationMain:process.env.GITHUB_REF === 'refs/heads/main',qualification:'nightly-full-postgresql-not-release', outcome:'failure', primary:{code:'incomplete-nightly'}, cleanup:'not-established', gates:[] };
+  const report = { source, tree:null, runId, attempt, ref:process.env.GITHUB_REF ?? null,event:process.env.GITHUB_EVENT_NAME ?? null,integrationMain:process.env.GITHUB_REF === 'refs/heads/main',qualification:process.env.HABY_FULL_PURPOSE === 'block' ? 'block-full-postgresql-not-release' : 'nightly-full-postgresql-not-release',block:process.env.HABY_FULL_PURPOSE === 'block' ? process.env.HABY_FULL_BLOCK : null, outcome:'failure', primary:{code:'incomplete-nightly'}, cleanup:'not-established', gates:[] };
   try {
     if (!/^[0-9a-f]{40}$/.test(source) || !Number.isSafeInteger(runId) || runId < 1 || !Number.isSafeInteger(attempt) || attempt < 1 || result !== 'success') throw new Error('Incomplete invocation.');
     report.tree = git(root, 'rev-parse', `${source}^{tree}`).trim();

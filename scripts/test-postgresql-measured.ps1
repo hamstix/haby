@@ -1,8 +1,10 @@
 param([Parameter(Mandatory)][string]$ResultsDirectory, [switch]$Docker, [AllowEmptyString()][string]$Suite = 'full', [switch]$AnonymousReflectionPrecheck,
-    [string]$TestCase = '', [string]$TestGroup = '', [string]$SelectionPath = '')
+    [string]$TestCase = '', [string]$TestGroup = '', [string]$SelectionPath = '', [ValidateRange(1,7200)][int]$ExecutionLimitSeconds = 7200,
+    [scriptblock]$TestProcessInvoker)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $root = Split-Path $PSScriptRoot -Parent
+. "$PSScriptRoot/invoke-test-with-deadline.ps1"
 . "$PSScriptRoot/test-suite-plan.ps1"
 $selectedSuites = @(Get-HabyPostgreSqlSuites $Suite)
 $focused = Test-HabyFocusedPostgreSqlArguments $TestCase $TestGroup $SelectionPath
@@ -37,7 +39,7 @@ $oldDockerHost = $env:DOCKER_HOST
 $oldSourceRoot = $env:HABY_TEST_SOURCE_ROOT
 $oldCompositionSample = $env:HABY_COMPOSITION_SAMPLE_PATH
 $compositionHash = $null
-$suiteExecution = $null
+$suiteExecution = $null; $executionTimeout = $null
 $rawTrxPaths = @((Join-Path $private 'full.trx'))
 $sha = (& git -C $root rev-parse HEAD | Out-String).Trim()
 $diff = (& git -C $root diff --binary HEAD | Out-String)
@@ -120,7 +122,8 @@ try {
                 $primaryPhase = 'test'
                 $assemblyPath = Join-Path $artifacts 'bin/Haby.PostgreSql.IntegrationTests/debug/Haby.PostgreSql.IntegrationTests.dll'
                 if (Test-Path $assemblyPath) { $assemblyHash = (Get-FileHash $assemblyPath -Algorithm SHA256).Hash.ToLowerInvariant() }
-                $suiteExecution = Invoke-HabyPostgreSqlSuites -Project $project -Artifacts $artifacts -Private $private -Safe $safe -Coverage $coverage -Suites $selectedSuites -MapPath (Join-Path $root 'tests/Haby.PostgreSql.IntegrationTests/coverage-map.json') -PlanPath $planPath -ServerLimit $prerequisites.serverLimit -HostLimit $prerequisites.hostGroupLimit -AnonymousReflectionPrecheck:$AnonymousReflectionPrecheck -Source $sha -TestCase $TestCase -TestGroup $TestGroup -ExternalFocused:($focused -and -not $Docker) -SelectionPath $SelectionPath
+                $suiteExecution = Invoke-HabyPostgreSqlSuites -Project $project -Artifacts $artifacts -Private $private -Safe $safe -Coverage $coverage -Suites $selectedSuites -MapPath (Join-Path $root 'tests/Haby.PostgreSql.IntegrationTests/coverage-map.json') -PlanPath $planPath -ServerLimit $prerequisites.serverLimit -HostLimit $prerequisites.hostGroupLimit -AnonymousReflectionPrecheck:$AnonymousReflectionPrecheck -Source $sha -TestCase $TestCase -TestGroup $TestGroup -ExternalFocused:($focused -and -not $Docker) -SelectionPath $SelectionPath -ExecutionLimitSeconds $ExecutionLimitSeconds -TestProcessInvoker $TestProcessInvoker
+                $executionTimeout = $suiteExecution.executionTimeout
                 if ($suiteExecution.precheck -and $suiteExecution.precheck.exitCode -ne 0) { $primaryPhase = 'anonymous-reflection-precheck' }
                 $testExit = $suiteExecution.exitCode; $reportFailed = $suiteExecution.reportingFailed
                 $rawTrxPaths = @($suiteExecution.trxPaths); $coverage = if ($Suite -ceq 'full' -and -not $focused) { $allCoverage } else { $selectedCoverage }
@@ -131,8 +134,25 @@ try {
             if (Test-Path $assemblyPath) { $assemblyHash = (Get-FileHash $assemblyPath -Algorithm SHA256).Hash.ToLowerInvariant() }
             $arguments += @('--no-build', '--logger', 'trx;LogFileName=full.trx', '--results-directory', $private)
         }
-        & dotnet @arguments *> (Join-Path $private "$phase.log")
-        $code = $LASTEXITCODE
+        if ($phase -eq 'test') {
+            $executionDeadline = New-HabyTestExecutionDeadline $ExecutionLimitSeconds
+            $stdout = Join-Path $private 'test.stdout.log'; $stderr = Join-Path $private 'test.stderr.log'
+            if ($TestProcessInvoker) {
+                $testResult = & $TestProcessInvoker (Get-Command dotnet -ErrorAction Stop).Source $arguments $stdout $stderr $executionDeadline
+            } else {
+                $dotnet = @(Get-Command dotnet -CommandType Application -ErrorAction Stop)[0].Source
+                $testResult = Invoke-HabyOwnedTestProcess -File $dotnet -Arguments $arguments -StandardOutputPath $stdout -StandardErrorPath $stderr -Deadline $executionDeadline
+            }
+            $code = [int]$testResult.ExitCode
+            if ($testResult.Outcome -eq 'SuspectedHang') {
+                $executionTimeout = [pscustomobject]@{ outcome = 'SuspectedHang'; elapsedMilliseconds = $testResult.ElapsedMilliseconds
+                    limitSeconds = $ExecutionLimitSeconds; forcedTermination = $testResult.ForcedTermination; terminationConfirmed = $testResult.TerminationConfirmed; cleanup = $testResult.Cleanup }
+                $executionTimeout | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $safe 'execution-deadline.json') -Encoding utf8
+            }
+        } else {
+            & dotnet @arguments *> (Join-Path $private "$phase.log")
+            $code = $LASTEXITCODE
+        }
         $phases.Add([pscustomobject]@{ phase = $phase; seconds = $timer.Elapsed.TotalSeconds; exitCode = $code })
         if ($code -ne 0) { $testExit = $code; break }
         if ($phase -eq 'test') { $testExit = $code }
@@ -195,7 +215,7 @@ try {
             requiredAot = $env:HABY_AOT_CLI_REQUIRED -eq '1'
             wallSeconds = $wall.Elapsed.TotalSeconds; testExitCode = $testExit; phases = $phases
             entrypoint = $(if ($Docker) { 'hosted-linux-docker' } else { 'existing-measured' })
-            primaryPhase = $primaryPhase; preflightCleanupExitCode = $cleanupExit; reportingFailed = $reportFailed
+            primaryPhase = $primaryPhase; preflightCleanupExitCode = $cleanupExit; reportingFailed = $reportFailed; testExecutionTimeout = $executionTimeout
             selection = $(if ($focused) { 'focused' } else { $Suite }); selectedSuites = $selectedSuites; groups = $suiteExecution.groups; precheck = $suiteExecution.precheck
             qualification = $(if ($focused) { 'focused-only-not-final' } else { 'existing-suite' })
             fixtureCleanup = 'Owned by existing fixtures; failures remain xUnit failures. Preflight cleanup is reported separately.'

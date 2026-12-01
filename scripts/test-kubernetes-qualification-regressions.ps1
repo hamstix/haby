@@ -4,6 +4,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-process.ps1')
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-evidence.ps1')
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-diagnostics.ps1')
+& (Join-Path $PSScriptRoot 'test-k28-diagnostics.ps1')
 # Frozen rev2 wire transcripts are synthetic controls, never runtime case evidence.
 function Test-QualificationCallerJournalControls([string]$PrivateDirectory) {
     $journal=Join-Path $PrivateDirectory 'diagnostic-progress.txt'

@@ -1,4 +1,5 @@
 name: Kubernetes qualification
+run-name: Haby tests ${{ inputs.candidate || github.sha }} merge
 on:
   workflow_call:
     inputs:
@@ -15,6 +16,11 @@ on:
       - '.github/workflows/kubernetes-qualification.yml'
 permissions:
   contents: read
+  actions: read
+env:
+  HABY_TEST_CANDIDATE: ${{ inputs.candidate || github.sha }}
+  HABY_TEST_PURPOSE: merge
+  GH_TOKEN: ${{ github.token }}
 jobs:
   qualification:
     runs-on: ubuntu-24.04
@@ -22,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
@@ -36,7 +42,7 @@ jobs:
           jq -e '[.. | objects | select(has("severity"))] | length == 0' .artifacts/qualification-audit.json
       - name: Check failure propagation
         shell: pwsh
-        run: ./scripts/test-kubernetes-qualification.ps1
+        run: node ./scripts/test-execution-control.mjs pwsh -NoProfile -File ./scripts/test-kubernetes-qualification.ps1
       - name: Real API and failure teardown rehearsals
         shell: pwsh
         run: ./scripts/test-kubernetes-qualification-real.ps1 -Runtime docker
@@ -74,3 +80,11 @@ jobs:
             .artifacts/provider-access/cases.json
             .artifacts/provider-access/gate.json
           if-no-files-found: error
+      - name: Publish bounded test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-control-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
+          retention-days: 14

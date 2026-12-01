@@ -2,6 +2,7 @@ name: Final qualification control
 
 # This control is usable only AFTER installation on main. The bootstrap PR is
 # qualified by the unchanged automatic workflows, never by self-certification.
+run-name: Haby tests ${{ inputs.merge }} release
 on:
   workflow_dispatch:
     inputs:
@@ -28,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: final-qualification-${{ inputs.pr }}
@@ -38,6 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
       pull-requests: read
     outputs:
       identity: ${{ steps.candidate.outputs.identity }}
@@ -73,6 +76,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
       checks: write
     outputs:
       check: ${{ steps.start.outputs.check }}
@@ -101,15 +105,18 @@ jobs:
     needs: [prepare, start]
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/build.yml
     with:
       candidate: ${{ needs.prepare.outputs.merge }}
+      purpose: release
 
   api:
     if: needs.prepare.outputs.scope == 'full'
     needs: [prepare, start]
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/kubernetes-qualification.yml
     with:
       candidate: ${{ needs.prepare.outputs.merge }}
@@ -119,6 +126,7 @@ jobs:
     needs: [prepare, start]
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/kubernetes-deployment-kernel.yml
     with:
       candidate: ${{ needs.prepare.outputs.merge }}

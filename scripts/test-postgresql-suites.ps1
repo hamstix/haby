@@ -74,11 +74,18 @@ try {
         foreach ($field in @('active','startupAttempts','ready','cleaned','startupFailed','cleanupFailed','catalogDatabasesCreated','catalogDatabasesDropped','capacityRefused','readyActive','hostGroupsActive','hostCapacityRefused','peakReservedServers','peakSuiteReservedServers','peakControlReservedServers','peakReadyServers','peakReadySuiteServers','peakReadyControlServers','peakHostGroups')) { $counts[$field]=0 }
         $counts | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:HABY_TEST_TIMING_DIRECTORY 'resources.json')
     }
+    $testProcessInvoker = {
+        param($File, [string[]]$Arguments, $StandardOutputPath, $StandardErrorPath, $Deadline)
+        & dotnet @Arguments *> $StandardOutputPath
+        $code = $global:LASTEXITCODE
+        [pscustomobject]@{ ExitCode = $code; Outcome = $(if ($code -eq 0) { 'passed' } else { 'failed' }); ElapsedMilliseconds = 1L
+            GracefulRequested = $false; ForcedTermination = $false; TerminationConfirmed = $true; Cleanup = 'unconfirmed' }
+    }.GetNewClosure()
     foreach ($missing in @($false,$true)) {
         $script:missingRaw = $missing; $script:qualificationCalls = 0
         $raw = Join-Path $directory ('runner-raw-'+$missing); $output = Join-Path $directory ('runner-safe-'+$missing)
         New-Item -ItemType Directory -Path $raw,$output | Out-Null
-        $result = Invoke-HabyPostgreSqlSuites -Project unused -Artifacts unused -Private $raw -Safe $output -Coverage $controlCases -Suites @('functional','infrastructure-qualification') -MapPath "$PSScriptRoot/../tests/Haby.PostgreSql.IntegrationTests/coverage-map.json" -PlanPath $plan -ServerLimit 4 -HostLimit 2
+        $result = Invoke-HabyPostgreSqlSuites -Project unused -Artifacts unused -Private $raw -Safe $output -Coverage $controlCases -Suites @('functional','infrastructure-qualification') -MapPath "$PSScriptRoot/../tests/Haby.PostgreSql.IntegrationTests/coverage-map.json" -PlanPath $plan -ServerLimit 4 -HostLimit 2 -TestProcessInvoker $testProcessInvoker
         Require ($result.exitCode -eq 17) 'Suite/report failure masked the primary exit.'
         Require ($result.reportingFailed -eq $missing) 'Secondary report outcome changed.'
         Require ($script:qualificationCalls -eq $(if ($missing) { 0 } else { 1 })) 'Full omitted/repeated qualification or continued after unconfirmed cleanup.'

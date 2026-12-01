@@ -1,4 +1,5 @@
 name: Kubernetes Deployment kernel
+run-name: Haby tests ${{ inputs.candidate || github.sha }} merge
 on:
   workflow_call:
     inputs:
@@ -47,6 +48,11 @@ on:
       - 'Directory.Packages.props'
 permissions:
   contents: read
+  actions: read
+env:
+  HABY_TEST_CANDIDATE: ${{ inputs.candidate || github.sha }}
+  HABY_TEST_PURPOSE: merge
+  GH_TOKEN: ${{ github.token }}
 jobs:
   validate-focused-selection:
     if: inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all'
@@ -60,6 +66,15 @@ jobs:
           ACTUAL_HEAD: ${{ github.sha }}
         run: |
           node -e "if (!['configured-deployment','durable-actions','deployment-kernel'].includes(process.env.CONTOUR.toLowerCase()) || !/^[0-9a-f]{40}$/i.test(process.env.EXPECTED_HEAD) || process.env.EXPECTED_HEAD.toLowerCase() !== process.env.ACTUAL_HEAD.toLowerCase()) process.exit(1)"
+      - name: Publish bounded test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-control-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   configured-deployment:
     if: inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || (inputs.contour == 'configured-deployment' && inputs.expected_head == github.sha && inputs.expected_head != '')
     name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'Focused configured-deployment' || 'configured-deployment' }}
@@ -70,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
@@ -123,13 +138,22 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'focused-only-not-final-' || '' }}kubernetes-configured-deployment-${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'focused-only-not-final-' || '' }}kubernetes-configured-deployment-${{ inputs.candidate || github.sha }}
           path: |
             .artifacts/configured-deployment/evidence.txt
             .artifacts/configured-deployment/cases.json
             .artifacts/configured-deployment/gate.json
           if-no-files-found: error
           retention-days: 7
+      - name: Publish bounded test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-control-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   durable-actions:
     if: inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || (inputs.contour == 'durable-actions' && inputs.expected_head == github.sha && inputs.expected_head != '')
     name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'Focused durable-actions' || 'durable-actions' }}
@@ -140,7 +164,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
@@ -193,6 +217,15 @@ jobs:
             .artifacts/durable-actions/cases.json
             .artifacts/durable-actions/gate.json
           retention-days: 7
+      - name: Publish bounded test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-control-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   deployment-kernel:
     if: inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || (inputs.contour == 'deployment-kernel' && inputs.expected_head == github.sha && inputs.expected_head != '')
     name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'Focused deployment-kernel' || 'deployment-kernel' }}
@@ -201,7 +234,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
@@ -238,10 +271,18 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'focused-only-not-final-' || '' }}kubernetes-deployment-kernel-${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'focused-only-not-final-' || '' }}kubernetes-deployment-kernel-${{ inputs.candidate || github.sha }}
           path: |
             .artifacts/deployment-kernel/evidence.txt
             .artifacts/deployment-kernel/cases.json
             .artifacts/deployment-kernel/gate.json
           if-no-files-found: error
+          retention-days: 14
+      - name: Publish bounded test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-control-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
           retention-days: 14

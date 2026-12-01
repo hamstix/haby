@@ -2,7 +2,9 @@ function Invoke-HabyPostgreSqlSuites {
     param([string]$Project, [string]$Artifacts, [string]$Private, [string]$Safe,
         [object[]]$Coverage, [string[]]$Suites, [string]$MapPath, [string]$PlanPath,
         [int]$ServerLimit, [int]$HostLimit, [switch]$AnonymousReflectionPrecheck, [string]$Source,
-        [string]$TestCase = '', [string]$TestGroup = '', [switch]$ExternalFocused, [string]$SelectionPath = '')
+        [string]$TestCase = '', [string]$TestGroup = '', [switch]$ExternalFocused, [string]$SelectionPath = '',
+        [ValidateRange(1,7200)][int]$ExecutionLimitSeconds = 7200, [scriptblock]$TestProcessInvoker)
+    . "$PSScriptRoot/invoke-test-with-deadline.ps1"
     $focused = Get-HabyFocusedPostgreSqlSelection $Coverage $TestCase $TestGroup $SelectionPath
     if ($ExternalFocused -and -not $focused) { throw 'External focused accounting cannot waive full resource checks.' }
     if ($focused -and $AnonymousReflectionPrecheck) { throw 'Focused execution cannot run the full reflection precheck.' }
@@ -12,11 +14,12 @@ function Invoke-HabyPostgreSqlSuites {
     $trx = [Collections.Generic.List[string]]::new()
     $resourceGroups = [Collections.Generic.List[object]]::new()
     $oldTiming = $env:HABY_TEST_TIMING_DIRECTORY
-    $precheck = $null
+    $precheck = $null; $executionDeadline = $null; $executionTimeout = $null
     try {
         if ($AnonymousReflectionPrecheck) {
             . "$PSScriptRoot/anonymous-reflection-precheck.ps1"
-            $precheck = Invoke-HabyAnonymousReflectionPrecheck -Project $Project -Artifacts $Artifacts -Private $Private -Safe $Safe -Coverage $Coverage -Source $Source
+            $executionDeadline = New-HabyTestExecutionDeadline $ExecutionLimitSeconds
+            $precheck = Invoke-HabyAnonymousReflectionPrecheck -Project $Project -Artifacts $Artifacts -Private $Private -Safe $Safe -Coverage $Coverage -Source $Source -ExecutionDeadline $executionDeadline -TestProcessInvoker $TestProcessInvoker
             if ($precheck.exitCode -ne 0) {
                 return [pscustomobject]@{ exitCode = $precheck.exitCode; reportingFailed = $precheck.reportingFailed
                     precheck = $precheck; groups = @(); trxPaths = @() }
@@ -39,10 +42,24 @@ function Invoke-HabyPostgreSqlSuites {
                     throw
                 }
                 Assert-HabyInventory $expected $discovered
+                if ($null -eq $executionDeadline) { $executionDeadline = New-HabyTestExecutionDeadline $ExecutionLimitSeconds }
                 $discoverySeconds = $watch.Elapsed.TotalSeconds; $watch.Restart(); $phase = 'test'
                 $env:HABY_TEST_TIMING_DIRECTORY = $output
-                & dotnet test $Project --no-build --no-restore --artifacts-path $Artifacts --filter $filter --logger 'trx;LogFileName=full.trx' --results-directory $raw *> (Join-Path $raw 'test.log')
-                $exitCode = $LASTEXITCODE; $testSeconds = $watch.Elapsed.TotalSeconds
+                $testArguments = @('test', $Project, '--no-build', '--no-restore', '--artifacts-path', $Artifacts, '--filter', $filter, '--logger', 'trx;LogFileName=full.trx', '--results-directory', $raw)
+                $stdoutPath = Join-Path $raw 'test.stdout.log'; $stderrPath = Join-Path $raw 'test.stderr.log'
+                if ($TestProcessInvoker) {
+                    $testResult = & $TestProcessInvoker (Get-Command dotnet -ErrorAction Stop).Source $testArguments $stdoutPath $stderrPath $executionDeadline
+                } else {
+                    $dotnet = @(Get-Command dotnet -CommandType Application -ErrorAction Stop)[0].Source
+                    $testResult = Invoke-HabyOwnedTestProcess -File $dotnet -Arguments $testArguments -StandardOutputPath $stdoutPath -StandardErrorPath $stderrPath -Deadline $executionDeadline
+                }
+                $exitCode = [int]$testResult.ExitCode; $testSeconds = $watch.Elapsed.TotalSeconds
+                if ($testResult.Outcome -eq 'SuspectedHang') {
+                    $primary = [pscustomobject]@{ suite = $suite; outcome = 'SuspectedHang'; elapsedMilliseconds = $testResult.ElapsedMilliseconds
+                        limitSeconds = $ExecutionLimitSeconds; forcedTermination = $testResult.ForcedTermination; terminationConfirmed = $testResult.TerminationConfirmed; cleanup = $testResult.Cleanup }
+                    $primary | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Safe 'execution-deadline.json') -Encoding utf8
+                    $executionTimeout = $primary
+                }
                 if ($firstExit -eq 0 -and $exitCode -ne 0) { $firstExit = $exitCode }
                 $path = Join-Path $raw 'full.trx'; $trx.Add($path)
                 $watch.Restart(); $phase = 'export'
@@ -62,7 +79,7 @@ function Invoke-HabyPostgreSqlSuites {
                 if ($firstExit -eq 0) { $firstExit = $(if ($exitCode -ne 0) { $exitCode } else { 1 }) }
                 Write-Warning 'Suite discovery/report/cleanup failed; protected output withheld. Remaining suites are unperformed when cleanup is unconfirmed.'
             }
-            $outcome = if ($exitCode -in @(130, 143)) { 'canceled' } elseif ($phase -eq 'discovery-empty') { 'zero-discovery' } elseif ($phase -eq 'discovery') { 'discovery-failed' } elseif ($phase -ne 'complete') { 'reporting-failed' } elseif ($exitCode -ne 0) { 'failed' } else { 'passed' }
+            $outcome = if ($testResult -and $testResult.Outcome -eq 'SuspectedHang') { 'SuspectedHang' } elseif ($exitCode -in @(130, 143)) { 'canceled' } elseif ($phase -eq 'discovery-empty') { 'zero-discovery' } elseif ($phase -eq 'discovery') { 'discovery-failed' } elseif ($phase -ne 'complete') { 'reporting-failed' } elseif ($exitCode -ne 0) { 'failed' } else { 'passed' }
             $reports.Add([pscustomobject]@{ suite = $suite; expected = $expected.Count; phase = $phase; testExitCode = $exitCode; outcome = $outcome
                 discoverySeconds = $discoverySeconds; testSeconds = $testSeconds; exportSeconds = $exportSeconds })
             if ($phase -ne 'complete') { break }
@@ -87,5 +104,6 @@ function Invoke-HabyPostgreSqlSuites {
         if ($firstExit -eq 0) { $firstExit = 1 }
         Write-Warning 'Aggregate resource report unavailable; existing primary exit retained.'
     }
-    return [pscustomobject]@{ exitCode = $firstExit; reportingFailed = $failedReport; precheck = $precheck; groups = $reports.ToArray(); trxPaths = $trx.ToArray() }
+    if ($precheck -and $precheck.outcome -eq 'SuspectedHang') { $executionTimeout = Get-Content (Join-Path $Safe 'anonymous-reflection-precheck/execution-deadline.json') -Raw | ConvertFrom-Json }
+    return [pscustomobject]@{ exitCode = $firstExit; reportingFailed = $failedReport; precheck = $precheck; executionDeadline = $executionDeadline; executionTimeout = $executionTimeout; groups = $reports.ToArray(); trxPaths = $trx.ToArray() }
 }

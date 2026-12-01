@@ -129,8 +129,13 @@ test('workflow keeps mandatory gate, names, conditions and permissions', () => {
   assert.doesNotMatch(workflow, /matrix\./);
   assert.match(workflow, /dependency-review:\s+if: github.event_name == 'pull_request'/);
   const validate = workflow.split('  native-aot-windows:')[0];
-  for (const step of validate.split('      - ').filter(step => /setup-dotnet|dotnet |export-test-gate|upload-artifact/.test(step)))
+  for (const step of validate.split('      - ').filter(step => /setup-dotnet|dotnet |export-test-gate/.test(step) ||
+    (/upload-artifact/.test(step) && !step.startsWith('name: Publish bounded test-control outcome'))))
     assert.match(step, /if: (?:always\(\) && )?steps.routing.outputs.full == 'true'/);
+  const control = validate.split('      - ').find(step => step.startsWith('name: Publish bounded test-control outcome'));
+  assert.match(control, /if: always\(\)/);
+  assert.match(control, /path: \.artifacts\/test-control\/\*\*\/outcome.json/);
+  assert.doesNotMatch(control, /setup-dotnet|dotnet |export-test-gate/);
 });
 
 test('manual focused contours preserve automatic and reusable full defaults', () => {
