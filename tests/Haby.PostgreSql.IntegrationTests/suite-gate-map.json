@@ -6,7 +6,7 @@
   "regularFullRetainsQualification": false,
   "nightlyAndReleaseRetainFullQualification": true,
   "currentPostgresql": 1451,
-  "currentFast": 2290,
+  "currentFast": 2297,
   "currentKubernetesApiObjects": 29,
   "currentKubernetesDurableActions": 36,
   "currentKubernetesProviderAccess": 10,
@@ -4170,6 +4170,13 @@
     {"method":"Haby.Kubernetes.Tests.ConfiguredCorrectivePodSnapshotTests.Refuses_drift_in_either_corrected_runtime_projection","case":"8a39199359dd4409c465db855cb1924521fc47bb718e6606df65d8837e7d964c","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
     {"method":"Haby.Kubernetes.Tests.ConfiguredCorrectivePodSnapshotTests.Refuses_drift_in_either_corrected_runtime_projection","case":"a37d016e25d57835e02dea47402449483ca31d3353b146717e163c028c0bdaa6","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
     {"method":"Haby.Kubernetes.Tests.ConfiguredCorrectivePodSnapshotTests.Refuses_drift_in_either_corrected_runtime_projection","case":"d6350bb73f2f30f98aa14583f4dc0af1fe2e140863cffcab5e0c82a48e7ddb1a","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
-    {"method":"Haby.Kubernetes.Tests.ConfiguredCorrectivePodSnapshotTests.Refuses_drift_in_either_corrected_runtime_projection","case":"ff249ee4a0ab53cf6a4d0c2a8946493ef6d9d1b7a0d35d955af385dd6bdd4d48","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true}
+    {"method":"Haby.Kubernetes.Tests.ConfiguredCorrectivePodSnapshotTests.Refuses_drift_in_either_corrected_runtime_projection","case":"ff249ee4a0ab53cf6a4d0c2a8946493ef6d9d1b7a0d35d955af385dd6bdd4d48","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Kubernetes.Tests.KernelAcceptedLossTests.Fixture_keeps_the_last_rejection_status_and_returns_the_original_unread_response","case":"7dc2e938f3aec3221af0a89ead8f51562de2a0d5839d3c143ee7d63397a44bbd","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Kubernetes.Tests.KernelAcceptedLossTests.Nonaccepted_patch_preserves_outcome_and_does_not_invent_response_evidence","case":"0778042722172fad7bc65b57c7798c5fcb8e97d347148b7630fce5d1da2fb3b8","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Kubernetes.Tests.KernelAcceptedLossTests.Nonaccepted_patch_preserves_outcome_and_does_not_invent_response_evidence","case":"10852d9542aa1504e779dea1c9e05b77d9e601f2d508ec4b5f787115bc115427","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Kubernetes.Tests.KernelAcceptedLossTests.Nonaccepted_patch_preserves_outcome_and_does_not_invent_response_evidence","case":"597e9017348a1b675b7cb667ac7b3b83bb7b54a3d8685aa84f0ad414488dfb7c","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Kubernetes.Tests.KernelAcceptedLossTests.Nonaccepted_patch_preserves_outcome_and_does_not_invent_response_evidence","case":"d8d670772d1dafd9a428a2d1fce91eb2bd418c79452958e42983a892b2b005cf","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Kubernetes.Tests.KernelAcceptedLossTests.Nonaccepted_patch_preserves_outcome_and_does_not_invent_response_evidence","case":"e20680e349e4429e7fe3e6da4047d819701644931579db8cc7293f04145df485","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Kubernetes.Tests.KernelAcceptedLossTests.Recognized_resource_version_rejection_then_fresh_read_failure_matches_the_single_write_outcome","case":"7d90ea7879791b61db2355d7cae433dcad967f28d93ae8438b480e32e7994701","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true}
   ]
 }

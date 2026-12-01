@@ -559,11 +559,14 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 if($state -cin @('failure','Failed')){$hasFailure=$true}
                 $records.Add('Diagnostic workload: '+$line.Substring(5))
             }elseif($parts[2] -ceq 'k28'){
-                if($Mode -cne 'kernel' -or $parts.Count -ne 15 -or $k28Snapshot -or
+                if($Mode -cne 'kernel' -or $parts.Count -notin @(15,18) -or $k28Snapshot -or
                     $parts[3] -cnotin $outcomes -or $parts[4] -cnotin $codes -or
                     $parts[5] -cnotin $outcomes -or $parts[6] -cnotin $codes -or
                     $parts[13] -cnotin @('true','false') -or $parts[14] -cnotin @('true','false')){return $invalid}
                 foreach($index in 7..12){if($parts[$index] -cnotmatch '^([0-3]|u)$'){return $invalid}}
+                if($parts.Count -eq 18 -and ($parts[15] -cne 'Reject' -or
+                    $parts[16] -cnotin @('unknown','S400','S401','S403','S404','S409','S422') -or $parts[17] -cne 'unknown' -or
+                    ($parts[16] -cne 'unknown' -and $parts[9] -cnotin @('1','2','3')))){return $invalid}
                 $k28Snapshot=$true
                 $records.Add('Diagnostic workload: '+$line.Substring(5))
             }elseif($parts[2] -cin @('k14','k24')){
