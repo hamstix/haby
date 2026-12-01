@@ -6,7 +6,7 @@
   "regularFullRetainsQualification": false,
   "nightlyAndReleaseRetainFullQualification": true,
   "currentPostgresql": 1451,
-  "currentFast": 2324,
+  "currentFast": 2326,
   "currentKubernetesApiObjects": 29,
   "currentKubernetesDurableActions": 36,
   "currentKubernetesProviderAccess": 10,
@@ -4204,6 +4204,8 @@
     {"method":"Haby.Kubernetes.Tests.ConfiguredFreshDeliveryTests.Requests_alone_cannot_prove_fresh_delivery","case":"dfd8a6df636ab2f99510724e1157fd8652e2e1d0f09eae178c992a2b2079ea51","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
     {"method":"Haby.Kubernetes.Tests.ConfiguredFreshDeliveryTests.Startup_marker_requires_an_exact_line_and_bounded_output","case":"d7666c208f65ab1c731b862204e1c27a9463459673f4e95f408f1d6f4ec482c2","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
     {"method":"Haby.Kubernetes.Tests.ConfiguredFreshDeliveryTests.Exact_chain_refuses_unrelated_or_identity_free_controller_references","case":"227d8d5566e09fbee0421482c219096e822416b18df2306c500970e26a8f7ae1","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
-    {"method":"Haby.Kubernetes.Tests.ConfiguredFreshDeliveryTests.Restart_and_replacement_require_one_exact_candidate_with_nonempty_identity","case":"e7bc751100e39b2da2bef3e52fc5da7a2ed2940ea2355c5bc0bd910bf01bab08","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true}
+    {"method":"Haby.Kubernetes.Tests.ConfiguredFreshDeliveryTests.Restart_and_replacement_require_one_exact_candidate_with_nonempty_identity","case":"e7bc751100e39b2da2bef3e52fc5da7a2ed2940ea2355c5bc0bd910bf01bab08","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Kubernetes.Tests.ConfiguredForeignRolloutFixtureTests.Pause_patch_binds_the_original_uid_and_revision_before_mutating_the_template","case":"366af95487b784018a4995310912ff4a518fbdc78112d3d9f200c13f70a9130d","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Kubernetes.Tests.ConfiguredForeignRolloutFixtureTests.Resume_requires_paused_exact_target_and_foreign_fields_without_rewriting_receipt","case":"ad4c7e8a53c363279ee2bc5176f44c95adc2deea2669adced6c1acdd1519ff90","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true}
   ]
 }
