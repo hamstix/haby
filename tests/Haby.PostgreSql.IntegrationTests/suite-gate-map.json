@@ -6,7 +6,7 @@
   "regularFullRetainsQualification": false,
   "nightlyAndReleaseRetainFullQualification": true,
   "currentPostgresql": 1451,
-  "currentFast": 2314,
+  "currentFast": 2315,
   "currentKubernetesApiObjects": 29,
   "currentKubernetesDurableActions": 36,
   "currentKubernetesProviderAccess": 10,
@@ -4194,6 +4194,7 @@
     {"method":"Haby.Kubernetes.Tests.ConfiguredCorrectivePodSnapshotTests.Reports_only_closed_scheduling_indications_for_the_verified_replacement","case":"f40cfe86e18a8bcc58c021a379514398afe746dd27944d6c5a14792bfe785a55","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
     {"method":"Haby.Kubernetes.Tests.ConfiguredSurgeFixtureTests.R08_and_B03_requests_are_isolated_from_primary_and_R07_templates","case":"d2cbfb55f2884fecf2f7089c36923bf08aa3ef75968b7963ea0eef8dce835b46","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
     {"method":"Haby.Kubernetes.Tests.ConfiguredSurgeFixtureTests.Surge_request_is_projected_before_acceptance_and_survives_image_only_generation","case":"a7c11a14ac5be3052f37a8d682c9dfcf249b69f650e3882abeaef9169626d51d","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
-    {"method":"Haby.Kubernetes.Tests.ConfiguredSurgeFixtureTests.Surge_request_is_projected_before_acceptance_and_survives_image_only_generation","case":"c76522a246a13973c60e0e6d5771238991280cdc80c549b34eb8d54a2f2a3165","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true}
+    {"method":"Haby.Kubernetes.Tests.ConfiguredSurgeFixtureTests.Surge_request_is_projected_before_acceptance_and_survives_image_only_generation","case":"c76522a246a13973c60e0e6d5771238991280cdc80c549b34eb8d54a2f2a3165","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Kubernetes.Tests.KernelAcceptedLossTests.K28_uses_a_separate_owned_deployment_and_an_image_change","case":"00ebe67b1b5780d858eeae6992edbe782dfffefada7184d94d237be99ac51fa6","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true}
   ]
 }

@@ -10,6 +10,33 @@ namespace Haby.Kubernetes.Tests;
 
 public sealed class KernelAcceptedLossTests
 {
+    [Fact]
+    public void K28_uses_a_separate_owned_deployment_and_an_image_change()
+    {
+        var shared = KernelTests.Intent() with { ExpectedUid = "shared-uid", TargetGeneration = 2 };
+        var fixture = DeploymentKernelK28Fixture.Create(shared);
+        var patch = DeploymentKernelK28Fixture.Patch(fixture, "fixture-uid");
+
+        Assert.NotEqual(shared.Name, fixture.Name);
+        Assert.NotEqual(shared.Owner, fixture.Owner);
+        Assert.NotEqual(shared.ManagedWorkload, fixture.ManagedWorkload);
+        Assert.Null(fixture.ExpectedUid);
+        Assert.Null(fixture.LastConfirmed);
+        Assert.Equal(1, fixture.TargetGeneration);
+        Assert.Equal(shared.Namespace, fixture.Namespace);
+        Assert.Equal(shared.Target.Probes, fixture.Target.Probes);
+        Assert.Equal(shared.Target.Ports, fixture.Target.Ports);
+        Assert.Equal("fixture-uid", patch.ExpectedUid);
+        Assert.Equal(fixture.Target, patch.LastConfirmed);
+        Assert.Equal(fixture.Name, patch.Name);
+        Assert.Equal(fixture.Owner, patch.Owner);
+        Assert.Equal(fixture.TargetGeneration + 1, patch.TargetGeneration);
+        Assert.NotEqual(fixture.Operation, patch.Operation);
+        Assert.NotEqual(fixture.Target.Image, patch.Target.Image);
+        Assert.Equal(fixture.Target, patch.Target with { Image = fixture.Target.Image });
+        Assert.Equal(Encode(patch), Encode(Decode(Encode(patch))));
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
