@@ -23,7 +23,7 @@ globalThis.fetch=async url=>new Response(JSON.stringify(url.includes('/jobs?')?{
     $env:GITHUB_JOB = 'postgresql-integration'
     # Explicit workflow contract must work without hidden GITHUB_ACTIONS inference.
     Remove-Item Env:GITHUB_ACTIONS -ErrorAction SilentlyContinue
-    $env:NODE_OPTIONS = '--import ' + ([Uri]$mock).AbsoluteUri
+    $env:NODE_OPTIONS = '--import ' + [Uri]::new($mock, [UriKind]::Absolute).AbsoluteUri
     Push-Location $directory
     try {
         $result = Invoke-HabyOwnedTestProcess -File $dotnetExecutable -Arguments @('--version') `
