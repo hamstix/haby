@@ -21,6 +21,9 @@ foreach($name in @('full','negative')){
         if($proof -cnotin $parsed.Records){throw 'Whole envelope lost submitted/latest wait record.'}
     }
     if($name -ceq 'negative' -and 'Diagnostic workload: configured corrective Failure RpcResourceExhausted PollDelay PodSnapshot UnscheduledCpuMemory true true' -cnotin $parsed.Records){throw 'Whole negative envelope lost wait failure category or site.'}
+    if($name -ceq 'negative' -and @($parsed.Records | Where-Object {$_ -cmatch '^Diagnostic workload: configured handoffs(?: [0-9]+){7}$'}).Count -ne 1){
+        throw 'Whole negative envelope lost the compact elapsed handoffs.'
+    }
     if(($parsed.Records -join "`n") -match 'protected-secret'){throw 'Protected text survived.'}
     $actual=@($parsed.Records | Where-Object {$_ -cmatch '^PASS configured-[CRABU][0-9]{2}-'})
     $ledger=Get-Content "$PSScriptRoot/../tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json" -Raw | ConvertFrom-Json
@@ -35,7 +38,7 @@ foreach($name in @('full','negative')){
         foreach($proof in @('Diagnostic workload: configured retirement Closure PrerequisiteIncomplete UpdateInventoryMissing',
             'Diagnostic workload: configured retirement Recipients 1 1 1 Container Shape',
             'Diagnostic workload: configured retirement Primary Canceled','Diagnostic workload: configured retirement ReleaseCleanup Canceled',
-            'Diagnostic workload: configured retirement NamespaceCleanup Canceled','Diagnostic workload: configured cli-tail Output',
+            'Diagnostic workload: configured retirement NamespaceAbsence Canceled','Diagnostic workload: configured cli-tail Output',
             'Diagnostic workload: configured cli-tail Termination')){if($proof -cnotin $parsed.Records){throw 'Repeated success hid first failure or partial cleanup.'}}
     }
 }

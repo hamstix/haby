@@ -230,7 +230,7 @@ internal static class ConfiguredDeploymentUpdateCases
                 (await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == binding, token)).Status == "Prepared",
                 "U08-runtime-new-revision-delivery-old-permissions-and-Applied-boundary");
             await verify.DisposeAsync();
-            await ConfiguredUpdateRetirement.CompleteAsync(admin, contexts, Actions, accepted, previous, target, targetImage, held, requests,
+            await ConfiguredUpdateRetirement.CompleteAsync(admin, contexts, Actions, accepted, previous, target, intent, held, requests,
                 (ct, diagnostic) => (recipientKernel ?? throw new InvalidOperationException("Confirmed recipient kernel unavailable."))
                     .RecipientsAsync(intent, DeploymentIntents.DecodeReceipt(result.Receipt!), new(), ct, diagnostic),
                 sample => update.ValidateRecipients(DeploymentIntents.Encode(intent), result.Receipt!, sample), drain, token, lifetime);

@@ -24,14 +24,15 @@ if((Read-QualificationWorkloadEvidence configured "Q243 configured entry start`n
 'PASS configured lifecycle finite phase/remaining/cancellation reporting and redaction'
 
 $entry="Q243 configured entry start`n"
-foreach($stage in @('InitialBatch','Restart','Revocation','Blocked','Corrective','UpdateApplied','RestartDeleted')){
-    $record="Q243 configured handoff $stage 149557"
-    $parsed=Read-QualificationWorkloadEvidence configured ($entry+$record) 'protected-unknown-output'
-    if($parsed.Status -cne 'valid' -or ($parsed.Records -join "`n") -match 'protected-'){throw 'Fixed handoff lost or unsafe.'}
-}
-foreach($record in @('Q243 configured handoff protected-secret 1','Q243 configured handoff Corrective 240001',
-    "Q243 configured handoff Corrective 1`nQ243 configured handoff Corrective 2")){
-    if((Read-QualificationWorkloadEvidence configured ($entry+$record) '').Status -cne 'invalid'){throw 'Unsafe or repeated handoff accepted.'}
+$timing='Q243 configured handoffs 90000 100000 120000 130000 145000 149000 unknown'
+$parsed=Read-QualificationWorkloadEvidence configured ($entry+$timing) 'protected-unknown-output'
+if($parsed.Status -cne 'valid' -or ($parsed.Records -join "`n") -match 'protected-'){throw 'Fixed handoffs lost or unsafe.'}
+foreach($record in @('Q243 configured handoffs protected-secret 1 2 3 4 5 6',
+    'Q243 configured handoffs 1 2 3 4 5 6 240001',
+    'Q243 configured handoffs 1 unknown 3 4 5 6 7',
+    'Q243 configured handoffs 1 2 3 4 5 6 4',
+    "$timing`n$timing")){
+    if((Read-QualificationWorkloadEvidence configured ($entry+$record) '').Status -cne 'invalid'){throw 'Unsafe or repeated handoffs accepted.'}
 }
 foreach($stage in @('NamespaceOwnership','NamespaceDelete','NamespaceAbsence')){
     $parsed=Read-QualificationWorkloadEvidence configured ($entry+"Q243 configured retirement $stage Canceled") ''
@@ -39,7 +40,7 @@ foreach($stage in @('NamespaceOwnership','NamespaceDelete','NamespaceAbsence')){
 }
 'PASS configured fixed monotonic handoffs and namespace failure sites'
 
-$bounded=$entry+("Q243 configured handoff Corrective 1`n")+("Q243 configured cleanup-namespace start`n"*254)
+$bounded=$entry+("$timing`n")+("Q243 configured cleanup-namespace start`n"*254)
 $exact=Read-QualificationWorkloadEvidence configured $bounded ''
-if($exact.Status -cne 'valid' -or $exact.Records.Count -ne 256){throw 'Fixed handoff changed the record cap.'}
+if($exact.Status -cne 'valid' -or $exact.Records.Count -ne 256){throw 'Fixed handoffs changed the record cap.'}
 if((Read-QualificationWorkloadEvidence configured ($bounded+"Q243 configured retirement NamespaceAbsence Canceled") '').Status -cne 'oversized'){throw 'New failure site bypassed the record cap.'}

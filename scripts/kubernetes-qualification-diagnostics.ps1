@@ -423,7 +423,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
         'runtime-mount-drift','runtime-mount-collision','runtime-token-injection','ports-shape','port-shape','port-identity',
         'port-drift','probe-drift','removed-resource-present','removed-port-present','removed-probe-present',
         'removed-node-selector-present','removed-pull-secret-present','operation-marker','unknown')
-    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k28Snapshot=$false;$handoffs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k28Snapshot=$false;$handoffs=$false
     foreach($line in (($Output+"`n"+$ErrorOutput) -split "`r?`n")){
         if($line -cin $passes){$records.Add($line)}
         elseif($line.StartsWith('Q243 ',[StringComparison]::Ordinal)){
@@ -466,11 +466,17 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 if($Mode -cne 'configured' -or $parts.Count -ne 4 -or $parts[3] -cnotin @('Output','Termination')){return $invalid}
                 $hasFailure=$true
                 $records.Add('Diagnostic workload: configured cli-tail '+$parts[3])
-            }elseif($parts[2] -ceq 'handoff'){
-                if($Mode -cne 'configured' -or $parts.Count -ne 5 -or
-                    $parts[3] -cnotin @('InitialBatch','Restart','Revocation','Blocked','Corrective','UpdateApplied','RestartDeleted') -or
-                    $parts[4] -cnotmatch '^(0|[1-9][0-9]{0,5})$' -or [int]$parts[4] -gt 240000 -or !$handoffs.Add($parts[3])){return $invalid}
-                $records.Add('Diagnostic workload: configured handoff '+($parts[3..4] -join ' '))
+            }elseif($parts[2] -ceq 'handoffs'){
+                if($Mode -cne 'configured' -or $parts.Count -ne 10 -or $handoffs){return $invalid}
+                $last=-1;$missing=$false
+                foreach($value in $parts[3..9]){
+                    if($value -ceq 'unknown'){$missing=$true;continue}
+                    if($missing -or $value -cnotmatch '^(0|[1-9][0-9]{0,5})$' -or [int]$value -gt 240000 -or [int]$value -lt $last){return $invalid}
+                    $last=[int]$value
+                }
+                if($last -lt 0){return $invalid}
+                $handoffs=$true
+                $records.Add('Diagnostic workload: configured handoffs '+($parts[3..9] -join ' '))
             }elseif($parts[2] -ceq 'budget'){
                 if($Mode -cne 'configured' -or $parts.Count -ne 9 -or
                     $parts[3] -cnotin @('Overall','Functional','Delivery','Drain','NamespaceCleanup','ReleaseCleanup','NativeCli') -or

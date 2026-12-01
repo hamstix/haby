@@ -12,6 +12,7 @@ internal sealed class ConfiguredLifecycle : IDisposable
     private readonly CancellationTokenSource cap;
     private readonly CancellationTokenSource overall;
     private readonly long origin;
+    private readonly string?[] handoffs = new string?[Enum.GetValues<Handoff>().Length];
     private bool complete;
     internal CancellationToken Token => overall.Token;
     internal Phase Functional { get; }
@@ -51,7 +52,7 @@ internal sealed class ConfiguredLifecycle : IDisposable
         complete = true;
     }
     internal void Mark(Handoff stage) =>
-        report("Q243 configured handoff " + stage + " " + Milliseconds(clock.GetElapsedTime(origin), 240000));
+        handoffs[(int)stage] ??= Milliseconds(clock.GetElapsedTime(origin), 240000);
 
     internal static Exception Combine(Exception? primary, IReadOnlyCollection<Exception> cleanup) =>
         new AggregateException(primary is null ? cleanup : new[] { primary }.Concat(cleanup));
@@ -69,6 +70,7 @@ internal sealed class ConfiguredLifecycle : IDisposable
     public void Dispose()
     {
         Functional.Dispose();
+        if (handoffs.Any(x => x is not null)) report("Q243 configured handoffs " + string.Join(" ", handoffs.Select(x => x ?? "unknown")));
         Write("Overall", complete ? "Complete" : "Failed", clock.GetElapsedTime(origin), Remaining, Cause);
         overall.Dispose(); cap.Dispose();
     }

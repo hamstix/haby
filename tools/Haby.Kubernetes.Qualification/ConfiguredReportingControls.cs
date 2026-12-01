@@ -136,11 +136,15 @@ internal static class ConfiguredReportingControls
             negative.Completion("PrerequisiteIncomplete", "UpdateInventoryMissing");
             negative.Recipient(new(1, 1, 1, RecipientProjectionFailure.Container, RecipientProjectionFailure.Shape));
         }
-        foreach (var phase in new[] { "Primary", "DrainCleanup", "ReleaseCleanup", "NamespaceCleanup", "WaitThrew", "HeldReadThrew" })
+        foreach (var phase in new[] { "Primary", "DrainCleanup", "ReleaseCleanup", "NamespaceAbsence", "WaitThrew", "HeldReadThrew" })
             Console.WriteLine(ConfiguredRetirementDiagnostics.Failure(phase, new OperationCanceledException("protected-secret")));
         foreach (var phase in new[] { "cleanup-namespace", "cleanup-catalog" }) Console.WriteLine("Q243 configured " + phase + " failed");
         using (var lifetime = new ConfiguredLifecycle())
-        { using var cli = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli); cli.NoteIncomplete("Output"); }
+        {
+            foreach (var handoff in Enum.GetValues<ConfiguredLifecycle.Handoff>()) lifetime.Mark(handoff);
+            using var cli = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli);
+            cli.NoteIncomplete("Output");
+        }
         try { ConfiguredDeploymentCases.Check(false, "C07-complete-saved-projection-and-Pod-identity"); }
         catch (InvalidOperationException) { }
         Console.WriteLine("Q243 configured cli-tail Output");

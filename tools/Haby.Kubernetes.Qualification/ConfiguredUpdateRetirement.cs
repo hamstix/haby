@@ -50,7 +50,7 @@ internal static class ConfiguredUpdateRetirement
         await admin.CoreV1.PatchNamespacedPodAsync(new(patch.ToJsonString(), V1Patch.PatchType.JsonPatch), held.Metadata.Name, ns, cancellationToken: token);
     }
     internal static async Task CompleteAsync(Kubernetes admin, IDbContextFactory<ManifestCatalogDbContext> contexts,
-        Func<InternalDurableActions> actions, DurableChangeSetCommit accepted, DeploymentReceipt prior, RuntimeBootstrap target, string targetImage,
+        Func<InternalDurableActions> actions, DurableChangeSetCommit accepted, DeploymentReceipt prior, RuntimeBootstrap target, DeploymentIntent targetIntent,
         V1Pod held, ConcurrentQueue<Guid> requests,
         Func<CancellationToken, Action<DeploymentRecipientDiagnostic>, Task<RecipientObservation>> recipients,
         Func<RecipientObservation, bool> validateRecipients, Func<CancellationToken, Task> drain, CancellationToken token, ConfiguredLifecycle lifetime)
@@ -105,38 +105,34 @@ internal static class ConfiguredUpdateRetirement
             if (await RuntimePublicationAuthorization.AuthorizeAsync(contexts, binding, Guid.Parse(revision), token) is null)
                 throw new InvalidOperationException("Target runtime permission unavailable.");
         requests.Clear();
-        var targetPods = await admin.CoreV1.ListNamespacedPodAsync(prior.Namespace, labelSelector: DeploymentIntents.ManagedKey + "=" + prior.ManagedWorkload.ToString("N"), cancellationToken: token);
-        var restart = targetPods.Items.Single(x => x.Metadata.DeletionTimestamp is null && x.Spec.Containers.Any(c => c.Name == prior.Projection.Container &&
-            c.Env?.Any(e => e.Name == RuntimeBootstrap.Variable && e.Value == RuntimeBootstrapCodec.Encode(target)) == true));
-        await admin.CoreV1.DeleteNamespacedPodAsync(restart.Metadata.Name, prior.Namespace,
-            new V1DeleteOptions { Preconditions = new() { Uid = restart.Metadata.Uid } }, cancellationToken: token);
-        lifetime.Mark(ConfiguredLifecycle.Handoff.RestartDeleted);
         var encodedTarget = RuntimeBootstrapCodec.Encode(target);
-        bool IsExact(V1Pod pod) => pod.Metadata.NamespaceProperty == prior.Namespace && pod.Metadata.DeletionTimestamp is null &&
-            pod.Metadata.Uid != restart.Metadata.Uid && pod.Spec.ServiceAccountName == prior.Projection.Runtime!.ServiceAccount &&
-            pod.Spec.Containers.Count(c => c.Name == prior.Projection.Container && c.Image == targetImage &&
-                c.Env?.SingleOrDefault(e => e.Name == RuntimeBootstrap.Variable)?.Value == encodedTarget) == 1;
-        V1OwnerReference? Controller(V1Pod pod) => pod.Metadata.OwnerReferences?.SingleOrDefault(x => x.Controller == true) is
-            { ApiVersion: "apps/v1", Kind: "ReplicaSet" } owner ? owner : null;
-        async Task<V1Pod?> Find(CancellationToken ct)
+        bool IsExact(V1Pod pod) => ConfiguredFreshDelivery.IsExact(pod, prior.Namespace,
+            prior.Projection.Runtime!.ServiceAccount, prior.Projection.Container, targetIntent.Target.Image, encodedTarget);
+        async Task<bool> HasExactChain(V1Pod pod, CancellationToken ct)
+        {
+            if (ConfiguredFreshDelivery.Controller(pod.Metadata, "ReplicaSet") is not { } owner) return false;
+            try
+            {
+                var set = await admin.AppsV1.ReadNamespacedReplicaSetAsync(owner.Name, prior.Namespace, cancellationToken: ct);
+                return ConfiguredFreshDelivery.HasExactParent(set, owner, prior.Namespace, prior.Name, prior.Uid);
+            }
+            catch (HttpOperationException error) when (error.Response?.StatusCode == HttpStatusCode.NotFound) { return false; }
+        }
+        async Task<V1Pod?> Find(string? excludedUid, CancellationToken ct)
         {
             var pods = await admin.CoreV1.ListNamespacedPodAsync(prior.Namespace,
                 labelSelector: DeploymentIntents.ManagedKey + "=" + prior.ManagedWorkload.ToString("N"), cancellationToken: ct);
-            foreach (var pod in pods.Items.Where(IsExact))
-            {
-                if (Controller(pod) is not { } owner) continue;
-                try
-                {
-                    var set = await admin.AppsV1.ReadNamespacedReplicaSetAsync(owner.Name, prior.Namespace, cancellationToken: ct);
-                    if (set.Metadata.Uid == owner.Uid && set.Metadata.DeletionTimestamp is null &&
-                        set.Metadata.OwnerReferences?.SingleOrDefault(x => x.Controller == true) is
-                            { ApiVersion: "apps/v1", Kind: "Deployment" } parent &&
-                        parent.Uid == prior.Uid && parent.Name == prior.Name) return pod;
-                }
-                catch (HttpOperationException error) when (error.Response?.StatusCode == HttpStatusCode.NotFound) { }
-            }
-            return null;
+            var pod = ConfiguredFreshDelivery.SingleCandidate(pods.Items, excludedUid, IsExact);
+            return pod is not null && await HasExactChain(pod, ct) ? pod : null;
         }
+        var restart = await Find(null, token) ?? throw new InvalidOperationException("Exact restart recipient was not found.");
+        var deployment = await admin.AppsV1.ReadNamespacedDeploymentAsync(prior.Name, prior.Namespace, cancellationToken: token);
+        DeploymentObjects.Ownership(DeploymentObjects.Read(deployment), targetIntent);
+        if (deployment.Metadata.Uid != prior.Uid || deployment.Metadata.DeletionTimestamp is not null)
+            throw new InvalidOperationException("Exact restart Deployment was not found.");
+        await admin.CoreV1.DeleteNamespacedPodAsync(restart.Metadata.Name, prior.Namespace,
+            new V1DeleteOptions { Preconditions = new() { Uid = restart.Metadata.Uid } }, cancellationToken: token);
+        lifetime.Mark(ConfiguredLifecycle.Handoff.RestartDeleted);
         async Task<bool> HasMarker(V1Pod pod, CancellationToken ct)
         {
             if (pod.Status?.ContainerStatuses?.Any(c => c.Name == prior.Projection.Container && c.State?.Running is not null) != true) return false;
@@ -153,7 +149,11 @@ internal static class ConfiguredUpdateRetirement
             try
             {
                 var current = await admin.CoreV1.ReadNamespacedPodAsync(pod.Metadata.Name, prior.Namespace, cancellationToken: ct);
-                return IsExact(current) && Controller(current)?.Uid == Controller(pod)?.Uid ? current : null;
+                var currentOwner = ConfiguredFreshDelivery.Controller(current.Metadata, "ReplicaSet");
+                var originalOwner = ConfiguredFreshDelivery.Controller(pod.Metadata, "ReplicaSet");
+                return IsExact(current) && currentOwner is not null && originalOwner is not null &&
+                    currentOwner.Uid == originalOwner.Uid && currentOwner.Name == originalOwner.Name &&
+                    await HasExactChain(current, ct) ? current : null;
             }
             catch (HttpOperationException error) when (error.Response?.StatusCode == HttpStatusCode.NotFound) { return null; }
         }
@@ -161,7 +161,7 @@ internal static class ConfiguredUpdateRetirement
         using (var delivery = lifetime.Start(ConfiguredLifecycle.Kind.Delivery))
         {
             while (!await ConfiguredFreshDelivery.IsDeliveredAsync(documentIds.All(requests.Contains), restart.Metadata.Uid,
-                Find, HasMarker, Confirm, delivery.Token)) await Task.Delay(100, delivery.Token);
+                ct => Find(restart.Metadata.Uid, ct), HasMarker, Confirm, delivery.Token)) await Task.Delay(100, delivery.Token);
             delivery.Complete();
             lifetime.Functional.Complete();
             Check(documentIds.All(requests.Contains), "U12-old-rights-denied-target-exact-delivery-stable-binding");
