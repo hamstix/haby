@@ -1,13 +1,13 @@
 # ADR-061: Focused development, nightly regression and release qualification
 
-- Status: Accepted; amended 2026-11-24 and 2026-11-30
+- Status: Accepted; amended 2026-11-24 and 2026-12-01
 - Original date: 2026-11-18
-- Implementation: Policy acceptance is not workflow deployment. [Issue #297](https://github.com/hamstix/haby/issues/297) implements this amendment separately from frozen issue #263.
+- Implementation: Policy acceptance is not workflow deployment. Issue #297 implemented the November 24 amendment. Issue #337 tracks the December 1 amendment.
 - Supersedes: The original full-qualification-before-every-merge requirement in this ADR and conflicting merge-gate wording in ADR-056 and development guides, after the safe mechanical transition below.
 
 ## Context
 
-The 2026-11-30 amendment below is the latest accepted policy. Until its separate
+The 2026-12-01 amendment below is the latest accepted policy. Until its separate
 implementation is deployed, distinguish existing workflow behavior from that policy.
 After deployment it supersedes ALL per-PR PostgreSQL requirements below, including
 targeted tests, fixed smoke and shared/sensitive/unknown-change full fallback.
@@ -145,7 +145,7 @@ bounded implementation with active work; preserve the next functional priority
 for pre-Commit import correction and do not revive the frozen #263 campaign as a
 prerequisite. Docs acceptance alone declares neither P3 completion nor a release.
 
-## Accepted amendment 2026-11-30: PostgreSQL outside individual-PR gates
+## Accepted amendment 2026-12-01: PostgreSQL outside individual-PR gates
 
 ### Decision and tradeoff
 
@@ -198,7 +198,7 @@ survive restart and not await repeated user permission for these agreed actions.
 
 ### Implementation and independent architect verification
 
-Implement immediately after PR #333, in a separate scoped issue using the
+Implement issue #337 immediately under the 2026-12-01 priority override using the
 [implementation/review card](../development/postgresql-block-qualification.md).
 Do not silently change #333's current qualification in flight. Reconcile the
 separately authorized two-hour/fail-fast change without duplicate implementations.

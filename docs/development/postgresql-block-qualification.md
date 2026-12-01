@@ -1,7 +1,8 @@
 # Remove PostgreSQL from individual-PR gates
 
-Authority: [ADR-061 amendment 2026-11-30](../adr/0061-focused-development-and-final-qualification.md).
-Schedule immediately after PR #333; preserve current #333 evidence and gates. This
+Authority: [ADR-061 amendment 2026-12-01](../adr/0061-focused-development-and-final-qualification.md).
+Implement issue #337 immediately under the December 1 priority override; PR #333
+is not a prerequisite. Preserve its failed/cancelled evidence without retry. This
 is a CI/control policy change, not product functionality or a fixture rewrite.
 
 ## Code-agent task
