@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+& "$PSScriptRoot/test-execution-deadline-cleanup.ps1"
 . "$PSScriptRoot/invoke-test-with-deadline.ps1"
 function Require([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 $directory = Join-Path ([IO.Path]::GetTempPath()) ('haby-execution-deadline-' + [Guid]::NewGuid().ToString('N'))

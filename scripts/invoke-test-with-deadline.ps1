@@ -72,7 +72,7 @@ function Invoke-HabyOwnedTestProcess {
             GracefulRequested = $gracefulRequested
             ForcedTermination = $forced
             TerminationConfirmed = $terminated
-            Cleanup = $(if ($forced -or -not $terminated) { 'unknown' } else { 'not-applicable' })
+            Cleanup = $(if ($timedOut -or $forced -or -not $terminated) { 'unknown' } else { 'not-applicable' })
         }
     } finally {
         if ($stdoutStream) { $stdoutStream.Dispose() }
