@@ -43,7 +43,12 @@ reporting/cleanup jobs and optional focused contours are excluded. It writes bou
 identity/status evidence before stopping only its owned test child once, records
 `cancelled-peer`/exit 130, and leaves enclosing cleanup/export/upload steps alive.
 Restart reads live state before using a terminal journal; an uncertain prior kill
-never targets a new process. No Actions cancel-run write or repository settings
+never targets a new process. Build and Kubernetes PR jobs use the same synthetic
+merge SHA for checkout, run title and peer identity. PostgreSQL default children
+receive explicit `HABY_TEST_PEER_CONTROL=required`; the hosted helper selects one
+Node executable and preserves the caller working directory. Manual full
+infrastructure qualification participates with read-only Actions permission;
+focused diagnostics and scheduled infrastructure remain independent like nightly. No Actions cancel-run write or repository settings
 mutation is used. Missing/failed monitoring is a closed outcome, never green.
 
 Current public main branch rules expose only creation/deletion requirements;

@@ -1,5 +1,5 @@
 name: Kubernetes Deployment kernel
-run-name: Haby tests ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }} merge
+run-name: Haby tests ${{ inputs.candidate || github.sha }} merge
 on:
   workflow_call:
     inputs:
@@ -50,7 +50,7 @@ permissions:
   contents: read
   actions: read
 env:
-  HABY_TEST_CANDIDATE: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+  HABY_TEST_CANDIDATE: ${{ inputs.candidate || github.sha }}
   HABY_TEST_PURPOSE: merge
   GH_TOKEN: ${{ github.token }}
 jobs:
@@ -85,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
@@ -138,7 +138,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'focused-only-not-final-' || '' }}kubernetes-configured-deployment-${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'focused-only-not-final-' || '' }}kubernetes-configured-deployment-${{ inputs.candidate || github.sha }}
           path: |
             .artifacts/configured-deployment/evidence.txt
             .artifacts/configured-deployment/cases.json
@@ -164,7 +164,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
@@ -234,7 +234,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
@@ -271,7 +271,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'focused-only-not-final-' || '' }}kubernetes-deployment-kernel-${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'focused-only-not-final-' || '' }}kubernetes-deployment-kernel-${{ inputs.candidate || github.sha }}
           path: |
             .artifacts/deployment-kernel/evidence.txt
             .artifacts/deployment-kernel/cases.json

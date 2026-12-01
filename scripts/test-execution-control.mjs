@@ -3,10 +3,10 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 
-const workflows = new Set(['build.yml','merge-qualification.yml','final-qualification.yml','kubernetes-qualification.yml','kubernetes-deployment-kernel.yml','block-postgresql.yml']);
+const workflows = new Set(['build.yml','merge-qualification.yml','final-qualification.yml','kubernetes-qualification.yml','kubernetes-deployment-kernel.yml','block-postgresql.yml','infrastructure-qualification.yml']);
 const mandatory = new Set(['validate','Native AOT (win-x64)','Native AOT (linux-x64)','postgresql-integration',
-  'qualification','configured-deployment','durable-actions','deployment-kernel']);
-const title = /^Haby tests ([0-9a-f]{40}) (merge|release|block|nightly)$/;
+  'owned-infrastructure','qualification','configured-deployment','durable-actions','deployment-kernel']);
+const title = /^Haby tests ([0-9a-f]{40}) (merge|release|block|nightly|infrastructure)$/;
 export function peerFailure(repository, candidate, runs) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^[0-9a-f]{40}$/.test(candidate)) throw new Error('Invalid coordination identity.');
   for (const run of runs) {
@@ -144,8 +144,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const root=resolve('.artifacts/test-control',`${process.env.GITHUB_RUN_ID ?? 'local'}-${process.env.GITHUB_RUN_ATTEMPT ?? '1'}-${job}`);
   const token=process.env.GH_TOKEN;
   try {
+    if (process.env.HABY_TEST_PEER_CONTROL === 'required' && !token) throw new Error('Required peer monitoring credential unavailable.');
     process.exitCode = await execute({file,args,repository,candidate,statePath:root+'/state.json',evidencePath:root+'/outcome.json',
-      readPeers:token && process.env.HABY_TEST_PURPOSE !== 'nightly' ? ()=>snapshot(repository,token,candidate,process.env.GITHUB_RUN_ID) : null,
+      readPeers:token && !['nightly','diagnostic'].includes(process.env.HABY_TEST_PURPOSE) ? ()=>snapshot(repository,token,candidate,process.env.GITHUB_RUN_ID) : null,
       terminate:async child=>{
         const wait = (process, milliseconds) => new Promise(resolve=>{
           if (process.exitCode !== null || process.signalCode !== null) { resolve(true); return; }

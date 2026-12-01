@@ -27,6 +27,7 @@ env:
   HABY_TEST_CANDIDATE: ${{ inputs.candidate || github.sha }}
   HABY_TEST_PURPOSE: ${{ inputs.purpose || 'merge' }}
   GH_TOKEN: ${{ github.token }}
+  HABY_TEST_PEER_CONTROL: required
 
 jobs:
   validate:
@@ -119,6 +120,11 @@ jobs:
             .artifacts/fast/safe/results.trx
           if-no-files-found: error
           retention-days: 14
+
+      - name: Verify default PostgreSQL child peer-control wiring
+        if: steps.routing.outputs.full == 'true'
+        shell: pwsh
+        run: ./scripts/test-postgresql-peer-control.ps1
 
       - name: Verify shared elapsed execution deadline
         if: steps.routing.outputs.full == 'true'

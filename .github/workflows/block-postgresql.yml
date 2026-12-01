@@ -44,6 +44,8 @@ jobs:
           const declaration=git('.', 'log','--format=%H','--diff-filter=A','--','docs/development/postgresql-blocks.json').trim().split(/\s+/).at(-1);
           if (!/^[0-9a-f]{40}$/.test(declaration) || declaration === process.env.EXPECTED_HEAD) throw Error('Block must be declared before its completion candidate.');
           git('.', 'merge-base','--is-ancestor',declaration,process.env.EXPECTED_HEAD);
+          const original=JSON.parse(git('.', 'show',declaration+':docs/development/postgresql-blocks.json'))[process.env.BLOCK];
+          if (!original || JSON.stringify(original) !== JSON.stringify(block)) throw Error('Block identity must match its prior declaration.');
           appendFileSync(process.env.GITHUB_OUTPUT,'source='+process.env.EXPECTED_HEAD+'\n');
           appendFileSync(process.env.GITHUB_STEP_SUMMARY,'Declared block '+process.env.BLOCK+'; issues '+block.issues.join(', ')+'; declaration '+declaration+'; source '+process.env.EXPECTED_HEAD+'; tree '+git('.','rev-parse',process.env.EXPECTED_HEAD+'^{tree}').trim()+'. No release credit.\n');"
   regression:

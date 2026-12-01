@@ -1,4 +1,5 @@
 name: Infrastructure qualification
+run-name: Haby tests ${{ github.sha }} ${{ (inputs.nightly_full_rehearsal || github.event_name == 'schedule') && 'nightly' || (inputs.testcase != '' || inputs.testgroup != '') && 'diagnostic' || 'infrastructure' }}
 
 on:
   schedule:
@@ -24,6 +25,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   nightly-rehearsal:
@@ -44,7 +46,9 @@ jobs:
     env:
       HABY_TEST_SOURCE_ROOT: ${{ github.workspace }}
       HABY_TEST_CANDIDATE: ${{ github.sha }}
-      HABY_TEST_PURPOSE: infrastructure
+      HABY_TEST_PURPOSE: ${{ (inputs.nightly_full_rehearsal || github.event_name == 'schedule') && 'nightly' || (inputs.testcase != '' || inputs.testgroup != '') && 'diagnostic' || 'infrastructure' }}
+      GH_TOKEN: ${{ github.token }}
+      HABY_TEST_PEER_CONTROL: required
     steps:
       - uses: actions/checkout@v4
         with:

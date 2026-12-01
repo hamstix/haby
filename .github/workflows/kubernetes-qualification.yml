@@ -1,5 +1,5 @@
 name: Kubernetes qualification
-run-name: Haby tests ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }} merge
+run-name: Haby tests ${{ inputs.candidate || github.sha }} merge
 on:
   workflow_call:
     inputs:
@@ -18,7 +18,7 @@ permissions:
   contents: read
   actions: read
 env:
-  HABY_TEST_CANDIDATE: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+  HABY_TEST_CANDIDATE: ${{ inputs.candidate || github.sha }}
   HABY_TEST_PURPOSE: merge
   GH_TOKEN: ${{ github.token }}
 jobs:
@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:

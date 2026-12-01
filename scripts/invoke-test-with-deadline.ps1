@@ -21,10 +21,11 @@ function Invoke-HabyOwnedTestProcess {
     }
 
     $info = [Diagnostics.ProcessStartInfo]::new()
-    if ($env:GITHUB_ACTIONS -eq 'true' -and [IO.Path]::GetFileNameWithoutExtension($File) -ceq 'dotnet') {
+    if ($env:HABY_TEST_PEER_CONTROL -eq 'required' -and [IO.Path]::GetFileNameWithoutExtension($File) -ceq 'dotnet') {
         $Arguments = @((Join-Path $PSScriptRoot 'test-execution-control.mjs'), $File) + $Arguments
-        $File = (Get-Command node -CommandType Application -ErrorAction Stop).Source
+        $File = @(Get-Command node -CommandType Application -ErrorAction Stop)[0].Source
     }
+    $info.WorkingDirectory = (Get-Location).ProviderPath
     $info.FileName = $File
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true

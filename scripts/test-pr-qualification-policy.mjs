@@ -97,3 +97,31 @@ test('installed Merge reducer succeeds without PG, then refuses stale or incompl
   assert.equal((await run()).outcome,'failure');
  } finally {rmSync(root,{recursive:true,force:true});}
 });
+
+test('PR Build and Kubernetes bind title, checkout and peer candidate to the same synthetic merge SHA',()=>{
+ for(const workflow of ['build','kubernetes-qualification','kubernetes-deployment-kernel']) {
+  const source=readFileSync(new URL('../.github/workflows/'+workflow+'.yml',import.meta.url),'utf8');
+  assert(source.includes('HABY_TEST_CANDIDATE: ${{ inputs.candidate || github.sha }}'));
+  assert(!source.includes('pull_request.head.sha'));
+  assert(source.includes('ref: ${{ inputs.candidate || github.sha }}'));
+ }
+});
+test('manual full infrastructure has explicit peer control; optional and scheduled work stays separate',()=>{
+ const source=readFileSync(new URL('../.github/workflows/infrastructure-qualification.yml',import.meta.url),'utf8');
+ for(const required of ['GH_TOKEN: ${{ github.token }}','  actions: read','HABY_TEST_PEER_CONTROL: required','run-name: Haby tests']) assert(source.includes(required));
+ assert(source.includes("'diagnostic'"));assert(source.includes("'nightly'"));
+ const build=readFileSync(new URL('../.github/workflows/build.yml',import.meta.url),'utf8');
+ assert(build.includes('HABY_TEST_PEER_CONTROL: required'));
+});
+
+test('actual block admission binds the selected definition to the prior declaration, without issue orchestration',()=>{
+ const source=readFileSync(new URL('../.github/workflows/block-postgresql.yml',import.meta.url),'utf8');
+ const program=source.match(/node --input-type=module -e "([\s\S]*?)"\r?\n/)[1].replace(/^\s*import .+;\r?$/gm,'');
+ const admit=Function('process','appendFileSync','readFileSync','git',program);
+ const key='workload-adoption-328-331', block={issues:[328,329,330,331],boundary:'one declared large block'};
+ const run=(original,current=block)=>admit({env:{GITHUB_REF:'refs/heads/main',EXPECTED_HEAD:'c'.repeat(40),GITHUB_SHA:'c'.repeat(40),BLOCK:key}},()=>{},()=>JSON.stringify({[key]:current}),(_root,command)=>command==='log'?'b'.repeat(40):command==='show'?JSON.stringify(original?{[key]:original}:{}):command==='rev-parse'?'d'.repeat(40):'');
+ run(block);
+ assert.throws(()=>run(null));
+ assert.throws(()=>run(block,{issues:[999,1000],boundary:'redefined per repair'}));
+ assert(!source.includes('graphql'));assert(!source.includes('issues.get'));
+});

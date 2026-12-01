@@ -87,3 +87,9 @@ test('live reconciliation refuses stale owning identity and truncated jobs, with
  mode='stale';await assert.rejects(()=>snapshot(repository,'fake',candidate,88,fetcher));
  mode='overflow';await assert.rejects(()=>snapshot(repository,'fake',candidate,88,fetcher));
 });
+
+test('manual infrastructure mandatory peer participates but focused and nightly never do',()=>{
+ const run={...failed,path:'.github/workflows/infrastructure-qualification.yml',event:'workflow_dispatch',display_title:`Haby tests ${candidate} infrastructure`,jobs:[{...failed.jobs[0],name:'owned-infrastructure'}]};
+ assert(peerFailure(repository,candidate,[run]));
+ for(const purpose of ['diagnostic','nightly']) assert.equal(peerFailure(repository,candidate,[{...run,display_title:`Haby tests ${candidate} ${purpose}`}]),null);
+});
