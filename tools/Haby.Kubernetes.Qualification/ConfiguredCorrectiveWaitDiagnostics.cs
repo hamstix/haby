@@ -1,8 +1,10 @@
 using Grpc.Core;
+using Haby.Operator.Contracts;
 
-// Retain only three scalar flags and a closed category, never the reply or exception.
+// Retain only three scalar flags and closed categories, never the reply or exception.
 internal sealed class ConfiguredCorrectiveWaitDiagnostics(CancellationToken outer) : IDisposable
 {
+    internal enum AwaitSite { Unknown, WaitRpc, PollDelay }
     internal enum FailureKind
     {
         None, OuterCanceled, LinkedCanceled, RpcOK, RpcCancelled, RpcUnknown, RpcInvalidArgument, RpcDeadlineExceeded,
@@ -12,14 +14,17 @@ internal sealed class ConfiguredCorrectiveWaitDiagnostics(CancellationToken oute
     private CancellationToken linked;
     private bool submitted, seen, ready, applied, retirement, disposed;
     private string completion = "unknown";
+    private string memberOutcome = "unknown", memberCode = "unknown";
     private FailureKind failure;
+    private AwaitSite failedAt;
     internal void Submitted()
     {
         if (submitted || disposed) return;
         submitted = true; Emit("Q243 configured corrective Submitted");
     }
     internal void Link(CancellationToken value) => linked = value;
-    internal void Reply(bool currentReady, bool currentApplied, bool retirementCompleted, string? reason)
+    internal void Reply(bool currentReady, bool currentApplied, bool retirementCompleted, string? reason,
+        IList<GenerationReadinessMember>? members = null)
     {
         seen = true; ready = currentReady; applied = currentApplied; retirement = retirementCompleted;
         completion = reason switch
@@ -36,11 +41,28 @@ internal sealed class ConfiguredCorrectiveWaitDiagnostics(CancellationToken oute
             "recipient-evidence-incomplete" => "recipient-evidence-incomplete",
             _ => "unknown"
         };
+        memberOutcome = members?.Count > 1 ? "multiple" : "unknown";
+        memberCode = "unknown";
+        if (members?.Count != 1) return;
+        var member = members[0];
+        memberOutcome = member.Outcome switch
+        {
+            "Ready" or "Pending" or "Conflict" or "Unavailable" or "Refused" or "NotSubmitted" or "NotObserved" => member.Outcome,
+            _ => "unknown"
+        };
+        memberCode = member.Code switch
+        {
+            "ready" or "rollout-pending" or "progress-deadline" or "status-invalid" or "owned-state-conflict" or
+            "object-absent" or "api-access-denied" or "observation-unavailable" or "api-rejected" or "input-invalid" or
+            "not-submitted" or "not-observed" => member.Code,
+            _ => "unknown"
+        };
     }
-    internal void Failed(Exception error)
+    internal void Failed(Exception error, AwaitSite site = AwaitSite.Unknown)
     {
         // Token states describe observed ownership, not the ultimate cause of an exception.
         if (failure != FailureKind.None) return;
+        failedAt = site;
         failure = outer.IsCancellationRequested ? FailureKind.OuterCanceled : linked.IsCancellationRequested ? FailureKind.LinkedCanceled :
             error is RpcException rpc ? rpc.StatusCode switch
             {
@@ -64,15 +86,16 @@ internal sealed class ConfiguredCorrectiveWaitDiagnostics(CancellationToken oute
                 _ => FailureKind.RpcOther
             } : FailureKind.UnknownException;
     }
-    internal static string FailureRecord(FailureKind value) => "Q243 configured corrective Failure " +
-        (value != FailureKind.None && Enum.IsDefined(value) ? value : FailureKind.UnknownException);
+    internal static string FailureRecord(FailureKind value, AwaitSite site) => "Q243 configured corrective Failure " +
+        (value != FailureKind.None && Enum.IsDefined(value) ? value : FailureKind.UnknownException) + " " +
+        (site is AwaitSite.WaitRpc or AwaitSite.PollDelay ? site : AwaitSite.Unknown);
     public void Dispose()
     {
         if (disposed) return;
         disposed = true;
         string Flag(bool value) => seen ? value ? "true" : "false" : "unknown";
-        Emit($"Q243 configured corrective Wait {Flag(ready)} {Flag(applied)} {Flag(retirement)} {completion}");
-        if (failure != FailureKind.None) Emit(FailureRecord(failure));
+        Emit($"Q243 configured corrective Wait {Flag(ready)} {Flag(applied)} {Flag(retirement)} {completion} {memberOutcome} {memberCode}");
+        if (failure != FailureKind.None) Emit(FailureRecord(failure, failedAt));
     }
     private static void Emit(string value)
     {

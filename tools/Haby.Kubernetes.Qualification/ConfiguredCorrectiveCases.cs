@@ -151,6 +151,7 @@ internal static class ConfiguredCorrectiveCases
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.SubmitWait);
         using (var waitDiagnostics = new ConfiguredCorrectiveWaitDiagnostics(token))
         {
+            var awaitSite = ConfiguredCorrectiveWaitDiagnostics.AwaitSite.Unknown;
             try
             {
                 if ((await client.SubmitGenerationAsync(new() { DeploymentId = original.DeploymentId, Generation = accepted.Commit.Generation }, cancellationToken: token)).Outcome != "submitted")
@@ -161,6 +162,7 @@ internal static class ConfiguredCorrectiveCases
                 var iteration = 0;
                 while (true)
                 {
+                    awaitSite = ConfiguredCorrectiveWaitDiagnostics.AwaitSite.WaitRpc;
                     var ready = await client.WaitGenerationAsync(new()
                     {
                         DeploymentId = original.DeploymentId,
@@ -168,12 +170,14 @@ internal static class ConfiguredCorrectiveCases
                         RequestId = "configured-corrected-" + iteration++,
                         Settings = new() { MaximumRounds = 1 }
                     }, cancellationToken: deadline.Token);
-                    waitDiagnostics.Reply(ready.CurrentReady, ready.CurrentApplied, ready.RetirementCompleted, ready.CompletionReason);
+                    awaitSite = ConfiguredCorrectiveWaitDiagnostics.AwaitSite.Unknown;
+                    waitDiagnostics.Reply(ready.CurrentReady, ready.CurrentApplied, ready.RetirementCompleted, ready.CompletionReason, ready.Members);
                     if (ready.CurrentReady && ready.CurrentApplied && ready.RetirementCompleted) break;
+                    awaitSite = ConfiguredCorrectiveWaitDiagnostics.AwaitSite.PollDelay;
                     await Task.Delay(100, deadline.Token);
                 }
             }
-            catch (Exception error) { waitDiagnostics.Failed(error); throw; }
+            catch (Exception error) { waitDiagnostics.Failed(error, awaitSite); throw; }
         }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.Retirement);

@@ -1,4 +1,6 @@
 using Grpc.Core;
+using Haby.Operator.Contracts;
+using static ConfiguredCorrectiveWaitDiagnostics.AwaitSite;
 
 // Data-only producer controls. Never connect to Host, PostgreSQL or Kubernetes.
 internal static class ConfiguredCorrectiveWaitControls
@@ -21,21 +23,25 @@ internal static class ConfiguredCorrectiveWaitControls
         Scenario("success", () =>
         {
             var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None);
-            for (var i = 0; i < 10000; i++) { value.Submitted(); value.Reply(false, false, false, "protected-password"); }
-            value.Reply(true, true, true, "applied"); value.Dispose(); value.Dispose(); value.Submitted();
+            var pending = new GenerationReadinessMember { Subject = "protected-subject", Outcome = "Pending", Code = "rollout-pending" };
+            for (var i = 0; i < 10000; i++) { value.Submitted(); value.Reply(false, false, false, "protected-password", [pending]); }
+            value.Reply(true, true, true, "applied", [new() { Outcome = "Ready", Code = "ready" }]);
+            value.Dispose(); value.Dispose(); value.Submitted();
         }, 2, false);
         Scenario("local", () =>
         {
             using var local = new CancellationTokenSource();
             using var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None);
-            value.Submitted(); value.Link(local.Token); value.Reply(true, false, false, "prerequisite-incomplete");
-            local.Cancel(); local.Dispose(); value.Failed(new OperationCanceledException("protected-password"));
+            value.Submitted(); value.Link(local.Token);
+            value.Reply(false, false, false, "not-ready", [new() { Outcome = "Pending", Code = "rollout-pending" }]);
+            local.Cancel(); local.Dispose(); value.Failed(new OperationCanceledException("protected-password"), PollDelay);
         }, 3, true);
         Scenario("outer", () =>
         {
             using var outer = new CancellationTokenSource(); using var linked = new CancellationTokenSource();
             using var value = new ConfiguredCorrectiveWaitDiagnostics(outer.Token);
-            value.Link(linked.Token); linked.Cancel(); outer.Cancel(); linked.Dispose(); outer.Dispose(); value.Failed(new RpcException(new(StatusCode.Internal, "protected-details")));
+            value.Link(linked.Token); linked.Cancel(); outer.Cancel(); linked.Dispose(); outer.Dispose();
+            value.Failed(new RpcException(new(StatusCode.Internal, "protected-details")), WaitRpc);
         }, 2, true);
         Scenario("unknown", () =>
         {
@@ -43,22 +49,38 @@ internal static class ConfiguredCorrectiveWaitControls
             try
             {
                 using var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None);
-                try { value.Submitted(); value.Reply(false, false, false, "protected-details"); throw primary; }
+                try
+                {
+                    value.Submitted();
+                    value.Reply(false, false, false, "protected-details", [new() { Outcome = "protected-outcome", Code = "protected-code" }]);
+                    throw primary;
+                }
                 catch (Exception error) { value.Failed(error); throw; }
             }
             catch (Exception error) { observed = error; }
             if (!ReferenceEquals(primary, observed)) throw new InvalidOperationException("Primary exception replaced.");
         }, 3, true);
+        Scenario("multiple", () =>
+        {
+            using var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None);
+            value.Reply(false, false, false, "not-ready", [new() { Outcome = "Pending", Code = "progress-deadline" }, new() { Outcome = "protected-outcome" }]);
+        }, 1, false);
+        Scenario("empty", () =>
+        {
+            using var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None);
+            value.Reply(false, false, false, "not-ready", [new() { Outcome = "Pending", Code = "progress-deadline" }]);
+            value.Reply(false, false, false, "not-ready", []);
+        }, 1, false);
         foreach (var status in Enum.GetValues<StatusCode>())
             Scenario("rpc" + (int)status, () =>
             {
                 using var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None);
-                value.Failed(new RpcException(new(status, "protected-details")));
+                value.Failed(new RpcException(new(status, "protected-details")), WaitRpc);
             }, 2, true);
         Scenario("rpcOther", () =>
         {
             using var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None);
-            value.Failed(new RpcException(new((StatusCode)999, "protected-details")));
+            value.Failed(new RpcException(new((StatusCode)999, "protected-details")), WaitRpc);
         }, 2, true);
         // Reporting IO must not replace a primary result, even while unwinding.
         var primaryIO = new InvalidOperationException("protected-primary"); Exception? observedIO = null;
