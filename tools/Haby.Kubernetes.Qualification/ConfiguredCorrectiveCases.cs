@@ -9,6 +9,7 @@ using Haby.Operator.Contracts;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql;
 using Haby.PostgreSql.IntegrationTests;
+using k8s;
 using Npgsql;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -17,8 +18,9 @@ internal static class ConfiguredCorrectiveCases
 {
     internal static async Task<DeploymentReceipt> Run(ServiceProvider services, ManifestOperator.ManifestOperatorClient client,
         string environment, JsonNode template, string image, PostgreSqlFixture fixture,
-        ConfiguredCorrectiveAdapterObservation correctiveObservation, CancellationToken token)
+        ConfiguredCorrectiveAdapterObservation correctiveObservation, Kubernetes admin, ConfiguredLifecycle lifetime)
     {
+        var token = lifetime.Functional.Token;
         using var diagnostics = new ConfiguredCorrectiveDiagnostics();
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         EnvironmentRecordId environmentRecord;
@@ -180,7 +182,17 @@ internal static class ConfiguredCorrectiveCases
                     await Task.Delay(100, deadline.Token);
                 }
             }
-            catch (Exception error) { waitDiagnostics.Failed(error, awaitSite); throw; }
+            catch (Exception error)
+            {
+                waitDiagnostics.Failed(error, awaitSite);
+                if (awaitSite is ConfiguredCorrectiveWaitDiagnostics.AwaitSite.WaitRpc or ConfiguredCorrectiveWaitDiagnostics.AwaitSite.PollDelay)
+                {
+                    var snapshot = adapterScope.Close() is not null && accepted.Commit.DeploymentId == original.DeploymentId
+                        ? await ConfiguredCorrectivePodSnapshot.CaptureAsync(admin, previous, image, lifetime) : default;
+                    waitDiagnostics.PodSnapshot(snapshot);
+                }
+                throw;
+            }
         }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.Retirement);

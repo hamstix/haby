@@ -18,6 +18,9 @@ internal sealed class ConfiguredCorrectiveWaitDiagnostics(CancellationToken oute
     private string memberOutcome = "unknown", memberCode = "unknown";
     private FailureKind failure;
     private AwaitSite failedAt;
+    private ConfiguredCorrectivePodSnapshot.Result? podSnapshot;
+
+    internal void PodSnapshot(ConfiguredCorrectivePodSnapshot.Result snapshot) => podSnapshot ??= snapshot;
     internal void Submitted()
     {
         if (submitted || disposed) return;
@@ -87,9 +90,11 @@ internal sealed class ConfiguredCorrectiveWaitDiagnostics(CancellationToken oute
                 _ => FailureKind.RpcOther
             } : FailureKind.UnknownException;
     }
-    internal static string FailureRecord(FailureKind value, AwaitSite site) => "Q243 configured corrective Failure " +
+    internal static string FailureRecord(FailureKind value, AwaitSite site, ConfiguredCorrectivePodSnapshot.Result? snapshot = null) =>
+        "Q243 configured corrective Failure " +
         (value != FailureKind.None && Enum.IsDefined(value) ? value : FailureKind.UnknownException) + " " +
-        (site is AwaitSite.WaitRpc or AwaitSite.PollDelay ? site : AwaitSite.Unknown);
+        (site is AwaitSite.WaitRpc or AwaitSite.PollDelay ? site : AwaitSite.Unknown) +
+        (snapshot is { } result && site is AwaitSite.WaitRpc or AwaitSite.PollDelay ? " PodSnapshot " + result.Record : "");
     public void Dispose()
     {
         if (disposed) return;
@@ -97,7 +102,7 @@ internal sealed class ConfiguredCorrectiveWaitDiagnostics(CancellationToken oute
         var lastAdapter = ConfiguredCorrectiveAdapterObservation.Terminal(adapterScope?.Close());
         string Flag(bool value) => seen ? value ? "true" : "false" : "unknown";
         Emit($"Q243 configured corrective Wait {Flag(ready)} {Flag(applied)} {Flag(retirement)} {completion} {memberOutcome} {memberCode} LastAdapter {lastAdapter}");
-        if (failure != FailureKind.None) Emit(FailureRecord(failure, failedAt));
+        if (failure != FailureKind.None) Emit(FailureRecord(failure, failedAt, podSnapshot));
     }
     private static void Emit(string value)
     {

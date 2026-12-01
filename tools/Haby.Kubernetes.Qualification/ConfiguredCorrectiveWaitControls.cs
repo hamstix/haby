@@ -97,6 +97,14 @@ internal static class ConfiguredCorrectiveWaitControls
                 null!, subject, null!, null!, "fixture", target.Operation, target.ManagedWorkload, null);
             scope.Returned(context, DeploymentIntents.Encode(target), DeploymentIntents.Encode(receipt), observation);
         }, 1, false);
+        Scenario("podSnapshot", () =>
+        {
+            using var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None);
+            value.Submitted();
+            value.Failed(new RpcException(new(StatusCode.Unavailable, "protected-error")), WaitRpc);
+            value.PodSnapshot(new(ConfiguredCorrectivePodSnapshot.Replacement.RunningUnready, true, true));
+            value.PodSnapshot(default);
+        }, 3, true);
         foreach (var status in Enum.GetValues<StatusCode>())
             Scenario("rpc" + (int)status, () =>
             {

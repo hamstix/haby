@@ -20,7 +20,7 @@ foreach($name in @('full','negative')){
     foreach($proof in @('Diagnostic workload: configured corrective Submitted','Diagnostic workload: configured corrective Wait true true true applied Ready ready LastAdapter unknown')){
         if($proof -cnotin $parsed.Records){throw 'Whole envelope lost submitted/latest wait record.'}
     }
-    if($name -ceq 'negative' -and 'Diagnostic workload: configured corrective Failure LinkedCanceled PollDelay' -cnotin $parsed.Records){throw 'Whole negative envelope lost wait failure category or site.'}
+    if($name -ceq 'negative' -and 'Diagnostic workload: configured corrective Failure RpcResourceExhausted PollDelay PodSnapshot RunningUnready true true' -cnotin $parsed.Records){throw 'Whole negative envelope lost wait failure category or site.'}
     if(($parsed.Records -join "`n") -match 'protected-secret'){throw 'Protected text survived.'}
     $actual=@($parsed.Records | Where-Object {$_ -cmatch '^PASS configured-[CRABU][0-9]{2}-'})
     $ledger=Get-Content "$PSScriptRoot/../tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json" -Raw | ConvertFrom-Json

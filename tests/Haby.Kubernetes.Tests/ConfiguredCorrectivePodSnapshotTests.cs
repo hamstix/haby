@@ -1,0 +1,207 @@
+using System.Net;
+using System.Text.Json.Nodes;
+using Haby.Kubernetes;
+using k8s;
+using k8s.Models;
+using Xunit;
+using static ConfiguredCorrectivePodSnapshot;
+
+namespace Haby.Kubernetes.Tests;
+
+public sealed class ConfiguredCorrectivePodSnapshotTests
+{
+    private const string Image = "registry.invalid/protected-corrected:v2";
+
+    private static (DeploymentReceipt Receipt, V1ReplicaSetList Sets, V1PodList Pods) Fixture()
+    {
+        var intent = ConfiguredDeploymentTests.Intent();
+        var obj = DeploymentReadinessTests.ReadyObject(intent);
+        var receipt = DeploymentObjects.Receipt(obj, intent, ConfirmationSource.Response);
+        var corrected = DeploymentObjects.Create(intent with { Target = intent.Target with { Image = Image } });
+        var prior = DeploymentObjects.Create(intent);
+        V1ObjectMeta Metadata(string name, string kind, string ownerName, string ownerUid) => new()
+        {
+            NamespaceProperty = receipt.Namespace,
+            Name = name,
+            Uid = "protected-" + name,
+            Labels = new Dictionary<string, string>(prior.Metadata.Labels),
+            OwnerReferences = [new() { ApiVersion = "apps/v1", Kind = kind, Name = ownerName, Uid = ownerUid, Controller = true }]
+        };
+        V1ReplicaSet Set(string name, V1PodTemplateSpec template) => new()
+        {
+            Metadata = Metadata(name, "Deployment", receipt.Name, receipt.Uid),
+            Spec = new() { Selector = new() { MatchLabels = template.Metadata.Labels }, Template = template }
+        };
+        var current = Set("current", corrected.Spec.Template);
+        var old = Set("old", prior.Spec.Template);
+        var pod = new V1Pod
+        {
+            Metadata = Metadata("replacement", "ReplicaSet", current.Metadata.Name, current.Metadata.Uid),
+            Spec = corrected.Spec.Template.Spec,
+            Status = new()
+            {
+                Conditions = [new() { Type = "Ready", Status = "False" }],
+                ContainerStatuses = [new() { Name = receipt.Projection.Container, State = new() { Running = new() } }]
+            }
+        };
+        pod.Spec.NodeName = "protected-node";
+        var oldPod = new V1Pod
+        {
+            Metadata = Metadata("old-pod", "ReplicaSet", old.Metadata.Name, old.Metadata.Uid),
+            Spec = prior.Spec.Template.Spec
+        };
+        oldPod.Metadata.DeletionTimestamp = DateTime.UtcNow;
+        return (receipt, new() { Metadata = new() { ResourceVersion = "1" }, Items = [current, old] },
+            new() { Metadata = new() { ResourceVersion = "2" }, Items = [pod, oldPod] });
+    }
+
+    [Theory]
+    [InlineData("Absent")]
+    [InlineData("Unscheduled")]
+    [InlineData("Waiting")]
+    [InlineData("ImagePull")]
+    [InlineData("RunningUnready")]
+    [InlineData("Ready")]
+    [InlineData("Exited")]
+    [InlineData("Terminating")]
+    public void Separates_replacement_from_the_old_terminating_replica(string expected)
+    {
+        var (receipt, sets, pods) = Fixture();
+        var replacement = pods.Items[0];
+        var status = replacement.Status.ContainerStatuses[0];
+        switch (expected)
+        {
+            case "Absent": pods.Items.RemoveAt(0); break;
+            case "Unscheduled": replacement.Spec.NodeName = null; break;
+            case "Waiting": status.State = new() { Waiting = new() { Reason = "protected-wait" } }; break;
+            case "ImagePull": status.State = new() { Waiting = new() { Reason = "ImagePullBackOff", Message = "protected-event" } }; break;
+            case "Ready": status.Ready = true; replacement.Status.Conditions[0].Status = "True"; break;
+            case "Exited": status.State = new() { Terminated = new() { Reason = "protected-exit" } }; break;
+            case "Terminating": replacement.Metadata.DeletionTimestamp = DateTime.UtcNow; break;
+        }
+
+        Assert.Equal(expected + " true true", Classify(receipt, Image, sets, pods).Record);
+    }
+
+    [Theory]
+    [InlineData("recreated")]
+    [InlineData("dangling")]
+    [InlineData("mixed")]
+    [InlineData("ambiguous")]
+    [InlineData("duplicate")]
+    [InlineData("continued")]
+    [InlineData("over-limit")]
+    [InlineData("invalid-state")]
+    [InlineData("wrong-pod-image")]
+    [InlineData("wrong-probe")]
+    public void Refuses_uncertain_or_inconsistent_ownership_and_state(string defect)
+    {
+        var (receipt, sets, pods) = Fixture();
+        switch (defect)
+        {
+            case "recreated": sets.Items[0].Metadata.OwnerReferences[0].Uid = "protected-recreated-deployment"; break;
+            case "dangling": pods.Items[0].Metadata.OwnerReferences[0].Uid = "protected-missing-set"; break;
+            case "mixed": sets.Items[0].Spec.Template.Spec.Containers[0].Image = "protected-third-image"; break;
+            case "ambiguous": sets.Items[0].Metadata.OwnerReferences.Add(sets.Items[0].Metadata.OwnerReferences[0]); break;
+            case "duplicate": pods.Items.Add(pods.Items[0]); break;
+            case "continued": sets.Metadata.ContinueProperty = "protected-page"; break;
+            case "over-limit": pods.Items = Enumerable.Repeat(pods.Items[0], Limit + 1).ToList(); break;
+            case "invalid-state": pods.Items[0].Status.ContainerStatuses[0].State.Waiting = new(); break;
+            case "wrong-pod-image":
+                pods.Items[0].Spec = KubernetesJson.Deserialize<V1PodSpec>(KubernetesJson.Serialize(pods.Items[0].Spec));
+                pods.Items[0].Spec.Containers[0].Image = receipt.Projection.Image;
+                break;
+            case "wrong-probe":
+                sets.Items[0].Spec.Template.Spec.Containers[0].ReadinessProbe = new() { HttpGet = new() { Path = "/protected-unready", Port = 8080 } };
+                break;
+        }
+
+        Assert.Equal("Unknown unknown unknown", Classify(receipt, Image, sets, pods).Record);
+    }
+
+    [Theory]
+    [InlineData("ordinary", 2)]
+    [InlineData("cancel-before", 0)]
+    [InlineData("cancel-between", 1)]
+    [InlineData("low-functional", 0)]
+    [InlineData("read-error", 1)]
+    public async Task Caps_requests_and_preserves_existing_cleanup_admission(string mode, int expectedRequests)
+    {
+        var (receipt, sets, pods) = Fixture();
+        using var outer = new CancellationTokenSource();
+        var clock = new AdjustableClock();
+        using var lifetime = new ConfiguredLifecycle(outer.Token, clock, _ => { });
+        var requests = new List<string>();
+        var paths = new List<string>();
+        if (mode == "cancel-before") outer.Cancel();
+        if (mode == "low-functional") clock.Ticks = TimeSpan.FromSeconds(149.5).Ticks;
+        using var transport = new KernelTests.FakeApi((request, _) =>
+        {
+            requests.Add(request.RequestUri!.Query);
+            paths.Add(request.RequestUri.AbsolutePath);
+            if (mode == "cancel-between") outer.Cancel();
+            if (mode == "read-error") return new(HttpStatusCode.Forbidden);
+            var json = request.RequestUri.AbsolutePath.EndsWith("/replicasets", StringComparison.Ordinal)
+                ? KubernetesJson.Serialize(sets) : KubernetesJson.Serialize(pods);
+            return KernelTests.Reply(200, JsonNode.Parse(json)!.AsObject());
+        });
+        using var admin = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, transport);
+
+        var result = await CaptureAsync(admin, receipt, Image, lifetime);
+        Assert.Equal(mode == "ordinary" ? "RunningUnready true true" : "Unknown unknown unknown", result.Record);
+        Assert.Equal(expectedRequests, requests.Count);
+        Assert.All(requests, query =>
+        {
+            Assert.Contains("limit=16", query, StringComparison.Ordinal);
+            Assert.Contains("labelSelector=", query, StringComparison.Ordinal);
+        });
+        if (expectedRequests > 0) Assert.EndsWith("/replicasets", paths[0], StringComparison.Ordinal);
+        if (expectedRequests > 1) Assert.EndsWith("/pods", paths[1], StringComparison.Ordinal);
+        Assert.All(transport.Methods, method => Assert.Equal("GET", method));
+        if (!outer.IsCancellationRequested)
+        {
+            using var cleanup = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
+            Assert.Equal(TimeSpan.FromSeconds(20), cleanup.Remaining);
+            cleanup.Complete();
+        }
+    }
+
+    [Fact]
+    public async Task Diagnostic_deadline_cancels_the_list_without_canceling_outer_or_cleanup()
+    {
+        var (receipt, _, _) = Fixture();
+        using var transport = new BlockingList();
+        using var admin = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, transport);
+        using var lifetime = new ConfiguredLifecycle(report: _ => { });
+
+        Assert.Equal("Unknown unknown unknown", (await CaptureAsync(admin, receipt, Image, lifetime)).Record);
+        Assert.Equal(1, transport.Calls);
+        Assert.True(transport.Canceled);
+        Assert.False(lifetime.Token.IsCancellationRequested);
+        Assert.False(lifetime.Functional.Token.IsCancellationRequested);
+        using var cleanup = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
+        Assert.False(cleanup.Token.IsCancellationRequested);
+        cleanup.Complete();
+    }
+
+    private sealed class BlockingList : DelegatingHandler
+    {
+        internal int Calls { get; private set; }
+        internal bool Canceled { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Calls++;
+            try { await Task.Delay(TimeSpan.FromSeconds(5), token); }
+            catch (OperationCanceledException) { Canceled = true; throw; }
+            return new(HttpStatusCode.RequestTimeout);
+        }
+    }
+
+    private sealed class AdjustableClock : TimeProvider
+    {
+        internal long Ticks { get; set; }
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Ticks;
+    }
+}

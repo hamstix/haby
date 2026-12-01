@@ -444,8 +444,16 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                     $unknownFlags=@($parts[4..6] | Where-Object {$_ -ceq 'unknown'}).Count
                     if($unknownFlags -notin @(0,3) -or ($unknownFlags -eq 3 -and @($parts[7..9] | Where-Object {$_ -cne 'unknown'}).Count)){return $invalid}
                 }elseif($parts[3] -ceq 'Failure'){
-                    if($parts.Count -ne 6 -or $parts[4] -cnotin @('OuterCanceled','LinkedCanceled','RpcOK','RpcCancelled','RpcUnknown','RpcInvalidArgument','RpcDeadlineExceeded','RpcNotFound','RpcAlreadyExists','RpcPermissionDenied','RpcResourceExhausted','RpcFailedPrecondition','RpcAborted','RpcOutOfRange','RpcUnimplemented','RpcInternal','RpcUnavailable','RpcDataLoss','RpcUnauthenticated','RpcOther','UnknownException') -or
+                    if($parts.Count -notin @(6,10) -or $parts[4] -cnotin @('OuterCanceled','LinkedCanceled','RpcOK','RpcCancelled','RpcUnknown','RpcInvalidArgument','RpcDeadlineExceeded','RpcNotFound','RpcAlreadyExists','RpcPermissionDenied','RpcResourceExhausted','RpcFailedPrecondition','RpcAborted','RpcOutOfRange','RpcUnimplemented','RpcInternal','RpcUnavailable','RpcDataLoss','RpcUnauthenticated','RpcOther','UnknownException') -or
                         $parts[5] -cnotin @('WaitRpc','PollDelay','Unknown')){return $invalid}
+                    if($parts.Count -eq 10){
+                        if($parts[5] -ceq 'Unknown' -or $parts[6] -cne 'PodSnapshot'){return $invalid}
+                        if($parts[7] -ceq 'Unknown'){
+                            if($parts[8] -cne 'unknown' -or $parts[9] -cne 'unknown'){return $invalid}
+                        }elseif($parts[7] -cnotin @('Absent','Unscheduled','Waiting','ImagePull','RunningUnready','Ready','Exited','Terminating') -or
+                            $parts[8] -cnotin @('true','false') -or $parts[9] -cnotin @('true','false') -or
+                            ($parts[7] -ceq 'Terminating' -and $parts[9] -cne 'true')){return $invalid}
+                    }
                     $hasFailure=$true
                 }else{
                     if($parts.Count -notin @(5,6) -or $parts[3] -cnotin @('Setup','Preflight','InitialPlanCommit','ExecuteResource','BadSubmitWait','CorrectivePlanCommit','SubmitWait','Retirement','OidProof')){return $invalid}

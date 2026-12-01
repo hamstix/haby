@@ -16,6 +16,7 @@
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredDeploymentUpdateDiagnostics.cs" Link="ConfiguredDeploymentUpdateDiagnostics.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredDeploymentUpdateHandler.cs" Link="ConfiguredDeploymentUpdateHandler.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredCorrectiveAdapterObservation.cs" Link="ConfiguredCorrectiveAdapterObservation.cs" />
+    <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredCorrectivePodSnapshot.cs" Link="ConfiguredCorrectivePodSnapshot.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredCorrectiveReadinessHandler.cs" Link="ConfiguredCorrectiveReadinessHandler.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredDeploymentPatchStatus.cs" Link="ConfiguredDeploymentPatchStatus.cs" />
     <ProjectReference Include="../../src/Haby.PostgreSql/Haby.PostgreSql.csproj" />
