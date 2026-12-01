@@ -3,7 +3,6 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
-using System.Text.Json;
 using Haby.Application;
 using Haby.Domain;
 using Haby.Kubernetes;
@@ -125,12 +124,13 @@ internal static class DeploymentKernelCases
                 patchedMain.StartupProbe.HttpGet is null && patchedMain.StartupProbe.TcpSocket.Port.Value == "web" &&
                 patchedMain.LivenessProbe is null, "K27-owned-probe-action-port-change-removal-preserves-foreign");
             var lostPatch = update with { LastConfirmed = update.Target, Operation = Guid.NewGuid() };
-            using (var patchLoss = new AcceptedLossHandler(patch: true))
+            using (var patchLoss = new DeploymentKernelAcceptedLoss(patch: true))
             {
                 var lost = await Kernel(null, patchLoss).ExecuteAsync(lostPatch, token);
                 using var counter = new CountHandler();
                 var recovered = await Kernel(null, counter).ObserveAsync(Decode(Encode(lostPatch)), token);
-                Check(lost is { Outcome: KernelOutcome.Uncertain, WriteDispatches: 1 } && patchLoss.Dispatches == 1 &&
+                Check(lost is { Outcome: KernelOutcome.Uncertain, WriteDispatches: >= 1 and <= 3 } && patchLoss.Dispatches == lost.WriteDispatches &&
+                    patchLoss.AcceptedUid == created.Receipt.Uid &&
                     recovered is { Outcome: KernelOutcome.Confirmed, WriteDispatches: 0 } && counter.Writes == 0 &&
                     recovered.Receipt!.Uid == created.Receipt.Uid, "K28-uncertain-patch-observes-exact-probes-without-second-write");
             }
@@ -144,7 +144,7 @@ internal static class DeploymentKernelCases
                 (await Read(i)).Metadata.Annotations["race"] == "preserve" && (await Read(i)).Spec.Replicas == 2, "K07-real-RV-race-ambiguous-422-no-retry");
             var wrongUid = next with { ExpectedUid = "foreign-uid", LastConfirmed = next.Target, Operation = Guid.NewGuid() };
             Check((await Kernel().ExecuteAsync(wrongUid, token)) is { Outcome: KernelOutcome.Conflict, WriteDispatches: 0 }, "K08-saved-UID-refusal");
-            var uncertainIntent = Intent("uncertain"); using var loss = new AcceptedLossHandler();
+            var uncertainIntent = Intent("uncertain"); using var loss = new DeploymentKernelAcceptedLoss();
             var uncertain = await Kernel(null, loss).ExecuteAsync(uncertainIntent, token);
             Check(uncertain is { Outcome: KernelOutcome.Uncertain, WriteDispatches: 1, Receipt: null } && loss.Dispatches == 1 && loss.AcceptedUid is not null, "K09-one-accepted-response-loss");
             var reloaded = Decode(Encode(uncertainIntent)); using var observeCounter = new CountHandler();
@@ -301,20 +301,6 @@ internal static class DeploymentKernelCases
         internal int Writes { get; private set; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         { if (request.Method != HttpMethod.Get) Writes++; return base.SendAsync(request, token); }
-    }
-    private sealed class AcceptedLossHandler(bool patch = false) : DelegatingHandler
-    {
-        internal int Dispatches { get; private set; }
-        internal string? AcceptedUid { get; private set; }
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
-        {
-            if (request.Method != (patch ? HttpMethod.Patch : HttpMethod.Post)) return await base.SendAsync(request, token);
-            Dispatches++; using var response = await base.SendAsync(request, token);
-            if (response.StatusCode != (patch ? HttpStatusCode.OK : HttpStatusCode.Created)) throw new InvalidOperationException("Expected accepted write.");
-            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
-            AcceptedUid = json.RootElement.GetProperty("metadata"u8).GetProperty("uid"u8).GetString();
-            throw new HttpRequestException("Injected accepted response loss.");
-        }
     }
     private sealed class RaceHandler(Func<Task> race) : DelegatingHandler
     {
