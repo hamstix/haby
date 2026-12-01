@@ -6,6 +6,7 @@
     <Compile Include="../DeploymentReplacementObservation.cs" Link="DeploymentReplacementObservation.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/DeploymentKernelReplacement.cs" Link="DeploymentKernelReplacement.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/DeploymentKernelAcceptedLoss.cs" Link="DeploymentKernelAcceptedLoss.cs" />
+    <Compile Include="../../tools/Haby.Kubernetes.Qualification/DeploymentKernelK28Diagnostics.cs" Link="DeploymentKernelK28Diagnostics.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredDeploymentUpdateTarget.cs" Link="ConfiguredDeploymentUpdateTarget.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredFixtureDrain.cs" Link="ConfiguredFixtureDrain.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredLifecycle.cs" Link="ConfiguredLifecycle.cs" />

@@ -129,6 +129,9 @@ internal static class DeploymentKernelCases
                 var lost = await Kernel(null, patchLoss).ExecuteAsync(lostPatch, token);
                 using var counter = new CountHandler();
                 var recovered = await Kernel(null, counter).ObserveAsync(Decode(Encode(lostPatch)), token);
+                Console.WriteLine(DeploymentKernelK28Diagnostics.Format(lost.Outcome, lost.Code, recovered.Outcome, recovered.Code,
+                    patchLoss.Dispatches, patchLoss.AcceptedResponses, patchLoss.RejectedResponses, lost.WriteDispatches, recovered.WriteDispatches,
+                    counter.Writes, patchLoss.AcceptedUid == created.Receipt.Uid, recovered.Receipt?.Uid == created.Receipt.Uid));
                 Check(lost is { Outcome: KernelOutcome.Uncertain, WriteDispatches: >= 1 and <= 3 } && patchLoss.Dispatches == lost.WriteDispatches &&
                     patchLoss.AcceptedUid == created.Receipt.Uid &&
                     recovered is { Outcome: KernelOutcome.Confirmed, WriteDispatches: 0 } && counter.Writes == 0 &&

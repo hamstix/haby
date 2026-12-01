@@ -43,6 +43,8 @@ public sealed class KernelAcceptedLossTests
         Assert.Equal(KernelOutcome.Uncertain, result.Outcome);
         Assert.Equal(rejections + 1, result.WriteDispatches);
         Assert.Equal(result.WriteDispatches, loss.Dispatches);
+        Assert.Equal(1, loss.AcceptedResponses);
+        Assert.Equal(rejections, loss.RejectedResponses);
         Assert.Equal(1, accepted);
         Assert.Equal("saved-uid", loss.AcceptedUid);
         var observationApi = new KernelTests.FakeApi((_, _) => KernelTests.Reply(200, live));
@@ -55,19 +57,23 @@ public sealed class KernelAcceptedLossTests
         Assert.Equal(new[] { "GET" }, observationApi.Methods);
     }
 
-    [Fact]
-    public async Task Rejected_patch_remains_a_conflict_without_accepted_loss_evidence()
+    [Theory]
+    [InlineData(403, KernelOutcome.Conflict, 1)]
+    [InlineData(500, KernelOutcome.Uncertain, 0)]
+    public async Task Nonaccepted_patch_preserves_outcome_and_does_not_invent_response_evidence(int status, KernelOutcome expected, int rejected)
     {
         var old = KernelTests.Intent();
         var intent = old with { ExpectedUid = "saved-uid", LastConfirmed = old.Target, TargetGeneration = 2, Operation = Guid.NewGuid() };
-        var api = new KernelTests.FakeApi((request, _) => KernelTests.Reply(request.Method == HttpMethod.Get ? 200 : 403, KernelTests.Object(old)));
+        var api = new KernelTests.FakeApi((request, _) => KernelTests.Reply(request.Method == HttpMethod.Get ? 200 : status, KernelTests.Object(old)));
         using var loss = new DeploymentKernelAcceptedLoss(patch: true);
         var kernel = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
             new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, loss, api))));
         var result = await kernel.ExecuteAsync(intent);
-        Assert.Equal(KernelOutcome.Conflict, result.Outcome);
+        Assert.Equal(expected, result.Outcome);
         Assert.Equal(1, result.WriteDispatches);
         Assert.Equal(1, loss.Dispatches);
+        Assert.Equal(0, loss.AcceptedResponses);
+        Assert.Equal(rejected, loss.RejectedResponses);
         Assert.Null(loss.AcceptedUid);
     }
 }
