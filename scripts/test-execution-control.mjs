@@ -66,8 +66,15 @@ export async function snapshot(repository, token, candidate, runId, fetcher = fe
   }
   return runs;
 }
+export function testChildEnvironment(environment = process.env) {
+  const child = {...environment};
+  for (const key of Object.keys(child)) {
+    if (['GH_TOKEN','GITHUB_TOKEN'].includes(key.toUpperCase())) delete child[key];
+  }
+  return child;
+}
 export async function execute({file,args,statePath,evidencePath,repository,candidate,readPeers,limitMs=7200000,
-  clock=()=>Number(process.hrtime.bigint()/1000000n),start=()=>spawn(file,args,{stdio:'inherit',windowsHide:true}),pause,terminate}) {
+  clock=()=>Number(process.hrtime.bigint()/1000000n),start=()=>spawn(file,args,{stdio:'inherit',windowsHide:true,env:testChildEnvironment()}),pause,terminate}) {
   if (!(limitMs > 0 && limitMs <= 7200000)) throw new Error('Invalid test execution limit.');
   mkdirSync(dirname(statePath),{recursive:true}); mkdirSync(dirname(evidencePath),{recursive:true});
   let state = existsSync(statePath) ? JSON.parse(readFileSync(statePath,'utf8')) : null;
@@ -156,7 +163,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
           process.once('exit',exit);
         });
         if (process.platform === 'win32') {
-          const kill=spawn('taskkill',['/pid',String(child.pid),'/t','/f'],{stdio:'ignore',windowsHide:true});
+          const kill=spawn('taskkill',['/pid',String(child.pid),'/t','/f'],{stdio:'ignore',windowsHide:true,env:testChildEnvironment()});
           kill.once('error',()=>{});
           if (!await wait(kill,5000)) { try { kill.kill(); } catch { } }
         } else {
@@ -169,6 +176,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         if (!confirmed) child.unref();
         return confirmed;
       },
-      start:()=>spawn(file,args,{stdio:'inherit',windowsHide:true,detached:process.platform !== 'win32'})});
+      start:()=>spawn(file,args,{stdio:'inherit',windowsHide:true,detached:process.platform !== 'win32',env:testChildEnvironment()})});
   } catch { process.stderr.write('Test execution control unavailable; no passing credit.\n'); process.exitCode=125; }
 }

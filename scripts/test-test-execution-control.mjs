@@ -93,3 +93,35 @@ test('manual infrastructure mandatory peer participates but focused and nightly 
  assert(peerFailure(repository,candidate,[run]));
  for(const purpose of ['diagnostic','nightly']) assert.equal(peerFailure(repository,candidate,[{...run,display_title:`Haby tests ${candidate} ${purpose}`}]),null);
 });
+
+test('real controller retains reconciliation token while spawned PR test child receives neither token',async()=>{
+ const {spawnSync}=await import('node:child_process');
+ const {fileURLToPath,pathToFileURL}=await import('node:url');
+ const root=mkdtempSync(join(tmpdir(),'haby-token-isolation-'));
+ try {
+  const marker=join(root,'controller-read.txt'),hook=join(root,'fetch.mjs');
+  writeFileSync(hook,`
+import {writeFileSync} from 'node:fs';
+const run={id:88,run_attempt:1,repository:{full_name:'example/project'},path:'.github/workflows/build.yml',event:'pull_request',display_title:'Haby tests ${candidate} merge',run_started_at:'2026-12-01T10:00:00Z',updated_at:'2026-12-01T10:00:00Z'};
+globalThis.fetch=async (url,options)=>{
+ if(options.headers.authorization!=='Bearer synthetic-controller-token'||process.env.GH_TOKEN!=='synthetic-controller-token')throw Error('Controller credential unavailable');
+ writeFileSync(${JSON.stringify(marker)},'controller authenticated');
+ return new Response(JSON.stringify(url.includes('/jobs?')?{total_count:0,jobs:[]}:url.includes('actions/runs?')?{total_count:1,workflow_runs:[run]}:run),{status:200,headers:{'content-type':'application/json'}});
+};`);
+  const result=spawnSync(process.execPath,[fileURLToPath(new URL('./test-execution-control.mjs',import.meta.url)),process.execPath,'-e',
+   "if(Object.keys(process.env).some(key=>['GH_TOKEN','GITHUB_TOKEN'].includes(key.toUpperCase())))process.exit(7);if(process.env.HABY_TEST_NON_SECRET!=='preserved')process.exit(8);"],
+   {cwd:root,encoding:'utf8',timeout:20000,env:{...process.env,GH_TOKEN:'synthetic-controller-token',GITHUB_TOKEN:'synthetic-defensive-token',
+    HABY_TEST_NON_SECRET:'preserved',HABY_TEST_PEER_CONTROL:'required',HABY_TEST_PURPOSE:'merge',HABY_TEST_CANDIDATE:candidate,
+    GITHUB_REPOSITORY:repository,GITHUB_RUN_ID:'88',GITHUB_RUN_ATTEMPT:'1',GITHUB_JOB:'token-test',NODE_OPTIONS:'--import '+pathToFileURL(hook).href}});
+  assert.equal(result.status,0,'Spawned test child must receive neither GitHub token');
+  assert.equal(readFileSync(marker,'utf8'),'controller authenticated');
+ } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+
+test('child environment removes credential keys case-insensitively without mutating controller environment',async()=>{
+ const {testChildEnvironment}=await import('./test-execution-control.mjs');
+ const controller={GH_TOKEN:'synthetic',github_token:'synthetic',Gh_ToKeN:'synthetic',PATH:'preserved',HABY_TEST_CANDIDATE:candidate};
+ assert.deepEqual(testChildEnvironment(controller),{PATH:'preserved',HABY_TEST_CANDIDATE:candidate});
+ assert.equal(controller.GH_TOKEN,'synthetic');assert.equal(controller.github_token,'synthetic');assert.equal(controller.Gh_ToKeN,'synthetic');
+});
