@@ -2,8 +2,8 @@ using Haby.Application;
 using Haby.Domain;
 
 // Delegate every capability unchanged; observe returned results before the caller's fault hook.
-internal sealed class ConfiguredDeploymentUpdateHandler(IInternalActionHandler inner,
-    Action<ConfiguredDeploymentUpdateDiagnostics.Stage, InternalActionResult> record) : IInternalActionHandler, IInternalReadinessHandler, IInternalRecipientObserver
+internal class ConfiguredDeploymentUpdateHandler(IInternalActionHandler inner,
+    Action<ConfiguredDeploymentUpdateDiagnostics.Stage, InternalActionResult>? record) : IInternalActionHandler, IInternalReadinessHandler, IInternalRecipientObserver
 {
     public int ObservationSeconds(string intent, string receipt) => ((IInternalReadinessHandler)inner).ObservationSeconds(intent, receipt);
     public bool ValidateObservation(string intent, string receipt, RolloutObservation observation) => ((IInternalReadinessHandler)inner).ValidateObservation(intent, receipt, observation);
@@ -29,13 +29,13 @@ internal sealed class ConfiguredDeploymentUpdateHandler(IInternalActionHandler i
     public async ValueTask<InternalActionResult> ExecuteAsync(InternalActionContext context, string payload, CancellationToken token)
     {
         var result = await inner.ExecuteAsync(context, payload, token);
-        record(ConfiguredDeploymentUpdateDiagnostics.Stage.DelegateExecute, result);
+        record?.Invoke(ConfiguredDeploymentUpdateDiagnostics.Stage.DelegateExecute, result);
         return result;
     }
     public async ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token)
     {
         var result = await inner.ObserveAsync(context, payload, token);
-        record(ConfiguredDeploymentUpdateDiagnostics.Stage.DelegateObserve, result);
+        record?.Invoke(ConfiguredDeploymentUpdateDiagnostics.Stage.DelegateObserve, result);
         return result;
     }
 }

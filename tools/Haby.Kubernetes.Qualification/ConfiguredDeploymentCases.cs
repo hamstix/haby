@@ -134,8 +134,10 @@ internal static class ConfiguredDeploymentCases
             var identity = new InternalRuntimeIdentityAction(secrets, (connection, ct) => KubernetesClientFactory.CreateFixture(connection, secrets, [], ct));
             var deployment = new InternalDeploymentAction(secrets, connection => new DeploymentKernel(connection.Binding,
                 ct => KubernetesClientFactory.CreateFixture(connection, secrets, [new CountCreates(() => Interlocked.Increment(ref deploymentWrites))], ct)));
-            var correctiveUpdate = new InternalDeploymentAction(secrets, connection => new DeploymentKernel(connection.Binding,
-                ct => KubernetesClientFactory.CreateFixture(connection, secrets, [], ct)), update: true);
+            var correctiveObservation = new ConfiguredCorrectiveAdapterObservation();
+            var correctiveUpdate = new ConfiguredCorrectiveReadinessHandler(new InternalDeploymentAction(secrets,
+                connection => new DeploymentKernel(connection.Binding,
+                    ct => KubernetesClientFactory.CreateFixture(connection, secrets, [], ct)), update: true), correctiveObservation);
             InternalDurableActions CreateActions() => new(contexts, [identity, deployment, correctiveUpdate], services.GetServices<IProviderConfigurationCodec>(), services.GetServices<IExternalOperationOutputContract>(),
                 services.GetRequiredService<DurableActionAdmission>(), services.GetRequiredService<DurableOperationSerialization>(), observationClock,
                 fault: point =>
@@ -499,7 +501,7 @@ internal static class ConfiguredDeploymentCases
                 string environment;
                 await using (var read = await contexts.CreateDbContextAsync(token))
                     environment = (await read.Environments.AsNoTracking().SingleAsync(token)).EnvironmentId;
-                confirmedDrain.Add(await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, token));
+                confirmedDrain.Add(await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, token));
             });
             await WithHost(() => ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
                 identity, deployment, configurationPreparation, requests, async ct =>

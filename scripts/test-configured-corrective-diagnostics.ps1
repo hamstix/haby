@@ -22,7 +22,7 @@ foreach($bad in @('Q243 configured corrective protected-secret Complete','Q243 c
 if((Read-QualificationWorkloadEvidence kernel "Q243 kernel entry start`nQ243 kernel corrective Setup Complete" '').Status -cne 'invalid'){throw 'Corrective evidence accepted in wrong contour.'}
 $success=@($phases | ForEach-Object {"Q243 configured corrective $_ Complete"})
 $worst=@($success)+@('Q243 configured corrective OidProof Rejected CopiedProof','Q243 configured corrective OidProof Failed')
-$worst+=@('Q243 configured corrective Submitted','Q243 configured corrective Wait false false false recipient-evidence-incomplete Unavailable observation-unavailable','Q243 configured corrective Failure LinkedCanceled PollDelay')
+$worst+=@('Q243 configured corrective Submitted','Q243 configured corrective Wait false false false recipient-evidence-incomplete Unavailable observation-unavailable LastAdapter fff','Q243 configured corrective Failure LinkedCanceled PollDelay')
 if($worst.Count -ne 14 -or 241+$worst.Count -gt 256){throw 'Corrective bounded suffix exceeds prior negative envelope.'}
 $prefix=("Q243 configured entry start`n"*242)
 if((Read-QualificationWorkloadEvidence configured ($prefix+($worst -join "`n")) '').Status -cne 'valid'){throw '256 record boundary changed.'}
@@ -37,33 +37,45 @@ foreach($line in $lines){
     if($line -cmatch '^CASE ([A-Za-z0-9]+)$'){$name=$Matches[1];$cases[$name]=[Collections.Generic.List[string]]::new()}
     elseif($name){$cases[$name].Add($line)}else{throw 'Unexpected corrective control output.'}
 }
-if($cases.Count -ne 24){throw 'Missing corrective wait producer scenario.'}
+if($cases.Count -ne 25){throw 'Missing corrective wait producer scenario.'}
 foreach($key in $cases.Keys){
     $records=$cases[$key];$parsed=Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`n"+($records -join "`n")) 'protected-stderr'
-    if($records.Count -gt 3 -or $parsed.Status -cne 'valid' -or $parsed.HasFailure -ne ($key -cnotin @('success','multiple','empty')) -or
+    if($records.Count -gt 3 -or $parsed.Status -cne 'valid' -or $parsed.HasFailure -ne ($key -cnotin @('success','multiple','empty','adapter')) -or
         ($parsed.Records -join "`n").Contains('protected')){throw 'Corrective producer privacy/count/failure semantics changed.'}
 }
-if(($cases['success'] -join "`n") -cne "Q243 configured corrective Submitted`nQ243 configured corrective Wait true true true applied Ready ready"){throw 'Repeated updates were emitted or latest reply lost.'}
+if(($cases['success'] -join "`n") -cne "Q243 configured corrective Submitted`nQ243 configured corrective Wait true true true applied Ready ready LastAdapter unknown"){throw 'Repeated updates were emitted or latest reply lost.'}
 if('Q243 configured corrective Failure LinkedCanceled PollDelay' -cnotin $cases['local'] -or
-    'Q243 configured corrective Wait false false false not-ready Pending rollout-pending' -cnotin $cases['local'] -or
+    'Q243 configured corrective Wait false false false not-ready Pending rollout-pending LastAdapter unknown' -cnotin $cases['local'] -or
     'Q243 configured corrective Failure OuterCanceled WaitRpc' -cnotin $cases['outer'] -or
-    'Q243 configured corrective Wait unknown unknown unknown unknown unknown unknown' -cnotin $cases['outer'] -or
+    'Q243 configured corrective Wait unknown unknown unknown unknown unknown unknown LastAdapter unknown' -cnotin $cases['outer'] -or
     'Q243 configured corrective Failure UnknownException Unknown' -cnotin $cases['unknown'] -or
-    'Q243 configured corrective Wait false false false unknown unknown unknown' -cnotin $cases['unknown'] -or
-    'Q243 configured corrective Wait false false false not-ready multiple unknown' -cnotin $cases['multiple'] -or
-    'Q243 configured corrective Wait false false false not-ready unknown unknown' -cnotin $cases['empty'] -or
+    'Q243 configured corrective Wait false false false unknown unknown unknown LastAdapter unknown' -cnotin $cases['unknown'] -or
+    'Q243 configured corrective Wait false false false not-ready multiple unknown LastAdapter unknown' -cnotin $cases['multiple'] -or
+    'Q243 configured corrective Wait false false false not-ready unknown unknown LastAdapter unknown' -cnotin $cases['empty'] -or
+    'Q243 configured corrective Wait unknown unknown unknown unknown unknown unknown LastAdapter 07c' -cnotin $cases['adapter'] -or
     'Q243 configured corrective Failure RpcOther WaitRpc' -cnotin $cases['rpcOther']){throw 'Closed failure site or latest member category lost.'}
 $rpc=@('RpcOK','RpcCancelled','RpcUnknown','RpcInvalidArgument','RpcDeadlineExceeded','RpcNotFound','RpcAlreadyExists','RpcPermissionDenied','RpcResourceExhausted','RpcFailedPrecondition','RpcAborted','RpcOutOfRange','RpcUnimplemented','RpcInternal','RpcUnavailable','RpcDataLoss','RpcUnauthenticated')
 for($i=0;$i -lt $rpc.Count;$i++){if(('Q243 configured corrective Failure '+$rpc[$i]+' WaitRpc') -cnotin $cases['rpc'+$i]){throw 'Fixed RPC status category changed.'}}
-foreach($bad in @('Q243 configured corrective Submitted extra','Q243 configured corrective Wait True false false unknown unknown unknown',
-    'Q243 configured corrective Wait true false unknown unknown unknown unknown','Q243 configured corrective Wait unknown unknown unknown applied unknown unknown',
-    'Q243 configured corrective Wait unknown unknown unknown unknown Pending rollout-pending',
-    'Q243 configured corrective Wait true false false protected-secret unknown unknown',
-    'Q243 configured corrective Wait true false false not-ready protected-secret unknown',
-    'Q243 configured corrective Wait true false false not-ready Pending protected-secret',
-    'Q243 configured corrective Wait true false false not-ready pending rollout-pending',
-    'Q243 configured corrective Wait true false false not-ready multiple rollout-pending',
+foreach($mask in @('000','004','a00','fff','unknown')){
+    $separate="Q243 configured corrective Wait unknown unknown unknown unknown unknown unknown LastAdapter $mask"
+    $parsed=Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`n"+$separate) 'protected-adapter'
+    if($parsed.Status -cne 'valid' -or ($parsed.Records -join "`n").Contains('protected')){throw 'Closed adapter observation lost or disclosed protected input.'}
+}
+foreach($bad in @('Q243 configured corrective Submitted extra','Q243 configured corrective Wait True false false unknown unknown unknown LastAdapter unknown',
+    'Q243 configured corrective Wait true false unknown unknown unknown unknown LastAdapter unknown','Q243 configured corrective Wait unknown unknown unknown applied unknown unknown LastAdapter unknown',
+    'Q243 configured corrective Wait unknown unknown unknown unknown Pending rollout-pending LastAdapter unknown',
+    'Q243 configured corrective Wait true false false protected-secret unknown unknown LastAdapter unknown',
+    'Q243 configured corrective Wait true false false not-ready protected-secret unknown LastAdapter unknown',
+    'Q243 configured corrective Wait true false false not-ready Pending protected-secret LastAdapter unknown',
+    'Q243 configured corrective Wait true false false not-ready pending rollout-pending LastAdapter unknown',
+    'Q243 configured corrective Wait true false false not-ready multiple rollout-pending LastAdapter unknown',
     'Q243 configured corrective Wait true false false not-ready',
+    'Q243 configured corrective Wait false false false not-ready Pending rollout-pending LastAdapter protected-secret',
+    'Q243 configured corrective Wait false false false not-ready Pending rollout-pending LastAdapter FFF',
+    'Q243 configured corrective Wait false false false not-ready Pending rollout-pending LastAdapter ffff',
+    'Q243 configured corrective Wait false false false not-ready Pending rollout-pending LastAdapter ff',
+    'Q243 configured corrective Wait false false false not-ready Pending rollout-pending lastAdapter fff',
+    'Q243 configured corrective Wait false false false not-ready Pending rollout-pending LastAdapter fff extra',
     'Q243 configured corrective Failure None Unknown','Q243 configured corrective Failure protected-secret Unknown',
     'Q243 configured corrective Failure RpcUnavailable','Q243 configured corrective Failure RpcUnavailable protected-secret',
     'Q243 configured corrective Failure RpcUnavailable waitRpc','Q243 configured corrective Failure RpcUnavailable WaitRpc extra')){

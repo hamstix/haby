@@ -2,7 +2,8 @@ using Grpc.Core;
 using Haby.Operator.Contracts;
 
 // Retain only three scalar flags and closed categories, never the reply or exception.
-internal sealed class ConfiguredCorrectiveWaitDiagnostics(CancellationToken outer) : IDisposable
+internal sealed class ConfiguredCorrectiveWaitDiagnostics(CancellationToken outer,
+    ConfiguredCorrectiveAdapterObservation.Scope? adapterScope = null) : IDisposable
 {
     internal enum AwaitSite { Unknown, WaitRpc, PollDelay }
     internal enum FailureKind
@@ -93,8 +94,9 @@ internal sealed class ConfiguredCorrectiveWaitDiagnostics(CancellationToken oute
     {
         if (disposed) return;
         disposed = true;
+        var lastAdapter = ConfiguredCorrectiveAdapterObservation.Terminal(adapterScope?.Close());
         string Flag(bool value) => seen ? value ? "true" : "false" : "unknown";
-        Emit($"Q243 configured corrective Wait {Flag(ready)} {Flag(applied)} {Flag(retirement)} {completion} {memberOutcome} {memberCode}");
+        Emit($"Q243 configured corrective Wait {Flag(ready)} {Flag(applied)} {Flag(retirement)} {completion} {memberOutcome} {memberCode} LastAdapter {lastAdapter}");
         if (failure != FailureKind.None) Emit(FailureRecord(failure, failedAt));
     }
     private static void Emit(string value)

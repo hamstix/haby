@@ -1,5 +1,9 @@
+using System.Collections.Immutable;
 using Grpc.Core;
-using Haby.Operator.Contracts;
+using Haby.Application;
+using Haby.Domain;
+using Haby.Kubernetes;
+using GenerationReadinessMember = Haby.Operator.Contracts.GenerationReadinessMember;
 using static ConfiguredCorrectiveWaitDiagnostics.AwaitSite;
 
 // Data-only producer controls. Never connect to Host, PostgreSQL or Kubernetes.
@@ -70,6 +74,28 @@ internal static class ConfiguredCorrectiveWaitControls
             using var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None);
             value.Reply(false, false, false, "not-ready", [new() { Outcome = "Pending", Code = "progress-deadline" }]);
             value.Reply(false, false, false, "not-ready", []);
+        }, 1, false);
+        Scenario("adapter", () =>
+        {
+            var deployment = ApplicationDeploymentId.New();
+            var subject = new ProviderInput.Workload(ManifestLocalId.Create("api"), ManifestLocalId.Create("main"));
+            var target = new DeploymentIntent(4, new(EnvironmentRecordId.New().ToString(), ProviderInstanceId.New().ToString(), 1, "haby.kubernetes/v1"),
+                "api", "main", "standard", 1, "fixture", "protected-deployment", Guid.Parse(deployment.ToString()), Guid.NewGuid(), 2, Guid.NewGuid(),
+                new("protected-container", "registry.example/app:v2", 1, "RollingUpdate", "25%", "25%", 0, 60,
+                    ImmutableSortedDictionary<string, string>.Empty, [], ImmutableSortedDictionary<string, Haby.Kubernetes.Contracts.ContainerPort>.Empty,
+                    new(null, null, null)), null, null);
+            var deploymentObject = DeploymentObjects.Read(DeploymentObjects.Create(target));
+            deploymentObject["metadata"]!["uid"] = "protected-uid";
+            deploymentObject["metadata"]!["resourceVersion"] = "1";
+            deploymentObject["metadata"]!["generation"] = 1;
+            var receipt = DeploymentObjects.Receipt(deploymentObject, target, ConfirmationSource.Response);
+            var observation = DeploymentReadiness.Evaluate(deploymentObject, target, receipt);
+            var capture = new ConfiguredCorrectiveAdapterObservation();
+            using var scope = capture.Open(deployment, target.TargetGeneration, subject);
+            using var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None, scope);
+            var context = new InternalActionContext(new(deployment, DeploymentGeneration.Create(target.TargetGeneration), OperationId.Create("fixture")),
+                null!, subject, null!, null!, "fixture", target.Operation, target.ManagedWorkload, null);
+            scope.Returned(context, DeploymentIntents.Encode(target), DeploymentIntents.Encode(receipt), observation);
         }, 1, false);
         foreach (var status in Enum.GetValues<StatusCode>())
             Scenario("rpc" + (int)status, () =>

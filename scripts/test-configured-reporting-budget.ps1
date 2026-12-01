@@ -17,7 +17,7 @@ foreach($name in @('full','negative')){
     Write-Output "Configured envelope $name`: producer-records=$count utf8-bytes=$bytes characters=$($text.Length) parser=$($parsed.Status)"
     if($parsed.Status -cne 'valid' -or $parsed.HasFailure -ne ($name -ceq 'negative')){throw 'Whole configured caller envelope exceeds diagnostic budget or loses failure.'}
     if($parsed.Records.Count -gt 256 -or $bytes -gt 1048576){throw 'Configured envelope budget widened.'}
-    foreach($proof in @('Diagnostic workload: configured corrective Submitted','Diagnostic workload: configured corrective Wait true true true applied Ready ready')){
+    foreach($proof in @('Diagnostic workload: configured corrective Submitted','Diagnostic workload: configured corrective Wait true true true applied Ready ready LastAdapter unknown')){
         if($proof -cnotin $parsed.Records){throw 'Whole envelope lost submitted/latest wait record.'}
     }
     if($name -ceq 'negative' -and 'Diagnostic workload: configured corrective Failure LinkedCanceled PollDelay' -cnotin $parsed.Records){throw 'Whole negative envelope lost wait failure category or site.'}

@@ -16,7 +16,8 @@ using Microsoft.Extensions.DependencyInjection;
 internal static class ConfiguredCorrectiveCases
 {
     internal static async Task<DeploymentReceipt> Run(ServiceProvider services, ManifestOperator.ManifestOperatorClient client,
-        string environment, JsonNode template, string image, PostgreSqlFixture fixture, CancellationToken token)
+        string environment, JsonNode template, string image, PostgreSqlFixture fixture,
+        ConfiguredCorrectiveAdapterObservation correctiveObservation, CancellationToken token)
     {
         using var diagnostics = new ConfiguredCorrectiveDiagnostics();
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -149,7 +150,9 @@ internal static class ConfiguredCorrectiveCases
         if (accepted.Status != CommitStatus.Committed) { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectiveCommit); throw new InvalidOperationException("Configured corrective acceptance refused."); }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.SubmitWait);
-        using (var waitDiagnostics = new ConfiguredCorrectiveWaitDiagnostics(token))
+        using (var adapterScope = correctiveObservation.Open(ApplicationDeploymentId.Parse(accepted.Commit.DeploymentId), accepted.Commit.Generation,
+            new(ManifestLocalId.Create("api"), ManifestLocalId.Create("main"))))
+        using (var waitDiagnostics = new ConfiguredCorrectiveWaitDiagnostics(token, adapterScope))
         {
             var awaitSite = ConfiguredCorrectiveWaitDiagnostics.AwaitSite.Unknown;
             try

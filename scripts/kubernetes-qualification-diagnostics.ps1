@@ -435,11 +435,12 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 if($parts[3] -ceq 'Submitted'){
                     if($parts.Count -ne 4){return $invalid}
                 }elseif($parts[3] -ceq 'Wait'){
-                    if($parts.Count -ne 10 -or @($parts[4..6] | Where-Object {$_ -cnotin @('true','false','unknown')}).Count -or
+                    if($parts.Count -ne 12 -or @($parts[4..6] | Where-Object {$_ -cnotin @('true','false','unknown')}).Count -or
                         $parts[7] -cnotin @('not-ready','applied','inventory-conflict','prerequisite-incomplete','generation-superseded','current-authority-unavailable','unsupported-inventory','commit-unconfirmed','old-recipients-present','recipient-evidence-incomplete','unknown') -or
                         $parts[8] -cnotin @('Ready','Pending','Conflict','Unavailable','Refused','NotSubmitted','NotObserved','unknown','multiple') -or
                         $parts[9] -cnotin @('ready','rollout-pending','progress-deadline','status-invalid','owned-state-conflict','object-absent','api-access-denied','observation-unavailable','api-rejected','input-invalid','not-submitted','not-observed','unknown') -or
-                        ($parts[8] -ceq 'multiple' -and $parts[9] -cne 'unknown')){return $invalid}
+                        ($parts[8] -ceq 'multiple' -and $parts[9] -cne 'unknown') -or
+                        $parts[10] -cne 'LastAdapter' -or $parts[11] -cnotmatch '\A(?:unknown|[0-9a-f]{3})\z'){return $invalid}
                     $unknownFlags=@($parts[4..6] | Where-Object {$_ -ceq 'unknown'}).Count
                     if($unknownFlags -notin @(0,3) -or ($unknownFlags -eq 3 -and @($parts[7..9] | Where-Object {$_ -cne 'unknown'}).Count)){return $invalid}
                 }elseif($parts[3] -ceq 'Failure'){
