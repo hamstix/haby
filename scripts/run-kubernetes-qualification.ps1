@@ -51,14 +51,34 @@ function RuntimeCall([string[]]$Arguments,[int]$Seconds=$CommandTimeoutSeconds) 
 }
 function Assert-MigrationEvidence([string]$Mode,$Result) {
     $expected=if($Mode -ceq 'direct'){'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'}else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
-    $lines=@($Result.Output -split "`r?`n")
-    if($Result.ExitCode -isnot [int] -or $Result.ExitCode -ne 0){throw 'Scoped migration harness failed.'}
-    foreach($marker in @($expected,'PASS staged owned namespace absent','PASS staged owned catalog cleanup')){
-        if(@($lines | Where-Object { $_ -ceq $marker }).Count -ne 1){throw 'Required migration evidence missing or repeated.'}
+    $exit=if($Result.ExitCode -is [int] -and $Result.ExitCode -ge 0 -and $Result.ExitCode -le 255){$Result.ExitCode}else{'unavailable'}
+    $record.Add("Migration ${Mode} exit: $exit")
+    if($Result.Output -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($Result.Output) -gt 1048576){
+        $record.Add("Migration ${Mode} evidence: unavailable")
+        throw 'Migration evidence unavailable or oversized.'
     }
+    $lines=@($Result.Output -split "`r?`n")
+    $receipts=[ordered]@{
+        'namespace-absent'='PASS staged owned namespace absent'
+        'catalog-cleanup'='PASS staged owned catalog cleanup'
+    }
+    $complete=$true
+    foreach($kind in $receipts.Keys){
+        $count=@($lines | Where-Object { $_ -ceq $receipts[$kind] }).Count
+        if($count -eq 1){$record.Add("PASS migration-$Mode-owned-$kind")}
+        else{
+            $complete=$false
+            $state=if($count -eq 0){'missing'}else{'repeated'}
+            $record.Add("Migration ${Mode} ${kind}: $state")
+        }
+    }
+    foreach($phase in @('Functional','NamespaceCleanup','Overall')){
+        $terminal=@($lines | Where-Object { $_ -cmatch ("^Q243 staged budget $phase (Complete|Failed) [0-9]{1,7} [0-9]{1,6} [0-9]{1,6} (None|Overall|Phase|User)$") })
+        if($terminal.Count -eq 1){$record.Add($terminal[0].Replace('Q243 staged budget ', "Migration $Mode budget ", [StringComparison]::Ordinal))}
+    }
+    if($exit -cne 0){throw 'Scoped migration harness failed.'}
+    if(!$complete -or @($lines | Where-Object { $_ -ceq $expected }).Count -ne 1){throw 'Required migration evidence missing or repeated.'}
     $record.Add($expected)
-    $record.Add("PASS migration-$Mode-owned-namespace-absent")
-    $record.Add("PASS migration-$Mode-owned-catalog-cleanup")
 }
 function Start-CopyOperation([ValidateSet('copy-server-ca','copy-admin-certificate','copy-admin-key','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address')][string]$Id) {
     $script:copyOperation=$Id; $script:copyNativeExit=$null
