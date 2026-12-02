@@ -42,38 +42,6 @@ foreach($name in @('full','negative')){
             'Diagnostic workload: configured cli-tail Termination')){if($proof -cnotin $parsed.Records){throw 'Repeated success hid first failure or partial cleanup.'}}
     }
 }
-# Exercise the actual reusable-workflow guard and ledger against the source-bound caller envelope.
-$workflow=Get-Content "$env:HABY_TEST_SOURCE_ROOT/.github/workflows/kubernetes-deployment-kernel.yml" -Raw
-$step=[regex]::Match($workflow,'(?ms)^      - name: Verify complete configured workload evidence?
-.*?^        run: \|?
-(.*?)^      - name:')
-$body=$step.Groups[1].Value -replace '(?m)^ {10}',''
-$inputLine='$lines = @(Get-Content .artifacts/configured-deployment/evidence.txt)'
-$outputLine='$cases | ConvertTo-Json'
-if(!$step.Success -or !$body.StartsWith($inputLine) -or !$body.Contains($outputLine)){throw 'Configured verifier test binding changed.'}
-$verify=[scriptblock]::Create('param([string[]]$lines)' + $body.Substring($inputLine.Length, $body.IndexOf($outputLine)-$inputLine.Length) + '$cases')
-$full=(Read-QualificationWorkloadEvidence configured ($sections['full'] -join "`n") '').Records
-# Source extraction enumerates lexical emission sites; UPDATE checks are emitted by nested local functions.
-$evidence=@($full | Where-Object {$_ -cnotmatch '^PASS configured-U[0-9]{2}-'})
-$evidence+=@($full | Where-Object {$_ -cmatch '^PASS configured-U[0-9]{2}-'} | Sort-Object -CaseSensitive)
-$evidence+=@('Harness: PASS','Run-owned private directory removed.','Run-owned container and 4 anonymous volumes absent.')
-$withoutR08=@($evidence | Where-Object {$_ -cnotmatch '^PASS configured-R08-'})
-$reordered=$evidence.Clone()
-$r07=@($evidence | Where-Object {$_ -cmatch '^PASS configured-R07-'})
-$r08=@($evidence | Where-Object {$_ -cmatch '^PASS configured-R08-'})
-if($r07.Count -ne 1 -or $r08.Count -ne 1){throw 'Source-bound readiness evidence is incomplete.'}
-$reordered[[array]::IndexOf($evidence,$r07[0])]=$r08[0]
-$reordered[[array]::IndexOf($evidence,$r08[0])]=$r07[0]
-Push-Location $env:HABY_TEST_SOURCE_ROOT
-try {
-    if(@(& $verify $evidence).Count -ne 40){throw 'Reusable verifier did not accept the complete 40-case envelope.'}
-    foreach($invalid in @($withoutR08,$reordered)){
-        try { & $verify $invalid | Out-Null; throw 'Reusable verifier accepted invalid R08 evidence.' }
-        catch {if($_.Exception.Message -cne 'Configured consumer evidence incomplete.'){throw}}
-    }
-} finally {Pop-Location}
-'PASS reusable configured verifier accepts complete evidence and rejects missing or reordered R08'
-
 # Aggregate limit applies to BOTH streams together, neither independently.
 foreach($streams in @(@(("Q243 configured entry start`n"*256),''),@(("Q243 configured entry start`n"*128),("Q243 configured entry start`n"*128)))){
     if((Read-QualificationWorkloadEvidence configured $streams[0] $streams[1]).Status -cne 'valid'){throw '256 record boundary changed.'}
@@ -84,3 +52,76 @@ $padding='x'*(1048576-$prefix.Length)
 if((Read-QualificationWorkloadEvidence configured ($prefix+$padding) '').Status -cne 'valid' -or
     (Read-QualificationWorkloadEvidence configured $prefix ($padding+'x')).Status -cne 'oversized'){throw 'Combined character limit changed.'}
 'PASS complete source-bound configured caller reporting envelope, ledger, partial cleanup and unchanged limits'
+
+# Verify the installed workflow against both exact configured ledger variants.
+$workflow=Get-Content "$env:HABY_TEST_SOURCE_ROOT/.github/workflows/kubernetes-deployment-kernel.yml" -Raw
+$step=[regex]::Match($workflow,'(?ms)^      - name: Verify complete configured workload evidence\r?\n.*?^        run: \|\r?\n(.*?)^      - name:')
+$body=$step.Groups[1].Value -replace '(?m)^ {10}',''
+$inputLine='$lines = @(Get-Content .artifacts/configured-deployment/evidence.txt)'
+$outputLine='$cases | ConvertTo-Json'
+if(!$step.Success -or !$body.StartsWith($inputLine) -or !$body.Contains($outputLine)){throw 'Configured verifier test binding changed.'}
+$body=$body.Substring($inputLine.Length,$body.IndexOf($outputLine)-$inputLine.Length)
+$verify=[scriptblock]::Create('param([string[]]$lines,[string]$testLedger)' +
+    $body.Replace('./tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json','$testLedger') + '$cases')
+$full=(Read-QualificationWorkloadEvidence configured ($sections['full'] -join "`n") '').Records
+$legacy=@($full | Where-Object {$_ -cnotmatch '^PASS configured-[RU][0-9]{2}-'})
+$legacy+=@($full | Where-Object {$_ -cmatch '^PASS configured-R[0-9]{2}-' -and $_ -cnotmatch '^PASS configured-R08-'})
+$r08='R08-real-Resources-first-install-correction-exact-UID-no-replay-retirement-Applied'
+$r08Pass='PASS configured-'+$r08
+$legacyU01='U01-public-update-remains-closed'
+$currentU01='U01-public-image-update-plan-and-current-check'
+$legacy+=@($full | Where-Object {$_ -cmatch '^PASS configured-U[0-9]{2}-'} | Sort-Object -CaseSensitive |
+    ForEach-Object {if($_ -ceq "PASS configured-$currentU01"){"PASS configured-$legacyU01"}else{$_}})
+$legacy+=@('Harness: PASS','Run-owned private directory removed.','Run-owned container and 4 anonymous volumes absent.')
+$currentWithoutR08=@($legacy | ForEach-Object {if($_ -ceq "PASS configured-$legacyU01"){"PASS configured-$currentU01"}else{$_}})
+$current=$currentWithoutR08+@($r08Pass)
+$unexpectedR08=$legacy+@($r08Pass)
+$reordered=@(foreach($line in $currentWithoutR08){if($line -cmatch '^PASS configured-R07-'){$r08Pass};$line})
+$originalPlan=Get-Content -LiteralPath "$env:HABY_TEST_SOURCE_ROOT/tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json" -Raw
+$method='Haby.Kubernetes.Qualification.ConfiguredDeploymentCases.Run'
+function Get-ConfiguredFixtureCase([string]$scenario) {
+    $identity=$method+"`n"+$scenario
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity))).ToLowerInvariant()
+}
+$legacyU01Case=Get-ConfiguredFixtureCase $legacyU01
+$currentU01Case=Get-ConfiguredFixtureCase $currentU01
+$r08Case=Get-ConfiguredFixtureCase $r08
+function New-ConfiguredFixturePlan([bool]$includeR08) {
+    $plan=$originalPlan | ConvertFrom-Json
+    $plan.entries=@($plan.entries | Where-Object { $_.method -cne $method -or $_.case -cne $r08Case })
+    $u01Rows=@($plan.entries | Where-Object { $_.method -ceq $method -and $_.case -cin @($legacyU01Case,$currentU01Case) })
+    if($u01Rows.Count -ne 1){throw 'Exact U01 identity missing from configured ledger.'}
+    $u01Rows[0].case=if($includeR08){$currentU01Case}else{$legacyU01Case}
+    if($includeR08){
+        $plan.entries+=@([pscustomobject]@{method=$method;case=$r08Case;suite='api-consumer';gate='kubernetes-configured-deployment';scenario=$r08;trigger='every-change'})
+    }
+    $plan
+}
+$legacyPlan=New-ConfiguredFixturePlan $false
+$currentPlan=New-ConfiguredFixturePlan $true
+$unrelated=New-ConfiguredFixturePlan $false
+($unrelated.entries | Where-Object {$_.gate -ceq 'kubernetes-configured-deployment'} | Select-Object -First 1).case='0'*64
+$legacyPath=[IO.Path]::GetTempFileName()
+$currentPath=[IO.Path]::GetTempFileName()
+$unrelatedPath=[IO.Path]::GetTempFileName()
+try {
+    $legacyPlan | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $legacyPath
+    $currentPlan | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $currentPath
+    $unrelated | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $unrelatedPath
+    if(@(& $verify $legacy $legacyPath).Count -ne 39 -or @(& $verify $current $currentPath).Count -ne 40){
+        throw 'Reusable verifier did not accept the exact legacy and R08 inventories.'
+    }
+    foreach($check in @(
+        @{lines=$currentWithoutR08;path=$currentPath;message='Configured consumer evidence incomplete.'},
+        @{lines=$unexpectedR08;path=$legacyPath;message='Configured consumer evidence incomplete.'},
+        @{lines=$reordered;path=$currentPath;message='Configured consumer evidence incomplete.'}
+        @{lines=$unexpectedR08;path=$currentPath;message='Suite identity/parameter multiplicity mismatch.'},
+        @{lines=$legacy;path=$unrelatedPath;message='Unsupported configured workload ledger.'}
+    )){
+        try { & $verify $check.lines $check.path | Out-Null; throw 'Reusable verifier accepted unsupported evidence.' }
+        catch {if($_.Exception.Message -cne $check.message){throw}}
+    }
+} finally {
+    Remove-Item -LiteralPath $legacyPath,$currentPath,$unrelatedPath
+}
+'PASS reusable configured verifier accepts exact legacy and R08 ledgers and rejects unsupported evidence'
