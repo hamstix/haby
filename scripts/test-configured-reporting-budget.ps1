@@ -58,35 +58,47 @@ $verify=[scriptblock]::Create('param([string[]]$lines,[string]$testLedger)' +
     $body.Replace('./tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json','$testLedger') + '$cases')
 $full=(Read-QualificationWorkloadEvidence configured ($sections['full'] -join "`n") '').Records
 $legacy=@($full | Where-Object {$_ -cnotmatch '^PASS configured-[RU][0-9]{2}-'})
-$legacy+=@($full | Where-Object {$_ -cmatch '^PASS configured-R[0-9]{2}-'})
-$legacy+=@($full | Where-Object {$_ -cmatch '^PASS configured-U[0-9]{2}-'} | Sort-Object -CaseSensitive)
-$legacy+=@('Harness: PASS','Run-owned private directory removed.','Run-owned container and 4 anonymous volumes absent.')
+$legacy+=@($full | Where-Object {$_ -cmatch '^PASS configured-R[0-9]{2}-' -and $_ -cnotmatch '^PASS configured-R08-'})
 $r08='R08-real-Resources-first-install-correction-exact-UID-no-replay-retirement-Applied'
 $r08Pass='PASS configured-'+$r08
 $legacyU01='U01-public-update-remains-closed'
 $currentU01='U01-public-image-update-plan-and-current-check'
+$legacy+=@($full | Where-Object {$_ -cmatch '^PASS configured-U[0-9]{2}-'} | Sort-Object -CaseSensitive |
+    ForEach-Object {if($_ -ceq "PASS configured-$currentU01"){"PASS configured-$legacyU01"}else{$_}})
+$legacy+=@('Harness: PASS','Run-owned private directory removed.','Run-owned container and 4 anonymous volumes absent.')
 $currentWithoutR08=@($legacy | ForEach-Object {if($_ -ceq "PASS configured-$legacyU01"){"PASS configured-$currentU01"}else{$_}})
 $current=$currentWithoutR08+@($r08Pass)
 $unexpectedR08=$legacy+@($r08Pass)
 $reordered=@(foreach($line in $currentWithoutR08){if($line -cmatch '^PASS configured-R07-'){$r08Pass};$line})
-$legacyPath="$env:HABY_TEST_SOURCE_ROOT/tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json"
-$originalPlan=Get-Content -LiteralPath $legacyPath -Raw
-$currentPlan=$originalPlan | ConvertFrom-Json
+$originalPlan=Get-Content -LiteralPath "$env:HABY_TEST_SOURCE_ROOT/tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json" -Raw
 $method='Haby.Kubernetes.Qualification.ConfiguredDeploymentCases.Run'
 function Get-ConfiguredFixtureCase([string]$scenario) {
     $identity=$method+"`n"+$scenario
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity))).ToLowerInvariant()
 }
 $legacyU01Case=Get-ConfiguredFixtureCase $legacyU01
-$u01Rows=@($currentPlan.entries | Where-Object {$_.method -ceq $method -and $_.case -ceq $legacyU01Case})
-if($u01Rows.Count -ne 1){throw 'Legacy U01 identity missing from configured ledger.'}
-$u01Rows[0].case=Get-ConfiguredFixtureCase $currentU01
-$currentPlan.entries+=@([pscustomobject]@{method=$method;case=(Get-ConfiguredFixtureCase $r08);suite='api-consumer';gate='kubernetes-configured-deployment';scenario=$r08;trigger='every-change'})
-$unrelated=$originalPlan | ConvertFrom-Json
+$currentU01Case=Get-ConfiguredFixtureCase $currentU01
+$r08Case=Get-ConfiguredFixtureCase $r08
+function New-ConfiguredFixturePlan([bool]$includeR08) {
+    $plan=$originalPlan | ConvertFrom-Json
+    $plan.entries=@($plan.entries | Where-Object { $_.method -cne $method -or $_.case -cne $r08Case })
+    $u01Rows=@($plan.entries | Where-Object { $_.method -ceq $method -and $_.case -cin @($legacyU01Case,$currentU01Case) })
+    if($u01Rows.Count -ne 1){throw 'Exact U01 identity missing from configured ledger.'}
+    $u01Rows[0].case=if($includeR08){$currentU01Case}else{$legacyU01Case}
+    if($includeR08){
+        $plan.entries+=@([pscustomobject]@{method=$method;case=$r08Case;suite='api-consumer';gate='kubernetes-configured-deployment';scenario=$r08;trigger='every-change'})
+    }
+    $plan
+}
+$legacyPlan=New-ConfiguredFixturePlan $false
+$currentPlan=New-ConfiguredFixturePlan $true
+$unrelated=New-ConfiguredFixturePlan $false
 ($unrelated.entries | Where-Object {$_.gate -ceq 'kubernetes-configured-deployment'} | Select-Object -First 1).case='0'*64
+$legacyPath=[IO.Path]::GetTempFileName()
 $currentPath=[IO.Path]::GetTempFileName()
 $unrelatedPath=[IO.Path]::GetTempFileName()
 try {
+    $legacyPlan | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $legacyPath
     $currentPlan | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $currentPath
     $unrelated | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $unrelatedPath
     if(@(& $verify $legacy $legacyPath).Count -ne 39 -or @(& $verify $current $currentPath).Count -ne 40){
@@ -103,6 +115,6 @@ try {
         catch {if($_.Exception.Message -cne $check.message){throw}}
     }
 } finally {
-    Remove-Item -LiteralPath $currentPath,$unrelatedPath
+    Remove-Item -LiteralPath $legacyPath,$currentPath,$unrelatedPath
 }
 'PASS reusable configured verifier accepts exact legacy and R08 ledgers and rejects unsupported evidence'
