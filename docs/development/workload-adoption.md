@@ -284,6 +284,12 @@ The scoped real fixture runs on the existing configured Linux Docker contour.
 Use `scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment
 -AdoptionMigration direct` or choose `previous` for the two-stage route. Both
 modes use an isolated catalog and namespace and produce bounded evidence.
+Their isolated fixture Host uses the existing
+`Haby:WorkloadSubmission:RequestMilliseconds` setting at `75000` for Submit.
+The Host default remains `30000`. Both modes retain the same 150-second
+functional window, 240-second child cap and separate 20-second namespace
+cleanup window. The previous mode shares its functional window across
+initial adoption and the successor, including their readiness checks.
 Ordinary and installed Merge run both focused modes in the configured job,
 after the existing configured and staged checks on the same disposable node.
 The separate [large-block workflow](../../.github/workflows/block-postgresql.yml)

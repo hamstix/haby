@@ -1231,7 +1231,7 @@ if($IsLinux){
         $binding=Join-Path $fixture ('tests/fixtures/runtime-consumer-images/'+$inputModel.key+'.json')
         New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($binding))|Out-Null
         [ordered]@{format=1;package=$HabyConsumerPackage;inputKey=$inputModel.key;digest=('sha256:'+('a'*64));builtSource=('b'*40);publisherSource=('c'*40);publisherRunId=1;proofArtifactSha256=('d'*64)}|ConvertTo-Json|Set-Content -LiteralPath $binding -Encoding utf8
-        foreach($operation in @('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){
+        foreach($operation in @('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){
             $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
@@ -1253,6 +1253,11 @@ if($IsLinux){
                         if($operation -ceq 'migration-repeated-cleanup'){$result.Output+="`nPASS staged owned namespace absent"}
                         if($operation -ceq 'migration-child-failure'){$result.Output+="`nQ331 migration submit initial cancelled Identity cancelled"}
                         elseif($operation -ceq 'migration-missing-receipt'){$result.Output+="`nQ331 migration submit initial stopped Identity protected-submit-sentinel"}
+                        elseif($operation -cin @('migration-observed','migration-observation-refused')){
+                            $observation=if($operation -ceq 'migration-observed'){'confirmed'}else{'refused'}
+                            $result.Output+="`nQ331 migration submit initial cancelled Deployment cancelled`nQ331 migration submitted observation $observation"
+                            if($operation -ceq 'migration-observation-refused'){$result.ExitCode=23}
+                        }
                         elseif($operation -ceq 'migration-direct'){$result.Output+="`nQ331 migration submit initial cancelled Deployment cancelled`nQ331 migration submit continuation submitted none none"}
                         else{$result.Output+="`nQ331 migration submit initial submitted none none"}
                         if($operation -ceq 'migration-repeated-cleanup'){$result.Output+="`nQ331 migration submit initial stopped Identity protected-duplicate-sentinel"}
@@ -1295,10 +1300,10 @@ if($IsLinux){
                 return $result
             }.GetNewClosure()
             $evidence=Join-Path $fixture ($operation+'.txt');$caught=$false
-            $migration=if($operation -ceq 'migration-direct'){@{AdoptionMigration='direct'}}elseif($operation -cin @('migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){@{AdoptionMigration='previous'}}else{@{}}
+            $migration=if($operation -cin @('migration-direct','migration-observed','migration-observation-refused')){@{AdoptionMigration='direct'}}elseif($operation -cin @('migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){@{AdoptionMigration='previous'}}else{@{}}
             try{& (Join-Path $fixture 'scripts/run-kubernetes-qualification.ps1') -Runtime docker -ConfiguredDeployment -CommandRunner $runner -EvidencePath $evidence @migration|Out-Null}catch{$caught=$true}
             $lines=@(Get-Content -LiteralPath $evidence)
-            if($caught -ne ($operation -cnotin @('none','migration-direct','migration-previous')) -or !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private) -or $lines -match 'protected-.*-sentinel'){throw 'Configured bridge or cleanup control failed'}
+            if($caught -ne ($operation -cnotin @('none','migration-direct','migration-observed','migration-previous')) -or !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private) -or $lines -match 'protected-.*-sentinel'){throw 'Configured bridge or cleanup control failed'}
             if($operation -cin @('inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address') -and
                 ('Stage: harness-start' -cin $lines -or ('Copy failure: operation='+$operation) -cnotin $lines)){throw 'Configured primary failure lost'}
             if($operation -ceq 'harness-failure' -and ('Diagnostic workload: configured C07 failed' -cnotin $lines -or
@@ -1334,6 +1339,16 @@ if($IsLinux){
                 'Harness: PASS' -cin $lines)){throw 'Repeated migration cleanup reported success'}
             if($operation -ceq 'migration-oversized' -and ('Migration previous evidence: unavailable' -cnotin $lines -or
                 'Harness: PASS' -cin $lines)){throw 'Oversized migration evidence reported success'}
+            if($operation -cin @('migration-observed','migration-observation-refused')){
+                $status=if($operation -ceq 'migration-observed'){'confirmed'}else{'refused'}
+                if("Migration direct submitted observation: $status" -cnotin $lines -or
+                    'Migration direct submit initial cancelled Deployment cancelled' -cnotin $lines -or
+                    'Migration direct submit continuation: missing' -cnotin $lines -or
+                    'PASS migration-direct-owned-namespace-absent' -cnotin $lines -or
+                    'PASS migration-direct-owned-catalog-cleanup' -cnotin $lines){
+                    throw 'Direct migration observation evidence or cleanup missing'
+                }
+            }
             if($operation -ceq 'migration-direct' -and ('Migration direct submit initial cancelled Deployment cancelled' -cnotin $lines -or
                 'Migration direct submit continuation submitted none none' -cnotin $lines)){
                 throw 'Direct migration attempt or continuation evidence missing'

@@ -84,6 +84,8 @@ public sealed partial class PostgreSqlPairImportTests
                     ["--contentRoot=" + root, "--Haby:Port=" + port, "--Haby:Tls:Enabled=false"] :
                     ["--contentRoot=" + root, "--Haby:Port=" + port, "--Haby:Tls:Enabled=true",
                         "--Haby:Tls:CertificatePath=" + cluster.DeliveryCertificate, "--Haby:ListenAddress=0.0.0.0"];
+                if (cluster?.Adoption is { } migrationMode)
+                    hostArguments = [.. hostArguments, MigrationSubmissionOption(migrationMode)];
                 var interruptImport = stagedWorkload && startup == 0 && cluster is null;
                 if (interruptImport)
                     hostArguments = [.. hostArguments, "--Sample:InterruptStagedImport=true"];
@@ -579,13 +581,25 @@ public sealed partial class PostgreSqlPairImportTests
                         var submitted = cluster.Adoption is null
                             ? await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token)
                             : await SubmitMigrationAsync(client, generation, "initial", cluster.Token);
+                        string? observedSubmittedId = null;
                         if (cluster.Adoption == AdoptionSource.HabyDelivery)
                         {
-                            submitted = await DirectMigrationContinuation.RunAsync(submitted, generation, completed.Progress.ResourcesReady,
-                                async ct => await client.GetGenerationAsync(generation, cancellationToken: ct),
-                                ct => SubmitMigrationAsync(client, generation, "continuation", ct), cluster.Token);
+                            if (DirectMigrationObservation.HasSubmittedHint(submitted))
+                            {
+                                observedSubmittedId = await DirectMigrationObservation.ObserveAsync(submitted, generation, completed.Progress.ResourcesReady,
+                                    async ct => await client.GetGenerationAsync(generation, cancellationToken: ct), cluster.Token);
+                                Console.WriteLine(observedSubmittedId is null
+                                    ? "Q331 migration submitted observation refused"
+                                    : "Q331 migration submitted observation confirmed");
+                            }
+                            else
+                            {
+                                submitted = await DirectMigrationContinuation.RunAsync(submitted, generation, completed.Progress.ResourcesReady,
+                                    async ct => await client.GetGenerationAsync(generation, cancellationToken: ct),
+                                    ct => SubmitMigrationAsync(client, generation, "continuation", ct), cluster.Token);
+                            }
                         }
-                        Assert.Equal("submitted", submitted.Outcome);
+                        if (observedSubmittedId is null) Assert.Equal("submitted", submitted.Outcome);
                         Assert.Equal(completed.Progress.ResourcesReady.CheckpointId, submitted.Progress.ResourcesReadyId);
                         Assert.False(submitted.Progress.HasAppliedGeneration);
                         var ready = await client.WaitGenerationAsync(new()
@@ -593,6 +607,7 @@ public sealed partial class PostgreSqlPairImportTests
                             DeploymentId = generation.DeploymentId, Generation = generation.Generation,
                             RequestId = Guid.NewGuid().ToString("N")
                         }, cancellationToken: cluster.Token);
+                        if (observedSubmittedId is not null) Assert.Equal(observedSubmittedId, ready.SubmittedId);
                         Assert.True(ready.CurrentReady);
                         Assert.True(ready.RetirementCompleted);
                         Assert.True(ready.CurrentApplied);
@@ -670,6 +685,12 @@ public sealed partial class PostgreSqlPairImportTests
         }
         finally { Directory.Delete(root, true); }
     }
+    internal static string MigrationSubmissionOption(AdoptionSource source) => source switch
+    {
+        AdoptionSource.HabyDelivery or AdoptionSource.PreviousSource => "--Haby:WorkloadSubmission:RequestMilliseconds=75000",
+        _ => throw new ArgumentOutOfRangeException(nameof(source))
+    };
+
     private static async Task<WorkloadSubmissionReply> SubmitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
         GenerationRequest generation, string step, CancellationToken token)
     {

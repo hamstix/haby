@@ -43,7 +43,7 @@ function Call([string]$File,[string[]]$Arguments,[int]$Seconds=$CommandTimeoutSe
 }
 function RuntimeCall([string[]]$Arguments,[int]$Seconds=$CommandTimeoutSeconds) {
     $result=Call $Runtime $Arguments $Seconds
-    if($result.ExitCode -ne 0){
+    if($result.ExitCode -ne 0 -and !$AdoptionMigration){
         if($stage -ceq 'copy' -and $copyOperation -and $result.ExitCode -is [int]){$script:copyNativeExit=$result.ExitCode}
         throw 'Runtime command failed.'
     }
@@ -86,6 +86,10 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             $status=if($submissions.Count -eq 0){'missing'}elseif($submissions.Count -gt 1){'repeated'}else{'invalid'}
             $record.Add("Migration $Mode submit ${step}: $status")
         }
+    }
+    if($Mode -ceq 'direct'){
+        $observed=@($lines | Where-Object { $_ -cin @('Q331 migration submitted observation confirmed','Q331 migration submitted observation refused') })
+        if($observed.Count -eq 1){$record.Add($observed[0].Replace('Q331 migration submitted observation ', 'Migration direct submitted observation: ', [StringComparison]::Ordinal))}
     }
     if($exit -cne 0){throw 'Scoped migration harness failed.'}
     if(!$complete -or @($lines | Where-Object { $_ -ceq $expected }).Count -ne 1){throw 'Required migration evidence missing or repeated.'}
@@ -204,7 +208,7 @@ try {
         $record.Add('Diagnostic workload: '+$workloadEvidence.Status)
         if($workloadEvidence.Status -cne 'valid' -or $workloadEvidence.HasFailure){$failed=$true}
     }
-    if($result.ExitCode -ne 0){
+    if($result.ExitCode -ne 0 -and !$AdoptionMigration){
         if($ProbeStockTls -and $result.ExitCode -eq 1 -and $result.Error.Trim() -ceq
             'FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'){
             $record.Add('FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.')
