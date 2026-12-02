@@ -561,7 +561,7 @@ message ResourceImportRequestReply {
   ResourceImportRequestStatus status = 2;
   ResourceImportRequestSummary request = 3;
 }
-message GenerationRequest { string deployment_id = 1; int64 generation = 2; }
+message GenerationRequest { string deployment_id = 1; int64 generation = 2; bool adoption_manager_handoff = 3; }
 enum CommitStatus {
   COMMIT_STATUS_UNSPECIFIED = 0;
   COMMIT_STATUS_COMMITTED = 1;

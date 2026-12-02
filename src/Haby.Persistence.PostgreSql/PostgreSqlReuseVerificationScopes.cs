@@ -74,7 +74,7 @@ public sealed class PostgreSqlReuseVerificationScopes
         var row = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
         if (row is null) return true;
         var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
-        if (workloadAdvance && row.InternalEffects && InternalResourceStage.IsInitialAcquisition(row.Inputs(), graph)) return true;
+        if (workloadAdvance && row.InternalEffects && InternalResourceStage.IsInitialObservedAcquisition(row.Inputs(), graph)) return true;
         var ids = graph.ReusedResources.Select(x => x.ManagementId).ToArray();
         return await db.ResourceManagement.AsNoTracking().AnyAsync(x => ids.Contains(x.Id) && x.Authority == ResourceLifecycleAuthority.UseAndRetain, token);
     }
@@ -126,7 +126,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                 operation is not null && graph.Nodes.All(x => x.Id != operation) &&
                     !(internalResourceStage && await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation && x.OperationId == operation.Value, token))) return null;
             var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, deployment, generation, contracts, codecs, token, admission, internalResourceStage: internalResourceStage, completedRead: internalResourceStage);
-            var initialAcquisition = internalResourceStage && InternalResourceStage.IsInitialAcquisition(inputs, graph);
+            var initialAcquisition = internalResourceStage && InternalResourceStage.IsInitialObservedAcquisition(inputs, graph);
             if (metadata is null || !await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token)) return null;
             if (initialAcquisition)
             {
@@ -215,7 +215,7 @@ public sealed class PostgreSqlReuseVerificationScopes
         DeploymentGenerationRow row, CancellationToken token)
     {
         var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
-        if (!InternalResourceStage.IsInitialAcquisition(row.Inputs(), graph)) return true;
+        if (!InternalResourceStage.IsInitialObservedAcquisition(row.Inputs(), graph)) return true;
         var references = graph.Nodes.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Reference)
             .GroupBy(x => Guid.Parse(x.References.ProviderInstance.ToString())).OrderBy(x => x.Key);
         foreach (var provider in references)

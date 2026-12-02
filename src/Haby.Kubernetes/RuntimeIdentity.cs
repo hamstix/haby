@@ -67,26 +67,45 @@ internal partial class RuntimeIdentityJson : JsonSerializerContext;
 
 /// <summary>Friend-only preparation. No publication, token, RBAC or Deployment effect.</summary>
 internal sealed class InternalRuntimeIdentityAction(ISecretStore secrets,
-    Func<KubernetesConnection, CancellationToken, ValueTask<KernelClient>>? fixtureConnection = null) : IInternalActionHandler
+    Func<KubernetesConnection, CancellationToken, ValueTask<KernelClient>>? fixtureConnection = null, bool adoptionAccountOnly = false) : IInternalActionHandler
 {
     internal const string Create = "haby.kubernetes.runtime-identity-create/v1";
+    internal const string AdoptionAccount = "haby.kubernetes.adoption-account-create/v1";
     public InternalActionContract Contract { get; } = new("kubernetes.workload/v1alpha1", KubernetesProviderConfigurationCodec.Kind,
-        KubernetesProviderConfigurationCodec.Shape, KubernetesProviderConfigurationCodec.Implementation, Create,
+        KubernetesProviderConfigurationCodec.Shape, KubernetesProviderConfigurationCodec.Implementation, adoptionAccountOnly ? AdoptionAccount : Create,
         "haby.kubernetes.runtime-account-intent/v1", "haby.kubernetes.runtime-account-receipt/v1");
     public bool ObservationRecovery => true;
-    public bool RequiresPreparedConfiguration => true;
-    public bool EstablishesIdentity => true;
+    public bool RequiresPreparedConfiguration => !adoptionAccountOnly;
+    public bool EstablishesIdentity => !adoptionAccountOnly;
+    public string? AdoptionEffectRole => adoptionAccountOnly ? "service-account" : null;
+    public string? AdoptionIdentityRole => adoptionAccountOnly ? null : "service-account";
+    public AdoptionConfigurationSource? AdoptionEffectSource => adoptionAccountOnly ? AdoptionConfigurationSource.PreviousSource : null;
     public InternalManagedTarget ManagedTarget(InternalActionContext context) => RuntimeIdentityCodec.Target(InternalDeploymentAction.Resolve(context));
     public string Prepare(InternalActionContext context)
     {
         var workload = InternalDeploymentAction.Resolve(context);
-        DeploymentIntents.ValidatePreparation(workload);
-        Need(!workload.Declaration.Documents.IsEmpty, "configuration-not-selected");
-        var name = workload.Objects.Single(x => x.Kind == "ServiceAccount");
+        string name;
+        string scope;
+        if (context.Adoption is not null)
+        {
+            var proof = InternalAdoptionTakeoverAction.Proof(context);
+            Need(adoptionAccountOnly == (proof.Source == AdoptionConfigurationSource.PreviousSource), "configuration-source");
+            name = proof.Objects.Single(x => x.Role == "service-account" && x.Uid is null).Name;
+            scope = proof.Namespace;
+        }
+        else
+        {
+            Need(!adoptionAccountOnly, "adoption-proof");
+            DeploymentIntents.ValidatePreparation(workload);
+            Need(!workload.Declaration.Documents.IsEmpty, "configuration-not-selected");
+            var target = workload.Objects.Single(x => x.Kind == "ServiceAccount");
+            name = target.Name;
+            scope = target.Namespace;
+        }
         return RuntimeIdentityCodec.Encode(new RuntimeAccountIntent(1,
             new(context.Provider.Environment.ToString(), context.Provider.Instance.ToString(), context.Provider.Configuration.Value, context.Provider.Implementation.Value),
             context.InstallationId, Guid.Parse(context.Key.DeploymentId.ToString()), context.ManagedIdentity,
-            context.Key.Generation.Value, context.Marker, name.Namespace, name.Name));
+            context.Key.Generation.Value, context.Marker, scope, name));
     }
     public bool Validate(InternalActionContext context, string payload)
     {
@@ -105,11 +124,20 @@ internal sealed class InternalRuntimeIdentityAction(ISecretStore secrets,
     }
     public InternalIdentityConfirmation IdentityConfirmation(InternalActionContext context, string payload, string receipt)
     {
+        if (adoptionAccountOnly) throw new InvalidDataException("Previous-source adoption has no Haby runtime identity.");
         var result = RuntimeIdentityCodec.Receipt(receipt);
         Need(ValidateReceipt(context, payload, receipt, result.Source == ConfirmationSource.Observation), "runtime-confirmation");
         return new(RuntimeIdentityCodec.Role, Contract.OutputContract, 1, receipt,
             "haby.kubernetes.token-review/v1", RuntimeIdentityCodec.Audience(result.Intent), RuntimeIdentityCodec.ValidationContract, RuntimeIdentityCodec.Validation(result));
     }
+    public InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt)
+    {
+        if (!adoptionAccountOnly) return null;
+        var result = RuntimeIdentityCodec.Receipt(receipt);
+        Need(ValidateReceipt(context, payload, receipt, result.Source == ConfirmationSource.Observation), "adoption-account-confirmation");
+        return new("adoption-account", Contract.OutputContract, 1, receipt, result.Uid);
+    }
+
     private ValueTask<KernelClient> Connect(InternalActionContext context, CancellationToken token)
     {
         var config = new KubernetesProviderConfigurationCodec().DecodeTyped(context.Configuration.PayloadJson);

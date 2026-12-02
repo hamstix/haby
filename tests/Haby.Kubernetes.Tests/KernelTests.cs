@@ -39,6 +39,61 @@ public sealed class KernelTests
         _ => ValueTask.FromResult(new KernelClient(new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api))));
 
     [Fact]
+    public async Task Adopted_deployment_rejects_foreign_controller_or_termination_after_takeover()
+    {
+        var original = Intent();
+        var selector = new Dictionary<string, string> { ["app"] = "installed" };
+        var projection = original.Target with
+        {
+            AdoptedSelector = KubernetesAdoptionPlanning.SelectorHash(selector),
+            AdoptedAccount = "default"
+        };
+        var action = original with
+        {
+            ExpectedUid = "saved-uid",
+            LastConfirmed = projection,
+            Target = projection,
+            TakeoverOperation = Guid.NewGuid()
+        };
+        var live = Object(original);
+        live["spec"]!["selector"] = new JsonObject { ["matchLabels"] = new JsonObject { ["app"] = "installed" } };
+        live["spec"]!["template"]!["metadata"]!["labels"] = new JsonObject { ["app"] = "installed" };
+        live["status"] = new JsonObject
+        {
+            ["observedGeneration"] = 1,
+            ["replicas"] = 1,
+            ["updatedReplicas"] = 1,
+            ["readyReplicas"] = 1,
+            ["availableReplicas"] = 1
+        };
+        var receipt = DeploymentObjects.Receipt(live, action, ConfirmationSource.Response);
+
+        foreach (var deletion in new[] { false, true })
+        {
+            var changed = live.DeepClone().AsObject();
+            var metadata = changed["metadata"]!;
+            if (deletion) metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z";
+            else metadata["ownerReferences"] = JsonNode.Parse(
+                """[{"apiVersion":"apps/v1","kind":"Deployment","name":"foreign","uid":"foreign-uid","controller":true}]"""u8);
+            metadata["annotations"]![OperationKey] = action.TakeoverOperation!.Value.ToString("N");
+            var patchApi = new FakeApi((request, _) => request.Method == HttpMethod.Get ? Reply(200, changed) : Reply(500));
+            var write = await Kernel(action, patchApi).ExecuteAsync(action);
+            Assert.Equal(KernelOutcome.Conflict, write.Outcome);
+            Assert.Equal(0, write.WriteDispatches);
+            Assert.Null(write.Receipt);
+            Assert.Equal(new[] { "GET" }, patchApi.Methods);
+
+            metadata["annotations"]![OperationKey] = action.Operation.ToString("N");
+            var recoveryApi = new FakeApi((_, _) => Reply(200, changed));
+            var observation = await Kernel(action, recoveryApi).ObserveAsync(action);
+            Assert.Equal(KernelOutcome.NotConfirmed, observation.Outcome);
+            Assert.Null(observation.Receipt);
+            Assert.Equal(new[] { "GET" }, recoveryApi.Methods);
+            Assert.Equal(RolloutOutcome.Conflict, DeploymentReadiness.Evaluate(changed, action, receipt).Outcome);
+        }
+    }
+
+    [Fact]
     public void Closed_intent_and_receipt_roundtrip_preserves_exact_authority_without_credential_material()
     {
         var i = Intent(); var json = Encode(i); var decoded = Decode(json);

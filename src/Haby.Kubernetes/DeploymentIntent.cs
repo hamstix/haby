@@ -15,12 +15,15 @@ namespace Haby.Kubernetes;
 public sealed record KubernetesBinding(string Environment, string Provider, long Configuration, string Implementation);
 public sealed record DeploymentProjection(string Container, string Image, int Replicas, string Strategy,
     string? MaxSurge, string? MaxUnavailable, int MinReadySeconds, int ProgressDeadlineSeconds,
-    ImmutableSortedDictionary<string, string> NodeSelector, ImmutableArray<string> ImagePullSecrets, ImmutableSortedDictionary<string, ContainerPort> Ports, Probes Probes, DeploymentRuntime? Runtime = null, ResourceRequirements? Resources = null);
+    ImmutableSortedDictionary<string, string> NodeSelector, ImmutableArray<string> ImagePullSecrets, ImmutableSortedDictionary<string, ContainerPort> Ports, Probes Probes, DeploymentRuntime? Runtime = null, ResourceRequirements? Resources = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdoptedSelector = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdoptedAccount = null);
 public sealed record DeploymentRuntime(string ServiceAccount, string ServiceAccountUid, string Audience, string Bootstrap);
 public sealed record DeploymentIntent(int Format, KubernetesBinding Binding, string Component, string Workload,
     string Placement, int PlacementRevision, string Namespace, string Name, Guid Owner, Guid ManagedWorkload,
     long TargetGeneration, Guid Operation, DeploymentProjection Target, string? ExpectedUid,
-    DeploymentProjection? LastConfirmed);
+    DeploymentProjection? LastConfirmed,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? TakeoverOperation = null);
 public enum ConfirmationSource { Response = 1, Observation = 2 }
 public sealed record DeploymentReceipt(int Format, KubernetesBinding Binding, string Namespace, string Name,
     Guid Owner, Guid ManagedWorkload, long TargetGeneration, Guid Operation, string Uid, long KubernetesGeneration,
@@ -54,7 +57,12 @@ public static class DeploymentIntents
         var obj = workload.Objects[0]; var provider = workload.Provider;
         var binding = new KubernetesBinding(provider.Environment.ToString()!, provider.Instance.ToString(),
             provider.Configuration.Value, provider.Implementation.Value);
-        var target = ProjectionFor(workload) with { Runtime = runtime };
+        var target = ProjectionFor(workload) with
+        {
+            Runtime = runtime,
+            AdoptedSelector = previous?.Projection.AdoptedSelector,
+            AdoptedAccount = previous?.Projection.AdoptedAccount
+        };
         if (previous is not null)
         {
             Validate(previous);
@@ -131,10 +139,16 @@ public static class DeploymentIntents
         Binding(i.Binding); Name(i.Namespace); Name(i.Name); Name(i.Component); Name(i.Workload); Name(i.Placement);
         Need(i.Namespace.Length <= 63 && !i.Namespace.Contains('.'), "namespace");
         Projection(i.Target); Need((i.ExpectedUid is null) == (i.LastConfirmed is null), "intent-update-pair");
+        Need(i.Target.AdoptedSelector is null || i.ExpectedUid is not null, "adopted-uid");
+        if (i.TakeoverOperation is not null)
+            Need(i.TakeoverOperation != Guid.Empty && i.TakeoverOperation != i.Operation && i.TargetGeneration == 1 &&
+                i.Target.AdoptedSelector is not null && i.LastConfirmed is { Runtime: null }, "adoption-transition");
         if (i.LastConfirmed is not null)
         {
-            Text(i.ExpectedUid!, 128); Projection(i.LastConfirmed); Need(i.LastConfirmed.Container == i.Target.Container, "immutable-container");
-            Need((i.LastConfirmed.Runtime is null) == (i.Target.Runtime is null), "immutable-runtime-mode");
+            Text(i.ExpectedUid!, 128); Projection(i.LastConfirmed, i.TakeoverOperation is not null);
+            Need(i.LastConfirmed.Container == i.Target.Container && i.LastConfirmed.AdoptedSelector == i.Target.AdoptedSelector &&
+                (i.TakeoverOperation is not null || i.LastConfirmed.AdoptedAccount == i.Target.AdoptedAccount), "immutable-container");
+            Need(i.TakeoverOperation is not null || (i.LastConfirmed.Runtime is null) == (i.Target.Runtime is null), "immutable-runtime-mode");
             if (i.LastConfirmed.Runtime is { } prior && i.Target.Runtime is { } next)
             {
                 var oldBootstrap = RuntimeBootstrapCodec.Decode(prior.Bootstrap);
@@ -157,7 +171,7 @@ public static class DeploymentIntents
         _ = Haby.Domain.EnvironmentRecordId.Parse(b.Environment); _ = Haby.Domain.ProviderInstanceId.Parse(b.Provider);
         Text(b.Implementation, 128);
     }
-    internal static void Projection(DeploymentProjection p)
+    internal static void Projection(DeploymentProjection p, bool adoptionBaseline = false)
     {
         Need(p is not null && p.NodeSelector is not null && !p.ImagePullSecrets.IsDefault, "projection");
         Need(p.NodeSelector.Count <= 256 && p.ImagePullSecrets.Length <= 256, "projection-size");
@@ -166,11 +180,18 @@ public static class DeploymentIntents
         // Reuse the current portable image/container grammar; a reloaded intent cannot bypass it.
         var declaration = KubernetesContract.DecodeWorkload(Encoding.UTF8.GetBytes(DeploymentPortsAndProbes.Declaration(p).ToJsonString()));
         KubernetesContract.ValidateReferences(declaration.Ports, declaration.Probes, declaration.Routes);
-        Need(p.Replicas is >= 1 and <= 10000 && p.MinReadySeconds is >= 0 and <= 3600 && p.ProgressDeadlineSeconds <= 86400 && p.ProgressDeadlineSeconds > p.MinReadySeconds &&
+        Need(p.Replicas >= (adoptionBaseline ? 0 : 1) && p.Replicas <= 10000 && p.MinReadySeconds is >= 0 and <= 3600 && p.ProgressDeadlineSeconds <= 86400 && p.ProgressDeadlineSeconds > p.MinReadySeconds &&
             (p.Strategy == "Recreate" && p.MaxSurge is null && p.MaxUnavailable is null ||
              p.Strategy == "RollingUpdate" && ValidBound(p.MaxSurge) && ValidBound(p.MaxUnavailable) && (p.MaxSurge != "0" && p.MaxSurge != "0%" || p.MaxUnavailable != "0" && p.MaxUnavailable != "0%")), "projection-settings");
         foreach (var (k, v) in p.NodeSelector) { Need(!Reserved.Contains(k), "reserved-key"); Text(k, 253); Need(v is not null && v.Length <= 63 && !v.Any(char.IsControl), "node-selector"); }
         foreach (var n in p.ImagePullSecrets) Name(n);
+        Need((p.AdoptedSelector is null) == (p.AdoptedAccount is null), "adopted-projection");
+        if (p.AdoptedSelector is { } adoptedSelector)
+        {
+            Need(adoptedSelector.Length == 64 && adoptedSelector.All(char.IsAsciiHexDigit), "adopted-selector");
+            Name(p.AdoptedAccount!);
+            Need(p.Runtime is null || p.Runtime.ServiceAccount == p.AdoptedAccount, "adopted-account");
+        }
         if (p.Runtime is { } runtime)
         {
             Name(runtime.ServiceAccount); Text(runtime.ServiceAccountUid, 128); Text(runtime.Audience, 256);

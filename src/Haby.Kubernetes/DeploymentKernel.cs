@@ -26,7 +26,11 @@ public sealed partial class DeploymentKernel
     }
     internal DeploymentKernel(KubernetesBinding binding, Func<CancellationToken, ValueTask<KernelClient>> connect) { _binding = binding; _connect = connect; _connectRecipients = (_, token) => connect(token); }
 
-    public async Task<KernelResult> ExecuteAsync(DeploymentIntent intent, CancellationToken cancellationToken = default)
+    public Task<KernelResult> ExecuteAsync(DeploymentIntent intent, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(intent, null, cancellationToken);
+
+    internal async Task<KernelResult> ExecuteAsync(DeploymentIntent intent,
+        Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption, CancellationToken cancellationToken)
     {
         var writes = 0; var dispatchInFlight = false; var validatingLiveObject = false; var validIntent = false;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken); budget.CancelAfter(TimeSpan.FromSeconds(10));
@@ -36,7 +40,7 @@ public sealed partial class DeploymentKernel
             Validate(intent); Need(intent.Binding == _binding, "provider-binding"); budget.Token.ThrowIfCancellationRequested();
             validIntent = true;
             using var lease = await _connect(budget.Token); var client = lease.Client;
-            await RequireRuntimeAccount(client, intent, budget.Token);
+            if (verifyAdoption is null) await RequireRuntimeAccount(client, intent, budget.Token);
             while (true)
             {
                 var current = await Read(client, intent, budget.Token);
@@ -56,6 +60,11 @@ public sealed partial class DeploymentKernel
                 DeploymentObjects.Ownership(current, intent);
                 Need(DeploymentObjects.String(current, "metadata", "uid") == intent.ExpectedUid, "uid-conflict");
                 DeploymentObjects.Matches(current, intent.LastConfirmed!);
+                if (intent.TakeoverOperation is { } takeover)
+                    Need(DeploymentObjects.String(current, "metadata", "annotations", OperationKey) == takeover.ToString("N") &&
+                        DeploymentObjects.String(current, "metadata", "annotations", GenerationKey) ==
+                        intent.TargetGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture), "adoption-takeover-marker");
+                if (verifyAdoption is not null) await verifyAdoption(client, budget.Token);
                 var patch = DeploymentObjects.Patch(current, intent);
                 budget.Token.ThrowIfCancellationRequested();
                 if (clock.Elapsed >= TimeSpan.FromSeconds(10)) return new(KernelOutcome.Conflict, "action-budget", writes);
@@ -92,7 +101,11 @@ public sealed partial class DeploymentKernel
     }
 
     /// <summary>Read-only evidence recovery using the same immutable intent; zero write calls.</summary>
-    public async Task<KernelResult> ObserveAsync(DeploymentIntent intent, CancellationToken cancellationToken = default)
+    public Task<KernelResult> ObserveAsync(DeploymentIntent intent, CancellationToken cancellationToken = default) =>
+        ObserveAsync(intent, null, cancellationToken);
+
+    internal async Task<KernelResult> ObserveAsync(DeploymentIntent intent,
+        Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption, CancellationToken cancellationToken)
     {
         var validIntent = false; var receivedObject = false;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken); budget.CancelAfter(TimeSpan.FromSeconds(10));
@@ -104,7 +117,8 @@ public sealed partial class DeploymentKernel
             var current = await Read(lease.Client, intent, budget.Token);
             if (current is null) return new(KernelOutcome.NotConfirmed, "object-absent", 0);
             receivedObject = true;
-            await RequireRuntimeAccount(lease.Client, intent, budget.Token);
+            if (verifyAdoption is null) await RequireRuntimeAccount(lease.Client, intent, budget.Token);
+            else await verifyAdoption(lease.Client, budget.Token);
             DeploymentObjects.Ownership(current, intent);
             Need(intent.ExpectedUid is null || DeploymentObjects.String(current, "metadata", "uid") == intent.ExpectedUid, "uid-conflict");
             return new(KernelOutcome.Confirmed, "observation-confirmed", 0, DeploymentObjects.Receipt(current, intent, ConfirmationSource.Observation));

@@ -59,12 +59,28 @@ internal static class DeploymentObjects
     internal static void Ownership(JsonObject obj, DeploymentIntent i)
     {
         Need(String(obj, "metadata", "namespace") == i.Namespace && String(obj, "metadata", "name") == i.Name, "object-identity");
-        foreach (var path in new[] { new[] { "metadata", "labels" }, new[] { "spec", "template", "metadata", "labels" } })
+        var labelPaths = i.Target.AdoptedSelector is null
+            ? new[] { new[] { "metadata", "labels" }, new[] { "spec", "template", "metadata", "labels" } }
+            : new[] { new[] { "metadata", "labels" } };
+        foreach (var path in labelPaths)
         {
             Need(At(obj, path) is JsonObject labels && String(labels, OwnerKey) == i.Owner.ToString("N") && String(labels, ManagedKey) == i.ManagedWorkload.ToString("N"), "ownership");
             Need(At(obj, path)?[OperationKey] is null && At(obj, path)?[GenerationKey] is null, "reserved-location");
         }
-        Need(JsonNode.DeepEquals(At(obj, "spec", "selector"), new JsonObject { ["matchLabels"] = Labels(i) }), "selector-drift");
+        if (i.Target.AdoptedSelector is { } selector)
+        {
+            Need(KubernetesAdoptionOwnership.ActiveWithoutOwner(At(obj, "metadata", "deletionTimestamp") is not null,
+                At(obj, "metadata", "ownerReferences") is not (null or JsonArray { Count: 0 })),
+                "adopted-object-ownership");
+            Need(At(obj, "spec", "selector", "matchExpressions") is null or JsonArray { Count: 0 } &&
+                At(obj, "spec", "selector", "matchLabels") is JsonObject { Count: > 0 and <= 64 }, "selector-drift");
+            var labels = At(obj, "spec", "selector", "matchLabels")!.AsObject()
+                .ToDictionary(x => x.Key, x => x.Value!.GetValue<string>(), StringComparer.Ordinal);
+            var template = At(obj, "spec", "template", "metadata", "labels");
+            Need(KubernetesAdoptionPlanning.SelectorHash(labels) == selector && labels.All(pair => template?[pair.Key]?.GetValue<string>() == pair.Value) &&
+                Reserved.All(key => template?[key] is null), "selector-drift");
+        }
+        else Need(JsonNode.DeepEquals(At(obj, "spec", "selector"), new JsonObject { ["matchLabels"] = Labels(i) }), "selector-drift");
         Need(At(obj, "metadata", "annotations", OwnerKey) is null && At(obj, "metadata", "annotations", ManagedKey) is null &&
             Reserved.All(key => At(obj, "spec", "template", "metadata", "annotations", key) is null), "reserved-location");
         Text(String(obj, "metadata", "uid")!, 128); Text(String(obj, "metadata", "resourceVersion")!, 128);
@@ -86,6 +102,10 @@ internal static class DeploymentObjects
         foreach (var (k, v) in p.NodeSelector) Need(String(obj, "spec", "template", "spec", "nodeSelector", k) == v, "node-selector-drift");
         var pulls = Pulls(obj);
         foreach (var key in p.ImagePullSecrets) Need(pulls.Any(n => String(n!, "name") == key), "pull-secret-drift");
+        if (p.AdoptedAccount is { } account)
+            Need((String(obj, "spec", "template", "spec", "serviceAccountName") ?? "default") == account &&
+                (String(obj, "spec", "template", "spec", "serviceAccount") is null ||
+                 String(obj, "spec", "template", "spec", "serviceAccount") == account), "adopted-account-drift");
         if (p.Runtime is { } runtime) MatchesRuntime(obj, found[0]!, containers, runtime);
     }
     private static JsonObject BootstrapVariable(DeploymentRuntime runtime) => new() { ["name"] = RuntimeBootstrap.Variable, ["value"] = runtime.Bootstrap };
@@ -161,9 +181,39 @@ internal static class DeploymentObjects
             Add("test", path + "/value", JsonValue.Create(runtime.Bootstrap));
             Add("replace", path + "/value", JsonValue.Create(next.Bootstrap));
         }
+        if (i.TakeoverOperation is not null)
+        {
+            const string podPath = "/spec/template/spec";
+            const string specPath = "/spec/template/spec/containers";
+            var pod = At(obj, "spec", "template", "spec")!.AsObject();
+            var main = containers[index]!;
+            KubernetesAdoptionPlanning.ValidateBootstrap(target.Runtime is null ? Haby.Application.AdoptionConfigurationSource.PreviousSource :
+                Haby.Application.AdoptionConfigurationSource.HabyDelivery, pod, containers, main);
+            if (old.AdoptedAccount != target.AdoptedAccount)
+            {
+                Add("add", podPath + "/serviceAccountName", JsonValue.Create(target.AdoptedAccount));
+                if (pod["serviceAccount"] is not null) Add("add", podPath + "/serviceAccount", JsonValue.Create(target.AdoptedAccount));
+            }
+            if (target.Runtime is { } adoptionRuntime)
+            {
+                Add("add", podPath + "/automountServiceAccountToken", JsonValue.Create(false));
+                Append(pod, podPath, "volumes", TokenVolume(adoptionRuntime));
+                Append(main, $"{specPath}/{index}", "env", BootstrapVariable(adoptionRuntime));
+                Append(main, $"{specPath}/{index}", "volumeMounts", TokenMount());
+            }
+
+            void Append(JsonNode node, string parent, string field, JsonNode value)
+            {
+                if (node[field] is null) Add("add", parent + "/" + field, new JsonArray(value));
+                else Add("add", parent + "/" + field + "/-", value);
+            }
+        }
         if (old.Image != target.Image) Add("add", $"/spec/template/spec/containers/{index}/image", JsonValue.Create(target.Image));
-        DeploymentResources.Patch(containers[index]!, old.Resources, target.Resources, $"/spec/template/spec/containers/{index}/resources", Add);
-        DeploymentPortsAndProbes.Patch(containers[index]!, old, target, $"/spec/template/spec/containers/{index}", Add);
+        if (i.TakeoverOperation is null)
+        {
+            DeploymentResources.Patch(containers[index]!, old.Resources, target.Resources, $"/spec/template/spec/containers/{index}/resources", Add);
+            DeploymentPortsAndProbes.Patch(containers[index]!, old, target, $"/spec/template/spec/containers/{index}", Add);
+        }
         if (old.Replicas != target.Replicas) Add("add", "/spec/replicas", JsonValue.Create(target.Replicas));
         if (old.MinReadySeconds != target.MinReadySeconds) Add("add", "/spec/minReadySeconds", JsonValue.Create(target.MinReadySeconds));
         if (old.ProgressDeadlineSeconds != target.ProgressDeadlineSeconds) Add("add", "/spec/progressDeadlineSeconds", JsonValue.Create(target.ProgressDeadlineSeconds));

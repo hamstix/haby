@@ -18,7 +18,7 @@ internal sealed record WorkloadSubmissionOptions(int RequestMilliseconds = 30000
 internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCatalogDbContext> contexts,
     InternalWorkloadConfiguration configuration, InternalDurableActions actions, InternalRuntimeIdentityPreparation identity,
     InternalRuntimePublicationPreparation publication, DurableOperationSerialization serialization, WorkloadSubmissionOptions options,
-    string deploymentAction) : IOperatorWorkloadSubmission
+    string deploymentAction) : IOperatorWorkloadSubmission, IAdoptionWorkloadSubmission
 {
     private IDbContextFactory<ManifestCatalogDbContext> Contexts => contexts;
     private InternalWorkloadConfiguration Configuration => configuration;
@@ -26,7 +26,14 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
     private InternalRuntimeIdentityPreparation Identity => identity;
     private InternalRuntimePublicationPreparation Publication => publication;
     private string DeploymentAction => deploymentAction;
-    public async ValueTask<WorkloadSubmissionResult> SubmitAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, string actor, CancellationToken token)
+    public ValueTask<WorkloadSubmissionResult> SubmitAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, string actor, CancellationToken token) =>
+        SubmitCoreAsync(deployment, generation, actor, false, token);
+
+    public ValueTask<WorkloadSubmissionResult> SubmitWithHandoffAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, string actor, CancellationToken token) =>
+        SubmitCoreAsync(deployment, generation, actor, true, token);
+
+    private async ValueTask<WorkloadSubmissionResult> SubmitCoreAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, string actor,
+        bool handoff, CancellationToken token)
     {
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor); options.Validate();
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -35,7 +42,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         {
             return await serialization.RunAsync(new(deployment, generation, OperationId.Create("submission")), async () =>
             {
-                var steps = new Steps(this, deployment, generation, actor);
+                var steps = new Steps(this, deployment, generation, actor, handoff);
                 var result = await new SubmitWorkloadGeneration(steps).ExecuteAsync(budget.Token);
                 if (result.Progress is null)
                 {
@@ -67,15 +74,19 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         }
     }
 
-    private sealed class Steps(PostgreSqlWorkloadSubmission owner, ApplicationDeploymentId deployment, DeploymentGeneration generation, string actor) : IWorkloadSubmissionSteps
+    private sealed class Steps(PostgreSqlWorkloadSubmission owner, ApplicationDeploymentId deployment, DeploymentGeneration generation, string actor, bool handoff) : IWorkloadSubmissionSteps
     {
         private DurableChangeSetCommit accepted = null!;
         private ProviderInput.Workload[] subjects = [];
+        private WorkloadAdoptionIntent? adoption;
         public async ValueTask<WorkloadSubmissionStep> InspectAsync(CancellationToken token)
         {
             var inspection = await WorkloadGenerationAuthority.InspectAsync(owner.Contexts, owner.Configuration, owner.Actions,
                 owner.DeploymentAction, owner.Identity.ActionContract, deployment, generation, token);
             if (inspection.Reason is not null) return new(inspection.Reason);
+            adoption = inspection.Adoption;
+            if (adoption is not null && !handoff) return new("adoption-manager-handoff-required");
+            if (adoption is null && handoff) return new("unsupported-shape");
             accepted = inspection.Accepted!; subjects = inspection.Subjects;
             return new();
         }
@@ -113,9 +124,19 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
             switch (stage)
             {
                 case WorkloadSubmissionStage.Documents:
+                    if (adoption is not null)
+                    {
+                        var takeover = await AdoptionEffectsAsync(AdoptionObjectAction.Adopt, token);
+                        if (takeover.Reason is not null) return takeover;
+                    }
                     var prepared = await owner.Configuration.PrepareCoreAsync(accepted, actor, token);
                     return prepared.Failure is null && !prepared.Cancelled ? new() : new(prepared.Cancelled ? "cancelled" : "configuration-incomplete", prepared.Failed is { } target ? target.Component.Value + "/" + target.Document.Value : null, true);
                 case WorkloadSubmissionStage.Identity:
+                    if (adoption is not null)
+                    {
+                        var dependencies = await AdoptionEffectsAsync(AdoptionObjectAction.Create, token);
+                        if (dependencies.Reason is not null) return dependencies;
+                    }
                     var identities = await owner.Identity.PrepareCoreAsync(accepted, actor, token);
                     var blocked = identities.FirstOrDefault(x => x.Result.Outcome != InternalActionOutcome.Confirmed);
                     return blocked is null ? new() : new(blocked.Result.Code, Subject(blocked.Workload), true);
@@ -154,6 +175,33 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 default: throw new InvalidOperationException("Unknown submission stage.");
             }
         }
+        private async ValueTask<WorkloadSubmissionStep> AdoptionEffectsAsync(AdoptionObjectAction phase, CancellationToken token)
+        {
+            foreach (var subject in subjects)
+            {
+                var (member, _) = adoption!.RequireMember(subject);
+                foreach (var item in member.Objects.Where(x => x.Action == phase))
+                {
+
+                    token.ThrowIfCancellationRequested();
+                    string action;
+                    await using (var db = await owner.Contexts.CreateDbContextAsync(token))
+                    {
+                        var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
+                        var handler = await owner.Actions.AdoptionSubmissionActionAsync(db, source, subject, adoption.Source, item.Role, token);
+                        if (handler.EstablishesIdentity) continue; // Existing identity/publication path owns this action.
+                        action = handler.Contract.Action;
+                    }
+                    var request = "adopt-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+                        "v1|" + subject.Component.Value + "|" + subject.Id.Value + "|" + item.Role)));
+                    var key = await owner.Actions.AcceptCoreAsync(accepted, subject, action, request, actor, token);
+                    var result = await owner.Actions.ExecuteCoreAsync(key, false, token, actor);
+                    if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject) + "/" + item.Role, true);
+                }
+            }
+            return new();
+        }
+
         public async ValueTask<WorkloadSubmissionProgress> ReadAsync(CancellationToken token) =>
             await owner.ReadAsync(deployment, generation, token) ?? throw new InvalidDataException("Generation unavailable.");
         private DurableOperationKey Key(string operation) => new(deployment, generation, OperationId.Create(operation));

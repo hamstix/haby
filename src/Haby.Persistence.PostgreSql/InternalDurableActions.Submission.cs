@@ -39,7 +39,9 @@ internal sealed partial class InternalDurableActions
         var updating = graph.WorkloadUpdate is not null || graph.Correction?.Document.Members.Single(x =>
             x.Component == subject.Component.Value && x.Workload == subject.Id.Value).State == "ConfirmedOwned";
         var candidates = handlers.Where(h => matches(h) && h is IInternalReadinessHandler && h.UpdatesObject == updating &&
-            (updating || h.Contract.Action == initialAction)).ToArray();
+            (graph.Acquisitions.WorkloadAdoption is null
+                ? h.AdoptionEffectRole is null && (updating || h.Contract.Action == initialAction)
+                : h.AdoptionEffectRole == "target")).ToArray();
         return candidates is [var handler] ? handler : throw new InvalidDataException("Exact member deployment action unavailable or ambiguous.");
     }
 
@@ -53,6 +55,20 @@ internal sealed partial class InternalDurableActions
         var contract = source.Inputs().Configuration!.Manifest.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
         return SubmissionDeploymentHandler(source, subject, initialAction, h => h.Contract.Subject == contract && h.Contract.ProviderKind == instance.ProviderKindId &&
             h.Contract.Configuration == revision.ConfigurationShapeId && h.Contract.Implementation == exact.Implementation.Value).Contract.Action;
+    }
+
+    internal async Task<IInternalActionHandler> AdoptionSubmissionActionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        ProviderInput.Workload subject, AdoptionConfigurationSource mode, string role, CancellationToken token)
+    {
+        var exact = source.Inputs().Providers.Entries[subject];
+        var provider = Guid.Parse(exact.Instance.ToString());
+        var instance = await db.ProviderInstances.AsNoTracking().SingleAsync(x => x.Id == provider, token);
+        var revision = await db.ProviderConfigurationRevisions.AsNoTracking().SingleAsync(x => x.ProviderInstanceId == provider &&
+            x.RevisionNumber == exact.Configuration.Value, token);
+        var contract = source.Inputs().Configuration!.Manifest.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
+        return WorkloadAdoptionAction.Require(handlers.Where(x => !x.UpdatesObject && x.Contract.Subject == contract &&
+            x.Contract.ProviderKind == instance.ProviderKindId && x.Contract.Configuration == revision.ConfigurationShapeId &&
+            x.Contract.Implementation == exact.Implementation.Value), mode, role);
     }
 
     internal async Task<WorkloadSubmissionProgress> ReadSubmissionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,

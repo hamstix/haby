@@ -64,7 +64,11 @@ internal static class InternalResourceStage
     }
 
     internal static bool IsInitialWithResources(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
-        IsInitialCreate(inputs, graph) || IsInitialAcquisition(inputs, graph);
+        IsInitialCreate(inputs, graph) || IsInitialObservedAcquisition(inputs, graph);
+
+    internal static bool IsInitialObservedAcquisition(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
+        IsInitialAcquisition(inputs, graph) ||
+        graph.AdoptionProof.Count > 0 && graph.Retirement?.Document is { Shape: "Initial" } && IsInitialReferenceAdoptionPreview(inputs, graph);
 
     internal static DurableOperationGraph Project(DurableOperationGraph graph) =>
         new(graph.Nodes, graph.ReusedResources, graph.Baseline, graph.RetainedResources)

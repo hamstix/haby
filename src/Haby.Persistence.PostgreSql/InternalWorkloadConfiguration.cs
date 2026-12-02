@@ -34,7 +34,7 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
             selection = await SelectAsync(db, source, token); // Validate ALL subjects before preparing any document.
             if (await DurableAggregateCompletion.ReadAsync(db, source, token, true) is null)
             {
-                if (InternalResourceStage.IsInitialAcquisition(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson)))
+                if (InternalResourceStage.IsInitialObservedAcquisition(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson)))
                     throw new InvalidDataException("Explicit Resource-stage proof is required before Workload advance.");
                 // Reuse the ordinary completion boundary, including bounded Resource validation.
                 var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, source.DeploymentId, source.Generation,
@@ -114,7 +114,7 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
     {
         var version = await db.Revisions.AsNoTracking().Where(x => x.ApplicationRecordId == source.ApplicationRecordId && x.LocalRevisionNumber == source.RevisionNumber)
             .Select(x => x.ApplicationVersion).SingleAsync(token);
-        var selected = await planner.SelectInternalDocumentsAsync(db, source.Inputs(), version, handlers, token);
+        var selected = await planner.SelectInternalDocumentsAsync(db, source.Inputs(), version, handlers, token, DurableOperationGraphCodec.Decode(source.GraphJson));
         var stored = db.WorkloadConfigurationRecipients.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation);
         if (await stored.CountAsync(token) > ConfigurationApplicationLimits.MaxItems)
             throw new InvalidDataException("Stored preparation coverage exceeds its bound.");

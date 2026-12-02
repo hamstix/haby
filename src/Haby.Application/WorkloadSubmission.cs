@@ -22,6 +22,12 @@ public interface IOperatorWorkloadSubmission
     ValueTask<WorkloadSubmissionProgress?> ReadAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token);
 }
 
+internal interface IAdoptionWorkloadSubmission
+{
+    ValueTask<WorkloadSubmissionResult> SubmitWithHandoffAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,
+        string actor, CancellationToken token);
+}
+
 /// <summary>Typed generation-scoped steps; implementations retain their durable authority and dispatch barriers.</summary>
 internal interface IWorkloadSubmissionSteps
 {

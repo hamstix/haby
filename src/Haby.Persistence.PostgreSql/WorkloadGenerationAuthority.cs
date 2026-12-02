@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore;
 namespace Haby.Persistence.PostgreSql;
 
 // Catalog-only inspection shared by submission and public observation. No effect preparation.
-internal sealed record WorkloadGenerationInspection(DurableChangeSetCommit? Accepted, ProviderInput.Workload[] Subjects, string? Reason = null);
+internal sealed record WorkloadGenerationInspection(DurableChangeSetCommit? Accepted, ProviderInput.Workload[] Subjects, string? Reason = null, WorkloadAdoptionIntent? Adoption = null);
 internal static class WorkloadGenerationAuthority
 {
     internal static async ValueTask<WorkloadGenerationInspection> InspectAsync(
@@ -26,7 +26,7 @@ internal static class WorkloadGenerationAuthority
         var retirement = graph.Retirement?.Document;
         if (!transition && (retirement is null || retirement.ObsoleteObjects.Length != 0 || retirement.ObsoletePublications.Length != 0)) return new(null, [], "unsupported-inventory");
         source = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, accepted, token) : await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
-        if (!completedRead && InternalResourceStage.IsInitialAcquisition(source.Inputs(), graph) &&
+        if (!completedRead && InternalResourceStage.IsInitialObservedAcquisition(source.Inputs(), graph) &&
             await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true) is null)
             return new(null, [], "resources-not-ready");
         var selection = await configuration.SelectAsync(db, source, token);
@@ -40,6 +40,6 @@ internal static class WorkloadGenerationAuthority
             if (previous.InternalEffects || previous.Inputs().Configuration!.Manifest.Spec.Components.Values.Any(x => x.Workloads.Count > 0) || graph.ReusedResources.Any(x => x.Reintroduced))
                 return new(null, [], "unsupported-shape");
         }
-        return new(accepted, subjects);
+        return new(accepted, subjects, Adoption: graph.Acquisitions.WorkloadAdoption);
     }
 }
