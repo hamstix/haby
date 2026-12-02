@@ -9,15 +9,15 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     // Friend-only composition supplies exact handlers. Preparation is pure; these
     // preview identities are never persisted as an intent, attempt or result.
     internal async Task<bool> AdmitInternalWorkloadsAsync(ManifestCatalogDbContext db, DurablePlanningInputs inputs,
-        string applicationVersion, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token)
+        string applicationVersion, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token, DurableOperationGraph? graph = null)
     {
-        try { _ = await SelectInternalDocumentsAsync(db, inputs, applicationVersion, handlers, token); return true; }
+        try { _ = await SelectInternalDocumentsAsync(db, inputs, applicationVersion, handlers, token, graph); return true; }
         catch (Exception error) when (error is ArgumentException or InvalidDataException or InvalidOperationException or System.Text.Json.JsonException)
         { return false; }
     }
     internal async Task<IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>>> SelectInternalDocumentsAsync(
         ManifestCatalogDbContext db, DurablePlanningInputs inputs, string applicationVersion,
-        IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token)
+        IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token, DurableOperationGraph? graph = null)
     {
         inputs.Validate();
         var spec = inputs.Providers.Declaration.Spec;
@@ -37,11 +37,28 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 x.EnvironmentRecordId == environment && x.RevisionNumber == exact.Configuration.Value && x.IsSealed, token);
             if (instance is null || revision is null || revision.ImplementationId != exact.Implementation.Value ||
                 !await CodecAvailableAsync(db, revision, token) || exact.Placement is null) throw new InvalidDataException("Internal preparation admission refused.");
-            var matches = handlers.Where(x => !x.UpdatesObject && !x.EstablishesIdentity && x.Contract.Subject == contract && x.Contract.ProviderKind == instance.ProviderKindId &&
+            var adoption = inputs.Acquisitions.WorkloadAdoption;
+            var matches = handlers.Where(x => !x.UpdatesObject && !x.EstablishesIdentity &&
+                x.AdoptionEffectRole == (adoption is null ? null : "target") && x.Contract.Subject == contract && x.Contract.ProviderKind == instance.ProviderKindId &&
                 x.Contract.Configuration == revision.ConfigurationShapeId && x.Contract.Implementation == exact.Implementation.Value).ToArray();
             if (matches is not [var handler]) throw new InvalidDataException("Internal preparation admission refused.");
             var context = new InternalActionContext(key, inputs, subject, exact, PreparedConfiguration(instance.ProviderKindId, revision),
                 applicationVersion, Guid.CreateVersion7(), Guid.CreateVersion7(), InternalPlacementInput.Decode(exact.Placement).Declaration);
+            if (adoption is not null)
+            {
+                var (member, index) = adoption.RequireMember(subject);
+                foreach (var item in member.Objects)
+                {
+                    _ = WorkloadAdoptionAction.Require(handlers.Where(x => !x.UpdatesObject && x.Contract.Subject == contract &&
+                        x.Contract.ProviderKind == instance.ProviderKindId && x.Contract.Configuration == revision.ConfigurationShapeId &&
+                        x.Contract.Implementation == exact.Implementation.Value), adoption.Source, item.Role);
+                }
+                context = context with
+                {
+                    Adoption = graph?.AdoptionProof.ElementAtOrDefault(index)
+                    ?? throw new InvalidDataException("Archived adoption proof unavailable.")
+                };
+            }
             var documents = handler.PreparationDocuments(context);
             if (documents.Distinct().Count() != documents.Count || documents.Any(id =>
                 !inputs.Configuration!.Layouts.Single(x => x.Component == subject.Component).Documents.Any(d => d.Definition.Id == id)))
@@ -54,7 +71,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     }
 
     internal async Task<DurableActionPayload[]> CaptureAdoptionAsync(ManifestCatalogDbContext db, DurablePlanningInputs inputs,
-        string applicationVersion, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token)
+        string applicationVersion, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token, DurableOperationGraph? graph = null)
     {
         var request = inputs.Acquisitions.WorkloadAdoption ?? throw new InvalidDataException("Adoption intent required.");
         var members = request.Members;
@@ -80,7 +97,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 if (!await CodecAvailableAsync(db, revision, budget.Token))
                     throw new InvalidDataException("Adoption Provider input unavailable.");
                 var type = inputs.Providers.Declaration.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
-                var matching = handlers.Where(x => !x.UpdatesObject && x is IInternalWorkloadAdoptionPlanner && x.Contract.Subject == type &&
+                var matching = handlers.Where(x => !x.UpdatesObject && x.AdoptionEffectRole is null && x is IInternalWorkloadAdoptionPlanner && x.Contract.Subject == type &&
                     x.Contract.ProviderKind == instance.ProviderKindId && x.Contract.Configuration == revision.ConfigurationShapeId &&
                     x.Contract.Implementation == revision.ImplementationId).ToArray();
                 if (matching is not [IInternalWorkloadAdoptionPlanner planner])

@@ -105,10 +105,10 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
         var items = proof.ToArray();
         if (Acquisitions.WorkloadAdoption is not { } intent || intent.Members.Length != items.Length ||
             items.Any(x => x.Format is not { Length: > 0 and <= 128 } || x.Json is not { Length: > 0 and <= 32768 }) ||
-            Retirement is not null || Correction is not null || WorkloadUpdate is not null || Baseline is not null)
+            Retirement?.Document is { Shape: not "Initial" } || Correction is not null || WorkloadUpdate is not null || Baseline is not null)
             throw new InvalidDataException("Invalid Workload adoption proof.");
         return new(Nodes, ReusedResources, Baseline, RetainedResources)
-        { Import = Import, Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, AdoptionProof = Array.AsReadOnly(items) };
+        { Import = Import, Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, Retirement = Retirement, AdoptionProof = Array.AsReadOnly(items) };
     }
     internal CorrectiveInventory? Correction { get; private init; }
     internal DurableOperationGraph WithCorrection(CorrectiveInventory inventory) =>
@@ -118,7 +118,7 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
     internal DurableOperationGraph WithWorkloadUpdate(WorkloadUpdateInventory inventory) =>
         new(Nodes, ReusedResources, Baseline, RetainedResources) { Import = Import, Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, WorkloadUpdate = inventory };
     internal DurableOperationGraph WithRetirement(InitialRetirementInventory inventory) =>
-        new(Nodes, ReusedResources, Baseline, RetainedResources) { Import = Import, Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, Retirement = inventory };
+        new(Nodes, ReusedResources, Baseline, RetainedResources) { Import = Import, Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, Retirement = inventory, AdoptionProof = AdoptionProof };
     public DurableOperationGraph(IEnumerable<DurableOperationNode> nodes,
         IEnumerable<ResourceReuse>? reusedResources = null, ResourceReuseBaseline? baseline = null, IEnumerable<ResourceReuse>? retainedResources = null)
     {
@@ -251,7 +251,7 @@ public static class DurableOperationGraphCodec
         {
             if (Encoding.UTF8.GetByteCount(json) > 2097152) throw new InvalidDataException("Operation graph exceeds bound.");
             var document = JsonSerializer.Deserialize(json, GraphJsonContext.Default.GraphDocument);
-            if (document is null || document.Version != 8 || document.Nodes is null || new object?[] { document.Retirement, document.WorkloadUpdate, document.Correction, document.Adoption }.Count(x => x is not null) > 1)
+            if (document is null || document.Version != 8 || document.Nodes is null || new object?[] { document.Retirement, document.WorkloadUpdate, document.Correction }.Count(x => x is not null) > 1)
                 throw new InvalidDataException("Unsupported operation graph format.");
             var graph = new DurableOperationGraph(document.Nodes.Select(n => new DurableOperationNode(OperationId.Create(n.Id),
                 ManifestLocalId.Create(n.Resource), new(new(ResourceTypeId.Create(n.ResourceContract),
@@ -278,7 +278,14 @@ public static class DurableOperationGraphCodec
                     Array.AsReadOnly(g.Operations.Select(OperationId.Create).ToArray()))).ToArray())
             };
             graph.ValidateObservationGroups();
-            return document.Adoption is { } adoption ? graph.WithAdoption(adoption) :
+            if (document.Adoption is { } adoption)
+            {
+                if (document.Correction is not null || document.WorkloadUpdate is not null)
+                    throw new InvalidDataException("Conflicting adoption transition.");
+                if (document.Retirement is { } initialRetirement) graph = graph.WithRetirement(new(initialRetirement));
+                return graph.WithAdoption(adoption);
+            }
+            return
                 document.Correction is { } correction ? graph.WithCorrection(new(correction)) :
                 document.WorkloadUpdate is { } update ? graph.WithWorkloadUpdate(new(update)) :
                 document.Retirement is { } retirement ? graph.WithRetirement(new(retirement)) : graph;

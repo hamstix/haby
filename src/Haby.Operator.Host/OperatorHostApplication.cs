@@ -200,7 +200,7 @@ public static class OperatorHostApplication
             p.GetRequiredService<PostgreSqlDurableDeploymentPlanner>(),
             (PostgreSqlDurableDesiredStateCommitter)p.GetRequiredService<IDurableDesiredStateCommitter>(),
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
-            [new InternalDeploymentAction(p.GetRequiredService<ISecretStore>()), new InternalDeploymentAction(p.GetRequiredService<ISecretStore>(), update: true)]));
+            p.GetServices<IInternalActionHandler>()));
         var submitText = builder.Configuration["Haby:WorkloadSubmission:RequestMilliseconds"];
         if (submitText is not null && !int.TryParse(submitText, out _))
             throw new InvalidOperationException("Invalid configuration key: Haby:WorkloadSubmission:RequestMilliseconds");
@@ -209,14 +209,22 @@ public static class OperatorHostApplication
         builder.Services.AddSingleton(submitOptions);
         builder.Services.AddSingleton<InternalDeploymentAction>();
         builder.Services.AddSingleton<InternalRuntimeIdentityAction>();
+        builder.Services.AddSingleton<IInternalActionHandler>(p => p.GetRequiredService<InternalDeploymentAction>());
+        builder.Services.AddSingleton<IInternalActionHandler>(p => p.GetRequiredService<InternalRuntimeIdentityAction>());
+        builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalDeploymentAction(p.GetRequiredService<ISecretStore>(), update: true));
+        builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalDeploymentAction(p.GetRequiredService<ISecretStore>(), adoption: true));
+        foreach (var role in new[] { "deployment", "service", "ingress" })
+            builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalAdoptionTakeoverAction(p.GetRequiredService<ISecretStore>(), role));
+        builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalRuntimeIdentityAction(p.GetRequiredService<ISecretStore>(), adoptionAccountOnly: true));
+        builder.Services.AddSingleton<IInternalActionHandler, InternalAdoptionHeadlessAction>();
         builder.Services.AddSingleton<InternalWorkloadConfiguration>(p => new(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<PostgreSqlDurableDeploymentPlanner>(), p.GetRequiredService<PostgreSqlConfigurationDocumentStore>(),
-            [p.GetRequiredService<InternalDeploymentAction>()], p.GetServices<IExternalOperationOutputContract>(),
+            p.GetServices<IInternalActionHandler>().ToArray(), p.GetServices<IExternalOperationOutputContract>(),
             p.GetServices<IProviderConfigurationCodec>(), p.GetRequiredService<DurableActionAdmission>(), p.GetRequiredService<DurableOperationSerialization>(), p.GetServices<IDurableResourceReuseVerifier>()));
         builder.Services.AddSingleton<InternalDurableActions>(p => new(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
-            [p.GetRequiredService<InternalDeploymentAction>(), p.GetRequiredService<InternalRuntimeIdentityAction>(), new InternalDeploymentAction(p.GetRequiredService<ISecretStore>(), update: true)],
+            p.GetServices<IInternalActionHandler>(),
             p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(), p.GetRequiredService<DurableActionAdmission>(),
             p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
             configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>(), reuseVerifiers: p.GetServices<IDurableResourceReuseVerifier>()));

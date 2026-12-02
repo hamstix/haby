@@ -120,7 +120,7 @@ internal static class DeploymentReadiness
 public sealed partial class DeploymentKernel
 {
     internal async Task<RolloutObservation> ReadinessAsync(DeploymentIntent intent, DeploymentReceipt receipt, CancellationToken token,
-        IReadinessReadAdmission? admission = null)
+        IReadinessReadAdmission? admission = null, Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption = null)
     {
         try
         {
@@ -131,6 +131,7 @@ public sealed partial class DeploymentKernel
         {
             token.ThrowIfCancellationRequested();
             using var lease = await _connect(token);
+            if (verifyAdoption is not null) await verifyAdoption(lease.Client, token);
             return admission is null ? await Observe(token) : await admission.RunAsync(Observe, token);
             async ValueTask<RolloutObservation> Observe(CancellationToken ct)
             {
@@ -142,6 +143,7 @@ public sealed partial class DeploymentKernel
         catch (RolloutBatchExhaustedException) { throw; }
         catch (RolloutReadRefusedException) { throw; }
         catch (JsonException) { return new(RolloutOutcome.Pending, "status-invalid"); }
+        catch (InvalidDataException) when (verifyAdoption is not null) { return new(RolloutOutcome.Conflict, "owned-state-conflict"); }
         catch (WorkloadContractException) { return new(RolloutOutcome.Unavailable, "api-access-denied"); }
         catch (HttpOperationException error)
         {

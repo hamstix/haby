@@ -75,6 +75,7 @@ internal sealed partial class InternalDurableActions
         // Pure pre-acceptance shape validation has no installation authority; the final acceptance replaces this placeholder.
         var context = new InternalActionContext(key, inputs, subject, exact, prepared, manifestRow.ApplicationVersion, marker, managed, placement,
             installation == Guid.Empty && handler.EstablishesIdentity ? managed : installation);
+        context = await AdoptionContextAsync(db, source, stageGraph, context, handler, token);
         context = await UpdateContextAsync(db, source, context, handler, token);
         return (await RuntimeContextAsync(db, source, context, handler, token, completedRead), handler);
     }

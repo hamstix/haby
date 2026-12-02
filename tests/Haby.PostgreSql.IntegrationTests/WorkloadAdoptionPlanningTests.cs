@@ -136,6 +136,36 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.ActionIntents.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
+            // Exercise the same frozen Reference-only inventory through the real
+            // catalog and public runner with a controlled Workload effect boundary.
+            var effects = new List<string>();
+            Microsoft.AspNetCore.Builder.WebApplication CreateExecutable() =>
+                OperatorHostApplication.BuildComposed(["--Haby:PostgreSql:ConnectionString=" + connection,
+                    "--Haby:Port=0", "--Haby:Tls:Enabled=false"], (registrations, _) =>
+                {
+                    ReferenceAdapter.Register(registrations);
+                    registrations.RemoveAll<IInternalActionHandler>();
+                    registrations.AddSingleton<IInternalActionHandler>(fixture);
+                    foreach (var role in new[] { "deployment", "service", "service-account" })
+                        registrations.AddSingleton<IInternalActionHandler>(new AdoptionJournalEffect(role, effects));
+                    registrations.AddSingleton<IInternalActionHandler>(new AdoptionJournalTarget(effects));
+                });
+            await using var executable = CreateExecutable();
+            await using var restarted = CreateExecutable();
+            await OperatorTestCredentials.StartWithIssuedOperatorAsync(executable);
+            using var executableChannel = GrpcChannel.ForAddress(executable.Urls.Single());
+            GrpcChannel? resumedChannel = null;
+            try
+            {
+                await CheckReferencePreviewAsync(OperatorTestCredentials.Client(executableChannel), envelope!, provider, effects, async () =>
+                {
+                    await executable.StopAsync();
+                    await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
+                    resumedChannel = GrpcChannel.ForAddress(restarted.Urls.Single());
+                    return OperatorTestCredentials.Client(resumedChannel);
+                });
+            }
+            finally { resumedChannel?.Dispose(); }
             throw new AdoptionPreviewFinished();
         }));
     }
@@ -234,9 +264,9 @@ public sealed partial class DurableDeploymentPlanningTests
         }
     }
 
-    private static async Task CheckReferencePreviewAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope, Guid provider)
+    private static async Task CheckReferencePreviewAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope, Guid provider, List<string>? effects = null, Func<Task<ManifestOperator.ManifestOperatorClient>>? restart = null)
     {
-        envelope["applicationVersion"] = "adoption-reference-only";
+        envelope["applicationVersion"] = effects is null ? "adoption-reference-only" : "adoption-reference-executable";
         envelope["manifest"]!["spec"]!["resources"] = JsonNode.Parse("""
             {"service":{"type":"sample.reference/v1","providerRef":"sample.primary","properties":{}},
              "monitor":{"type":"sample.reference/v1","providerRef":"monitor.primary","properties":{}}}
@@ -272,7 +302,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(request.Reference, result.Plan.Reference);
         Assert.Single(result.Plan.WorkloadAdoption);
         Assert.Empty(result.Plan.ResourceManagement);
-        Assert.False(result.Plan.RequiresSeparateWorkloadAdvance);
+        Assert.Equal(effects is not null, result.Plan.RequiresSeparateWorkloadAdvance);
         Assert.Equal(new[] { "monitor", "service" }, result.Plan.Operations.Select(operation => operation.ResourceId).Order(StringComparer.Ordinal));
         var repeated = await client.CreatePlanAsync(new() { ChangeSetId = replay.ChangeSet.ChangeSetId });
         Assert.Equal(PlanningStatus.Planned, repeated.Status);
@@ -281,8 +311,82 @@ public sealed partial class DurableDeploymentPlanningTests
         var key = new PlanRequest { PlanId = result.Plan.PlanId };
         Assert.Equal(result.Plan, (await client.GetPlanAsync(key)).Plan);
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(key)).Status);
-        Assert.Equal(CommitStatus.PlanInputUnavailable, (await client.CommitDesiredStateAsync(
-            new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = key.PlanId })).Status);
+        var committed = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = key.PlanId });
+        if (effects is null)
+        {
+            Assert.Equal(CommitStatus.PlanInputUnavailable, committed.Status);
+            return;
+        }
+
+        Assert.Equal(CommitStatus.Committed, committed.Status);
+        Assert.Empty(effects);
+        var generation = new GenerationRequest { DeploymentId = committed.Commit.DeploymentId, Generation = committed.Commit.Generation };
+        var checkpoint = await client.ExecuteGenerationAsync(generation);
+        Assert.Equal(GenerationExecutionStatus.ResourcesReady, checkpoint.Status);
+        Assert.False(checkpoint.Progress.HasAppliedGeneration);
+        Assert.Empty(effects);
+        Assert.Equal("adoption-manager-handoff-required", (await client.SubmitGenerationAsync(generation)).Reason);
+        Assert.Empty(effects);
+
+        generation.AdoptionManagerHandoff = true;
+        var partial = await client.SubmitGenerationAsync(generation);
+        Assert.Equal("stopped", partial.Outcome);
+        Assert.Equal("fixture-lost-response", partial.Reason);
+        Assert.Equal(new[] { "execute:deployment" }, effects);
+        client = await restart!();
+        var resumed = await client.SubmitGenerationAsync(generation);
+        Assert.True(resumed.Outcome == "submitted", "Submission outcome: " + resumed.Outcome + "/" + resumed.Reason + "/" + resumed.Stage);
+        Assert.Equal(new[] { "execute:deployment", "observe:deployment", "execute:service", "execute:service-account", "execute:target" }, effects);
+        Assert.False(resumed.Progress.HasAppliedGeneration);
+        Assert.Equal("submitted", (await client.SubmitGenerationAsync(generation)).Outcome);
+        Assert.Equal(5, effects.Count);
+        var ready = await client.WaitGenerationAsync(new()
+        {
+            DeploymentId = generation.DeploymentId, Generation = generation.Generation, RequestId = "adoption-ready",
+            Settings = new() { MaximumRounds = 1 }
+        });
+        Assert.True(ready.CurrentReady && ready.CurrentApplied && ready.RetirementCompleted,
+            "Adoption completion: " + ready.Outcome + "/" + ready.CompletionReason);
+    }
+
+    private class AdoptionJournalEffect(string role, List<string> effects) : IInternalActionHandler
+    {
+        public InternalActionContract Contract { get; } = new("kubernetes.workload/v1alpha1", KubernetesProviderConfigurationCodec.Kind,
+            KubernetesProviderConfigurationCodec.Shape, KubernetesProviderConfigurationCodec.Implementation, "fixture.adopt-" + role + "/v1",
+            "fixture.adopt-action/v1", "fixture.adopt-result/v1");
+        public string AdoptionEffectRole => role;
+        public bool ObservationRecovery => true;
+        public IReadOnlyList<ManifestLocalId> PreparationDocuments(InternalActionContext context) => [];
+        public string Prepare(InternalActionContext context)
+        {
+            Assert.Equal("fixture.adoption/v1", context.Adoption?.Format);
+            if (role == "target") Assert.Equal(3, context.AdoptionReceipts?.Count);
+            return context.Marker.ToString("N");
+        }
+        public bool Validate(InternalActionContext context, string payload) => Prepare(context) == payload;
+        public bool ValidateReceipt(InternalActionContext context, string payload, string receipt, bool observation) =>
+            Validate(context, payload) && (observation ? "observed:" : "confirmed:") + payload == receipt;
+        public ValueTask<InternalActionResult> ExecuteAsync(InternalActionContext context, string payload, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            effects.Add("execute:" + role);
+            return ValueTask.FromResult(role == "deployment" ? new(InternalActionOutcome.Uncertain, "fixture-lost-response") :
+                new InternalActionResult(InternalActionOutcome.Confirmed, "fixture-confirmed", "confirmed:" + payload));
+        }
+        public ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            effects.Add("observe:" + role);
+            return ValueTask.FromResult(new InternalActionResult(InternalActionOutcome.Confirmed, "fixture-confirmed", "observed:" + payload));
+        }
+    }
+
+    private sealed class AdoptionJournalTarget(List<string> effects) : AdoptionJournalEffect("target", effects), IInternalReadinessHandler
+    {
+        public int ObservationSeconds(string intent, string receipt) => 30;
+        public bool ValidateObservation(string intent, string receipt, RolloutObservation observation) => observation.Outcome == RolloutOutcome.Ready;
+        public ValueTask<RolloutObservation> ReadinessAsync(InternalActionContext context, string intent, string receipt, CancellationToken token) =>
+            ValueTask.FromResult(new RolloutObservation(RolloutOutcome.Ready, "ready"));
     }
 
     private sealed class AdoptionFixtureManagement : IResourceManagementCapability

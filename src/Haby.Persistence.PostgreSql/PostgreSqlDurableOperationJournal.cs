@@ -45,7 +45,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
                 before = await PostgreSqlReuseVerificationScopes.ReadAsync(read, id, generation.Value, operation, admission, registrations,
                     typedCodecs, cancellationToken, validateMaterial: true, internalResourceStage: internalResourceStage);
             if (before is null) return new(ResourceReuseValidationStatus.InputUnavailable);
-            if (before.Originals.Count == 0) return new(ResourceReuseValidationStatus.Confirmed);
+            if (before.Originals.Count == 0 && !internalResourceStage) return new(ResourceReuseValidationStatus.Confirmed);
             var verifiers = (reuseVerifiers ?? []).ToArray();
             if (before.Originals.Any(x => verifiers.Count(v => v.Key == x.Accepted.Node.Action.Admission) != 1))
                 return new(ResourceReuseValidationStatus.InputUnavailable);
@@ -137,7 +137,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             Retained = graph.RetainedResources.Count,
             Reintroduced = graph.ReusedResources.Count(x => x.Reintroduced),
             ResourcesReady = checkpoint,
-            DeferredWorkloadAdvance = gen.InternalEffects && InternalResourceStage.IsInitialAcquisition(gen.Inputs(), graph),
+            DeferredWorkloadAdvance = gen.InternalEffects && InternalResourceStage.IsInitialObservedAcquisition(gen.Inputs(), graph),
             SupersededByGeneration = supersededBy
         };
     }

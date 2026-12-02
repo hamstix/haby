@@ -301,7 +301,15 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             return new(DurablePlanStatus.UnsupportedShape);
         if (adoption is not null)
         {
-            try { graph = graph.WithAdoption(await CaptureAdoptionAsync(context, inputs, revision.ApplicationVersion.Value, handlers ?? [], cancellationToken)); }
+            try
+            {
+                graph = graph.WithAdoption(await CaptureAdoptionAsync(context, inputs, revision.ApplicationVersion.Value, handlers ?? [], cancellationToken));
+                if (handlers?.Any(x => x.AdoptionEffectRole == "target") == true)
+                {
+                    var selected = await SelectInternalDocumentsAsync(context, inputs, revision.ApplicationVersion.Value, handlers, cancellationToken, graph);
+                    graph = graph.WithRetirement(await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, null, selected, cancellationToken));
+                }
+            }
             catch (Exception error) when (error is InvalidDataException or ArgumentException or InvalidOperationException)
             { return new(DurablePlanStatus.PlanInputUnavailable); }
         }

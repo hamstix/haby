@@ -58,7 +58,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
 
         var identity = await context.DurableChangeSets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == changeId, cancellationToken);
         if (identity is null) return new DurableCommitResult.ChangeSetNotFound();
-        if (identity.AcquisitionIntentJson is { } adopted && ResourceAcquisitionIntentCodec.Decode(adopted).WorkloadAdoption is not null)
+        var adopting = identity.AcquisitionIntentJson is { } adopted && ResourceAcquisitionIntentCodec.Decode(adopted).WorkloadAdoption is not null;
+        if (adopting && (mode != DeploymentAdmissionMode.Operator || handlers?.Any(x => x.AdoptionEffectRole == "target") != true))
             return new DurableCommitResult.PlanInputUnavailable();
         if (identity.ImportIntentJson is not null || identity.AcquisitionIntentJson is { } acquisitionJson &&
             ResourceAcquisitionIntentCodec.Decode(acquisitionJson).Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain))
@@ -214,7 +215,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         if (internalEffects && ((!emptyStage && actual is null && !InternalResourceStage.IsInitialWithResources(inputs, graph)) ||
             graph.Nodes.Count != 0 && !InternalResourceStage.IsInitialWithResources(inputs, graph) || graph.RetainedResources.Count != 0 ||
             !await planner.ValidateInternalProvidersAsync(context, inputs, cancellationToken) ||
-            !await planner.AdmitInternalWorkloadsAsync(context, inputs, manifestRow.ApplicationVersion, handlers ?? [], cancellationToken)))
+            !await planner.AdmitInternalWorkloadsAsync(context, inputs, manifestRow.ApplicationVersion, handlers ?? [], cancellationToken, graph)))
             return new DurableCommitResult.PlanInputUnavailable();
         if (!emptyStage)
         {
@@ -249,7 +250,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         {
             try
             {
-                var selected = await planner.SelectInternalDocumentsAsync(context, inputs, manifestRow.ApplicationVersion, handlers ?? [], cancellationToken);
+                var selected = await planner.SelectInternalDocumentsAsync(context, inputs, manifestRow.ApplicationVersion, handlers ?? [], cancellationToken, graph);
                 if (graph.Correction is { } corrective)
                 {
                     if (actual is null || correctiveIntent is null) return new DurableCommitResult.PlanInputUnavailable();
@@ -266,6 +267,12 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                 }
                 else
                 {
+                    if (adopting)
+                    {
+                        if (graph.AdoptionProof.Count == 0) return new DurableCommitResult.PlanInputUnavailable();
+                        var observed = await planner.CaptureAdoptionAsync(context, inputs, manifestRow.ApplicationVersion, handlers ?? [], cancellationToken);
+                        if (!observed.SequenceEqual(graph.AdoptionProof)) return new DurableCommitResult.PlanStale();
+                    }
                     var inventory = await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, actual, selected, cancellationToken);
                     if (graph.Retirement is null || !InitialRetirementAuthority.Same(inventory, graph.Retirement)) return new DurableCommitResult.PlanInputUnavailable();
                 }

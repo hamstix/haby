@@ -98,18 +98,9 @@ internal static class KubernetesAdoptionPlanning
             throw new InvalidDataException("Service selector differs from Deployment selector.");
         var containers = pod["containers"]?.AsArray() ?? throw new InvalidDataException("Containers unavailable.");
         var matches = containers.Where(x => x?["name"]?.GetValue<string>() == workload.Declaration.ContainerName).ToArray();
-        if (matches is not [var main] || main is null || containers.Count > 64 ||
-            containers.Any(x => x?["env"]?.AsArray().Any(v => v?["name"]?.GetValue<string>() == RuntimeBootstrap.Variable) == true ||
-                x?["volumeMounts"]?.AsArray().Any(v => ReservedMount(v?["mountPath"]?.GetValue<string>())) == true) ||
-            pod["volumes"]?.AsArray().Any(x => x?["name"]?.GetValue<string>() == "haby-runtime-token") == true)
-            throw new InvalidDataException("Container identity or reserved bootstrap conflict.");
-        if (source == AdoptionConfigurationSource.HabyDelivery &&
-            (main["envFrom"] is not null ||
-             main["volumeMounts"]?.AsArray().Any(v => DeploymentObjects.CollidesWithRuntimeMount(v?["mountPath"]?.GetValue<string>())) == true ||
-             containers.Concat(pod["initContainers"]?.AsArray() ?? []).Any(x =>
-                 x?["volumeMounts"]?.AsArray().Any(v => v?["name"]?.GetValue<string>() == "haby-runtime-token") == true ||
-                 x?["env"]?.AsArray().Any(v => v?["name"]?.GetValue<string>() == RuntimeBootstrap.Variable) == true)))
-            throw new InvalidDataException("Unsupported runtime bootstrap projection.");
+        if (matches is not [var main] || main is null || containers.Count > 64)
+            throw new InvalidDataException("Container identity conflict.");
+        ValidateBootstrap(source, pod, containers, main);
         var image = main["image"]?.GetValue<string>() ?? throw new InvalidDataException("Observed image unavailable.");
         KubernetesContract.ImageReference(image);
         var account = pod["serviceAccountName"]?.GetValue<string>() ?? "default";
@@ -152,7 +143,22 @@ internal static class KubernetesAdoptionPlanning
             workload.Settings.HeadlessService == true);
     }
 
-    private static bool ReservedMount(string? path) => path is not null &&
+    internal static void ValidateBootstrap(AdoptionConfigurationSource source, JsonObject pod, JsonArray containers, JsonNode main)
+    {
+        if (containers.Any(x => x?["env"]?.AsArray().Any(v => v?["name"]?.GetValue<string>() == RuntimeBootstrap.Variable) == true ||
+                x?["volumeMounts"]?.AsArray().Any(v => ReservedMount(v?["mountPath"]?.GetValue<string>())) == true) ||
+            pod["volumes"]?.AsArray().Any(x => x?["name"]?.GetValue<string>() == "haby-runtime-token") == true)
+            throw new InvalidDataException("Container reserved bootstrap conflict.");
+        if (source == AdoptionConfigurationSource.HabyDelivery &&
+            (main["envFrom"] is not null ||
+             main["volumeMounts"]?.AsArray().Any(v => DeploymentObjects.CollidesWithRuntimeMount(v?["mountPath"]?.GetValue<string>())) == true ||
+             containers.Concat(pod["initContainers"]?.AsArray() ?? []).Any(x =>
+                 x?["volumeMounts"]?.AsArray().Any(v => v?["name"]?.GetValue<string>() == "haby-runtime-token") == true ||
+                 x?["env"]?.AsArray().Any(v => v?["name"]?.GetValue<string>() == RuntimeBootstrap.Variable) == true)))
+            throw new InvalidDataException("Unsupported runtime bootstrap projection.");
+    }
+
+    internal static bool ReservedMount(string? path) => path is not null &&
         (path == "/var/run/haby/runtime" || path.StartsWith("/var/run/haby/runtime/", StringComparison.Ordinal) ||
         "/var/run/haby/runtime".StartsWith(path + "/", StringComparison.Ordinal));
 
@@ -190,19 +196,19 @@ internal static class KubernetesAdoptionPlanning
         return new(role, group, kind, name, uid);
     }
 
-    private static void NoHabyIdentity(V1ObjectMeta metadata)
+    internal static void NoHabyIdentity(V1ObjectMeta metadata)
     {
         if (DeploymentIntents.Reserved.Any(k => metadata.Annotations?.ContainsKey(k) == true || metadata.Labels?.ContainsKey(k) == true))
             throw new InvalidDataException("Existing Haby ownership or operation marker.");
     }
 
-    private static string SelectorHash(IDictionary<string, string> labels)
+    internal static string SelectorHash(IDictionary<string, string> labels)
     {
         var canonical = string.Join('\n', labels.OrderBy(x => x.Key, StringComparer.Ordinal).Select(x => $"{x.Key.Length}:{x.Key}{x.Value.Length}:{x.Value}"));
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 
-    private static AdoptionDeployment ReadDeployment(JsonObject spec, string container, string image, string account, string selector)
+    internal static AdoptionDeployment ReadDeployment(JsonObject spec, string container, string image, string account, string selector)
     {
         var strategy = spec["strategy"];
         var type = strategy?["type"]?.GetValue<string>() ?? "RollingUpdate";
@@ -228,7 +234,7 @@ internal static class KubernetesAdoptionPlanning
     private static string TryGetValueAsStringOrNumber(this JsonNode value) =>
         value is JsonValue scalar && scalar.TryGetValue<string>(out var text) ? text : value.ToJsonString();
 
-    private static AdoptionService ReadService(V1Service service, EffectiveWorkload workload)
+    internal static AdoptionService ReadService(V1Service service, EffectiveWorkload workload)
     {
         var body = JsonNode.Parse(KubernetesJson.Serialize(service))!;
         var spec = body["spec"] ?? throw new InvalidDataException("Service shape unavailable.");
@@ -260,7 +266,7 @@ internal static class KubernetesAdoptionPlanning
         return new(type, addresses, families, policy, ports);
     }
 
-    private static AdoptionRoute[] ReadIngress(V1Ingress? ingress, EffectiveWorkload workload, string serviceName, AdoptionService service)
+    internal static AdoptionRoute[] ReadIngress(V1Ingress? ingress, EffectiveWorkload workload, string serviceName, AdoptionService service)
     {
         if (ingress is null) return [];
         var spec = JsonNode.Parse(KubernetesJson.Serialize(ingress))?["spec"] ?? throw new InvalidDataException("Ingress shape unavailable.");

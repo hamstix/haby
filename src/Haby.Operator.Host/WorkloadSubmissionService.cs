@@ -14,7 +14,11 @@ public sealed partial class ManifestOperatorService
         try { deployment = ApplicationDeploymentId.Parse(request.DeploymentId); generation = DeploymentGeneration.Create(request.Generation); }
         catch (ArgumentException) { return new() { Outcome = "invalidRequest" }; }
         WorkloadSubmissionAudit.Started(submissionLogger, Actor, deployment.ToString(), generation.Value);
-        var result = await OperationCall(() => workloadSubmission.SubmitAsync(deployment, generation, Actor, context.CancellationToken), context);
+        var result = await OperationCall(() => request.AdoptionManagerHandoff
+            ? workloadSubmission is Haby.Application.IAdoptionWorkloadSubmission adoption
+                ? adoption.SubmitWithHandoffAsync(deployment, generation, Actor, context.CancellationToken)
+                : ValueTask.FromResult(new Haby.Application.WorkloadSubmissionResult("unsupportedShape", Reason: "adoption-handoff-unavailable"))
+            : workloadSubmission.SubmitAsync(deployment, generation, Actor, context.CancellationToken), context);
         WorkloadSubmissionAudit.Finished(submissionLogger, Actor, deployment.ToString(), generation.Value, result.Outcome, result.RequiresInspection);
         var reply = new WorkloadSubmissionReply { Outcome = result.Outcome, RequiresInspection = result.RequiresInspection };
         if (result.Progress is { } progress) reply.Progress = SubmissionSummary(progress);

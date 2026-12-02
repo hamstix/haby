@@ -275,7 +275,7 @@ public sealed partial class ManifestOperatorService
             CreatedAtUtc = Utc(value.CreatedAt),
             ExpiresAtUtc = Utc(value.ExpiresAt),
             TechnicalActorId = value.ActorId,
-            RequiresSeparateWorkloadAdvance = InternalResourceStage.IsInitialAcquisition(value.Inputs, value.Graph)
+            RequiresSeparateWorkloadAdvance = InternalResourceStage.IsInitialObservedAcquisition(value.Inputs, value.Graph)
         };
         if (value.Graph.Correction is { } inventory)
         {

@@ -79,7 +79,7 @@ internal static class Cases
             using var invalidClient = ClientFactory.Create(endpoint, directory, "invalid");
             await Refuses(() => invalidClient.AuthenticationV1.CreateSelfSubjectReviewAsync(new V1SelfSubjectReview(), cancellationToken: token), "F invalid bearer", 401);
             await ProviderAccessCases.Run(endpoint, directory, apiToken.Status.Token, $"system:serviceaccount:{name}:runtime", sa.Metadata.Uid, token);
-            await AdoptionDefaultingCases.Run(client, name, token);
+            await AdoptionDefaultingCases.Run(client, endpoint, directory, name, token);
             var boundToken = await Issue(true);
             Check(Policy(await Review(boundToken, audience)), "D bound identity");
             Check(!Policy(await Review(boundToken, audience + ":wrong")), "D wrong audience");

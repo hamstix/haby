@@ -15,7 +15,7 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
     private static IInternalActionHandler[] Unique(IEnumerable<IInternalActionHandler> registrations)
     {
         var values = registrations.ToArray();
-        if (values.GroupBy(x => (x.Contract.Subject, x.Contract.ProviderKind, x.Contract.Configuration, x.Contract.Implementation, x.UpdatesObject)).Any(x => x.Count() != 1))
+        if (values.GroupBy(x => (x.Contract.Subject, x.Contract.ProviderKind, x.Contract.Configuration, x.Contract.Implementation, x.UpdatesObject, x.AdoptionEffectRole, x.EstablishesIdentity)).Any(x => x.Count() != 1))
             throw new InvalidOperationException("Ambiguous operator admission registration.");
         return values;
     }

@@ -132,9 +132,9 @@ reserved ownership or bootstrap fields refuse. No raw object bodies enter the Pl
 The PreviousSource preview requires the existing image and does not request Haby
 bootstrap or configuration delivery.
 
-Commit refuses adoption in this slice. No desired deployment, action intent,
-configuration permission, or Kubernetes mutation comes from a preview. The
-optional adoption fields use the existing immutable ChangeSet and Plan document
+A preview creates only immutable ChangeSet and Plan evidence. Executable adoption
+requires the exact adapter actions and a fresh matching baseline at Commit.
+The adoption fields and individual action receipts use existing Plan and journal
 storage. No catalog migration or reset is required.
 
 ## C. Durable Workload adoption and dependency creation
@@ -161,6 +161,30 @@ No template rollout from bookkeeping alone. Missing evidence refuses, not repair
 Review focus: atomic markers/preconditions, observation evidence, stale executor
 fencing, all-object dependency order, external field preservation, no blanket force
 or delete/recreate, honest partial progress and correct inventory retention.
+
+### Submit and recover an adoption generation
+
+Commit the reviewed adoption Plan. For a nonempty Resource inventory, run its exact
+Resource stage and wait for ResourcesReady on the same generation. The adoption
+route accepts protected observation and explicitly registered References, including
+an all-Reference inventory with current exact authority. Ordinary #325 admission
+still requires protected Import for an initial staged Workload acquisition.
+
+Stop the previous Workload manager. Then set adoption_manager_handoff to true in
+the authenticated SubmitGeneration request for the exact accepted generation.
+Repeat the acknowledgment when retrying the submission. In PreviousSource mode,
+keep the existing configuration source available during this transition.
+
+The journal records takeover for each existing object before creating dependencies
+or attempting target changes. A lost response is resolved by reading the exact
+UID, markers and projection. If the read cannot prove acceptance, the action
+remains uncertain. The journal preserves already confirmed objects and will not
+repeat their takeover. A new ServiceAccount in PreviousSource mode does not
+publish configuration. HabyDelivery mode requires existing document preparation
+and authorization before the target patch.
+
+Target rollout and completion remain separate from submission. The integrated
+previous-source to Haby-delivery successor and its qualification remain in #331.
 
 ## D. Public integrated Resource and Workload migration
 

@@ -130,4 +130,76 @@ public sealed class AdoptionPlanningTests
         Refused(pod => pod.InitContainers = [new() { Name = "init", VolumeMounts = [new() { MountPath = "/elsewhere", Name = "haby-runtime-token" }] }]);
         Refused(pod => pod.InitContainers = [new() { Name = "init", Env = [new() { Name = "HABY_RUNTIME_BOOTSTRAP" }] }]);
     }
+    [Fact]
+    public void Adoption_takeover_patch_uses_live_preconditions_and_metadata_only()
+    {
+        var ownership = new AdoptionOwnership(Guid.NewGuid(), Guid.NewGuid(), 1, Guid.NewGuid());
+        var metadata = Deployment().Metadata;
+        metadata.Labels = new Dictionary<string, string> { ["app"] = "external" };
+        metadata.Annotations = new Dictionary<string, string> { ["custom"] = "preserved" };
+        metadata.ResourceVersion = "17";
+        var patch = KubernetesAdoptionOwnership.Takeover(metadata, "test", "installed-api", "original-deployment", ownership);
+        Assert.Equal("/metadata/uid", (string?)patch[0]!["path"]);
+        Assert.Equal("original-deployment", (string?)patch[0]!["value"]);
+        Assert.Equal("/metadata/resourceVersion", (string?)patch[1]!["path"]);
+        Assert.Equal("17", (string?)patch[1]!["value"]);
+        Assert.All(patch, item => Assert.StartsWith("/metadata/", (string?)item!["path"]));
+        Assert.DoesNotContain(patch, item => ((string?)item!["path"]) is "/metadata/labels" or "/metadata/annotations");
+        Assert.Equal(6, patch.Count);
+        Assert.Equal("external", metadata.Labels["app"]);
+        Assert.Equal("preserved", metadata.Annotations["custom"]);
+        Assert.False(KubernetesAdoptionOwnership.Confirmed(metadata, "test", "installed-api", "original-deployment", ownership));
+
+        metadata.Labels.Add(DeploymentIntents.OwnerKey, ownership.Owner.ToString("N"));
+        metadata.Labels.Add(DeploymentIntents.ManagedKey, ownership.Managed.ToString("N"));
+        metadata.Annotations.Add(DeploymentIntents.OperationKey, ownership.Operation.ToString("N"));
+        metadata.Annotations.Add(DeploymentIntents.GenerationKey, "1");
+        Assert.True(KubernetesAdoptionOwnership.Confirmed(metadata, "test", "installed-api", "original-deployment", ownership));
+        Assert.Throws<InvalidDataException>(() => KubernetesAdoptionOwnership.Takeover(metadata, "test", "installed-api", "original-deployment", ownership));
+        Assert.False(KubernetesAdoptionOwnership.Confirmed(metadata, "test", "installed-api", "original-deployment", ownership with { Operation = Guid.NewGuid() }));
+
+        metadata.Uid = "replacement";
+        Assert.False(KubernetesAdoptionOwnership.Confirmed(metadata, "test", "installed-api", "original-deployment", ownership));
+    }
+    [Fact]
+    public void Adoption_direct_target_appends_bootstrap_and_leaves_existing_entries()
+    {
+        var workload = Target(true);
+        var deployment = Deployment();
+        var proof = KubernetesAdoptionPlanning.Project(workload, AdoptionConfigurationSource.HabyDelivery,
+            Request(workload), deployment, Service(), Ingress(), false, false);
+        var projection = DeploymentIntents.ProjectionFor(workload);
+        var configured = ConfiguredDeploymentTests.Intent();
+        var runtime = configured.Target.Runtime! with { ServiceAccount = proof.Target.Account };
+        var baseline = projection with
+        {
+            Image = proof.Baseline.Image,
+            AdoptedSelector = proof.Baseline.Selector,
+            AdoptedAccount = proof.Baseline.Account
+        };
+        var target = projection with { AdoptedSelector = proof.Target.Selector, AdoptedAccount = proof.Target.Account, Runtime = runtime };
+        var intent = configured with
+        {
+            Namespace = proof.Namespace,
+            Name = deployment.Metadata.Name,
+            TargetGeneration = 1,
+            ExpectedUid = deployment.Metadata.Uid,
+            LastConfirmed = baseline,
+            Target = target,
+            TakeoverOperation = Guid.NewGuid()
+        };
+        Assert.Equal(DeploymentIntents.Encode(intent), DeploymentIntents.Encode(DeploymentIntents.Decode(DeploymentIntents.Encode(intent))));
+        var patch = DeploymentObjects.Patch(DeploymentObjects.Read(deployment), intent);
+        var paths = patch.Select(x => (string?)x!["path"]).ToArray();
+        Assert.Contains("/spec/template/spec/containers/0/env/-", paths);
+        Assert.Contains("/spec/template/spec/containers/0/volumeMounts", paths);
+        Assert.Contains("/spec/template/spec/volumes", paths);
+        Assert.Contains("/spec/template/spec/serviceAccountName", paths);
+        Assert.Contains("/spec/template/spec/automountServiceAccountToken", paths);
+        Assert.Contains("/spec/template/spec/containers/0/image", paths);
+        Assert.DoesNotContain("/spec/template/spec/containers/0/env", paths);
+        Assert.DoesNotContain("/spec/template/spec/containers", paths);
+        Assert.DoesNotContain("/spec/selector", paths);
+        Assert.DoesNotContain("synthetic-private-value", patch.ToJsonString(), StringComparison.Ordinal);
+    }
 }

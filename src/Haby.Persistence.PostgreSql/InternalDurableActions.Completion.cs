@@ -34,6 +34,19 @@ internal sealed partial class InternalDurableActions
         {
             if (member.Loaded.Handler.ObjectConfirmation(member.Loaded.Context, member.Loaded.Intent.Payload, member.Receipt) is { } obj)
                 expectedObjects.Add((member.Loaded.Intent.ManagedIdentity, obj.Role));
+            if (source.Inputs().Acquisitions.WorkloadAdoption is { } adoption)
+            {
+                var subject = (ProviderInput.Workload)member.Loaded.Context.Subject;
+                var (target, _) = adoption.RequireMember(subject);
+                foreach (var dependency in target.Objects)
+                {
+
+                    var (action, receipt) = await RequireAdoptionReceiptAsync(db, source, subject, dependency.Role, adoption.Source, token);
+                    expectedActions.Add(action.Intent.OperationId);
+                    if (action.Handler.ObjectConfirmation(action.Context, action.Intent.Payload, receipt) is { } confirmation)
+                        expectedObjects.Add((action.Intent.ManagedIdentity, confirmation.Role));
+                }
+            }
             if (member.Loaded.Context.Runtime is not { } runtime) continue;
             var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == runtime.Binding, token);
             await RequireIdentityOriginCoreAsync(db, binding, OriginPurpose.HistoricalRead, token);
