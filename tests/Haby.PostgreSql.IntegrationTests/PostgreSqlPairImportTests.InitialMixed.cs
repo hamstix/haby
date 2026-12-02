@@ -16,6 +16,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
 using ImportStatus = Haby.Operator.Contracts.ResourceImportRequestStatus;
+using ProviderSelector = Haby.Operator.Contracts.ProviderSelector;
 
 namespace Haby.PostgreSql.IntegrationTests;
 
@@ -74,6 +75,9 @@ public sealed partial class PostgreSqlPairImportTests
                     ["--contentRoot=" + root, "--Haby:Port=" + port, "--Haby:Tls:Enabled=false"] :
                     ["--contentRoot=" + root, "--Haby:Port=" + port, "--Haby:Tls:Enabled=true",
                         "--Haby:Tls:CertificatePath=" + cluster.DeliveryCertificate, "--Haby:ListenAddress=0.0.0.0"];
+                var interruptImport = stagedWorkload && startup == 0 && cluster is null;
+                if (interruptImport)
+                    hostArguments = [.. hostArguments, "--Sample:InterruptStagedImport=true"];
                 await using var child = new OperatorHostIntegrationTests.CompositionProcess(binary!, catalog, root, hostArguments, retainDiagnostics: true);
                 await child.ExpectAsync("composition-built"); await child.SendAsync("start"); await child.ExpectAsync("composition-started");
                 using var channel = cluster is null ? GrpcChannel.ForAddress("http://127.0.0.1:" + port) :
@@ -179,6 +183,46 @@ public sealed partial class PostgreSqlPairImportTests
                         await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
                         break;
                     }
+                    if (interruptImport)
+                    {
+                        var changedMaterial = request.Clone();
+                        changedMaterial.CredentialMaterial = ByteString.CopyFromUtf8("different-synthetic-material");
+                        Assert.Equal(ImportStatus.Conflict, (await client.StageResourceImportAsync(changedMaterial)).Status);
+
+                        var foreign = await client.CreateEnvironmentAsync(new() { Name = "foreign" });
+                        Assert.Equal(EnvironmentStatus.Created, foreign.Status);
+                        var foreignEnvironment = changeRequest.Clone();
+                        foreignEnvironment.EnvironmentId = "foreign";
+                        Assert.NotEqual(PlanningStatus.Created, (await client.CreateChangeSetAsync(foreignEnvironment)).Status);
+
+                        var foreignResource = changeRequest.Clone();
+                        foreignResource.Acquisitions.Resources[0].Resource = "other-db";
+                        Assert.NotEqual(PlanningStatus.Created, (await client.CreateChangeSetAsync(foreignResource)).Status);
+
+                        var foreignRequest = changeRequest.Clone();
+                        foreignRequest.Acquisitions.Resources[0].ImportRequestId = Guid.NewGuid().ToString();
+                        Assert.NotEqual(PlanningStatus.Created, (await client.CreateChangeSetAsync(foreignRequest)).Status);
+
+                        var foreignApp = envelope.DeepClone();
+                        foreignApp["manifest"]!["metadata"]!["id"] = "foreign-consumer";
+                        var other = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(foreignApp.ToJsonString()) });
+                        Assert.Equal(ImportReply.OutcomeOneofCase.Created, other.OutcomeCase);
+                        var foreignApplication = changeRequest.Clone();
+                        foreignApplication.Reference = other.Created.Revision.Reference;
+                        Assert.NotEqual(PlanningStatus.Created, (await client.CreateChangeSetAsync(foreignApplication)).Status);
+
+                        var newer = envelope.DeepClone();
+                        newer["applicationVersion"] = "v2";
+                        var newRevision = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(newer.ToJsonString()) });
+                        Assert.Equal(ImportReply.OutcomeOneofCase.Created, newRevision.OutcomeCase);
+                        var staleRequest = changeRequest.Clone();
+                        staleRequest.Reference = newRevision.Created.Revision.Reference;
+                        Assert.NotEqual(PlanningStatus.Created, (await client.CreateChangeSetAsync(staleRequest)).Status);
+
+                        await using var rejected = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
+                        Assert.Empty(await rejected.DurableChangeSets.AsNoTracking().ToArrayAsync());
+                        Assert.Empty(await rejected.ApplicationDeployments.AsNoTracking().ToArrayAsync());
+                    }
                     var change = await client.CreateChangeSetAsync(changeRequest); Assert.Equal(PlanningStatus.Created, change.Status);
                     Assert.Equal(change.ChangeSet.ChangeSetId, (await client.CreateChangeSetAsync(changeRequest)).ChangeSet.ChangeSetId);
                     committed = await Confirm(change.ChangeSet.ChangeSetId);
@@ -193,11 +237,38 @@ public sealed partial class PostgreSqlPairImportTests
                         var generation = new GenerationRequest { DeploymentId = committed.DeploymentId, Generation = committed.Generation };
                         await OperatorHostIntegrationTests.AuthDenied(async () => await new ManifestOperator.ManifestOperatorClient(channel).SubmitGenerationAsync(generation));
                         Assert.Equal("resources-not-ready", (await client.SubmitGenerationAsync(generation)).Reason);
-                        var first = await client.ExecuteOperationAsync(new()
+                        var importOperation = new OperationRequest
                         {
                             DeploymentId = committed.DeploymentId, Generation = committed.Generation, OperationId = "db-import"
-                        });
-                        Assert.Equal(OperationStatus.Succeeded, first.Status);
+                        };
+                        if (interruptImport)
+                        {
+                            await InterruptImportAsync("staged-import-dispatched");
+                            await using var interrupted = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
+                            var openAttempt = Assert.Single(await interrupted.DurableOperationAttempts.AsNoTracking().ToArrayAsync());
+                            Assert.NotNull(openAttempt.DispatchedAt);
+                            Assert.Null(openAttempt.FinishedAt);
+                            Assert.Empty(await interrupted.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
+                            Assert.Empty(await interrupted.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
+                            Assert.Empty(await interrupted.ActionIntents.AsNoTracking().ToArrayAsync());
+                            Assert.Null((await interrupted.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                            Assert.Equal("resources-not-ready", (await client.SubmitGenerationAsync(generation)).Reason);
+                            await InterruptImportAsync("staged-import-accepted");
+                            var resumedAttempt = await interrupted.DurableOperationAttempts.AsNoTracking().SingleAsync(x => x.AttemptId == openAttempt.AttemptId);
+                            Assert.NotNull(resumedAttempt.FinishedAt);
+                        }
+                        else
+                            Assert.Equal(OperationStatus.Succeeded, (await client.ExecuteOperationAsync(importOperation)).Status);
+
+                        async Task InterruptImportAsync(string barrier)
+                        {
+                            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                            using var call = client.ExecuteOperationAsync(importOperation, cancellationToken: cancellation.Token);
+                            await child.ExpectAsync(barrier);
+                            await cancellation.CancelAsync();
+                            var failure = await Assert.ThrowsAsync<RpcException>(async () => await call.ResponseAsync);
+                            Assert.Equal(StatusCode.Cancelled, failure.StatusCode);
+                        }
                         await using (var pending = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
                         {
                             completedReceipts = await pending.ResourceObservationReceipts.AsNoTracking().Select(x => x.Id).ToArrayAsync();
@@ -299,6 +370,33 @@ public sealed partial class PostgreSqlPairImportTests
                     {
                         var plan = await client.CreatePlanAsync(new() { ChangeSetId = change }); Assert.Equal(PlanningStatus.Planned, plan.Status);
                         Assert.Equal(stagedWorkload, plan.Plan.RequiresSeparateWorkloadAdvance);
+                        if (interruptImport)
+                        {
+                            var substitute = provider.DeepClone();
+                            substitute["metadata"]!["name"] = "other-postgresql";
+                            Assert.Equal(ProviderStatus.Created, (await client.ApplyProviderAsync(
+                                new() { Declaration = ByteString.CopyFromUtf8(substitute.ToJsonString()) })).Status);
+                            var original = new ProviderSelector { Name = "postgresql", Revision = 1 };
+                            var replacement = new ProviderSelector { Name = "other-postgresql", Revision = 1 };
+                            await RetargetProvider(original, replacement);
+                            try
+                            {
+                                Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
+                                await using var stale = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
+                                Assert.Empty(await stale.ApplicationDeployments.AsNoTracking().ToArrayAsync());
+                                Assert.Empty(await stale.DurableOperationAttempts.AsNoTracking().ToArrayAsync());
+                            }
+                            finally
+                            {
+                                await RetargetProvider(replacement, original);
+                            }
+
+                            async Task RetargetProvider(ProviderSelector expected, ProviderSelector target) =>
+                                Assert.Equal(ProviderAccessStatus.Changed, (await client.SetProviderAliasAsync(new()
+                                {
+                                    Environment = "pilot", Alias = "postgresql.primary", Expected = expected, Target = target
+                                })).Status);
+                        }
                         var stage = ++checkedPlans == 1 ? CompositionDiagnosticStage.InitialProtectedImportBaselineCheckPlan : CompositionDiagnosticStage.AdditiveCheckPlan;
                         Assert.Equal(PlanningStatus.Current, (await child.AtDiagnosticStageAsync(stage,
                             async () => await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId }))).Status);
@@ -324,6 +422,29 @@ public sealed partial class PostgreSqlPairImportTests
                     }
                     if (cluster is null)
                     {
+                        await using (var proofStore = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
+                        {
+                            var checkpoint = await proofStore.GenerationStageCheckpoints.AsNoTracking().SingleAsync();
+                            var stale = "v1:" + new string('0', 64);
+                            Assert.NotEqual(checkpoint.InputFingerprint, stale);
+                            var row = proofStore.GenerationStageCheckpoints.Where(x => x.Id == checkpoint.Id);
+                            Assert.Equal(1, await row.ExecuteUpdateAsync(u => u.SetProperty(x => x.InputFingerprint, stale)));
+                            try
+                            {
+                                var refusedProof = await client.SubmitGenerationAsync(generation);
+                                Assert.Equal("stopped", refusedProof.Outcome);
+                                Assert.Equal("input-unavailable", refusedProof.Reason);
+                                Assert.Equal("Inspection", refusedProof.Stage);
+                                Assert.Empty(await proofStore.ActionIntents.AsNoTracking().ToArrayAsync());
+                                Assert.Null((await proofStore.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                            }
+                            finally
+                            {
+                                Assert.Equal(1, await row.ExecuteUpdateAsync(u => u.SetProperty(x => x.InputFingerprint, checkpoint.InputFingerprint)));
+                            }
+                            Assert.Equal(completed.Progress.ResourcesReady.CheckpointId,
+                                (await client.ExecuteGenerationAsync(generation)).Progress.ResourcesReady.CheckpointId);
+                        }
                         var provider = await client.GetProviderAsync(new() { Environment = "pilot", Name = "sample", Revision = 1 });
                         var scope = new SharedCredentialRequest { Environment = "pilot", ProviderInstanceId = provider.Provider.InstanceId, Revision = 1 };
                         var binding = (await client.GetSharedCredentialBindingsAsync(scope)).Bindings.Single(x => x.Use == "SystemAccess");

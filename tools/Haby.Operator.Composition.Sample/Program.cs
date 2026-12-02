@@ -3,6 +3,7 @@ using System.Security.Claims;
 using Grpc.Core;
 using Haby.Operator.Composition.Sample.Wire;
 using Haby.Operator.Host;
+using Haby.PostgreSql;
 using Haby.Operator.Composition.Sample;
 
 if (args.FirstOrDefault() == "operator-token-issue")
@@ -12,6 +13,8 @@ await using var app = await OperatorHostApplication.BuildComposedMigratedAsync(a
 {
     ReferenceAdapter.Register(services);
     ImportAdapter.Register(services);
+    if (configuration.GetValue<bool>("Sample:InterruptStagedImport"))
+        services.AddSingleton<IPostgreSqlImportFaultHooks, StagedImportInterruptions>();
     if (CompositionExceptionDiagnostics.FromEnvironment() is { } diagnostics)
         services.AddLogging(logging => logging.AddProvider(diagnostics).AddFilter<CompositionExceptionDiagnostics>((category, level) => true));
     services.AddSingleton(provider => new SampleValue(
@@ -39,4 +42,23 @@ internal sealed class ProbeService(SampleValue value) : CompositionProbe.Composi
             throw new InvalidOperationException("Authenticated operator actor is required."),
         UtcYear = value.Clock.GetUtcNow().Year
     });
+}
+
+internal sealed class StagedImportInterruptions : IPostgreSqlImportFaultHooks
+{
+    private int markerBarrier;
+
+    public async ValueTask AfterMarkerAsync(int confirmedMarkers, CancellationToken token)
+    {
+        if (confirmedMarkers != 1 || Interlocked.Exchange(ref markerBarrier, 1) != 0)
+            return;
+        Console.WriteLine("staged-import-dispatched");
+        await Task.Delay(Timeout.InfiniteTimeSpan, token);
+    }
+
+    public async ValueTask AfterAcceptanceAsync(CancellationToken token)
+    {
+        Console.WriteLine("staged-import-accepted");
+        await Task.Delay(Timeout.InfiniteTimeSpan, token);
+    }
 }
