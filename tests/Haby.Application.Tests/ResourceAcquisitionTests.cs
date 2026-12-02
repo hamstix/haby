@@ -1,3 +1,4 @@
+using Haby.Manifest;
 using Haby.Domain;
 using Haby.Tests;
 using Xunit;
@@ -108,7 +109,52 @@ public sealed class ResourceAcquisitionTests
         Assert.Equal(intent, ResourceAcquisitionIntentCodec.Decode(ResourceAcquisitionIntentCodec.Encode(intent)));
         Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Reference, Input) { ImportRequestId = request }]));
         Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain) { ImportRequestId = Guid.Empty }]));
+        var capability = OperationContractId.Create("sample.fixture-management/v1");
+        var managed = new ResourceAcquisitionIntent(intent.Resources.Select(x => x with { ManagementCapability = capability }));
+        Assert.NotEqual(intent, managed);
+        Assert.Equal(managed, ResourceAcquisitionIntentCodec.Decode(ResourceAcquisitionIntentCodec.Encode(managed)));
+        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Reference, Input) { ManagementCapability = capability }]));
+        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain, Input) { ManagementCapability = capability }]));
         Assert.DoesNotContain("ImportRequestId", ResourceAcquisitionIntentCodec.Encode(Intent()), StringComparison.Ordinal);
+        Assert.DoesNotContain("ManagementCapability", ResourceAcquisitionIntentCodec.Encode(intent), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Management_requires_exact_capability_registration_and_never_admits_delete()
+    {
+        var fixture = new FixtureManagement();
+        var provider = new ProviderAdapterKey("sample/v1", "sample.configuration/v1", "sample.impl/v1");
+        var configuration = new PreparedProviderConfiguration(provider.ProviderKind, new(1, "test"), provider.ImplementationId,
+            provider.ConfigurationContract, 1, "{}", []);
+        var candidate = ManifestCandidatePipeline.Prepare("""
+            {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"sample"},
+            "spec":{"resources":{"first":{"type":"sample.resource/v1","providerRef":"sample.primary","properties":{},"lifecycle":{"deletionPolicy":"delete"}}}}}}
+            """u8.ToArray(), new([new(ResourceTypeId.Create("sample.resource/v1"), "{}")], [], [], []));
+        var deletion = Assert.IsType<ManifestCandidateResult.Valid>(candidate).Candidate.Declaration.Spec.Resources[First];
+        Assert.Equal(ResourceDeletionPolicy.Delete, deletion.DeletionPolicy);
+        var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain)
+        { ImportRequestId = Guid.NewGuid(), ManagementCapability = fixture.Capability }]);
+        var inputs = Inputs with { Acquisitions = intent };
+        var retained = inputs.Providers.Declaration.Spec.Resources[First];
+        var admission = new DurableActionAdmission(new DurableActionRegistry([fixture], [], managementCapabilities: [fixture]));
+        Assert.True(admission.SupportsManagement(First, retained, provider, inputs, configuration));
+        Assert.False(admission.SupportsManagement(First, deletion, provider, inputs, configuration));
+        Assert.False(admission.SupportsManagement(First, retained, provider with { ImplementationId = "other.impl/v1" }, inputs, configuration));
+        Assert.False(new DurableActionAdmission(new DurableActionRegistry([fixture], [])).SupportsManagement(First, retained, provider, inputs, configuration));
+        Assert.Throws<InvalidOperationException>(() => new DurableActionRegistry([fixture], [], managementCapabilities: [fixture, fixture]));
+    }
+
+    private sealed class FixtureManagement : IDurableActionAdmissionHandler, IResourceManagementCapability
+    {
+        public DurableActionAdmissionKey ImportAdapter { get; } = new(ResourceTypeId.Create("sample.resource/v1"),
+            new ProviderAdapterKey("sample/v1", "sample.configuration/v1", "sample.impl/v1"))
+        { Mode = ResourceAcquisitionMode.ImportUseAndRetain };
+        public OperationContractId Capability { get; } = OperationContractId.Create("sample.fixture-management/v1");
+        public DurableActionExecutionKey Key => new(ImportAdapter, OperationContractId.Create("sample.import/v1"));
+        public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => true;
+        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => [];
+        public bool Supports(ManifestLocalId resource, NormalizedResource declaration, DurableActionInputReferences provider,
+            PreparedProviderConfiguration configuration) => true;
     }
 
 }

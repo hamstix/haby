@@ -111,11 +111,17 @@ public sealed class DurableActionRegistry
 {
     private readonly Dictionary<DurableActionAdmissionKey, IDurableActionAdmissionHandler> admissions = [];
     private readonly Dictionary<DurableActionExecutionKey, IDurableActionHandler> handlers = [];
+    private readonly Dictionary<(DurableActionAdmissionKey, OperationContractId), IResourceManagementCapability> management = [];
     private readonly Dictionary<DurableActionExecutionKey, IExternalOperationOutputContract> outputContracts;
     private readonly Dictionary<DurableActionExecutionKey, ExternalOperationOutputIdentity> outputIdentities;
 
+    internal bool SupportsManagement(DurableActionAdmissionKey adapter, OperationContractId capability, ManifestLocalId resource,
+        NormalizedResource declaration, DurableActionInputReferences provider, PreparedProviderConfiguration configuration) =>
+        management.TryGetValue((adapter, capability), out var registered) && registered.Supports(resource, declaration, provider, configuration);
+
     public DurableActionRegistry(IEnumerable<IDurableActionAdmissionHandler> registrations,
-        IEnumerable<IDurableActionHandler> executors, IEnumerable<IExternalOperationOutputContract>? outputs = null)
+        IEnumerable<IDurableActionHandler> executors, IEnumerable<IExternalOperationOutputContract>? outputs = null,
+        IEnumerable<IResourceManagementCapability>? managementCapabilities = null)
     {
         var contracts = (outputs ?? []).ToArray();
         if (contracts.GroupBy(c => c.Producer).Any(g => g.Count() != 1))
@@ -131,6 +137,10 @@ public sealed class DurableActionRegistry
                 !admissions.TryAdd(key.Admission, handler))
                 throw new InvalidOperationException("Durable action registration is invalid or ambiguous.");
         }
+        foreach (var capability in managementCapabilities ?? [])
+            if (capability.ImportAdapter is not { Mode: ResourceAcquisitionMode.ImportUseAndRetain } key ||
+                capability.Capability is not { } id || !admissions.ContainsKey(key) || !management.TryAdd((key, id), capability))
+                throw new InvalidOperationException("Resource management capability registration is invalid or ambiguous.");
         foreach (var executor in executors)
             if (executor.Key is not { } key || key.Admission?.ResourceContract is null || key.ActionContract is null ||
                 key.Admission.ProviderKind is null || key.Admission.ConfigurationContract is null || key.Admission.ImplementationId is null || !Enum.IsDefined(key.Admission.Mode) ||
@@ -227,6 +237,17 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
         _ => DurablePlanStatus.ProviderCapabilityMismatch
     };
 
+    internal bool SupportsManagement(ManifestLocalId resource, NormalizedResource declaration, ProviderAdapterKey provider,
+        DurablePlanningInputs inputs, PreparedProviderConfiguration configuration)
+    {
+        if (inputs.Acquisitions.Resource(resource) is not
+            { Mode: ResourceAcquisitionMode.ImportUseAndRetain, ImportRequestId: not null, ManagementCapability: { } capability } ||
+            declaration.DeletionPolicy != ResourceDeletionPolicy.Retain) return false;
+        var pin = inputs.Providers.Resource(resource);
+        return registry.SupportsManagement(AdmissionKey(declaration.Type, provider, inputs, resource), capability, resource, declaration,
+            new(pin.Environment, pin.Instance, pin.Configuration, pin.Implementation.Value) { Naming = pin.ResourceNaming() }, configuration);
+    }
+
     public DurablePlanStatus Admit(NormalizedManifestSpec spec, ProviderAdapterKey provider, DurablePlanningInputs inputs,
         PreparedProviderConfiguration? configuration = null, IReadOnlySet<ManifestLocalId>? existingResources = null,
         IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? exact = null)
@@ -250,6 +271,9 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
             var selected = exact?.GetValueOrDefault(resource.Key);
             var handler = registry.Find(AdmissionKey(resource.Value.Type, selected?.Provider ?? provider, inputs, resource.Key));
             var prepared = selected?.Configuration ?? configuration;
+            if (inputs.Acquisitions.Resource(resource.Key).ManagementCapability is not null &&
+                (prepared is null || !SupportsManagement(resource.Key, resource.Value, selected?.Provider ?? provider, inputs, prepared)))
+                return DurablePlanStatus.ProviderCapabilityMismatch;
             if (handler is null) return UnsupportedMode(inputs.Acquisitions.Resource(resource.Key).Mode);
             var valid = handler is IDurableResourcePlanComposer composer && prepared is not null
                 ? composer.Validate(spec, resource.Key, inputs, prepared)

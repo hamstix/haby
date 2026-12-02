@@ -33,6 +33,7 @@ public sealed partial class PostgreSqlPairImportTests
     [InlineData("missing-capability")]
     [InlineData("incomplete-pair")]
     [InlineData("staged-workload")]
+    [InlineData("managed-import")]
     public Task Public_initial_mixed_Import_and_Reference_delivers_only_complete_generation_after_restart(string scenario) =>
         RunInitialMixedAsync(scenario);
 
@@ -44,7 +45,9 @@ public sealed partial class PostgreSqlPairImportTests
 
     private async Task RunInitialMixedAsync(string scenario, StagedWorkloadCluster? cluster = null)
     {
-        var stagedWorkload = scenario == "staged-workload";
+        var managedImport = scenario == "managed-import";
+        var stagedWorkload = managedImport || scenario == "staged-workload";
+        var capability = "sample.fixture-management/v1";
         var binary = Environment.GetEnvironmentVariable("HABY_COMPOSITION_SAMPLE_PATH");
         Assert.True(Path.IsPathFullyQualified(binary!) && File.Exists(binary), "Published nonfriend composition sample required.");
         var pair = await ExistingPair();
@@ -78,6 +81,8 @@ public sealed partial class PostgreSqlPairImportTests
                 var interruptImport = stagedWorkload && startup == 0 && cluster is null;
                 if (interruptImport)
                     hostArguments = [.. hostArguments, "--Sample:InterruptStagedImport=true"];
+                if (managedImport)
+                    hostArguments = [.. hostArguments, "--Sample:EnableFixtureManagement=true"];
                 await using var child = new OperatorHostIntegrationTests.CompositionProcess(binary!, catalog, root, hostArguments, retainDiagnostics: true);
                 await child.ExpectAsync("composition-built"); await child.SendAsync("start"); await child.ExpectAsync("composition-started");
                 using var channel = cluster is null ? GrpcChannel.ForAddress("http://127.0.0.1:" + port) :
@@ -223,9 +228,45 @@ public sealed partial class PostgreSqlPairImportTests
                         Assert.Empty(await rejected.DurableChangeSets.AsNoTracking().ToArrayAsync());
                         Assert.Empty(await rejected.ApplicationDeployments.AsNoTracking().ToArrayAsync());
                     }
-                    var change = await client.CreateChangeSetAsync(changeRequest); Assert.Equal(PlanningStatus.Created, change.Status);
+                    if (managedImport)
+                    {
+                        var unsupported = changeRequest.Clone();
+                        unsupported.Acquisitions.Resources[0].Management = new() { Capability = "sample.unregistered/v1" };
+                        Assert.Equal(PlanningStatus.ProviderCapabilityMismatch, (await client.CreateChangeSetAsync(unsupported)).Status);
+                        var wrongAdapter = changeRequest.Clone();
+                        wrongAdapter.Acquisitions.Resources[1].Management = new() { Capability = capability };
+                        Assert.Equal(PlanningStatus.ProviderCapabilityMismatch, (await client.CreateChangeSetAsync(wrongAdapter)).Status);
+                        var reference = changeRequest.Clone();
+                        reference.Acquisitions.Resources[2].Management = new() { Capability = capability };
+                        Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreateChangeSetAsync(reference)).Status);
+                        changeRequest.Acquisitions.Resources[0].Management = new() { Capability = capability };
+                    }
+                    PlanningReply change;
+                    if (managedImport)
+                    {
+                        var competitor = changeRequest.Clone();
+                        competitor.Acquisitions.Resources[0].Management.Capability = "sample.fixture-alternative/v1";
+                        using var first = client.CreateChangeSetAsync(changeRequest);
+                        using var second = client.CreateChangeSetAsync(competitor);
+                        var results = await Task.WhenAll(first.ResponseAsync, second.ResponseAsync);
+                        change = Assert.Single(results, x => x.Status == PlanningStatus.Created);
+                        Assert.Single(results, x => x.Status == PlanningStatus.InvalidRequest);
+                        if (change == results[1]) changeRequest = competitor;
+                        capability = changeRequest.Acquisitions.Resources[0].Management.Capability;
+                    }
+                    else
+                    {
+                        change = await client.CreateChangeSetAsync(changeRequest);
+                        Assert.Equal(PlanningStatus.Created, change.Status);
+                    }
                     Assert.Equal(change.ChangeSet.ChangeSetId, (await client.CreateChangeSetAsync(changeRequest)).ChangeSet.ChangeSetId);
                     committed = await Confirm(change.ChangeSet.ChangeSetId);
+                    if (managedImport)
+                    {
+                        var downgrade = changeRequest.Clone();
+                        downgrade.Acquisitions.Resources[0].Management = null;
+                        Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreateChangeSetAsync(downgrade)).Status);
+                    }
                     Assert.Equal(change.ChangeSet.ChangeSetId, (await client.CreateChangeSetAsync(changeRequest)).ChangeSet.ChangeSetId);
                     var incompleteReplay = changeRequest.Clone();
                     incompleteReplay.Acquisitions.Resources.RemoveAt(incompleteReplay.Acquisitions.Resources.Count - 1);
@@ -277,6 +318,15 @@ public sealed partial class PostgreSqlPairImportTests
                             Assert.Equal(2, completedAttempts);
                             Assert.Empty(await pending.ActionIntents.AsNoTracking().ToArrayAsync());
                             Assert.Empty(await pending.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
+                            if (managedImport)
+                            {
+                                Assert.Null((await pending.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                                Assert.All(await pending.ResourceManagement.AsNoTracking().Where(x => x.Resource != "service").ToArrayAsync(), x =>
+                                {
+                                    Assert.Equal(ResourceOrigin.Imported, x.Origin);
+                                    Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, x.Authority);
+                                });
+                            }
                         }
                         Assert.Equal("resources-not-ready", (await client.SubmitGenerationAsync(generation)).Reason);
                         await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
@@ -370,6 +420,13 @@ public sealed partial class PostgreSqlPairImportTests
                     {
                         var plan = await client.CreatePlanAsync(new() { ChangeSetId = change }); Assert.Equal(PlanningStatus.Planned, plan.Status);
                         Assert.Equal(stagedWorkload, plan.Plan.RequiresSeparateWorkloadAdvance);
+                        if (managedImport)
+                        {
+                            var planned = Assert.Single(plan.Plan.ResourceManagement);
+                            Assert.Equal("db", planned.Resource);
+                            Assert.Equal(capability, planned.Capability);
+                        }
+                        else Assert.Empty(plan.Plan.ResourceManagement);
                         if (interruptImport)
                         {
                             var substitute = provider.DeepClone();
@@ -410,12 +467,31 @@ public sealed partial class PostgreSqlPairImportTests
                     Assert.Equal(GenerationExecutionStatus.ResourcesReady, completed.Status);
                     Assert.True(completed.Progress.RequiresSeparateWorkloadAdvance);
                     Assert.False(completed.Progress.HasAppliedGeneration);
-                    Assert.Equal(completed.Progress.ResourcesReady.CheckpointId, (await client.ExecuteGenerationAsync(generation)).Progress.ResourcesReady.CheckpointId);
+                    var replay = (await client.ExecuteGenerationAsync(generation)).Progress.ResourcesReady;
+                    Assert.Equal(completed.Progress.ResourcesReady, replay);
+                    if (managedImport)
+                    {
+                        var authority = Assert.Single(replay.ResourceManagement);
+                        Assert.Equal("db", authority.Resource);
+                        Assert.Equal(capability, authority.Capability);
+                        Assert.Equal(committed.PlanId, authority.PlanId);
+                        Assert.Equal(committed.TechnicalActorId, authority.TechnicalActorId);
+                    }
+                    else Assert.Empty(replay.ResourceManagement);
                     await using (var saved = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
                     {
                         var receipts = await saved.ResourceObservationReceipts.AsNoTracking().Select(x => x.Id).ToArrayAsync();
                         Assert.Equal(2, receipts.Length);
                         Assert.Contains(completedReceipts[0], receipts);
+                        if (managedImport)
+                        {
+                            var association = await saved.ResourceManagement.AsNoTracking().SingleAsync(x => x.Resource == "db");
+                            Assert.Equal(ResourceOrigin.Imported, association.Origin);
+                            Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, association.Authority);
+                            Assert.Equal(association.Id.ToString(), Assert.Single(replay.ResourceManagement).ManagementId);
+                            Assert.Single(await saved.ProtectedApplicationCredentials.AsNoTracking().Where(x =>
+                                x.Resource == "app-login" && x.ConfirmedReceipt != null).ToArrayAsync());
+                        }
                         Assert.Equal(completedAttempts, await saved.DurableOperationAttempts.CountAsync(x => x.OperationId != "service-reference"));
                         Assert.Empty(await saved.ActionIntents.AsNoTracking().ToArrayAsync());
                         Assert.Null((await saved.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);

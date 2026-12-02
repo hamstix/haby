@@ -63,16 +63,27 @@ public sealed partial class ManifestOperatorService
         };
         if (value.AppliedGeneration is { } applied) progress.AppliedGeneration = applied;
         if (value.SupersededByGeneration is { } superseded) progress.SupersededByGeneration = superseded;
-        if (value.ResourcesReady is { } ready) progress.ResourcesReady = new()
+        if (value.ResourcesReady is { } ready)
         {
-            CheckpointId = ready.Id.ToString(),
-            FormatVersion = ResourcesReadyCheckpoint.FormatVersion,
-            InputFingerprint = ready.InputFingerprint,
-            ConfirmedAtUtc = ready.ConfirmedAt.ToString("O"),
-            ActiveResources = ready.Resources.Count(x => !x.Retained),
-            RetainedResources = ready.Resources.Count(x => x.Retained),
-            OriginalResults = ready.Resources.Sum(x => x.Operations.Count)
-        };
+            progress.ResourcesReady = new()
+            {
+                CheckpointId = ready.Id.ToString(),
+                FormatVersion = ResourcesReadyCheckpoint.FormatVersion,
+                InputFingerprint = ready.InputFingerprint,
+                ConfirmedAtUtc = ready.ConfirmedAt.ToString("O"),
+                ActiveResources = ready.Resources.Count(x => !x.Retained),
+                RetainedResources = ready.Resources.Count(x => x.Retained),
+                OriginalResults = ready.Resources.Sum(x => x.Operations.Count)
+            };
+            progress.ResourcesReady.ResourceManagement.AddRange(ready.ManagementGrants.Select(x => new ConfirmedResourceManagement
+            {
+                Resource = x.Resource,
+                Capability = x.Capability,
+                ManagementId = x.ManagementId.ToString(),
+                PlanId = x.PlanId.ToString(),
+                TechnicalActorId = x.Actor
+            }));
+        }
         if (value.StoppedAt is { } stopped) progress.StoppedOperationId = stopped.Operation.Key.OperationId.Value;
         foreach (var node in value.Nodes)
         {

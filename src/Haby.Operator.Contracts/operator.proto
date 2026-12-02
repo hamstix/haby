@@ -363,6 +363,19 @@ message ResourceAcquisitionMember {
   AcquisitionPayload sharing_request = 4;
   // Opaque protected intake request; Import accepts no caller-selected prepared payload or SecretRef.
   string import_request_id = 5;
+  ResourceManagementIntent management = 6;
+}
+message ResourceManagementIntent { string capability = 1; }
+message PlannedResourceManagement {
+  string resource = 1;
+  string capability = 2;
+}
+message ConfirmedResourceManagement {
+  string resource = 1;
+  string capability = 2;
+  string management_id = 3;
+  string plan_id = 4;
+  string technical_actor_id = 5;
 }
 message ResourceAcquisitionSet { repeated ResourceAcquisitionMember resources = 1; }
 message ChangeSetRequest { string change_set_id = 1; }
@@ -414,6 +427,7 @@ message DurablePlanSummary {
   WorkloadReview workload_description = 22;
   CorrectivePlanReview correction = 23;
   bool requires_separate_workload_advance = 24;
+  repeated PlannedResourceManagement resource_management = 25;
 }
 message ReusedResourceSummary {
   string resource_id = 1;
@@ -884,6 +898,7 @@ message ResourceStageCheckpointSummary {
   int32 active_resources = 5;
   int32 retained_resources = 6;
   int32 original_results = 7;
+  repeated ConfirmedResourceManagement resource_management = 8;
 }
 enum GenerationExecutionStatus {
   GENERATION_EXECUTION_STATUS_UNSPECIFIED = 0;

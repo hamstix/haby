@@ -5,6 +5,26 @@ namespace Haby.Persistence.PostgreSql;
 
 internal static partial class DurableAggregateCompletion
 {
+    private static async Task<ResourceManagementGrant[]> BuildManagementGrantsAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, DurablePlanningInputs inputs, DurableOperationGraph graph, ResourceReadyResult[] results, CancellationToken token)
+    {
+        var requests = inputs.Acquisitions.Resources.Where(x => x.ManagementCapability is not null &&
+            graph.Nodes.Any(n => n.ResourceId == x.Resource)).ToArray();
+        if (requests.Length == 0) return [];
+        graph.ValidateReferences(inputs);
+        if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != source.Fingerprint)
+            throw new InvalidDataException("Resource management inputs differ from accepted Plan.");
+        var commit = await db.ChangeSetCommits.AsNoTracking().SingleOrDefaultAsync(x => x.ChangeSetId == source.ChangeSetId &&
+            x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.PlanId == source.PlanId, token)
+            ?? throw new InvalidDataException("Missing Resource management acceptance.");
+        return requests.Select(x =>
+        {
+            var result = results.SingleOrDefault(r => r.Resource == x.Resource.Value && r.SourceGeneration == source.Generation &&
+                !r.Retained && !r.Reintroduced) ?? throw new InvalidDataException("Missing Resource management attachment.");
+            return new ResourceManagementGrant(result.Resource, x.ManagementCapability!.Value, result.ManagementId, commit.PlanId, commit.ActorId);
+        }).ToArray();
+    }
+
     private static async Task<ResourceReadyResult[]?> BuildResultsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow target,
         DurableOperationGraph graph, IExternalOperationOutputContract[]? contracts, IProviderConfigurationCodec[] codecs, CancellationToken token, bool checkCredential, bool referenceHistory = false)
     {

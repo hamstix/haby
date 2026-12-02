@@ -42,6 +42,7 @@ public sealed class ResourcesReadyCheckpoint(Guid id, Guid deploymentId, long ge
     public string InputFingerprint { get; } = inputFingerprint;
     public DateTimeOffset ConfirmedAt { get; } = confirmedAt;
     public IReadOnlyList<ResourceReadyResult> Resources { get; } = Array.AsReadOnly(resources.ToArray());
+    public IReadOnlyList<ResourceManagementGrant> ManagementGrants { get; internal init; } = [];
 }
 
 /// <summary>Pure coverage policy; an empty proof does not admit a generation for execution.</summary>
@@ -82,7 +83,8 @@ public static class ResourcesReadyCheckpointCodec
             return new(value.Id, value.Deployment, value.Generation, value.InputFingerprint, value.ConfirmedAt,
                 value.Resources.Select(r => new ResourceReadyResult(r.Resource, r.Management, r.SourceGeneration,
                     r.SourceFingerprint, r.Retained, r.Reintroduced, r.Operations.Select(o => new ResourceOperationResult(
-                        o.Operation, o.Attempt, o.AttemptNumber, o.RecoveryDecision, o.Outputs)))));
+                        o.Operation, o.Attempt, o.AttemptNumber, o.RecoveryDecision, o.Outputs)))))
+            { ManagementGrants = Array.AsReadOnly(value.ManagementGrants ?? []) };
         }
         catch (Exception e) when (e is JsonException or ArgumentException or NullReferenceException)
         { throw new InvalidDataException("Invalid Resource checkpoint."); }
@@ -92,7 +94,8 @@ public static class ResourcesReadyCheckpointCodec
         value.Generation, value.InputFingerprint, value.ConfirmedAt, value.Resources.Select(r => new ResourceResultDocument(
             r.Resource, r.ManagementId, r.SourceGeneration, r.SourceFingerprint, r.Retained, r.Reintroduced,
             r.Operations.Select(o => new OperationResultDocument(o.OperationId, o.AttemptId, o.AttemptNumber,
-                o.RecoveryDecisionId, o.Outputs.ToArray())).ToArray())).ToArray());
+                o.RecoveryDecisionId, o.Outputs.ToArray())).ToArray())).ToArray(),
+        value.ManagementGrants.Count == 0 ? null : value.ManagementGrants.ToArray());
     private static bool Fingerprint(string value) => value is { Length: 67 } && value.StartsWith("v6:", StringComparison.Ordinal) &&
         value.AsSpan(3).ContainsAnyExcept("0123456789ABCDEF".AsSpan()) == false;
     private static void Validate(ResourceCheckpointDocument value)
@@ -103,6 +106,19 @@ public static class ResourcesReadyCheckpointCodec
             value.Resources.Length > 512 || value.Resources.Select(r => r.Resource).Distinct(StringComparer.Ordinal).Count() != value.Resources.Length ||
             value.Resources.Select(r => r.Management).Distinct().Count() != value.Resources.Length)
             throw new InvalidDataException("Unsupported or inconsistent Resource checkpoint.");
+        if (value.ManagementGrants is { } grants)
+        {
+            if (grants.Length is 0 or > 256 || grants.Select(x => x.Resource).Distinct(StringComparer.Ordinal).Count() != grants.Length)
+                throw new InvalidDataException("Invalid Resource management confirmations.");
+            foreach (var grant in grants)
+            {
+                _ = OperationContractId.Create(grant.Capability);
+                if (grant.PlanId == Guid.Empty || string.IsNullOrWhiteSpace(grant.Actor) || grant.Actor.Length > 256 || grant.Actor.Any(char.IsControl) ||
+                    !value.Resources.Any(x => x.Resource == grant.Resource && x.Management == grant.ManagementId &&
+                        x.SourceGeneration == value.Generation && !x.Retained && !x.Reintroduced))
+                    throw new InvalidDataException("Invalid Resource management confirmation.");
+            }
+        }
         foreach (var resource in value.Resources)
         {
             _ = ManifestLocalId.Create(resource.Resource);
@@ -129,7 +145,8 @@ public static class ResourcesReadyCheckpointCodec
 }
 
 internal sealed record ResourceCheckpointDocument(int Version, string Stage, Guid Id, Guid Deployment, long Generation,
-    string InputFingerprint, DateTimeOffset ConfirmedAt, ResourceResultDocument[] Resources);
+    string InputFingerprint, DateTimeOffset ConfirmedAt, ResourceResultDocument[] Resources,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ResourceManagementGrant[]? ManagementGrants = null);
 internal sealed record ResourceResultDocument(string Resource, Guid Management, long SourceGeneration,
     string SourceFingerprint, bool Retained, bool Reintroduced, OperationResultDocument[] Operations);
 internal sealed record OperationResultDocument(string Operation, Guid Attempt, long AttemptNumber,
