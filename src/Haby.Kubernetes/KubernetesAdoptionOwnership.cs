@@ -61,5 +61,7 @@ internal static class KubernetesAdoptionOwnership
 
     private static bool SameObject(V1ObjectMeta metadata, string scope, string name, string uid) =>
         !string.IsNullOrWhiteSpace(uid) && metadata.Uid == uid && metadata.NamespaceProperty == scope && metadata.Name == name &&
-        metadata.DeletionTimestamp is null && metadata.OwnerReferences is not { Count: > 0 };
+        ActiveWithoutOwner(metadata.DeletionTimestamp is not null, metadata.OwnerReferences is { Count: > 0 });
+
+    internal static bool ActiveWithoutOwner(bool terminating, bool hasOwnerReferences) => !terminating && !hasOwnerReferences;
 }

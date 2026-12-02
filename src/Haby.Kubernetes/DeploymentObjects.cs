@@ -69,6 +69,9 @@ internal static class DeploymentObjects
         }
         if (i.Target.AdoptedSelector is { } selector)
         {
+            Need(KubernetesAdoptionOwnership.ActiveWithoutOwner(At(obj, "metadata", "deletionTimestamp") is not null,
+                At(obj, "metadata", "ownerReferences") is not (null or JsonArray { Count: 0 })),
+                "adopted-object-ownership");
             Need(At(obj, "spec", "selector", "matchExpressions") is null or JsonArray { Count: 0 } &&
                 At(obj, "spec", "selector", "matchLabels") is JsonObject { Count: > 0 and <= 64 }, "selector-drift");
             var labels = At(obj, "spec", "selector", "matchLabels")!.AsObject()
