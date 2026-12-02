@@ -76,6 +76,17 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $terminal=@($lines | Where-Object { $_ -cmatch ("^Q243 staged budget $phase (Complete|Failed) [0-9]{1,7} [0-9]{1,6} [0-9]{1,6} (None|Overall|Phase|User)$") })
         if($terminal.Count -eq 1){$record.Add($terminal[0].Replace('Q243 staged budget ', "Migration $Mode budget ", [StringComparison]::Ordinal))}
     }
+    $steps=if($Mode -ceq 'direct'){@('initial')}else{@('initial','successor')}
+    foreach($step in $steps){
+        $prefix="Q331 migration submit $step "
+        $submissions=@($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
+        if($submissions.Count -eq 1 -and $submissions[0] -cmatch ("^$prefix(submitted|stopped|cancelled|unavailable|no-reply|other) (Inspection|Recovery|Documents|Identity|Publication|Deployment|none|other) (cancelled|input-unavailable|storage-unavailable|resources-not-ready|submission-proof-unavailable|configuration-incomplete|adoption-baseline-refused|adoption-proof-unavailable|adoption-api-unavailable|resource-reuse-conflict|resource-reuse-connectivity|resource-reuse-unavailable|rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled|none|other)$")){
+            $record.Add($submissions[0].Replace('Q331 migration submit ', "Migration $Mode submit ", [StringComparison]::Ordinal))
+        }else{
+            $status=if($submissions.Count -eq 0){'missing'}elseif($submissions.Count -gt 1){'repeated'}else{'invalid'}
+            $record.Add("Migration $Mode submit ${step}: $status")
+        }
+    }
     if($exit -cne 0){throw 'Scoped migration harness failed.'}
     if(!$complete -or @($lines | Where-Object { $_ -ceq $expected }).Count -ne 1){throw 'Required migration evidence missing or repeated.'}
     $record.Add($expected)

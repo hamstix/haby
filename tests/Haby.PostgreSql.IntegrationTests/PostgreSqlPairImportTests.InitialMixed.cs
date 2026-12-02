@@ -576,7 +576,9 @@ public sealed partial class PostgreSqlPairImportTests
                             await cluster.RequireNoWorkloads(cluster.Token);
                             generation.AdoptionManagerHandoff = true;
                         }
-                        var submitted = await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token);
+                        var submitted = cluster.Adoption is null
+                            ? await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token)
+                            : await SubmitMigrationAsync(client, generation, false, cluster.Token);
                         Assert.Equal("submitted", submitted.Outcome);
                         Assert.Equal(completed.Progress.ResourcesReady.CheckpointId, submitted.Progress.ResourcesReadyId);
                         Assert.False(submitted.Progress.HasAppliedGeneration);
@@ -619,7 +621,7 @@ public sealed partial class PostgreSqlPairImportTests
                             Assert.Equal(generation.DeploymentId, committedSuccessor.Commit.DeploymentId);
                             Assert.Equal(generation.Generation + 1, committedSuccessor.Commit.Generation);
                             generation = new() { DeploymentId = generation.DeploymentId, Generation = committedSuccessor.Commit.Generation };
-                            Assert.Equal("submitted", (await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token)).Outcome);
+                            Assert.Equal("submitted", (await SubmitMigrationAsync(client, generation, true, cluster.Token)).Outcome);
                             var migrated = await client.WaitGenerationAsync(new()
                             {
                                 DeploymentId = generation.DeploymentId, Generation = generation.Generation,
@@ -662,6 +664,50 @@ public sealed partial class PostgreSqlPairImportTests
         }
         finally { Directory.Delete(root, true); }
     }
+    private static async Task<WorkloadSubmissionReply> SubmitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
+        GenerationRequest generation, bool successor, CancellationToken token)
+    {
+        var step = successor ? "successor" : "initial";
+        WorkloadSubmissionReply reply;
+        try
+        {
+            reply = await client.SubmitGenerationAsync(generation, cancellationToken: token);
+        }
+        catch (RpcException error)
+        {
+            var reason = error.StatusCode switch
+            {
+                StatusCode.Cancelled => "rpc-cancelled",
+                StatusCode.DeadlineExceeded => "rpc-deadline",
+                _ => "rpc-failed"
+            };
+            Console.WriteLine($"Q331 migration submit {step} no-reply none {reason}");
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine($"Q331 migration submit {step} no-reply none caller-cancelled");
+            throw;
+        }
+        var outcome = reply.Outcome is "submitted" or "stopped" or "cancelled" or "unavailable" ? reply.Outcome : "other";
+        var stage = reply.Stage switch
+        {
+            "Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment" => reply.Stage,
+            "" => "none",
+            _ => "other"
+        };
+        var closedReason = reply.Reason switch
+        {
+            "cancelled" or "input-unavailable" or "storage-unavailable" or "resources-not-ready" or "submission-proof-unavailable" or
+                "configuration-incomplete" or "adoption-baseline-refused" or "adoption-proof-unavailable" or "adoption-api-unavailable" or
+                "resource-reuse-conflict" or "resource-reuse-connectivity" or "resource-reuse-unavailable" => reply.Reason,
+            "" => "none",
+            _ => "other"
+        };
+        Console.WriteLine($"Q331 migration submit {step} {outcome} {stage} {closedReason}");
+        return reply;
+    }
+
     private static async Task ConfigureDeferredWorkloadAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope,
         string catalog, string environment, int deliveryPort, StagedWorkloadCluster? cluster)
     {
