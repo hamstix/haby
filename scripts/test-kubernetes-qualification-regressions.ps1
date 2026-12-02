@@ -1268,7 +1268,11 @@ if($IsLinux){
                             $result.Output+="`nQ331 migration wait initial entry"
                             if($operation -ceq 'migration-wait-no-reply'){$result.Output+="`nQ331 migration wait initial no-reply rpc-deadline"}
                             else{$result.Output+="`nQ331 migration wait initial return deadline RequestDeadline 0 0 0 match Pending rollout-pending"}
-                            if($operation -ceq 'migration-wait-duplicate'){$result.Output+="`nQ331 migration wait initial return protected-wait-sentinel"}
+                            if($operation -ceq 'migration-wait-failure'){$result.Output+="`nQ331 migration pod initial UnscheduledCpu"}
+                            if($operation -ceq 'migration-wait-duplicate'){
+                                $result.Output+="`nQ331 migration wait initial return protected-wait-sentinel"
+                                $result.Output+="`nQ331 migration pod initial UnscheduledCpu`nQ331 migration pod initial protected-pod-sentinel"
+                            }
                         }
                         if($operation -ceq 'migration-previous'){
                             $result.Output+="`nQ331 migration wait initial entry`nQ331 migration wait initial return observed Complete 1 1 1 match Ready ready"
@@ -1385,8 +1389,12 @@ if($IsLinux){
                 if($waitReceipt -cnotin $lines -or 'Migration direct wait initial entry' -cnotin $lines -or 'Harness: PASS' -cin $lines -or
                     'Migration direct boundary delivery-start' -cin $lines -or 'PASS migration-direct-owned-namespace-absent' -cnotin $lines -or
                     'PASS migration-direct-owned-catalog-cleanup' -cnotin $lines){throw 'Direct migration Wait receipt or cleanup differed'}
-                if($operation -ceq 'migration-wait-duplicate' -and ($lines -cmatch '^Migration direct wait initial return ')){
-                    throw 'Ambiguous migration Wait earned a result'
+                if($operation -ceq 'migration-wait-failure' -and 'Migration direct pod initial UnscheduledCpu' -cnotin $lines){
+                    throw 'Owned migration Pod snapshot evidence missing'
+                }
+                if($operation -ceq 'migration-wait-duplicate' -and (($lines -cmatch '^Migration direct wait initial return ') -or
+                    'Migration direct pod initial: invalid' -cnotin $lines -or 'Migration direct pod initial UnscheduledCpu' -cin $lines)){
+                    throw 'Ambiguous migration Wait or Pod evidence earned a result'
                 }
             }
             if($operation -ceq 'migration-previous' -and (

@@ -44,6 +44,7 @@ public sealed partial class PostgreSqlPairImportTests
         internal AdoptionSource? Adoption { get; init; }
         internal string? PreviousImage { get; init; }
         internal Func<CancellationToken, Task>? VerifyPrevious { get; init; }
+        internal Action<bool>? PendingMigrationReadiness { get; init; }
     }
 
     internal Task RunStagedWorkloadAsync(StagedWorkloadCluster cluster) => RunInitialMixedAsync("staged-workload", cluster);
@@ -610,6 +611,7 @@ public sealed partial class PostgreSqlPairImportTests
                         var ready = cluster.Adoption is null
                             ? await client.WaitGenerationAsync(initialWait, cancellationToken: cluster.Token)
                             : await WaitMigrationAsync(client, initialWait, "initial", observedSubmittedId ?? submitted.Progress.SubmittedId, cluster.Token);
+                        NotePendingMigration(cluster, ready, observedSubmittedId ?? submitted.Progress.SubmittedId, successor: false);
                         if (observedSubmittedId is not null) Assert.Equal(observedSubmittedId, ready.SubmittedId);
                         Assert.True(ready.CurrentReady);
                         Assert.True(ready.RetirementCompleted);
@@ -653,6 +655,7 @@ public sealed partial class PostgreSqlPairImportTests
                                 DeploymentId = generation.DeploymentId, Generation = generation.Generation,
                                 RequestId = "migration-successor-wait"
                             }, "successor", successorSubmit.Progress?.SubmittedId ?? "", cluster.Token);
+                            NotePendingMigration(cluster, migrated, successorSubmit.Progress?.SubmittedId ?? "", successor: true);
                             Assert.True(migrated.CurrentReady && migrated.CurrentApplied && migrated.RetirementCompleted);
                         }
                         if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-start");
@@ -699,6 +702,13 @@ public sealed partial class PostgreSqlPairImportTests
         AdoptionSource.HabyDelivery or AdoptionSource.PreviousSource => "--Haby:WorkloadSubmission:RequestMilliseconds=75000",
         _ => throw new ArgumentOutOfRangeException(nameof(source))
     };
+
+    private static void NotePendingMigration(StagedWorkloadCluster cluster, GenerationReadinessReply reply, string submittedId, bool successor)
+    {
+        if (cluster.Adoption is not null && submittedId.Length > 0 && reply.SubmittedId == submittedId && !reply.CurrentReady &&
+            reply.Members is [{ Outcome: "Pending", Code: "rollout-pending" }])
+            cluster.PendingMigrationReadiness?.Invoke(successor);
+    }
 
     private static async Task<GenerationReadinessReply> WaitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
         GenerationWaitRequest request, string step, string expectedSubmittedId, CancellationToken token)

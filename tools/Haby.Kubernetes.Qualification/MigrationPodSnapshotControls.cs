@@ -1,0 +1,135 @@
+using Haby.Configuration.Contracts;
+using k8s.Models;
+
+internal static class MigrationPodSnapshotControls
+{
+    internal static async Task Run()
+    {
+        var baseline = new V1Deployment { Metadata = Meta("deployment", "original") };
+        var set = new V1ReplicaSet
+        {
+            Metadata = Meta("set", "set-uid", Owner("Deployment", "deployment", "original")),
+            Spec = new() { Template = new() { Spec = Spec() } }
+        };
+        var pod = new V1Pod
+        {
+            Metadata = Meta("pod", "pod-uid", Owner("ReplicaSet", "set", "set-uid")),
+            Spec = Spec(),
+            Status = new() { Conditions = [new() { Type = "PodScheduled", Status = "False", Reason = "Unschedulable",
+                Message = "0/1 nodes are available: 1 Insufficient cpu." }] }
+        };
+        var sets = new V1ReplicaSetList { Metadata = new() { ResourceVersion = "1" }, Items = [set] };
+        var pods = new V1PodList { Metadata = new() { ResourceVersion = "2" }, Items = [pod] };
+        var testClock = new ManualClock();
+        using var lifetime = new ConfiguredLifecycle(clock: testClock, report: _ => { });
+        testClock.Advance(TimeSpan.FromSeconds(150));
+        if (!lifetime.Functional.Token.IsCancellationRequested || lifetime.Token.IsCancellationRequested)
+            throw new InvalidOperationException("Migration test failed to expire only Functional.");
+        var reads = 0;
+        var state = await Capture();
+        if (state != ConfiguredCorrectivePodSnapshot.Replacement.UnscheduledCpu || reads != 2)
+            throw new InvalidOperationException("Expired functional token suppressed the bounded owned migration snapshot.");
+
+        set.Metadata.OwnerReferences![0].Uid = "foreign";
+        Expect(ConfiguredCorrectivePodSnapshot.Replacement.Unknown);
+        set.Metadata.OwnerReferences[0].Uid = "original";
+        pod.Metadata.OwnerReferences![0].Uid = "foreign";
+        Expect(ConfiguredCorrectivePodSnapshot.Replacement.Unknown);
+        pod.Metadata.OwnerReferences[0].Uid = "set-uid";
+        sets.Metadata.ContinueProperty = "protected-cursor";
+        Expect(ConfiguredCorrectivePodSnapshot.Replacement.Unknown);
+        sets.Metadata.ContinueProperty = null;
+        pod.Spec.Containers[0].Image = "foreign";
+        Expect(ConfiguredCorrectivePodSnapshot.Replacement.Unknown);
+        pod.Spec.Containers[0].Image = "target-image";
+        pods.Items.Add(new V1Pod { Metadata = Meta("other-pod", "other-uid", Owner("ReplicaSet", "set", "set-uid")), Spec = Spec() });
+        Expect(ConfiguredCorrectivePodSnapshot.Replacement.Unknown);
+        pods.Items = [];
+        Expect(ConfiguredCorrectivePodSnapshot.Replacement.Absent);
+        pods.Items = [pod];
+        pod.Status.Conditions[0].Message = "protected-malformed-sentinel";
+        Expect(ConfiguredCorrectivePodSnapshot.Replacement.Unscheduled);
+        var bootstrap = pod.Spec.Containers[0].Env[0];
+        pod.Spec.Containers[0].Env = [];
+        Expect(ConfiguredCorrectivePodSnapshot.Replacement.Unknown);
+        set.Spec.Template.Spec.Containers[0].Env = [];
+        if (MigrationPodSnapshot.Classify(baseline, "target-image", true, sets, pods) != ConfiguredCorrectivePodSnapshot.Replacement.Unscheduled)
+            throw new InvalidOperationException("Previous-source target without bootstrap was not recognized.");
+        set.Spec.Template.Spec.Containers[0].Env = [bootstrap];
+        pod.Spec.Containers[0].Env = [bootstrap];
+        testClock.Advance(TimeSpan.FromSeconds(49));
+        if (await Capture() != ConfiguredCorrectivePodSnapshot.Replacement.Unscheduled || reads != 4)
+            throw new InvalidOperationException("Exactly one read-second plus cleanup reserve did not admit the snapshot.");
+        var expired = await MigrationPodSnapshot.CaptureAsync(lifetime, baseline, "target-image", false,
+            _ => { reads++; testClock.Advance(TimeSpan.FromSeconds(1)); return Task.FromResult(sets); },
+            _ => { reads++; return Task.FromResult(pods); });
+        if (expired != ConfiguredCorrectivePodSnapshot.Replacement.Unknown || reads != 5)
+            throw new InvalidOperationException("Migration snapshot performed the second read after its cap.");
+        if (await Capture() != ConfiguredCorrectivePodSnapshot.Replacement.Unknown || reads != 5)
+            throw new InvalidOperationException("Migration snapshot consumed the cleanup reserve.");
+        Console.WriteLine("PASS configured migration Pod snapshot controls: owner chain, ambiguity, closed categories and cleanup reserve");
+
+        async Task<ConfiguredCorrectivePodSnapshot.Replacement> Capture() =>
+            await MigrationPodSnapshot.CaptureAsync(lifetime, baseline, "target-image", false,
+                _ => { reads++; return Task.FromResult(sets); }, _ => { reads++; return Task.FromResult(pods); });
+        void Expect(ConfiguredCorrectivePodSnapshot.Replacement expected)
+        {
+            if (MigrationPodSnapshot.Classify(baseline, "target-image", false, sets, pods) != expected)
+                throw new InvalidOperationException("Migration snapshot classification differed.");
+        }
+    }
+
+    private static V1ObjectMeta Meta(string name, string uid, V1OwnerReference? owner = null) =>
+        new() { Name = name, Uid = uid, NamespaceProperty = "test", Labels = new Dictionary<string, string> { ["app"] = "deployment" },
+            OwnerReferences = owner is null ? [] : [owner] };
+
+    private static V1OwnerReference Owner(string kind, string name, string uid) =>
+        new() { ApiVersion = "apps/v1", Kind = kind, Name = name, Uid = uid, Controller = true };
+
+    private static V1PodSpec Spec() => new()
+    {
+        ServiceAccountName = "deployment-runtime", Containers = [new() { Name = "configured-consumer", Image = "target-image",
+            Env = [new() { Name = RuntimeBootstrap.Variable, Value = "protected-bootstrap-sentinel" }] }]
+    };
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private readonly List<Timer> timers = [];
+        private long ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => ticks;
+
+        internal void Advance(TimeSpan interval)
+        {
+            ticks += interval.Ticks;
+            foreach (var timer in timers.ToArray()) timer.Fire(ticks);
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new Timer(this, callback, state);
+            timer.Change(dueTime, period);
+            timers.Add(timer);
+            return timer;
+        }
+
+        private sealed class Timer(ManualClock clock, TimerCallback callback, object? state) : ITimer
+        {
+            private long due = long.MaxValue;
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                if (period != Timeout.InfiniteTimeSpan) throw new InvalidOperationException("Unexpected periodic test timer.");
+                due = dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : clock.ticks + dueTime.Ticks;
+                return true;
+            }
+            internal void Fire(long now)
+            {
+                if (now < due) return;
+                Dispose();
+                callback(state);
+            }
+            public void Dispose() => due = long.MaxValue;
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
+    }
+}

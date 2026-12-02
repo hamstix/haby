@@ -46,6 +46,7 @@ internal static class StagedAcquisitionCases
         }, cancellationToken: token);
         if (owned.Metadata.Uid is not { Length: > 0 }) throw new InvalidDataException("Staged namespace UID missing.");
         MigrationBaseline? baseline = null;
+        bool? pendingMigrationSuccessor = null;
         var postgres = new PostgreSqlFixture();
         Exception? primary = null;
         try
@@ -62,7 +63,8 @@ internal static class StagedAcquisitionCases
                 {
                     Adoption = adoption,
                     PreviousImage = adoption == AdoptionSource.PreviousSource ? MigrationBaseline.OldImage : null,
-                    VerifyPrevious = baseline is null ? null : ct => baseline.RequirePreviousAsync(admin, name, ct)
+                    VerifyPrevious = baseline is null ? null : ct => baseline.RequirePreviousAsync(admin, name, ct),
+                    PendingMigrationReadiness = successor => pendingMigrationSuccessor ??= successor
                 });
             }
             finally { await scenario.DisposeAsync(); }
@@ -74,7 +76,23 @@ internal static class StagedAcquisitionCases
                 _ => "PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
             });
         }
-        catch (Exception error) { primary = error; throw; }
+        catch (Exception error)
+        {
+            primary = error;
+            if (baseline is not null && pendingMigrationSuccessor is { } successor)
+            {
+                var previousInitial = adoption == AdoptionSource.PreviousSource && !successor;
+                var selector = "app=" + baseline.Deployment.Metadata.Name;
+                var state = await MigrationPodSnapshot.CaptureAsync(lifetime, baseline.Deployment,
+                    previousInitial ? MigrationBaseline.OldImage : image, previousInitial,
+                    ct => admin.AppsV1.ListNamespacedReplicaSetAsync(name, labelSelector: selector,
+                        limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
+                    ct => admin.CoreV1.ListNamespacedPodAsync(name, labelSelector: selector,
+                        limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct));
+                Console.WriteLine($"Q331 migration pod {(successor ? "successor" : "initial")} {state}");
+            }
+            throw;
+        }
         finally
         {
             var faults = new List<Exception>();

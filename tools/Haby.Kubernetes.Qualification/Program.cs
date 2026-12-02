@@ -30,6 +30,7 @@ if (args is ["--configured-operator-controls"])
     await ConfiguredOperatorClientControls.Run();
     await DirectMigrationContinuationControls.Run();
     await DirectMigrationObservationControls.Run();
+    await MigrationPodSnapshotControls.Run();
     return 0;
 }
 

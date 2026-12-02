@@ -101,7 +101,7 @@ internal static class ConfiguredCorrectivePodSnapshot
         return state == Replacement.Unknown ? default : new(state, old, terminating);
     }
 
-    private static Replacement State(V1Pod pod, string container)
+    internal static Replacement State(V1Pod pod, string container)
     {
         if (pod.Metadata.DeletionTimestamp is not null) return Replacement.Terminating;
         if (string.IsNullOrEmpty(pod.Spec.NodeName)) return SchedulingIndication(pod.Status?.Conditions);
@@ -200,10 +200,10 @@ internal static class ConfiguredCorrectivePodSnapshot
         catch (Exception) { return false; }
     }
 
-    private static V1Container? ManagedContainer(IList<V1Container>? containers, string name) =>
+    internal static V1Container? ManagedContainer(IList<V1Container>? containers, string name) =>
         containers?.Where(x => x.Name == name).Take(2).ToArray() is [var container] ? container : null;
 
-    private static bool Complete(V1ListMeta? meta, int count) => count <= Limit && meta is not null &&
+    internal static bool Complete(V1ListMeta? meta, int count) => count <= Limit && meta is not null &&
         !string.IsNullOrEmpty(meta.ResourceVersion) && string.IsNullOrEmpty(meta.ContinueProperty) && meta.RemainingItemCount is null or 0;
 
     private static bool Owned(V1ObjectMeta? meta, DeploymentReceipt receipt) => meta is not null &&
@@ -214,7 +214,7 @@ internal static class ConfiguredCorrectivePodSnapshot
         labels.TryGetValue(DeploymentIntents.OwnerKey, out var owner) && owner == receipt.Owner.ToString("N") &&
         labels.TryGetValue(DeploymentIntents.ManagedKey, out var managed) && managed == receipt.ManagedWorkload.ToString("N");
 
-    private static V1OwnerReference? Controller(V1ObjectMeta? meta, string kind)
+    internal static V1OwnerReference? Controller(V1ObjectMeta? meta, string kind)
     {
         if (meta?.OwnerReferences is not { Count: > 0 and <= 16 } references) return null;
         return references.Where(x => x.Controller == true).Take(2).ToArray() is
