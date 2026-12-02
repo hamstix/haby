@@ -25,6 +25,21 @@ internal static class DirectMigrationObservationControls
         await Check("unavailable-authority", saved: x => x.WorkloadSubmission.Members[0].RuntimeAuthority = "revoked", calls: 1);
         await Check("closed-during-read", cancelDuringRead: true, calls: 1);
         Console.WriteLine("PASS configured direct migration observation controls: 19 deterministic cases");
+        var wait = new GenerationReadinessReply
+        {
+            Outcome = "observed", Stop = "Complete", CurrentReady = true, CurrentApplied = true,
+            RetirementCompleted = true, SubmittedId = "protected-checkpoint-sentinel"
+        };
+        wait.Members.Add(new GenerationReadinessMember { Subject = "protected-subject-sentinel", Outcome = "Ready", Code = "ready" });
+        if (PostgreSqlPairImportTests.MigrationWaitEvidence(wait, "protected-checkpoint-sentinel") != "return observed Complete 1 1 1 match Ready ready")
+            throw new InvalidOperationException("Migration Wait proof receipt differs.");
+        wait.Outcome = wait.Stop = wait.Members[0].Outcome = wait.Members[0].Code = "protected-raw-sentinel";
+        if (PostgreSqlPairImportTests.MigrationWaitEvidence(wait, "other") != "return other other 1 1 1 different other other")
+            throw new InvalidOperationException("Migration Wait output was not redacted.");
+        wait.Members.Add(wait.Members[0].Clone());
+        if (PostgreSqlPairImportTests.MigrationWaitEvidence(wait, "") != "return other other 1 1 1 missing multiple none")
+            throw new InvalidOperationException("Migration Wait multiple-member fallback differs.");
+        Console.WriteLine("PASS configured migration Wait producer controls: 3 deterministic cases");
     }
 
     private static async Task Check(string name, Action<GenerationRequest>? request = null, Action<WorkloadSubmissionReply>? first = null,

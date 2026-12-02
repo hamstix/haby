@@ -602,11 +602,14 @@ public sealed partial class PostgreSqlPairImportTests
                         if (observedSubmittedId is null) Assert.Equal("submitted", submitted.Outcome);
                         Assert.Equal(completed.Progress.ResourcesReady.CheckpointId, submitted.Progress.ResourcesReadyId);
                         Assert.False(submitted.Progress.HasAppliedGeneration);
-                        var ready = await client.WaitGenerationAsync(new()
+                        var initialWait = new GenerationWaitRequest
                         {
                             DeploymentId = generation.DeploymentId, Generation = generation.Generation,
                             RequestId = Guid.NewGuid().ToString("N")
-                        }, cancellationToken: cluster.Token);
+                        };
+                        var ready = cluster.Adoption is null
+                            ? await client.WaitGenerationAsync(initialWait, cancellationToken: cluster.Token)
+                            : await WaitMigrationAsync(client, initialWait, "initial", observedSubmittedId ?? submitted.Progress.SubmittedId, cluster.Token);
                         if (observedSubmittedId is not null) Assert.Equal(observedSubmittedId, ready.SubmittedId);
                         Assert.True(ready.CurrentReady);
                         Assert.True(ready.RetirementCompleted);
@@ -621,6 +624,7 @@ public sealed partial class PostgreSqlPairImportTests
                                 Assert.Empty(await baseline.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync(cluster.Token));
                                 Assert.Empty(await baseline.WorkloadConfigurationRecipients.AsNoTracking().ToArrayAsync(cluster.Token));
                             }
+                            Console.WriteLine("Q331 migration boundary previous-proven");
                             var next = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(successorEnvelope.ToJsonString()) }, cancellationToken: cluster.Token);
                             Assert.Equal(ImportReply.OutcomeOneofCase.Created, next.OutcomeCase);
                             var change = await client.CreateChangeSetAsync(new()
@@ -642,21 +646,26 @@ public sealed partial class PostgreSqlPairImportTests
                             Assert.Equal(generation.DeploymentId, committedSuccessor.Commit.DeploymentId);
                             Assert.Equal(generation.Generation + 1, committedSuccessor.Commit.Generation);
                             generation = new() { DeploymentId = generation.DeploymentId, Generation = committedSuccessor.Commit.Generation };
-                            Assert.Equal("submitted", (await SubmitMigrationAsync(client, generation, "successor", cluster.Token)).Outcome);
-                            var migrated = await client.WaitGenerationAsync(new()
+                            var successorSubmit = await SubmitMigrationAsync(client, generation, "successor", cluster.Token);
+                            Assert.Equal("submitted", successorSubmit.Outcome);
+                            var migrated = await WaitMigrationAsync(client, new()
                             {
                                 DeploymentId = generation.DeploymentId, Generation = generation.Generation,
                                 RequestId = "migration-successor-wait"
-                            }, cancellationToken: cluster.Token);
+                            }, "successor", successorSubmit.Progress?.SubmittedId ?? "", cluster.Token);
                             Assert.True(migrated.CurrentReady && migrated.CurrentApplied && migrated.RetirementCompleted);
                         }
+                        if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-start");
                         await cluster.VerifyDelivery(channel, generation, pair.Password, cluster.Token);
+                        if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-complete");
                         await using var applied = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
                         Assert.Equal(2, await applied.ResourceObservationReceipts.CountAsync(cluster.Token));
                         Assert.Empty(await applied.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync(cluster.Token));
                         Assert.Equal(2, await applied.WorkloadConfigurationRecipients.CountAsync(cluster.Token));
+                        if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary terminal-checks-complete");
                     }
                     await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
+                    if (cluster?.Adoption is not null) Console.WriteLine("Q331 migration boundary composition-stopped");
                     continue;
                 }
                 if (scenario is "import-failure" or "reference-failure")
@@ -690,6 +699,61 @@ public sealed partial class PostgreSqlPairImportTests
         AdoptionSource.HabyDelivery or AdoptionSource.PreviousSource => "--Haby:WorkloadSubmission:RequestMilliseconds=75000",
         _ => throw new ArgumentOutOfRangeException(nameof(source))
     };
+
+    private static async Task<GenerationReadinessReply> WaitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
+        GenerationWaitRequest request, string step, string expectedSubmittedId, CancellationToken token)
+    {
+        Console.WriteLine($"Q331 migration wait {step} entry");
+        GenerationReadinessReply reply;
+        try
+        {
+            reply = await client.WaitGenerationAsync(request, cancellationToken: token);
+        }
+        catch (RpcException error)
+        {
+            var reason = error.StatusCode switch
+            {
+                StatusCode.Cancelled => "rpc-cancelled",
+                StatusCode.DeadlineExceeded => "rpc-deadline",
+                _ => "rpc-failed"
+            };
+            Console.WriteLine($"Q331 migration wait {step} no-reply {reason}");
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine($"Q331 migration wait {step} no-reply caller-cancelled");
+            throw;
+        }
+
+        Console.WriteLine($"Q331 migration wait {step} {MigrationWaitEvidence(reply, expectedSubmittedId)}");
+        return reply;
+    }
+
+    internal static string MigrationWaitEvidence(GenerationReadinessReply reply, string expectedSubmittedId)
+    {
+        var outcome = reply.Outcome is "observed" or "invalidRequest" or "notFound" or "unsupportedShape" or "unknown" or
+            "conflict" or "refused" or "canceled" or "deadline" or "unavailable" ? reply.Outcome : "other";
+        var stop = reply.Stop switch
+        {
+            "Complete" or "CallLimit" or "RequestDeadline" or "Canceled" or "Interrupted" => reply.Stop,
+            "" => "none",
+            _ => "other"
+        };
+        var checkpoint = expectedSubmittedId.Length == 0 || !reply.HasSubmittedId ? "missing" :
+            expectedSubmittedId == reply.SubmittedId ? "match" : "different";
+        var memberStatus = reply.Members.Count == 0 ? "none" : "multiple";
+        var memberCode = "none";
+        if (reply.Members is [var member])
+        {
+            memberStatus = member.Outcome is "Ready" or "Pending" or "Conflict" or "Unavailable" or "Refused" or
+                "NotSubmitted" or "NotObserved" ? member.Outcome : "other";
+            memberCode = member.Code is "ready" or "rollout-pending" or "status-invalid" or "progress-deadline" or
+                "owned-state-conflict" or "input-invalid" or "object-absent" or "api-access-denied" or "api-rejected" or
+                "observation-unavailable" ? member.Code : "other";
+        }
+        return $"return {outcome} {stop} {(reply.CurrentReady ? 1 : 0)} {(reply.RetirementCompleted ? 1 : 0)} {(reply.CurrentApplied ? 1 : 0)} {checkpoint} {memberStatus} {memberCode}";
+    }
 
     private static async Task<WorkloadSubmissionReply> SubmitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
         GenerationRequest generation, string step, CancellationToken token)

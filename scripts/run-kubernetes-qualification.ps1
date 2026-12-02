@@ -91,6 +91,29 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $observed=@($lines | Where-Object { $_ -cin @('Q331 migration submitted observation confirmed','Q331 migration submitted observation refused') })
         if($observed.Count -eq 1){$record.Add($observed[0].Replace('Q331 migration submitted observation ', 'Migration direct submitted observation: ', [StringComparison]::Ordinal))}
     }
+    $waitSteps=if($Mode -ceq 'direct'){@('initial')}else{@('initial','successor')}
+    foreach($step in $waitSteps){
+        $prefix="Q331 migration wait $step "
+        $entry=$prefix+'entry'
+        $count=@($lines | Where-Object { $_ -ceq $entry }).Count
+        $results=@($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) -and $_ -cne $entry })
+        if($count -eq 1){$record.Add("Migration $Mode wait $step entry")}
+        elseif($count -gt 1){$record.Add("Migration $Mode wait ${step} entry: repeated")}
+        if($count -eq 1 -and $results.Count -eq 1 -and $results[0] -cmatch ("^$prefix(return (observed|invalidRequest|notFound|unsupportedShape|unknown|conflict|refused|canceled|deadline|unavailable|other) (Complete|CallLimit|RequestDeadline|Canceled|Interrupted|none|other) [01] [01] [01] (match|different|missing) (Ready|Pending|Conflict|Unavailable|Refused|NotSubmitted|NotObserved|none|multiple|other) (ready|rollout-pending|status-invalid|progress-deadline|owned-state-conflict|input-invalid|object-absent|api-access-denied|api-rejected|observation-unavailable|none|other)|no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled))$")){
+            $record.Add($results[0].Replace('Q331 migration wait ', "Migration $Mode wait ", [StringComparison]::Ordinal))
+        }else{
+            $status=if($results.Count -eq 0){'missing'}elseif($results.Count -gt 1){'repeated'}else{'invalid'}
+            $record.Add("Migration $Mode wait ${step}: $status")
+        }
+    }
+    $boundaries=@('delivery-start','delivery-complete','terminal-checks-complete','composition-stopped')
+    if($Mode -ceq 'previous'){$boundaries=@('previous-proven')+$boundaries}
+    foreach($boundary in $boundaries){
+        $marker="Q331 migration boundary $boundary"
+        $count=@($lines | Where-Object { $_ -ceq $marker }).Count
+        if($count -eq 1){$record.Add("Migration $Mode boundary $boundary")}
+        elseif($count -gt 1){$record.Add("Migration $Mode boundary ${boundary}: repeated")}
+    }
     if($exit -cne 0){throw 'Scoped migration harness failed.'}
     if(!$complete -or @($lines | Where-Object { $_ -ceq $expected }).Count -ne 1){throw 'Required migration evidence missing or repeated.'}
     $record.Add($expected)
