@@ -25,6 +25,36 @@ internal static class InternalResourceStage
         ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
             graph.Nodes.Select(x => x.ResourceId.Value), []);
 
+    internal static bool SupportsProtectedAcquisition(ResourceAcquisitionIntent acquisitions) =>
+        acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain) &&
+        acquisitions.Resources.All(x => x.Mode switch
+        {
+            ResourceAcquisitionMode.ImportUseAndRetain => x.ImportRequestId is not null,
+            ResourceAcquisitionMode.Reference => true,
+            _ => false
+        });
+
+    internal static bool IsInitialAcquisition(DurablePlanningInputs inputs, DurableOperationGraph graph)
+    {
+        if (inputs.Configuration is not { } configuration || !configuration.Manifest.Equals(inputs.Providers.Declaration) ||
+            !configuration.Manifest.Spec.Components.Values.Any(x => x.Workloads.Count > 0) ||
+            graph.Baseline is not null || graph.ReusedResources.Count != 0 || graph.RetainedResources.Count != 0 ||
+            graph.Import is not null || graph.Correction is not null || graph.WorkloadUpdate is not null ||
+            !SupportsProtectedAcquisition(inputs.Acquisitions) || !graph.Acquisitions.Equals(inputs.Acquisitions) ||
+            !ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
+                graph.Nodes.Select(x => x.ResourceId.Value), [])) return false;
+        try
+        {
+            inputs.Acquisitions.Validate(configuration.Manifest.Spec);
+            graph.ValidateObservationGroups();
+            return graph.ObservationGroups.Count > 0;
+        }
+        catch (InvalidDataException) { return false; }
+    }
+
+    internal static bool IsInitialWithResources(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
+        IsInitialCreate(inputs, graph) || IsInitialAcquisition(inputs, graph);
+
     internal static DurableOperationGraph Project(DurableOperationGraph graph) =>
         new(graph.Nodes, graph.ReusedResources, graph.Baseline, graph.RetainedResources)
         { Import = graph.Import, Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups };

@@ -37,7 +37,7 @@ if (args is ["--configured-setup-controls"])
     return 0;
 }
 
-if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] is not ("--probe-stock-tls" or "--deployment-kernel" or "--durable-actions" or "--configured-deployment")))
+if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] is not ("--probe-stock-tls" or "--deployment-kernel" or "--durable-actions" or "--configured-deployment" or "--staged-acquisition")))
 {
     Console.Error.WriteLine("Usage: qualification <explicit-https-endpoint> <private-credential-directory>");
     return 2;
@@ -47,6 +47,17 @@ try
     var endpoint = new Uri(args[0]);
     if (endpoint.Scheme != "https") return 2;
     var directory = Path.GetFullPath(args[1]);
+    if (args.Length == 3 && args[2] == "--staged-acquisition")
+    {
+        // The composition fixture launches the published managed entry point through dotnet.
+        Environment.SetEnvironmentVariable("HABY_COMPOSITION_SAMPLE_PATH",
+            Path.Combine(directory, "composition-sample", "Haby.Operator.Composition.Sample.dll"));
+        using var lifetime = new ConfiguredLifecycle(report: line => Console.WriteLine(line.Replace("Q243 configured budget ", "Q243 staged budget ", StringComparison.Ordinal)));
+        using var bootstrap = ClientFactory.Create(endpoint, directory);
+        await StagedAcquisitionCases.Run(bootstrap, endpoint, directory, lifetime);
+        lifetime.Complete();
+        return 0;
+    }
     if (args.Length == 3 && args[2] == "--configured-deployment")
     {
         Console.WriteLine("Q243 configured entry start");

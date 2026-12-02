@@ -1,0 +1,139 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using Grpc.Core;
+using Grpc.Net.Client;
+using Haby.Configuration.Contracts;
+using Haby.Operator.Contracts;
+using Haby.PostgreSql.IntegrationTests;
+using k8s;
+using k8s.Autorest;
+using k8s.Models;
+using Npgsql;
+
+internal static class StagedAcquisitionCases
+{
+    internal static async Task Run(Kubernetes admin, Uri endpoint, string directory, ConfiguredLifecycle lifetime)
+    {
+        var token = lifetime.Functional.Token;
+        var hostAddress = IPAddress.Parse((await File.ReadAllTextAsync(Path.Combine(directory, "pod-host-address"), token)).Trim());
+        var image = (await File.ReadAllTextAsync(Path.Combine(directory, "consumer-image"), token)).Trim();
+        if (image.Length == 0) throw new InvalidDataException("Staged consumer image missing.");
+        var name = "haby325-" + Guid.NewGuid().ToString("N")[..12];
+        using var rootKey = RSA.Create(2048);
+        var rootRequest = new CertificateRequest("CN=Haby staged fixture root", rootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        rootRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        rootRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
+        using var root = rootRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        using var leafKey = RSA.Create(2048);
+        var leafRequest = new CertificateRequest("CN=Haby staged fixture delivery", leafKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(hostAddress);
+        san.AddIpAddress(IPAddress.Loopback);
+        leafRequest.CertificateExtensions.Add(san.Build());
+        leafRequest.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.1") }, true));
+        using var publicLeaf = leafRequest.Create(root, DateTimeOffset.UtcNow.AddMinutes(-2),
+            DateTimeOffset.UtcNow.AddMinutes(45), RandomNumberGenerator.GetBytes(16));
+        using var leaf = publicLeaf.CopyWithPrivateKey(leafKey);
+        var certificate = Path.Combine(directory, "staged-delivery.pfx");
+        var pfx = leaf.Export(X509ContentType.Pfx);
+        try { await File.WriteAllBytesAsync(certificate, pfx, token); }
+        finally { CryptographicOperations.ZeroMemory(pfx); }
+        var owned = await admin.CoreV1.CreateNamespaceAsync(new()
+        {
+            Metadata = new() { Name = name, Labels = new Dictionary<string, string> { ["haby.dev/qualification"] = name } }
+        }, cancellationToken: token);
+        if (owned.Metadata.Uid is not { Length: > 0 }) throw new InvalidDataException("Staged namespace UID missing.");
+        var postgres = new PostgreSqlFixture();
+        Exception? primary = null;
+        try
+        {
+            await postgres.InitializeAsync();
+            var scenario = new PostgreSqlPairImportTests(postgres);
+            await scenario.InitializeAsync();
+            try
+            {
+                await scenario.RunStagedWorkloadAsync(new(endpoint.AbsoluteUri, directory, certificate, root.ExportCertificatePem(),
+                    hostAddress.ToString(), name, image, RequireNoWorkloadsAsync, VerifyDeliveryAsync, token));
+            }
+            finally { await scenario.DisposeAsync(); }
+            lifetime.Functional.Complete();
+            Console.WriteLine("PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied");
+        }
+        catch (Exception error) { primary = error; throw; }
+        finally
+        {
+            var faults = new List<Exception>();
+            try
+            {
+                using var cleanup = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
+                await admin.CoreV1.DeleteNamespaceAsync(name, new V1DeleteOptions
+                { Preconditions = new() { Uid = owned.Metadata.Uid } }, cancellationToken: cleanup.Token);
+                while (true)
+                {
+                    try { await admin.CoreV1.ReadNamespaceAsync(name, cancellationToken: cleanup.Token); }
+                    catch (HttpOperationException error) when (error.Response.StatusCode == HttpStatusCode.NotFound) { break; }
+                    await Task.Delay(100, cleanup.Token);
+                }
+                cleanup.Complete();
+                Console.WriteLine("PASS staged owned namespace absent");
+            }
+            catch (Exception error) { faults.Add(error); }
+            try { await postgres.DisposeAsync(); Console.WriteLine("PASS staged owned catalog cleanup"); }
+            catch (Exception error) { faults.Add(error); }
+            if (faults.Count > 0) throw ConfiguredLifecycle.Combine(primary, faults);
+        }
+
+        async Task VerifyDeliveryAsync(GrpcChannel channel, GenerationRequest generation, string expectedPassword, CancellationToken cancellation)
+        {
+            var deployment = (await admin.AppsV1.ListNamespacedDeploymentAsync(name, cancellationToken: cancellation)).Items.Single();
+            var pod = (await admin.CoreV1.ListNamespacedPodAsync(name, cancellationToken: cancellation)).Items
+                .Single(x => x.Metadata.DeletionTimestamp is null);
+            var controller = ConfiguredFreshDelivery.Controller(pod.Metadata, "ReplicaSet") ?? throw new InvalidDataException("Staged Pod owner missing.");
+            var replicaSet = await admin.AppsV1.ReadNamespacedReplicaSetAsync(controller.Name, name, cancellationToken: cancellation);
+            if (!ConfiguredFreshDelivery.HasExactParent(replicaSet, controller, name, deployment.Metadata.Name, deployment.Metadata.Uid))
+                throw new InvalidDataException("Staged Pod owner differs from the accepted Deployment.");
+            var container = pod.Spec.Containers.Single(x => x.Image == image);
+            var bootstrap = RuntimeBootstrapCodec.Decode(container.Env.Single(x => x.Name == RuntimeBootstrap.Variable).Value);
+            var audience = pod.Spec.Volumes.Where(x => x.Projected is not null).SelectMany(x => x.Projected.Sources)
+                .Select(x => x.ServiceAccountToken).Single(x => x?.Path == "token").Audience;
+            var bound = await admin.CoreV1.CreateNamespacedServiceAccountTokenAsync(new Authenticationv1TokenRequest
+            {
+                Spec = new()
+                {
+                    Audiences = [audience],
+                    ExpirationSeconds = 600,
+                    BoundObjectRef = new() { ApiVersion = "v1", Kind = "Pod", Name = pod.Metadata.Name, Uid = pod.Metadata.Uid }
+                }
+            }, pod.Spec.ServiceAccountName, name, cancellationToken: cancellation);
+            var headers = new Metadata { { "authorization", "Bearer " + bound.Status.Token } };
+            var delivery = new ConfigurationDelivery.ConfigurationDeliveryClient(channel);
+            var delivered = await delivery.DeliverRuntimeAsync(new()
+            {
+                BindingId = bootstrap.BindingId,
+                RevisionId = bootstrap.Documents["settings"]
+            }, headers, cancellationToken: cancellation);
+            using var json = JsonDocument.Parse(delivered.Json.Memory);
+            var connection = new NpgsqlConnectionStringBuilder(json.RootElement.GetProperty("Connection"u8).GetString());
+            if (!string.Equals(connection.Password, expectedPassword, StringComparison.Ordinal) ||
+                json.RootElement.GetProperty("Service"u8).GetProperty("credential"u8).GetString() != "synthetic-shared-material")
+                throw new InvalidDataException("Staged delivery differs from the original observations.");
+            connection.Password = null;
+            try
+            {
+                await new ManifestOperator.ManifestOperatorClient(channel).SubmitGenerationAsync(generation, headers, cancellationToken: cancellation);
+                throw new InvalidDataException("Runtime delivery credential acquired operator authority.");
+            }
+            catch (RpcException error) when (error.StatusCode is StatusCode.Unauthenticated or StatusCode.PermissionDenied) { }
+        }
+
+        async Task RequireNoWorkloadsAsync(CancellationToken cancellation)
+        {
+            var deployments = await admin.AppsV1.ListNamespacedDeploymentAsync(name, cancellationToken: cancellation);
+            var pods = await admin.CoreV1.ListNamespacedPodAsync(name, cancellationToken: cancellation);
+            if (deployments.Items.Count != 0 || pods.Items.Count != 0)
+                throw new InvalidDataException("Workload dispatched before explicit advance.");
+        }
+    }
+}

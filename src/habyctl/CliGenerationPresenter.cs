@@ -21,6 +21,7 @@ internal static class GenerationPresentation
     internal static string Outcome(GenerationExecutionStatus status) => status switch
     {
         GenerationExecutionStatus.Succeeded => "succeeded",
+        GenerationExecutionStatus.ResourcesReady => "resourcesReady",
         GenerationExecutionStatus.InvalidRequest => "invalidRequest",
         GenerationExecutionStatus.UnsupportedGeneration => "unsupportedGeneration",
         GenerationExecutionStatus.NotFound => "notFound",
@@ -39,15 +40,19 @@ internal static class GenerationPresentation
     {
         _ = Outcome(reply.Status);
         if (reply.Progress is { } snapshot) ValidateSupersession(snapshot);
-        if (reply.Status == GenerationExecutionStatus.Succeeded)
+        if (reply.Status is GenerationExecutionStatus.Succeeded or GenerationExecutionStatus.ResourcesReady)
         {
             if (reply.Progress is not { } p || (p.Total <= 0 && p.ReusedResources <= 0) || p.Completed != p.Total ||
-                !p.HasAppliedGeneration || p.AppliedGeneration < p.Generation || p.HasSupersededByGeneration ||
+                p.HasSupersededByGeneration ||
                 p.ResourcesReady is not { FormatVersion: 1, ActiveResources: > 0, OriginalResults: > 0 } ||
                 !Guid.TryParse(p.ResourcesReady.CheckpointId, out var checkpointId) || checkpointId == Guid.Empty ||
                 p.Nodes.Count != p.Total || p.Nodes.Any(n => n.Operation?.State != OperationState.Succeeded) ||
                 reply.HasStopOutcome || reply.HasStoppedOperationId)
                 throw new InvalidDataException("Incomplete generation success snapshot.");
+            if (reply.Status == GenerationExecutionStatus.ResourcesReady
+                ? !p.RequiresSeparateWorkloadAdvance || p.HasAppliedGeneration
+                : !p.HasAppliedGeneration || p.AppliedGeneration < p.Generation)
+                throw new InvalidDataException("Generation stage disagrees with its Applied state.");
             return CliApplication.Success;
         }
         return reply.Status switch

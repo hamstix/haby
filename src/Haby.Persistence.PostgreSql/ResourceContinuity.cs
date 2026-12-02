@@ -139,7 +139,7 @@ internal static class ResourceContinuity
                     x.Stage == InitialRetirementCompletion.Stage, token)) _ = await InitialRetirementCompletion.RequireProofAsync(db, source, token);
                 else
                 {
-                    if (!InternalResourceStage.IsInitialCreate(inputs, graph)) return null;
+                    if (!InternalResourceStage.IsInitialWithResources(inputs, graph)) return null;
                     _ = await InternalGenerationAuthority.RequireStageReadAsync(db, source, token);
                 }
                 if (await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true, completedRead: true, referenceHistory: referenceHistory) is null) return null;

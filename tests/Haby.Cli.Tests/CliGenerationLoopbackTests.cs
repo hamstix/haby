@@ -34,18 +34,19 @@ public sealed partial class CliLoopbackTests
                 throw new RpcException(new Status(StatusCode.Unavailable, "secret-transport-sentinel"));
             var status = Enum.Parse<GenerationExecutionStatus>(request.DeploymentId);
             var reply = new GenerationExecutionReply { Status = status };
-            if (status == GenerationExecutionStatus.Succeeded)
+            if (status is GenerationExecutionStatus.Succeeded or GenerationExecutionStatus.ResourcesReady)
             {
                 reply.Progress = new()
                 {
                     DeploymentId = "deployment",
                     Generation = 1,
                     DesiredGeneration = 1,
-                    AppliedGeneration = 1,
                     ResourcesReady = ResourceCheckpoint(),
                     Completed = 1,
                     Total = 1
                 };
+                if (status == GenerationExecutionStatus.Succeeded) reply.Progress.AppliedGeneration = 1;
+                else reply.Progress.RequiresSeparateWorkloadAdvance = true;
                 reply.Progress.Nodes.Add(new GenerationNodeProgress
                 {
                     Operation = CliOperationTests.Snapshot(OperationStatus.Succeeded, OperationState.Succeeded).Operation,
@@ -86,7 +87,7 @@ public sealed partial class CliLoopbackTests
             foreach (var status in Enum.GetValues<GenerationExecutionStatus>().Where(s => s != GenerationExecutionStatus.Unspecified))
                 foreach (var format in new[] { "text", "json" })
                 {
-                    var exit = status == GenerationExecutionStatus.Succeeded ? 0 : status == GenerationExecutionStatus.HandlerUnavailable ? 2 : status == GenerationExecutionStatus.Canceled ? 3 : 1;
+                    var exit = status is GenerationExecutionStatus.Succeeded or GenerationExecutionStatus.ResourcesReady ? 0 : status == GenerationExecutionStatus.HandlerUnavailable ? 2 : status == GenerationExecutionStatus.Canceled ? 3 : 1;
                     var args = new[] { "deployment", "generation", "execute", status.ToString(), "1", "--config", config, "-o", format };
                     using var output = new StringWriter(); using var error = new StringWriter();
                     var cli = new CliApplication(new FixedEndpoint(endpoint), new GrpcRegistryClientFactory(), output, error);
@@ -115,6 +116,8 @@ public sealed partial class CliLoopbackTests
                         using var json = JsonDocument.Parse(text);
                         Assert.Equal("deployment generation execute", json.RootElement.GetProperty("command").GetString());
                         Assert.Equal(GenerationPresentation.Outcome(status), json.RootElement.GetProperty("outcome").GetString());
+                        if (status == GenerationExecutionStatus.ResourcesReady)
+                            Assert.False(json.RootElement.GetProperty("data").GetProperty("progress").TryGetProperty("appliedGeneration", out _));
                         if (status is GenerationExecutionStatus.RetryableFailure or GenerationExecutionStatus.Canceled)
                         {
                             var data = json.RootElement.GetProperty("data");
@@ -171,6 +174,11 @@ public sealed partial class CliLoopbackTests
         reply.Progress.Nodes[0].Operation.State = OperationState.Succeeded;
         Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
         reply.Progress.ResourcesReady = ResourceCheckpoint();
+        Assert.Equal(0, GenerationPresentation.Exit(reply));
+        reply.Status = GenerationExecutionStatus.ResourcesReady;
+        reply.Progress.RequiresSeparateWorkloadAdvance = true;
+        Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
+        reply.Progress.ClearAppliedGeneration();
         Assert.Equal(0, GenerationPresentation.Exit(reply));
     }
 

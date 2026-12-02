@@ -34,6 +34,8 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
             selection = await SelectAsync(db, source, token); // Validate ALL subjects before preparing any document.
             if (await DurableAggregateCompletion.ReadAsync(db, source, token, true) is null)
             {
+                if (InternalResourceStage.IsInitialAcquisition(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson)))
+                    throw new InvalidDataException("Explicit Resource-stage proof is required before Workload advance.");
                 // Reuse the ordinary completion boundary, including bounded Resource validation.
                 var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, source.DeploymentId, source.Generation,
                     outputs, codecs, token, admission, internalResourceStage: true);
@@ -141,7 +143,7 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
             var exact = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
             await InternalGenerationAuthority.RequireCurrentStageAsync(db, exact, token);
             if (db.Database.CurrentTransaction is not null && !await PostgreSqlReuseVerificationScopes.BeforeAsync(db, exact.DeploymentId, exact.Generation,
-                null, PostgreSqlReuseVerificationScopes.Transition.Aggregate, token, verification: verification)) throw new InvalidDataException("Imported Resource reuse verification changed.");
+                null, PostgreSqlReuseVerificationScopes.Transition.Aggregate, token, verification: verification, workloadAdvance: true)) throw new InvalidDataException("Imported Resource reuse verification changed.");
             if (source.DeploymentId != exact.DeploymentId || source.Generation != exact.Generation || source.Fingerprint != exact.Fingerprint ||
                 target.Deployment != accepted.DeploymentId || target.Generation != accepted.Generation)
                 throw new InvalidDataException("Preparation source mismatch.");

@@ -64,7 +64,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         var spec = inputs.Providers.Declaration.Spec;
         if (!spec.Components.Values.Any(x => x.Workloads.Count > 0) || graph.RetainedResources.Count != 0 || graph.Correction is not null) return false;
         if (owner is null)
-            return change.ExpectedAbsence && change.ExpectedGeneration is null && (InternalResourceStage.IsEmpty(inputs, graph) || InternalResourceStage.IsInitialCreate(inputs, graph)) &&
+            return change.ExpectedAbsence && change.ExpectedGeneration is null && (InternalResourceStage.IsEmpty(inputs, graph) || InternalResourceStage.IsInitialWithResources(inputs, graph)) &&
                 !await db.CurrentResourceManagement.AnyAsync(x => x.Environment == change.EnvironmentRecordId && x.Application == change.ApplicationRecordId, token);
         if (graph.Nodes.Count != 0) return false;
         if (change.ExpectedAbsence || change.ExpectedGeneration != owner.DesiredGeneration || owner.AppliedGeneration != owner.DesiredGeneration ||
@@ -113,6 +113,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var inputs = plan.Inputs;
             if (!await ValidateOperatorPinsAsync(db, row.Id, inputs, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             if (!await OperatorWorkloadShapeAsync(db, change, owner, inputs, plan.Graph, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
+            if (InternalResourceStage.IsInitialAcquisition(inputs, plan.Graph) &&
+                (!await GenericImportIntake.ValidateAsync(db, change, token) ||
+                !ResourceAcquisitionIntentCodec.Decode(change.AcquisitionIntentJson!).Equals(inputs.Acquisitions)))
+                return DurablePlanCurrentStatus.PlanInputUnavailable;
             if (plan.Graph.WorkloadUpdate is not null && owner is not null)
                 await db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM application_deployments WHERE id = {owner.Id} FOR SHARE", token);
             var revision = await revisions.FindAsync(inputs.Revision, token);
@@ -136,8 +140,12 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (!InternalResourceStage.IsEmpty(inputs, plan.Graph) && !(plan.Graph.WorkloadUpdate is not null && inputs.Providers.Declaration.Spec.Resources.Count == 0))
             {
                 var resource = InternalResourceStage.Project(inputs);
-                var exact = resource.Providers.RequireUniformResourceProvider();
-                var provider = await db.ProviderConfigurationRevisions.AsNoTracking().SingleOrDefaultAsync(x => x.ProviderInstanceId == Guid.Parse(exact.Instance.ToString()) && x.RevisionNumber == exact.Configuration.Value, token);
+                // The exact declaration-keyed dispatch validates all Resource
+                // Providers. This compatibility argument represents only one entry.
+                var exact = resource.Providers.Entries.Values.First();
+                var provider = await db.ProviderConfigurationRevisions.AsNoTracking().SingleOrDefaultAsync(x =>
+                    x.ProviderInstanceId == Guid.Parse(exact.Instance.ToString()) && x.RevisionNumber == exact.Configuration.Value &&
+                    x.EnvironmentRecordId == row.EnvironmentRecordId && x.IsSealed, token);
                 if (provider is null || await AdmitAsync(db, resource.Providers.Declaration.Spec, provider, resource, token) != DurablePlanStatus.Planned ||
                     !await ValidateGraphAsync(db, resource.Providers.Declaration.Spec, provider, resource, plan.Graph, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             }

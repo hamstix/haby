@@ -50,29 +50,38 @@ internal static class ImportAdmissionAuthority
         return true;
     }
 
-    internal static async Task<bool> BeforeExecutionAsync(ManifestCatalogDbContext db, Guid deployment, long generation, CancellationToken token)
+    internal static async Task<bool> BeforeExecutionAsync(ManifestCatalogDbContext db, Guid deployment, long generation, OperationId operation, CancellationToken token)
     {
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
         if (source is null) return false;
+        var inputs = source.Inputs();
+        var graph = source.InternalEffects ? DurableOperationGraphCodec.Decode(source.GraphJson) : null;
+        var stagedAcquisition = graph is not null && InternalResourceStage.IsInitialAcquisition(inputs, graph);
+        var stagedResource = stagedAcquisition && graph!.Nodes.Any(x => x.Id == operation);
+        // Resource observation acceptance owns these same locks in this order.
+        if (stagedResource) await ImportMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
         if (source.InternalEffects)
         {
             await DurableAggregateCompletion.LockAsync(db, deployment, token);
             _ = await InternalGenerationAuthority.RequireStageAsync(db, source, token);
+            // Workload transitions already own the deployment lock and require
+            // the Workload-scoped observation permit at their dispatch barrier.
+            if (stagedAcquisition && !stagedResource)
+                return await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment &&
+                    x.Generation == generation && x.OperationId == operation.Value && x.SubjectKind == "Workload", token);
         }
-        var inputs = source.Inputs();
         var intent = inputs.Import;
         if (inputs.Acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Reference))
         {
-            if (source.InternalEffects)
+            if (source.InternalEffects && !stagedAcquisition)
             {
-                var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
-                if (graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
+                if (graph!.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
                     graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count) return false;
                 await ImportMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
                 return await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == deployment && x.DesiredGeneration == generation, token) &&
                     await ResourceContinuity.ValidateAsync(db, deployment, graph, token);
             }
-            await ImportMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
+            if (!stagedAcquisition) await ImportMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
             if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == deployment && x.DesiredGeneration == generation, token)) return false;
             foreach (var managed in await db.ResourceManagement.AsNoTracking().Where(x => x.Deployment == deployment && x.SourceGeneration == generation).ToArrayAsync(token))
                 if (!ResourceContinuity.HasAcquisitionAuthority(managed, inputs) || !await ResourceObservationReceiptIntegrity.IsActiveAsync(db, managed.Id, token)) return false;

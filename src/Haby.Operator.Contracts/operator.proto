@@ -413,6 +413,7 @@ message DurablePlanSummary {
   repeated FrozenProviderInput provider_inputs = 21;
   WorkloadReview workload_description = 22;
   CorrectivePlanReview correction = 23;
+  bool requires_separate_workload_advance = 24;
 }
 message ReusedResourceSummary {
   string resource_id = 1;
@@ -872,6 +873,7 @@ message GenerationProgress {
   int32 reintroduced_resources = 11;
   ResourceStageCheckpointSummary resources_ready = 12;
   optional int64 superseded_by_generation = 13;
+  bool requires_separate_workload_advance = 14;
 }
 // Actual saved Resource stage only; no Workload readiness or later-stage assertion.
 message ResourceStageCheckpointSummary {
@@ -897,6 +899,7 @@ enum GenerationExecutionStatus {
   GENERATION_EXECUTION_STATUS_INPUT_UNAVAILABLE = 10;
   GENERATION_EXECUTION_STATUS_HANDLER_UNAVAILABLE = 11;
   GENERATION_EXECUTION_STATUS_CANCELED = 12;
+  GENERATION_EXECUTION_STATUS_RESOURCES_READY = 13;
 }
 message GenerationExecutionReply {
   GenerationExecutionStatus status = 1;

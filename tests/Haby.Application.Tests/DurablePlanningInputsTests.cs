@@ -22,6 +22,61 @@ public sealed class DurablePlanningInputsTests
             [new(WorkloadTypeId.Create("sample.workload/v1"), "{}")], [], []))).Candidate.Declaration;
 
     [Fact]
+    public void Staged_resource_shape_requires_exact_protected_requests_and_complete_observation_groups()
+    {
+        var manifest = MixedManifest();
+        var revision = ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1));
+        var environment = EnvironmentRecordId.New();
+        var resource = ManifestLocalId.Create("same");
+        var provider = new ExactProviderResolution(new ProviderInput.Resource(resource), environment,
+            ProviderAlias.Create("database"), ProviderInstanceId.New(), ProviderConfigurationRevisionNumber.Create(1),
+            ProviderImplementationId.Create("sample/v1"), ResourceNamingCodec.Exact(ResourceNamingSnapshot.Default));
+        var workloads = manifest.Spec.Components.Keys.Select(component => provider with
+        {
+            Input = new ProviderInput.Workload(component, resource),
+            Alias = ProviderAlias.Create("runtime"),
+            Naming = null
+        });
+        var scopes = ConfigurationPlanningSnapshot.Targets(manifest).Select(target =>
+            new ConfigurationPlanningScope(target, null, new(target, [])));
+        var input = new DurableActionPayload("sample.import/v1", "{}");
+        var acquisition = new ResourceAcquisitionRequest(resource, ResourceAcquisitionMode.ImportUseAndRetain, input)
+        { ImportRequestId = Guid.NewGuid() };
+        var inputs = new DurablePlanningInputs(environment, EnvironmentId.Create("pilot"), revision,
+            new(manifest, environment, workloads.Prepend(provider)))
+        {
+            Configuration = ConfigurationPlanningSnapshot.PrepareCore(revision, manifest, scopes, []).Snapshot,
+            Acquisitions = new([acquisition])
+        };
+        var admission = new DurableActionAdmissionKey(ResourceTypeId.Create("sample.resource/v1"),
+            new("sample/v1", "sample.configuration/v1", "sample/v1"))
+        {
+            Mode = ResourceAcquisitionMode.ImportUseAndRetain
+        };
+        var node = new DurableOperationNode(OperationId.Create("observe"), resource,
+            new(admission, OperationContractId.Create("sample.observe/v1")),
+            new(environment, provider.Instance, provider.Configuration, provider.Implementation.Value), input, [])
+        {
+            RequiresExternalOutput = true,
+            RequiredOutput = new("sample.output/v1", "resource")
+        };
+        var graph = new DurableOperationGraph([node]) { Acquisitions = inputs.Acquisitions };
+        Assert.False(InternalResourceStage.IsInitialCreate(inputs, graph));
+        Assert.True(InternalResourceStage.IsInitialWithResources(inputs, graph));
+        Assert.False(InternalResourceStage.IsInitialAcquisition(inputs, new([node])
+        { Acquisitions = inputs.Acquisitions, ObservationGroups = [] }));
+        Assert.False(InternalResourceStage.IsInitialAcquisition(inputs with
+        {
+            Acquisitions = new([acquisition with { ImportRequestId = Guid.NewGuid() }])
+        }, graph));
+        Assert.False(InternalResourceStage.SupportsProtectedAcquisition(new([acquisition with { ImportRequestId = null }])));
+        Assert.False(InternalResourceStage.SupportsProtectedAcquisition(new([acquisition,
+            new(ManifestLocalId.Create("foreign"), ResourceAcquisitionMode.Provision)])));
+        Assert.Equal(2, inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>().Count());
+        Assert.Empty(InternalResourceStage.Project(inputs).Providers.Entries.Keys.OfType<ProviderInput.Workload>());
+    }
+
+    [Fact]
     public void Resource_stage_projection_preserves_frozen_configuration_secret_identity_without_material_access()
     {
         var manifest = MixedManifest();

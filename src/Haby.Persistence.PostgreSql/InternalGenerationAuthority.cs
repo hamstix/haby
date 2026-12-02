@@ -121,7 +121,7 @@ internal static partial class InternalGenerationAuthority
         var retirement = graph.Retirement?.Document;
         if (retirement is null && update is null && correction is null) throw new InvalidDataException("Frozen stage authority required.");
         var priorApplied = readOnly ? retirement?.PriorApplied ?? update?.BaselineGeneration ?? correction?.LastApplied : owner?.AppliedGeneration;
-        var initialResources = InternalResourceStage.IsInitialCreate(inputs, graph);
+        var initialResources = InternalResourceStage.IsInitialWithResources(inputs, graph);
         var initial = (InternalResourceStage.IsEmpty(inputs, graph) || initialResources) && row.Generation == 1 && priorApplied is null &&
             change is { ExpectedAbsence: true, ExpectedGeneration: null };
         var mixed = graph.Baseline is not null && priorApplied is not null && priorApplied == graph.Baseline.Generation &&
@@ -139,6 +139,10 @@ internal static partial class InternalGenerationAuthority
             commit.PlanId != Guid.Parse(accepted.PlanId.ToString()) || commit.ChangeSetId != Guid.Parse(accepted.ChangeSetId.ToString()) ||
             commit.ActorId != accepted.ActorId || commit.CommittedAt != accepted.CommittedAt || row.AcceptedAt != commit.CommittedAt || row.ActorId != commit.ActorId)
             throw new InvalidDataException("Accepted internal authority mismatch.");
+        if (!readOnly && InternalResourceStage.IsInitialAcquisition(inputs, graph) &&
+            (!await GenericImportIntake.ValidateAsync(db, change, token) ||
+            !ResourceAcquisitionIntentCodec.Decode(change.AcquisitionIntentJson!).Equals(inputs.Acquisitions)))
+            throw new InvalidDataException("Protected acquisition authority no longer matches the original Plan.");
         if (update is not null) await RequireUpdateBaselineAsync(db, row, owner, graph, update, token, readOnly);
         if (correction is not null) await RequireCorrectiveBaselineAsync(db, row, owner, graph, correction, token, readOnly);
         var revision = await db.Revisions.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationRecordId == row.ApplicationRecordId && x.LocalRevisionNumber == row.RevisionNumber, token)
