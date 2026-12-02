@@ -69,21 +69,23 @@ public sealed class PostgreSqlReuseVerificationScopes
         return result;
     }
 
-    internal static async Task<bool> RequiresAsync(ManifestCatalogDbContext db, Guid deployment, long generation, CancellationToken token)
+    internal static async Task<bool> RequiresAsync(ManifestCatalogDbContext db, Guid deployment, long generation, CancellationToken token, bool workloadAdvance = false)
     {
         var row = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
         if (row is null) return true;
         var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
+        if (workloadAdvance && row.InternalEffects && InternalResourceStage.IsInitialAcquisition(row.Inputs(), graph)) return true;
         var ids = graph.ReusedResources.Select(x => x.ManagementId).ToArray();
         return await db.ResourceManagement.AsNoTracking().AnyAsync(x => ids.Contains(x.Id) && x.Authority == ResourceLifecycleAuthority.UseAndRetain, token);
     }
 
     internal static async Task<bool> BeforeAsync(ManifestCatalogDbContext db, Guid deployment, long generation,
-        OperationId? operation, Transition transition, CancellationToken token, Guid? attempt = null, ResourceReuseValidationResult? verification = null)
+        OperationId? operation, Transition transition, CancellationToken token, Guid? attempt = null, ResourceReuseValidationResult? verification = null,
+        bool workloadAdvance = false)
     {
         var permit = verification?.Status == ResourceReuseValidationStatus.Confirmed ? verification.Scope as Permit : null;
         if (permit is null || !ReferenceEquals(permit.Owner, db.ReuseVerificationScopes) || permit.Deployment != deployment || permit.Generation != generation)
-            return !await RequiresAsync(db, deployment, generation, token);
+            return !await RequiresAsync(db, deployment, generation, token, workloadAdvance);
         if (permit.IsDisposed || permit.Token.IsCancellationRequested ||
             operation is not null && permit.Operation != operation || transition != Transition.Aggregate && permit.Operation is null ||
             transition == Transition.Begin && permit.Begun || transition is Transition.Marker or Transition.Completion && !permit.Begun ||
@@ -91,6 +93,16 @@ public sealed class PostgreSqlReuseVerificationScopes
         if (db.Database.CurrentTransaction is null) throw new InvalidOperationException("Reuse verification needs the owning transition transaction.");
         await DurableAggregateCompletion.LockAsync(db, deployment, token);
         await ResourceContinuity.LockAsync(db, deployment, token);
+        if (permit.InternalResourceStage)
+        {
+            var row = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
+            var inputs = row.Inputs();
+            var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
+            if (InternalResourceStage.IsInitialAcquisition(inputs, graph))
+                foreach (var provider in graph.Nodes.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Reference)
+                    .Select(x => Guid.Parse(x.References.ProviderInstance.ToString())).Distinct().Order())
+                    if (!await db.AcquireSharedCredentialGateAsync(row.EnvironmentRecordId, provider, token)) return false;
+        }
         var captured = await ReadAsync(db, deployment, generation, permit.Operation, permit.Admission, permit.Contracts, permit.Codecs, token, internalResourceStage: permit.InternalResourceStage);
         return captured is not null && captured.Fingerprint == permit.Fingerprint && captured.Operation == permit.State &&
             !permit.Token.IsCancellationRequested && !permit.IsDisposed;
@@ -119,8 +131,14 @@ public sealed class PostgreSqlReuseVerificationScopes
                 operation is not null && graph.Nodes.All(x => x.Id != operation) &&
                     !(internalResourceStage && await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation && x.OperationId == operation.Value, token))) return null;
             var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, deployment, generation, contracts, codecs, token, admission, internalResourceStage: internalResourceStage, completedRead: internalResourceStage);
-            if (metadata is null || !await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token) ||
-                !await ResourceContinuity.ValidateAsync(db, deployment, graph, token) ||
+            var initialAcquisition = internalResourceStage && InternalResourceStage.IsInitialAcquisition(inputs, graph);
+            if (metadata is null || !await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token)) return null;
+            if (initialAcquisition)
+            {
+                if (await DurableAggregateCompletion.ReadAsync(db, row, token, internalResourceStage: true) is null)
+                    return null;
+            }
+            else if (!await ResourceContinuity.ValidateAsync(db, deployment, graph, token) ||
                 !await ResourceContinuity.ValidateOutputsAsync(db, deployment, graph, contracts, codecs, admission, internalResourceStage ? InternalResourceStage.Project(inputs) : inputs, token, validateMaterial: validateMaterial)) return null;
             var fields = new List<string> { deployment.ToString(), generation.ToString(CultureInfo.InvariantCulture), row.Fingerprint,
                 row.GraphJson, owner.DesiredGeneration.ToString(CultureInfo.InvariantCulture), owner.AppliedGeneration?.ToString(CultureInfo.InvariantCulture) ?? "-" };
@@ -148,6 +166,22 @@ public sealed class PostgreSqlReuseVerificationScopes
                 if (receipt is null || receiptRow is null) return null;
                 fields.AddRange([receipt.Id.ToString(), receiptRow.Fingerprint]);
                 originals.Add(new(new(originalInputs, originalGraph, node, originalInputs.Configuration!.Manifest.Spec), receipt));
+            }
+            if (initialAcquisition)
+            {
+                var stageInputs = InternalResourceStage.Project(inputs);
+                var stageGraph = InternalResourceStage.Project(graph);
+                foreach (var node in graph.Nodes)
+                {
+                    var key = new DurableOperationKey(ApplicationDeploymentId.Parse(deployment.ToString()), DeploymentGeneration.Create(generation), node.Id);
+                    var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(db, key, token);
+                    var persisted = receipt is null ? null : await db.ResourceObservationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == receipt.Id, token);
+                    if (receipt is null || persisted is null) return null;
+                    fields.AddRange([receipt.Id.ToString(), persisted.Fingerprint]);
+                    if (node.Action.Admission.Mode == ResourceAcquisitionMode.ImportUseAndRetain)
+                        originals.Add(new(new(stageInputs, stageGraph, node, stageInputs.Configuration!.Manifest.Spec), receipt));
+                    else if (!await HasCurrentReferenceAuthorityAsync(db, row, node, codecs, token)) return null;
+                }
             }
             if (internalResourceStage)
             {
@@ -178,6 +212,24 @@ public sealed class PostgreSqlReuseVerificationScopes
                 operation is null ? null : await OwnStateAsync(db, deployment, generation, operation, token), originals);
         }
         catch (Exception e) when (e is InvalidDataException or JsonException or ArgumentException) { return null; }
+    }
+
+    private static async Task<bool> HasCurrentReferenceAuthorityAsync(ManifestCatalogDbContext db, DeploymentGenerationRow row,
+        DurableOperationNode node, IProviderConfigurationCodec[] codecs, CancellationToken token)
+    {
+        var provider = Guid.Parse(node.References.ProviderInstance.ToString());
+        var revision = node.References.ConfigurationRevision.Value;
+        var configuration = await db.ProviderConfigurationRevisions.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.ProviderInstanceId == provider && x.EnvironmentRecordId == row.EnvironmentRecordId && x.RevisionNumber == revision, token);
+        if (configuration is not { IsSealed: true } || configuration.ImplementationId != node.Action.Admission.ImplementationId.Value)
+            return false;
+        if (codecs.Where(x => x.ProviderKindId == node.Action.Admission.ProviderKind.Value &&
+            x.ShapeId == configuration.ConfigurationShapeId && x.PayloadFormatVersion == configuration.PayloadFormatVersion).ToArray() is not [var codec])
+            return false;
+        var prepared = codec.Encode(codec.Decode(configuration.PayloadJson));
+        return prepared.PayloadJson == configuration.PayloadJson &&
+            await SharedCredentialPersistence.MatchesAsync(db, row.EnvironmentRecordId, provider, revision, prepared, token) &&
+            !await db.SharedCredentialRevocations.AsNoTracking().AnyAsync(x => x.ProviderInstanceId == provider && x.RevisionNumber == revision, token);
     }
 
     private static async Task<OperationState?> OwnStateAsync(ManifestCatalogDbContext db, Guid deployment, long generation, OperationId operation, CancellationToken token)

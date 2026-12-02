@@ -77,9 +77,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                     acquisitions = new(original.Acquisitions!.Resources.Concat(acquisitions.Resources));
                 }
             }
-            if (hasNewImport && workloads)
+            var staged = workloads && precondition is DeploymentPrecondition.ExpectedAbsence &&
+                InternalResourceStage.SupportsProtectedAcquisition(acquisitions);
+            if (hasNewImport && workloads && !staged)
                 return new(DurableChangeSetCreateStatus.ImportNotSupported);
-            if (references && workloads && precondition is DeploymentPrecondition.ExpectedAbsence)
+            if (references && workloads && precondition is DeploymentPrecondition.ExpectedAbsence && !staged)
                 return new(DurableChangeSetCreateStatus.ReferenceNotSupported);
             acquisitions.Validate(accepted.Declaration.Spec);
             if (accepted.Declaration.Spec.Resources.Count > 0)
@@ -126,8 +128,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     }
 
     private static bool SupportsInitialObservationComposition(NormalizedManifestSpec spec, ResourceAcquisitionIntent acquisitions) =>
-        !spec.Components.Values.Any(x => x.Workloads.Count > 0) && acquisitions.Resources.Count > 0 &&
-        acquisitions.Resources.All(x => x.Mode is ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Reference);
+        acquisitions.Resources.Count > 0 &&
+        acquisitions.Resources.All(x => x.Mode is ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Reference) &&
+        (!spec.Components.Values.Any(x => x.Workloads.Count > 0) || InternalResourceStage.SupportsProtectedAcquisition(acquisitions));
 
     private static async Task<ResourceAcquisitionIntent?> OriginalNewDeclarationsAsync(ManifestCatalogDbContext db,
         DurableChangeSetRow saved, CancellationToken token)

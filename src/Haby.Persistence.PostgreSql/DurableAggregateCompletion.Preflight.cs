@@ -42,7 +42,7 @@ internal static partial class DurableAggregateCompletion
             var root = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
             var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == deployment, token);
             if (root is null || owner is null || root.InternalEffects != (purpose == EvidencePurpose.InternalResourceStage) &&
-                !(root.InternalEffects && purpose == EvidencePurpose.Publication && InternalResourceStage.IsInitialCreate(root.Inputs(), DurableOperationGraphCodec.Decode(root.GraphJson)))) return null;
+                !(root.InternalEffects && purpose == EvidencePurpose.Publication && InternalResourceStage.IsInitialWithResources(root.Inputs(), DurableOperationGraphCodec.Decode(root.GraphJson)))) return null;
             var target = DurableOperationGraphCodec.Decode(root.GraphJson);
             if (pending is not null && (pending.Key.DeploymentId.ToString() != deployment.ToString() || pending.Key.Generation.Value != generation ||
                 target.Nodes.All(x => x.Id != pending.Key.OperationId))) return null;

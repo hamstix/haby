@@ -36,7 +36,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             {
                 await using var check = await contexts.CreateDbContextAsync(cancellationToken);
                 // Preserve existing Provision/internal behavior. Explicit import capability is never optional.
-                if (!await PostgreSqlReuseVerificationScopes.RequiresAsync(check, id, generation.Value, cancellationToken))
+                if (!await PostgreSqlReuseVerificationScopes.RequiresAsync(check, id, generation.Value, cancellationToken, workloadAdvance: true))
                     return new(ResourceReuseValidationStatus.Confirmed);
             }
             PostgreSqlReuseVerificationScopes.Capture? before;
@@ -84,7 +84,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == id && x.Generation == generation.Value, cancellationToken);
             if (source is null) return false;
             var internalStage = source.InternalEffects;
-            if (internalStage && !InternalResourceStage.IsInitialCreate(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson))) return false;
+            if (internalStage && !InternalResourceStage.IsInitialWithResources(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson))) return false;
             if (owner?.AppliedGeneration >= generation.Value)
                 return await DurableAggregateCompletion.ReadAsync(db, source, cancellationToken, internalResourceStage: internalStage, completedRead: true) is not null;
             if (internalStage) _ = await InternalGenerationAuthority.RequireStageAsync(db, source, cancellationToken);
@@ -111,7 +111,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         var id = Guid.Parse(deployment.ToString());
         var gen = await context.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(r => r.DeploymentId == id && r.Generation == generation.Value, cancellationToken);
         if (gen is null) return null;
-        if (gen.InternalEffects && !InternalResourceStage.IsInitialCreate(gen.Inputs(), DurableOperationGraphCodec.Decode(gen.GraphJson))) return null;
+        if (gen.InternalEffects && !InternalResourceStage.IsInitialWithResources(gen.Inputs(), DurableOperationGraphCodec.Decode(gen.GraphJson))) return null;
         _ = gen.Inputs();
         var graph = DurableOperationGraphCodec.Decode(gen.GraphJson);
         var owner = await context.ApplicationDeployments.AsNoTracking().SingleAsync(r => r.Id == id, cancellationToken);
@@ -137,6 +137,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             Retained = graph.RetainedResources.Count,
             Reintroduced = graph.ReusedResources.Count(x => x.Reintroduced),
             ResourcesReady = checkpoint,
+            DeferredWorkloadAdvance = gen.InternalEffects && InternalResourceStage.IsInitialAcquisition(gen.Inputs(), graph),
             SupersededByGeneration = supersededBy
         };
     }
@@ -341,7 +342,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
                             select new { operation, gen }).SingleOrDefaultAsync(cancellationToken);
         if (joined is null) return null;
         var graph = DurableOperationGraphCodec.Decode(joined.gen.GraphJson);
-        if (joined.gen.InternalEffects && (!InternalResourceStage.IsInitialCreate(joined.gen.Inputs(), graph) || graph.Nodes.All(n => n.Id != key.OperationId))) return null;
+        if (joined.gen.InternalEffects && (!InternalResourceStage.IsInitialWithResources(joined.gen.Inputs(), graph) || graph.Nodes.All(n => n.Id != key.OperationId))) return null;
         var row = joined.operation;
         if (joined.gen.Presence != nameof(DesiredPresence.Present))
             throw new InvalidDataException("Stored create operation is inconsistent.");

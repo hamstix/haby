@@ -34,7 +34,7 @@ internal sealed partial class InternalDurableActions
     private static async Task RequireReuseTransitionAsync(ManifestCatalogDbContext db, Guid deployment, long generation, CancellationToken token, ResourceReuseValidationResult verification)
     {
         if (!await PostgreSqlReuseVerificationScopes.BeforeAsync(db, deployment, generation, null,
-            PostgreSqlReuseVerificationScopes.Transition.Aggregate, token, verification: verification))
+            PostgreSqlReuseVerificationScopes.Transition.Aggregate, token, verification: verification, workloadAdvance: true))
             throw new InvalidDataException("Imported Resource reuse verification changed.");
     }
 }

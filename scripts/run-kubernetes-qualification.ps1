@@ -167,6 +167,27 @@ try {
     }else{
         foreach($line in (($result.Output+"`n"+$result.Error) -split "`r?`n")){if($line){$record.Add($line)}}
     }
+    if($ConfiguredDeployment){
+        $reason='staged-acquisition'
+        $record.Add('Stage: staged-acquisition-start')
+        $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
+        if($sample.ExitCode -ne 0){$reason='staged-composition-build';throw 'Staged composition sample build failed.'}
+        $staged=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private,'--staged-acquisition') 240
+        $expectedStaged=@('PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied',
+            'PASS staged owned namespace absent','PASS staged owned catalog cleanup')
+        $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
+        foreach($line in $stagedLines){
+            if($line -cin $expectedStaged -or $line -cmatch '^Q243 staged budget (Overall|Functional|NamespaceCleanup) (Start|Complete|Failed) [0-9]+ [0-9]+ [0-9]+ (None|Overall|Phase|User)$'){
+                $record.Add($line)
+            }
+        }
+        if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
+        $record.Add('Staged harness exit code: '+$staged.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture))
+        if($staged.ExitCode -ne 0 -or @($expectedStaged | Where-Object { $_ -cnotin $stagedLines }).Count){
+            throw 'Staged configured acquisition failed.'
+        }
+        $record.Add('Stage: staged-acquisition-completed')
+    }
     $record.Add('Harness: PASS')
 } catch {
     $failed=$true

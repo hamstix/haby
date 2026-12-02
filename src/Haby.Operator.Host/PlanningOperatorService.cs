@@ -263,7 +263,8 @@ public sealed partial class ManifestOperatorService
             Fingerprint = value.Fingerprint,
             CreatedAtUtc = Utc(value.CreatedAt),
             ExpiresAtUtc = Utc(value.ExpiresAt),
-            TechnicalActorId = value.ActorId
+            TechnicalActorId = value.ActorId,
+            RequiresSeparateWorkloadAdvance = InternalResourceStage.IsInitialAcquisition(value.Inputs, value.Graph)
         };
         if (value.Graph.Correction is { } inventory)
         {

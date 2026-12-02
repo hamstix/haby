@@ -4,8 +4,42 @@ Authority: [ADR-065](../adr/0065-explicit-resource-stage-before-workload-advance
 [issue #325](https://github.com/hamstix/haby/issues/325), ADRs 033/035/052/062/063/064
 and current CONTRIBUTING. Queue: verified completion and merge of the full #319 runtime activation (not an
 internal prerequisite PR) -> completed #325 -> #320 CLI and integrated operator
-rehearsal. The decision is accepted; runtime is not implemented
-by these documents. Current #319 work continues unchanged.
+rehearsal. The code and review cards below preserve the accepted scope.
+
+## Public operator sequence
+
+Use the generated ManifestOperator client and existing operator-admin access.
+
+1. Call `Import` with the complete original envelope, including its Workloads.
+   Keep the returned exact application revision. Repeat registration with the
+   same bytes only. Changing bytes under the same application version conflicts.
+2. Call `StageResourceImport` with the exact Environment and revision, a stable
+   request ID, the adapter's protected input and the original credential
+   material. Use the adapter's explicit credential slot. Keep the opaque
+   request ID. The material does not belong in the manifest or ChangeSet.
+3. Call `CreateChangeSet` for `ExpectedAbsence`. Supply one acquisition member
+   for every Resource. Pass each protected import group's request ID on every
+   member of that group. Supply the typed Reference inputs and any required
+   sharing authority. The server checks group membership and capability.
+4. Call `CreatePlan`, review the frozen Resource operations and Workload pins,
+   then call `CheckPlan` and `CommitDesiredState` for those exact identifiers.
+   The Plan identifies when a separate Workload advance is required.
+5. Call `ExecuteGeneration` with the returned deployment and generation. A
+   `ResourcesReady` result confirms the Resource stage. The progress contains
+   its durable checkpoint, and this result leaves Applied unset. Use
+   `GetGeneration` to inspect accepted progress and incomplete operations; use
+   existing recovery when observation is uncertain.
+6. Call `SubmitGeneration` as a separate operator action with the same deployment
+   and generation IDs. The server resolves the checkpoint and validates current
+   Resource authority. The submission response reports Workload progress and
+   the submitted checkpoint when available. `WaitGeneration` reports readiness
+   and Applied according to the existing readiness and retirement checks.
+
+The existing configured Kubernetes qualification runs this mixed scenario
+after its original checks in the same owned cluster. Each child retains the
+existing 240-second process bound and 150-second Functional budget, with separate
+namespace and catalog cleanup receipts. A staged failure prevents configured
+gate success. The existing configured gate inventoried cases are unchanged.
 
 ## Code-agent task
 

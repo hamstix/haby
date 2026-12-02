@@ -35,6 +35,8 @@ public sealed partial class ManifestOperatorService
                     null when (result.Progress.Total > 0 || result.Progress.Reused > 0) && result.Progress.Completed == result.Progress.Total &&
                         result.Progress.ResourcesReady is not null &&
                         result.Progress.AppliedGeneration >= generation.Value => GenerationExecutionStatus.Succeeded,
+                    null when result.Progress.DeferredWorkloadAdvance && result.Progress.ResourcesReady is not null &&
+                        result.Progress.Completed == result.Progress.Total => GenerationExecutionStatus.ResourcesReady,
                     null => GenerationExecutionStatus.Blocked,
                     _ => throw new InvalidOperationException("Unknown generation outcome.")
                 },
@@ -56,7 +58,8 @@ public sealed partial class ManifestOperatorService
             Total = value.Total,
             ReusedResources = value.Reused,
             RetainedResources = value.Retained,
-            ReintroducedResources = value.Reintroduced
+            ReintroducedResources = value.Reintroduced,
+            RequiresSeparateWorkloadAdvance = value.DeferredWorkloadAdvance
         };
         if (value.AppliedGeneration is { } applied) progress.AppliedGeneration = applied;
         if (value.SupersededByGeneration is { } superseded) progress.SupersededByGeneration = superseded;
