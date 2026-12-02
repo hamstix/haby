@@ -49,6 +49,30 @@ execution, forged capability, accidental provenance rewrite, default upgrade or
 credential-purpose change. Inspect transaction boundaries and real persisted tests
 with separate arrange/act/assert DbContexts.
 
+### Resource management request and confirmation
+
+In the generated operator API, set `acquisitions.resources[].management.capability`
+on an explicit protected `ImportUseAndRetain` member. The member still references
+its opaque protected intake request. The capability is an exact versioned contract
+registered against the Resource type and its pinned Provider adapter. Each
+registration validates the typed configuration and Resource metadata. Keep the
+Resource deletion policy `retain`. Reference and Provision reject this intent.
+The built-in Host currently registers no management capability.
+
+Review `DurablePlanSummary.resource_management` before Commit. The original
+import still verifies and attaches the existing Resource. Its provenance,
+acquisition mode and credential owner/purpose remain unchanged. After the same
+generation confirms the complete Resource stage, the ResourcesReady checkpoint
+reports the capability, original management association, accepting Plan and
+technical actor in `resource_management`. Repeat calls return the same historical
+confirmation. Any later lifecycle execution still needs its own supported typed
+operation and current authority. This slice performs no deletion, password
+rotation, ownership change or grant update.
+
+The catalog schema remains unchanged. The optional intent and confirmation live
+in the existing frozen documents. Existing documents without these fields retain
+their original meaning. Use the same build for planning and execution.
+
 ## B. Typed adoption intent and migration planning
 
 Depends on A for authority integration. Goal: freeze an installation-specific typed

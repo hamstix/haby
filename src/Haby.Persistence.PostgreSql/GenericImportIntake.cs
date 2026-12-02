@@ -38,7 +38,7 @@ internal static class GenericImportIntake
                 x.Resource == row.CredentialResource && x.Stage == staged.Id && x.Request == row.Id, token)) return null;
             result.RemoveAll(x => x.ImportRequestId == request);
             result.AddRange(binding.Attach(PostgreSqlProtectedApplicationCredentialIntake.Reference(staged)).Resources.Select(x =>
-                new ResourceAcquisitionRequest(x.Resource, ResourceAcquisitionMode.ImportUseAndRetain, x.Input, x.Credential) { ImportRequestId = request }));
+                new ResourceAcquisitionRequest(x.Resource, ResourceAcquisitionMode.ImportUseAndRetain, x.Input, x.Credential) { ImportRequestId = request, ManagementCapability = group.Single(member => member.Resource == x.Resource).ManagementCapability }));
         }
         return new(result);
     }

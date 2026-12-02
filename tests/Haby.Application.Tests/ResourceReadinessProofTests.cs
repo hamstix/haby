@@ -41,5 +41,14 @@ public sealed class ResourceReadinessProofTests
         Assert.Throws<InvalidDataException>(() => ResourcesReadyCheckpointCodec.Decode(encoded.Replace("\"Version\":1", "\"Version\":99", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ResourcesReadyCheckpointCodec.Decode(encoded.Replace("ResourcesReady", "RolloutReady", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ResourcesReadyCheckpointCodec.Decode(encoded[..^1] + ",\"unknown\":true}"));
+        Assert.DoesNotContain("ManagementGrants", encoded, StringComparison.Ordinal);
+        var grant = new ResourceManagementGrant(resource.Resource, "sample.fixture-management/v1", resource.ManagementId, Guid.NewGuid(), "operator");
+        var managed = new ResourcesReadyCheckpoint(proof.Id, proof.DeploymentId, resource.SourceGeneration,
+            proof.InputFingerprint, proof.ConfirmedAt, [resource])
+        { ManagementGrants = [grant] };
+        var persisted = ResourcesReadyCheckpointCodec.Encode(managed);
+        Assert.Equal(grant, Assert.Single(ResourcesReadyCheckpointCodec.Decode(persisted).ManagementGrants));
+        Assert.Throws<InvalidDataException>(() => ResourcesReadyCheckpointCodec.Decode(
+            persisted.Replace("\"ManagementId\":\"" + grant.ManagementId, "\"ManagementId\":\"" + Guid.NewGuid(), StringComparison.Ordinal)));
     }
 }

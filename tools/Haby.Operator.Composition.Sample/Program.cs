@@ -1,3 +1,5 @@
+using Haby.Application;
+using Haby.Domain;
 using Haby.TestDiagnostics;
 using System.Security.Claims;
 using Grpc.Core;
@@ -13,6 +15,11 @@ await using var app = await OperatorHostApplication.BuildComposedMigratedAsync(a
 {
     ReferenceAdapter.Register(services);
     ImportAdapter.Register(services);
+    if (configuration.GetValue<bool>("Sample:EnableFixtureManagement"))
+    {
+        services.AddSingleton<IResourceManagementCapability>(new FixtureManagementCapability("sample.fixture-management/v1"));
+        services.AddSingleton<IResourceManagementCapability>(new FixtureManagementCapability("sample.fixture-alternative/v1"));
+    }
     if (configuration.GetValue<bool>("Sample:InterruptStagedImport"))
         services.AddSingleton<IPostgreSqlImportFaultHooks, StagedImportInterruptions>();
     if (CompositionExceptionDiagnostics.FromEnvironment() is { } diagnostics)
@@ -61,4 +68,14 @@ internal sealed class StagedImportInterruptions : IPostgreSqlImportFaultHooks
         Console.WriteLine("staged-import-accepted");
         await Task.Delay(Timeout.InfiniteTimeSpan, token);
     }
+}
+
+// The sample is a verification executable. This capability has no external effect handler.
+internal sealed class FixtureManagementCapability(string contract) : IResourceManagementCapability
+{
+    public DurableActionAdmissionKey ImportAdapter => PostgreSqlImportContracts.Database.Admission;
+    public OperationContractId Capability => OperationContractId.Create(contract);
+
+    public bool Supports(ManifestLocalId resource, NormalizedResource declaration, DurableActionInputReferences provider,
+        PreparedProviderConfiguration configuration) => resource.Value == "db" && configuration.ProviderKindId == "postgresql/v1";
 }

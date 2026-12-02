@@ -75,7 +75,11 @@ public sealed partial class ManifestOperatorService
                         AcquisitionMode.Reference => ResourceAcquisitionMode.Reference,
                         _ => throw new ArgumentException("Invalid acquisition mode.")
                     }, Payload(x.Input))
-                { SharingRequest = Payload(x.SharingRequest), ImportRequestId = x.ImportRequestId.Length == 0 ? null : Guid.TryParse(x.ImportRequestId, out var importId) && importId != Guid.Empty ? importId : throw new ArgumentException("Invalid protected import request.") }));
+                {
+                    SharingRequest = Payload(x.SharingRequest),
+                    ImportRequestId = x.ImportRequestId.Length == 0 ? null : Guid.TryParse(x.ImportRequestId, out var importId) && importId != Guid.Empty ? importId : throw new ArgumentException("Invalid protected import request."),
+                    ManagementCapability = x.Management is null ? null : OperationContractId.Create(x.Management.Capability)
+                }));
                 _ = ResourceAcquisitionIntentCodec.Encode(acquisitions);
             }
             catch (Exception error) when (error is ArgumentException or InvalidDataException)
@@ -308,6 +312,9 @@ public sealed partial class ManifestOperatorService
             { PermissionId = x.Permission.ToString(), BindingId = x.Binding.ToString(), RevisionId = x.Revision.ToString(), Revoked = x.Status == "Revoked" }));
             result.Correction = review;
         }
+        result.ResourceManagement.AddRange(value.Inputs.Acquisitions.Resources.Where(x => x.ManagementCapability is not null &&
+            value.Graph.Nodes.Any(n => n.ResourceId == x.Resource)).Select(x => new PlannedResourceManagement
+            { Resource = x.Resource.Value, Capability = x.ManagementCapability!.Value }));
         result.ProviderInputs.AddRange(ProviderInputSummaries(value.Inputs));
         result.Operations.AddRange(OperationSummaries(value.Graph));
         var names = descriptions.Targets(value);
