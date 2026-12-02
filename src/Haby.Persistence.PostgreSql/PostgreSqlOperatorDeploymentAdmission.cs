@@ -112,8 +112,12 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (change.EnvironmentRecordId != row.EnvironmentRecordId || change.ApplicationRecordId != row.ApplicationRecordId || change.RevisionNumber != row.RevisionNumber) return DurablePlanCurrentStatus.PlanInputUnavailable;
             var inputs = plan.Inputs;
             if (!await ValidateOperatorPinsAsync(db, row.Id, inputs, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
-            if (!await OperatorWorkloadShapeAsync(db, change, owner, inputs, plan.Graph, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
-            if (InternalResourceStage.IsInitialAcquisition(inputs, plan.Graph) &&
+            var adoption = inputs.Acquisitions.WorkloadAdoption;
+            if (adoption is not null && (internalPlanning || owner is not null || !change.ExpectedAbsence ||
+                plan.Graph.AdoptionProof.Count == 0))
+                return DurablePlanCurrentStatus.PlanInputUnavailable;
+            if (adoption is null && !await OperatorWorkloadShapeAsync(db, change, owner, inputs, plan.Graph, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
+            if ((adoption is not null || InternalResourceStage.IsInitialAcquisition(inputs, plan.Graph)) &&
                 (!await GenericImportIntake.ValidateAsync(db, change, token) ||
                 !ResourceAcquisitionIntentCodec.Decode(change.AcquisitionIntentJson!).Equals(inputs.Acquisitions)))
                 return DurablePlanCurrentStatus.PlanInputUnavailable;
@@ -136,7 +140,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (!ConfigurationPlanningCapture.SameScopes(scopes, frozen.Scopes)) return DurablePlanCurrentStatus.PlanStale;
             if (!SupportsRendering(frozen)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             var capture = await ConfigurationPlanningCapture.CaptureAsync(db, new(inputs.Environment, inputs.EnvironmentKey), inputs.Revision, frozen.Manifest, token, _rendering, frozen.RenderPins);
-            if (capture.Snapshot is null || !capture.Snapshot.Equals(frozen) || !await AdmitInternalWorkloadsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
+            if (capture.Snapshot is null || !capture.Snapshot.Equals(frozen) || adoption is null && !await AdmitInternalWorkloadsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             if (!InternalResourceStage.IsEmpty(inputs, plan.Graph) && !(plan.Graph.WorkloadUpdate is not null && inputs.Providers.Declaration.Spec.Resources.Count == 0))
             {
                 var resource = InternalResourceStage.Project(inputs);
@@ -147,7 +151,13 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                     x.ProviderInstanceId == Guid.Parse(exact.Instance.ToString()) && x.RevisionNumber == exact.Configuration.Value &&
                     x.EnvironmentRecordId == row.EnvironmentRecordId && x.IsSealed, token);
                 if (provider is null || await AdmitAsync(db, resource.Providers.Declaration.Spec, provider, resource, token) != DurablePlanStatus.Planned ||
-                    !await ValidateGraphAsync(db, resource.Providers.Declaration.Spec, provider, resource, plan.Graph, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
+                    !await ValidateGraphAsync(db, resource.Providers.Declaration.Spec, provider, resource, adoption is null ? plan.Graph : InternalResourceStage.Project(plan.Graph), token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
+            }
+            if (adoption is not null)
+            {
+                var observed = await CaptureAdoptionAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token);
+                return observed.SequenceEqual(plan.Graph.AdoptionProof) && DurableOperationGraphCodec.Fingerprint(inputs, plan.Graph) == row.Fingerprint
+                    ? DurablePlanCurrentStatus.Current : DurablePlanCurrentStatus.PlanStale;
             }
             var selected = await SelectInternalDocumentsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token);
             if (plan.Graph.WorkloadUpdate is { } update)
@@ -162,6 +172,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             return DurablePlanCurrentStatus.Current;
         }
         catch (WorkloadUpdateRefusedException) { return DurablePlanCurrentStatus.PlanStale; }
-        catch (InvalidDataException) { return DurablePlanCurrentStatus.PlanInputUnavailable; }
+        catch (Exception error) when (error is InvalidDataException or ArgumentException or InvalidOperationException)
+        { return DurablePlanCurrentStatus.PlanInputUnavailable; }
     }
 }

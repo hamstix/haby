@@ -40,7 +40,7 @@ internal static class GenericImportIntake
             result.AddRange(binding.Attach(PostgreSqlProtectedApplicationCredentialIntake.Reference(staged)).Resources.Select(x =>
                 new ResourceAcquisitionRequest(x.Resource, ResourceAcquisitionMode.ImportUseAndRetain, x.Input, x.Credential) { ImportRequestId = request, ManagementCapability = group.Single(member => member.Resource == x.Resource).ManagementCapability }));
         }
-        return new(result);
+        return new(result, requested.WorkloadAdoption);
     }
 
     internal static async Task<bool> ValidateAsync(ManifestCatalogDbContext db, DurableChangeSetRow change, CancellationToken token)

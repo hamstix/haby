@@ -102,6 +102,37 @@ Review focus: identity versus names, portable/installation boundary, codec reten
 closed typed inventory, drift projections, no create/adopt fallback, no new parallel
 planner, and unsupported runtime admission staying closed.
 
+### Preview an adoption Plan
+
+Use the generated operator `CreateChangeSet` API with ExpectedAbsence and the full
+stored Application revision. Put the installation request in
+`acquisitions.workload_adoption`. Select `PreviousSource` or `HabyDelivery`
+explicitly and give every Workload member its Component, Workload, exact Provider
+instance and configuration revision, and the namespace from its selected Placement.
+For Kubernetes, request Adopt for `deployment`, `service`, and `ingress` when
+enabled. Request Create for `service-account` and `headless` when enabled.
+The server derives names from existing naming rules. UID and observed state come
+from the Kubernetes API. Choose supported protected Import and Reference entries
+for Resources in the same request, including explicit #328 capability intent when
+applicable.
+
+CreatePlan returns an adapter-tagged preview showing server-observed object
+identity, preserved Service allocation and routes, the accepted configuration
+source, and the managed change and rollout classification. CheckPlan re-reads
+exact objects and refuses stale identity or supported projection drift. Changes
+to resourceVersion or unrelated metadata alone leave the preview current. The
+current planner requires existing ports, probes, resource quantities and managed
+placement settings to match. It classifies supported image, ServiceAccount,
+bootstrap and Deployment scalar changes separately. Unsupported topology and
+reserved ownership or bootstrap fields refuse. No raw object bodies enter the Plan.
+The PreviousSource preview requires the existing image and does not request Haby
+bootstrap or configuration delivery.
+
+Commit refuses adoption in this slice. No desired deployment, action intent,
+configuration permission, or Kubernetes mutation comes from a preview. The
+optional adoption fields use the existing immutable ChangeSet and Plan document
+storage. No catalog migration or reset is required.
+
 ## C. Durable Workload adoption and dependency creation
 
 Depends on B. Goal: adopt existing objects and create the declared missing

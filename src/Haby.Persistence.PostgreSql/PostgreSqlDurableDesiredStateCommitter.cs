@@ -58,6 +58,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
 
         var identity = await context.DurableChangeSets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == changeId, cancellationToken);
         if (identity is null) return new DurableCommitResult.ChangeSetNotFound();
+        if (identity.AcquisitionIntentJson is { } adopted && ResourceAcquisitionIntentCodec.Decode(adopted).WorkloadAdoption is not null)
+            return new DurableCommitResult.PlanInputUnavailable();
         if (identity.ImportIntentJson is not null || identity.AcquisitionIntentJson is { } acquisitionJson &&
             ResourceAcquisitionIntentCodec.Decode(acquisitionJson).Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain))
             await ImportMutationGate.LockAsync(context, identity.EnvironmentRecordId, identity.ApplicationRecordId, cancellationToken);

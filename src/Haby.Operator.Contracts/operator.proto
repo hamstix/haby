@@ -377,7 +377,30 @@ message ConfirmedResourceManagement {
   string plan_id = 4;
   string technical_actor_id = 5;
 }
-message ResourceAcquisitionSet { repeated ResourceAcquisitionMember resources = 1; }
+enum AdoptionSource {
+  ADOPTION_SOURCE_UNSPECIFIED = 0;
+  ADOPTION_SOURCE_PREVIOUS_SOURCE = 1;
+  ADOPTION_SOURCE_HABY_DELIVERY = 2;
+}
+enum AdoptionAction {
+  ADOPTION_ACTION_UNSPECIFIED = 0;
+  ADOPTION_ACTION_ADOPT = 1;
+  ADOPTION_ACTION_CREATE = 2;
+}
+message AdoptionObjectRequest { string role = 1; AdoptionAction action = 2; }
+message AdoptionWorkloadRequest {
+  string component = 1;
+  string workload = 2;
+  string provider_instance_id = 3;
+  int64 provider_configuration_revision = 4;
+  string scope = 5;
+  repeated AdoptionObjectRequest objects = 6;
+}
+message WorkloadAdoptionRequest { AdoptionSource source = 1; repeated AdoptionWorkloadRequest members = 2; }
+message ResourceAcquisitionSet {
+  repeated ResourceAcquisitionMember resources = 1;
+  WorkloadAdoptionRequest workload_adoption = 2;
+}
 message ChangeSetRequest { string change_set_id = 1; }
 message PlanRequest { string plan_id = 1; }
 message DurableChangeSetSummary {
@@ -428,6 +451,7 @@ message DurablePlanSummary {
   CorrectivePlanReview correction = 23;
   bool requires_separate_workload_advance = 24;
   repeated PlannedResourceManagement resource_management = 25;
+  repeated AcquisitionPayload workload_adoption = 26;
 }
 message ReusedResourceSummary {
   string resource_id = 1;
