@@ -184,6 +184,8 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 {
 
                     token.ThrowIfCancellationRequested();
+                    var request = "adopt-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+                        "v1|" + subject.Component.Value + "|" + subject.Id.Value + "|" + item.Role)));
                     string action;
                     await using (var db = await owner.Contexts.CreateDbContextAsync(token))
                     {
@@ -191,9 +193,23 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                         var handler = await owner.Actions.AdoptionSubmissionActionAsync(db, source, subject, adoption.Source, item.Role, token);
                         if (handler.EstablishesIdentity) continue; // Existing identity/publication path owns this action.
                         action = handler.Contract.Action;
+                        var priorKey = Key("effect-" + request);
+                        var existing = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
+                            x.Generation == source.Generation && x.RequestId == request, token);
+                        if (existing is not null)
+                        {
+                            if (existing.SubjectKind != "Workload" || existing.Component != subject.Component.Value ||
+                                existing.LocalId != subject.Id.Value || existing.ActionContract != action || existing.OperationId != priorKey.OperationId.Value)
+                                throw new InvalidDataException("Conflicting immutable adoption request.");
+                            var operation = await db.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId &&
+                                x.Generation == source.Generation && x.OperationId == existing.OperationId, token);
+                            if (operation.State == nameof(DurableOperationState.Succeeded))
+                            {
+                                await owner.Actions.RequireConfirmedSubmissionAsync(db, priorKey, token);
+                                continue;
+                            }
+                        }
                     }
-                    var request = "adopt-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
-                        "v1|" + subject.Component.Value + "|" + subject.Id.Value + "|" + item.Role)));
                     var key = await owner.Actions.AcceptCoreAsync(accepted, subject, action, request, actor, token);
                     var result = await owner.Actions.ExecuteCoreAsync(key, false, token, actor);
                     if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject) + "/" + item.Role, true);
