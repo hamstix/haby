@@ -1231,13 +1231,14 @@ if($IsLinux){
         $binding=Join-Path $fixture ('tests/fixtures/runtime-consumer-images/'+$inputModel.key+'.json')
         New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($binding))|Out-Null
         [ordered]@{format=1;package=$HabyConsumerPackage;inputKey=$inputModel.key;digest=('sha256:'+('a'*64));builtSource=('b'*40);publisherSource=('c'*40);publisherRunId=1;proofArtifactSha256=('d'*64)}|ConvertTo-Json|Set-Content -LiteralPath $binding -Encoding utf8
-        foreach($operation in @('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){
-            $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false}
+        foreach($operation in @('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){
+            $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;HarnessStarted=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
                 if($file -ceq 'chmod'){$state.Private=$arguments[1];return $result}
                 if($file -ceq 'dotnet'){
                     $result.Output='synthetic-sdk/harness'
+                    if($arguments[0] -cin @('run','publish')){$state.HarnessStarted=$true}
                     if($arguments[0] -ceq 'run' -and ('--mixed-adoption-direct' -cin $arguments -or '--mixed-adoption-previous' -cin $arguments)){
                         if($seconds -ne 240){throw 'Migration child bound changed'}
                         $result.Output=if('--mixed-adoption-direct' -cin $arguments){
@@ -1283,7 +1284,12 @@ if($IsLinux){
                     '--version' {$result.Output='synthetic-runtime'}
                     'run' {$state.Name=$arguments[[Array]::IndexOf($arguments,'--name')+1]}
                     'exec' {if('nodes' -cin $arguments){$result.Output='{"items":[{"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}'}elseif('--request-timeout=3s' -cin $arguments){$result.Output='ok'}else{throw 'Forbidden consumer archive/import call'}}
-                    'cp' {[IO.File]::WriteAllText($arguments[-1],'protected-key-sentinel')}
+                    'cp' {
+                        [IO.File]::WriteAllText($arguments[-1],'protected-key-sentinel')
+                        if($operation -ceq 'migration-prerequisite-failure' -and (Split-Path $arguments[-1] -Leaf) -ceq 'ca.crt'){
+                            $result.ExitCode=17
+                        }
+                    }
                     'inspect' {
                         $networkRead=!$state.NetworkInspected;$state.NetworkInspected=$true
                         if($networkRead -and $operation -ceq 'inspect-bridge-gateway'){$result.ExitCode=17;break}
@@ -1300,9 +1306,14 @@ if($IsLinux){
                 return $result
             }.GetNewClosure()
             $evidence=Join-Path $fixture ($operation+'.txt');$caught=$false
-            $migration=if($operation -cin @('migration-direct','migration-observed','migration-observation-refused')){@{AdoptionMigration='direct'}}elseif($operation -cin @('migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){@{AdoptionMigration='previous'}}else{@{}}
+            $migration=if($operation -cin @('migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure')){@{AdoptionMigration='direct'}}elseif($operation -cin @('migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){@{AdoptionMigration='previous'}}else{@{}}
             try{& (Join-Path $fixture 'scripts/run-kubernetes-qualification.ps1') -Runtime docker -ConfiguredDeployment -CommandRunner $runner -EvidencePath $evidence @migration|Out-Null}catch{$caught=$true}
             $lines=@(Get-Content -LiteralPath $evidence)
+            if($operation -ceq 'migration-prerequisite-failure' -and (!$caught -or $state.HarnessStarted -or
+                'Stage: harness-start' -cin $lines -or 'Harness: PASS' -cin $lines -or
+                'Copy failure: operation=copy-server-ca' -cnotin $lines -or 'Copy native exit: 17' -cnotin $lines)){
+                throw 'Standalone migration ran downstream after a failed prerequisite'
+            }
             if($caught -ne ($operation -cnotin @('none','migration-direct','migration-observed','migration-previous')) -or !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private) -or $lines -match 'protected-.*-sentinel'){throw 'Configured bridge or cleanup control failed'}
             if($operation -cin @('inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address') -and
                 ('Stage: harness-start' -cin $lines -or ('Copy failure: operation='+$operation) -cnotin $lines)){throw 'Configured primary failure lost'}
