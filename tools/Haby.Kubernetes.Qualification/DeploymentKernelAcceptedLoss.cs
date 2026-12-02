@@ -7,6 +7,7 @@ internal sealed class DeploymentKernelAcceptedLoss(bool patch = false) : Delegat
     internal int AcceptedResponses { get; private set; }
     internal int RejectedResponses { get; private set; }
     internal string? AcceptedUid { get; private set; }
+    internal DeploymentKernelK28Diagnostics.RejectedPatchStatus LastRejectedPatchStatus { get; private set; }
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         if (request.Method != (patch ? HttpMethod.Patch : HttpMethod.Post)) return await base.SendAsync(request, token);
@@ -15,7 +16,11 @@ internal sealed class DeploymentKernelAcceptedLoss(bool patch = false) : Delegat
         if (response.StatusCode != (patch ? HttpStatusCode.OK : HttpStatusCode.Created))
         {
             if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or
-                HttpStatusCode.NotFound or HttpStatusCode.Conflict or HttpStatusCode.UnprocessableEntity) RejectedResponses++;
+                HttpStatusCode.NotFound or HttpStatusCode.Conflict or HttpStatusCode.UnprocessableEntity)
+            {
+                RejectedResponses++;
+                if (patch) LastRejectedPatchStatus = (DeploymentKernelK28Diagnostics.RejectedPatchStatus)(int)response.StatusCode;
+            }
             return response;
         }
         AcceptedResponses++;

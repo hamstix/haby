@@ -2,6 +2,8 @@ using Haby.Application;
 using Haby.Domain;
 using Haby.Kubernetes;
 using Haby.Persistence.PostgreSql;
+using k8s;
+using k8s.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -10,14 +12,18 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class DurableDeploymentPlanningTests
 {
-    private sealed class ConfiguredSubmissionFixture : IInternalActionHandler, IInternalReadinessHandler
+    private sealed class ConfiguredSubmissionFixture : IInternalActionHandler, IInternalReadinessHandler, IInternalRecipientObserver,
+        IInternalWorkloadUpdatePlanner, IInternalWorkloadCorrectionPlanner
     {
         private readonly InternalDeploymentAction adapter = new(null!);
         internal int Writes, Reads;
         internal bool LoseResponse;
         internal bool Pending;
+        internal bool ProgressDeadlineExceeded;
         internal bool DistinctOwnedUids;
         internal int ReadinessReads;
+        internal bool OldRecipients { get; set; }
+        internal int RecipientReads;
         internal Func<CancellationToken, Task>? BeforeRead;
         public int ObservationSeconds(string intent, string receipt) => adapter.ObservationSeconds(intent, receipt);
         public bool ValidateObservation(string intent, string receipt, RolloutObservation observation) => adapter.ValidateObservation(intent, receipt, observation);
@@ -31,6 +37,9 @@ public sealed partial class DurableDeploymentPlanningTests
             var count = Pending ? 0 : intent.Target.Replicas;
             obj["status"] = new System.Text.Json.Nodes.JsonObject { ["observedGeneration"] = saved.KubernetesGeneration,
                 ["replicas"] = count, ["updatedReplicas"] = count, ["readyReplicas"] = count, ["availableReplicas"] = count };
+            if (ProgressDeadlineExceeded)
+                obj["status"]!["conditions"] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject
+                { ["type"] = "Progressing", ["status"] = "False", ["reason"] = "ProgressDeadlineExceeded" });
             return DeploymentReadiness.Evaluate(obj, intent, saved);
         }
         public InternalActionContract Contract => adapter.Contract;
@@ -42,6 +51,38 @@ public sealed partial class DurableDeploymentPlanningTests
         public bool Validate(InternalActionContext context, string payload) => adapter.Validate(context, payload);
         public bool ValidateReceipt(InternalActionContext context, string payload, string receipt, bool observation) => adapter.ValidateReceipt(context, payload, receipt, observation);
         public InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt) => adapter.ObjectConfirmation(context, payload, receipt);
+        public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string version, string intent, string receipt) =>
+            adapter.CaptureUpdate(previous, target, version, intent, receipt);
+        public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) => adapter.CaptureConfirmedObject(previous, intent, receipt);
+        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string version, ProviderInput.Workload subject) =>
+            adapter.CaptureCorrection(previous, previousVersion, target, version, subject);
+        public int MaximumObservationCalls => 5;
+        public ValueTask<RecipientObservation> ObserveRecipientsAsync(InternalActionContext context, string intent, string receipt, RecipientObservationOptions options, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested(); RecipientReads++;
+            var accepted = DeploymentIntents.Decode(intent); var confirmed = DeploymentIntents.DecodeReceipt(receipt);
+            var body = DeploymentObjects.Read(DeploymentObjects.Create(accepted));
+            var target = KubernetesJson.Deserialize<V1PodTemplateSpec>(body["spec"]!["template"]!.ToJsonString());
+            var sets = new V1ReplicaSetList { Metadata = new() { ResourceVersion = "create-sets" }, Items = [] };
+            var pods = new V1PodList { Metadata = new() { ResourceVersion = "create-pods" }, Items = [] };
+            void Add(string name, V1PodTemplateSpec template)
+            {
+                sets.Items.Add(new() { Metadata = new() { Name = name, Uid = name, NamespaceProperty = accepted.Namespace,
+                    OwnerReferences = [new() { ApiVersion = "apps/v1", Kind = "Deployment", Name = confirmed.Name, Uid = confirmed.Uid, Controller = true }] },
+                    Spec = new() { Template = template } });
+                pods.Items.Add(new() { Metadata = new() { Name = name + "-pod", Uid = name + "-pod", NamespaceProperty = accepted.Namespace,
+                    OwnerReferences = [new() { ApiVersion = "apps/v1", Kind = "ReplicaSet", Name = name, Uid = name, Controller = true }] }, Spec = template.Spec });
+            }
+            Add("create-target", target);
+            if (OldRecipients)
+            {
+                var old = KubernetesJson.Deserialize<V1PodTemplateSpec>(KubernetesJson.Serialize(target));
+                old.Spec.Containers.Single(x => x.Name == accepted.Target.Container).Image = "registry.example/app:old-recipient";
+                Add("create-old", old);
+            }
+            return ValueTask.FromResult(DeploymentRecipients.Evaluate(accepted, confirmed, sets, pods, options));
+        }
+        public bool ValidateRecipients(string intent, string receipt, RecipientObservation observation) => adapter.ValidateRecipients(intent, receipt, observation);
         private InternalActionResult Confirm(string payload, bool observation)
         {
             var i = DeploymentIntents.Decode(payload);
@@ -118,6 +159,10 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(initial ? null : (long?)1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
     }
 
+    [Fact]
+    public Task Required_authority_after_result_fixture_reaches_original_assertions_without_reentrant_gate() =>
+        Required_authority_blocks_new_submission_but_cannot_erase_an_already_dispatched_receipt("after-result");
+
     [Theory]
     [InlineData("missing")]
     [InlineData("before-intent")]
@@ -139,19 +184,56 @@ public sealed partial class DurableDeploymentPlanningTests
         if (boundary != "missing") await new InternalRuntimePublicationPreparation(publication).PrepareAsync(scenario.Commit, "tester", default);
         var requiredIndex = boundary.EndsWith("-first", StringComparison.Ordinal) ? 0 : 1;
         var bindingRevoke = boundary.EndsWith("-binding", StringComparison.Ordinal);
-        async Task RevokeRequired()
+        using var caseDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        async Task<T> RunFixtureAsync<T>(Func<CancellationToken, ValueTask<T>> operation, TimeSpan bound)
         {
-            var current = (await publication.ReadAsync(requests[requiredIndex].Key, default))!;
-            if (bindingRevoke)
-                await publication.ApplyAsync(requests[requiredIndex] with { Key = "binding-revoke", Operation = RuntimePublicationOperation.RevokeBinding,
-                    Revision = null, ExpectedToken = current.CurrentBinding.Token, Origin = null }, default);
-            else await publication.ApplyAsync(Revoke(requests[requiredIndex], current.CurrentPermission!.Token), default);
+            using var operationDeadline = CancellationTokenSource.CreateLinkedTokenSource(caseDeadline.Token);
+            var pending = operation(operationDeadline.Token).AsTask();
+            try { return await pending.WaitAsync(bound); }
+            catch (TimeoutException)
+            {
+                operationDeadline.Cancel();
+                caseDeadline.Cancel();
+                try { await pending.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (TimeoutException) { throw new TimeoutException("Fixture operation did not drain after cancellation; cleanup is unconfirmed."); }
+                catch { /* The canceled operation has drained; retain the primary timeout. */ }
+                throw;
+            }
+        }
+        async Task RevokeRequired(bool ownsDeploymentGate = false)
+        {
+            var current = (await publication.ReadAsync(requests[requiredIndex].Key, caseDeadline.Token))!;
+            var request = bindingRevoke
+                ? requests[requiredIndex] with { Key = "binding-revoke", Operation = RuntimePublicationOperation.RevokeBinding,
+                    Revision = null, ExpectedToken = current.CurrentBinding.Token, Origin = null }
+                : Revoke(requests[requiredIndex], current.CurrentPermission!.Token);
+            // Fault hooks execute inside the existing deployment gate. Only that fixture
+            // seam calls the owner-held core; ordinary calls retain public serialization.
+            if (ownsDeploymentGate) await publication.ApplyCoreAsync(request, caseDeadline.Token);
+            else await publication.ApplyAsync(request, caseDeadline.Token);
+        }
+        if (boundary == "after-result")
+        {
+            var gate = services.GetRequiredService<DurableOperationSerialization>();
+            var entered = false;
+            await RunFixtureAsync(outerToken => gate.RunDeploymentAsync(scenario.Commit.DeploymentId, async () =>
+            {
+                using var canceledWaiter = CancellationTokenSource.CreateLinkedTokenSource(outerToken);
+                var oldFixture = gate.RunDeploymentAsync(scenario.Commit.DeploymentId,
+                    () => { entered = true; return ValueTask.FromResult(true); }, canceledWaiter.Token).AsTask();
+                Assert.False(oldFixture.IsCompleted);
+                Assert.False(entered);
+                canceledWaiter.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => oldFixture).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(entered);
+                return true;
+            }, outerToken), TimeSpan.FromSeconds(10));
         }
         if (boundary.StartsWith("before-intent", StringComparison.Ordinal)) await RevokeRequired();
         var actions = ConfiguredActions(services, deployment, identity, point =>
         {
             if (point == (boundary == "after-marker" ? InternalActionFault.AfterMarkerCommit : InternalActionFault.AfterExternalResult) &&
-                boundary is "after-marker" or "after-result") RevokeRequired().GetAwaiter().GetResult();
+                boundary is "after-marker" or "after-result") RevokeRequired(ownsDeploymentGate: true).GetAwaiter().GetResult();
         });
         if (boundary == "missing" || boundary.StartsWith("before-intent", StringComparison.Ordinal))
             await Assert.ThrowsAsync<InvalidDataException>(async () => await actions.AcceptAsync(scenario.Commit, RuntimeSubject, deployment.Contract.Action, "configured", default));
@@ -166,8 +248,8 @@ public sealed partial class DurableDeploymentPlanningTests
             }
             else
             {
-                Assert.Equal(InternalActionOutcome.Confirmed, (await actions.ExecuteAsync(key, default)).Outcome);
-                Assert.Equal(InternalActionOutcome.Confirmed, (await ConfiguredActions(services, deployment, identity).ExecuteAsync(key, default)).Outcome);
+                Assert.Equal(InternalActionOutcome.Confirmed, (await RunFixtureAsync(token => actions.ExecuteAsync(key, token), TimeSpan.FromSeconds(35))).Outcome);
+                Assert.Equal(InternalActionOutcome.Confirmed, (await RunFixtureAsync(token => ConfiguredActions(services, deployment, identity).ExecuteAsync(key, token), TimeSpan.FromSeconds(35))).Outcome);
                 Assert.Equal(1, deployment.Writes);
             }
         }

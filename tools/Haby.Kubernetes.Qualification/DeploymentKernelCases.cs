@@ -35,6 +35,17 @@ internal static class DeploymentKernelCases
                     Resources: new(new("0.250", "134217728"), new("1", "1Gi"))), null, null);
             async Task<V1Deployment> Read(DeploymentIntent i) => await admin.AppsV1.ReadNamespacedDeploymentAsync(i.Name, name, cancellationToken: token);
             async Task Mutate(DeploymentIntent i, string patch) => await admin.AppsV1.PatchNamespacedDeploymentAsync(new V1Patch(patch, V1Patch.PatchType.JsonPatch), i.Name, name, cancellationToken: token);
+            async Task RequireQuiet(DeploymentIntent intent)
+            {
+                string? previousVersion = null; var stableReads = 0;
+                for (var n = 0; n < 50 && stableReads < 3; n++)
+                {
+                    var version = (await Read(intent)).Metadata.ResourceVersion;
+                    stableReads = version == previousVersion ? stableReads + 1 : 0;
+                    previousVersion = version; await Task.Delay(100, token);
+                }
+                if (stableReads < 3) throw new InvalidOperationException("Fixture object did not become quiet.");
+            }
             var i = Intent("target");
             i = i with { Target = i.Target with
             {
@@ -92,14 +103,7 @@ internal static class DeploymentKernelCases
             // Arrange a quiet API object before the positive field-ownership case. This is
             // fixture administration, not Workload pause support, Pod readiness or write retry.
             await Mutate(i, """[{"op":"add","path":"/spec/template/spec/containers/1/ports/0","value":{"name":"foreign","containerPort":9000,"protocol":"TCP"}}]""");
-            string? previousVersion = null; var stableReads = 0;
-            for (var n = 0; n < 50 && stableReads < 3; n++)
-            {
-                var version = (await Read(i)).Metadata.ResourceVersion;
-                stableReads = version == previousVersion ? stableReads + 1 : 0;
-                previousVersion = version; await Task.Delay(100, token);
-            }
-            if (stableReads < 3) throw new InvalidOperationException("Fixture object did not become quiet.");
+            await RequireQuiet(i);
             var update = i with
             {
                 ExpectedUid = created.Receipt!.Uid,
@@ -123,7 +127,14 @@ internal static class DeploymentKernelCases
                 patchedMain.Ports.Single(p => p.Name == "web").ContainerPort == 8081 && patchedMain.Ports.All(p => p.Name != "dns") &&
                 patchedMain.StartupProbe.HttpGet is null && patchedMain.StartupProbe.TcpSocket.Port.Value == "web" &&
                 patchedMain.LivenessProbe is null, "K27-owned-probe-action-port-change-removal-preserves-foreign");
-            var lostPatch = update with { LastConfirmed = update.Target, Operation = Guid.NewGuid() };
+            // Start the dedicated object paused so the recovery fixture cannot inherit K04's in-flight rollout.
+            var patchFixture = DeploymentKernelK28Fixture.Create(update);
+            var fixtureBody = DeploymentObjects.Create(patchFixture);
+            fixtureBody.Spec.Paused = true;
+            var fixtureCreated = await admin.AppsV1.CreateNamespacedDeploymentAsync(fixtureBody, name, cancellationToken: token);
+            await RequireQuiet(patchFixture);
+            var fixtureUid = fixtureCreated.Metadata.Uid;
+            var lostPatch = Decode(Encode(DeploymentKernelK28Fixture.Patch(patchFixture, fixtureUid)));
             using (var patchLoss = new DeploymentKernelAcceptedLoss(patch: true))
             {
                 var lost = await Kernel(null, patchLoss).ExecuteAsync(lostPatch, token);
@@ -131,11 +142,12 @@ internal static class DeploymentKernelCases
                 var recovered = await Kernel(null, counter).ObserveAsync(Decode(Encode(lostPatch)), token);
                 Console.WriteLine(DeploymentKernelK28Diagnostics.Format(lost.Outcome, lost.Code, recovered.Outcome, recovered.Code,
                     patchLoss.Dispatches, patchLoss.AcceptedResponses, patchLoss.RejectedResponses, lost.WriteDispatches, recovered.WriteDispatches,
-                    counter.Writes, patchLoss.AcceptedUid == created.Receipt.Uid, recovered.Receipt?.Uid == created.Receipt.Uid));
+                    counter.Writes, patchLoss.AcceptedUid == fixtureUid, recovered.Receipt?.Uid == fixtureUid,
+                    patchLoss.LastRejectedPatchStatus));
                 Check(lost is { Outcome: KernelOutcome.Uncertain, WriteDispatches: >= 1 and <= 3 } && patchLoss.Dispatches == lost.WriteDispatches &&
-                    patchLoss.AcceptedUid == created.Receipt.Uid &&
+                    patchLoss.AcceptedResponses == 1 && patchLoss.AcceptedUid == fixtureUid &&
                     recovered is { Outcome: KernelOutcome.Confirmed, WriteDispatches: 0 } && counter.Writes == 0 &&
-                    recovered.Receipt!.Uid == created.Receipt.Uid, "K28-uncertain-patch-observes-exact-probes-without-second-write");
+                    recovered.Receipt!.Uid == fixtureUid, "K28-uncertain-patch-observes-exact-probes-without-second-write");
             }
             var next = update with { LastConfirmed = update.Target, Operation = Guid.NewGuid(), TargetGeneration = 3, Target = update.Target with { Replicas = 3 } };
             await Mutate(i, """[{"op":"add","path":"/spec/replicas","value":9}]""");

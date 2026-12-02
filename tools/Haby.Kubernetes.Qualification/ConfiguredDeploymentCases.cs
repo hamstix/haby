@@ -134,7 +134,11 @@ internal static class ConfiguredDeploymentCases
             var identity = new InternalRuntimeIdentityAction(secrets, (connection, ct) => KubernetesClientFactory.CreateFixture(connection, secrets, [], ct));
             var deployment = new InternalDeploymentAction(secrets, connection => new DeploymentKernel(connection.Binding,
                 ct => KubernetesClientFactory.CreateFixture(connection, secrets, [new CountCreates(() => Interlocked.Increment(ref deploymentWrites))], ct)));
-            InternalDurableActions CreateActions() => new(contexts, [identity, deployment], services.GetServices<IProviderConfigurationCodec>(), services.GetServices<IExternalOperationOutputContract>(),
+            var correctiveObservation = new ConfiguredCorrectiveAdapterObservation();
+            var correctiveUpdate = new ConfiguredCorrectiveReadinessHandler(new InternalDeploymentAction(secrets,
+                connection => new DeploymentKernel(connection.Binding,
+                    ct => KubernetesClientFactory.CreateFixture(connection, secrets, [], ct)), update: true), correctiveObservation);
+            InternalDurableActions CreateActions() => new(contexts, [identity, deployment, correctiveUpdate], services.GetServices<IProviderConfigurationCodec>(), services.GetServices<IExternalOperationOutputContract>(),
                 services.GetRequiredService<DurableActionAdmission>(), services.GetRequiredService<DurableOperationSerialization>(), observationClock,
                 fault: point =>
                 {
@@ -192,7 +196,7 @@ internal static class ConfiguredDeploymentCases
                 await host.StopAsync(lifetime.Token);
             }
             V1Pod? currentPod = null;
-            RolloutResult? rolloutReady = null;
+            ConfiguredWaitProof? nativeReady = null;
             DurableChangeSetCommit updateBaseline = null!;
             System.Text.Json.Nodes.JsonNode updateEnvelope = null!;
             async Task<V1Pod> Startup(string marker, string? excludedUid = null)
@@ -312,7 +316,7 @@ internal static class ConfiguredDeploymentCases
                     DeploymentResources.Equivalent("128Mi", podResources.Requests["memory"].ToString()) &&
                     DeploymentResources.Equivalent("1", podResources.Limits["cpu"].ToString()) &&
                     DeploymentResources.Equivalent("512Mi", podResources.Limits["memory"].ToString()), "C12-Pod-defaulted-resource-requests");
-                rolloutReady = await actions.ObserveRolloutAsync(scenario.Commit, "rollout-ready", new(RequestMilliseconds: 30000), token);
+                var rolloutReady = await actions.ObserveRolloutAsync(scenario.Commit, "rollout-ready", new(RequestMilliseconds: 30000), token);
                 Check(rolloutReady.Ready && rolloutReady.Submitted is not null && rolloutReady.SavedReady is not null &&
                     intent.Target.MinReadySeconds == 1 && saved.Metadata.Uid == DeploymentIntents.DecodeReceipt((await actions.HistoryAsync(key, token))!.Output!.Payload).Uid,
                     "R01-controller-produced-available-minReadySeconds-exact-UID");
@@ -328,25 +332,24 @@ internal static class ConfiguredDeploymentCases
                 using var renewed = JsonDocument.Parse(await ConfiguredNativeCli.Run(lifetime, directory, binary, localOperator.AbsoluteUri,
                     ["deployment", "generation", "resume", scenario.Commit.DeploymentId.ToString(), scenario.Commit.Generation.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
                         "--member", rolloutReady.Members[0].Subject + "=" + rolloutReady.Members[0].Attempt!.Value.ToString("D")], credential: issuedCredential));
-                var renewal = renewed.RootElement.GetProperty("data"u8);
-                Check(renewed.RootElement.GetProperty("outcome"u8).GetString() == "resumed" && !renewal.GetProperty("currentReady"u8).GetBoolean() &&
-                    renewal.GetProperty("members"u8)[0].GetProperty("outcome"u8).GetString() == "NotObserved" && deploymentWrites == 1,
-                    "R06-native-public-expired-resume-observation-only");
-                rolloutReady = await actions.ObserveRolloutAsync(scenario.Commit, "rollout-renewed-public", new(RequestMilliseconds: 30000), token);
+                var renewal = ConfiguredWaitProof.ReadRenewal(renewed.RootElement, rolloutReady.Members.Single());
+                Check(deploymentWrites == 1, "R06-native-public-expired-resume-observation-only");
                 using var waited = JsonDocument.Parse(await ConfiguredNativeCli.Run(lifetime, directory, binary, localOperator.AbsoluteUri,
                     ["deployment", "generation", "wait", request.DeploymentId, request.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture)], credential: issuedCredential));
-                Check(waited.RootElement.GetProperty("data"u8).GetProperty("currentReady"u8).GetBoolean() &&
-                    waited.RootElement.GetProperty("data"u8).GetProperty("currentApplied"u8).GetBoolean() &&
-                    waited.RootElement.GetProperty("data"u8).GetProperty("retirementId"u8).GetString() is not null && deploymentWrites == 1,
-                    "R05-native-public-wait-whole-set-zero-writes");
+                nativeReady = ConfiguredWaitProof.ReadWait(waited.RootElement, Guid.Parse(request.DeploymentId), request.Generation, renewal);
+                Check(deploymentWrites == 1, "R05-native-public-wait-whole-set-zero-writes");
                 await using (var completed = await contexts.CreateDbContextAsync(token))
                 {
-                    var source = await completed.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == Guid.Parse(request.DeploymentId), token);
+                    var source = await completed.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == nativeReady.Deployment, token);
                     var proof = await InitialRetirementCompletion.RequireProofAsync(completed, source, token);
                     Check((await completed.ApplicationDeployments.AsNoTracking().SingleAsync(token)).AppliedGeneration == source.Generation &&
-                        proof.FreshReady.Members.Length == 1 && proof.Publications.Length == 2, "A01-native-wait-exact-retirement-proof-and-Applied");
+                        proof.Deployment == nativeReady.Deployment && proof.Generation == nativeReady.Generation &&
+                        proof.Id == nativeReady.Retirement && proof.Submitted == nativeReady.Submitted && proof.SavedReady == nativeReady.SavedReady &&
+                        proof.FreshReady.Members is [{ } member] && member.Origin.Subject == nativeReady.ReadyMember.Subject &&
+                        member.Attempt == nativeReady.ReadyMember.Attempt && proof.Publications.Length == 2,
+                        "A01-native-wait-exact-retirement-proof-and-Applied");
                 }
-                var disabledEnvelope = configuredEnvelope.DeepClone();
+                var disabledEnvelope = ConfiguredSurgeFixture.CopyForOverlappingRollout(configuredEnvelope);
                 var disabledProperties = disabledEnvelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
                 disabledProperties["ports"] = new System.Text.Json.Nodes.JsonObject();
                 disabledProperties["probes"] = new System.Text.Json.Nodes.JsonObject();
@@ -396,6 +399,7 @@ internal static class ConfiguredDeploymentCases
                         x.GetProperty("originalRequestReady"u8).GetBoolean() && x.GetProperty("originalRequestApplied"u8).GetBoolean() &&
                         !x.GetProperty("currentReady"u8).GetBoolean() && !x.GetProperty("currentApplied"u8).GetBoolean()), "B04-native-batch-replay-history-is-not-fresh-ready");
             });
+            lifetime.Mark(ConfiguredLifecycle.Handoff.InitialBatch);
             requests.Clear(); var beforeRestart = reviews;
             await WithHost(async () =>
             {
@@ -409,10 +413,12 @@ internal static class ConfiguredDeploymentCases
                         "A02-runtime-retrieval-after-Applied-and-Host-restart");
                 actions = CreateActions();
                 var observed = await actions.ObserveRolloutAsync(scenario.Commit, "rollout-restarted", new(RequestMilliseconds: 30000), token);
-                Check(observed.Ready && observed.SavedReady == rolloutReady!.SavedReady && observed.Members[0].Attempt == rolloutReady.Members[0].Attempt &&
-                    observed.Members[0].Deadline == rolloutReady.Members[0].Deadline && deploymentWrites == expectedDeploymentWrites,
+                Check(observed.Ready && observed.SavedReady == nativeReady!.SavedReady && observed.Members is [{ } member] &&
+                    member.Subject == nativeReady.ReadyMember.Subject && member.Attempt == nativeReady.ReadyMember.Attempt &&
+                    member.Deadline == nativeReady.ReadyMember.Deadline && deploymentWrites == expectedDeploymentWrites,
                     "R02-reconstructed-observer-original-attempt-deadline-zero-writes");
             });
+            lifetime.Mark(ConfiguredLifecycle.Handoff.Restart);
             requests.Clear(); Interlocked.Exchange(ref revokeNextRead, 1);
             await WithHost(async () =>
             {
@@ -427,7 +433,7 @@ internal static class ConfiguredDeploymentCases
                     if (!pending.Ready) break;
                     await Task.Delay(200, token);
                 }
-                Check(pending is { Ready: false } && pending.SavedReady == rolloutReady!.SavedReady &&
+                Check(pending is { Ready: false } && pending.SavedReady == nativeReady!.SavedReady &&
                     pending.Members[0].Observation.Outcome == RolloutOutcome.Pending, "R03-startup-refusal-is-current-incomplete-despite-historical-Ready");
             });
             await AdmissionRefuses("revoked-publication");
@@ -437,6 +443,7 @@ internal static class ConfiguredDeploymentCases
                 await verify.RuntimeIdentityBindings.CountAsync(token) == expectedDeploymentWrites && !await verify.ConfigurationAccess.AnyAsync(token), "C11-Applied-preserves-publications-and-stable-identities");
             Check(await verify.GenerationStageCheckpoints.CountAsync(x => x.Stage == "RetirementCompleted", token) == expectedDeploymentWrites,
                 "A03-revocation-keeps-historical-completion-without-regrant");
+            lifetime.Mark(ConfiguredLifecycle.Handoff.Revocation);
             // A separate accepted configured Application has a listening healthy process but an
             // intentionally failing readiness endpoint. No desired-state UPDATE or probe repair.
             await WithHost(async () =>
@@ -489,6 +496,18 @@ internal static class ConfiguredDeploymentCases
                     deploymentWrites == 3, "R07-failing-configured-readiness-probe-blocks-fresh-Ready-Applied");
                 confirmedDrain.Add(blockedReceipt ?? throw new InvalidOperationException("Confirmed fixture Deployment receipt required."));
             });
+            lifetime.Mark(ConfiguredLifecycle.Handoff.Blocked);
+            await WithHost(async () =>
+            {
+                using var channel = GrpcChannel.ForAddress(LocalOperatorEndpoint(activeHost!.Urls.Single()), new GrpcChannelOptions
+                { HttpHandler = new HttpClientHandler { ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator } });
+                var client = OperatorTestCredentials.Client(channel, OperatorTestCredentials.Credential(activeHost.Urls.Single()));
+                string environment;
+                await using (var read = await contexts.CreateDbContextAsync(token))
+                    environment = (await read.Environments.AsNoTracking().SingleAsync(token)).EnvironmentId;
+                confirmedDrain.Add(await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime));
+            });
+            lifetime.Mark(ConfiguredLifecycle.Handoff.Corrective);
             await WithHost(() => ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
                 identity, deployment, configurationPreparation, requests, async ct =>
                 {
@@ -508,13 +527,16 @@ internal static class ConfiguredDeploymentCases
             var cleanup = new List<Exception>();
             if (ownedNamespace is not null)
             {
+                var cleanupStage = "NamespaceOwnership";
                 try
                 {
                     Console.WriteLine("Q243 configured cleanup-namespace start");
                     using var budget = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
                     if (drainOwnershipRefused) throw new InvalidOperationException("Namespace deletion refused after drain ownership conflict.");
                     if (drainReceipts is not null) _ = await ConfiguredFixtureDrain.VerifyOwnedAsync(admin, ownedNamespace, drainReceipts, budget.Token);
+                    cleanupStage = "NamespaceDelete";
                     await admin.CoreV1.DeleteNamespaceAsync(ns, new V1DeleteOptions { Preconditions = new() { Uid = ownedNamespace.Metadata.Uid } }, cancellationToken: budget.Token);
+                    cleanupStage = "NamespaceAbsence";
                     while (true)
                     {
                         try { await admin.CoreV1.ReadNamespaceAsync(ns, cancellationToken: budget.Token); }
@@ -525,7 +547,7 @@ internal static class ConfiguredDeploymentCases
                     Console.WriteLine("PASS configured-owned-namespace-absent");
                     budget.Complete();
                 }
-                catch (Exception error) { Console.WriteLine("Q243 configured cleanup-namespace failed"); Console.WriteLine(ConfiguredRetirementDiagnostics.Failure("NamespaceCleanup", error)); cleanup.Add(error); }
+                catch (Exception error) { Console.WriteLine("Q243 configured cleanup-namespace failed"); Console.WriteLine(ConfiguredRetirementDiagnostics.Failure(cleanupStage, error)); cleanup.Add(error); }
             }
             Console.WriteLine("Q243 configured cleanup-catalog start");
             try { await ((Xunit.IAsyncLifetime)postgres).DisposeAsync(); Console.WriteLine("Q243 configured cleanup-catalog completed"); Console.WriteLine("PASS configured-owned-catalog-cleanup"); }

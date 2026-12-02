@@ -28,10 +28,12 @@ internal static class ConfiguredDeploymentUpdateCases
         var secrets = services.GetRequiredService<ISecretStore>();
         var deploymentId = Guid.Parse(baseline.DeploymentId.ToString());
         DeploymentReceipt previous;
+        DeploymentIntent baselineIntent;
         Guid binding;
         await using (var db = await contexts.CreateDbContextAsync(token))
         {
             var action = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == deploymentId && x.Generation == baseline.Generation.Value && x.ActionContract == InternalDeploymentAction.Create, token);
+            baselineIntent = DeploymentIntents.Decode(action.Payload);
             previous = DeploymentIntents.DecodeReceipt((await db.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == deploymentId && x.Generation == baseline.Generation.Value && x.OperationId == action.OperationId, token)).Payload);
             binding = (await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.ManagedWorkloadId == action.ManagedIdentity, token)).Id;
         }
@@ -73,23 +75,17 @@ internal static class ConfiguredDeploymentUpdateCases
             var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, revision,
                 new DeploymentPrecondition.ExpectedGeneration(baseline.Generation), "qualification", token)).ChangeSet!;
             Console.WriteLine("Q243 configured update-plan completed");
-            Check((await planner.CreateOperatorPlanAsync(change.Id, "qualification", token, handlers)).Status == DurablePlanStatus.UnsupportedShape,
-                "U01-public-update-remains-closed");
-            var plan = (await planner.CreateInternalPlanAsync(change.Id, "qualification", token, handlers)).Plan!;
+            var planned = await planner.CreateOperatorPlanAsync(change.Id, "qualification", token, handlers);
+            Check(planned.Status == DurablePlanStatus.Planned && planned.Plan is not null &&
+                await planner.CheckOperatorPlanAsync(planned.Plan.Id, handlers, token) == DurablePlanCurrentStatus.Current,
+                "U01-public-image-update-plan-and-current-check");
+            var plan = planned.Plan!;
             var accepted = (await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
-                .CommitInternalAsync(change.Id, plan.Id, "qualification", token, handlers) as DurableCommitResult.Committed)?.Commit
-                ?? throw new InvalidOperationException("Internal update acceptance refused.");
-            // Simulate permitted foreign fields after the accepted baseline. The sidecar
-            // uses the original reference; the target Pod must resolve the :443 reference.
-            var foreignPatch = new JsonArray(
-                new JsonObject { ["op"] = "add", ["path"] = "/metadata/annotations/qualification.example~1foreign", ["value"] = "retained" },
-                new JsonObject
-                {
-                    ["op"] = "add",
-                    ["path"] = "/spec/template/spec/containers/0",
-                    ["value"] = new JsonObject
-                    { ["name"] = "foreign", ["image"] = image, ["command"] = new JsonArray("/bin/sh", "-c", "sleep 3600") }
-                });
+                .CommitOperatorAsync(change.Id, plan.Id, "qualification", token, handlers) as DurableCommitResult.Committed)?.Commit
+                ?? throw new InvalidOperationException("Public image update acceptance refused.");
+            // Prevent the injected fixture template from producing an intermediate rollout.
+            var beforeForeign = await admin.AppsV1.ReadNamespacedDeploymentAsync(previous.Name, previous.Namespace, cancellationToken: token);
+            var foreignPatch = ConfiguredForeignRolloutFixture.Pause(beforeForeign, baselineIntent, previous, image);
             await admin.AppsV1.PatchNamespacedDeploymentAsync(new(foreignPatch.ToJsonString(), V1Patch.PatchType.JsonPatch), previous.Name, previous.Namespace, cancellationToken: token);
             var wire = new PatchEvidence();
             DeploymentKernel? recipientKernel = null;
@@ -120,6 +116,7 @@ internal static class ConfiguredDeploymentUpdateCases
             requests.Clear();
             InternalActionResult result;
             V1Deployment current;
+            DeploymentReceipt response;
             var stage = UpdateStage.Execute;
             void Begin(UpdateStage next)
             {
@@ -157,7 +154,7 @@ internal static class ConfiguredDeploymentUpdateCases
                     await DiagnoseUnconfirmed(admin, Actions(), accepted, subject, intent, wire, token);
                 Require(UpdateStage.ReceiptPresence, () => result.Receipt is not null);
                 Begin(UpdateStage.ReceiptDecode);
-                var response = DeploymentIntents.DecodeReceipt(result.Receipt!);
+                response = DeploymentIntents.DecodeReceipt(result.Receipt!);
                 Complete();
                 Begin(UpdateStage.Readback);
                 current = await admin.AppsV1.ReadNamespacedDeploymentAsync(previous.Name, previous.Namespace, cancellationToken: token);
@@ -189,11 +186,11 @@ internal static class ConfiguredDeploymentUpdateCases
                 Console.WriteLine(ConfiguredDeploymentUpdateDiagnostics.Failure(stage, wire.Writes));
                 throw;
             }
-            Check(current.Metadata.Annotations["qualification.example/foreign"] == "retained" && current.Spec.Template.Spec.Containers[0].Name == "foreign" &&
-                current.Spec.Template.Spec.Containers[0].Image == image &&
-                current.Spec.Template.Spec.Containers[0].Command.SequenceEqual(new[] { "/bin/sh", "-c", "sleep 3600" }) &&
-                current.Spec.Template.Spec.Containers.Single(x => x.Name == intent.Target.Container).ImagePullPolicy is not null,
-                "U07-sidecar-foreign-metadata-and-api-defaulting-preserved");
+            var resumePatch = ConfiguredForeignRolloutFixture.Resume(current, intent, response, image);
+            var resumed = await admin.AppsV1.PatchNamespacedDeploymentAsync(new(resumePatch.ToJsonString(), V1Patch.PatchType.JsonPatch),
+                previous.Name, previous.Namespace, cancellationToken: token);
+            ConfiguredForeignRolloutFixture.RequireTarget(resumed, intent, response, image, paused: false);
+            Check(true, "U07-sidecar-foreign-metadata-and-api-defaulting-preserved");
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(token); startup.CancelAfter(TimeSpan.FromSeconds(35));
             var started = false;
             var sameRuntimeImage = false;
@@ -228,7 +225,7 @@ internal static class ConfiguredDeploymentUpdateCases
                 (await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == binding, token)).Status == "Prepared",
                 "U08-runtime-new-revision-delivery-old-permissions-and-Applied-boundary");
             await verify.DisposeAsync();
-            await ConfiguredUpdateRetirement.CompleteAsync(admin, contexts, Actions, accepted, previous, target, held, requests,
+            await ConfiguredUpdateRetirement.CompleteAsync(admin, contexts, Actions, accepted, previous, target, intent, held, requests,
                 (ct, diagnostic) => (recipientKernel ?? throw new InvalidOperationException("Confirmed recipient kernel unavailable."))
                     .RecipientsAsync(intent, DeploymentIntents.DecodeReceipt(result.Receipt!), new(), ct, diagnostic),
                 sample => update.ValidateRecipients(DeploymentIntents.Encode(intent), result.Receipt!, sample), drain, token, lifetime);

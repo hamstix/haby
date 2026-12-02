@@ -7,14 +7,22 @@
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/DeploymentKernelReplacement.cs" Link="DeploymentKernelReplacement.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/DeploymentKernelAcceptedLoss.cs" Link="DeploymentKernelAcceptedLoss.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/DeploymentKernelK28Diagnostics.cs" Link="DeploymentKernelK28Diagnostics.cs" />
+    <Compile Include="../../tools/Haby.Kubernetes.Qualification/DeploymentKernelK28Fixture.cs" Link="DeploymentKernelK28Fixture.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredDeploymentUpdateTarget.cs" Link="ConfiguredDeploymentUpdateTarget.cs" />
+    <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredForeignRolloutFixture.cs" Link="ConfiguredForeignRolloutFixture.cs" />
+    <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredSurgeFixture.cs" Link="ConfiguredSurgeFixture.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredFixtureDrain.cs" Link="ConfiguredFixtureDrain.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredLifecycle.cs" Link="ConfiguredLifecycle.cs" />
+    <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredWaitProof.cs" Link="ConfiguredWaitProof.cs" />
+    <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredFreshDelivery.cs" Link="ConfiguredFreshDelivery.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredCliProcess.cs" Link="ConfiguredCliProcess.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredRecipientWait.cs" Link="ConfiguredRecipientWait.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredRetirementDiagnostics.cs" Link="ConfiguredRetirementDiagnostics.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredDeploymentUpdateDiagnostics.cs" Link="ConfiguredDeploymentUpdateDiagnostics.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredDeploymentUpdateHandler.cs" Link="ConfiguredDeploymentUpdateHandler.cs" />
+    <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredCorrectiveAdapterObservation.cs" Link="ConfiguredCorrectiveAdapterObservation.cs" />
+    <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredCorrectivePodSnapshot.cs" Link="ConfiguredCorrectivePodSnapshot.cs" />
+    <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredCorrectiveReadinessHandler.cs" Link="ConfiguredCorrectiveReadinessHandler.cs" />
     <Compile Include="../../tools/Haby.Kubernetes.Qualification/ConfiguredDeploymentPatchStatus.cs" Link="ConfiguredDeploymentPatchStatus.cs" />
     <ProjectReference Include="../../src/Haby.PostgreSql/Haby.PostgreSql.csproj" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />

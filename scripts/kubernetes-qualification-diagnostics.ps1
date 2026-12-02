@@ -382,7 +382,8 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
           'PASS configured-C12-Pod-defaulted-resource-requests',
           'PASS configured-C13-configured-Deployment-Pod-ports-probes-defaults',
           'PASS configured-R07-failing-configured-readiness-probe-blocks-fresh-Ready-Applied',
-          'PASS configured-U01-public-update-remains-closed',
+          'PASS configured-R08-real-Resources-first-install-correction-exact-UID-no-replay-retirement-Applied',
+          'PASS configured-U01-public-image-update-plan-and-current-check',
           'PASS configured-U02-new-exact-documents-prepared',
           'PASS configured-U03-stable-account-original-proof-new-generation-use',
           'PASS configured-U04-new-rights-before-patch-old-rights-retained',
@@ -422,17 +423,60 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
         'runtime-mount-drift','runtime-mount-collision','runtime-token-injection','ports-shape','port-shape','port-identity',
         'port-drift','probe-drift','removed-resource-present','removed-port-present','removed-probe-present',
         'removed-node-selector-present','removed-pull-secret-present','operation-marker','unknown')
-    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k28Snapshot=$false
+    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k28Snapshot=$false;$handoffs=$false
     foreach($line in (($Output+"`n"+$ErrorOutput) -split "`r?`n")){
         if($line -cin $passes){$records.Add($line)}
         elseif($line.StartsWith('Q243 ',[StringComparison]::Ordinal)){
             if($line.Length -gt 160){return $invalid}
             $parts=$line.Split(' ')
             if($parts.Count -lt 4 -or $parts[1] -cne $Mode){return $invalid}
-            if($parts[2] -ceq 'cli-tail'){
+            if($parts[2] -ceq 'corrective'){
+                if($Mode -cne 'configured'){return $invalid}
+                if($parts[3] -ceq 'Submitted'){
+                    if($parts.Count -ne 4){return $invalid}
+                }elseif($parts[3] -ceq 'Wait'){
+                    if($parts.Count -ne 12 -or @($parts[4..6] | Where-Object {$_ -cnotin @('true','false','unknown')}).Count -or
+                        $parts[7] -cnotin @('not-ready','applied','inventory-conflict','prerequisite-incomplete','generation-superseded','current-authority-unavailable','unsupported-inventory','commit-unconfirmed','old-recipients-present','recipient-evidence-incomplete','unknown') -or
+                        $parts[8] -cnotin @('Ready','Pending','Conflict','Unavailable','Refused','NotSubmitted','NotObserved','unknown','multiple') -or
+                        $parts[9] -cnotin @('ready','rollout-pending','progress-deadline','status-invalid','owned-state-conflict','object-absent','api-access-denied','observation-unavailable','api-rejected','input-invalid','not-submitted','not-observed','unknown') -or
+                        ($parts[8] -ceq 'multiple' -and $parts[9] -cne 'unknown') -or
+                        $parts[10] -cne 'LastAdapter' -or $parts[11] -cnotmatch '\A(?:unknown|[0-9a-f]{3})\z'){return $invalid}
+                    $unknownFlags=@($parts[4..6] | Where-Object {$_ -ceq 'unknown'}).Count
+                    if($unknownFlags -notin @(0,3) -or ($unknownFlags -eq 3 -and @($parts[7..9] | Where-Object {$_ -cne 'unknown'}).Count)){return $invalid}
+                }elseif($parts[3] -ceq 'Failure'){
+                    if($parts.Count -notin @(6,10) -or $parts[4] -cnotin @('OuterCanceled','LinkedCanceled','RpcOK','RpcCancelled','RpcUnknown','RpcInvalidArgument','RpcDeadlineExceeded','RpcNotFound','RpcAlreadyExists','RpcPermissionDenied','RpcResourceExhausted','RpcFailedPrecondition','RpcAborted','RpcOutOfRange','RpcUnimplemented','RpcInternal','RpcUnavailable','RpcDataLoss','RpcUnauthenticated','RpcOther','UnknownException') -or
+                        $parts[5] -cnotin @('WaitRpc','PollDelay','Unknown')){return $invalid}
+                    if($parts.Count -eq 10){
+                        if($parts[5] -ceq 'Unknown' -or $parts[6] -cne 'PodSnapshot'){return $invalid}
+                        if($parts[7] -ceq 'Unknown'){
+                            if($parts[8] -cne 'unknown' -or $parts[9] -cne 'unknown'){return $invalid}
+                        }elseif($parts[7] -cnotin @('Absent','Unscheduled','UnscheduledCpu','UnscheduledMemory','UnscheduledCpuMemory','Waiting','ImagePull','RunningUnready','Ready','Exited','Terminating') -or
+                            $parts[8] -cnotin @('true','false') -or $parts[9] -cnotin @('true','false') -or
+                            ($parts[7] -ceq 'Terminating' -and $parts[9] -cne 'true')){return $invalid}
+                    }
+                    $hasFailure=$true
+                }else{
+                    if($parts.Count -notin @(5,6) -or $parts[3] -cnotin @('Setup','Preflight','InitialPlanCommit','ExecuteResource','BadSubmitWait','CorrectivePlanCommit','SubmitWait','Retirement','OidProof')){return $invalid}
+                    if($parts.Count -eq 5){if($parts[4] -cnotin @('Complete','Failed')){return $invalid}}
+                    elseif($parts[4] -cne 'Rejected' -or $parts[5] -cnotin @('Preflight','InitialPlan','InitialCommit','ResourceProof','BadSubmit','BadWait','CorrectivePlan','CorrectiveCommit','CorrectiveSubmit','RetirementProof','OriginalEffects','CopiedProof')){return $invalid}
+                    if($parts[4] -cne 'Complete'){$hasFailure=$true}
+                }
+                $records.Add('Diagnostic workload: configured corrective '+($parts[3..($parts.Count-1)] -join ' '))
+            }elseif($parts[2] -ceq 'cli-tail'){
                 if($Mode -cne 'configured' -or $parts.Count -ne 4 -or $parts[3] -cnotin @('Output','Termination')){return $invalid}
                 $hasFailure=$true
                 $records.Add('Diagnostic workload: configured cli-tail '+$parts[3])
+            }elseif($parts[2] -ceq 'handoffs'){
+                if($Mode -cne 'configured' -or $parts.Count -ne 10 -or $handoffs){return $invalid}
+                $last=-1;$missing=$false
+                foreach($value in $parts[3..9]){
+                    if($value -ceq 'unknown'){$missing=$true;continue}
+                    if($missing -or $value -cnotmatch '^(0|[1-9][0-9]{0,5})$' -or [int]$value -gt 240000 -or [int]$value -lt $last){return $invalid}
+                    $last=[int]$value
+                }
+                if($last -lt 0){return $invalid}
+                $handoffs=$true
+                $records.Add('Diagnostic workload: configured handoffs '+($parts[3..9] -join ' '))
             }elseif($parts[2] -ceq 'budget'){
                 if($Mode -cne 'configured' -or $parts.Count -ne 9 -or
                     $parts[3] -cnotin @('Overall','Functional','Delivery','Drain','NamespaceCleanup','ReleaseCleanup','NativeCli') -or
@@ -473,12 +517,12 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                         ($parts[6] -ceq 'unknown' -or ($parts[6] -cmatch '^(0|[1-9][0-9]{0,5})$' -and [int]$parts[6] -le 240000)) -and
                         $parts[7] -cmatch '^(unknown|0|[1-9]|[1-9][0-9]|1[0-7][0-9]|180)$' -and
                         $parts[8] -cin @('true','false') -and $parts[9] -cin @('Canceled','Api','Data','Timeout','Condition','Unknown')
-                }elseif($phase -cin @('WaitThrew','Primary','ReleaseCleanup','NamespaceCleanup','DrainCleanup','HeldReadThrew','Unknown')){
+                }elseif($phase -cin @('WaitThrew','Primary','ReleaseCleanup','NamespaceCleanup','NamespaceOwnership','NamespaceDelete','NamespaceAbsence','DrainCleanup','HeldReadThrew','Unknown')){
                     $shape=$parts.Count -eq 5 -and $parts[4] -cin @('Canceled','Api','Data','Timeout','Condition','Unknown')
                 }elseif($phase -ceq 'OwnedFinalizer'){$shape=$parts.Count -eq 5 -and $parts[4] -cin @('true','false','unknown')}
                 elseif($phase -ceq 'Condition'){$shape=$parts.Count -eq 6 -and $parts[4] -cin @('U09Ready','U09NotApplied','U09OldRecipients','U09HeldUid','U09Terminating','U11Ready','U11Applied','U11Generation','Unknown') -and $parts[5] -cin @('true','false')}
                 if(!$shape){return $invalid}
-                if($phase -cin @('WaitThrew','Primary','ReleaseCleanup','NamespaceCleanup','RecipientWaitExpired','DrainOwnershipRefused','DrainExhausted','DrainCleanup','DrainCall','HeldReadThrew','MembersOverflow') -or ($phase -ceq 'Condition' -and $parts[5] -ceq 'false')){$hasFailure=$true}
+                if($phase -cin @('WaitThrew','Primary','ReleaseCleanup','NamespaceCleanup','NamespaceOwnership','NamespaceDelete','NamespaceAbsence','RecipientWaitExpired','DrainOwnershipRefused','DrainExhausted','DrainCleanup','DrainCall','HeldReadThrew','MembersOverflow') -or ($phase -ceq 'Condition' -and $parts[5] -ceq 'false')){$hasFailure=$true}
                 $records.Add('Diagnostic workload: '+$line.Substring(5))
             }elseif($parts[2] -ceq 'update'){
                 if($Mode -cne 'configured' -or $parts.Count -lt 5){return $invalid}
@@ -526,11 +570,14 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 if($state -cin @('failure','Failed')){$hasFailure=$true}
                 $records.Add('Diagnostic workload: '+$line.Substring(5))
             }elseif($parts[2] -ceq 'k28'){
-                if($Mode -cne 'kernel' -or $parts.Count -ne 15 -or $k28Snapshot -or
+                if($Mode -cne 'kernel' -or $parts.Count -notin @(15,18) -or $k28Snapshot -or
                     $parts[3] -cnotin $outcomes -or $parts[4] -cnotin $codes -or
                     $parts[5] -cnotin $outcomes -or $parts[6] -cnotin $codes -or
                     $parts[13] -cnotin @('true','false') -or $parts[14] -cnotin @('true','false')){return $invalid}
                 foreach($index in 7..12){if($parts[$index] -cnotmatch '^([0-3]|u)$'){return $invalid}}
+                if($parts.Count -eq 18 -and ($parts[15] -cne 'Reject' -or
+                    $parts[16] -cnotin @('unknown','S400','S401','S403','S404','S409','S422') -or $parts[17] -cne 'unknown' -or
+                    ($parts[16] -cne 'unknown' -and $parts[9] -cnotin @('1','2','3')))){return $invalid}
                 $k28Snapshot=$true
                 $records.Add('Diagnostic workload: '+$line.Substring(5))
             }elseif($parts[2] -cin @('k14','k24')){

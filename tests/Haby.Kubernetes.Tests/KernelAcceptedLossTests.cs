@@ -3,12 +3,40 @@ using System.Net;
 using System.Text.Json.Nodes;
 using k8s;
 using Xunit;
+using static DeploymentKernelK28Diagnostics;
 using static Haby.Kubernetes.DeploymentIntents;
 
 namespace Haby.Kubernetes.Tests;
 
 public sealed class KernelAcceptedLossTests
 {
+    [Fact]
+    public void K28_uses_a_separate_owned_deployment_and_an_image_change()
+    {
+        var shared = KernelTests.Intent() with { ExpectedUid = "shared-uid", TargetGeneration = 2 };
+        var fixture = DeploymentKernelK28Fixture.Create(shared);
+        var patch = DeploymentKernelK28Fixture.Patch(fixture, "fixture-uid");
+
+        Assert.NotEqual(shared.Name, fixture.Name);
+        Assert.NotEqual(shared.Owner, fixture.Owner);
+        Assert.NotEqual(shared.ManagedWorkload, fixture.ManagedWorkload);
+        Assert.Null(fixture.ExpectedUid);
+        Assert.Null(fixture.LastConfirmed);
+        Assert.Equal(1, fixture.TargetGeneration);
+        Assert.Equal(shared.Namespace, fixture.Namespace);
+        Assert.Equal(shared.Target.Probes, fixture.Target.Probes);
+        Assert.Equal(shared.Target.Ports, fixture.Target.Ports);
+        Assert.Equal("fixture-uid", patch.ExpectedUid);
+        Assert.Equal(fixture.Target, patch.LastConfirmed);
+        Assert.Equal(fixture.Name, patch.Name);
+        Assert.Equal(fixture.Owner, patch.Owner);
+        Assert.Equal(fixture.TargetGeneration + 1, patch.TargetGeneration);
+        Assert.NotEqual(fixture.Operation, patch.Operation);
+        Assert.NotEqual(fixture.Target.Image, patch.Target.Image);
+        Assert.Equal(fixture.Target, patch.Target with { Image = fixture.Target.Image });
+        Assert.Equal(Encode(patch), Encode(Decode(Encode(patch))));
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
@@ -45,6 +73,7 @@ public sealed class KernelAcceptedLossTests
         Assert.Equal(result.WriteDispatches, loss.Dispatches);
         Assert.Equal(1, loss.AcceptedResponses);
         Assert.Equal(rejections, loss.RejectedResponses);
+        Assert.Equal(rejections == 0 ? RejectedPatchStatus.Unknown : RejectedPatchStatus.S422, loss.LastRejectedPatchStatus);
         Assert.Equal(1, accepted);
         Assert.Equal("saved-uid", loss.AcceptedUid);
         var observationApi = new KernelTests.FakeApi((_, _) => KernelTests.Reply(200, live));
@@ -58,7 +87,12 @@ public sealed class KernelAcceptedLossTests
     }
 
     [Theory]
+    [InlineData(400, KernelOutcome.Conflict, 1)]
+    [InlineData(401, KernelOutcome.Conflict, 1)]
     [InlineData(403, KernelOutcome.Conflict, 1)]
+    [InlineData(404, KernelOutcome.Conflict, 1)]
+    [InlineData(409, KernelOutcome.Conflict, 1)]
+    [InlineData(422, KernelOutcome.Conflict, 1)]
     [InlineData(500, KernelOutcome.Uncertain, 0)]
     public async Task Nonaccepted_patch_preserves_outcome_and_does_not_invent_response_evidence(int status, KernelOutcome expected, int rejected)
     {
@@ -75,5 +109,67 @@ public sealed class KernelAcceptedLossTests
         Assert.Equal(0, loss.AcceptedResponses);
         Assert.Equal(rejected, loss.RejectedResponses);
         Assert.Null(loss.AcceptedUid);
+        Assert.Equal(rejected == 0 ? RejectedPatchStatus.Unknown : (RejectedPatchStatus)status, loss.LastRejectedPatchStatus);
+    }
+
+    [Fact]
+    public async Task Recognized_resource_version_rejection_then_fresh_read_failure_matches_the_single_write_outcome()
+    {
+        var old = KernelTests.Intent();
+        var intent = old with { ExpectedUid = "saved-uid", LastConfirmed = old.Target, TargetGeneration = 2, Operation = Guid.NewGuid() };
+        var live = KernelTests.Object(old);
+        var reads = 0;
+        var api = new KernelTests.FakeApi((request, _) =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return ++reads == 1 ? KernelTests.Reply(200, live) : KernelTests.Reply(409);
+            return KernelTests.Reply(422, JsonNode.Parse("""
+                {"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Invalid","code":422,
+                "details":{"causes":[{"field":"patch","reason":"FieldValueInvalid","message":"Invalid value: patch: testing value /metadata/resourceVersion failed: test failed"}]}}
+                """u8)!.AsObject());
+        });
+        using var loss = new DeploymentKernelAcceptedLoss(patch: true);
+        var kernel = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
+            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, loss, api))));
+        var initial = await kernel.ExecuteAsync(intent);
+        var recoveryApi = new KernelTests.FakeApi((_, _) => KernelTests.Reply(200, live));
+        var observer = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
+            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, recoveryApi))));
+        var recovered = await observer.ObserveAsync(Decode(Encode(intent)));
+
+        Assert.Equal(new[] { "GET", "PATCH", "GET" }, api.Methods);
+        Assert.Equal(new[] { "GET" }, recoveryApi.Methods);
+        var record = Format(initial.Outcome, initial.Code, recovered.Outcome, recovered.Code, loss.Dispatches,
+            loss.AcceptedResponses, loss.RejectedResponses, initial.WriteDispatches, recovered.WriteDispatches, recoveryApi.Methods.Count(method => method != "GET"),
+            loss.AcceptedUid == intent.ExpectedUid, recovered.Receipt?.Uid == intent.ExpectedUid, loss.LastRejectedPatchStatus);
+        Assert.Equal("Q243 kernel k28 Conflict api-conflict NotConfirmed evidence-not-confirmed 1 0 1 1 0 0 false false Reject S422 unknown", record);
+    }
+
+    [Fact]
+    public async Task Fixture_keeps_the_last_rejection_status_and_returns_the_original_unread_response()
+    {
+        HttpResponseMessage? original = null;
+        MemoryStream? body = null;
+        var api = new KernelTests.FakeApi((_, call) =>
+        {
+            body = new MemoryStream("private-sentinel"u8.ToArray());
+            original = new HttpResponseMessage(call switch { 1 => (HttpStatusCode)422, 2 => HttpStatusCode.Conflict, _ => HttpStatusCode.InternalServerError })
+            {
+                Content = new StreamContent(body)
+            };
+            return original;
+        });
+        using var loss = new DeploymentKernelAcceptedLoss(patch: true) { InnerHandler = api };
+        using var invoker = new HttpMessageInvoker(loss, disposeHandler: false);
+        foreach (var expected in new[] { RejectedPatchStatus.S422, RejectedPatchStatus.S409, RejectedPatchStatus.S409 })
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Patch, "https://fixture.invalid/");
+            using var actual = await invoker.SendAsync(request, CancellationToken.None);
+            Assert.Same(original, actual);
+            Assert.Equal(0, body!.Position);
+            Assert.Equal(expected, loss.LastRejectedPatchStatus);
+        }
+        Assert.Equal(2, loss.RejectedResponses);
+        Assert.Equal(0, loss.AcceptedResponses);
     }
 }
