@@ -6,6 +6,7 @@ param(
     [switch]$DeploymentKernel,
     [switch]$DurableActions,
     [switch]$ConfiguredDeployment,
+    [ValidateSet('direct','previous')][string]$AdoptionMigration,
     [ValidateRange(1,120)][int]$CommandTimeoutSeconds=20,
     [ValidateRange(1,300)][int]$ReadinessTimeoutSeconds=120,
     [scriptblock]$CommandRunner
@@ -13,6 +14,7 @@ param(
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
+if($AdoptionMigration -and !$ConfiguredDeployment){throw 'Adoption migration requires the configured contour.'}
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-process.ps1')
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-diagnostics.ps1')
 . (Join-Path $PSScriptRoot 'runtime-consumer-image.ps1')
@@ -136,9 +138,15 @@ try {
         Complete-CopyOperation
     }
     $record.Add('Stage: copy-complete'); $stage='harness'; $record.Add('Stage: harness-start')
-    [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
+    [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
     $record.Add('Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output')
     $harnessSeconds=if($ConfiguredDeployment){240}else{180}
+    if($AdoptionMigration){
+        $reason='migration-composition-build'
+        $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
+        if($sample.ExitCode -ne 0){throw 'Migration composition sample build failed.'}
+        $reason='migration'
+    }
     $result=Call 'dotnet' (@('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private)+$probeArgs) $harnessSeconds
     if($result.ExitCode -isnot [int]){throw 'Harness result unavailable.'}
     $record.Add('Harness exit code: '+$result.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture))
@@ -147,7 +155,7 @@ try {
     if($elapsed -is [long] -and $elapsed -ge 0 -and $elapsed -le 3600000){
         $record.Add('Harness command elapsed milliseconds: '+$elapsed.ToString([Globalization.CultureInfo]::InvariantCulture))
     }else{$record.Add('Harness command elapsed milliseconds: unavailable')}
-    if($DeploymentKernel -or $ConfiguredDeployment){
+    if($DeploymentKernel -or ($ConfiguredDeployment -and !$AdoptionMigration)){
         $mode=if($DeploymentKernel){'kernel'}else{'configured'}
         $workloadEvidence=Read-QualificationWorkloadEvidence $mode $result.Output $result.Error
         foreach($line in $workloadEvidence.Records){$record.Add($line)}
@@ -161,13 +169,19 @@ try {
         }
         $reason='nonzero';throw 'Harness failed.'
     }
-    if($DeploymentKernel -or $ConfiguredDeployment){
+    if($AdoptionMigration){
+        $expected=if($AdoptionMigration -ceq 'direct'){'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'}else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
+        $markers=@($expected,'PASS staged owned namespace absent','PASS staged owned catalog cleanup')
+        $lines=@(($result.Output+"`n") -split "`r?`n")
+        foreach($line in $lines){if($line -cin $markers){$record.Add($line)}}
+        if(@($markers | Where-Object { $_ -cnotin $lines }).Count){throw 'Required migration evidence missing.'}
+    }elseif($DeploymentKernel -or $ConfiguredDeployment){
         if($workloadEvidence.Status -cne 'valid'){$reason='diagnostic-invalid';throw 'Workload evidence invalid.'}
         if($workloadEvidence.HasFailure){$reason='diagnostic-failed';throw 'Workload failure record present.'}
     }else{
         foreach($line in (($result.Output+"`n"+$result.Error) -split "`r?`n")){if($line){$record.Add($line)}}
     }
-    if($ConfiguredDeployment){
+    if($ConfiguredDeployment -and !$AdoptionMigration){
         $reason='staged-acquisition'
         $record.Add('Stage: staged-acquisition-start')
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90

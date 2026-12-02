@@ -16,16 +16,16 @@ internal sealed class InternalRuntimeIdentityPreparation(IDbContextFactory<Manif
     internal string ActionContract => identityAction;
     internal async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareAsync(DurableChangeSetCommit accepted, CancellationToken token) =>
         await actions.SerializeDeploymentAsync(accepted.DeploymentId, () => new ValueTask<IReadOnlyList<PreparedRuntimeIdentity>>(
-            PrepareWithAsync(accepted, (subject, request, ct) => actions.AcceptCoreAsync(accepted, subject, identityAction, request, null, ct),
+            PrepareWithAsync(accepted, (subject, action, request, ct) => actions.AcceptCoreAsync(accepted, subject, action, request, null, ct),
                 (key, ct) => actions.ExecuteCoreAsync(key, false, ct), token)), token);
 
     // Only the server submission owner calls this while holding its deployment gate.
     internal Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token) =>
-        PrepareWithAsync(accepted, (subject, request, ct) => actions.AcceptCoreAsync(accepted, subject, identityAction, request, actor, ct),
+        PrepareWithAsync(accepted, (subject, action, request, ct) => actions.AcceptCoreAsync(accepted, subject, action, request, actor, ct),
             (key, ct) => actions.ExecuteCoreAsync(key, false, ct, actor), token);
 
     private async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareWithAsync(DurableChangeSetCommit accepted,
-        Func<ProviderInput.Workload, string, CancellationToken, ValueTask<DurableOperationKey>> accept,
+        Func<ProviderInput.Workload, string, string, CancellationToken, ValueTask<DurableOperationKey>> accept,
         Func<DurableOperationKey, CancellationToken, ValueTask<InternalActionResult>> execute, CancellationToken token)
     {
         ProviderInput.Workload[] subjects;
@@ -58,7 +58,13 @@ internal sealed class InternalRuntimeIdentityPreparation(IDbContextFactory<Manif
                 continue;
             }
             var request = "runtime-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(subject.Component.Value + "/" + subject.Id.Value)));
-            var key = await accept(subject, request, token);
+            string action;
+            await using (var db = await contexts.CreateDbContextAsync(token))
+            {
+                var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
+                action = await actions.RuntimeIdentitySubmissionActionAsync(db, source, subject, identityAction, token);
+            }
+            var key = await accept(subject, action, request, token);
             var result = await execute(key, token);
             Guid? binding = null;
             RuntimeBindingState? current = null;

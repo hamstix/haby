@@ -140,6 +140,8 @@ public sealed partial class DeploymentKernel
             using var account = await client.CoreV1.ReadNamespacedServiceAccountWithHttpMessagesAsync(runtime.ServiceAccount, intent.Namespace, cancellationToken: token);
             Need(account.Body.Metadata.Name == runtime.ServiceAccount && account.Body.Metadata.NamespaceProperty == intent.Namespace &&
                 account.Body.Metadata.Uid == runtime.ServiceAccountUid && account.Body.AutomountServiceAccountToken == false &&
+                (!intent.ActivatesAdoptedDelivery || KubernetesAdoptionOwnership.ActiveWithoutOwner(
+                    account.Body.Metadata.DeletionTimestamp is not null, account.Body.Metadata.OwnerReferences is { Count: > 0 })) &&
                 account.Body.Metadata.Labels is { } labels && labels.TryGetValue(OwnerKey, out var owner) && owner == intent.Owner.ToString("N") &&
                 labels.TryGetValue(ManagedKey, out var managed) && managed == intent.ManagedWorkload.ToString("N"), "runtime-account-unconfirmed");
         }

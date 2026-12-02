@@ -356,11 +356,17 @@ public sealed partial class DurableDeploymentPlanningTests
             "fixture.adopt-action/v1", "fixture.adopt-result/v1");
         public string AdoptionEffectRole => role;
         public bool ObservationRecovery => true;
+        public bool RequiresInstallationIdentity => role == "service-account";
         public IReadOnlyList<ManifestLocalId> PreparationDocuments(InternalActionContext context) => [];
         public string Prepare(InternalActionContext context)
         {
             Assert.Equal("fixture.adoption/v1", context.Adoption?.Format);
             if (role == "target") Assert.Equal(3, context.AdoptionReceipts?.Count);
+            if (RequiresInstallationIdentity)
+            {
+                Assert.NotEqual(Guid.Empty, context.InstallationId);
+                return context.Marker.ToString("N") + ":" + context.InstallationId.ToString("N");
+            }
             return context.Marker.ToString("N");
         }
         public bool Validate(InternalActionContext context, string payload) => Prepare(context) == payload;

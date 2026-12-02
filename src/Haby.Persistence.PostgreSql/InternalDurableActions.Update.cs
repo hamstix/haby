@@ -6,6 +6,27 @@ namespace Haby.Persistence.PostgreSql;
 
 internal sealed partial class InternalDurableActions
 {
+    private async Task<InternalActionContext> RetainedIdentityContextAsync(ManifestCatalogDbContext db, DurableOperationGraph graph,
+        InternalActionContext context, string role, CancellationToken token)
+    {
+        var update = graph.WorkloadUpdate?.Document ?? throw new InvalidDataException("Accepted identity activation inventory required.");
+        var member = update.Members.Single(x => x.ManagedIdentity == context.ManagedIdentity);
+        if (member.ActivateIdentityFromRole != role || member.PrepareDocuments.Length == 0)
+            throw new InvalidDataException("Retained identity activation not authorized.");
+        var frozen = update.RetainedObjects.Single(x => x.ManagedIdentity == member.ManagedIdentity && x.Role == role &&
+            x.OriginGeneration == update.BaselineGeneration);
+        var original = await LoadReadAsync(db, new(context.Key.DeploymentId, DeploymentGeneration.Create(frozen.OriginGeneration),
+            OperationId.Create(frozen.OriginOperation)), token);
+        var saved = await TerminalAsync(db, original, token);
+        if (original.Operation.State != nameof(DurableOperationState.Succeeded) || original.Context.Subject != context.Subject ||
+            original.Intent.ManagedIdentity != context.ManagedIdentity || saved.Receipt != frozen.Payload ||
+            original.Handler.ObjectConfirmation(original.Context, original.Intent.Payload, saved.Receipt!) is not { } confirmation ||
+            confirmation.Role != role || confirmation.Contract != frozen.Contract || confirmation.Format != frozen.Format ||
+            confirmation.Payload != saved.Receipt)
+            throw new InvalidDataException("Retained identity receipt unavailable.");
+        return context with { RetainedIdentityReceipt = saved.Receipt };
+    }
+
     internal async Task<PreparedRuntimeIdentity?> ObserveRetainedIdentityAsync(DurableChangeSetCommit accepted, ProviderInput.Workload subject, CancellationToken token)
     {
         Loaded original;
@@ -22,6 +43,8 @@ internal sealed partial class InternalDurableActions
             if (retained is null)
             {
                 var pending = graph.Correction?.Document.Members.Single(x => x.Component == subject.Component.Value && x.Workload == subject.Id.Value);
+                if (managed is not null && graph.WorkloadUpdate?.Document.Members.Single(x => x.ManagedIdentity == managed.Id)
+                    .ActivateIdentityFromRole is not null) return null;
                 if (pending?.State == "NeverConfirmedInitialCreate" && (managed is null || !await db.OwnedObjects.AnyAsync(x => x.ManagedWorkloadId == managed.Id, token))) return null;
                 throw new InvalidDataException("Confirmed runtime identity cannot be recreated.");
             }
@@ -76,6 +99,12 @@ internal sealed partial class InternalDurableActions
             original.OutputContract != output.Contract || original.InputFingerprint != baseline.Fingerprint)
             throw new InvalidDataException("Original update action mismatch.");
         if (baseline.Generation >= source.Generation) throw new InvalidDataException("Update origin must precede its target.");
+        if (inputs.Acquisitions.WorkloadAdoption is { } adopted)
+        {
+            var (request, index) = adopted.RequireMember(subject);
+            prior = prior with { Adoption = DurableOperationGraphCodec.Decode(baseline.GraphJson).AdoptionProof[index] };
+            context = context with { RetainedAdoption = request };
+        }
         if (original.ActionContract == handler.Contract.Action) prior = await UpdateContextAsync(db, baseline, prior, handler, token, remaining - 1);
         return context with { ManagedIdentity = member.ManagedIdentity, Update = new(prior, member.Delta, original.Payload, output.Payload) };
     }

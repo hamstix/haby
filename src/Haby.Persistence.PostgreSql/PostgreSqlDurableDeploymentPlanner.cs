@@ -268,7 +268,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             }
             if (admitted != DurablePlanStatus.Planned) return new(admitted);
             inputs = inputs with { Configuration = configuration.Snapshot };
-            if (internalEffects && adoption is null && !await AdmitInternalWorkloadsAsync(context, inputs, revision.ApplicationVersion.Value, handlers ?? [], cancellationToken))
+            if (internalEffects && !workloadUpdate && adoption is null && !await AdmitInternalWorkloadsAsync(context, inputs, revision.ApplicationVersion.Value, handlers ?? [], cancellationToken))
                 return new(DurablePlanStatus.UnsupportedShape);
         }
         catch (InvalidDataException) { return new(DurablePlanStatus.PlanInputUnavailable); }
@@ -317,7 +317,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         {
             try
             {
-                var selected = await SelectInternalDocumentsAsync(context, inputs, revision.ApplicationVersion.Value, handlers ?? [], cancellationToken);
+                var selected = await SelectInternalDocumentsAsync(context, inputs, revision.ApplicationVersion.Value, handlers ?? [], cancellationToken, graph);
                 graph = workloadUpdate ? graph.WithWorkloadUpdate(await CaptureWorkloadUpdateAsync(context, baseline!, inputs, graph, revision.ApplicationVersion.Value, handlers ?? [], selected, cancellationToken)) :
                     graph.WithRetirement(await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, baseline, selected, cancellationToken));
             }

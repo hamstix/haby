@@ -22,6 +22,9 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         return await KubernetesAdoptionPlanning.ObserveAsync(access.Client, effective, source, request, token);
     }
 
+    public string? RetainedIdentitySource(DurableActionPayload delta) =>
+        DeploymentImageUpdate.ActivatesAdoptedDelivery(delta) ? InternalRuntimeIdentityAction.AdoptionAccountRole : null;
+
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt) =>
         DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt));
     public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt)
@@ -89,6 +92,28 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         if (update)
         {
             previous = UpdateReceipt(context);
+            if (context.Update?.Original.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource)
+            {
+                if (context.Update.Correction is not null || runtime is null)
+                    throw new InvalidDataException("Approved adoption delivery transition requires prepared runtime authority.");
+                var original = DeploymentIntents.Decode(context.Update.Intent);
+                var target = DeploymentIntents.ProjectionFor(workload) with
+                {
+                    AdoptedSelector = previous.Projection.AdoptedSelector,
+                    AdoptedAccount = previous.Projection.AdoptedAccount,
+                    Runtime = runtime
+                };
+                return DeploymentIntents.Encode(original with
+                {
+                    TargetGeneration = context.Key.Generation.Value,
+                    Operation = context.Marker,
+                    Target = target,
+                    ExpectedUid = previous.Uid,
+                    LastConfirmed = previous.Projection,
+                    TakeoverOperation = null,
+                    ActivatesAdoptedDelivery = true
+                });
+            }
         }
         else if (context.Update is not null) throw new InvalidDataException("CREATE cannot consume update authority.");
         return DeploymentIntents.Encode(DeploymentIntents.Prepare(workload, Guid.Parse(context.Key.DeploymentId.ToString()),
@@ -159,6 +184,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
             _ = InternalAdoptionTakeoverAction.Proof(context);
             if (context.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource) return [];
         }
+        else if (context.RetainedAdoption is { } inherited)
+            KubernetesAdoptionPlanning.ValidateRequest(workload, AdoptionConfigurationSource.HabyDelivery, inherited);
         else DeploymentIntents.ValidatePreparation(workload);
         var layout = context.Inputs.Configuration?.Layouts.Single(x => x.Component == workload.Input.Component)
             ?? throw new InvalidDataException("Frozen configuration unavailable.");

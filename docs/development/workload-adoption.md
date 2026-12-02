@@ -231,6 +231,59 @@ Review focus: full public path rather than accepted-row seeding, actual standard
 import and authority, exact pin/proof continuity, mode transitions, publication before
 startup, readiness/retirement, no bypass via legacy mode and honest runtime evidence.
 
+### Running the generated API sequence
+
+1. Use the authenticated `ManifestOperator.Import` RPC for the complete Application
+   envelope. For protected imports, stage the typed import request with
+   `StageResourceImport` in the same Environment for that exact revision. Retain the
+   request ID. Keep the existing database and login available.
+2. Call `CreateChangeSet` with expected absence, the full revision reference,
+   exact Resource acquisition members and typed Workload adoption membership.
+   Choose `HabyDelivery` or `PreviousSource` explicitly. A Reference uses its
+   registered input contract. Management authority, if required, is a separate
+   typed selection on the relevant import member.
+3. Call `CreatePlan`, read the expected identities and rollout preview, then call
+   `CheckPlan`. Change the Plan if meaningful baseline state has drifted before
+   authorization. Call `CommitDesiredState` with that exact ChangeSet and Plan.
+4. Call `ExecuteGeneration` for the committed deployment and generation. Verify
+   `ResourcesReady` and that the generation is awaiting Workload advance. Stop the
+   previous Workload manager and keep its configuration source serving existing
+   clients. Call `SubmitGeneration` with `adoption_manager_handoff` true for that
+   exact generation. Inspect persisted progress after an interrupted response.
+5. Call `WaitGeneration` on the same deployment and generation to obtain readiness,
+   retirement and Applied. Direct delivery prepares documents and publishes
+   authorized access before startup. In PreviousSource mode, the existing
+   configuration stays available across the planned ServiceAccount rollout and
+   the account receives no Haby configuration permission.
+6. For the PreviousSource successor, import the complete new revision with an
+   updated image and selected startup documents. Keep the exact Resource,
+   Placement, Workload and unrelated settings. Create an ordinary ChangeSet
+   with the exact current Applied generation, then Plan, Check and Commit.
+   Submit and wait for the successor. The Host confirms the existing account
+   and activates delivery for the selected documents before dispatching the
+   same-UID target. Leave the old source available until all affected clients
+   have moved and the target's retirement and Applied are confirmed.
+
+The CLI can inspect a Plan with `habyctl plan get <plan-id>` and check it with
+`habyctl plan check <plan-id>`. Use the generated API for typed acquisition
+membership and the explicit handoff. The ordinary successor uses
+`habyctl changeset create <application-record-id> <revision-number> --expected-generation <generation>`
+and the existing Plan and Commit commands. The #320 operator rehearsal and CLI
+integration remain separate.
+
+Existing Deployment rollout strategy, readiness, scheduling capacity and
+application behavior determine availability. A ServiceAccount or image
+change can roll Pods under that strategy. Operational ownership metadata
+does not require a rollout. The migration does not guarantee uninterrupted
+availability.
+
+The scoped real fixture runs on the existing configured Linux Docker contour.
+Use `scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment
+-AdoptionMigration direct` or choose `previous` for the two-stage route. Both
+modes use an isolated catalog and namespace, preserve the normal qualification
+route, and produce bounded evidence. The full large-block qualification remains
+under the installed #337 policy.
+
 ## Common validation, deliverables and independent review instructions
 
 Code agent delivers scoped draft PR, linked issue, full HEAD/tree, focused regression

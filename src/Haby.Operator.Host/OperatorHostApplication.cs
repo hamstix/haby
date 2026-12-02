@@ -217,6 +217,8 @@ public static class OperatorHostApplication
             builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalAdoptionTakeoverAction(p.GetRequiredService<ISecretStore>(), role));
         builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalRuntimeIdentityAction(p.GetRequiredService<ISecretStore>(), adoptionAccountOnly: true));
         builder.Services.AddSingleton<IInternalActionHandler, InternalAdoptionHeadlessAction>();
+        builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalRuntimeIdentityAction(
+            p.GetRequiredService<ISecretStore>(), activateAdoptedDelivery: true));
         builder.Services.AddSingleton<InternalWorkloadConfiguration>(p => new(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<PostgreSqlDurableDeploymentPlanner>(), p.GetRequiredService<PostgreSqlConfigurationDocumentStore>(),

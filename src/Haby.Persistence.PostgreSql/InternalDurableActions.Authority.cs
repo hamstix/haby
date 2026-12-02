@@ -70,13 +70,15 @@ internal sealed partial class InternalDurableActions
             placement = pin.Declaration;
         }
         var manifestRow = await db.Revisions.AsNoTracking().SingleAsync(x => x.ApplicationRecordId == source.ApplicationRecordId && x.LocalRevisionNumber == source.RevisionNumber, token);
-        var installation = handler.EstablishesIdentity || handler.RequiresRuntimePublication
+        var installation = handler.RequiresInstallationIdentity
             ? await db.InstallationIdentities.AsNoTracking().Where(x => x.Singleton == 1).Select(x => x.Id).SingleOrDefaultAsync(token) : Guid.Empty;
         // Pure pre-acceptance shape validation has no installation authority; the final acceptance replaces this placeholder.
         var context = new InternalActionContext(key, inputs, subject, exact, prepared, manifestRow.ApplicationVersion, marker, managed, placement,
-            installation == Guid.Empty && handler.EstablishesIdentity ? managed : installation);
+            installation == Guid.Empty && handler.RequiresInstallationIdentity ? managed : installation);
         context = await AdoptionContextAsync(db, source, stageGraph, context, handler, token);
         context = await UpdateContextAsync(db, source, context, handler, token);
+        if (handler.RetainsIdentityFromRole is { } retainedRole)
+            context = await RetainedIdentityContextAsync(db, stageGraph, context, retainedRole, token);
         return (await RuntimeContextAsync(db, source, context, handler, token, completedRead), handler);
     }
 

@@ -26,10 +26,36 @@ internal sealed partial class InternalDurableActions
             bool Matches(IInternalActionHandler handler) => handler.Contract.Subject == subject && handler.Contract.ProviderKind == instance.ProviderKindId &&
                 handler.Contract.Configuration == revision.ConfigurationShapeId && handler.Contract.Implementation == exact.Implementation.Value;
             var selected = SubmissionDeploymentHandler(source, pair.Key, deploymentAction, Matches);
-            if (pair.Value.Count > 0 && handlers.Count(h => Matches(h) && h.EstablishesIdentity && h.Contract.Action == identityAction) != 1 ||
-                (DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate is not null || DurableOperationGraphCodec.Decode(source.GraphJson).Correction is not null) && selected is not IInternalRecipientObserver)
+            if (pair.Value.Count > 0)
+                _ = IdentitySubmissionHandler(source, pair.Key, identityAction, Matches);
+            if ((DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate is not null || DurableOperationGraphCodec.Decode(source.GraphJson).Correction is not null) &&
+                selected is not IInternalRecipientObserver)
                 throw new InvalidDataException("Exact submission support unavailable.");
         }
+    }
+
+    private IInternalActionHandler IdentitySubmissionHandler(DeploymentGenerationRow source, ProviderInput.Workload subject, string initialAction,
+        Func<IInternalActionHandler, bool> matches)
+    {
+        var retained = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members
+            .Single(x => x.Component == subject.Component.Value && x.Workload == subject.Id.Value).ActivateIdentityFromRole;
+        var candidates = handlers.Where(h => matches(h) && h.EstablishesIdentity &&
+            (retained is null ? h.Contract.Action == initialAction : h.RetainsIdentityFromRole == retained && h.UpdatesObject)).ToArray();
+        return candidates is [var handler] ? handler : throw new InvalidDataException("Exact runtime identity support unavailable.");
+    }
+
+    internal async Task<string> RuntimeIdentitySubmissionActionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        ProviderInput.Workload subject, string initialAction, CancellationToken token)
+    {
+        var exact = source.Inputs().Providers.Entries[subject];
+        var provider = Guid.Parse(exact.Instance.ToString());
+        var instance = await db.ProviderInstances.AsNoTracking().SingleAsync(x => x.Id == provider, token);
+        var revision = await db.ProviderConfigurationRevisions.AsNoTracking().SingleAsync(x => x.ProviderInstanceId == provider &&
+            x.RevisionNumber == exact.Configuration.Value, token);
+        var contract = source.Inputs().Providers.Declaration.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
+        return IdentitySubmissionHandler(source, subject, initialAction, h => h.Contract.Subject == contract &&
+            h.Contract.ProviderKind == instance.ProviderKindId && h.Contract.Configuration == revision.ConfigurationShapeId &&
+            h.Contract.Implementation == exact.Implementation.Value).Contract.Action;
     }
 
     private IInternalActionHandler SubmissionDeploymentHandler(DeploymentGenerationRow source, ProviderInput.Workload subject,

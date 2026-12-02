@@ -1231,14 +1231,22 @@ if($IsLinux){
         $binding=Join-Path $fixture ('tests/fixtures/runtime-consumer-images/'+$inputModel.key+'.json')
         New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($binding))|Out-Null
         [ordered]@{format=1;package=$HabyConsumerPackage;inputKey=$inputModel.key;digest=('sha256:'+('a'*64));builtSource=('b'*40);publisherSource=('c'*40);publisherRunId=1;proofArtifactSha256=('d'*64)}|ConvertTo-Json|Set-Content -LiteralPath $binding -Encoding utf8
-        foreach($operation in @('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt')){
+        foreach($operation in @('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-direct','migration-previous','migration-missing-receipt')){
             $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
                 if($file -ceq 'chmod'){$state.Private=$arguments[1];return $result}
                 if($file -ceq 'dotnet'){
                     $result.Output='synthetic-sdk/harness'
-                    if($arguments[0] -ceq 'run' -and '--staged-acquisition' -cin $arguments){
+                    if($arguments[0] -ceq 'run' -and ('--mixed-adoption-direct' -cin $arguments -or '--mixed-adoption-previous' -cin $arguments)){
+                        if($seconds -ne 240){throw 'Migration child bound changed'}
+                        $result.Output=if('--mixed-adoption-direct' -cin $arguments){
+                            'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'
+                        }else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
+                        $result.Output+="`nPASS staged owned namespace absent"
+                        if($operation -cne 'migration-missing-receipt'){$result.Output+="`nPASS staged owned catalog cleanup"}
+                        $result.Error='protected-migration-sentinel'
+                    }elseif($arguments[0] -ceq 'run' -and '--staged-acquisition' -cin $arguments){
                         if($seconds -ne 240){throw 'Staged child bound changed'}
                         $result.Output="PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied`nPASS staged owned namespace absent"
                         if($operation -cne 'staged-missing-receipt'){$result.Output+="`nPASS staged owned catalog cleanup"}
@@ -1274,9 +1282,10 @@ if($IsLinux){
                 return $result
             }.GetNewClosure()
             $evidence=Join-Path $fixture ($operation+'.txt');$caught=$false
-            try{& (Join-Path $fixture 'scripts/run-kubernetes-qualification.ps1') -Runtime docker -ConfiguredDeployment -CommandRunner $runner -EvidencePath $evidence|Out-Null}catch{$caught=$true}
+            $migration=if($operation -ceq 'migration-direct'){@{AdoptionMigration='direct'}}elseif($operation -cin @('migration-previous','migration-missing-receipt')){@{AdoptionMigration='previous'}}else{@{}}
+            try{& (Join-Path $fixture 'scripts/run-kubernetes-qualification.ps1') -Runtime docker -ConfiguredDeployment -CommandRunner $runner -EvidencePath $evidence @migration|Out-Null}catch{$caught=$true}
             $lines=@(Get-Content -LiteralPath $evidence)
-            if($caught -ne ($operation -cne 'none') -or !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private) -or $lines -match 'protected-.*-sentinel'){throw 'Configured bridge or cleanup control failed'}
+            if($caught -ne ($operation -cnotin @('none','migration-direct','migration-previous')) -or !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private) -or $lines -match 'protected-.*-sentinel'){throw 'Configured bridge or cleanup control failed'}
             if($operation -cin @('inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address') -and
                 ('Stage: harness-start' -cin $lines -or ('Copy failure: operation='+$operation) -cnotin $lines)){throw 'Configured primary failure lost'}
             if($operation -ceq 'harness-failure' -and ('Diagnostic workload: configured C07 failed' -cnotin $lines -or
@@ -1290,6 +1299,9 @@ if($IsLinux){
                 ('Stage: staged-acquisition-start' -cnotin $lines -or 'Harness: PASS' -cin $lines -or
                 'Failure: stage=harness; reason=staged-acquisition; category=RuntimeException' -cnotin $lines)){throw 'Staged failure earned configured gate credit'}
             if($operation -ceq 'none' -and ('Stage: staged-acquisition-completed' -cnotin $lines -or 'Harness: PASS' -cnotin $lines)){throw 'Staged success not verified'}
+            if($operation -ceq 'migration-missing-receipt' -and 'Harness: PASS' -cin $lines){throw 'Missing migration cleanup earned evidence'}
+            if($operation -cin @('migration-direct','migration-previous') -and ('Harness: PASS' -cnotin $lines -or
+                'Stage: staged-acquisition-start' -cin $lines -or 'PASS staged owned catalog cleanup' -cnotin $lines)){throw 'Scoped migration mode did not verify its own execution and cleanup'}
             Write-Output ('PASS configured bridge '+$operation+' (synthetic; no registry/image operation)')
         }
     }finally{Set-Location (Split-Path $PSScriptRoot -Parent);Remove-Item -LiteralPath $fixture -Recurse -Force}

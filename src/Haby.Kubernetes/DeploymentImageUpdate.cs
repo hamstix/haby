@@ -17,13 +17,17 @@ internal static class DeploymentImageUpdate
         try
         {
             if (remaining < 1) throw new InvalidDataException("Confirmed update history exceeds bound.");
-            if (previous.Subject is not ProviderInput.Workload workload || !WorkloadUpdateInputs.Same(previous.Inputs, target))
+            if (previous.Subject is not ProviderInput.Workload workload)
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             var old = InternalDeploymentAction.Resolve(previous);
             var next = InternalDeploymentAction.Resolve(target, targetVersion, workload);
-            DeploymentIntents.ValidatePreparation(next);
             var intent = DeploymentIntents.Decode(intentJson);
             var receipt = DeploymentIntents.DecodeReceipt(receiptJson);
+            if (previous.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource)
+                return CaptureDeliveryTransition(previous, target, workload, old, next, intent, receipt, intentJson, receiptJson);
+            if (!WorkloadUpdateInputs.Same(previous.Inputs, target))
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+            DeploymentIntents.ValidatePreparation(next);
             // Reconstruct the accepted old managed projection with its original bootstrap.
             // No target revision IDs or generation-specific runtime authority are invented.
             var previousReceipt = previous.Update is null ? null : InternalDeploymentAction.UpdateReceipt(previous, remaining - 1);
@@ -43,6 +47,44 @@ internal static class DeploymentImageUpdate
         }
         catch (Exception exception) when (exception is WorkloadContractException or JsonException) { throw new InvalidDataException("Deployment update shape or proof refused."); }
     }
+    private static DeploymentImageUpdateDocument CaptureDeliveryTransition(InternalActionContext previous,
+        DurablePlanningInputs target, ProviderInput.Workload subject, EffectiveWorkload before, EffectiveWorkload after,
+        DeploymentIntent intent, DeploymentReceipt receipt, string intentJson, string receiptJson)
+    {
+        if (previous.Key.Generation.Value != 1 || previous.Update is not null ||
+            target.Acquisitions.WorkloadAdoption is not null || !before.Declaration.Documents.IsEmpty ||
+            after.Declaration.Documents.IsEmpty || before.ImageReference == after.ImageReference ||
+            !WorkloadUpdateInputs.Same(previous.Inputs, target, subject))
+            throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+
+        var request = previous.Inputs.Acquisitions.WorkloadAdoption!.RequireMember(subject).Member;
+        KubernetesAdoptionPlanning.ValidateRequest(after, AdoptionConfigurationSource.HabyDelivery, request);
+        var proof = InternalAdoptionTakeoverAction.Proof(previous);
+        var original = proof.Objects.Single(x => x.Role == "deployment");
+        var projection = DeploymentIntents.ProjectionFor(before) with
+        {
+            AdoptedSelector = proof.Target.Selector,
+            AdoptedAccount = proof.Target.Account
+        };
+        if (proof.Target.Image != before.ImageReference || intent.TakeoverOperation is null ||
+            intent.Binding != proof.Provider || intent.Component != proof.Component || intent.Workload != proof.Workload ||
+            intent.Placement != proof.Placement || intent.PlacementRevision != proof.PlacementRevision ||
+            intent.Namespace != proof.Namespace || intent.Name != original.Name || intent.ExpectedUid != original.Uid ||
+            intent.Owner.ToString() != previous.Key.DeploymentId.ToString() || intent.TargetGeneration != previous.Key.Generation.Value ||
+            intent.Operation != previous.Marker || intent.ManagedWorkload != previous.ManagedIdentity ||
+            receipt.Uid != original.Uid || receipt.Binding != intent.Binding || receipt.Namespace != intent.Namespace ||
+            receipt.Name != intent.Name || receipt.Owner != intent.Owner || receipt.ManagedWorkload != intent.ManagedWorkload ||
+            receipt.TargetGeneration != intent.TargetGeneration || receipt.Operation != intent.Operation ||
+            DeploymentIntents.Encode(intent with { Target = projection }) != intentJson ||
+            DeploymentIntents.Encode(intent with { Target = receipt.Projection }) != intentJson)
+            throw new InvalidDataException("Original adopted Deployment proof mismatch.");
+
+        return new(1, "AdoptedDelivery", before.ImageReference, after.ImageReference, receipt.Uid, intentJson, receiptJson);
+    }
+
+    internal static bool ActivatesAdoptedDelivery(DurableActionPayload payload) => payload.Format == Format &&
+        JsonSerializer.Deserialize(payload.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)?.Classification == "AdoptedDelivery";
+
     internal static DurableActionPayload Payload(DeploymentImageUpdateDocument document) =>
         new(Format, JsonSerializer.Serialize(document, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument));
 }

@@ -162,7 +162,14 @@ public sealed class AdoptionPlanningTests
         Assert.False(KubernetesAdoptionOwnership.Confirmed(metadata, "test", "installed-api", "original-deployment", ownership));
     }
     [Fact]
-    public void Adoption_direct_target_appends_bootstrap_and_leaves_existing_entries()
+    public void Adoption_direct_target_appends_bootstrap_and_leaves_existing_entries() =>
+        AssertDeliveryPatch(successor: false);
+
+    [Fact]
+    public void Adopted_previous_source_successor_appends_bootstrap_without_reassigning_the_account() =>
+        AssertDeliveryPatch(successor: true);
+
+    private static void AssertDeliveryPatch(bool successor)
     {
         var workload = Target(true);
         var deployment = Deployment();
@@ -177,24 +184,44 @@ public sealed class AdoptionPlanningTests
             AdoptedSelector = proof.Baseline.Selector,
             AdoptedAccount = proof.Baseline.Account
         };
+        if (successor)
+        {
+            deployment.Spec.Template.Spec.ServiceAccountName = proof.Target.Account;
+            baseline = baseline with { AdoptedAccount = proof.Target.Account };
+        }
         var target = projection with { AdoptedSelector = proof.Target.Selector, AdoptedAccount = proof.Target.Account, Runtime = runtime };
         var intent = configured with
         {
             Namespace = proof.Namespace,
             Name = deployment.Metadata.Name,
-            TargetGeneration = 1,
+            TargetGeneration = successor ? 2 : 1,
             ExpectedUid = deployment.Metadata.Uid,
             LastConfirmed = baseline,
             Target = target,
-            TakeoverOperation = Guid.NewGuid()
+            TakeoverOperation = successor ? null : Guid.NewGuid(),
+            ActivatesAdoptedDelivery = successor
         };
         Assert.Equal(DeploymentIntents.Encode(intent), DeploymentIntents.Encode(DeploymentIntents.Decode(DeploymentIntents.Encode(intent))));
+        if (successor)
+        {
+            Assert.Throws<WorkloadContractException>(() => DeploymentIntents.Encode(intent with { ActivatesAdoptedDelivery = false }));
+            Assert.Throws<WorkloadContractException>(() => DeploymentIntents.Encode(intent with { TargetGeneration = 3 }));
+            Assert.Throws<WorkloadContractException>(() => DeploymentIntents.Encode(intent with { TakeoverOperation = Guid.NewGuid() }));
+            Assert.Throws<WorkloadContractException>(() => DeploymentIntents.Encode(intent with { Target = target with { Image = baseline.Image } }));
+            Assert.Throws<WorkloadContractException>(() => DeploymentIntents.Encode(intent with { Target = target with { Replicas = baseline.Replicas + 1 } }));
+            var occupied = DeploymentObjects.Read(deployment);
+            occupied["spec"]!["template"]!["spec"]!["containers"]![0]!["envFrom"] = new JsonArray();
+            Assert.Throws<InvalidDataException>(() => DeploymentObjects.Patch(occupied, intent));
+        }
         var patch = DeploymentObjects.Patch(DeploymentObjects.Read(deployment), intent);
         var paths = patch.Select(x => (string?)x!["path"]).ToArray();
         Assert.Contains("/spec/template/spec/containers/0/env/-", paths);
         Assert.Contains("/spec/template/spec/containers/0/volumeMounts", paths);
         Assert.Contains("/spec/template/spec/volumes", paths);
-        Assert.Contains("/spec/template/spec/serviceAccountName", paths);
+        if (successor)
+            Assert.DoesNotContain("/spec/template/spec/serviceAccountName", paths);
+        else
+            Assert.Contains("/spec/template/spec/serviceAccountName", paths);
         Assert.Contains("/spec/template/spec/automountServiceAccountToken", paths);
         Assert.Contains("/spec/template/spec/containers/0/image", paths);
         Assert.DoesNotContain("/spec/template/spec/containers/0/env", paths);

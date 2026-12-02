@@ -162,7 +162,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 return observed.SequenceEqual(plan.Graph.AdoptionProof) && DurableOperationGraphCodec.Fingerprint(inputs, plan.Graph) == row.Fingerprint
                     ? DurablePlanCurrentStatus.Current : DurablePlanCurrentStatus.PlanStale;
             }
-            var selected = await SelectInternalDocumentsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token);
+            var selected = await SelectInternalDocumentsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token, plan.Graph);
             if (plan.Graph.WorkloadUpdate is { } update)
             {
                 if (owner is null || (await CaptureWorkloadUpdateAsync(db, owner, inputs, plan.Graph, revision.ApplicationVersion.Value, handlers, selected, token)).Fingerprint != update.Fingerprint) return DurablePlanCurrentStatus.PlanStale;
