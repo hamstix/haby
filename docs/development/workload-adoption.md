@@ -102,6 +102,41 @@ Review focus: identity versus names, portable/installation boundary, codec reten
 closed typed inventory, drift projections, no create/adopt fallback, no new parallel
 planner, and unsupported runtime admission staying closed.
 
+### Preview an adoption Plan
+
+Use the generated operator `CreateChangeSet` API with ExpectedAbsence and the full
+stored Application revision. Put the installation request in
+`acquisitions.workload_adoption`. Select `PreviousSource` or `HabyDelivery`
+explicitly and give every Workload member its Component, Workload, exact Provider
+instance and configuration revision, and the namespace from its selected Placement.
+For Kubernetes, request Adopt for `deployment`, `service`, and `ingress` when
+enabled. Request Create for `service-account` and `headless` when enabled.
+The server derives names from existing naming rules. UID and observed state come
+from the Kubernetes API. Choose supported protected Import and Reference entries
+for Resources in the same request, including explicit #328 capability intent when
+applicable. An initial Application whose Resources are all explicit supported
+References can use this preview with typed Workload adoption. Each Reference
+uses its exact registered acquisition contract and frozen inputs. The existing
+ordinary executable #325 admission still requires a protected Import for
+this staged initial Workload shape.
+
+CreatePlan returns an adapter-tagged preview showing server-observed object
+identity, preserved Service allocation and routes, the accepted configuration
+source, and the managed change and rollout classification. CheckPlan re-reads
+exact objects and refuses stale identity or supported projection drift. Changes
+to resourceVersion or unrelated metadata alone leave the preview current. The
+current planner requires existing ports, probes, resource quantities and managed
+placement settings to match. It classifies supported image, ServiceAccount,
+bootstrap and Deployment scalar changes separately. Unsupported topology and
+reserved ownership or bootstrap fields refuse. No raw object bodies enter the Plan.
+The PreviousSource preview requires the existing image and does not request Haby
+bootstrap or configuration delivery.
+
+Commit refuses adoption in this slice. No desired deployment, action intent,
+configuration permission, or Kubernetes mutation comes from a preview. The
+optional adoption fields use the existing immutable ChangeSet and Plan document
+storage. No catalog migration or reset is required.
+
 ## C. Durable Workload adoption and dependency creation
 
 Depends on B. Goal: adopt existing objects and create the declared missing
@@ -119,6 +154,8 @@ Acceptance: real Kubernetes success, same-UID preservation, baseline drift,
 resourceVersion-only churn, replaced UID, foreign ownership, collision, controlled
 lost response and restart at dispatch/confirmation boundaries. Partial adoption
 resumes without repeat takeover, recreate, rollback or blind dependency cleanup.
+Confirm which Resource continuation can execute before admitting Commit. The
+Reference-only preview from slice B grants no executable Resource authority.
 No template rollout from bookkeeping alone. Missing evidence refuses, not repairs.
 
 Review focus: atomic markers/preconditions, observation evidence, stale executor
@@ -131,6 +168,9 @@ Depends on A-C and completed #325. Goal: one full revision and one generation
 import/reference Resources, explicitly pause at ResourcesReady, then adopt the
 Workload and reach truthful completion. Provide the exact generated API sequence
 and API-only CLI operator instructions without inventing undocumented endpoint names.
+Qualify a supported Reference-only continuation separately before exposing its
+Commit or advance. A readable Plan alone establishes neither Resource readiness
+nor management authority.
 
 Direct mode prepares exact configuration and authorized runtime access before new
 Pods start. Two-stage mode first adopts the old image/source; explicitly planned

@@ -9,8 +9,19 @@ namespace Haby.Kubernetes;
 /// <summary>Internal exact CREATE or bounded same-identity UPDATE adapter. The UPDATE
 /// registration requires catalog-verified original inputs and generation authority.</summary>
 internal sealed class InternalDeploymentAction(ISecretStore secrets,
-    Func<KubernetesConnection, DeploymentKernel>? fixtureKernel = null, bool update = false, Action<DeploymentRecipientDiagnostic>? recipientDiagnostic = null) : IInternalActionHandler, IInternalReadinessHandler, IInternalWorkloadUpdatePlanner, IInternalRecipientObserver, IInternalWorkloadCorrectionPlanner
+    Func<KubernetesConnection, DeploymentKernel>? fixtureKernel = null, bool update = false, Action<DeploymentRecipientDiagnostic>? recipientDiagnostic = null) : IInternalActionHandler, IInternalReadinessHandler, IInternalWorkloadUpdatePlanner, IInternalRecipientObserver, IInternalWorkloadCorrectionPlanner, IInternalWorkloadAdoptionPlanner
 {
+    public async ValueTask<DurableActionPayload> ObserveAdoptionAsync(InternalActionContext context, AdoptionConfigurationSource source,
+        WorkloadAdoptionMember request, CancellationToken token)
+    {
+        if (update) throw new InvalidDataException("Adoption planning capability unavailable.");
+        var effective = Resolve(context);
+        KubernetesAdoptionPlanning.ValidateRequest(effective, source, request);
+        var configuration = new KubernetesProviderConfigurationCodec().DecodeTyped(context.Configuration.PayloadJson);
+        using var access = await KubernetesClientFactory.CreateAccess(context.Provider.Environment, configuration, secrets, token);
+        return await KubernetesAdoptionPlanning.ObserveAsync(access.Client, effective, source, request, token);
+    }
+
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt) =>
         DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt));
     public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt)

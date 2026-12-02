@@ -79,7 +79,7 @@ public sealed partial class ManifestOperatorService
                     SharingRequest = Payload(x.SharingRequest),
                     ImportRequestId = x.ImportRequestId.Length == 0 ? null : Guid.TryParse(x.ImportRequestId, out var importId) && importId != Guid.Empty ? importId : throw new ArgumentException("Invalid protected import request."),
                     ManagementCapability = x.Management is null ? null : OperationContractId.Create(x.Management.Capability)
-                }));
+                }), Adoption(request.Acquisitions.WorkloadAdoption));
                 _ = ResourceAcquisitionIntentCodec.Encode(acquisitions);
             }
             catch (Exception error) when (error is ArgumentException or InvalidDataException)
@@ -112,6 +112,13 @@ public sealed partial class ManifestOperatorService
                     ?? throw new InvalidOperationException("Committed ChangeSet was not found."))
         };
     }
+
+    private static WorkloadAdoptionIntent? Adoption(WorkloadAdoptionRequest? request) => request is null ? null :
+        new((AdoptionConfigurationSource)request.Source, request.Members.Select(x =>
+            new WorkloadAdoptionMember(x.Component, x.Workload,
+                Guid.TryParseExact(x.ProviderInstanceId, "D", out var provider) ? provider : throw new ArgumentException("Invalid Provider."),
+                x.ProviderConfigurationRevision, x.Scope, x.Objects.Select(o =>
+                    new AdoptionObjectIntent(o.Role, (AdoptionObjectAction)o.Action)).ToArray())).ToArray());
 
     private static DurableActionPayload? Payload(AcquisitionPayload? value) => value is null ? null : new(value.Format, value.Json);
 
@@ -315,6 +322,7 @@ public sealed partial class ManifestOperatorService
         result.ResourceManagement.AddRange(value.Inputs.Acquisitions.Resources.Where(x => x.ManagementCapability is not null &&
             value.Graph.Nodes.Any(n => n.ResourceId == x.Resource)).Select(x => new PlannedResourceManagement
             { Resource = x.Resource.Value, Capability = x.ManagementCapability!.Value }));
+        result.WorkloadAdoption.AddRange(value.Graph.AdoptionProof.Select(x => new AcquisitionPayload { Format = x.Format, Json = x.Json }));
         result.ProviderInputs.AddRange(ProviderInputSummaries(value.Inputs));
         result.Operations.AddRange(OperationSummaries(value.Graph));
         var names = descriptions.Targets(value);

@@ -49,6 +49,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var app = Guid.Parse(application.ToString());
             var references = acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Reference);
             var workloads = accepted.Declaration.Spec.Components.Values.Any(x => x.Workloads.Count > 0);
+            if (acquisitions.WorkloadAdoption is not null && (!workloads || precondition is not DeploymentPrecondition.ExpectedAbsence ||
+                acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Provision)))
+                return new(DurableChangeSetCreateStatus.UnsupportedShape);
             if ((references || hasNewImport) && precondition is DeploymentPrecondition.ExpectedGeneration expected)
             {
                 var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x =>
@@ -81,13 +84,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 InternalResourceStage.SupportsProtectedAcquisition(acquisitions);
             if (hasNewImport && workloads && !staged)
                 return new(DurableChangeSetCreateStatus.ImportNotSupported);
-            if (references && workloads && precondition is DeploymentPrecondition.ExpectedAbsence && !staged)
+            var referencePreview = InternalResourceStage.SupportsReferenceAdoptionPreview(acquisitions);
+            if (references && workloads && precondition is DeploymentPrecondition.ExpectedAbsence && !staged && !referencePreview)
                 return new(DurableChangeSetCreateStatus.ReferenceNotSupported);
             acquisitions.Validate(accepted.Declaration.Spec);
             if (accepted.Declaration.Spec.Resources.Count > 0)
             {
                 if (precondition is DeploymentPrecondition.ExpectedAbsence && DurableActionAdmission.SingleAlias(accepted.Declaration.Spec) is null &&
-                    !SupportsInitialObservationComposition(accepted.Declaration.Spec, acquisitions))
+                    !referencePreview && !SupportsInitialObservationComposition(accepted.Declaration.Spec, acquisitions))
                     return new(DurableChangeSetCreateStatus.UnsupportedShape);
                 var captured = await CaptureResourceProvidersAsync(db, accepted.Declaration, environment, token);
                 if (captured.Status != DurablePlanStatus.Planned) return new(captured.Status == DurablePlanStatus.AliasNotResolved
@@ -161,7 +165,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (expectedRequests.Any(x => x is null)) return null;
             var linkedRequests = await db.OperatorImportRequestRecords.AsNoTracking().Where(x => x.ChangeSet == saved.Id)
                 .Select(x => x.Id).ToArrayAsync(token);
-            return expectedRequests.Select(x => x!.Value).ToHashSet().SetEquals(linkedRequests) ? new(declarations) : null;
+            return expectedRequests.Select(x => x!.Value).ToHashSet().SetEquals(linkedRequests) ? new(declarations, acquired.WorkloadAdoption) : null;
         }
         catch (Exception error) when (error is ArgumentException or InvalidDataException or InvalidOperationException or System.Text.Json.JsonException)
         { return null; }

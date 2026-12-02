@@ -53,4 +53,47 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         return selected;
     }
 
+    internal async Task<DurableActionPayload[]> CaptureAdoptionAsync(ManifestCatalogDbContext db, DurablePlanningInputs inputs,
+        string applicationVersion, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token)
+    {
+        var request = inputs.Acquisitions.WorkloadAdoption ?? throw new InvalidDataException("Adoption intent required.");
+        var members = request.Members;
+        var subjects = inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>().ToHashSet();
+        if (!subjects.SetEquals(members.Select(x => new ProviderInput.Workload(ManifestLocalId.Create(x.Component), ManifestLocalId.Create(x.Workload)))))
+            throw new InvalidDataException("Adoption declaration coverage mismatch.");
+        var result = new List<DurableActionPayload>(members.Length);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(20));
+        try
+        {
+            foreach (var member in members)
+            {
+                var subject = new ProviderInput.Workload(ManifestLocalId.Create(member.Component), ManifestLocalId.Create(member.Workload));
+                var exact = inputs.Providers.Entries[subject];
+                if (Guid.Parse(exact.Instance.ToString()) != member.Provider || exact.Configuration.Value != member.Configuration || exact.Placement is null)
+                    throw new InvalidDataException("Adoption Provider scope mismatch.");
+                var environment = Guid.Parse(inputs.Environment.ToString());
+                var instance = await db.ProviderInstances.AsNoTracking().SingleAsync(x => x.Id == member.Provider && x.EnvironmentRecordId == environment, budget.Token);
+                var revision = await db.ProviderConfigurationRevisions.AsNoTracking().SingleAsync(x => x.ProviderInstanceId == member.Provider &&
+                    x.EnvironmentRecordId == environment && x.RevisionNumber == member.Configuration && x.IsSealed &&
+                    x.ImplementationId == exact.Implementation.Value, budget.Token);
+                if (!await CodecAvailableAsync(db, revision, budget.Token))
+                    throw new InvalidDataException("Adoption Provider input unavailable.");
+                var type = inputs.Providers.Declaration.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
+                var matching = handlers.Where(x => !x.UpdatesObject && x is IInternalWorkloadAdoptionPlanner && x.Contract.Subject == type &&
+                    x.Contract.ProviderKind == instance.ProviderKindId && x.Contract.Configuration == revision.ConfigurationShapeId &&
+                    x.Contract.Implementation == revision.ImplementationId).ToArray();
+                if (matching is not [IInternalWorkloadAdoptionPlanner planner])
+                    throw new InvalidDataException("Adoption capability unavailable.");
+                var key = new DurableOperationKey(ApplicationDeploymentId.New(), DeploymentGeneration.Create(1), OperationId.Create("adoption-preview"));
+                var context = new InternalActionContext(key, inputs, subject, exact, PreparedConfiguration(instance.ProviderKindId, revision),
+                    applicationVersion, Guid.Empty, Guid.Empty, InternalPlacementInput.Decode(exact.Placement).Declaration);
+                result.Add(await planner.ObserveAdoptionAsync(context, request.Source, member, budget.Token));
+            }
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        { throw new InvalidDataException("Adoption observation budget expired."); }
+        return result.ToArray();
+    }
+
 }

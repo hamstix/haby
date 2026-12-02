@@ -1,0 +1,133 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Haby.Application;
+using Haby.Kubernetes.Contracts;
+using k8s;
+using k8s.Models;
+using Xunit;
+
+namespace Haby.Kubernetes.Tests;
+
+public sealed class AdoptionPlanningTests
+{
+    private static EffectiveWorkload Target(bool direct) => PreparationTests.Resolve(
+        """
+        {"image":{"reference":"registry.example/app:v1"},"nameOverride":"installed-api",
+         "ports":{"web":{"containerPort":8080}},
+         "routes":[{"hostLabel":"orders","path":"/","port":"web","pathType":"Prefix"}],
+         "configuration":{"documents":["settings"]}}
+        """,
+        """
+        {"namespace":"test","service":{"enabled":true},"headlessService":{"enabled":true},
+         "ingress":{"enabled":true,"domain":"example.test","className":"private","tlsSecret":"existing-tls"},
+         "runtimeConfiguration":{"endpoint":"https://runtime.example.test/","tls":{"mode":"system"}}}
+        """) with
+    { ImageReference = direct ? "registry.example/app:v2" : "registry.example/app:v1" };
+
+    private static WorkloadAdoptionMember Request(EffectiveWorkload workload) => new(workload.Input.Component.Value, workload.Input.Id.Value,
+        Guid.Parse(workload.Provider.Instance.ToString()), workload.Provider.Configuration.Value, "test",
+        [new("deployment", AdoptionObjectAction.Adopt), new("service", AdoptionObjectAction.Adopt), new("ingress", AdoptionObjectAction.Adopt),
+         new("service-account", AdoptionObjectAction.Create), new("headless", AdoptionObjectAction.Create)]);
+
+    private static V1Deployment Deployment() => KubernetesJson.Deserialize<V1Deployment>("""
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"installed-api","namespace":"test","uid":"original-deployment","resourceVersion":"1"},
+         "spec":{"selector":{"matchLabels":{"app":"installed"}},"template":{"metadata":{"labels":{"app":"installed","injected":"keep"}},
+         "spec":{"containers":[{"name":"app","image":"registry.example/app:v1","ports":[{"name":"web","containerPort":8080}],
+            "env":[{"name":"EXISTING","value":"synthetic-private-value"}]},{"name":"injected","image":"registry.example/sidecar:v1"}]}}}}
+        """);
+
+    private static V1Service Service() => KubernetesJson.Deserialize<V1Service>("""
+        {"apiVersion":"v1","kind":"Service","metadata":{"name":"installed-api","namespace":"test","uid":"original-service"},
+         "spec":{"clusterIP":"10.43.1.5","clusterIPs":["10.43.1.5"],"ipFamilies":["IPv4"],"ipFamilyPolicy":"SingleStack",
+         "selector":{"app":"installed"},"ports":[{"name":"web","port":80,"targetPort":"web"}]}}
+        """);
+
+    private static V1Ingress Ingress() => KubernetesJson.Deserialize<V1Ingress>("""
+        {"apiVersion":"networking.k8s.io/v1","kind":"Ingress","metadata":{"name":"installed-api","namespace":"test","uid":"original-ingress"},
+         "spec":{"ingressClassName":"private","tls":[{"hosts":["orders.example.test"],"secretName":"existing-tls"}],
+          "rules":[{"host":"orders.example.test","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"installed-api","port":{"number":80}}}}]}}]}}
+        """);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Adoption_projects_exact_original_inventory_and_distinguishes_configuration_sources(bool direct)
+    {
+        var target = Target(direct);
+        var source = direct ? AdoptionConfigurationSource.HabyDelivery : AdoptionConfigurationSource.PreviousSource;
+        var request = Request(target);
+        var deployment = Deployment();
+        var proof = KubernetesAdoptionPlanning.Project(target, source, request, deployment, Service(), Ingress(), false, false);
+        var encoded = JsonSerializer.Serialize(proof, AdoptionProofJson.Default.KubernetesAdoptionProof);
+        Assert.Equal("original-deployment", proof.Objects.Single(x => x.Role == "deployment").Uid);
+        Assert.Equal("original-service", proof.Objects.Single(x => x.Role == "service").Uid);
+        Assert.Equal("original-ingress", proof.Objects.Single(x => x.Role == "ingress").Uid);
+        Assert.Equal("installed-api-runtime", proof.Objects.Single(x => x.Role == "service-account").Name);
+        Assert.Equal("installed-api-headless", proof.Objects.Single(x => x.Role == "headless").Name);
+        Assert.Equal("10.43.1.5", Assert.Single(proof.Service.Addresses));
+        Assert.Equal("web", Assert.Single(proof.Routes).Port);
+        Assert.Equal(proof.Baseline.Selector, proof.Target.Selector);
+        Assert.True(proof.PodTemplateRollout);
+        Assert.True(proof.HeadlessSelectsExistingPods);
+        Assert.Equal(direct, proof.Changes.Contains("configuration-bootstrap"));
+        Assert.Equal(direct, proof.Changes.Contains("image"));
+        var sameAccount = Deployment();
+        sameAccount.Spec.Template.Spec.ServiceAccountName = "installed-api-runtime";
+        var unchangedPod = KubernetesAdoptionPlanning.Project(target, source, request, sameAccount, Service(), Ingress(), false, false);
+        Assert.Equal(direct, unchangedPod.PodTemplateRollout);
+        Assert.Equal(encoded, JsonSerializer.Serialize(JsonSerializer.Deserialize(encoded, AdoptionProofJson.Default.KubernetesAdoptionProof), AdoptionProofJson.Default.KubernetesAdoptionProof));
+        Assert.DoesNotContain("synthetic-private-value", encoded, StringComparison.Ordinal);
+        Assert.DoesNotContain("resourceVersion", encoded, StringComparison.Ordinal);
+        deployment.Metadata.ResourceVersion = "20";
+        deployment.Metadata.Annotations = new Dictionary<string, string> { ["external"] = "new-value" };
+        Assert.Equal(encoded, JsonSerializer.Serialize(KubernetesAdoptionPlanning.Project(target, source, request, deployment, Service(), Ingress(), false, false),
+            AdoptionProofJson.Default.KubernetesAdoptionProof));
+        deployment.Metadata.Uid = "replacement";
+        Assert.NotEqual(encoded, JsonSerializer.Serialize(KubernetesAdoptionPlanning.Project(target, source, request, deployment, Service(), Ingress(), false, false),
+            AdoptionProofJson.Default.KubernetesAdoptionProof));
+    }
+
+    [Fact]
+    public void Adoption_refuses_scope_inventory_foreign_identity_occupied_or_missing_objects()
+    {
+        var target = Target(false);
+        var request = Request(target);
+        var source = AdoptionConfigurationSource.PreviousSource;
+        var deployment = Deployment();
+        var service = Service();
+        var ingress = Ingress();
+        Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, source, request with { Provider = Guid.NewGuid() }, deployment, service, ingress, false, false));
+        Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, source, request with { Scope = "foreign" }, deployment, service, ingress, false, false));
+        Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, source, request with { Objects = request.Objects[..^1] }, deployment, service, ingress, false, false));
+        Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, source, request, deployment, service, ingress, true, false));
+        Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, source, request, deployment, service, ingress, false, true));
+        Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, source, request, deployment, service, null, false, false));
+        deployment.Metadata.Labels = new Dictionary<string, string> { [DeploymentIntents.OwnerKey] = "foreign" };
+        Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, source, request, deployment, service, ingress, false, false));
+        deployment.Metadata.Labels.Clear();
+        deployment.Metadata.Name = "other";
+        Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, source, request, deployment, service, ingress, false, false));
+        deployment.Metadata.Name = "installed-api";
+        service.Spec.Selector["app"] = "foreign";
+        Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, source, request, deployment, service, ingress, false, false));
+    }
+    [Fact]
+    public void Adoption_direct_delivery_requires_unoccupied_bootstrap_paths_and_explicit_environment()
+    {
+        var target = Target(true);
+        var request = Request(target);
+        void Refused(Action<V1PodSpec> mutate)
+        {
+            var deployment = Deployment();
+            mutate(deployment.Spec.Template.Spec);
+            Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, AdoptionConfigurationSource.HabyDelivery,
+                request, deployment, Service(), Ingress(), false, false));
+        }
+
+        Refused(pod => pod.Containers[0].VolumeMounts = [new() { MountPath = "/", Name = "foreign" }]);
+        Refused(pod => pod.Containers[0].VolumeMounts = [new() { MountPath = "/var/run/haby/", Name = "foreign" }]);
+        Refused(pod => pod.Containers[0].EnvFrom = [new() { ConfigMapRef = new() { Name = "external" } }]);
+        Refused(pod => pod.InitContainers = [new() { Name = "init", VolumeMounts = [new() { MountPath = "/elsewhere", Name = "haby-runtime-token" }] }]);
+        Refused(pod => pod.InitContainers = [new() { Name = "init", Env = [new() { Name = "HABY_RUNTIME_BOOTSTRAP" }] }]);
+    }
+}

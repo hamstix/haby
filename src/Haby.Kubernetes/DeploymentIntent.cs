@@ -68,7 +68,7 @@ public static class DeploymentIntents
         Validate(intent); return intent;
     }
 
-    private static DeploymentProjection ProjectionFor(EffectiveWorkload workload)
+    internal static DeploymentProjection ProjectionFor(EffectiveWorkload workload)
     {
         var d = workload.Declaration; var s = workload.Settings; var p = workload.Placement;
         if (!d.Documents.IsEmpty)
