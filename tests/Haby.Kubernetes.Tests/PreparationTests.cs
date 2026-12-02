@@ -11,6 +11,9 @@ namespace Haby.Kubernetes.Tests;
 public sealed class PreparationTests
 {
     internal static EffectiveWorkload Resolve(string properties = """{"image":{"reference":"registry.example/app:v1"}}""", string placementSpec = """{"namespace":"test"}""")
+        => Resolve(properties, placementSpec, out _);
+
+    internal static EffectiveWorkload Resolve(string properties, string placementSpec, out NormalizedApplicationManifest manifest)
     {
         var envelope = JsonNode.Parse("""
             {"applicationVersion":"1.0.0","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"orders"},
@@ -19,7 +22,7 @@ public sealed class PreparationTests
             """u8)!;
         envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"] = JsonNode.Parse(properties);
         var catalog = new ManifestContractCatalog([], [KubernetesContract.Definition], [], []);
-        var manifest = Assert.IsType<ManifestCandidateResult.Valid>(ManifestCandidatePipeline.Prepare(Encoding.UTF8.GetBytes(envelope.ToJsonString()), catalog)).Candidate.Declaration;
+        manifest = Assert.IsType<ManifestCandidateResult.Valid>(ManifestCandidatePipeline.Prepare(Encoding.UTF8.GetBytes(envelope.ToJsonString()), catalog)).Candidate.Declaration;
         var environment = EnvironmentRecordId.New(); var provider = ProviderInstanceId.New(); var revision = ProviderConfigurationRevisionNumber.Create(3);
         var implementation = ProviderImplementationId.Create("haby.kubernetes/v1"); var alias = ProviderAlias.Create("kubernetes.primary");
         var exact = new ExactProviderResolution(new ProviderInput.Workload(ManifestLocalId.Create("api"), ManifestLocalId.Create("main")), environment, alias, provider, revision, implementation);

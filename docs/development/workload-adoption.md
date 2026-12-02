@@ -239,8 +239,11 @@ startup, readiness/retirement, no bypass via legacy mode and honest runtime evid
    request ID. Keep the existing database and login available.
 2. Call `CreateChangeSet` with expected absence, the full revision reference,
    exact Resource acquisition members and typed Workload adoption membership.
-   Choose `HabyDelivery` or `PreviousSource` explicitly. A Reference uses its
-   registered input contract. Management authority, if required, is a separate
+   Choose `HabyDelivery` or `PreviousSource` explicitly. The supported two-stage
+   successor starts with no Haby documents selected on the PreviousSource
+   Workload. Its component may already declare the documents it will select
+   at transition. A Reference uses its registered input contract.
+   Management authority, if required, is a separate
    typed selection on the relevant import member.
 3. Call `CreatePlan`, read the expected identities and rollout preview, then call
    `CheckPlan`. Change the Plan if meaningful baseline state has drifted before
@@ -280,9 +283,13 @@ availability.
 The scoped real fixture runs on the existing configured Linux Docker contour.
 Use `scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment
 -AdoptionMigration direct` or choose `previous` for the two-stage route. Both
-modes use an isolated catalog and namespace, preserve the normal qualification
-route, and produce bounded evidence. The full large-block qualification remains
-under the installed #337 policy.
+modes use an isolated catalog and namespace and produce bounded evidence.
+Ordinary and installed Merge run both focused modes in the configured job,
+after the existing configured and staged checks on the same disposable node.
+The separate [large-block workflow](../../.github/workflows/block-postgresql.yml)
+runs the full PostgreSQL regression against exact main after the declared
+`workload-adoption-328-331` block is merged under #337. The two focused
+configured runs do not replace that block qualification.
 
 ## Common validation, deliverables and independent review instructions
 

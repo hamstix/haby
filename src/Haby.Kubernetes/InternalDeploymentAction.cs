@@ -60,11 +60,17 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public bool ValidateObservation(string intent, string receipt, RolloutObservation observation) => DeploymentReadiness.Validate(intent, receipt, observation);
     public async ValueTask<RolloutObservation> ReadinessAsync(InternalActionContext context, string intent, string receipt, CancellationToken token) =>
         await Kernel(context).ReadinessAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), token,
-            verifyAdoption: adoption ? (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, context, ct) : null);
+            verifyAdoption: VerifyAdoption(context));
     public async ValueTask<RolloutObservation> ReadinessAsync(InternalActionContext context, string intent, string receipt,
         IReadinessReadAdmission admission, CancellationToken token) =>
         await Kernel(context).ReadinessAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), token, admission,
-            adoption ? (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, context, ct, admission) : null);
+            VerifyAdoption(context, admission));
+    internal Func<k8s.Kubernetes, CancellationToken, Task>? VerifyAdoption(InternalActionContext context, IReadinessReadAdmission? admission = null)
+    {
+        var original = adoption ? context : context.Update?.Original;
+        if (original?.Inputs.Acquisitions.WorkloadAdoption is null) return null;
+        return (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, original, ct, admission);
+    }
     public InternalManagedTarget ManagedTarget(InternalActionContext context) => RuntimeIdentityCodec.Target(Resolve(context));
     public string Prepare(InternalActionContext context)
     {
@@ -274,12 +280,12 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     {
         if (!Validate(context, payload)) return new(InternalActionOutcome.Refused, "intent-invalid");
         return Result(await Kernel(context).ExecuteAsync(DeploymentIntents.Decode(payload),
-            adoption ? (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, context, ct) : null, token));
+            VerifyAdoption(context), token));
     }
     public async ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token)
     {
         if (!Validate(context, payload)) return new(InternalActionOutcome.Refused, "intent-invalid");
         return Result(await Kernel(context).ObserveAsync(DeploymentIntents.Decode(payload),
-            adoption ? (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, context, ct) : null, token));
+            VerifyAdoption(context), token));
     }
 }

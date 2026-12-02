@@ -49,6 +49,17 @@ function RuntimeCall([string[]]$Arguments,[int]$Seconds=$CommandTimeoutSeconds) 
     }
     return $result.Output
 }
+function Assert-MigrationEvidence([string]$Mode,$Result) {
+    $expected=if($Mode -ceq 'direct'){'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'}else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
+    $lines=@($Result.Output -split "`r?`n")
+    if($Result.ExitCode -isnot [int] -or $Result.ExitCode -ne 0){throw 'Scoped migration harness failed.'}
+    foreach($marker in @($expected,'PASS staged owned namespace absent','PASS staged owned catalog cleanup')){
+        if(@($lines | Where-Object { $_ -ceq $marker }).Count -ne 1){throw 'Required migration evidence missing or repeated.'}
+    }
+    $record.Add($expected)
+    $record.Add("PASS migration-$Mode-owned-namespace-absent")
+    $record.Add("PASS migration-$Mode-owned-catalog-cleanup")
+}
 function Start-CopyOperation([ValidateSet('copy-server-ca','copy-admin-certificate','copy-admin-key','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address')][string]$Id) {
     $script:copyOperation=$Id; $script:copyNativeExit=$null
     $record.Add('Copy operation: '+$Id+'; state=start')
@@ -170,11 +181,7 @@ try {
         $reason='nonzero';throw 'Harness failed.'
     }
     if($AdoptionMigration){
-        $expected=if($AdoptionMigration -ceq 'direct'){'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'}else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
-        $markers=@($expected,'PASS staged owned namespace absent','PASS staged owned catalog cleanup')
-        $lines=@(($result.Output+"`n") -split "`r?`n")
-        foreach($line in $lines){if($line -cin $markers){$record.Add($line)}}
-        if(@($markers | Where-Object { $_ -cnotin $lines }).Count){throw 'Required migration evidence missing.'}
+        Assert-MigrationEvidence $AdoptionMigration $result
     }elseif($DeploymentKernel -or $ConfiguredDeployment){
         if($workloadEvidence.Status -cne 'valid'){$reason='diagnostic-invalid';throw 'Workload evidence invalid.'}
         if($workloadEvidence.HasFailure){$reason='diagnostic-failed';throw 'Workload failure record present.'}
@@ -201,6 +208,14 @@ try {
             throw 'Staged configured acquisition failed.'
         }
         $record.Add('Stage: staged-acquisition-completed')
+        foreach($mode in @('direct','previous')){
+            $reason="migration-$mode"
+            $record.Add("Stage: migration-$mode-start")
+            $migration=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--',
+                'https://127.0.0.1:16443',$private,("--mixed-adoption-"+$mode)) 240
+            Assert-MigrationEvidence $mode $migration
+            $record.Add("Stage: migration-$mode-completed")
+        }
     }
     $record.Add('Harness: PASS')
 } catch {

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Haby.Application;
+using Haby.Domain;
 using Haby.Kubernetes.Contracts;
 using k8s;
 using k8s.Models;
@@ -168,6 +169,102 @@ public sealed class AdoptionPlanningTests
     [Fact]
     public void Adopted_previous_source_successor_appends_bootstrap_without_reassigning_the_account() =>
         AssertDeliveryPatch(successor: true);
+
+    [Fact]
+    public async Task Adopted_successor_refuses_retained_service_drift_in_dispatch_recovery_and_readiness()
+    {
+        const string placementSpec = """
+            {"namespace":"test","service":{"enabled":true},
+             "runtimeConfiguration":{"endpoint":"https://runtime.example.test/","tls":{"mode":"system"}}}
+            """;
+        var old = PreparationTests.Resolve("""
+            {"image":{"reference":"registry.example/app:v1"},"nameOverride":"installed-api",
+             "ports":{"web":{"containerPort":8080}}}
+            """, placementSpec, out var manifest);
+        var member = Request(old) with
+        {
+            Objects = [new("deployment", AdoptionObjectAction.Adopt), new("service", AdoptionObjectAction.Adopt),
+                new("service-account", AdoptionObjectAction.Create)]
+        };
+        var raw = Deployment();
+        var service = Service();
+        var proof = KubernetesAdoptionPlanning.Project(old, AdoptionConfigurationSource.PreviousSource,
+            member, raw, service, null, false, false);
+        var plannedPlacement = new KubernetesPlacementCodec().Decode(System.Text.Encoding.UTF8.GetBytes("""
+            {"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"standard","revision":1},"spec":
+            """ + placementSpec + "}"));
+        var provider = old.Provider with { Placement = InternalPlacementInput.Encode(Guid.NewGuid(), plannedPlacement) };
+        var revision = ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1));
+        var scopes = ConfigurationPlanningSnapshot.Targets(manifest).Select(t => new ConfigurationPlanningScope(t, null, new(t, [])));
+        var inputs = new DurablePlanningInputs(provider.Environment, EnvironmentId.Create("test"), revision, new(manifest, provider.Environment, [provider]))
+        {
+            Configuration = ConfigurationPlanningSnapshot.Prepare(revision, manifest, scopes, []).Snapshot,
+            Acquisitions = new([], new(AdoptionConfigurationSource.PreviousSource, [member]))
+        };
+        var key = new DurableOperationKey(ApplicationDeploymentId.New(), DeploymentGeneration.Create(1), OperationId.Create("adoption"));
+        var owner = Guid.Parse(key.DeploymentId.ToString());
+        var managed = Guid.NewGuid();
+        var marker = Guid.NewGuid();
+        var ownership = new AdoptionOwnership(owner, managed, 1, marker);
+        var serviceReceipt = new AdoptionTakeoverReceipt(new(1, "service", proof, ownership), service.Metadata.Uid, ConfirmationSource.Response);
+        var previous = new InternalActionContext(key, inputs, old.Input, provider, null!, "1.0.0", marker, managed,
+            plannedPlacement, Adoption: new(KubernetesAdoptionPlanning.Format,
+                JsonSerializer.Serialize(proof, AdoptionProofJson.Default.KubernetesAdoptionProof)),
+            AdoptionReceipts: new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["service"] = JsonSerializer.Serialize(serviceReceipt, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt)
+            });
+        _ = InternalAdoptionTakeoverAction.Proof(previous);
+        var context = previous with { Update = new(previous, new("fixture", "{}"), "", "") };
+        var verify = new InternalDeploymentAction(null!, update: true).VerifyAdoption(context);
+        Assert.NotNull(verify);
+        var prior = DeploymentIntents.ProjectionFor(old) with { AdoptedSelector = proof.Target.Selector, AdoptedAccount = proof.Target.Account };
+        var runtime = ConfiguredDeploymentTests.Intent().Target.Runtime! with { ServiceAccount = proof.Target.Account };
+        var target = prior with { Image = "registry.example/app:v2", Runtime = runtime };
+        var intent = new DeploymentIntent(4, proof.Provider, proof.Component, proof.Workload, proof.Placement, proof.PlacementRevision,
+            proof.Namespace, raw.Metadata.Name, owner, managed, 2, Guid.NewGuid(), target, raw.Metadata.Uid, prior, ActivatesAdoptedDelivery: true);
+        raw.Spec.Template.Spec.ServiceAccountName = proof.Target.Account;
+        raw.Metadata.Labels = new Dictionary<string, string> { [DeploymentIntents.OwnerKey] = owner.ToString("N"), [DeploymentIntents.ManagedKey] = managed.ToString("N") };
+        var receipt = new DeploymentReceipt(4, intent.Binding, intent.Namespace, intent.Name, intent.Owner, intent.ManagedWorkload,
+            intent.TargetGeneration, intent.Operation, raw.Metadata.Uid, 2, target, ConfirmationSource.Response);
+        foreach (var replaced in new[] { false, true })
+        {
+            var changed = Service();
+            changed.Metadata.Uid = replaced ? "replacement" : service.Metadata.Uid;
+            changed.Metadata.Labels = raw.Metadata.Labels;
+            changed.Metadata.Annotations = new Dictionary<string, string>
+            {
+                [DeploymentIntents.OperationKey] = marker.ToString("N"),
+                [DeploymentIntents.GenerationKey] = "1"
+            };
+            if (!replaced) changed.Spec.Ports[0].Port++;
+            var methods = new List<string>();
+            var services = 0;
+            var kernel = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
+                new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" },
+                    new KernelTests.FakeApi((request, _) =>
+                    {
+                        methods.Add(request.Method.Method);
+                        if (!request.RequestUri!.AbsolutePath.Contains("/services/", StringComparison.Ordinal))
+                            return KernelTests.Reply(200, DeploymentObjects.Read(raw));
+                        services++;
+                        return KernelTests.Reply(200, JsonNode.Parse(KubernetesJson.Serialize(changed))!.AsObject());
+                    })))));
+            var executed = await kernel.ExecuteAsync(intent, verify, default);
+            Assert.Equal(0, executed.WriteDispatches);
+            Assert.Null(executed.Receipt);
+            var observed = await kernel.ObserveAsync(intent, verify, default);
+            Assert.Null(observed.Receipt);
+            var readiness = await kernel.ReadinessAsync(intent, receipt, default, verifyAdoption: verify);
+            Assert.Equal(3, services);
+            Assert.Equal(new[] { "GET", "GET", "GET", "GET", "GET" }, methods);
+            using var dependencyOnly = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" },
+                new KernelTests.FakeApi((_, _) => KernelTests.Reply(200, JsonNode.Parse(KubernetesJson.Serialize(changed))!.AsObject())));
+            var refusal = await Assert.ThrowsAsync<InvalidDataException>(() => verify!(dependencyOnly, default));
+            Assert.Equal(replaced ? "Adopted object drift." : "Service adoption baseline changed.", refusal.Message);
+            Assert.Equal(RolloutOutcome.Conflict, readiness.Outcome);
+        }
+    }
 
     private static void AssertDeliveryPatch(bool successor)
     {

@@ -1298,10 +1298,11 @@ if($IsLinux){
             if($operation -in @('staged-failure','staged-missing-receipt') -and
                 ('Stage: staged-acquisition-start' -cnotin $lines -or 'Harness: PASS' -cin $lines -or
                 'Failure: stage=harness; reason=staged-acquisition; category=RuntimeException' -cnotin $lines)){throw 'Staged failure earned configured gate credit'}
-            if($operation -ceq 'none' -and ('Stage: staged-acquisition-completed' -cnotin $lines -or 'Harness: PASS' -cnotin $lines)){throw 'Staged success not verified'}
+            if($operation -ceq 'none' -and ('Stage: staged-acquisition-completed' -cnotin $lines -or 'Harness: PASS' -cnotin $lines -or
+                'Stage: migration-direct-completed' -cnotin $lines -or 'Stage: migration-previous-completed' -cnotin $lines)){throw 'Staged or migration success not verified'}
             if($operation -ceq 'migration-missing-receipt' -and 'Harness: PASS' -cin $lines){throw 'Missing migration cleanup earned evidence'}
             if($operation -cin @('migration-direct','migration-previous') -and ('Harness: PASS' -cnotin $lines -or
-                'Stage: staged-acquisition-start' -cin $lines -or 'PASS staged owned catalog cleanup' -cnotin $lines)){throw 'Scoped migration mode did not verify its own execution and cleanup'}
+                'Stage: staged-acquisition-start' -cin $lines -or ('PASS '+$operation+'-owned-catalog-cleanup') -cnotin $lines)){throw 'Scoped migration mode did not verify its own execution and cleanup'}
             Write-Output ('PASS configured bridge '+$operation+' (synthetic; no registry/image operation)')
         }
     }finally{Set-Location (Split-Path $PSScriptRoot -Parent);Remove-Item -LiteralPath $fixture -Recurse -Force}
