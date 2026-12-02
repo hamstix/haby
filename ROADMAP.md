@@ -302,7 +302,7 @@ capabilities, not prerequisites for this milestone.
 - [x] Accept [ADR-066](docs/adr/0066-workload-adoption-and-explicit-resource-authority.md): one installation-neutral full Application revision and migration Plan with Resources, existing Deployment/Service/individual Ingress adoption, and new ServiceAccount/Headless Service. Preserve baseName/nameOverride conventions, exact UID/network identity, conditional field updates and forward correction. Shared product Ingress and per-object name overrides are excluded.
 - [x] Accept explicit capability-checked Resource management-authority transfer in the same Plan. Import remains observational and Imported provenance/credentials remain original; deletion is separately authorized and default-retained. Acceptance grants no new rotation/ALTER/deletion implementation and no automatic upgrade of existing imports.
 - [x] Deliver explicit Resource authority in [#328 / PR #343](https://github.com/hamstix/haby/pull/343) after #319 and #325. A registered management capability requires explicit acceptance in the same Plan and exact original attachment proof. Acquisition provenance and Retain policy stay separate. Focused local evidence covers the opt-in grant. Hosted qualification covers the inherited configured path; this slice adds no management effects.
-- [ ] Continue [#327 adoption](https://github.com/hamstix/haby/issues/327) through [#329](https://github.com/hamstix/haby/issues/329) typed planning, [#330](https://github.com/hamstix/haby/issues/330) durable adoption/dependency creation and [#331](https://github.com/hamstix/haby/issues/331) public integrated migration, then #320 CLI/rehearsal. Follow the [implementation and independent review cards](docs/development/workload-adoption.md). Coordinate the bounded settings transition with #321, which remains a separate requirement.
+- [ ] Continue [#327 adoption](https://github.com/hamstix/haby/issues/327) through [#329](https://github.com/hamstix/haby/issues/329) typed planning, [#330](https://github.com/hamstix/haby/issues/330) durable adoption/dependency creation and [#331](https://github.com/hamstix/haby/issues/331) public integrated migration. Follow the [implementation and independent review cards](docs/development/workload-adoption.md). Coordinate the bounded settings transition with #321, which remains a separate requirement.
 - [ ] Prove both direct Haby configuration cutover and adoption with the existing image/source followed by an explicit Application update to Haby delivery. Stop the previous workload manager before takeover; keep the previous configuration source until consumers move. Prepare new configuration/access before new Pods start; operational metadata alone must not roll Pods, but explicit Pod-template changes such as selecting a ServiceAccount may roll Pods even while retaining the old source. Resource stage pauses at ResourcesReady, and full completion still requires target readiness/retirement.
 - [ ] Qualify the full public migration against existing PostgreSQL and real Kubernetes objects, preserving data/passwords, object UIDs and Service network identity; cover explicit authority, drift, partial progress, uncertainty and restart. Architecture acceptance is not runtime or P3-completion evidence.
 
@@ -320,13 +320,21 @@ capabilities, not prerequisites for this milestone.
 
 ### Accepted P3 execution order
 
-With #328 delivered, the current order is adoption planning, execution and migration (#329–331), then
-[#320 CLI and operator rehearsal](https://github.com/hamstix/haby/issues/320).
+Complete [#331 integrated migration](https://github.com/hamstix/haby/issues/331),
+then [#348 ordinary configuration rendering](https://github.com/hamstix/haby/issues/348)
+before [#320 CLI and operator rehearsal](https://github.com/hamstix/haby/issues/320).
 [#321 broader settings and configuration](https://github.com/hamstix/haby/issues/321)
 remains separately required. The earlier #252 → #253 → operational UPDATE → CLI
 ordering is historical. The maintainer released #292 after deferring Reference
 retirement to #301. Public CLI composition and Provider status #274 are delivered.
 Shell completion remains separate.
+
+- [ ] Implement ordinary configuration rendering from confirmed Resource outputs under
+  [ADR-036](docs/adr/0036-configuration-rendering-profiles-and-deferred-formatting.md#ordinary-configuration-from-confirmed-resource-outputs-2026-12-02).
+  Reuse existing rendering and delivery, preserve confidential protection, and require
+  document authorization for ordinary and confidential delivery. The
+  [#348 implementation and review card](https://github.com/hamstix/haby/issues/348)
+  tracks the pending work. #334 and #335 share resolution paths and remain separate.
 
 - [x] Expose public Native AOT command composition and typed context resolution,
   retaining upstream root commands and a downstream registry parent: [#292 / PR #302](https://github.com/hamstix/haby/pull/302).
@@ -587,7 +595,7 @@ Application slot and snapshot changes. Secret declaration parsing does not autho
 | Explicit Resource management capability authority | [#328 / PR #343](https://github.com/hamstix/haby/pull/343) | No management effect is added. Adoption planning, durable execution and integrated migration remain open. |
 | Provider connection status and shared Reference A–E | [#274 / PR #316](https://github.com/hamstix/haby/pull/316), [#275](https://github.com/hamstix/haby/issues/275) through [PR #295](https://github.com/hamstix/haby/pull/295) | [#301](https://github.com/hamstix/haby/issues/301) Reference retirement remains deferred. |
 
-The active sequence is #329–331, then #320. #321 remains separately required.
+The active sequence is #331, then #348 and #320. #321 remains separately required.
 [#334](https://github.com/hamstix/haby/issues/334) and [#335](https://github.com/hamstix/haby/issues/335)
 are accepted and unimplemented. [#340](https://github.com/hamstix/haby/issues/340)
 is a separate proposal awaiting an architecture decision. The Application manifest

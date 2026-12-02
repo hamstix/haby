@@ -129,6 +129,11 @@ For tests that exercise persisted EF Core behavior, use separate `DbContext` ins
 
 ## Code and architecture expectations
 
+**Keep it simple.** Choose the simplest design that meets the accepted requirements
+and reuse existing paths. Add abstractions, persisted models or modes only when a
+demonstrated need calls for them. Preserve security, data integrity and the safety
+of external effects.
+
 - Keep domain and application logic independent from hosting, persistence, UI and plugin implementations.
 - Do not introduce Provider-specific tables, columns, enums or branches in shared APIs or the catalog model. Shared entities use typed generic fields; adapters own specific configuration and its interpretation. Opaque reservation namespaces/values use the common persistence boundary. Do not redesign the catalog as EAV or arbitrary JSON to hide Provider-specific structure.
 - Prefer explicit contracts and dependency injection over global state or runtime service location.
