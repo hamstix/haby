@@ -49,8 +49,9 @@ try
     var directory = Path.GetFullPath(args[1]);
     if (args.Length == 3 && args[2] == "--staged-acquisition")
     {
-        var executable = OperatingSystem.IsWindows() ? "Haby.Operator.Composition.Sample.exe" : "Haby.Operator.Composition.Sample";
-        Environment.SetEnvironmentVariable("HABY_COMPOSITION_SAMPLE_PATH", Path.Combine(directory, "composition-sample", executable));
+        // The composition fixture launches the published managed entry point through dotnet.
+        Environment.SetEnvironmentVariable("HABY_COMPOSITION_SAMPLE_PATH",
+            Path.Combine(directory, "composition-sample", "Haby.Operator.Composition.Sample.dll"));
         using var lifetime = new ConfiguredLifecycle(report: line => Console.WriteLine(line.Replace("Q243 configured budget ", "Q243 staged budget ", StringComparison.Ordinal)));
         using var bootstrap = ClientFactory.Create(endpoint, directory);
         await StagedAcquisitionCases.Run(bootstrap, endpoint, directory, lifetime);
