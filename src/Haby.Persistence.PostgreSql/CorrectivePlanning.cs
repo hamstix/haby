@@ -169,7 +169,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var providerId = Guid.Parse(exact.Instance.ToString());
             var providerInstance = await db.ProviderInstances.AsNoTracking().SingleAsync(x => x.Id == providerId, token);
             var exactRevision = await db.ProviderConfigurationRevisions.AsNoTracking().SingleAsync(x => x.ProviderInstanceId == providerInstance.Id && x.RevisionNumber == exact.Configuration.Value, token);
-            var candidates = handlers.Where(x => x is IInternalWorkloadCorrectionPlanner && !x.UpdatesObject && x.Contract.Subject == previous.Providers.Declaration.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value &&
+            var candidates = handlers.Where(x => x is IInternalWorkloadCorrectionPlanner && !x.UpdatesObject && x.AdoptionEffectRole is null &&
+                x.Contract.Subject == previous.Providers.Declaration.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value &&
                 x.Contract.Implementation == exact.Implementation.Value && x.Contract.ProviderKind == providerInstance.ProviderKindId &&
                 x.Contract.Configuration == exactRevision.ConfigurationShapeId).ToArray();
             if (candidates is not [var handler]) throw new InvalidDataException("Exact corrective planning support unavailable.");
