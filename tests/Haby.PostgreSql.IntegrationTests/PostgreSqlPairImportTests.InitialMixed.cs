@@ -578,7 +578,13 @@ public sealed partial class PostgreSqlPairImportTests
                         }
                         var submitted = cluster.Adoption is null
                             ? await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token)
-                            : await SubmitMigrationAsync(client, generation, false, cluster.Token);
+                            : await SubmitMigrationAsync(client, generation, "initial", cluster.Token);
+                        if (cluster.Adoption == AdoptionSource.HabyDelivery)
+                        {
+                            submitted = await DirectMigrationContinuation.RunAsync(submitted, generation, completed.Progress.ResourcesReady,
+                                async ct => await client.GetGenerationAsync(generation, cancellationToken: ct),
+                                ct => SubmitMigrationAsync(client, generation, "continuation", ct), cluster.Token);
+                        }
                         Assert.Equal("submitted", submitted.Outcome);
                         Assert.Equal(completed.Progress.ResourcesReady.CheckpointId, submitted.Progress.ResourcesReadyId);
                         Assert.False(submitted.Progress.HasAppliedGeneration);
@@ -621,7 +627,7 @@ public sealed partial class PostgreSqlPairImportTests
                             Assert.Equal(generation.DeploymentId, committedSuccessor.Commit.DeploymentId);
                             Assert.Equal(generation.Generation + 1, committedSuccessor.Commit.Generation);
                             generation = new() { DeploymentId = generation.DeploymentId, Generation = committedSuccessor.Commit.Generation };
-                            Assert.Equal("submitted", (await SubmitMigrationAsync(client, generation, true, cluster.Token)).Outcome);
+                            Assert.Equal("submitted", (await SubmitMigrationAsync(client, generation, "successor", cluster.Token)).Outcome);
                             var migrated = await client.WaitGenerationAsync(new()
                             {
                                 DeploymentId = generation.DeploymentId, Generation = generation.Generation,
@@ -665,9 +671,8 @@ public sealed partial class PostgreSqlPairImportTests
         finally { Directory.Delete(root, true); }
     }
     private static async Task<WorkloadSubmissionReply> SubmitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
-        GenerationRequest generation, bool successor, CancellationToken token)
+        GenerationRequest generation, string step, CancellationToken token)
     {
-        var step = successor ? "successor" : "initial";
         WorkloadSubmissionReply reply;
         try
         {

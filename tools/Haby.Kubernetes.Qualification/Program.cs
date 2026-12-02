@@ -28,6 +28,7 @@ if (args is ["--configured-reporting-controls"])
 if (args is ["--configured-operator-controls"])
 {
     await ConfiguredOperatorClientControls.Run();
+    await DirectMigrationContinuationControls.Run();
     return 0;
 }
 

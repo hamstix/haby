@@ -76,7 +76,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $terminal=@($lines | Where-Object { $_ -cmatch ("^Q243 staged budget $phase (Complete|Failed) [0-9]{1,7} [0-9]{1,6} [0-9]{1,6} (None|Overall|Phase|User)$") })
         if($terminal.Count -eq 1){$record.Add($terminal[0].Replace('Q243 staged budget ', "Migration $Mode budget ", [StringComparison]::Ordinal))}
     }
-    $steps=if($Mode -ceq 'direct'){@('initial')}else{@('initial','successor')}
+    $steps=if($Mode -ceq 'direct'){@('initial','continuation')}else{@('initial','successor')}
     foreach($step in $steps){
         $prefix="Q331 migration submit $step "
         $submissions=@($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })

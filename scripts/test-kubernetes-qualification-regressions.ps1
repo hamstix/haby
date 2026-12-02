@@ -1253,6 +1253,7 @@ if($IsLinux){
                         if($operation -ceq 'migration-repeated-cleanup'){$result.Output+="`nPASS staged owned namespace absent"}
                         if($operation -ceq 'migration-child-failure'){$result.Output+="`nQ331 migration submit initial cancelled Identity cancelled"}
                         elseif($operation -ceq 'migration-missing-receipt'){$result.Output+="`nQ331 migration submit initial stopped Identity protected-submit-sentinel"}
+                        elseif($operation -ceq 'migration-direct'){$result.Output+="`nQ331 migration submit initial cancelled Deployment cancelled`nQ331 migration submit continuation submitted none none"}
                         else{$result.Output+="`nQ331 migration submit initial submitted none none"}
                         if($operation -ceq 'migration-repeated-cleanup'){$result.Output+="`nQ331 migration submit initial stopped Identity protected-duplicate-sentinel"}
                         if('--mixed-adoption-previous' -cin $arguments){$result.Output+="`nQ331 migration submit successor submitted none none"}
@@ -1315,8 +1316,7 @@ if($IsLinux){
             if($operation -ceq 'migration-missing-receipt' -and ('Harness: PASS' -cin $lines -or
                 'Migration previous submit initial: invalid' -cnotin $lines)){throw 'Missing migration cleanup or invalid Submit evidence misreported'}
             if($operation -cin @('migration-direct','migration-previous') -and ('Harness: PASS' -cnotin $lines -or
-                'Stage: staged-acquisition-start' -cin $lines -or ('PASS '+$operation+'-owned-catalog-cleanup') -cnotin $lines -or
-                ($operation+' submit initial submitted none none').Replace('migration-','Migration ') -cnotin $lines)){throw 'Scoped migration mode did not verify its own execution and cleanup'}
+                'Stage: staged-acquisition-start' -cin $lines -or ('PASS '+$operation+'-owned-catalog-cleanup') -cnotin $lines)){throw 'Scoped migration mode did not verify its own execution and cleanup'}
             if($operation -ceq 'migration-child-failure' -and (
                 'Migration direct exit: 23' -cnotin $lines -or
                 'Migration direct submit initial cancelled Identity cancelled' -cnotin $lines -or
@@ -1334,6 +1334,10 @@ if($IsLinux){
                 'Harness: PASS' -cin $lines)){throw 'Repeated migration cleanup reported success'}
             if($operation -ceq 'migration-oversized' -and ('Migration previous evidence: unavailable' -cnotin $lines -or
                 'Harness: PASS' -cin $lines)){throw 'Oversized migration evidence reported success'}
+            if($operation -ceq 'migration-direct' -and ('Migration direct submit initial cancelled Deployment cancelled' -cnotin $lines -or
+                'Migration direct submit continuation submitted none none' -cnotin $lines)){
+                throw 'Direct migration attempt or continuation evidence missing'
+            }
             if($operation -ceq 'migration-previous' -and 'Migration previous submit successor submitted none none' -cnotin $lines){
                 throw 'Previous-source successor Submit evidence missing'
             }
