@@ -50,15 +50,21 @@ public sealed class KernelTests
         };
         var action = original with
         {
-            ExpectedUid = "saved-uid", LastConfirmed = projection, Target = projection, TakeoverOperation = Guid.NewGuid()
+            ExpectedUid = "saved-uid",
+            LastConfirmed = projection,
+            Target = projection,
+            TakeoverOperation = Guid.NewGuid()
         };
         var live = Object(original);
         live["spec"]!["selector"] = new JsonObject { ["matchLabels"] = new JsonObject { ["app"] = "installed" } };
         live["spec"]!["template"]!["metadata"]!["labels"] = new JsonObject { ["app"] = "installed" };
         live["status"] = new JsonObject
         {
-            ["observedGeneration"] = 1, ["replicas"] = 1, ["updatedReplicas"] = 1,
-            ["readyReplicas"] = 1, ["availableReplicas"] = 1
+            ["observedGeneration"] = 1,
+            ["replicas"] = 1,
+            ["updatedReplicas"] = 1,
+            ["readyReplicas"] = 1,
+            ["availableReplicas"] = 1
         };
         var receipt = DeploymentObjects.Receipt(live, action, ConfirmationSource.Response);
 
