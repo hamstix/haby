@@ -84,13 +84,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 InternalResourceStage.SupportsProtectedAcquisition(acquisitions);
             if (hasNewImport && workloads && !staged)
                 return new(DurableChangeSetCreateStatus.ImportNotSupported);
-            if (references && workloads && precondition is DeploymentPrecondition.ExpectedAbsence && !staged)
+            var referencePreview = InternalResourceStage.SupportsReferenceAdoptionPreview(acquisitions);
+            if (references && workloads && precondition is DeploymentPrecondition.ExpectedAbsence && !staged && !referencePreview)
                 return new(DurableChangeSetCreateStatus.ReferenceNotSupported);
             acquisitions.Validate(accepted.Declaration.Spec);
             if (accepted.Declaration.Spec.Resources.Count > 0)
             {
                 if (precondition is DeploymentPrecondition.ExpectedAbsence && DurableActionAdmission.SingleAlias(accepted.Declaration.Spec) is null &&
-                    !SupportsInitialObservationComposition(accepted.Declaration.Spec, acquisitions))
+                    !referencePreview && !SupportsInitialObservationComposition(accepted.Declaration.Spec, acquisitions))
                     return new(DurableChangeSetCreateStatus.UnsupportedShape);
                 var captured = await CaptureResourceProvidersAsync(db, accepted.Declaration, environment, token);
                 if (captured.Status != DurablePlanStatus.Planned) return new(captured.Status == DurablePlanStatus.AliasNotResolved

@@ -34,13 +34,24 @@ internal static class InternalResourceStage
             _ => false
         });
 
-    internal static bool IsInitialAcquisition(DurablePlanningInputs inputs, DurableOperationGraph graph)
+    internal static bool IsInitialAcquisition(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
+        SupportsProtectedAcquisition(inputs.Acquisitions) && IsInitialObservation(inputs, graph);
+
+    // This predicate is for the immutable operator preview, never generation authority.
+    internal static bool SupportsReferenceAdoptionPreview(ResourceAcquisitionIntent acquisitions) =>
+        acquisitions.WorkloadAdoption is not null && acquisitions.Resources.Count > 0 &&
+        acquisitions.Resources.All(x => x.Mode == ResourceAcquisitionMode.Reference);
+
+    internal static bool IsInitialReferenceAdoptionPreview(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
+        SupportsReferenceAdoptionPreview(inputs.Acquisitions) && IsInitialObservation(inputs, graph);
+
+    private static bool IsInitialObservation(DurablePlanningInputs inputs, DurableOperationGraph graph)
     {
         if (inputs.Configuration is not { } configuration || !configuration.Manifest.Equals(inputs.Providers.Declaration) ||
             !configuration.Manifest.Spec.Components.Values.Any(x => x.Workloads.Count > 0) ||
             graph.Baseline is not null || graph.ReusedResources.Count != 0 || graph.RetainedResources.Count != 0 ||
             graph.Import is not null || graph.Correction is not null || graph.WorkloadUpdate is not null ||
-            !SupportsProtectedAcquisition(inputs.Acquisitions) || !graph.Acquisitions.Equals(inputs.Acquisitions) ||
+            !graph.Acquisitions.Equals(inputs.Acquisitions) ||
             !ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
                 graph.Nodes.Select(x => x.ResourceId.Value), [])) return false;
         try

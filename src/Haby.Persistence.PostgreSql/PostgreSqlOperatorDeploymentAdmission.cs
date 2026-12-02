@@ -116,6 +116,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (adoption is not null && (internalPlanning || owner is not null || !change.ExpectedAbsence ||
                 plan.Graph.AdoptionProof.Count == 0))
                 return DurablePlanCurrentStatus.PlanInputUnavailable;
+            if (InternalResourceStage.SupportsReferenceAdoptionPreview(inputs.Acquisitions) &&
+                !InternalResourceStage.IsInitialReferenceAdoptionPreview(inputs, plan.Graph))
+                return DurablePlanCurrentStatus.PlanInputUnavailable;
             if (adoption is null && !await OperatorWorkloadShapeAsync(db, change, owner, inputs, plan.Graph, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             if ((adoption is not null || InternalResourceStage.IsInitialAcquisition(inputs, plan.Graph)) &&
                 (!await GenericImportIntake.ValidateAsync(db, change, token) ||

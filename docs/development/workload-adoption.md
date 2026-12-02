@@ -114,7 +114,11 @@ enabled. Request Create for `service-account` and `headless` when enabled.
 The server derives names from existing naming rules. UID and observed state come
 from the Kubernetes API. Choose supported protected Import and Reference entries
 for Resources in the same request, including explicit #328 capability intent when
-applicable.
+applicable. An initial Application whose Resources are all explicit supported
+References can use this preview with typed Workload adoption. Each Reference
+uses its exact registered acquisition contract and frozen inputs. The existing
+ordinary executable #325 admission still requires a protected Import for
+this staged initial Workload shape.
 
 CreatePlan returns an adapter-tagged preview showing server-observed object
 identity, preserved Service allocation and routes, the accepted configuration
@@ -150,6 +154,8 @@ Acceptance: real Kubernetes success, same-UID preservation, baseline drift,
 resourceVersion-only churn, replaced UID, foreign ownership, collision, controlled
 lost response and restart at dispatch/confirmation boundaries. Partial adoption
 resumes without repeat takeover, recreate, rollback or blind dependency cleanup.
+Confirm which Resource continuation can execute before admitting Commit. The
+Reference-only preview from slice B grants no executable Resource authority.
 No template rollout from bookkeeping alone. Missing evidence refuses, not repairs.
 
 Review focus: atomic markers/preconditions, observation evidence, stale executor
@@ -162,6 +168,9 @@ Depends on A-C and completed #325. Goal: one full revision and one generation
 import/reference Resources, explicitly pause at ResourcesReady, then adopt the
 Workload and reach truthful completion. Provide the exact generated API sequence
 and API-only CLI operator instructions without inventing undocumented endpoint names.
+Qualify a supported Reference-only continuation separately before exposing its
+Commit or advance. A readable Plan alone establishes neither Resource readiness
+nor management authority.
 
 Direct mode prepares exact configuration and authorized runtime access before new
 Pods start. Two-stage mode first adopts the old image/source; explicitly planned

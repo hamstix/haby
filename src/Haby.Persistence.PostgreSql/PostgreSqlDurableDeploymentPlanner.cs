@@ -216,6 +216,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             baseline is null && !row.ExpectedAbsence ||
             baseline is not null && spec.Resources.Count == 0 && !workloadUpdate))
             return new(DurablePlanStatus.UnsupportedShape);
+        var referencePreview = InternalResourceStage.SupportsReferenceAdoptionPreview(acquisition);
         var emptyStage = internalEffects && spec.Resources.Count == 0;
         ProviderConfigurationRevisionRow? revisionRow = null;
         ExactProviderResolution[] resourceProviders = [];
@@ -224,7 +225,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         {
             // Every Resource keeps its exact Provider; initial observation composition uses the same capability admission.
             if (DurableActionAdmission.SingleAlias(spec) is null && (baseline is null
-                ? !SupportsInitialObservationComposition(spec, acquisition)
+                ? !referencePreview && !SupportsInitialObservationComposition(spec, acquisition)
                 : !acquisition.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Reference)))
                 return new(DurablePlanStatus.UnsupportedShape);
             var capturedProviders = await CaptureResourceProvidersAsync(context, revision.Declaration, environmentId, cancellationToken);
@@ -273,7 +274,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         catch (InvalidDataException) { return new(DurablePlanStatus.PlanInputUnavailable); }
         resourceInputs = internalEffects ? InternalResourceStage.Project(inputs) : inputs;
         if (inputs.Acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Reference) &&
-            internalEffects && baseline is null && !InternalResourceStage.SupportsProtectedAcquisition(inputs.Acquisitions))
+            internalEffects && baseline is null && !referencePreview && !InternalResourceStage.SupportsProtectedAcquisition(inputs.Acquisitions))
             return new(DurablePlanStatus.ReferenceNotSupported);
         var resourceSpec = internalEffects ? resourceInputs.Providers.Declaration.Spec : spec;
         DurableOperationGraph graph;
@@ -291,7 +292,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         }
         catch (NotSupportedException) { return new(DurablePlanStatus.UnsupportedShape); }
         catch (InvalidDataException) { return new(DurablePlanStatus.PlanInputUnavailable); }
-        if (internalEffects && !InternalResourceStage.IsInitialWithResources(inputs, graph) && (graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
+        if (referencePreview && !InternalResourceStage.IsInitialReferenceAdoptionPreview(inputs, graph))
+            return new(DurablePlanStatus.UnsupportedShape);
+        if (internalEffects && !referencePreview && !InternalResourceStage.IsInitialWithResources(inputs, graph) && (graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
             graph.ReusedResources.Count != spec.Resources.Count)) return new(DurablePlanStatus.UnsupportedShape);
         if (mode == DeploymentAdmissionMode.Operator && internalEffects && adoption is null &&
             !await OperatorWorkloadShapeAsync(context, row, baseline, inputs, graph, cancellationToken))

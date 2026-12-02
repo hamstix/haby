@@ -109,6 +109,9 @@ public sealed partial class DurableDeploymentPlanningTests
                 await ExecuteAsync(control, $"DROP ROLE {login}");
             }
 
+            fixture.ExpectedResources = 2;
+            await CheckReferencePreviewAsync(client, envelope!, provider);
+
             static async Task ExecuteAsync(NpgsqlConnection target, string sql)
             {
                 await using var command = new NpgsqlCommand(sql, target);
@@ -116,8 +119,8 @@ public sealed partial class DurableDeploymentPlanningTests
             }
             await using var verify = await contexts.CreateDbContextAsync();
             var plans = await verify.DurablePlans.AsNoTracking().ToArrayAsync();
-            Assert.Equal(3, plans.Length);
-            var mixed = Assert.Single(plans, row => row.RevisionNumber != revision.RevisionNumber.Value);
+            Assert.Equal(5, plans.Length);
+            var mixed = Assert.Single(plans, row => DurableOperationGraphCodec.Decode(row.GraphJson).Acquisitions.Resources.Count == 3);
             var acquisitions = DurableOperationGraphCodec.Decode(mixed.GraphJson).Acquisitions;
             Assert.NotNull(acquisitions.WorkloadAdoption);
             var imported = acquisitions.Resources.Where(item => item.Mode == ResourceAcquisitionMode.ImportUseAndRetain).ToArray();
@@ -160,11 +163,14 @@ public sealed partial class DurableDeploymentPlanningTests
         pg["spec"]!["properties"]!["port"] = control.Port;
         pg["spec"]!["implementationId"] = PostgreSqlDatabaseCheckpointCapability.ImplementationId;
         await Provider(pg, "postgresql");
-        await Provider(JsonNode.Parse("""
+        var sample = JsonNode.Parse("""
             {"apiVersion":"haby.dev/v1alpha1","kind":"Provider","metadata":{"name":"sample","environment":"initial"},"spec":{
               "revision":1,"providerKind":"sample.service/v1","configurationContract":"sample.service.configuration/v1","implementationId":"sample.service.impl/v1",
               "properties":{"Endpoint":"https://service.example.invalid/"},"secretRefs":{"system":{"secretName":"shared","version":1},"application":{"secretName":"shared","version":1}}}}
-            """u8)!, "sample");
+            """u8)!;
+        await Provider(sample, "sample");
+        sample["metadata"]!["name"] = "monitor";
+        await Provider(sample, "monitor");
         var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
         var revision = imported.Created.Revision.Reference;
@@ -226,6 +232,57 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(ProviderAccessStatus.Changed, (await client.SetProviderAliasAsync(new()
             { Environment = "initial", Alias = name + ".primary", ExpectedAbsent = true, Target = new() { Name = name, Revision = 1 } })).Status);
         }
+    }
+
+    private static async Task CheckReferencePreviewAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope, Guid provider)
+    {
+        envelope["applicationVersion"] = "adoption-reference-only";
+        envelope["manifest"]!["spec"]!["resources"] = JsonNode.Parse("""
+            {"service":{"type":"sample.reference/v1","providerRef":"sample.primary","properties":{}},
+             "monitor":{"type":"sample.reference/v1","providerRef":"monitor.primary","properties":{}}}
+            """u8);
+        var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) });
+        Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+        var request = new CreateChangeSetRequest
+        {
+            EnvironmentId = "initial",
+            Precondition = PlanningPrecondition.ExpectedAbsence,
+            Reference = imported.Created.Revision.Reference,
+            Acquisitions = new()
+        };
+        request.Acquisitions.Resources.AddRange([
+            new() { Resource = "service", Mode = AcquisitionMode.Reference, Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } },
+            new() { Resource = "monitor", Mode = AcquisitionMode.Reference, Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } }]);
+        Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreateChangeSetAsync(request)).Status);
+        request.Acquisitions.WorkloadAdoption = new() { Source = AdoptionSource.PreviousSource };
+        var member = new AdoptionWorkloadRequest { Component = "api", Workload = "main", ProviderInstanceId = provider.ToString(),
+            ProviderConfigurationRevision = 1, Scope = "test" };
+        member.Objects.AddRange([new() { Role = "deployment", Action = AdoptionAction.Adopt }, new() { Role = "service", Action = AdoptionAction.Adopt },
+            new() { Role = "service-account", Action = AdoptionAction.Create }]);
+        request.Acquisitions.WorkloadAdoption.Members.Add(member);
+        var unregistered = request.Clone();
+        unregistered.Acquisitions.Resources[0].Input.Format = "sample.unregistered/v1";
+        Assert.NotEqual(PlanningStatus.Created, (await client.CreateChangeSetAsync(unregistered)).Status);
+        var change = await client.CreateChangeSetAsync(request);
+        Assert.Equal(PlanningStatus.Created, change.Status);
+        var replay = await client.CreateChangeSetAsync(request);
+        Assert.Equal(PlanningStatus.Created, replay.Status);
+        var result = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        Assert.Equal(PlanningStatus.Planned, result.Status);
+        Assert.Equal(request.Reference, result.Plan.Reference);
+        Assert.Single(result.Plan.WorkloadAdoption);
+        Assert.Empty(result.Plan.ResourceManagement);
+        Assert.False(result.Plan.RequiresSeparateWorkloadAdvance);
+        Assert.Equal(new[] { "monitor", "service" }, result.Plan.Operations.Select(operation => operation.ResourceId).Order(StringComparer.Ordinal));
+        var repeated = await client.CreatePlanAsync(new() { ChangeSetId = replay.ChangeSet.ChangeSetId });
+        Assert.Equal(PlanningStatus.Planned, repeated.Status);
+        Assert.Equal(result.Plan.Fingerprint, repeated.Plan.Fingerprint);
+        Assert.Equal(result.Plan.WorkloadAdoption, repeated.Plan.WorkloadAdoption);
+        var key = new PlanRequest { PlanId = result.Plan.PlanId };
+        Assert.Equal(result.Plan, (await client.GetPlanAsync(key)).Plan);
+        Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(key)).Status);
+        Assert.Equal(CommitStatus.PlanInputUnavailable, (await client.CommitDesiredStateAsync(
+            new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = key.PlanId })).Status);
     }
 
     private sealed class AdoptionFixtureManagement : IResourceManagementCapability
