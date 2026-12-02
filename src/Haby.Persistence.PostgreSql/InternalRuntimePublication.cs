@@ -91,6 +91,8 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
         var origin = request.Origin!;
         var source = await InternalGenerationAuthority.RequireStageAsync(db, origin.Accepted, token);
         await InternalGenerationAuthority.RequireCurrentStageAsync(db, source, token);
+        if (!await PostgreSqlReuseVerificationScopes.LockStagedReferenceAuthoritiesAsync(db, source, token))
+            throw new InvalidDataException("Staged Reference authority no longer permits publication.");
         var recipients = await configuration.RequireRecipientsAsync(db, source, token); // ALL subjects, inside the acceptance transaction.
         foreach (var subject in recipients.Select(x => x.Workload).Distinct())
         {

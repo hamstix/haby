@@ -96,12 +96,7 @@ public sealed class PostgreSqlReuseVerificationScopes
         if (permit.InternalResourceStage)
         {
             var row = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
-            var inputs = row.Inputs();
-            var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
-            if (InternalResourceStage.IsInitialAcquisition(inputs, graph))
-                foreach (var provider in graph.Nodes.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Reference)
-                    .Select(x => Guid.Parse(x.References.ProviderInstance.ToString())).Distinct().Order())
-                    if (!await db.AcquireSharedCredentialGateAsync(row.EnvironmentRecordId, provider, token)) return false;
+            if (!await LockStagedReferenceAuthoritiesAsync(db, row, token)) return false;
         }
         var captured = await ReadAsync(db, deployment, generation, permit.Operation, permit.Admission, permit.Contracts, permit.Codecs, token, internalResourceStage: permit.InternalResourceStage);
         return captured is not null && captured.Fingerprint == permit.Fingerprint && captured.Operation == permit.State &&
@@ -212,6 +207,25 @@ public sealed class PostgreSqlReuseVerificationScopes
                 operation is null ? null : await OwnStateAsync(db, deployment, generation, operation, token), originals);
         }
         catch (Exception e) when (e is InvalidDataException or JsonException or ArgumentException) { return null; }
+    }
+
+    // Current grants and dispatch share the Provider lock with shared-credential
+    // revocation. No adapter I/O or credential material enters this transaction.
+    internal static async Task<bool> LockStagedReferenceAuthoritiesAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow row, CancellationToken token)
+    {
+        var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
+        if (!InternalResourceStage.IsInitialAcquisition(row.Inputs(), graph)) return true;
+        var references = graph.Nodes.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Reference)
+            .GroupBy(x => Guid.Parse(x.References.ProviderInstance.ToString())).OrderBy(x => x.Key);
+        foreach (var provider in references)
+        {
+            if (!await db.AcquireSharedCredentialGateAsync(row.EnvironmentRecordId, provider.Key, token)) return false;
+            var revisions = provider.Select(x => x.References.ConfigurationRevision.Value).Distinct().ToArray();
+            if (await db.SharedCredentialRevocations.AsNoTracking().AnyAsync(x =>
+                x.ProviderInstanceId == provider.Key && revisions.Contains(x.RevisionNumber), token)) return false;
+        }
+        return true;
     }
 
     private static async Task<bool> HasCurrentReferenceAuthorityAsync(ManifestCatalogDbContext db, DeploymentGenerationRow row,
