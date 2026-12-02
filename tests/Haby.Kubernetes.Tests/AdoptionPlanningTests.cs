@@ -111,4 +111,23 @@ public sealed class AdoptionPlanningTests
         service.Spec.Selector["app"] = "foreign";
         Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, source, request, deployment, service, ingress, false, false));
     }
+    [Fact]
+    public void Adoption_direct_delivery_requires_unoccupied_bootstrap_paths_and_explicit_environment()
+    {
+        var target = Target(true);
+        var request = Request(target);
+        void Refused(Action<V1PodSpec> mutate)
+        {
+            var deployment = Deployment();
+            mutate(deployment.Spec.Template.Spec);
+            Assert.Throws<InvalidDataException>(() => KubernetesAdoptionPlanning.Project(target, AdoptionConfigurationSource.HabyDelivery,
+                request, deployment, Service(), Ingress(), false, false));
+        }
+
+        Refused(pod => pod.Containers[0].VolumeMounts = [new() { MountPath = "/", Name = "foreign" }]);
+        Refused(pod => pod.Containers[0].VolumeMounts = [new() { MountPath = "/var/run/haby/", Name = "foreign" }]);
+        Refused(pod => pod.Containers[0].EnvFrom = [new() { ConfigMapRef = new() { Name = "external" } }]);
+        Refused(pod => pod.InitContainers = [new() { Name = "init", VolumeMounts = [new() { MountPath = "/elsewhere", Name = "haby-runtime-token" }] }]);
+        Refused(pod => pod.InitContainers = [new() { Name = "init", Env = [new() { Name = "HABY_RUNTIME_BOOTSTRAP" }] }]);
+    }
 }

@@ -128,13 +128,16 @@ internal static class DeploymentObjects
         foreach (var mount in mounts.Where(x => String(x!, "name") != "haby-runtime-token"))
         {
             var path = String(mount!, "mountPath")!;
-            Need(path != "/" && path != "/var/run/haby/runtime" && !path.StartsWith("/var/run/haby/runtime/", StringComparison.Ordinal) &&
-                !"/var/run/haby/runtime".StartsWith(path.TrimEnd('/') + "/", StringComparison.Ordinal), "runtime-mount-collision");
+            Need(!CollidesWithRuntimeMount(path), "runtime-mount-collision");
         }
         var injected = containers.Where(x => !ReferenceEquals(x, main)).Concat(At(spec, "initContainers")?.AsArray() ?? []);
         foreach (var container in injected)
             Need(!Keyed(container!, "volumeMounts", "mountPath").Any(x => String(x!, "name") == "haby-runtime-token"), "runtime-token-injection");
     }
+    internal static bool CollidesWithRuntimeMount(string? path) => path is not null &&
+        (path == "/" || path == "/var/run/haby/runtime" || path.StartsWith("/var/run/haby/runtime/", StringComparison.Ordinal) ||
+         "/var/run/haby/runtime".StartsWith(path.TrimEnd('/') + "/", StringComparison.Ordinal));
+
     internal static JsonArray Patch(JsonObject obj, DeploymentIntent i)
     {
         var old = i.LastConfirmed!; var target = i.Target;

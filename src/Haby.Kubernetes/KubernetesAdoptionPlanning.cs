@@ -103,6 +103,13 @@ internal static class KubernetesAdoptionPlanning
                 x?["volumeMounts"]?.AsArray().Any(v => ReservedMount(v?["mountPath"]?.GetValue<string>())) == true) ||
             pod["volumes"]?.AsArray().Any(x => x?["name"]?.GetValue<string>() == "haby-runtime-token") == true)
             throw new InvalidDataException("Container identity or reserved bootstrap conflict.");
+        if (source == AdoptionConfigurationSource.HabyDelivery &&
+            (main["envFrom"] is not null ||
+             main["volumeMounts"]?.AsArray().Any(v => DeploymentObjects.CollidesWithRuntimeMount(v?["mountPath"]?.GetValue<string>())) == true ||
+             containers.Concat(pod["initContainers"]?.AsArray() ?? []).Any(x =>
+                 x?["volumeMounts"]?.AsArray().Any(v => v?["name"]?.GetValue<string>() == "haby-runtime-token") == true ||
+                 x?["env"]?.AsArray().Any(v => v?["name"]?.GetValue<string>() == RuntimeBootstrap.Variable) == true)))
+            throw new InvalidDataException("Unsupported runtime bootstrap projection.");
         var image = main["image"]?.GetValue<string>() ?? throw new InvalidDataException("Observed image unavailable.");
         KubernetesContract.ImageReference(image);
         var account = pod["serviceAccountName"]?.GetValue<string>() ?? "default";
