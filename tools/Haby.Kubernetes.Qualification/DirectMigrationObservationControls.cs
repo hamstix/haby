@@ -47,7 +47,11 @@ internal static class DirectMigrationObservationControls
         CheckPreviousSourceLifecycle();
         CheckPublicationTiming();
         CheckSubmissionPrefixTiming();
+        CheckSubmissionTerminalTiming();
     }
+
+    private static readonly SubmissionTimingFailure CancelledPublication =
+        new(SubmissionFailureStage.Publication, SubmissionFailureOutcome.Cancelled);
 
     private static void CheckPublicationTiming()
     {
@@ -71,7 +75,7 @@ internal static class DirectMigrationObservationControls
             clock.Advance(TimeSpan.FromMilliseconds(101));
             timing.Pause();
 
-            var fields = timing.Receipt(failedAt).Split(' ');
+            var fields = timing.Receipt(failedAt, CancelledPublication, SubmissionCancellationSample.LinkedOnly).Split(' ');
             if (fields[0] != stopped.ToString() || fields[1] != "850" ||
                 fields[2 + (int)stopped] != (stopped == PublicationTimingStage.Preflight ? "64003" : "64000") ||
                 fields[9] != "51" || fields[10] != "101" || fields[11] != "0" || fields[12] != "3" ||
@@ -89,12 +93,12 @@ internal static class DirectMigrationObservationControls
         repeated.CompleteRequest();
         repeated.Enter(PublicationTimingStage.OwnerLock);
         repeatedClock.Advance(TimeSpan.FromMilliseconds(42));
-        if (repeated.Receipt(repeated.FailureStage) != "OwnerLock 0 0 0 0 0 72 0 5 0 0 1 0 NoAmbiguousCommit 0 0 0 0 0 0 0")
+        if (repeated.Receipt(repeated.FailureStage, CancelledPublication, SubmissionCancellationSample.LinkedOnly) != "OwnerLock 0 0 0 0 0 72 0 5 0 0 1 0 NoAmbiguousCommit 0 0 0 0 0 0 0 NotEntered Publication Cancelled 80 80 0 0 77 0 LinkedOnly")
             throw new InvalidOperationException("Publication aggregate or completed prefix differed.");
         repeatedClock.Advance(TimeSpan.FromDays(42));
         repeated.Enter(PublicationTimingStage.Origin);
         repeatedClock.Advance(TimeSpan.FromDays(42));
-        if (repeated.Receipt(repeated.FailureStage).Split(' ')[4] != "360000")
+        if (repeated.Receipt(repeated.FailureStage, CancelledPublication, SubmissionCancellationSample.LinkedOnly).Split(' ')[4] != "360000")
             throw new InvalidOperationException("Publication timing exceeded its cap.");
         Console.WriteLine("PASS configured Publication timing boundaries, aggregation and bounded ambiguity");
     }
@@ -127,14 +131,68 @@ internal static class DirectMigrationObservationControls
             throw new InvalidOperationException("Prefix measurement changed Publication stage attribution.");
         timing.Enter(PublicationTimingStage.Preflight);
         clock.Advance(TimeSpan.FromMilliseconds(20));
-        var receipt = timing.Receipt(timing.FailureStage);
-        if (receipt != "Preflight 95 20 0 0 0 0 0 0 0 0 0 0 NoAmbiguousCommit 10 11 12 32 30 27 15")
+        var receipt = timing.Receipt(timing.FailureStage, CancelledPublication, SubmissionCancellationSample.LinkedOnly);
+        if (receipt != "Preflight 95 20 0 0 0 0 0 0 0 0 0 0 NoAmbiguousCommit 10 11 12 32 30 27 15 ProviderUnwound Publication Cancelled 1 1 127 127 115 0 LinkedOnly")
             throw new InvalidOperationException("Submission prefix totals or nested provider durations differed.");
 
         using (timing.Measure(SubmissionPrefixTimingStage.Identity)) clock.Advance(TimeSpan.FromDays(42));
-        if (timing.Receipt(timing.FailureStage).Split(' ')[18] != "360000")
+        if (timing.Receipt(timing.FailureStage, CancelledPublication, SubmissionCancellationSample.LinkedOnly).Split(' ')[18] != "360000")
             throw new InvalidOperationException("Submission prefix duration exceeded its cap.");
         Console.WriteLine("PASS configured submission prefix totals, nested provider spans and caps");
+    }
+
+    private static void CheckSubmissionTerminalTiming()
+    {
+        foreach (var stage in Enum.GetValues<SubmissionFailureStage>())
+        {
+            foreach (var (wire, outcome) in new[]
+            {
+                ("cancelled", SubmissionFailureOutcome.Cancelled), ("stopped", SubmissionFailureOutcome.Stopped),
+                ("unavailable", SubmissionFailureOutcome.Unavailable), ("unsupportedShape", SubmissionFailureOutcome.UnsupportedShape),
+                ("notFound", SubmissionFailureOutcome.NotFound)
+            })
+            {
+                if (PublicationFailureTiming.Classify(new(wire, Stage: stage.ToString())) != new SubmissionTimingFailure(stage, outcome))
+                    throw new InvalidOperationException("Typed terminal result was not classified.");
+            }
+        }
+
+        if (PublicationFailureTiming.Classify(new("submitted", Stage: "Identity")) is not null ||
+            PublicationFailureTiming.Classify(new("cancelled", Stage: "protected-stage-sentinel")) is not null ||
+            PublicationFailureTiming.Classify(new("protected-outcome-sentinel", Stage: "Identity")) is not null)
+            throw new InvalidOperationException("Unknown terminal values were accepted.");
+
+        var terminal = new SubmissionTimingFailure(SubmissionFailureStage.Identity, SubmissionFailureOutcome.Cancelled);
+        var clock = new MigrationPodSnapshotControls.ManualClock();
+        var timing = new PublicationFailureTiming(clock);
+        clock.Advance(TimeSpan.FromMilliseconds(7));
+        var absent = timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Split(' ');
+        using (timing.Measure(SubmissionPrefixTimingStage.Identity))
+        using (timing.Measure(SubmissionPrefixTimingStage.IdentityProvider))
+        {
+            var entered = timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Split(' ');
+            if (entered[21] != "ProviderAwait" || entered[26] != "80" || entered[27] != "0")
+                throw new InvalidOperationException("Active provider could not be distinguished from absent provider.");
+        }
+
+        timing.Enter(PublicationTimingStage.SameRead);
+        clock.Advance(TimeSpan.FromMilliseconds(11));
+        timing.Pause();
+        timing.Enter(PublicationTimingStage.Closure);
+        clock.Advance(TimeSpan.FromMilliseconds(17));
+        timing.Pause();
+        var result = timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Split(' ');
+        if (absent[21] != "NotEntered" || absent[26] != "0" || result[0] != "Boundary" ||
+            result[9] != "11" || result[10] != "17" || result[18] != "0" || result[20] != "0" ||
+            result[21] != "ProviderUnwound" || result[24] != "384" || result[25] != "384" ||
+            result[26] != "80" || result[27] != "80" || result[28] != "35" || result[29] != "7" ||
+            PublicationFailureTiming.SampleCancellation(terminal, true, true) != SubmissionCancellationSample.CallerAndLinked ||
+            PublicationFailureTiming.SampleCancellation(terminal, false, true) != SubmissionCancellationSample.LinkedOnly ||
+            PublicationFailureTiming.SampleCancellation(terminal, true, false) != SubmissionCancellationSample.CallerOnly ||
+            PublicationFailureTiming.SampleCancellation(terminal, false, false) != SubmissionCancellationSample.Unknown ||
+            PublicationFailureTiming.SampleCancellation(terminal with { Outcome = SubmissionFailureOutcome.Stopped }, false, true) != SubmissionCancellationSample.None)
+            throw new InvalidOperationException("Scope exit, time attribution or cancellation sample differed.");
+        Console.WriteLine("PASS configured bounded typed terminal timing and cancellation controls");
     }
 
     private static void CheckPreviousSourceLifecycle()

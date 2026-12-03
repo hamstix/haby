@@ -46,18 +46,21 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 var timing = PublicationFailureTiming.TryStart(logger);
                 var steps = new Steps(this, deployment, generation, actor, handoff, timing);
                 var result = await new SubmitWorkloadGeneration(steps).ExecuteAsync(budget.Token);
-                var publicationFailed = result.Stage == nameof(WorkloadSubmissionStage.Publication);
-                var failedAt = timing?.FailureStage;
+                var failure = timing is null ? null : PublicationFailureTiming.Classify(result);
+                var failedAt = failure?.Stage == SubmissionFailureStage.Publication ? timing?.FailureStage : null;
+                var cancellation = failure is { } classified
+                    ? PublicationFailureTiming.SampleCancellation(classified, token.IsCancellationRequested, budget.IsCancellationRequested)
+                    : SubmissionCancellationSample.None;
                 if (result.Progress is null)
                 {
                     // Catalog-only closure has no effect/observation authority and cannot renew the request.
                     using var closure = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                    if (publicationFailed) timing?.Enter(PublicationTimingStage.Closure);
+                    if (failure is not null) timing?.Enter(PublicationTimingStage.Closure);
                     try { result = result with { Progress = await ReadAsync(deployment, generation, closure.Token) }; }
                     catch (Exception error) when (error is OperationCanceledException or InvalidDataException or Npgsql.NpgsqlException or DbUpdateException) { }
-                    finally { if (publicationFailed) timing?.Pause(); }
+                    finally { if (failure is not null) timing?.Pause(); }
                 }
-                if (publicationFailed) timing?.Emit(logger!, failedAt);
+                if (failure is { } terminal) timing?.Emit(logger!, failedAt, terminal, cancellation);
                 return result;
             }, budget.Token);
         }
@@ -130,7 +133,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
             return new();
         }
         private bool initialProgressPending;
-        private bool publicationStopped;
+        private bool deploymentPrepared;
 
         public async ValueTask<WorkloadSubmissionStep> PrepareAsync(WorkloadSubmissionStage stage, CancellationToken token)
         {
@@ -163,7 +166,6 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                     try
                     {
                         var published = await owner.Publication.PrepareCoreAsync(accepted, actor, token, timing);
-                        publicationStopped = published.Reason is not null;
                         return new(published.Reason, published.Failed?.Origin is { } origin ? origin.Component + "/" + origin.Workload + "/" + origin.Document : null, published.RequiresInspection);
                     }
                     finally { timing?.Pause(); }
@@ -195,6 +197,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                         var result = await owner.Actions.ExecuteCoreAsync(key, false, token, actor);
                         if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject), true);
                     }
+                    deploymentPrepared = true;
                     return new();
                 default: throw new InvalidOperationException("Unknown submission stage.");
             }
@@ -244,11 +247,12 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
 
         public async ValueTask<WorkloadSubmissionProgress> ReadAsync(CancellationToken token)
         {
+            var stoppedRead = !initialProgressPending && !deploymentPrepared;
             using var initial = initialProgressPending ? timing?.Measure(SubmissionPrefixTimingStage.InitialProgress) : null;
             initialProgressPending = false;
-            if (publicationStopped) timing?.Enter(PublicationTimingStage.SameRead);
+            if (stoppedRead) timing?.Enter(PublicationTimingStage.SameRead);
             try { return await owner.ReadAsync(deployment, generation, token) ?? throw new InvalidDataException("Generation unavailable."); }
-            finally { if (publicationStopped) timing?.Pause(); }
+            finally { if (stoppedRead) timing?.Pause(); }
         }
         private DurableOperationKey Key(string operation) => new(deployment, generation, OperationId.Create(operation));
         private static string Subject(ProviderInput.Workload subject) => subject.Component.Value + "/" + subject.Id.Value;

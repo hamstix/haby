@@ -11,17 +11,23 @@ public sealed partial class HostFailureDiagnosticsTests
 {
     private static void CheckPublicationReceipt(CompositionDiagnosticIdentity identity, string secret)
     {
-        const string valid = "OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222";
+        const string valid = "OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly";
         var stage = CompositionDiagnosticStage.DiagnosticSentinel;
         var observed = new List<string>();
         using var provider = new CompositionExceptionDiagnostics(identity, () => stage,
             _ => throw new InvalidOperationException(secret), observed.Add);
-        var logger = provider.CreateLogger(secret);
+        var logger = provider.CreateLogger(CompositionExceptionDiagnostics.PublicationCategory);
         var eventId = new EventId(2292, "PublicationFailureTiming");
         void Log(string value, EventId id) => logger.Log(LogLevel.Debug, id, value, null, (_, _) => throw new InvalidOperationException(secret));
 
+        Assert.False(logger.IsEnabled(LogLevel.Debug));
         Log(valid, eventId);
         stage = CompositionDiagnosticStage.PreviousSourceSuccessorSubmit;
+        Assert.True(logger.IsEnabled(LogLevel.Debug));
+        provider.CreateLogger(secret).Log(LogLevel.Debug, eventId, valid, null, static (value, _) => value);
+        Log(valid.Replace("503 503", "0 503", StringComparison.Ordinal), eventId);
+        Log(valid.Replace("LinkedOnly", secret, StringComparison.Ordinal), eventId);
+        Log(valid.Replace("Publication Cancelled", "Publication Stopped", StringComparison.Ordinal), eventId);
         Log(valid, new EventId(1, "PublicationFailureTiming"));
         Log(valid, new EventId(2292, secret));
         Log(valid.Replace("OwnerLock", secret, StringComparison.Ordinal), eventId);

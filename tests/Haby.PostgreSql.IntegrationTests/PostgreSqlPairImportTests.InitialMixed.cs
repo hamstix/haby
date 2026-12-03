@@ -843,7 +843,7 @@ public sealed partial class PostgreSqlPairImportTests
             Console.WriteLine($"Q331 migration submit {step} no-reply none caller-cancelled");
             throw;
         }
-        var outcome = reply.Outcome is "submitted" or "stopped" or "cancelled" or "unavailable" ? reply.Outcome : "other";
+        var outcome = reply.Outcome is "submitted" or "stopped" or "cancelled" or "unavailable" or "unsupportedShape" or "notFound" ? reply.Outcome : "other";
         var stage = reply.Stage switch
         {
             "Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment" => reply.Stage,
@@ -974,6 +974,8 @@ internal sealed class MigrationSuccessorEvidence
         "stopped" => "Stopped",
         "cancelled" => "Cancelled",
         "unavailable" => "Unavailable",
+        "unsupportedShape" => "UnsupportedShape",
+        "notFound" => "NotFound",
         _ => "Other"
     });
 

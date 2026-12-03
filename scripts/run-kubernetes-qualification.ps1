@@ -79,10 +79,12 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         if($terminal.Count -eq 1){$record.Add($terminal[0].Replace('Q243 staged budget ', "Migration $Mode budget ", [StringComparison]::Ordinal))}
     }
     $steps=if($Mode -ceq 'direct'){@('initial','continuation')}else{@('initial','successor')}
+    $successorSubmit=$null
     foreach($step in $steps){
         $prefix="Q331 migration submit $step "
         $submissions=@($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
-        if($submissions.Count -eq 1 -and $submissions[0] -cmatch ("^$prefix(submitted|stopped|cancelled|unavailable|no-reply|other) (Inspection|Recovery|Documents|Identity|Publication|Deployment|none|other) (cancelled|input-unavailable|storage-unavailable|resources-not-ready|submission-proof-unavailable|configuration-incomplete|adoption-baseline-refused|adoption-proof-unavailable|adoption-api-unavailable|resource-reuse-conflict|resource-reuse-connectivity|resource-reuse-unavailable|rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled|none|other)$")){
+        if($submissions.Count -eq 1 -and $submissions[0] -cmatch ("^$prefix(submitted|stopped|cancelled|unavailable|unsupportedShape|notFound|no-reply|other) (Inspection|Recovery|Documents|Identity|Publication|Deployment|none|other) (cancelled|input-unavailable|storage-unavailable|resources-not-ready|submission-proof-unavailable|configuration-incomplete|adoption-baseline-refused|adoption-proof-unavailable|adoption-api-unavailable|resource-reuse-conflict|resource-reuse-connectivity|resource-reuse-unavailable|rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled|none|other)$")){
+            if($step -ceq 'successor'){$successorSubmit=$submissions[0].Substring($prefix.Length) -csplit ' '}
             $record.Add($submissions[0].Replace('Q331 migration submit ', "Migration $Mode submit ", [StringComparison]::Ordinal))
         }else{
             $status=if($submissions.Count -eq 0){'missing'}elseif($submissions.Count -gt 1){'repeated'}else{'invalid'}
@@ -122,7 +124,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
                 'Import' {@('None','Created','ExistingEquivalent','InvalidRequest','InvalidManifest','VersionContentConflict','Other')}
                 {$_ -cin @('ChangeSet','Plan','Check')} {@('Unspecified','Created','Found','Planned','Current','Closed','AlreadyClosed','InvalidRequest','EnvironmentNotFound','RevisionNotFound','RevisionNotOwnedByApplication','UnsupportedPrecondition','ChangeSetNotFound','ChangeSetStale','AliasNotResolved','ProviderRevisionUnavailable','ProviderCapabilityMismatch','UnsupportedShape','PlanNotFound','Expired','PlanStale','PlanInputUnavailable','ConfigurationRefused','ImportNotSupported','ReferenceNotSupported','Other')}
                 'Commit' {@('Unspecified','Committed','Found','InvalidRequest','ChangeSetNotFound','PlanNotFound','PlanDoesNotBelongToChangeSet','Closed','Expired','ChangeSetStale','PlanStale','PlanInputUnavailable','UnsupportedPrecondition','UnsupportedShape','CommitNotFound','GenerationNotFound','Other')}
-                'Submit' {@('Submitted','Stopped','Cancelled','Unavailable','Other')}
+                'Submit' {@('Submitted','Stopped','Cancelled','Unavailable','UnsupportedShape','NotFound','Other')}
             }
             $boundaryStage=$parts[0] -cin @('CommitDeployment','CommitGeneration')
             $valid=$parts.Count -eq 3 -and (($parts[1] -ceq 'response' -and $parts[2] -cin $allowed) -or
@@ -151,14 +153,27 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $timingPrefix='Q331 migration publication-timing '
         $timings=@($lines | Where-Object { $_.StartsWith($timingPrefix, [StringComparison]::Ordinal) })
         if($timings.Count -gt 0){
-            $timingPattern='^Q331 migration publication-timing (Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7}$'
+            $timingPattern='^Q331 migration publication-timing (Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7} (NotEntered|Entered|Prepare|Accept|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
             $validTiming=$timings.Count -eq 1 -and $timings[0] -cmatch $timingPattern
-            $validFailure=$failures.Count -eq 1 -and $failures[0] -cmatch "^${prefix}Submit (response (Cancelled|Stopped|Unavailable)|no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled))$"
-            if($validTiming -and $validFailure){
+            $validFailure=$false
+            if($validTiming){
                 $timingFields=$timings[0].Substring($timingPrefix.Length) -csplit ' '
                 $validTiming=@($timingFields[1..10 + 14..20] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
                     [int]$timingFields[11] -le 65535 -and [int]$timingFields[19] -le [int]$timingFields[17] -and
-                    [int]$timingFields[20] -le [int]$timingFields[18]
+                    [int]$timingFields[20] -le [int]$timingFields[18] -and
+                    [int]$timingFields[24] -le 511 -and [int]$timingFields[25] -le 511 -and
+                    [int]$timingFields[26] -le 127 -and [int]$timingFields[27] -le 127 -and
+                    ([int]$timingFields[25] -band (-bnot [int]$timingFields[24])) -eq 0 -and
+                    ([int]$timingFields[27] -band (-bnot [int]$timingFields[26])) -eq 0 -and
+                    [int]$timingFields[28] -le 360000 -and [int]$timingFields[29] -le [int]$timingFields[28] -and
+                    (($timingFields[23] -ceq 'Cancelled') -eq ($timingFields[30] -cne 'None'))
+                $wireOutcome=switch -CaseSensitive ($timingFields[23]){
+                    'UnsupportedShape' {'unsupportedShape'}
+                    'NotFound' {'notFound'}
+                    default {$timingFields[23].ToLowerInvariant()}
+                }
+                $validFailure=$failures.Count -eq 1 -and $failures[0] -ceq "${prefix}Submit response $($timingFields[23])" -and
+                    $successorSubmit.Count -eq 3 -and $successorSubmit[0] -ceq $wireOutcome -and $successorSubmit[1] -ceq $timingFields[22]
             }
             if($validTiming -and $validFailure){
                 $record.Add($timings[0].Replace($timingPrefix, 'Migration previous publication-timing ', [StringComparison]::Ordinal))

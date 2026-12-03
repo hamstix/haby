@@ -20,6 +20,7 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     internal const int MaxName = 256;
     private readonly object _gate = new();
     internal const int PublicationMaximumBytes = 256;
+    internal const string PublicationCategory = "Haby.Persistence.PostgreSql.PostgreSqlWorkloadSubmission";
     private int _records;
     private int _publicationRecords;
     private readonly CompositionDiagnosticIdentity _identity = new(Hex(identity.Source, 40), Hex(identity.SampleSha256, 64),
@@ -74,7 +75,7 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     {
         if (line.Length > PublicationMaximumBytes) return false;
         var parts = line.Split(' ');
-        if (parts.Length != 21 || parts[0] is not ("Boundary" or "Preflight" or "Recipients" or "Origin" or "RequestLock" or "OwnerLock" or "Write" or "Commit") ||
+        if (parts.Length != 31 || parts[0] is not ("Boundary" or "Preflight" or "Recipients" or "Origin" or "RequestLock" or "OwnerLock" or "Write" or "Commit") ||
             parts[13] is not ("CommitUnknown" or "NoAmbiguousCommit")) return false;
         for (var index = 1; index <= 12; index++)
         {
@@ -91,7 +92,29 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
                 !int.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out prefix[index]) || prefix[index] > 360000)
                 return false;
         }
-        return prefix[5] <= prefix[3] && prefix[6] <= prefix[4];
+        if (prefix[5] > prefix[3] || prefix[6] > prefix[4] ||
+            parts[21] is not ("NotEntered" or "Entered" or "Prepare" or "Accept" or "Execute" or "ProviderAwait" or "ProviderUnwound" or "BindingRead") ||
+            parts[22] is not ("Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment") ||
+            parts[23] is not ("Cancelled" or "Stopped" or "Unavailable" or "UnsupportedShape" or "NotFound") ||
+            (parts[23] == "Cancelled"
+                ? parts[30] is not ("CallerAndLinked" or "LinkedOnly" or "CallerOnly" or "Unknown")
+                : parts[30] != "None")) return false;
+        Span<int> totals = stackalloc int[6];
+        for (var index = 0; index < totals.Length; index++)
+        {
+            var field = parts[24 + index];
+            var maximum = index < 2 ? 511 : index < 4 ? 127 : 360000;
+            if (field.Length is 0 or > 6 ||
+                !int.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out totals[index]) ||
+                totals[index] > maximum) return false;
+        }
+        return (totals[1] & ~totals[0]) == 0 && (totals[3] & ~totals[2]) == 0 && totals[5] <= totals[4];
+    }
+
+    private bool PublicationActive()
+    {
+        try { return writePublication is not null && stage() == CompositionDiagnosticStage.PreviousSourceSuccessorSubmit; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
 
     private void RecordPublication(string line)
@@ -112,16 +135,17 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     private static string Hex(string? value, int length) => value?.Length == length && value.All(char.IsAsciiHexDigit) ? value.ToLowerInvariant() : "unknown";
     private static string Name(string? value) => new((value ?? "unknown").Take(MaxName)
         .Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '+' or '`' or '<' or '>' ? c : '_').ToArray());
-    public ILogger CreateLogger(string categoryName) => new RecorderLogger(this);
+    public ILogger CreateLogger(string categoryName) => new RecorderLogger(this, categoryName);
     public void Dispose() { }
-    private sealed class RecorderLogger(CompositionExceptionDiagnostics owner) : ILogger
+    private sealed class RecorderLogger(CompositionExceptionDiagnostics owner, string category) : ILogger
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => true;
+        public bool IsEnabled(LogLevel logLevel) =>
+            logLevel != LogLevel.Debug || category != PublicationCategory || owner.PublicationActive();
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
             if (exception is not null) owner.Record(exception);
-            else if (eventId.Id == 2292 && eventId.Name == "PublicationFailureTiming" && state is string receipt)
+            else if (category == PublicationCategory && logLevel == LogLevel.Debug && eventId.Id == 2292 && eventId.Name == "PublicationFailureTiming" && state is string receipt)
                 owner.RecordPublication(receipt);
         }
     }

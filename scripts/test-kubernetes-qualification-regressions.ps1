@@ -1268,7 +1268,7 @@ if($IsLinux){
                         elseif($operation -ceq 'migration-direct'){$result.Output+="`nQ331 migration submit initial cancelled Deployment cancelled`nQ331 migration submit continuation submitted none none"}
                         else{$result.Output+="`nQ331 migration submit initial submitted none none"}
                         if($operation -ceq 'migration-repeated-cleanup'){$result.Output+="`nQ331 migration submit initial stopped Identity protected-duplicate-sentinel"}
-                        if('--mixed-adoption-previous' -cin $arguments){$result.Output+="`nQ331 migration submit successor submitted none none"}
+                        if('--mixed-adoption-previous' -cin $arguments -and $operation -cnotin @('migration-successor-cancelled','migration-successor-no-reply')){$result.Output+="`nQ331 migration submit successor submitted none none"}
                         if($operation -cin @('migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply')){
                             $result.ExitCode=23
                             $result.Output+="`nQ331 migration wait initial entry"
@@ -1286,8 +1286,9 @@ if($IsLinux){
                             if($operation -ceq 'migration-successor-refused'){$result.Output+="`nQ331 migration successor-failure CommitGeneration boundary Different"}
                             if($operation -ceq 'migration-successor-cancelled'){
                                 $result.Output+="`nQ331 migration successor-failure Submit response Cancelled"
+                                $result.Output+="`nQ331 migration submit successor cancelled Publication cancelled"
                                 $result.Output+="`nQ331 migration successor-sample 75000 210000 135000 bound absent pending inspection"
-                                $result.Output+="`nQ331 migration publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222"
+                                $result.Output+="`nQ331 migration publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly"
                             }
                             if($operation -ceq 'migration-successor-no-reply'){
                                 $result.Output+="`nQ331 migration submit successor no-reply none rpc-cancelled"
@@ -1298,7 +1299,7 @@ if($IsLinux){
                                 $result.Output+="`nQ331 migration successor-failure Plan response UnsupportedShape"
                                 $result.Output+="`nQ331 migration successor-failure Plan response protected-successor-sentinel"
                                 $result.Output+="`nQ331 migration successor-sample 75000 210000 135000 bound absent pending inspection"
-                                $result.Output+="`nQ331 migration publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222"
+                                $result.Output+="`nQ331 migration publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly"
                                 $result.Output+="`nQ331 migration successor-sample protected-successor-sentinel"
                                 $result.Output+="`nQ331 migration publication-timing protected-publication-sentinel"
                             }
@@ -1475,7 +1476,7 @@ if($IsLinux){
                 }
             }elseif($sampleLines.Count){throw 'Unrelated migration outcome emitted a successor submission sample'}
             $timingReceipt=switch -CaseSensitive ($operation){
-                'migration-successor-cancelled' {'Migration previous publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222'}
+                'migration-successor-cancelled' {'Migration previous publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly'}
                 'migration-successor-ambiguous' {'Migration previous publication-timing: invalid'}
             }
             $timingLines=@($lines -cmatch '^Migration previous publication-timing')

@@ -30,6 +30,7 @@ internal sealed class InternalRuntimeIdentityPreparation(IDbContextFactory<Manif
         Func<DurableOperationKey, CancellationToken, ValueTask<InternalActionResult>> execute, CancellationToken token,
         PublicationFailureTiming? timing = null)
     {
+        timing?.MarkIdentity(SubmissionIdentityBoundary.Prepare);
         ProviderInput.Workload[] subjects;
         await using (var db = await contexts.CreateDbContextAsync(token))
         {
@@ -66,12 +67,15 @@ internal sealed class InternalRuntimeIdentityPreparation(IDbContextFactory<Manif
                 var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
                 action = await actions.RuntimeIdentitySubmissionActionAsync(db, source, subject, identityAction, token);
             }
+            timing?.MarkIdentity(SubmissionIdentityBoundary.Accept);
             var key = await accept(subject, action, request, token);
+            timing?.MarkIdentity(SubmissionIdentityBoundary.Execute);
             var result = await execute(key, token);
             Guid? binding = null;
             RuntimeBindingState? current = null;
             if (result.Outcome == InternalActionOutcome.Confirmed)
             {
+                timing?.MarkIdentity(SubmissionIdentityBoundary.BindingRead);
                 await using var db = await contexts.CreateDbContextAsync(token);
                 var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
                 await configuration.RequireCompleteAsync(db, source, token);
