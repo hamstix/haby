@@ -143,7 +143,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (!ConfigurationPlanningCapture.SameScopes(scopes, frozen.Scopes)) return DurablePlanCurrentStatus.PlanStale;
             if (!SupportsRendering(frozen)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             var capture = await ConfigurationPlanningCapture.CaptureAsync(db, new(inputs.Environment, inputs.EnvironmentKey), inputs.Revision, frozen.Manifest, token, _rendering, frozen.RenderPins);
-            if (capture.Snapshot is null || !capture.Snapshot.Equals(frozen) || adoption is null && !await AdmitInternalWorkloadsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
+            if (capture.Snapshot is null || !capture.Snapshot.Equals(frozen) || adoption is null && !await AdmitInternalWorkloadsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token, plan.Graph)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             if (!InternalResourceStage.IsEmpty(inputs, plan.Graph) && !(plan.Graph.WorkloadUpdate is not null && inputs.Providers.Declaration.Spec.Resources.Count == 0))
             {
                 var resource = InternalResourceStage.Project(inputs);
