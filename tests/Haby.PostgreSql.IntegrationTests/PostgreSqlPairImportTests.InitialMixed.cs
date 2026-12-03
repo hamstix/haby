@@ -613,7 +613,8 @@ public sealed partial class PostgreSqlPairImportTests
                             ? await client.WaitGenerationAsync(initialWait, cancellationToken: cluster.Token)
                             : await WaitMigrationAsync(client, initialWait, "initial", observedSubmittedId ?? submitted.Progress.SubmittedId, cluster.Token);
                         NotePendingMigration(cluster, ready, observedSubmittedId ?? submitted.Progress.SubmittedId, successor: false);
-                        if (observedSubmittedId is not null) Assert.Equal(observedSubmittedId, ready.SubmittedId);
+                        if (cluster.Adoption is not null)
+                            Assert.True(HasExactMigrationCompletion(ready, observedSubmittedId ?? submitted.Progress.SubmittedId, generation.Generation));
                         Assert.True(ready.CurrentReady);
                         Assert.True(ready.RetirementCompleted);
                         Assert.True(ready.CurrentApplied);
@@ -690,7 +691,7 @@ public sealed partial class PostgreSqlPairImportTests
                                 RequestId = "migration-successor-wait"
                             }, "successor", successorSubmit.Progress?.SubmittedId ?? "", cluster.Token);
                             NotePendingMigration(cluster, migrated, successorSubmit.Progress?.SubmittedId ?? "", successor: true);
-                            Assert.True(migrated.CurrentReady && migrated.CurrentApplied && migrated.RetirementCompleted);
+                            Assert.True(HasExactMigrationCompletion(migrated, successorSubmit.Progress?.SubmittedId, generation.Generation));
                         }
                         if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-start");
                         await cluster.VerifyDelivery(channel, generation, pair.Password, cluster.Token);
@@ -731,6 +732,10 @@ public sealed partial class PostgreSqlPairImportTests
         }
         finally { Directory.Delete(root, true); }
     }
+    internal static bool HasExactMigrationCompletion(GenerationReadinessReply reply, string? submittedId, long generation) =>
+        !string.IsNullOrEmpty(submittedId) && reply.SubmittedId == submittedId && reply.CurrentReady &&
+        reply.RetirementCompleted && reply.CurrentApplied && reply.HasAppliedGeneration && reply.AppliedGeneration == generation;
+
     internal static string MigrationSubmissionOption(AdoptionSource source) => source switch
     {
         AdoptionSource.HabyDelivery or AdoptionSource.PreviousSource => "--Haby:WorkloadSubmission:RequestMilliseconds=75000",

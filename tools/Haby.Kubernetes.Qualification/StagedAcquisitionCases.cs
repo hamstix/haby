@@ -36,7 +36,7 @@ internal static class StagedAcquisitionCases
         using var publicLeaf = leafRequest.Create(root, DateTimeOffset.UtcNow.AddMinutes(-2),
             DateTimeOffset.UtcNow.AddMinutes(45), RandomNumberGenerator.GetBytes(16));
         using var leaf = publicLeaf.CopyWithPrivateKey(leafKey);
-        var certificate = Path.Combine(directory, "staged-delivery.pfx");
+        var certificate = Path.Combine(directory, name + "-delivery.pfx");
         var pfx = leaf.Export(X509ContentType.Pfx);
         try { await File.WriteAllBytesAsync(certificate, pfx, token); }
         finally { CryptographicOperations.ZeroMemory(pfx); }

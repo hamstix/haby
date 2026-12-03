@@ -25,6 +25,7 @@ public sealed class TlsRevocationTests(Xunit.Abstractions.ITestOutputHelper outp
         using var ca = TlsPolicyTests.Authority();
         using var leaf = TlsPolicyTests.Leaf(ca, distributionPoint: crl.Address.AbsoluteUri);
         crl.Content = BuildCrl(ca, leaf, revoked, DateTimeOffset.UtcNow);
+        await crl.RequireReadyAsync();
         await using var endpoint = await LocalTlsEndpoint.Start(leaf);
         var secrets = new Secrets();
         KubernetesChainFailure? onlineChain = null;
@@ -52,7 +53,7 @@ public sealed class TlsRevocationTests(Xunit.Abstractions.ITestOutputHelper outp
         else Assert.True(online.IsReady);
         Assert.True(crl.Requests > 0);
         var requests = crl.Requests;
-        crl.Available = false;
+        Volatile.Write(ref crl.Available, false);
         elapsed.Restart();
         var offline = await handler.CheckTypedAsync(new(EnvironmentRecordId.New(), ProviderInstanceId.New(), ProviderConfigurationRevisionNumber.Create(1)), configuration with
         { Tls = new(KubernetesTlsMode.CustomCa, KubernetesRevocationMode.Offline) }, timeout.Token);
@@ -73,6 +74,22 @@ public sealed class TlsRevocationTests(Xunit.Abstractions.ITestOutputHelper outp
         { Tls = new(KubernetesTlsMode.CustomCa, KubernetesRevocationMode.NoCheck) }, timeout.Token);
         Snapshot(DiagnosticPhase.NoCheck, uncheckedResult);
         Assert.True(uncheckedResult.IsReady); Assert.Equal(requests, crl.Requests);
+
+        if (revoked)
+        {
+            // Use a fresh distribution URL and leaf so a cached revoked answer cannot satisfy this refusal.
+            using var unavailableCa = TlsPolicyTests.Authority();
+            using var unavailableLeaf = TlsPolicyTests.Leaf(unavailableCa, distributionPoint: crl.NewDistributionPoint().AbsoluteUri);
+            await using var unavailableEndpoint = await LocalTlsEndpoint.Start(unavailableLeaf);
+            var unavailable = await handler.CheckTypedAsync(
+                new(EnvironmentRecordId.New(), ProviderInstanceId.New(), ProviderConfigurationRevisionNumber.Create(1)),
+                configuration with { Endpoint = unavailableEndpoint.Address, ServerCaPem = unavailableCa.ExportCertificatePem() }, timeout.Token);
+            Assert.False(unavailable.IsReady);
+            Assert.Equal(ProviderConnectionDiagnostic.TlsRevocationUnavailable, unavailable.ConnectionDiagnostic);
+            Assert.Equal(0, unavailableEndpoint.Requests);
+            Assert.True(crl.Requests > requests);
+            Assert.Equal(503, crl.ResponseStatus);
+        }
 
         void Snapshot(DiagnosticPhase phase, ProviderPreflightResult result) => output.WriteLine(
             $"TLS_REVOCATION Phase={phase}; ElapsedMilliseconds={elapsed.ElapsedMilliseconds}; Outcome={result.Outcome}; Diagnostic={result.ConnectionDiagnostic}; CallerCancelled={timeout.IsCancellationRequested}; " +
@@ -135,6 +152,18 @@ internal sealed class LocalCrlEndpoint(WebApplication application) : IAsyncDispo
     internal int ResponseStatus;
     internal int ResponseLength;
     internal bool Available = true;
+    internal Uri NewDistributionPoint() => new(Address, Guid.NewGuid().ToString("N") + ".crl");
+
+    internal async Task RequireReadyAsync()
+    {
+        using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        // Fetch via a separate URL so readiness cannot prime the revocation client's URL cache.
+        var payload = await client.GetByteArrayAsync(new Uri(Address, "fixture-readiness"), timeout.Token);
+        Assert.Equal(Content, payload);
+        Assert.Equal(0, Requests);
+    }
+
     internal static async Task<LocalCrlEndpoint> Start()
     {
         var builder = WebApplication.CreateSlimBuilder(); builder.Logging.ClearProviders();
@@ -142,13 +171,21 @@ internal sealed class LocalCrlEndpoint(WebApplication application) : IAsyncDispo
         var app = builder.Build(); var endpoint = new LocalCrlEndpoint(app);
         app.Run(async context =>
         {
-            Interlocked.Increment(ref endpoint.Requests);
-            context.Response.StatusCode = endpoint.Available ? 200 : 503;
+            var readiness = context.Request.Path == "/fixture-readiness";
+            var available = Volatile.Read(ref endpoint.Available);
+            var body = available ? endpoint.Content : [];
+            context.Response.StatusCode = available ? 200 : 503;
             context.Response.ContentType = "application/pkix-crl";
-            Interlocked.Exchange(ref endpoint.ResponseStatus, context.Response.StatusCode);
-            Interlocked.Exchange(ref endpoint.ResponseLength, endpoint.Available ? endpoint.Content.Length : 0);
-            context.Response.OnCompleted(() => { Interlocked.Increment(ref endpoint.Completed); return Task.CompletedTask; });
-            if (endpoint.Available) await context.Response.Body.WriteAsync(endpoint.Content, context.RequestAborted);
+            context.Response.ContentLength = body.Length;
+            if (!readiness)
+            {
+                Interlocked.Increment(ref endpoint.Requests);
+                Interlocked.Exchange(ref endpoint.ResponseStatus, context.Response.StatusCode);
+                Interlocked.Exchange(ref endpoint.ResponseLength, body.Length);
+                context.Response.OnCompleted(() => { Interlocked.Increment(ref endpoint.Completed); return Task.CompletedTask; });
+            }
+            await context.Response.Body.WriteAsync(body, context.RequestAborted);
+            await context.Response.CompleteAsync();
         });
         try
         {

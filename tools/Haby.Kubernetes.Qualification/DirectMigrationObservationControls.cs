@@ -42,6 +42,7 @@ internal static class DirectMigrationObservationControls
         if (PostgreSqlPairImportTests.MigrationWaitEvidence(wait, "") != "return other other 1 1 1 missing multiple none")
             throw new InvalidOperationException("Migration Wait multiple-member fallback differs.");
         Console.WriteLine("PASS configured migration Wait producer controls: 3 deterministic cases");
+        CheckMigrationCompletion();
         CheckSuccessorFailureEvidence();
         CheckSuccessorSubmissionSample();
         CheckPreviousSourceLifecycle();
@@ -52,6 +53,34 @@ internal static class DirectMigrationObservationControls
 
     private static readonly SubmissionTimingFailure CancelledPublication =
         new(SubmissionFailureStage.Publication, SubmissionFailureOutcome.Cancelled);
+
+    private static void CheckMigrationCompletion()
+    {
+        const string submittedId = "fixture-submitted";
+        const long generation = 2;
+        var reply = new GenerationReadinessReply
+        {
+            SubmittedId = submittedId, AppliedGeneration = generation, CurrentReady = true,
+            CurrentApplied = true, RetirementCompleted = true
+        };
+        if (!PostgreSqlPairImportTests.HasExactMigrationCompletion(reply, submittedId, generation))
+            throw new InvalidOperationException("Exact saved migration completion was refused.");
+        foreach (Action<GenerationReadinessReply> change in new Action<GenerationReadinessReply>[]
+        {
+            x => x.ClearSubmittedId(), x => x.SubmittedId = "prior-submitted",
+            x => x.ClearAppliedGeneration(), x => x.AppliedGeneration = generation - 1,
+            x => x.CurrentReady = false, x => x.CurrentApplied = false, x => x.RetirementCompleted = false
+        })
+        {
+            var changed = reply.Clone();
+            change(changed);
+            if (PostgreSqlPairImportTests.HasExactMigrationCompletion(changed, submittedId, generation))
+                throw new InvalidOperationException("Wrong migration completion was accepted.");
+        }
+        if (PostgreSqlPairImportTests.HasExactMigrationCompletion(reply, null, generation))
+            throw new InvalidOperationException("Migration completion accepted an absent expected checkpoint.");
+        Console.WriteLine("PASS configured migration exact submitted generation, readiness, retirement and Applied");
+    }
 
     private static void CheckPublicationTiming()
     {

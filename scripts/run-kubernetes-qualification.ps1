@@ -182,14 +182,18 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
     }
     $boundaries=@('delivery-start','delivery-complete','terminal-checks-complete','composition-stopped')
     if($Mode -ceq 'previous'){$boundaries=@('previous-proven')+$boundaries}
+    $expectedBoundaries=@($boundaries | ForEach-Object { "Q331 migration boundary $_" })
+    $observedBoundaries=@($lines | Where-Object { $_ -cin $expectedBoundaries })
     foreach($boundary in $boundaries){
-        $marker="Q331 migration boundary $boundary"
-        $count=@($lines | Where-Object { $_ -ceq $marker }).Count
+        $count=@($observedBoundaries | Where-Object { $_ -ceq "Q331 migration boundary $boundary" }).Count
         if($count -eq 1){$record.Add("Migration $Mode boundary $boundary")}
         elseif($count -gt 1){$record.Add("Migration $Mode boundary ${boundary}: repeated")}
     }
     if($exit -cne 0){throw 'Scoped migration harness failed.'}
-    if(!$complete -or @($lines | Where-Object { $_ -ceq $expected }).Count -ne 1){throw 'Required migration evidence missing or repeated.'}
+    if(!$complete -or ($observedBoundaries -join ',') -cne ($expectedBoundaries -join ',') -or
+        @($lines | Where-Object { $_ -ceq $expected }).Count -ne 1){
+        throw 'Required migration proof or cleanup is missing, repeated or out of order.'
+    }
     $record.Add($expected)
 }
 function Start-CopyOperation([ValidateSet('copy-server-ca','copy-admin-certificate','copy-admin-key','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address')][string]$Id) {
@@ -292,7 +296,7 @@ try {
         $reason='migration-composition-build'
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
         if($sample.ExitCode -ne 0){throw 'Migration composition sample build failed.'}
-        $reason='migration'
+        $reason="migration-$AdoptionMigration"
     }
     $result=Call 'dotnet' (@('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private)+$probeArgs) $harnessSeconds
     if($result.ExitCode -isnot [int]){throw 'Harness result unavailable.'}
@@ -344,14 +348,29 @@ try {
             throw 'Staged configured acquisition failed.'
         }
         $record.Add('Stage: staged-acquisition-completed')
+        $firstFailedMode=$null
         foreach($mode in @('direct','previous')){
             $reason="migration-$mode"
             $record.Add("Stage: migration-$mode-start")
             $migrationSeconds=if($mode -ceq 'previous'){$previousMigrationHarnessSeconds}else{240}
             $migration=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--',
                 'https://127.0.0.1:16443',$private,("--mixed-adoption-"+$mode)) $migrationSeconds
-            Assert-MigrationEvidence $mode $migration
-            $record.Add("Stage: migration-$mode-completed")
+            try {
+                Assert-MigrationEvidence $mode $migration
+                $record.Add("Stage: migration-$mode-completed")
+            } catch {
+                $record.Add("Stage: migration-$mode-failed")
+                if(!$firstFailedMode){$firstFailedMode=$mode}
+                # Continue only after a normal child exit and positive independent cleanup.
+                # A peer stop, timed-out child or missing cleanup still stops the shared launcher.
+                if($mode -ceq 'previous' -or $migration.ExitCode -isnot [int] -or $migration.ExitCode -in 124,125,130,137,143 -or
+                    "PASS migration-$mode-owned-namespace-absent" -cnotin $record -or
+                    "PASS migration-$mode-owned-catalog-cleanup" -cnotin $record){break}
+            }
+        }
+        if($firstFailedMode){
+            $reason="migration-$firstFailedMode"
+            throw 'Configured migration proof incomplete.'
         }
     }
     $record.Add('Harness: PASS')

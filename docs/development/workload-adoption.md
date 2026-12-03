@@ -286,12 +286,19 @@ Use `scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeploym
 modes use an isolated catalog and namespace and produce bounded evidence.
 Their isolated fixture Host uses the existing
 `Haby:WorkloadSubmission:RequestMilliseconds` setting at `75000` for Submit.
-The Host default remains `30000`. Both modes retain the same 150-second
-functional window, 240-second child cap and separate 20-second namespace
-cleanup window. The previous mode shares its functional window across
-initial adoption and the successor, including their readiness checks.
-Ordinary and installed Merge run both focused modes in the configured job,
+The Host default remains `30000`. Direct retains a 150-second functional
+window and 240-second child cap. PreviousSource uses one 210-second functional
+window and 260-second cooperative lifetime with a 265-second launcher cap.
+It keeps the same namespace and catalog from initial adoption through the
+successor and both readiness checks. Both modes retain a separate 20-second
+namespace cleanup window.
+
+Ordinary and installed Merge require both mode proofs in the configured job
 after the existing configured and staged checks on the same disposable node.
+The runner executes the modes sequentially with separately owned fixture state.
+A normal Direct failure can be followed by PreviousSource evidence if both
+Direct cleanup receipts are confirmed. The aggregate still fails, and a peer
+stop or unconfirmed cleanup prevents another child from starting.
 The separate [large-block workflow](../../.github/workflows/block-postgresql.yml)
 runs the full PostgreSQL regression against exact main after the declared
 `workload-adoption-328-331` block is merged under #337. The two focused
