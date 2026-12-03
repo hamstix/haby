@@ -95,6 +95,59 @@ internal static class MigrationPodSnapshotControls
         pod.Status.ContainerStatuses[0].State.Waiting = null;
         ExpectRecord("RunningUnready");
 
+        var consumer = pod.Status.ContainerStatuses[0];
+        consumer.State = new() { Waiting = new() { Reason = "CrashLoopBackOff" } };
+        consumer.RestartCount = 1;
+        var started = new DateTime(2026, 12, 3, 0, 0, 0, DateTimeKind.Utc);
+        foreach (var (reason, exit, signal, expected) in new (string?, int, int?, string)[]
+        {
+            ("OOMKilled", 137, null, "WaitingCrashLoopOom"),
+            ("OOMKilled", 137, 9, "WaitingCrashLoopOom"),
+            ("Error", 143, 15, "WaitingCrashLoopSignal"),
+            ("Completed", 0, 0, "WaitingCrashLoopExitZero"),
+            ("Error", 1, null, "WaitingCrashLoopExitOne"),
+            ("Error", 137, null, "WaitingCrashLoopExitOther"),
+            ("Error", 2, null, "WaitingCrashLoopExitOther"),
+            ("OOMKilled", 1, null, "WaitingCrashLoop"),
+            ("Completed", 1, null, "WaitingCrashLoop"),
+            ("Error", 0, null, "WaitingCrashLoop"),
+            ("Error", 1, 15, "WaitingCrashLoop"),
+            ("Error", 255, 127, "WaitingCrashLoop"),
+            ("Error\nprotected-reason", 1, null, "WaitingCrashLoop"),
+            (new string('x', 8192), 1, null, "WaitingCrashLoop"),
+            (null, 1, null, "WaitingCrashLoop")
+        })
+        {
+            consumer.LastState = new()
+            {
+                Terminated = new() { Reason = reason, ExitCode = exit, Signal = signal,
+                    StartedAt = started, FinishedAt = started.AddSeconds(1),
+                    ContainerID = "synthetic-previous-id", Message = "protected-termination-message" }
+            };
+            ExpectRecord(expected);
+        }
+
+        var prior = consumer.LastState.Terminated;
+        prior.Reason = "Error";
+        ExpectRecord("WaitingCrashLoopExitOne");
+        pod.Metadata.OwnerReferences![0].Uid = "foreign";
+        ExpectRecord("Unknown");
+        pod.Metadata.OwnerReferences[0].Uid = "set-uid";
+        consumer.RestartCount = 0;
+        ExpectRecord("WaitingCrashLoop");
+        consumer.RestartCount = 1;
+        consumer.LastState.Running = new();
+        ExpectRecord("WaitingCrashLoop");
+        consumer.LastState.Running = null;
+        prior.FinishedAt = started.AddSeconds(-1);
+        ExpectRecord("WaitingCrashLoop");
+        prior.FinishedAt = started.AddSeconds(1);
+        prior.ContainerID = "";
+        ExpectRecord("WaitingCrashLoop");
+        prior.ContainerID = "synthetic-previous-id";
+        consumer.State.Waiting.Reason = "PodInitializing";
+        ExpectRecord("WaitingInitializing");
+
         void ExpectRecord(string expected)
         {
             if (MigrationPodSnapshot.Classify(baseline, "target-image", false, sets, pods) != expected)

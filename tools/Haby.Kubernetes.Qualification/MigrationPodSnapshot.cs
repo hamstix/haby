@@ -80,14 +80,35 @@ internal static class MigrationPodSnapshot
         if (state != Replacement.Waiting) return state.ToString();
 
         // State already requires a scheduled Pod with exactly one matching, exclusively Waiting status.
-        return candidate.Status.ContainerStatuses.Single(status => status.Name == Container).State.Waiting.Reason switch
+        var consumer = candidate.Status.ContainerStatuses.Single(status => status.Name == Container);
+        return consumer.State.Waiting.Reason switch
         {
             "ContainerCreating" => "WaitingCreating",
             "PodInitializing" => "WaitingInitializing",
             "CreateContainerConfigError" => "WaitingConfiguration",
             "CreateContainerError" or "RunContainerError" => "WaitingStartError",
-            "CrashLoopBackOff" => "WaitingCrashLoop",
+            "CrashLoopBackOff" => PriorTermination(consumer),
             _ => nameof(Replacement.Waiting)
+        };
+    }
+
+    private static string PriorTermination(V1ContainerStatus consumer)
+    {
+        const string unknown = "WaitingCrashLoop";
+        if (consumer.RestartCount <= 0 ||
+            consumer.LastState is not { Waiting: null, Running: null, Terminated: { } prior } ||
+            prior is not { ContainerID.Length: > 0 and <= 1024, StartedAt: { } started, FinishedAt: { } finished } ||
+            started == default || finished < started)
+            return unknown;
+
+        return (prior.Reason, prior.ExitCode, prior.Signal.GetValueOrDefault()) switch
+        {
+            ("OOMKilled", 137, 0 or 9) => "WaitingCrashLoopOom",
+            ("Error", var exit, >= 1 and <= 64 and var signal) when exit == 128 + signal => "WaitingCrashLoopSignal",
+            ("Completed", 0, 0) => "WaitingCrashLoopExitZero",
+            ("Error", 1, 0) => "WaitingCrashLoopExitOne",
+            ("Error", >= 2 and <= 255, 0) => "WaitingCrashLoopExitOther",
+            _ => unknown
         };
     }
 
