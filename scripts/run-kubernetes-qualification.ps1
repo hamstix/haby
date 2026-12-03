@@ -96,7 +96,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $prefix="Q331 migration wait $step "
         $podPrefix="Q331 migration pod $step "
         $snapshots=@($lines | Where-Object { $_.StartsWith($podPrefix, [StringComparison]::Ordinal) })
-        if($snapshots.Count -eq 1 -and $snapshots[0] -cmatch ("^$podPrefix(Unknown|Absent|Unscheduled|UnscheduledCpu|UnscheduledMemory|UnscheduledCpuMemory|Waiting|ImagePull|RunningUnready|Ready|Exited|Terminating)$")){
+        if($snapshots.Count -eq 1 -and $snapshots[0] -cmatch ("^$podPrefix(Unknown|Absent|Unscheduled|UnscheduledCpu|UnscheduledMemory|UnscheduledCpuMemory|Waiting|WaitingCreating|WaitingInitializing|WaitingConfiguration|WaitingStartError|WaitingCrashLoop|ImagePull|RunningUnready|Ready|Exited|Terminating)$")){
             $record.Add($snapshots[0].Replace('Q331 migration pod ', "Migration $Mode pod ", [StringComparison]::Ordinal))
         }elseif($snapshots.Count -gt 0){$record.Add("Migration $Mode pod ${step}: invalid")}
         $entry=$prefix+'entry'

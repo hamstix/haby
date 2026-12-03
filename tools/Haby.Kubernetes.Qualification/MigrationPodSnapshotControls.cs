@@ -27,7 +27,7 @@ internal static class MigrationPodSnapshotControls
             throw new InvalidOperationException("Migration test failed to expire only Functional.");
         var reads = 0;
         var state = await Capture();
-        if (state != ConfiguredCorrectivePodSnapshot.Replacement.UnscheduledCpu || reads != 2)
+        if (state != nameof(ConfiguredCorrectivePodSnapshot.Replacement.UnscheduledCpu) || reads != 2)
             throw new InvalidOperationException("Expired functional token suppressed the bounded owned migration snapshot.");
 
         set.Metadata.OwnerReferences![0].Uid = "foreign";
@@ -53,28 +53,61 @@ internal static class MigrationPodSnapshotControls
         pod.Spec.Containers[0].Env = [];
         Expect(ConfiguredCorrectivePodSnapshot.Replacement.Unknown);
         set.Spec.Template.Spec.Containers[0].Env = [];
-        if (MigrationPodSnapshot.Classify(baseline, "target-image", true, sets, pods) != ConfiguredCorrectivePodSnapshot.Replacement.Unscheduled)
+        if (MigrationPodSnapshot.Classify(baseline, "target-image", true, sets, pods) != nameof(ConfiguredCorrectivePodSnapshot.Replacement.Unscheduled))
             throw new InvalidOperationException("Previous-source target without bootstrap was not recognized.");
         set.Spec.Template.Spec.Containers[0].Env = [bootstrap];
         pod.Spec.Containers[0].Env = [bootstrap];
         testClock.Advance(TimeSpan.FromSeconds(49));
-        if (await Capture() != ConfiguredCorrectivePodSnapshot.Replacement.Unscheduled || reads != 4)
+        if (await Capture() != nameof(ConfiguredCorrectivePodSnapshot.Replacement.Unscheduled) || reads != 4)
             throw new InvalidOperationException("Exactly one read-second plus cleanup reserve did not admit the snapshot.");
         var expired = await MigrationPodSnapshot.CaptureAsync(lifetime, baseline, "target-image", false,
             _ => { reads++; testClock.Advance(TimeSpan.FromSeconds(1)); return Task.FromResult(sets); },
             _ => { reads++; return Task.FromResult(pods); });
-        if (expired != ConfiguredCorrectivePodSnapshot.Replacement.Unknown || reads != 5)
+        if (expired != nameof(ConfiguredCorrectivePodSnapshot.Replacement.Unknown) || reads != 5)
             throw new InvalidOperationException("Migration snapshot performed the second read after its cap.");
-        if (await Capture() != ConfiguredCorrectivePodSnapshot.Replacement.Unknown || reads != 5)
+        if (await Capture() != nameof(ConfiguredCorrectivePodSnapshot.Replacement.Unknown) || reads != 5)
             throw new InvalidOperationException("Migration snapshot consumed the cleanup reserve.");
+        pod.Spec.NodeName = "synthetic-node";
+        var waiting = new V1ContainerStateWaiting { Message = "protected-wait-message" };
+        pod.Status.ContainerStatuses = [new() { Name = "configured-consumer", State = new() { Waiting = waiting } }];
+        foreach (var (reason, expected) in new (string?, string)[]
+        {
+            ("ContainerCreating", "WaitingCreating"), ("PodInitializing", "WaitingInitializing"),
+            ("CreateContainerConfigError", "WaitingConfiguration"), ("CreateContainerError", "WaitingStartError"),
+            ("RunContainerError", "WaitingStartError"), ("CrashLoopBackOff", "WaitingCrashLoop"),
+            ("ErrImagePull", "ImagePull"), ("ImagePullBackOff", "ImagePull"),
+            (null, "Waiting"), ("containercreating", "Waiting"), ("ContainerCreating\nprotected-reason", "Waiting"),
+            (new string('x', 8192), "Waiting")
+        })
+        {
+            waiting.Reason = reason;
+            ExpectRecord(expected);
+        }
+        waiting.Reason = "ContainerCreating";
+        pod.Metadata.OwnerReferences![0].Uid = "foreign";
+        ExpectRecord("Unknown");
+        pod.Metadata.OwnerReferences[0].Uid = "set-uid";
+        pod.Status.ContainerStatuses.Add(pod.Status.ContainerStatuses[0]);
+        ExpectRecord("Unknown");
+        pod.Status.ContainerStatuses.RemoveAt(1);
+        pod.Status.ContainerStatuses[0].State.Running = new();
+        ExpectRecord("Unknown");
+        pod.Status.ContainerStatuses[0].State.Waiting = null;
+        ExpectRecord("RunningUnready");
+
+        void ExpectRecord(string expected)
+        {
+            if (MigrationPodSnapshot.Classify(baseline, "target-image", false, sets, pods) != expected)
+                throw new InvalidOperationException("Migration snapshot record differed.");
+        }
         Console.WriteLine("PASS configured migration Pod snapshot controls: owner chain, ambiguity, closed categories and cleanup reserve");
 
-        async Task<ConfiguredCorrectivePodSnapshot.Replacement> Capture() =>
+        async Task<string> Capture() =>
             await MigrationPodSnapshot.CaptureAsync(lifetime, baseline, "target-image", false,
                 _ => { reads++; return Task.FromResult(sets); }, _ => { reads++; return Task.FromResult(pods); });
         void Expect(ConfiguredCorrectivePodSnapshot.Replacement expected)
         {
-            if (MigrationPodSnapshot.Classify(baseline, "target-image", false, sets, pods) != expected)
+            if (MigrationPodSnapshot.Classify(baseline, "target-image", false, sets, pods) != expected.ToString())
                 throw new InvalidOperationException("Migration snapshot classification differed.");
         }
     }

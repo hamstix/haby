@@ -8,11 +8,11 @@ internal static class MigrationPodSnapshot
     private static readonly TimeSpan CleanupReserve = TimeSpan.FromSeconds(40);
     private const string Container = "configured-consumer";
 
-    internal static async Task<Replacement> CaptureAsync(ConfiguredLifecycle lifetime, V1Deployment baseline, string image, bool previousInitial,
+    internal static async Task<string> CaptureAsync(ConfiguredLifecycle lifetime, V1Deployment baseline, string image, bool previousInitial,
         Func<CancellationToken, Task<V1ReplicaSetList>> readSets, Func<CancellationToken, Task<V1PodList>> readPods)
     {
         if (lifetime.Token.IsCancellationRequested || lifetime.Remaining < CleanupReserve + ReadBudget)
-            return Replacement.Unknown;
+            return nameof(Replacement.Unknown);
 
         try
         {
@@ -29,16 +29,16 @@ internal static class MigrationPodSnapshot
         catch (Exception)
         {
             // Diagnostics must not replace the original migration failure.
-            return Replacement.Unknown;
+            return nameof(Replacement.Unknown);
         }
     }
 
-    internal static Replacement Classify(V1Deployment baseline, string image, bool previousInitial, V1ReplicaSetList sets, V1PodList pods)
+    internal static string Classify(V1Deployment baseline, string image, bool previousInitial, V1ReplicaSetList sets, V1PodList pods)
     {
         if (baseline.Metadata is not { Name.Length: > 0, Uid.Length: > 0, NamespaceProperty.Length: > 0 } deployment ||
             image.Length == 0 || sets.Items is null || pods.Items is null ||
             !Complete(sets.Metadata, sets.Items.Count) || !Complete(pods.Metadata, pods.Items.Count))
-            return Replacement.Unknown;
+            return nameof(Replacement.Unknown);
 
         var byUid = new Dictionary<string, V1ReplicaSet>(StringComparer.Ordinal);
         var setNames = new HashSet<string>(StringComparer.Ordinal);
@@ -49,13 +49,13 @@ internal static class MigrationPodSnapshot
             if (!InScope(set.Metadata, deployment) || Controller(set.Metadata, "Deployment") is not { } owner ||
                 owner.Name != deployment.Name || owner.Uid != deployment.Uid ||
                 !byUid.TryAdd(set.Metadata.Uid, set) || !setNames.Add(set.Metadata.Name))
-                return Replacement.Unknown;
+                return nameof(Replacement.Unknown);
 
             var container = TargetContainer(set.Spec?.Template?.Spec, deployment.Name, image);
             if (container is null) continue;
             var value = TargetBootstrap(container, previousInitial);
             if (value is null || target is not null || set.Metadata.DeletionTimestamp is not null)
-                return Replacement.Unknown;
+                return nameof(Replacement.Unknown);
             target = set;
             bootstrap = value;
         }
@@ -68,14 +68,27 @@ internal static class MigrationPodSnapshot
             if (!InScope(pod.Metadata, deployment) || Controller(pod.Metadata, "ReplicaSet") is not { } owner ||
                 !byUid.TryGetValue(owner.Uid, out var set) || owner.Name != set.Metadata.Name ||
                 !podNames.Add(pod.Metadata.Name) || !podUids.Add(pod.Metadata.Uid))
-                return Replacement.Unknown;
+                return nameof(Replacement.Unknown);
             if (!ReferenceEquals(set, target)) continue;
             if (candidate is not null || TargetContainer(pod.Spec, deployment.Name, image) is not { } container ||
                 TargetBootstrap(container, previousInitial) != bootstrap)
-                return Replacement.Unknown;
+                return nameof(Replacement.Unknown);
             candidate = pod;
         }
-        return candidate is null ? Replacement.Absent : State(candidate, Container);
+        if (candidate is null) return nameof(Replacement.Absent);
+        var state = State(candidate, Container);
+        if (state != Replacement.Waiting) return state.ToString();
+
+        // State already requires a scheduled Pod with exactly one matching, exclusively Waiting status.
+        return candidate.Status.ContainerStatuses.Single(status => status.Name == Container).State.Waiting.Reason switch
+        {
+            "ContainerCreating" => "WaitingCreating",
+            "PodInitializing" => "WaitingInitializing",
+            "CreateContainerConfigError" => "WaitingConfiguration",
+            "CreateContainerError" or "RunContainerError" => "WaitingStartError",
+            "CrashLoopBackOff" => "WaitingCrashLoop",
+            _ => nameof(Replacement.Waiting)
+        };
     }
 
     private static bool InScope(V1ObjectMeta? metadata, V1ObjectMeta deployment) =>
