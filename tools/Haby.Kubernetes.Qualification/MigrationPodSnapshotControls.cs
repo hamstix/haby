@@ -148,6 +148,71 @@ internal static class MigrationPodSnapshotControls
         consumer.State.Waiting.Reason = "PodInitializing";
         ExpectRecord("WaitingInitializing");
 
+        using var markerLifetime = new ConfiguredLifecycle(clock: new ManualClock(), report: _ => { });
+        const string crash = "WaitingCrashLoopExitOne";
+        const string refusal = "runtime-startup-refused:access-denied";
+        const string classified = crash + " Marker AccessDenied";
+        consumer.State.Waiting.Reason = "CrashLoopBackOff";
+        pod.Metadata.Labels["pod-template-hash"] = "synthetic-template";
+
+        await Marker(refusal + "\n", classified, 1, 1);
+        await Marker(refusal + "\r\n", classified, 1, 1);
+        await Marker(refusal, crash, 1, 0);
+        await Marker(refusal + "\n" + refusal + "\n", crash, 1, 0);
+        await Marker(refusal + "\nsynthetic-private-log\n", crash, 1, 0);
+        await Marker("synthetic-private-prefix:" + refusal + "\n", crash, 1, 0);
+        await Marker(new string('x', 4096) + "\n", crash, 1, 0);
+        await Marker("\u00ff" + refusal + "\n", crash, 1, 0);
+        await Marker(refusal + "\n", crash, 1, 1, () => pod.Metadata.Uid = "foreign");
+        pod.Metadata.Uid = "pod-uid";
+        await Marker(refusal + "\n", crash, 1, 1, () => pod.Metadata.OwnerReferences![0].Uid = "foreign");
+        pod.Metadata.OwnerReferences![0].Uid = "set-uid";
+        await Marker(refusal + "\n", crash, 1, 1, () => pod.Spec.ServiceAccountName = "foreign");
+        pod.Spec.ServiceAccountName = "deployment-runtime";
+        await Marker(refusal + "\n", crash, 1, 1, () => pod.Spec.Containers[0].Env[0].Value = "different");
+        pod.Spec.Containers[0].Env[0].Value = "protected-bootstrap-sentinel";
+        await Marker(refusal + "\n", crash, 1, 1, () => pod.Metadata.Labels["pod-template-hash"] = "different");
+        pod.Metadata.Labels["pod-template-hash"] = "synthetic-template";
+        await Marker(refusal + "\n", crash, 1, 1, () => consumer.RestartCount++);
+        consumer.RestartCount--;
+        await Marker(refusal + "\n", crash, 1, 1, () => prior.ContainerID = "different");
+        prior.ContainerID = "synthetic-previous-id";
+        await Marker(refusal + "\n", crash, 1, 1, () => prior.FinishedAt = started.AddSeconds(2));
+        prior.FinishedAt = started.AddSeconds(1);
+        await Marker(refusal + "\n", crash, 1, 1, () => prior.ExitCode = 2);
+        prior.ExitCode = 1;
+        pod.Metadata.OwnerReferences![0].Uid = "foreign";
+        await Marker(refusal + "\n", "Unknown", 0, 0);
+        pod.Metadata.OwnerReferences[0].Uid = "set-uid";
+        consumer.State.Waiting.Reason = "PodInitializing";
+        await Marker(refusal + "\n", "WaitingInitializing", 0, 0);
+        consumer.State.Waiting.Reason = "CrashLoopBackOff";
+        await Marker(refusal + "\n", crash, 1, 0, expire: true);
+
+        async Task Marker(string wire, string expected, int logCount, int confirmCount, Action? change = null, bool expire = false)
+        {
+            var logs = 0;
+            var confirmations = 0;
+            var result = await MigrationPodSnapshot.CaptureAsync(markerLifetime, baseline, "target-image", false,
+                _ => Task.FromResult(sets), _ => Task.FromResult(pods),
+                (found, _) =>
+                {
+                    if (found != pod) throw new InvalidOperationException("Migration marker targeted a different Pod.");
+                    logs++;
+                    if (expire) ((ManualClock)markerLifetime.Clock).Advance(TimeSpan.FromSeconds(1));
+                    return Task.FromResult<Stream>(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(wire)));
+                },
+                (found, _) =>
+                {
+                    if (found != pod) throw new InvalidOperationException("Migration recheck targeted a different Pod.");
+                    confirmations++;
+                    change?.Invoke();
+                    return Task.FromResult(pod);
+                });
+            if (result != expected || logs != logCount || confirmations != confirmCount)
+                throw new InvalidOperationException("Migration previous marker or correlation differed.");
+        }
+
         void ExpectRecord(string expected)
         {
             if (MigrationPodSnapshot.Classify(baseline, "target-image", false, sets, pods) != expected)

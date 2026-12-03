@@ -88,7 +88,10 @@ internal static class StagedAcquisitionCases
                     ct => admin.AppsV1.ListNamespacedReplicaSetAsync(name, labelSelector: selector,
                         limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
                     ct => admin.CoreV1.ListNamespacedPodAsync(name, labelSelector: selector,
-                        limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct));
+                        limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
+                    (pod, ct) => admin.CoreV1.ReadNamespacedPodLogAsync(pod.Metadata.Name, name,
+                        container: "configured-consumer", previous: true, limitBytes: MigrationPodSnapshot.PreviousLogLimit, cancellationToken: ct),
+                    (pod, ct) => admin.CoreV1.ReadNamespacedPodAsync(pod.Metadata.Name, name, cancellationToken: ct));
                 Console.WriteLine($"Q331 migration pod {(successor ? "successor" : "initial")} {state}");
             }
             throw;
