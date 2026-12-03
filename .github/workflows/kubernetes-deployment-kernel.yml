@@ -12,7 +12,7 @@ on:
       contour:
         description: One focused contour, or unchanged full workload qualification
         type: choice
-        options: [all, configured-deployment, durable-actions, deployment-kernel]
+        options: [all, configured-deployment, durable-actions, deployment-kernel, previous-source]
         default: all
       expected_head:
         description: Required immutable checkout SHA for focused execution
@@ -65,12 +65,50 @@ jobs:
           EXPECTED_HEAD: ${{ inputs.expected_head }}
           ACTUAL_HEAD: ${{ github.sha }}
         run: |
-          node -e "if (!['configured-deployment','durable-actions','deployment-kernel'].includes(process.env.CONTOUR.toLowerCase()) || !/^[0-9a-f]{40}$/i.test(process.env.EXPECTED_HEAD) || process.env.EXPECTED_HEAD.toLowerCase() !== process.env.ACTUAL_HEAD.toLowerCase()) process.exit(1)"
+          node -e "if (!['configured-deployment','durable-actions','deployment-kernel','previous-source'].includes(process.env.CONTOUR.toLowerCase()) || !/^[0-9a-f]{40}$/i.test(process.env.EXPECTED_HEAD) || process.env.EXPECTED_HEAD.toLowerCase() !== process.env.ACTUAL_HEAD.toLowerCase()) process.exit(1)"
       - name: Publish bounded test-control outcome
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-control-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  focused-previous-source:
+    if: inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour == 'previous-source' && inputs.expected_head == github.sha && inputs.expected_head != ''
+    needs: validate-focused-selection
+    name: Focused PreviousSource diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HABY_TEST_SOURCE_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Restore existing pinned contour
+        run: dotnet restore tools/Haby.Kubernetes.Qualification --locked-mode
+      - name: Run focused PreviousSource adoption in one disposable node
+        shell: pwsh
+        run: ./scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment -AdoptionMigration previous -EvidencePath .artifacts/focused-previous-source/evidence.txt
+      - name: Upload bounded diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: focused-only-not-final-kubernetes-adoption-previous-${{ github.sha }}-${{ github.run_attempt }}
+          path: .artifacts/focused-previous-source/evidence.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish focused test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: focused-previous-source-test-control-${{ github.run_id }}-${{ github.run_attempt }}
           path: .artifacts/test-control/**/outcome.json
           if-no-files-found: ignore
           retention-days: 14

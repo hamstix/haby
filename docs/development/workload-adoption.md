@@ -300,6 +300,13 @@ A Direct proof failure can be followed by PreviousSource evidence only after
 a supported Direct exit (0 or 1) and both Direct cleanup receipts. The
 aggregate still fails. A peer stop, unknown exit or unconfirmed cleanup
 prevents another child from starting.
+
+For focused hosted diagnosis, dispatch the existing Kubernetes Deployment
+kernel workflow at the candidate branch with `contour=previous-source` and
+`expected_head` set to the full commit SHA. The admission job rejects absent
+or stale identities and the diagnostic checks out that immutable event SHA.
+The job publishes PreviousSource diagnostics under a separate check and artifact.
+
 The separate [large-block workflow](../../.github/workflows/block-postgresql.yml)
 runs the full PostgreSQL regression against exact main after the declared
 `workload-adoption-328-331` block is merged under #337. The two focused
