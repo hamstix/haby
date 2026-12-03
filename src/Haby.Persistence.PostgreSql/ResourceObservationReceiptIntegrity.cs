@@ -86,17 +86,9 @@ internal static class ResourceObservationReceiptIntegrity
         {
             var node = graph.Nodes.Single(x => x.Id.Value == member.Operation);
             if (node.RequiredOutput != new ExternalOperationOutputIdentity(member.Contract, member.Key)) return null;
-            var operation = await db.DurableOperations.AsNoTracking().ReceiptSingleAsync(x => x.DeploymentId == deployment &&
-                x.Generation == row.Generation && x.OperationId == member.Operation, asynchronous, token);
-            if (operation is null || operation.State != nameof(DurableOperationState.Succeeded) || operation.CurrentAttemptId != member.Attempt ||
-                operation.ReasonCode is not null || operation.DispatchedAt is null || operation.FinalizedAt is null ||
-                !await db.DurableOperationAttempts.AsNoTracking().ReceiptAnyAsync(x => x.AttemptId == member.Attempt && x.DeploymentId == deployment &&
-                    x.Generation == row.Generation && x.OperationId == member.Operation && x.AttemptNumber == operation.AttemptNumber &&
-                    x.Outcome == nameof(DurableAttemptOutcome.Succeeded) && x.DispatchedAt == operation.DispatchedAt && x.FinishedAt == operation.FinalizedAt, asynchronous, token)) return null;
-            var output = await db.OperationOutputs.AsNoTracking().ReceiptSingleAsync(x => x.DeploymentId == deployment && x.Generation == row.Generation &&
-                x.OperationId == member.Operation && x.Contract == member.Contract && x.Key == member.Key, asynchronous, token);
-            if (output is null || ResourcesReadyCheckpointCodec.Hash(output.Payload) != member.Fingerprint) return null;
-            operations.Add(new(key with { OperationId = node.Id }, member.Attempt, new(output.Contract, output.Key, output.Payload)));
+            var output = await ReadMemberAsync(db, deployment, row.Generation, member, asynchronous, token);
+            if (output is null) return null;
+            operations.Add(new(key with { OperationId = node.Id }, member.Attempt, output));
         }
         var expectedCredentials = inputs.Acquisitions.Resources.Where(x => resources.Contains(x.Resource) && x.Credential is not null).ToArray();
         if (document.Credentials.Length != expectedCredentials.Length) return null;
@@ -129,6 +121,28 @@ internal static class ResourceObservationReceiptIntegrity
                 x.Namespace == reservation.Namespace && x.Value == reservation.Value, asynchronous, token)) return null;
         }
         return new(row.Id, new(document.EvidenceFormat, document.EvidenceJson), operations);
+    }
+
+    internal static async Task<ExternalOperationOutput?> ReadMemberAsync(ManifestCatalogDbContext db, Guid deployment,
+        long generation, ImportReceiptMember member, bool asynchronous, CancellationToken token)
+    {
+        var proof =
+            from operation in db.DurableOperations.AsNoTracking()
+            join output in db.OperationOutputs.AsNoTracking()
+                on new { operation.DeploymentId, operation.Generation, operation.OperationId }
+                equals new { output.DeploymentId, output.Generation, output.OperationId }
+            where operation.DeploymentId == deployment && operation.Generation == generation && operation.OperationId == member.Operation &&
+                operation.State == nameof(DurableOperationState.Succeeded) && operation.CurrentAttemptId == member.Attempt &&
+                operation.ReasonCode == null && operation.DispatchedAt != null && operation.FinalizedAt != null &&
+                output.Contract == member.Contract && output.Key == member.Key &&
+                db.DurableOperationAttempts.Any(attempt => attempt.AttemptId == member.Attempt &&
+                    attempt.DeploymentId == operation.DeploymentId && attempt.Generation == operation.Generation &&
+                    attempt.OperationId == operation.OperationId && attempt.AttemptNumber == operation.AttemptNumber &&
+                    attempt.Outcome == nameof(DurableAttemptOutcome.Succeeded) &&
+                    attempt.DispatchedAt == operation.DispatchedAt && attempt.FinishedAt == operation.FinalizedAt)
+            select new ExternalOperationOutput(output.Contract, output.Key, output.Payload);
+        var value = await proof.ReceiptSingleAsync(asynchronous, token);
+        return value is not null && ResourcesReadyCheckpointCodec.Hash(value.Payload) == member.Fingerprint ? value : null;
     }
 }
 

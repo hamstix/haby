@@ -143,6 +143,21 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
             var savedReceipt = await db.ResourceObservationReceipts.AsNoTracking().SingleAsync();
             Assert.Equal(receipt, savedReceipt.Id);
             receiptDocument = savedReceipt.Document;
+            foreach (var member in ResourceObservationReceiptIntegrity.Decode(receiptDocument).Operations)
+            {
+                var expected = confirmations.Single(x => x.Key.OperationId.Value == member.Operation).Output;
+                foreach (var asynchronous in new[] { false, true })
+                {
+                    Assert.True(expected == await ResourceObservationReceiptIntegrity.ReadMemberAsync(db,
+                        savedReceipt.Deployment, savedReceipt.Generation, member, asynchronous, default));
+                    Assert.Null(await ResourceObservationReceiptIntegrity.ReadMemberAsync(db,
+                        savedReceipt.Deployment, savedReceipt.Generation, member with { Attempt = Guid.Empty }, asynchronous, default));
+                    Assert.Null(await ResourceObservationReceiptIntegrity.ReadMemberAsync(db,
+                        savedReceipt.Deployment, savedReceipt.Generation, member with { Key = "missing" }, asynchronous, default));
+                    Assert.Null(await ResourceObservationReceiptIntegrity.ReadMemberAsync(db,
+                        savedReceipt.Deployment, savedReceipt.Generation, member with { Fingerprint = "invalid" }, asynchronous, default));
+                }
+            }
             Assert.Empty(await db.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync());
             Assert.All(await db.DurableOperationAttempts.AsNoTracking().ToArrayAsync(), x => Assert.Equal(nameof(DurableAttemptOutcome.Succeeded), x.Outcome));
         }
