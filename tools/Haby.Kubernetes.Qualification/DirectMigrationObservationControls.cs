@@ -231,8 +231,8 @@ internal static class DirectMigrationObservationControls
             var clock = new MigrationPodSnapshotControls.ManualClock();
             var records = new List<string>();
             using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, previousSource: previous);
-            var functional = previous ? 210 : 150;
-            var overall = previous ? 260 : 240;
+            var functional = previous ? 265 : 150;
+            var overall = previous ? 315 : 240;
             Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(functional) &&
                 lifetime.Remaining == TimeSpan.FromSeconds(overall), "initial limits");
 
@@ -261,9 +261,12 @@ internal static class DirectMigrationObservationControls
             var clock = new MigrationPodSnapshotControls.ManualClock();
             using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, previousSource: previous);
             clock.Advance(TimeSpan.FromMilliseconds(85_870));
-            using var request = new CancellationTokenSource(TimeSpan.FromSeconds(75), clock);
+            using var request = new CancellationTokenSource(TimeSpan.FromSeconds(previous ? 105 : 75), clock);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);
-            clock.Advance(TimeSpan.FromMilliseconds(previous ? 75_000 : 64_130));
+            var cancellationMilliseconds = previous ? 105_000 : 64_130;
+            clock.Advance(TimeSpan.FromMilliseconds(cancellationMilliseconds - 1));
+            Require(!linked.IsCancellationRequested, "request alive until first bound");
+            clock.Advance(TimeSpan.FromMilliseconds(1));
             Require(linked.IsCancellationRequested && request.IsCancellationRequested == previous &&
                 lifetime.Functional.Token.IsCancellationRequested != previous, "existing request deadline ordering");
         }

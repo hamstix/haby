@@ -738,7 +738,8 @@ public sealed partial class PostgreSqlPairImportTests
 
     internal static string MigrationSubmissionOption(AdoptionSource source) => source switch
     {
-        AdoptionSource.HabyDelivery or AdoptionSource.PreviousSource => "--Haby:WorkloadSubmission:RequestMilliseconds=75000",
+        AdoptionSource.HabyDelivery => "--Haby:WorkloadSubmission:RequestMilliseconds=75000",
+        AdoptionSource.PreviousSource => "--Haby:WorkloadSubmission:RequestMilliseconds=105000",
         _ => throw new ArgumentOutOfRangeException(nameof(source))
     };
 
@@ -1016,7 +1017,7 @@ internal sealed class MigrationSuccessorSubmissionSample(TimeProvider clock, Fun
         return FormattableString.Invariant($"{elapsed} {entry} {exit} {evidence}");
     }
 
-    private static int Milliseconds(TimeSpan elapsed) => (int)Math.Clamp(elapsed.TotalMilliseconds, 0, 260000);
+    private static int Milliseconds(TimeSpan elapsed) => (int)Math.Clamp(elapsed.TotalMilliseconds, 0, 315000);
 
     private static string Describe(GenerationRequest expected, WorkloadSubmissionReply reply)
     {
