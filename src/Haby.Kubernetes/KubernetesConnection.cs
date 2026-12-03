@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -59,6 +60,12 @@ internal sealed class KernelClient(k8s.Kubernetes client, X509Certificate2Collec
     }
 }
 
+[Flags]
+internal enum KubernetesChainFailureFlags { None = 0, Revoked = 1, RevocationUnknown = 2, OfflineRevocation = 4, Time = 8, Trust = 16, Other = 32 }
+
+internal readonly record struct KubernetesChainFailure(int BuildMilliseconds, int Elements, KubernetesChainFailureFlags Chain,
+    KubernetesChainFailureFlags Leaf, KubernetesChainFailureFlags FirstIssuer);
+
 internal static class KubernetesClientFactory
 {
     internal static ValueTask<KernelClient> Create(KubernetesConnection configuration, ISecretStore secrets, CancellationToken token) =>
@@ -68,8 +75,9 @@ internal static class KubernetesClientFactory
         DelegatingHandler[] handlers, CancellationToken token) => CreateConnection(configuration, secrets, false, handlers, null, token);
 
     internal static ValueTask<KernelClient> CreateAccess(EnvironmentRecordId environment,
-        KubernetesProviderConfiguration configuration, ISecretStore secrets, CancellationToken token) =>
-        CreateCore(environment, configuration, secrets, false, [], null, token);
+        KubernetesProviderConfiguration configuration, ISecretStore secrets, CancellationToken token,
+        Action<KubernetesChainFailure>? chainDiagnostic = null) =>
+        CreateCore(environment, configuration, secrets, false, [], null, token, chainDiagnostic);
 
     // This is not a configuration option. Only friend test/qualification assemblies can reach this seam.
     internal static ValueTask<KernelClient> CreateFixture(KubernetesConnection configuration, ISecretStore secrets,
@@ -86,7 +94,8 @@ internal static class KubernetesClientFactory
 
     private static async ValueTask<KernelClient> CreateCore(EnvironmentRecordId environment,
         KubernetesProviderConfiguration c, ISecretStore secrets,
-        bool disposableFixture, DelegatingHandler[] handlers, string? fixtureServerName, CancellationToken token)
+        bool disposableFixture, DelegatingHandler[] handlers, string? fixtureServerName, CancellationToken token,
+        Action<KubernetesChainFailure>? chainDiagnostic = null)
     {
         KubernetesConnection.ValidateAccess(c.Endpoint, c.ServerCaPem, c.BearerToken, c.ClientCertificate, c.ClientPrivateKey, c.Tls);
         var policy = KubernetesTlsPolicy.Normalize(c.Tls, c.ServerCaPem);
@@ -143,7 +152,7 @@ internal static class KubernetesClientFactory
                     handler.SslOptions.RemoteCertificateValidationCallback = (_, cert, _, errors) =>
                     {
                         if (policy.Mode == KubernetesTlsMode.Insecure) return true;
-                        if (ServerFailure(cert, errors, roots, disposableFixture, policy) is { } failure)
+                        if (ServerFailure(cert, errors, roots, disposableFixture, policy, chainDiagnostic) is { } failure)
                             throw new KubernetesTlsFailure(failure);
                         return true;
                     };
@@ -164,11 +173,12 @@ internal static class KubernetesClientFactory
     }
 
     internal static bool ValidateServer(X509Certificate? certificate, SslPolicyErrors errors,
-        X509Certificate2Collection roots, bool disposableFixture = false, KubernetesTlsPolicy? tls = null) =>
-        ServerFailure(certificate, errors, roots, disposableFixture, tls) is null;
+        X509Certificate2Collection roots, bool disposableFixture = false, KubernetesTlsPolicy? tls = null,
+        Action<KubernetesChainFailure>? chainDiagnostic = null) =>
+        ServerFailure(certificate, errors, roots, disposableFixture, tls, chainDiagnostic) is null;
 
     private static ProviderConnectionDiagnostic? ServerFailure(X509Certificate? certificate, SslPolicyErrors errors,
-        X509Certificate2Collection roots, bool disposableFixture, KubernetesTlsPolicy? tls)
+        X509Certificate2Collection roots, bool disposableFixture, KubernetesTlsPolicy? tls, Action<KubernetesChainFailure>? chainDiagnostic)
     {
         if (certificate is not X509Certificate2 leaf || (errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0)
             return ProviderConnectionDiagnostic.TlsValidationFailed;
@@ -177,8 +187,11 @@ internal static class KubernetesClientFactory
         {
             using var chain = new X509Chain();
             ConfigureChain(chain.ChainPolicy, roots, disposableFixture, tls);
+            var started = chainDiagnostic is null ? 0 : Stopwatch.GetTimestamp();
             if (chain.Build(leaf)) return disposableFixture || chain.ChainElements.Count > 1 ? null : ProviderConnectionDiagnostic.TlsTrustFailed;
+            var finished = chainDiagnostic is null ? 0 : Stopwatch.GetTimestamp();
             var flags = chain.ChainStatus.Aggregate(X509ChainStatusFlags.NoError, (all, item) => all | item.Status);
+            if (chainDiagnostic is not null) ReportChainFailure(chainDiagnostic, chain, flags, Stopwatch.GetElapsedTime(started, finished));
             if ((flags & X509ChainStatusFlags.Revoked) != 0) return ProviderConnectionDiagnostic.TlsCertificateRevoked;
             if ((flags & X509ChainStatusFlags.NotTimeValid) != 0) return ProviderConnectionDiagnostic.TlsCertificateTimeInvalid;
             if ((flags & (X509ChainStatusFlags.UntrustedRoot | X509ChainStatusFlags.PartialChain | X509ChainStatusFlags.NotSignatureValid | X509ChainStatusFlags.ExplicitDistrust)) != 0) return ProviderConnectionDiagnostic.TlsTrustFailed;
@@ -187,6 +200,38 @@ internal static class KubernetesClientFactory
             return ProviderConnectionDiagnostic.TlsValidationFailed;
         }
         catch (CryptographicException) { return ProviderConnectionDiagnostic.TlsValidationFailed; }
+    }
+
+    private static void ReportChainFailure(Action<KubernetesChainFailure> diagnostic, X509Chain chain, X509ChainStatusFlags flags, TimeSpan elapsed)
+    {
+        try
+        {
+            var elements = chain.ChainElements;
+            diagnostic(new((int)Math.Clamp(elapsed.TotalMilliseconds, 0, 60_000), Math.Min(elements.Count, 16),
+                ClosedChainFlags(flags), ElementFlags(0), ElementFlags(1)));
+
+            KubernetesChainFailureFlags ElementFlags(int index) => elements.Count > index
+                ? ClosedChainFlags(elements[index].ChainElementStatus.Aggregate(X509ChainStatusFlags.NoError, (all, item) => all | item.Status))
+                : KubernetesChainFailureFlags.None;
+        }
+        // Optional observation must never replace or relax the TLS verdict.
+        catch { }
+    }
+
+    private static KubernetesChainFailureFlags ClosedChainFlags(X509ChainStatusFlags flags)
+    {
+        const X509ChainStatusFlags trust = X509ChainStatusFlags.UntrustedRoot | X509ChainStatusFlags.PartialChain |
+            X509ChainStatusFlags.NotSignatureValid | X509ChainStatusFlags.ExplicitDistrust;
+        const X509ChainStatusFlags known = trust | X509ChainStatusFlags.Revoked | X509ChainStatusFlags.RevocationStatusUnknown |
+            X509ChainStatusFlags.OfflineRevocation | X509ChainStatusFlags.NotTimeValid;
+        var evidence = KubernetesChainFailureFlags.None;
+        if ((flags & X509ChainStatusFlags.Revoked) != 0) evidence |= KubernetesChainFailureFlags.Revoked;
+        if ((flags & X509ChainStatusFlags.RevocationStatusUnknown) != 0) evidence |= KubernetesChainFailureFlags.RevocationUnknown;
+        if ((flags & X509ChainStatusFlags.OfflineRevocation) != 0) evidence |= KubernetesChainFailureFlags.OfflineRevocation;
+        if ((flags & X509ChainStatusFlags.NotTimeValid) != 0) evidence |= KubernetesChainFailureFlags.Time;
+        if ((flags & trust) != 0) evidence |= KubernetesChainFailureFlags.Trust;
+        if ((flags & ~known) != 0) evidence |= KubernetesChainFailureFlags.Other;
+        return evidence;
     }
 
     internal static void ConfigureChain(X509ChainPolicy policy, X509Certificate2Collection roots, bool disposableFixture = false, KubernetesTlsPolicy? tls = null)

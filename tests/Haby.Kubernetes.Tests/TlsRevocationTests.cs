@@ -26,13 +26,23 @@ public sealed class TlsRevocationTests(Xunit.Abstractions.ITestOutputHelper outp
         using var leaf = TlsPolicyTests.Leaf(ca, distributionPoint: crl.Address.AbsoluteUri);
         crl.Content = BuildCrl(ca, leaf, revoked, DateTimeOffset.UtcNow);
         await using var endpoint = await LocalTlsEndpoint.Start(leaf);
-        var handler = new KubernetesPreflightHandler(new(), new Secrets());
+        var secrets = new Secrets();
+        KubernetesChainFailure? onlineChain = null;
+        var recorded = 0;
+        var handler = new KubernetesPreflightHandler(new(), (environment, access, token) =>
+            KubernetesClientFactory.CreateAccess(environment, access, secrets, token, chain =>
+            {
+                if (Interlocked.Increment(ref recorded) == 1) onlineChain = chain;
+            }));
         var configuration = new KubernetesProviderConfiguration(endpoint.Address, ca.ExportCertificatePem(),
             new(SecretId.New(), SecretVersionId.New()), null, null, new(KubernetesTlsMode.CustomCa, KubernetesRevocationMode.Online));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var elapsed = Stopwatch.StartNew();
         var online = await handler.CheckTypedAsync(new(EnvironmentRecordId.New(), ProviderInstanceId.New(), ProviderConfigurationRevisionNumber.Create(1)), configuration, timeout.Token);
         Snapshot(DiagnosticPhase.Online, online);
+        if (!online.IsReady && Volatile.Read(ref recorded) == 1 && onlineChain is { } chain)
+            output.WriteLine($"TLS_CHAIN_FAILURE BuildMilliseconds={chain.BuildMilliseconds}; Elements={chain.Elements}; " +
+                $"Chain={chain.Chain}; Leaf={chain.Leaf}; FirstIssuer={chain.FirstIssuer}");
         if (revoked)
         {
             Assert.False(online.IsReady);

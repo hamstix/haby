@@ -91,7 +91,19 @@ public sealed class TlsPolicyTests
         Assert.True(KubernetesClientFactory.ValidateServer(leaf, SslPolicyErrors.RemoteCertificateChainErrors, roots, tls: policy));
         Assert.False(KubernetesClientFactory.ValidateServer(leaf, SslPolicyErrors.RemoteCertificateNameMismatch, roots, tls: policy));
         Assert.False(KubernetesClientFactory.ValidateServer(leaf, SslPolicyErrors.RemoteCertificateChainErrors, new(foreign), tls: policy));
-        Assert.False(KubernetesClientFactory.ValidateServer(expired, SslPolicyErrors.None, roots, tls: policy));
+        var observed = new List<KubernetesChainFailure>();
+        Assert.False(KubernetesClientFactory.ValidateServer(expired, SslPolicyErrors.None, roots, tls: policy, chainDiagnostic: failure =>
+        {
+            observed.Add(failure);
+            throw new InvalidOperationException("test-only diagnostic fault");
+        }));
+        var record = Assert.Single(observed);
+        Assert.InRange(record.BuildMilliseconds, 0, 60_000);
+        Assert.InRange(record.Elements, 1, 16);
+        Assert.True(record.Chain.HasFlag(KubernetesChainFailureFlags.Time));
+        Assert.True(record.Leaf.HasFlag(KubernetesChainFailureFlags.Time));
+        Assert.True(KubernetesClientFactory.ValidateServer(leaf, SslPolicyErrors.None, roots, tls: policy, chainDiagnostic: observed.Add));
+        Assert.Single(observed);
         Assert.False(KubernetesClientFactory.ValidateServer(wrongPurpose, SslPolicyErrors.None, roots, tls: policy));
     }
 
