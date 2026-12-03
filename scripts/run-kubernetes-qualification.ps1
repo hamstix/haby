@@ -176,16 +176,20 @@ try {
     $launch=Call $Runtime $launchArguments 180
     if($launch.ExitCode -ne 0){$reason='nonzero';throw 'Launch refused.'}
     $record.Add('Stage: launch-complete'); $stage='readiness'; $record.Add('Stage: readiness-start'); $record.Add('Readiness budget seconds: '+$ReadinessTimeoutSeconds)
-    $timer=[Diagnostics.Stopwatch]::StartNew(); $ready=$false
+    $timer=[Diagnostics.Stopwatch]::StartNew(); $ready=$false; $readinessPredicate='not-started'
     while($timer.Elapsed.TotalSeconds -lt $ReadinessTimeoutSeconds){
         $remaining=[Math]::Max(1,[int][Math]::Ceiling($ReadinessTimeoutSeconds-$timer.Elapsed.TotalSeconds))
         $record.Add('Stage: readiness-probe')
+        $readinessPredicate='api-ready-command'
         $probe=Call $Runtime @('exec',$run,'/bin/kubectl','--kubeconfig','/etc/rancher/k3s/k3s.yaml','--request-timeout=3s','get','--raw=/readyz') ([Math]::Min($CommandTimeoutSeconds,$remaining))
         if($probe.ExitCode -eq 0){
             if(!$ConfiguredDeployment){$ready=$true;break}
+            $readinessPredicate='node-query'
             $nodes=Call $Runtime @('exec',$run,'/bin/kubectl','--kubeconfig','/etc/rancher/k3s/k3s.yaml','--request-timeout=3s','get','nodes','-o','json') ([Math]::Min($CommandTimeoutSeconds,$remaining))
             if($nodes.ExitCode -eq 0){
+                $readinessPredicate='node-response-decode'
                 $nodeList=$nodes.Output | ConvertFrom-Json
+                $readinessPredicate='node-ready-condition'
                 if(@($nodeList.items | Where-Object { @($_.status.conditions | Where-Object { $_.type -ceq 'Ready' -and $_.status -ceq 'True' }).Count -eq 1 }).Count -eq 1){$ready=$true;break}
             }
         }
@@ -299,7 +303,11 @@ try {
     $diagnostic=Get-QualificationProcessDiagnostic $_.Exception
     if($diagnostic.Kind -cne 'unknown'){$record.Add('Diagnostic process: '+$diagnostic.Kind+'; elapsed-ms='+$diagnostic.ElapsedMilliseconds)}
     else{$record.Add('Diagnostic process: unknown')}
-    if($stage -eq 'readiness'){$record.Add('Readiness elapsed milliseconds: '+$timer.ElapsedMilliseconds); if($_.Exception -is [TimeoutException]){$reason=if($timer.Elapsed.TotalSeconds -ge $ReadinessTimeoutSeconds){'deadline'}else{'child-deadline'}}}
+    if($stage -eq 'readiness'){
+        $record.Add('Readiness elapsed milliseconds: '+$timer.ElapsedMilliseconds)
+        $record.Add('Readiness failure: predicate='+$readinessPredicate)
+        if($_.Exception -is [TimeoutException]){$reason=if($timer.Elapsed.TotalSeconds -ge $ReadinessTimeoutSeconds){'deadline'}else{'child-deadline'}}
+    }
     $record.Add('Failure: stage='+$stage+'; reason='+$reason+'; category='+$_.Exception.GetType().Name)
 }
 finally {

@@ -1231,7 +1231,12 @@ if($IsLinux){
         $binding=Join-Path $fixture ('tests/fixtures/runtime-consumer-images/'+$inputModel.key+'.json')
         New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($binding))|Out-Null
         [ordered]@{format=1;package=$HabyConsumerPackage;inputKey=$inputModel.key;digest=('sha256:'+('a'*64));builtSource=('b'*40);publisherSource=('c'*40);publisherRunId=1;proofArtifactSha256=('d'*64)}|ConvertTo-Json|Set-Content -LiteralPath $binding -Encoding utf8
-        foreach($operation in @('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){
+        $readinessFailures=[ordered]@{
+            'readyz-refused'='api-ready-command'; 'readyz-stalled'='api-ready-command'
+            'nodes-refused'='node-query'; 'nodes-stalled'='node-query'
+            'nodes-malformed'='node-response-decode'; 'node-not-ready'='node-ready-condition'
+        }
+        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized'))){
             $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;HarnessStarted=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
@@ -1299,7 +1304,21 @@ if($IsLinux){
                 switch($arguments[0]){
                     '--version' {$result.Output='synthetic-runtime'}
                     'run' {$state.Name=$arguments[[Array]::IndexOf($arguments,'--name')+1]}
-                    'exec' {if('nodes' -cin $arguments){$result.Output='{"items":[{"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}'}elseif('--request-timeout=3s' -cin $arguments){$result.Output='ok'}else{throw 'Forbidden consumer archive/import call'}}
+                    'exec' {
+                        if('nodes' -cin $arguments){
+                            switch -CaseSensitive ($operation){
+                                'nodes-refused' {$result.ExitCode=1; $result.Output='protected-node-sentinel'}
+                                'nodes-stalled' {throw [TimeoutException]::new('protected-node-timeout-sentinel')}
+                                'nodes-malformed' {$result.Output='protected-node-json-sentinel'}
+                                'node-not-ready' {$result.Output='{"items":[{"status":{"conditions":[{"type":"Ready","status":"False"}]}}]}'}
+                                default {$result.Output='{"items":[{"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}'}
+                            }
+                        }elseif('--request-timeout=3s' -cin $arguments){
+                            if($operation -ceq 'readyz-stalled'){throw [TimeoutException]::new('protected-api-timeout-sentinel')}
+                            if($operation -ceq 'readyz-refused'){$result.ExitCode=1; $result.Output='protected-api-sentinel'}
+                            else{$result.Output='ok'}
+                        }else{throw 'Forbidden consumer archive/import call'}
+                    }
                     'cp' {
                         [IO.File]::WriteAllText($arguments[-1],'protected-key-sentinel')
                         if($operation -ceq 'migration-prerequisite-failure' -and (Split-Path $arguments[-1] -Leaf) -ceq 'ca.crt'){
@@ -1323,8 +1342,18 @@ if($IsLinux){
             }.GetNewClosure()
             $evidence=Join-Path $fixture ($operation+'.txt');$caught=$false
             $migration=if($operation -cin @('migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply')){@{AdoptionMigration='direct'}}elseif($operation -cin @('migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){@{AdoptionMigration='previous'}}else{@{}}
+            if($readinessFailures.Contains($operation)){$migration.ReadinessTimeoutSeconds=1}
             try{& (Join-Path $fixture 'scripts/run-kubernetes-qualification.ps1') -Runtime docker -ConfiguredDeployment -CommandRunner $runner -EvidencePath $evidence @migration|Out-Null}catch{$caught=$true}
             $lines=@(Get-Content -LiteralPath $evidence)
+            $readiness=@($lines -cmatch '^Readiness failure: predicate=')
+            if($readinessFailures.Contains($operation)){
+                $expectedReason=if($operation -clike '*-stalled'){'child-deadline'}elseif($operation -ceq 'nodes-malformed'){'command'}else{'deadline'}
+                if($readiness.Count -ne 1 -or $readiness[0] -cne ('Readiness failure: predicate='+$readinessFailures[$operation]) -or
+                    $state.HarnessStarted -or 'Stage: readiness-complete' -cin $lines -or
+                    !($lines -cmatch ('^Failure: stage=readiness; reason='+$expectedReason+'; category='))){
+                    throw 'Closed readiness failure evidence differed'
+                }
+            }elseif($readiness.Count){throw 'Unrelated launcher outcome emitted a readiness failure'}
             if($operation -ceq 'migration-prerequisite-failure' -and (!$caught -or $state.HarnessStarted -or
                 'Stage: harness-start' -cin $lines -or 'Harness: PASS' -cin $lines -or
                 'Copy failure: operation=copy-server-ca' -cnotin $lines -or 'Copy native exit: 17' -cnotin $lines)){
