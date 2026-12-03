@@ -111,6 +111,26 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             $record.Add("Migration $Mode wait ${step}: $status")
         }
     }
+    if($Mode -ceq 'previous' -and $exit -cne 0){
+        $prefix='Q331 migration successor-failure '
+        $failures=@($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
+        if($failures.Count -eq 1){
+            $parts=$failures[0].Substring($prefix.Length) -csplit ' '
+            $allowed=switch -CaseSensitive ($parts[0]){
+                'Import' {@('None','Created','ExistingEquivalent','InvalidRequest','InvalidManifest','VersionContentConflict','Other')}
+                {$_ -cin @('ChangeSet','Plan','Check')} {@('Unspecified','Created','Found','Planned','Current','Closed','AlreadyClosed','InvalidRequest','EnvironmentNotFound','RevisionNotFound','RevisionNotOwnedByApplication','UnsupportedPrecondition','ChangeSetNotFound','ChangeSetStale','AliasNotResolved','ProviderRevisionUnavailable','ProviderCapabilityMismatch','UnsupportedShape','PlanNotFound','Expired','PlanStale','PlanInputUnavailable','ConfigurationRefused','ImportNotSupported','ReferenceNotSupported','Other')}
+                'Commit' {@('Unspecified','Committed','Found','InvalidRequest','ChangeSetNotFound','PlanNotFound','PlanDoesNotBelongToChangeSet','Closed','Expired','ChangeSetStale','PlanStale','PlanInputUnavailable','UnsupportedPrecondition','UnsupportedShape','CommitNotFound','GenerationNotFound','Other')}
+                'Submit' {@('Submitted','Stopped','Cancelled','Unavailable','Other')}
+            }
+            $boundaryStage=$parts[0] -cin @('CommitDeployment','CommitGeneration')
+            $valid=$parts.Count -eq 3 -and (($parts[1] -ceq 'response' -and $parts[2] -cin $allowed) -or
+                ($boundaryStage -and $parts[1] -ceq 'boundary' -and $parts[2] -cin @('Missing','Different')) -or
+                (($allowed -or $boundaryStage) -and $parts[1] -ceq 'exception' -and $parts[2] -ceq 'Unexpected') -or
+                ($allowed -and $parts[1] -ceq 'no-reply' -and $parts[2] -cin @('rpc-cancelled','rpc-deadline','rpc-failed','caller-cancelled')))
+            if($valid){$record.Add('Migration previous successor-failure '+($parts -join ' '))}
+            else{$record.Add('Migration previous successor-failure: invalid')}
+        }elseif($failures.Count -gt 1){$record.Add('Migration previous successor-failure: invalid')}
+    }
     $boundaries=@('delivery-start','delivery-complete','terminal-checks-complete','composition-stopped')
     if($Mode -ceq 'previous'){$boundaries=@('previous-proven')+$boundaries}
     foreach($boundary in $boundaries){

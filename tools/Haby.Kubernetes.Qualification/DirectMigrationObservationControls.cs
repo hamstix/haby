@@ -1,3 +1,4 @@
+using Grpc.Core;
 using Haby.Operator.Contracts;
 using Haby.PostgreSql.IntegrationTests;
 
@@ -40,6 +41,48 @@ internal static class DirectMigrationObservationControls
         if (PostgreSqlPairImportTests.MigrationWaitEvidence(wait, "") != "return other other 1 1 1 missing multiple none")
             throw new InvalidOperationException("Migration Wait multiple-member fallback differs.");
         Console.WriteLine("PASS configured migration Wait producer controls: 3 deterministic cases");
+        CheckSuccessorFailureEvidence();
+    }
+
+    private static void CheckSuccessorFailureEvidence()
+    {
+        const string privateText = "protected-successor-sentinel";
+        var receipt = new MigrationSuccessorEvidence();
+        var assertion = new InvalidOperationException(privateText);
+
+        receipt.Begin(MigrationSuccessorStage.Import);
+        receipt.Reply(ImportReply.OutcomeOneofCase.VersionContentConflict);
+        Require("Import response VersionContentConflict", assertion);
+        receipt.Begin(MigrationSuccessorStage.Plan);
+        receipt.Reply(PlanningStatus.UnsupportedShape);
+        Require("Plan response UnsupportedShape", assertion);
+        receipt.Begin(MigrationSuccessorStage.Check);
+        receipt.Reply((PlanningStatus)123456);
+        Require("Check response Other", assertion);
+        receipt.Begin(MigrationSuccessorStage.Commit);
+        receipt.Reply(CommitStatus.PlanStale);
+        Require("Commit response PlanStale", assertion);
+        receipt.Begin(MigrationSuccessorStage.CommitDeployment);
+        receipt.Compare(false, false);
+        Require("CommitDeployment boundary Missing", assertion);
+        receipt.Begin(MigrationSuccessorStage.CommitGeneration);
+        receipt.Compare(true, false);
+        Require("CommitGeneration boundary Different", assertion);
+        receipt.Begin(MigrationSuccessorStage.Submit);
+        Require("Submit no-reply rpc-cancelled", new RpcException(new(StatusCode.Cancelled, privateText)));
+        Require("Submit no-reply rpc-deadline", new RpcException(new(StatusCode.DeadlineExceeded, privateText)));
+        Require("Submit no-reply rpc-failed", new RpcException(new(StatusCode.Unavailable, privateText)));
+        Require("Submit no-reply caller-cancelled", new OperationCanceledException(privateText));
+        Require("Submit exception Unexpected", assertion);
+        receipt.Reply(new WorkloadSubmissionReply { Outcome = privateText });
+        Require("Submit response Other", assertion);
+        Console.WriteLine("PASS configured migration successor failure controls: 12 deterministic cases");
+
+        void Require(string expected, Exception error)
+        {
+            if (receipt.Failure(error) != expected)
+                throw new InvalidOperationException("Migration successor failure evidence differed.");
+        }
     }
 
     private static async Task Check(string name, Action<GenerationRequest>? request = null, Action<WorkloadSubmissionReply>? first = null,

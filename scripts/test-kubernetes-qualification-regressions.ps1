@@ -1236,7 +1236,7 @@ if($IsLinux){
             'nodes-refused'='node-query'; 'nodes-stalled'='node-query'
             'nodes-malformed'='node-response-decode'; 'node-not-ready'='node-ready-condition'
         }
-        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized'))){
+        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-previous','migration-successor-refused','migration-successor-no-reply','migration-successor-ambiguous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized'))){
             $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;HarnessStarted=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
@@ -1277,6 +1277,19 @@ if($IsLinux){
                             if($operation -ceq 'migration-wait-duplicate'){
                                 $result.Output+="`nQ331 migration wait initial return protected-wait-sentinel"
                                 $result.Output+="`nQ331 migration pod initial WaitingCrashLoopExitOne Marker AccessDenied`nQ331 migration pod initial protected-pod-sentinel"
+                            }
+                        }
+                        if($operation -cin @('migration-successor-refused','migration-successor-no-reply','migration-successor-ambiguous')){
+                            $result.ExitCode=23
+                            $result.Output+="`nQ331 migration boundary previous-proven"
+                            if($operation -ceq 'migration-successor-refused'){$result.Output+="`nQ331 migration successor-failure CommitGeneration boundary Different"}
+                            if($operation -ceq 'migration-successor-no-reply'){
+                                $result.Output+="`nQ331 migration submit successor no-reply none rpc-cancelled"
+                                $result.Output+="`nQ331 migration successor-failure Submit no-reply rpc-cancelled"
+                            }
+                            if($operation -ceq 'migration-successor-ambiguous'){
+                                $result.Output+="`nQ331 migration successor-failure Plan response UnsupportedShape"
+                                $result.Output+="`nQ331 migration successor-failure Plan response protected-successor-sentinel"
                             }
                         }
                         if($operation -ceq 'migration-previous'){
@@ -1341,7 +1354,7 @@ if($IsLinux){
                 return $result
             }.GetNewClosure()
             $evidence=Join-Path $fixture ($operation+'.txt');$caught=$false
-            $migration=if($operation -cin @('migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply')){@{AdoptionMigration='direct'}}elseif($operation -cin @('migration-previous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){@{AdoptionMigration='previous'}}else{@{}}
+            $migration=if($operation -cin @('migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply')){@{AdoptionMigration='direct'}}elseif($operation -cin @('migration-previous','migration-successor-refused','migration-successor-no-reply','migration-successor-ambiguous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){@{AdoptionMigration='previous'}}else{@{}}
             if($readinessFailures.Contains($operation)){$migration.ReadinessTimeoutSeconds=1}
             try{& (Join-Path $fixture 'scripts/run-kubernetes-qualification.ps1') -Runtime docker -ConfiguredDeployment -CommandRunner $runner -EvidencePath $evidence @migration|Out-Null}catch{$caught=$true}
             $lines=@(Get-Content -LiteralPath $evidence)
@@ -1426,6 +1439,18 @@ if($IsLinux){
                     throw 'Ambiguous migration Wait or Pod evidence earned a result'
                 }
             }
+            $successorReceipt=switch -CaseSensitive ($operation){
+                'migration-successor-refused' {'Migration previous successor-failure CommitGeneration boundary Different'}
+                'migration-successor-no-reply' {'Migration previous successor-failure Submit no-reply rpc-cancelled'}
+                'migration-successor-ambiguous' {'Migration previous successor-failure: invalid'}
+            }
+            $successorLines=@($lines -cmatch '^Migration previous successor-failure')
+            if($successorReceipt){
+                if($successorLines.Count -ne 1 -or $successorLines[0] -cne $successorReceipt -or 'Harness: PASS' -cin $lines -or
+                    'PASS migration-previous-owned-namespace-absent' -cnotin $lines -or 'PASS migration-previous-owned-catalog-cleanup' -cnotin $lines){
+                    throw 'Closed successor failure receipt or cleanup differed'
+                }
+            }elseif($successorLines.Count){throw 'Unrelated migration outcome emitted a successor failure'}
             if($operation -ceq 'migration-previous' -and (
                 'Migration previous wait initial return observed Complete 1 1 1 match Ready ready' -cnotin $lines -or
                 'Migration previous wait successor return observed Complete 1 1 1 match Ready ready' -cnotin $lines -or

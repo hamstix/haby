@@ -627,29 +627,59 @@ public sealed partial class PostgreSqlPairImportTests
                                 Assert.Empty(await baseline.WorkloadConfigurationRecipients.AsNoTracking().ToArrayAsync(cluster.Token));
                             }
                             Console.WriteLine("Q331 migration boundary previous-proven");
-                            var next = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(successorEnvelope.ToJsonString()) }, cancellationToken: cluster.Token);
-                            Assert.Equal(ImportReply.OutcomeOneofCase.Created, next.OutcomeCase);
-                            var change = await client.CreateChangeSetAsync(new()
+                            var receipt = new MigrationSuccessorEvidence();
+                            WorkloadSubmissionReply successorSubmit;
+                            try
                             {
-                                EnvironmentId = "pilot",
-                                Reference = next.Created.Revision.Reference,
-                                Precondition = PlanningPrecondition.ExpectedGeneration,
-                                ExpectedGeneration = generation.Generation
-                            }, cancellationToken: cluster.Token);
-                            Assert.Equal(PlanningStatus.Created, change.Status);
-                            var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId }, cancellationToken: cluster.Token);
-                            Assert.Equal(PlanningStatus.Planned, plan.Status);
-                            Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId }, cancellationToken: cluster.Token)).Status);
-                            var committedSuccessor = await client.CommitDesiredStateAsync(new()
+                                receipt.Begin(MigrationSuccessorStage.Import);
+                                var next = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(successorEnvelope.ToJsonString()) }, cancellationToken: cluster.Token);
+                                receipt.Reply(next.OutcomeCase);
+                                Assert.Equal(ImportReply.OutcomeOneofCase.Created, next.OutcomeCase);
+                                receipt.Begin(MigrationSuccessorStage.ChangeSet);
+                                var change = await client.CreateChangeSetAsync(new()
+                                {
+                                    EnvironmentId = "pilot",
+                                    Reference = next.Created.Revision.Reference,
+                                    Precondition = PlanningPrecondition.ExpectedGeneration,
+                                    ExpectedGeneration = generation.Generation
+                                }, cancellationToken: cluster.Token);
+                                receipt.Reply(change.Status);
+                                Assert.Equal(PlanningStatus.Created, change.Status);
+                                receipt.Begin(MigrationSuccessorStage.Plan);
+                                var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId }, cancellationToken: cluster.Token);
+                                receipt.Reply(plan.Status);
+                                Assert.Equal(PlanningStatus.Planned, plan.Status);
+                                receipt.Begin(MigrationSuccessorStage.Check);
+                                var checkedPlan = await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId }, cancellationToken: cluster.Token);
+                                receipt.Reply(checkedPlan.Status);
+                                Assert.Equal(PlanningStatus.Current, checkedPlan.Status);
+                                receipt.Begin(MigrationSuccessorStage.Commit);
+                                var committedSuccessor = await client.CommitDesiredStateAsync(new()
+                                {
+                                    ChangeSetId = change.ChangeSet.ChangeSetId,
+                                    PlanId = plan.Plan.PlanId
+                                }, cancellationToken: cluster.Token);
+                                receipt.Reply(committedSuccessor.Status);
+                                Assert.Equal(CommitStatus.Committed, committedSuccessor.Status);
+                                receipt.Begin(MigrationSuccessorStage.CommitDeployment);
+                                receipt.Compare(committedSuccessor.Commit is not null,
+                                    committedSuccessor.Commit?.DeploymentId == generation.DeploymentId);
+                                Assert.Equal(generation.DeploymentId, committedSuccessor.Commit!.DeploymentId);
+                                receipt.Begin(MigrationSuccessorStage.CommitGeneration);
+                                receipt.Compare(committedSuccessor.Commit is not null,
+                                    committedSuccessor.Commit?.Generation == generation.Generation + 1);
+                                Assert.Equal(generation.Generation + 1, committedSuccessor.Commit!.Generation);
+                                generation = new() { DeploymentId = generation.DeploymentId, Generation = committedSuccessor.Commit.Generation };
+                                receipt.Begin(MigrationSuccessorStage.Submit);
+                                successorSubmit = await SubmitMigrationAsync(client, generation, "successor", cluster.Token);
+                                receipt.Reply(successorSubmit);
+                                Assert.Equal("submitted", successorSubmit.Outcome);
+                            }
+                            catch (Exception error)
                             {
-                                ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = plan.Plan.PlanId
-                            }, cancellationToken: cluster.Token);
-                            Assert.Equal(CommitStatus.Committed, committedSuccessor.Status);
-                            Assert.Equal(generation.DeploymentId, committedSuccessor.Commit.DeploymentId);
-                            Assert.Equal(generation.Generation + 1, committedSuccessor.Commit.Generation);
-                            generation = new() { DeploymentId = generation.DeploymentId, Generation = committedSuccessor.Commit.Generation };
-                            var successorSubmit = await SubmitMigrationAsync(client, generation, "successor", cluster.Token);
-                            Assert.Equal("submitted", successorSubmit.Outcome);
+                                Console.WriteLine("Q331 migration successor-failure " + receipt.Failure(error));
+                                throw;
+                            }
                             var migrated = await WaitMigrationAsync(client, new()
                             {
                                 DeploymentId = generation.DeploymentId, Generation = generation.Generation,
@@ -894,4 +924,46 @@ public sealed partial class PostgreSqlPairImportTests
         }
     }
 
+}
+
+
+internal enum MigrationSuccessorStage { Import, ChangeSet, Plan, Check, Commit, CommitDeployment, CommitGeneration, Submit }
+
+internal sealed class MigrationSuccessorEvidence
+{
+    private MigrationSuccessorStage stage;
+    private string? evidence;
+
+    internal void Begin(MigrationSuccessorStage value)
+    {
+        stage = value;
+        evidence = null;
+    }
+
+    internal void Reply(ImportReply.OutcomeOneofCase status) => Response(status);
+    internal void Reply(PlanningStatus status) => Response(status);
+    internal void Reply(CommitStatus status) => Response(status);
+
+    internal void Reply(WorkloadSubmissionReply reply) => evidence = "response " + (reply.Outcome switch
+    {
+        "submitted" => "Submitted",
+        "stopped" => "Stopped",
+        "cancelled" => "Cancelled",
+        "unavailable" => "Unavailable",
+        _ => "Other"
+    });
+
+    internal void Compare(bool present, bool equal) => evidence = "boundary " + (present ? equal ? "Match" : "Different" : "Missing");
+
+    private void Response<T>(T status) where T : struct, Enum =>
+        evidence = "response " + (Enum.IsDefined(status) ? status.ToString() : "Other");
+
+    internal string Failure(Exception error) => stage + " " + (evidence ?? (error switch
+    {
+        RpcException { StatusCode: StatusCode.Cancelled } => "no-reply rpc-cancelled",
+        RpcException { StatusCode: StatusCode.DeadlineExceeded } => "no-reply rpc-deadline",
+        RpcException => "no-reply rpc-failed",
+        OperationCanceledException => "no-reply caller-cancelled",
+        _ => "exception Unexpected"
+    }));
 }
