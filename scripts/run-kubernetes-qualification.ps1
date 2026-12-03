@@ -130,6 +130,20 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             if($valid){$record.Add('Migration previous successor-failure '+($parts -join ' '))}
             else{$record.Add('Migration previous successor-failure: invalid')}
         }elseif($failures.Count -gt 1){$record.Add('Migration previous successor-failure: invalid')}
+
+        $samplePrefix='Q331 migration successor-sample '
+        $samples=@($lines | Where-Object { $_.StartsWith($samplePrefix, [StringComparison]::Ordinal) })
+        if($samples.Count -gt 0){
+            $samplePattern='^Q331 migration successor-sample ([0-9]{1,6}) ([0-9]{1,6}) ([0-9]{1,6}) (no-reply unknown unknown unknown|(absent|unbound) unknown unknown (inspection|no-inspection)|bound (present|absent|unknown) (not-attempted|pending|confirmed|uncertain|unknown) (inspection|no-inspection))$'
+            $validSample=$samples.Count -eq 1 -and $samples[0] -cmatch $samplePattern -and
+                [int]$Matches[1] -le 240000 -and [int]$Matches[2] -le 150000 -and [int]$Matches[3] -le [int]$Matches[2]
+            $noReplySample=$validSample -and $Matches[4] -clike 'no-reply *'
+            if($validSample -and $failures.Count -eq 1 -and (
+                ($noReplySample -and $failures[0] -cmatch "^${prefix}Submit (no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled)|exception Unexpected)$") -or
+                (!$noReplySample -and $failures[0] -ceq "${prefix}Submit response Cancelled"))){
+                $record.Add($samples[0].Replace($samplePrefix, 'Migration previous successor-sample ', [StringComparison]::Ordinal))
+            }else{$record.Add('Migration previous successor-sample: invalid')}
+        }
     }
     $boundaries=@('delivery-start','delivery-complete','terminal-checks-complete','composition-stopped')
     if($Mode -ceq 'previous'){$boundaries=@('previous-proven')+$boundaries}

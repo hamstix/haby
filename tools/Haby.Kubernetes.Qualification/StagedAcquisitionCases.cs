@@ -64,7 +64,8 @@ internal static class StagedAcquisitionCases
                     Adoption = adoption,
                     PreviousImage = adoption == AdoptionSource.PreviousSource ? MigrationBaseline.OldImage : null,
                     VerifyPrevious = baseline is null ? null : ct => baseline.RequirePreviousAsync(admin, name, ct),
-                    PendingMigrationReadiness = successor => pendingMigrationSuccessor ??= successor
+                    PendingMigrationReadiness = successor => pendingMigrationSuccessor ??= successor,
+                    SuccessorTiming = (lifetime.Clock, () => lifetime.Functional.Remaining)
                 });
             }
             finally { await scenario.DisposeAsync(); }

@@ -243,7 +243,7 @@ internal static class MigrationPodSnapshotControls
             Env = [new() { Name = RuntimeBootstrap.Variable, Value = "protected-bootstrap-sentinel" }] }]
     };
 
-    private sealed class ManualClock : TimeProvider
+    internal sealed class ManualClock : TimeProvider
     {
         private readonly List<Timer> timers = [];
         private long ticks;

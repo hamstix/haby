@@ -45,6 +45,7 @@ public sealed partial class PostgreSqlPairImportTests
         internal string? PreviousImage { get; init; }
         internal Func<CancellationToken, Task>? VerifyPrevious { get; init; }
         internal Action<bool>? PendingMigrationReadiness { get; init; }
+        internal (TimeProvider Clock, Func<TimeSpan> Remaining)? SuccessorTiming { get; init; }
     }
 
     internal Task RunStagedWorkloadAsync(StagedWorkloadCluster cluster) => RunInitialMixedAsync("staged-workload", cluster);
@@ -671,7 +672,7 @@ public sealed partial class PostgreSqlPairImportTests
                                 Assert.Equal(generation.Generation + 1, committedSuccessor.Commit!.Generation);
                                 generation = new() { DeploymentId = generation.DeploymentId, Generation = committedSuccessor.Commit.Generation };
                                 receipt.Begin(MigrationSuccessorStage.Submit);
-                                successorSubmit = await SubmitMigrationAsync(client, generation, "successor", cluster.Token);
+                                successorSubmit = await SubmitSuccessorAsync(client, generation, cluster);
                                 receipt.Reply(successorSubmit);
                                 Assert.Equal("submitted", successorSubmit.Outcome);
                             }
@@ -793,6 +794,26 @@ public sealed partial class PostgreSqlPairImportTests
                 "observation-unavailable" ? member.Code : "other";
         }
         return $"return {outcome} {stop} {(reply.CurrentReady ? 1 : 0)} {(reply.RetirementCompleted ? 1 : 0)} {(reply.CurrentApplied ? 1 : 0)} {checkpoint} {memberStatus} {memberCode}";
+    }
+
+    private static async Task<WorkloadSubmissionReply> SubmitSuccessorAsync(ManifestOperator.ManifestOperatorClient client,
+        GenerationRequest generation, StagedWorkloadCluster cluster)
+    {
+        if (cluster.SuccessorTiming is not { } timing)
+            return await SubmitMigrationAsync(client, generation, "successor", cluster.Token);
+
+        var sample = new MigrationSuccessorSubmissionSample(timing.Clock, timing.Remaining);
+        WorkloadSubmissionReply? reply = null;
+        try
+        {
+            reply = await SubmitMigrationAsync(client, generation, "successor", cluster.Token);
+            return reply;
+        }
+        finally
+        {
+            if (sample.Finish(generation, reply) is { } evidence)
+                Console.WriteLine("Q331 migration successor-sample " + evidence);
+        }
     }
 
     private static async Task<WorkloadSubmissionReply> SubmitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
@@ -966,4 +987,49 @@ internal sealed class MigrationSuccessorEvidence
         OperationCanceledException => "no-reply caller-cancelled",
         _ => "exception Unexpected"
     }));
+}
+
+internal sealed class MigrationSuccessorSubmissionSample(TimeProvider clock, Func<TimeSpan> remaining)
+{
+    private readonly long started = clock.GetTimestamp();
+    private readonly TimeSpan enteredWith = remaining();
+
+    internal string? Finish(GenerationRequest expected, WorkloadSubmissionReply? reply)
+    {
+        if (reply is not null && reply is not { Outcome: "cancelled", Stage: "Deployment", Reason: "cancelled" })
+            return null;
+
+        var elapsed = Milliseconds(clock.GetElapsedTime(started));
+        var entry = Milliseconds(enteredWith);
+        var exit = Milliseconds(remaining());
+        var evidence = reply is null ? "no-reply unknown unknown unknown" : Describe(expected, reply);
+        return FormattableString.Invariant($"{elapsed} {entry} {exit} {evidence}");
+    }
+
+    private static int Milliseconds(TimeSpan elapsed) => (int)Math.Clamp(elapsed.TotalMilliseconds, 0, 240000);
+
+    private static string Describe(GenerationRequest expected, WorkloadSubmissionReply reply)
+    {
+        var inspection = reply.RequiresInspection ? "inspection" : "no-inspection";
+        if (reply.Progress is not { } progress)
+            return $"absent unknown unknown {inspection}";
+        if (expected.DeploymentId.Length == 0 || expected.Generation <= 0 ||
+            progress.DeploymentId != expected.DeploymentId || progress.Generation != expected.Generation ||
+            progress.DesiredGeneration != expected.Generation || progress.Total != 1 ||
+            progress.Members is not [{ Component: "worker", Workload: "main" } member])
+            return $"unbound unknown unknown {inspection}";
+
+        var checkpoint = NonemptyId(progress.SubmittedId) ? "present" : progress.SubmittedId.Length == 0 ? "absent" : "unknown";
+        var state = member.Submission switch
+        {
+            "notAttempted" when member.OperationId.Length == 0 && progress.Completed == 0 && checkpoint == "absent" => "not-attempted",
+            "confirmed" when member.OperationId.Length > 0 && progress.Completed == 1 => "confirmed",
+            "pending" when member.OperationId.Length > 0 && progress.Completed == 0 && checkpoint == "absent" => "pending",
+            "uncertain" when member.OperationId.Length > 0 && progress.Completed == 0 && checkpoint == "absent" => "uncertain",
+            _ => "unknown"
+        };
+        return $"bound {checkpoint} {state} {inspection}";
+    }
+
+    private static bool NonemptyId(string id) => Guid.TryParseExact(id, "D", out var value) && value != Guid.Empty;
 }

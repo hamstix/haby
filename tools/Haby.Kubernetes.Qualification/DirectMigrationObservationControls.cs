@@ -42,6 +42,77 @@ internal static class DirectMigrationObservationControls
             throw new InvalidOperationException("Migration Wait multiple-member fallback differs.");
         Console.WriteLine("PASS configured migration Wait producer controls: 3 deterministic cases");
         CheckSuccessorFailureEvidence();
+        CheckSuccessorSubmissionSample();
+    }
+
+    private static void CheckSuccessorSubmissionSample()
+    {
+        const string sentinel = "protected-successor-progress";
+        var generation = new GenerationRequest { DeploymentId = sentinel, Generation = 2 };
+        var original = new WorkloadSubmissionReply
+        {
+            Outcome = "cancelled",
+            Stage = "Deployment",
+            Reason = "cancelled",
+            RequiresInspection = true,
+            Progress = new() { DeploymentId = sentinel, Generation = 2, DesiredGeneration = 2, Total = 1 }
+        };
+        original.Progress.Members.Add(new WorkloadSubmissionMember
+        {
+            Component = "worker",
+            Workload = "main",
+            Submission = "notAttempted"
+        });
+
+        Verify("bound absent not-attempted inspection");
+        Verify("bound present confirmed inspection", reply =>
+        {
+            reply.Progress.Completed = 1;
+            reply.Progress.SubmittedId = "913b70b7-c4bb-4a56-8969-b2be9176c890";
+            reply.Progress.Members[0].Submission = "confirmed";
+            reply.Progress.Members[0].OperationId = sentinel;
+        });
+        Verify("bound absent pending inspection", reply =>
+        {
+            reply.Progress.Members[0].Submission = "pending";
+            reply.Progress.Members[0].OperationId = sentinel;
+        });
+        Verify("bound absent uncertain inspection", reply =>
+        {
+            reply.Progress.Members[0].Submission = "uncertain";
+            reply.Progress.Members[0].OperationId = sentinel;
+        });
+        Verify("unbound unknown unknown inspection", reply => reply.Progress.DeploymentId = "foreign");
+        Verify("unbound unknown unknown inspection", reply => reply.Progress.Generation--);
+        Verify("unbound unknown unknown inspection", reply => reply.Progress.DesiredGeneration++);
+        Verify("unbound unknown unknown inspection", reply => reply.Progress.Members.Add(reply.Progress.Members[0].Clone()));
+        Verify("unbound unknown unknown inspection", reply => reply.Progress.Members[0].Workload = sentinel);
+        Verify("absent unknown unknown inspection", reply => reply.Progress = null);
+        Verify("bound unknown unknown inspection", reply =>
+        {
+            reply.Progress.SubmittedId = sentinel;
+            reply.Progress.Members[0].Submission = sentinel;
+        });
+        Verify("bound absent unknown inspection", reply => reply.Progress.Members[0].OperationId = sentinel);
+        Verify(null, reply => reply.Outcome = "submitted");
+        Verify(null, reply => reply.Stage = "Identity");
+        Verify("no-reply unknown unknown unknown", noReply: true);
+        Console.WriteLine("PASS configured migration successor submission samples: 15 deterministic cases");
+
+        void Verify(string? expected, Action<WorkloadSubmissionReply>? mutate = null, bool noReply = false)
+        {
+            var clock = new MigrationPodSnapshotControls.ManualClock();
+            using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { });
+            clock.Advance(TimeSpan.FromSeconds(70));
+            var sample = new MigrationSuccessorSubmissionSample(clock, () => lifetime.Functional.Remaining);
+            clock.Advance(TimeSpan.FromSeconds(75));
+            var reply = original.Clone();
+            mutate?.Invoke(reply);
+            var expectedReply = reply.Clone();
+            var actual = sample.Finish(generation, noReply ? null : reply);
+            if (actual != (expected is null ? null : "75000 80000 5000 " + expected) || !reply.Equals(expectedReply))
+                throw new InvalidOperationException("Successor submission sample differs or changed the reply.");
+        }
     }
 
     private static void CheckSuccessorFailureEvidence()
