@@ -25,10 +25,10 @@ internal sealed class InternalRuntimePublicationPreparation(InternalRuntimePubli
         await publication.SerializeDeploymentAsync(accepted.DeploymentId, () => new ValueTask<RuntimePublicationPreparation>(PrepareCoreAsync(accepted, actor, token)), token);
 
     // Submission already owns the process gate; no owner row transaction crosses these calls.
-    internal async Task<RuntimePublicationPreparation> PrepareCoreAsync(Haby.Application.DurableChangeSetCommit accepted, string actor, CancellationToken token)
+    internal async Task<RuntimePublicationPreparation> PrepareCoreAsync(Haby.Application.DurableChangeSetCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
     {
         RuntimePublicationRequest[] requests;
-        try { requests = await publication.PreparationRequestsAsync(accepted, actor, token); } // Validate all before the first write.
+        try { requests = await publication.PreparationRequestsAsync(accepted, actor, token, timing); } // Validate all before the first write.
         catch (RuntimePublicationBlockedException blocked) { return new([], blocked.Request, "runtime-binding-revoked"); }
         catch (IOException) { return new([], Reason: "storage-unavailable"); }
         var completed = new List<RuntimePublicationResult>();
@@ -36,10 +36,11 @@ internal sealed class InternalRuntimePublicationPreparation(InternalRuntimePubli
         {
             try
             {
-                var result = await publication.ApplyCoreAsync(request, token);
+                var result = await publication.ApplyCoreAsync(request, token, timing);
                 if (result.CurrentBinding.Status != "Prepared" || result.CurrentPermission?.Status != "Published")
                     return new(completed.ToArray(), request, "runtime-authority-unavailable");
                 completed.Add(result);
+                timing?.CompleteRequest();
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { return new(completed.ToArray(), request, "cancelled", true); }
             catch (InvalidDataException) { return new(completed.ToArray(), request, "runtime-authority-invalid"); }

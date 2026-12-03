@@ -239,7 +239,7 @@ public static class OperatorHostApplication
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<InternalWorkloadConfiguration>(), p.GetRequiredService<InternalDurableActions>(),
             p.GetRequiredService<InternalRuntimeIdentityPreparation>(), p.GetRequiredService<InternalRuntimePublicationPreparation>(),
-            p.GetRequiredService<DurableOperationSerialization>(), submitOptions, InternalDeploymentAction.Create));
+            p.GetRequiredService<DurableOperationSerialization>(), submitOptions, InternalDeploymentAction.Create, p.GetRequiredService<ILogger<PostgreSqlWorkloadSubmission>>()));
         int ObservationSetting(string name, int fallback)
         {
             var key = "Haby:WorkloadObservation:" + name;

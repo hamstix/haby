@@ -2,6 +2,7 @@ using System.Data;
 using System.Security.Cryptography;
 using System.Text;
 using Haby.Application;
+using Microsoft.Extensions.Logging;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
 
@@ -18,7 +19,7 @@ internal sealed record WorkloadSubmissionOptions(int RequestMilliseconds = 30000
 internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCatalogDbContext> contexts,
     InternalWorkloadConfiguration configuration, InternalDurableActions actions, InternalRuntimeIdentityPreparation identity,
     InternalRuntimePublicationPreparation publication, DurableOperationSerialization serialization, WorkloadSubmissionOptions options,
-    string deploymentAction) : IOperatorWorkloadSubmission, IAdoptionWorkloadSubmission
+    string deploymentAction, ILogger<PostgreSqlWorkloadSubmission>? logger = null) : IOperatorWorkloadSubmission, IAdoptionWorkloadSubmission
 {
     private IDbContextFactory<ManifestCatalogDbContext> Contexts => contexts;
     private InternalWorkloadConfiguration Configuration => configuration;
@@ -42,15 +43,21 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         {
             return await serialization.RunAsync(new(deployment, generation, OperationId.Create("submission")), async () =>
             {
-                var steps = new Steps(this, deployment, generation, actor, handoff);
+                var timing = PublicationFailureTiming.TryStart(logger);
+                var steps = new Steps(this, deployment, generation, actor, handoff, timing);
                 var result = await new SubmitWorkloadGeneration(steps).ExecuteAsync(budget.Token);
+                var publicationFailed = result.Stage == nameof(WorkloadSubmissionStage.Publication);
+                var failedAt = timing?.FailureStage;
                 if (result.Progress is null)
                 {
                     // Catalog-only closure has no effect/observation authority and cannot renew the request.
                     using var closure = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    if (publicationFailed) timing?.Enter(PublicationTimingStage.Closure);
                     try { result = result with { Progress = await ReadAsync(deployment, generation, closure.Token) }; }
                     catch (Exception error) when (error is OperationCanceledException or InvalidDataException or Npgsql.NpgsqlException or DbUpdateException) { }
+                    finally { if (publicationFailed) timing?.Pause(); }
                 }
+                if (publicationFailed) timing?.Emit(logger!, failedAt);
                 return result;
             }, budget.Token);
         }
@@ -74,7 +81,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         }
     }
 
-    private sealed class Steps(PostgreSqlWorkloadSubmission owner, ApplicationDeploymentId deployment, DeploymentGeneration generation, string actor, bool handoff) : IWorkloadSubmissionSteps
+    private sealed class Steps(PostgreSqlWorkloadSubmission owner, ApplicationDeploymentId deployment, DeploymentGeneration generation, string actor, bool handoff, PublicationFailureTiming? timing) : IWorkloadSubmissionSteps
     {
         private DurableChangeSetCommit accepted = null!;
         private ProviderInput.Workload[] subjects = [];
@@ -119,6 +126,8 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
             }
             return new();
         }
+        private bool publicationStopped;
+
         public async ValueTask<WorkloadSubmissionStep> PrepareAsync(WorkloadSubmissionStage stage, CancellationToken token)
         {
             switch (stage)
@@ -141,8 +150,13 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                     var blocked = identities.FirstOrDefault(x => x.Result.Outcome != InternalActionOutcome.Confirmed);
                     return blocked is null ? new() : new(blocked.Result.Code, Subject(blocked.Workload), true);
                 case WorkloadSubmissionStage.Publication:
-                    var published = await owner.Publication.PrepareCoreAsync(accepted, actor, token);
-                    return new(published.Reason, published.Failed?.Origin is { } origin ? origin.Component + "/" + origin.Workload + "/" + origin.Document : null, published.RequiresInspection);
+                    try
+                    {
+                        var published = await owner.Publication.PrepareCoreAsync(accepted, actor, token, timing);
+                        publicationStopped = published.Reason is not null;
+                        return new(published.Reason, published.Failed?.Origin is { } origin ? origin.Component + "/" + origin.Workload + "/" + origin.Document : null, published.RequiresInspection);
+                    }
+                    finally { timing?.Pause(); }
                 case WorkloadSubmissionStage.Deployment:
                     foreach (var subject in subjects)
                     {
@@ -218,8 +232,12 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
             return new();
         }
 
-        public async ValueTask<WorkloadSubmissionProgress> ReadAsync(CancellationToken token) =>
-            await owner.ReadAsync(deployment, generation, token) ?? throw new InvalidDataException("Generation unavailable.");
+        public async ValueTask<WorkloadSubmissionProgress> ReadAsync(CancellationToken token)
+        {
+            if (publicationStopped) timing?.Enter(PublicationTimingStage.SameRead);
+            try { return await owner.ReadAsync(deployment, generation, token) ?? throw new InvalidDataException("Generation unavailable."); }
+            finally { if (publicationStopped) timing?.Pause(); }
+        }
         private DurableOperationKey Key(string operation) => new(deployment, generation, OperationId.Create(operation));
         private static string Subject(ProviderInput.Workload subject) => subject.Component.Value + "/" + subject.Id.Value;
     }

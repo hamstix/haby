@@ -672,13 +672,16 @@ public sealed partial class PostgreSqlPairImportTests
                                 Assert.Equal(generation.Generation + 1, committedSuccessor.Commit!.Generation);
                                 generation = new() { DeploymentId = generation.DeploymentId, Generation = committedSuccessor.Commit.Generation };
                                 receipt.Begin(MigrationSuccessorStage.Submit);
-                                successorSubmit = await SubmitSuccessorAsync(client, generation, cluster);
+                                successorSubmit = await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.PreviousSourceSuccessorSubmit,
+                                    () => SubmitSuccessorAsync(client, generation, cluster));
                                 receipt.Reply(successorSubmit);
                                 Assert.Equal("submitted", successorSubmit.Outcome);
                             }
                             catch (Exception error)
                             {
                                 Console.WriteLine("Q331 migration successor-failure " + receipt.Failure(error));
+                                if (child.ReadPublicationTiming() is { } timing)
+                                    Console.WriteLine("Q331 migration publication-timing " + timing);
                                 throw;
                             }
                             var migrated = await WaitMigrationAsync(client, new()

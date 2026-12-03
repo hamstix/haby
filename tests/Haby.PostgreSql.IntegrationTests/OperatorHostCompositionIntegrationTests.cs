@@ -148,6 +148,7 @@ public sealed partial class OperatorHostIntegrationTests
         private readonly Task<string> _error;
         internal int? DiagnosticExitCode { get; private set; }
         private readonly string? _stagePath;
+        private readonly string? _publicationPath;
         internal CompositionProcess(string binary, string connection, string working, string[] args, bool retainDiagnostics = false)
         {
             var start = new ProcessStartInfo("dotnet")
@@ -185,7 +186,9 @@ public sealed partial class OperatorHostIntegrationTests
                 SetDiagnosticStage(CompositionDiagnosticStage.Inactive);
                 start.Environment["HABY_TEST_COMPOSITION_STAGE"] = _stagePath;
                 start.Environment["HABY_TEST_COMPOSITION_IDENTITY"] = identityPath;
-                start.Environment["HABY_TEST_COMPOSITION_RECORDS"] = Path.Combine(output, "composition-" + id + ".exceptions.jsonl");
+                var recordsPath = Path.Combine(output, "composition-" + id + ".exceptions.jsonl");
+                start.Environment["HABY_TEST_COMPOSITION_RECORDS"] = recordsPath;
+                _publicationPath = recordsPath + ".publication";
             }
             _process = Process.Start(start)!;
             _error = _process.StandardError.ReadToEndAsync();
@@ -202,6 +205,21 @@ public sealed partial class OperatorHostIntegrationTests
             try { return await body(); }
             finally { SetDiagnosticStage(CompositionDiagnosticStage.Inactive); }
         }
+        internal string? ReadPublicationTiming()
+        {
+            if (_publicationPath is null) return null;
+            try
+            {
+                using var input = File.OpenRead(_publicationPath);
+                Span<byte> bytes = stackalloc byte[CompositionExceptionDiagnostics.PublicationMaximumBytes + 1];
+                var count = input.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+                if (count < 2 || count == bytes.Length || bytes[count - 1] != (byte)'\n') return null;
+                var line = System.Text.Encoding.ASCII.GetString(bytes[..(count - 1)]);
+                return CompositionExceptionDiagnostics.IsPublicationTiming(line) ? line : null;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
+        }
+
         internal async Task ExpectAsync(string expected)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));

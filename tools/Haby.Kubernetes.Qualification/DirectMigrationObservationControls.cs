@@ -1,5 +1,6 @@
 using Grpc.Core;
 using Haby.Operator.Contracts;
+using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql.IntegrationTests;
 
 internal static class DirectMigrationObservationControls
@@ -44,6 +45,57 @@ internal static class DirectMigrationObservationControls
         CheckSuccessorFailureEvidence();
         CheckSuccessorSubmissionSample();
         CheckPreviousSourceLifecycle();
+        CheckPublicationTiming();
+    }
+
+    private static void CheckPublicationTiming()
+    {
+        foreach (var stopped in Enum.GetValues<PublicationTimingStage>().Where(x => x < PublicationTimingStage.SameRead))
+        {
+            var clock = new MigrationPodSnapshotControls.ManualClock();
+            var timing = new PublicationFailureTiming(clock);
+            clock.Advance(TimeSpan.FromMilliseconds(850));
+            timing.Enter(PublicationTimingStage.Preflight);
+            clock.Advance(TimeSpan.FromMilliseconds(3));
+            if (stopped == PublicationTimingStage.Commit) timing.BeginCommit();
+            else timing.Enter(stopped);
+            clock.Advance(TimeSpan.FromMilliseconds(64000));
+            timing.Pause();
+
+            timing.Enter(PublicationTimingStage.SameRead);
+            clock.Advance(TimeSpan.FromMilliseconds(51));
+            timing.Pause();
+            var failedAt = timing.FailureStage;
+            timing.Enter(PublicationTimingStage.Closure);
+            clock.Advance(TimeSpan.FromMilliseconds(101));
+            timing.Pause();
+
+            var fields = timing.Receipt(failedAt).Split(' ');
+            if (fields[0] != stopped.ToString() || fields[1] != "850" ||
+                fields[2 + (int)stopped] != (stopped == PublicationTimingStage.Preflight ? "64003" : "64000") ||
+                fields[9] != "51" || fields[10] != "101" || fields[11] != "0" || fields[12] != "3" ||
+                fields[13] != (stopped == PublicationTimingStage.Commit ? "CommitUnknown" : "NoAmbiguousCommit"))
+                throw new InvalidOperationException("Publication cancellation timing differed.");
+        }
+
+        var repeatedClock = new MigrationPodSnapshotControls.ManualClock();
+        var repeated = new PublicationFailureTiming(repeatedClock);
+        repeated.Enter(PublicationTimingStage.OwnerLock);
+        repeatedClock.Advance(TimeSpan.FromMilliseconds(30));
+        repeated.BeginCommit();
+        repeatedClock.Advance(TimeSpan.FromMilliseconds(5));
+        repeated.ConfirmCommit();
+        repeated.CompleteRequest();
+        repeated.Enter(PublicationTimingStage.OwnerLock);
+        repeatedClock.Advance(TimeSpan.FromMilliseconds(42));
+        if (repeated.Receipt(repeated.FailureStage) != "OwnerLock 0 0 0 0 0 72 0 5 0 0 1 0 NoAmbiguousCommit")
+            throw new InvalidOperationException("Publication aggregate or completed prefix differed.");
+        repeatedClock.Advance(TimeSpan.FromDays(42));
+        repeated.Enter(PublicationTimingStage.Origin);
+        repeatedClock.Advance(TimeSpan.FromDays(42));
+        if (repeated.Receipt(repeated.FailureStage).Split(' ')[4] != "360000")
+            throw new InvalidOperationException("Publication timing exceeded its cap.");
+        Console.WriteLine("PASS configured Publication timing boundaries, aggregation and bounded ambiguity");
     }
 
     private static void CheckPreviousSourceLifecycle()

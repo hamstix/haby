@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
@@ -6,19 +7,21 @@ using Microsoft.Extensions.Logging;
 namespace Haby.TestDiagnostics;
 
 // Linked only into the verification executable and its tests. Never serializes an Exception.
-internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization }
+internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization, PreviousSourceSuccessorSubmit }
 internal sealed record CompositionDiagnosticIdentity(string Source, string SampleSha256, string PersistenceSha256,
     string ApplicationSha256, string TestSource, string TestSha256);
 internal sealed record CompositionExceptionRecord(CompositionDiagnosticIdentity Identity, CompositionDiagnosticStage Stage, string Type, string[] Frames);
 
 internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdentity identity,
-    Func<CompositionDiagnosticStage> stage, Action<string> write) : ILoggerProvider
+    Func<CompositionDiagnosticStage> stage, Action<string> write, Action<string>? writePublication = null) : ILoggerProvider
 {
     internal const int MaxRecords = 16;
     internal const int MaxFrames = 24;
     internal const int MaxName = 256;
     private readonly object _gate = new();
+    internal const int PublicationMaximumBytes = 256;
     private int _records;
+    private int _publicationRecords;
     private readonly CompositionDiagnosticIdentity _identity = new(Hex(identity.Source, 40), Hex(identity.SampleSha256, 64),
         Hex(identity.PersistenceSha256, 64), Hex(identity.ApplicationSha256, 64), Hex(identity.TestSource, 40), Hex(identity.TestSha256, 64));
 
@@ -36,7 +39,8 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
             if (new FileInfo(identityPath).Length > 4096) return null;
             var value = JsonSerializer.Deserialize(File.ReadAllText(identityPath), CompositionDiagnosticJson.Default.CompositionDiagnosticIdentity);
             return value is null ? null : new(value, () => new FileInfo(stagePath).Length <= 64 && Enum.TryParse<CompositionDiagnosticStage>(File.ReadAllText(stagePath), out var current) ? current : CompositionDiagnosticStage.Inactive,
-                line => File.AppendAllText(outputPath, line + Environment.NewLine));
+                line => File.AppendAllText(outputPath, line + Environment.NewLine),
+                line => File.AppendAllText(outputPath + ".publication", line + "\n"));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
@@ -66,6 +70,37 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         }
     }
+    internal static bool IsPublicationTiming(string line)
+    {
+        if (line.Length > PublicationMaximumBytes) return false;
+        var parts = line.Split(' ');
+        if (parts.Length != 14 || parts[0] is not ("Boundary" or "Preflight" or "Recipients" or "Origin" or "RequestLock" or "OwnerLock" or "Write" or "Commit") ||
+            parts[^1] is not ("CommitUnknown" or "NoAmbiguousCommit")) return false;
+        for (var index = 1; index <= 12; index++)
+        {
+            var maximum = index switch { 11 => 65535, 12 => 3, _ => 360000 };
+            if (parts[index].Length is 0 or > 6 ||
+                !int.TryParse(parts[index], NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value > maximum)
+                return false;
+        }
+        return true;
+    }
+
+    private void RecordPublication(string line)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (_publicationRecords >= 2 || stage() != CompositionDiagnosticStage.PreviousSourceSuccessorSubmit ||
+                    writePublication is null || !IsPublicationTiming(line)) return;
+                writePublication(line);
+                _publicationRecords++;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
     private static string Hex(string? value, int length) => value?.Length == length && value.All(char.IsAsciiHexDigit) ? value.ToLowerInvariant() : "unknown";
     private static string Name(string? value) => new((value ?? "unknown").Take(MaxName)
         .Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '+' or '`' or '<' or '>' ? c : '_').ToArray());
@@ -76,7 +111,11 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-        { if (exception is not null) owner.Record(exception); }
+        {
+            if (exception is not null) owner.Record(exception);
+            else if (eventId.Id == 2292 && eventId.Name == "PublicationFailureTiming" && state is string receipt)
+                owner.RecordPublication(receipt);
+        }
     }
 }
 

@@ -9,6 +9,30 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class HostFailureDiagnosticsTests
 {
+    private static void CheckPublicationReceipt(CompositionDiagnosticIdentity identity, string secret)
+    {
+        const string valid = "OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit";
+        var stage = CompositionDiagnosticStage.DiagnosticSentinel;
+        var observed = new List<string>();
+        using var provider = new CompositionExceptionDiagnostics(identity, () => stage,
+            _ => throw new InvalidOperationException(secret), observed.Add);
+        var logger = provider.CreateLogger(secret);
+        var eventId = new EventId(2292, "PublicationFailureTiming");
+        void Log(string value, EventId id) => logger.Log(LogLevel.Debug, id, value, null, (_, _) => throw new InvalidOperationException(secret));
+
+        Log(valid, eventId);
+        stage = CompositionDiagnosticStage.PreviousSourceSuccessorSubmit;
+        Log(valid, new EventId(1, "PublicationFailureTiming"));
+        Log(valid, new EventId(2292, secret));
+        Log(valid.Replace("OwnerLock", secret, StringComparison.Ordinal), eventId);
+        Log(valid.Replace("64021", "360001", StringComparison.Ordinal), eventId);
+        Log(valid.Replace("1 3 NoAmbiguousCommit", "65536 3 NoAmbiguousCommit", StringComparison.Ordinal), eventId);
+        Log(valid + "\n" + secret, eventId);
+        Assert.Empty(observed);
+        for (var index = 0; index < 3; index++) Log(valid, eventId);
+        Assert.Equal(new[] { valid, valid }, observed); // Two is visibly ambiguous to the reader.
+    }
+
     private sealed class DiagnosticSecretException : Exception
     {
         public override string Message => throw new InvalidOperationException("SECRET-MESSAGE-MUST-NOT-BE-READ");
@@ -39,6 +63,7 @@ public sealed partial class HostFailureDiagnosticsTests
         Assert.All(captured.Frames, frame => { Assert.True(frame.Length <= CompositionExceptionDiagnostics.MaxName); Assert.DoesNotContain('/', frame); Assert.DoesNotContain('\\', frame); Assert.DoesNotContain(':', frame); });
         Assert.DoesNotContain(secret, lines.Single());
         Assert.DoesNotContain("SECRET-", lines.Single());
+        CheckPublicationReceipt(identity, secret);
         var root = Path.Combine(Path.GetTempPath(), "haby-composition-sentinel-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
