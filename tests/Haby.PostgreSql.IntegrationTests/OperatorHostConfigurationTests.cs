@@ -1,10 +1,12 @@
 using System.Net;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Grpc.Net.Client;
 using Grpc.Reflection.V1Alpha;
 using Haby.Operator.Host;
 using Haby.Application;
+using Haby.Persistence.PostgreSql;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -22,7 +24,35 @@ public sealed class OperatorHostConfigurationTests
         Assert.Equal(new RuntimeAuthenticationOptions(3, 2, 7, 5, 4, 2, 1), app.Services.GetRequiredService<RuntimeAuthenticationOptions>());
         Assert.Same(app.Services.GetRequiredService<RuntimeAuthenticationAdmission>(), app.Services.GetRequiredService<RuntimeAuthenticationAdmission>());
         Assert.Same(app.Services.GetRequiredService<RuntimeAuthentication>(), app.Services.GetRequiredService<RuntimeAuthentication>());
-        Assert.IsType<Haby.Persistence.PostgreSql.PostgreSqlRuntimeIdentityStore>(app.Services.GetRequiredService<IRuntimeIdentityStore>());
+        var store = Assert.IsType<PostgreSqlRuntimeIdentityStore>(app.Services.GetRequiredService<IRuntimeIdentityStore>());
+
+        // Inspect the actual private Host composition without exposing an executor or opening a catalog.
+        const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+        var origins = Assert.IsType<InternalDurableActions>(Assert.Single(typeof(PostgreSqlRuntimeIdentityStore).GetFields(fields),
+            field => field.FieldType == typeof(InternalDurableActions)).GetValue(store));
+        Assert.NotSame(app.Services.GetRequiredService<InternalDurableActions>(), origins);
+        var handlers = Assert.IsType<IInternalActionHandler[]>(typeof(InternalDurableActions)
+            .GetField("handlers", fields)!.GetValue(origins));
+        Assert.Equal(new[]
+        {
+            "haby.kubernetes.adopt-deployment/v1", "haby.kubernetes.adopt-ingress/v1", "haby.kubernetes.adopt-service/v1",
+            "haby.kubernetes.adoption-account-activate/v1", "haby.kubernetes.adoption-account-create/v1",
+            "haby.kubernetes.runtime-identity-create/v1"
+        }, handlers.Select(handler => handler.Contract.Action).Order(StringComparer.Ordinal));
+
+        foreach (var source in new[] { AdoptionConfigurationSource.HabyDelivery, AdoptionConfigurationSource.PreviousSource })
+        {
+            foreach (var role in new[] { "deployment", "service", "ingress" })
+                Assert.Equal("haby.kubernetes.adopt-" + role + "/v1", WorkloadAdoptionAction.Require(handlers, source, role).Contract.Action);
+            Assert.Equal(source == AdoptionConfigurationSource.HabyDelivery ? "haby.kubernetes.runtime-identity-create/v1" :
+                "haby.kubernetes.adoption-account-create/v1", WorkloadAdoptionAction.Require(handlers, source, "service-account").Contract.Action);
+            foreach (var role in new[] { "Deployment", "target", "headless" })
+                Assert.Throws<InvalidDataException>(() => WorkloadAdoptionAction.Require(handlers, source, role));
+        }
+        var activation = Assert.Single(handlers, handler => handler.Contract.Action == "haby.kubernetes.adoption-account-activate/v1");
+        Assert.True(activation.EstablishesIdentity);
+        Assert.True(activation.UpdatesObject);
+        Assert.Equal("adoption-account", activation.RetainsIdentityFromRole);
     }
 
     [Theory]
