@@ -284,14 +284,15 @@ The scoped real fixture runs on the existing configured Linux Docker contour.
 Use `scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment
 -AdoptionMigration direct` or choose `previous` for the two-stage route. Both
 modes use an isolated catalog and namespace and produce bounded evidence.
-Their isolated fixture Host uses the existing
-`Haby:WorkloadSubmission:RequestMilliseconds` setting at `75000` for Submit.
-The Host default remains `30000`. Direct retains a 150-second functional
-window and 240-second child cap. PreviousSource uses one 210-second functional
-window and 260-second cooperative lifetime with a 265-second launcher cap.
-It keeps the same namespace and catalog from initial adoption through the
-successor and both readiness checks. Both modes retain a separate 20-second
-namespace cleanup window.
+The isolated fixture Host uses `Haby:WorkloadSubmission:RequestMilliseconds`
+at `75000` for Direct and `105000` for PreviousSource. The production Host
+default is `30000`. Direct has a 150-second functional window and a 240-second
+child cap. PreviousSource shares one 265-second functional window across
+initial adoption, successor activation and both readiness checks in the same
+namespace and catalog. Its cooperative lifetime is 315 seconds and its launcher
+cap is 320 seconds. Both modes retain a separate 20-second namespace cleanup
+window. Hosted prefix measurements and controlled local timings inform the
+PreviousSource allocation. Actual completion still depends on the hosted run.
 
 Ordinary and installed Merge require both mode proofs in the configured job
 after the existing configured and staged checks on the same disposable node.
