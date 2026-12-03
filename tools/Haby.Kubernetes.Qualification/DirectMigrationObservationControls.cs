@@ -46,6 +46,7 @@ internal static class DirectMigrationObservationControls
         CheckSuccessorSubmissionSample();
         CheckPreviousSourceLifecycle();
         CheckPublicationTiming();
+        CheckSubmissionPrefixTiming();
     }
 
     private static void CheckPublicationTiming()
@@ -88,7 +89,7 @@ internal static class DirectMigrationObservationControls
         repeated.CompleteRequest();
         repeated.Enter(PublicationTimingStage.OwnerLock);
         repeatedClock.Advance(TimeSpan.FromMilliseconds(42));
-        if (repeated.Receipt(repeated.FailureStage) != "OwnerLock 0 0 0 0 0 72 0 5 0 0 1 0 NoAmbiguousCommit")
+        if (repeated.Receipt(repeated.FailureStage) != "OwnerLock 0 0 0 0 0 72 0 5 0 0 1 0 NoAmbiguousCommit 0 0 0 0 0 0 0")
             throw new InvalidOperationException("Publication aggregate or completed prefix differed.");
         repeatedClock.Advance(TimeSpan.FromDays(42));
         repeated.Enter(PublicationTimingStage.Origin);
@@ -96,6 +97,44 @@ internal static class DirectMigrationObservationControls
         if (repeated.Receipt(repeated.FailureStage).Split(' ')[4] != "360000")
             throw new InvalidOperationException("Publication timing exceeded its cap.");
         Console.WriteLine("PASS configured Publication timing boundaries, aggregation and bounded ambiguity");
+    }
+
+    private static void CheckSubmissionPrefixTiming()
+    {
+        var clock = new MigrationPodSnapshotControls.ManualClock();
+        var timing = new PublicationFailureTiming(clock);
+        foreach (var phase in new[] { SubmissionPrefixTimingStage.Inspect, SubmissionPrefixTimingStage.Recover, SubmissionPrefixTimingStage.InitialProgress })
+        {
+            using var measurement = timing.Measure(phase);
+            clock.Advance(TimeSpan.FromMilliseconds(10 + (int)phase));
+        }
+
+        using (timing.Measure(SubmissionPrefixTimingStage.Documents))
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(5));
+            using (timing.Measure(SubmissionPrefixTimingStage.DocumentReuseProbe)) clock.Advance(TimeSpan.FromMilliseconds(21));
+            using (timing.Measure(SubmissionPrefixTimingStage.DocumentReuseProbe)) clock.Advance(TimeSpan.FromMilliseconds(6));
+        }
+
+        using (timing.Measure(SubmissionPrefixTimingStage.Identity))
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(9));
+            using (timing.Measure(SubmissionPrefixTimingStage.IdentityProvider)) clock.Advance(TimeSpan.FromMilliseconds(15));
+            clock.Advance(TimeSpan.FromMilliseconds(6));
+        }
+
+        if (timing.FailureStage is not null)
+            throw new InvalidOperationException("Prefix measurement changed Publication stage attribution.");
+        timing.Enter(PublicationTimingStage.Preflight);
+        clock.Advance(TimeSpan.FromMilliseconds(20));
+        var receipt = timing.Receipt(timing.FailureStage);
+        if (receipt != "Preflight 95 20 0 0 0 0 0 0 0 0 0 0 NoAmbiguousCommit 10 11 12 32 30 27 15")
+            throw new InvalidOperationException("Submission prefix totals or nested provider durations differed.");
+
+        using (timing.Measure(SubmissionPrefixTimingStage.Identity)) clock.Advance(TimeSpan.FromDays(42));
+        if (timing.Receipt(timing.FailureStage).Split(' ')[18] != "360000")
+            throw new InvalidOperationException("Submission prefix duration exceeded its cap.");
+        Console.WriteLine("PASS configured submission prefix totals, nested provider spans and caps");
     }
 
     private static void CheckPreviousSourceLifecycle()

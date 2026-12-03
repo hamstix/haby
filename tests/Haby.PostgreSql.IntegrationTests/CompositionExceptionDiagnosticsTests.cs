@@ -11,7 +11,7 @@ public sealed partial class HostFailureDiagnosticsTests
 {
     private static void CheckPublicationReceipt(CompositionDiagnosticIdentity identity, string secret)
     {
-        const string valid = "OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit";
+        const string valid = "OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222";
         var stage = CompositionDiagnosticStage.DiagnosticSentinel;
         var observed = new List<string>();
         using var provider = new CompositionExceptionDiagnostics(identity, () => stage,
@@ -28,6 +28,9 @@ public sealed partial class HostFailureDiagnosticsTests
         Log(valid.Replace("64021", "360001", StringComparison.Ordinal), eventId);
         Log(valid.Replace("1 3 NoAmbiguousCommit", "65536 3 NoAmbiguousCommit", StringComparison.Ordinal), eventId);
         Log(valid + "\n" + secret, eventId);
+        Log(valid.Replace("11111", "12001", StringComparison.Ordinal), eventId);
+        Log(valid.Replace("22222", "50001", StringComparison.Ordinal), eventId);
+        Log(valid.Replace(" 200 ", " 360001 ", StringComparison.Ordinal), eventId);
         Assert.Empty(observed);
         for (var index = 0; index < 3; index++) Log(valid, eventId);
         Assert.Equal(new[] { valid, valid }, observed); // Two is visibly ambiguous to the reader.

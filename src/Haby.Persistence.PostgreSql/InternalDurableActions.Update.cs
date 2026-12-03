@@ -27,7 +27,8 @@ internal sealed partial class InternalDurableActions
         return context with { RetainedIdentityReceipt = saved.Receipt };
     }
 
-    internal async Task<PreparedRuntimeIdentity?> ObserveRetainedIdentityAsync(DurableChangeSetCommit accepted, ProviderInput.Workload subject, CancellationToken token)
+    internal async Task<PreparedRuntimeIdentity?> ObserveRetainedIdentityAsync(DurableChangeSetCommit accepted, ProviderInput.Workload subject,
+        CancellationToken token, PublicationFailureTiming? timing = null)
     {
         Loaded original;
         RuntimeIdentityBindingRow binding;
@@ -55,7 +56,9 @@ internal sealed partial class InternalDurableActions
             original = await LoadReadAsync(db, new(accepted.DeploymentId, DeploymentGeneration.Create(inventory.Generation), OperationId.Create(inventory.OperationId)), token);
             saved = await TerminalAsync(db, original, token);
         }
-        var observed = await original.Handler.ObserveAsync(original.Context, original.Intent.Payload, token);
+        InternalActionResult observed;
+        using (timing?.Measure(SubmissionPrefixTimingStage.IdentityProvider))
+            observed = await original.Handler.ObserveAsync(original.Context, original.Intent.Payload, token);
         if (observed.Outcome != InternalActionOutcome.Confirmed || observed.Receipt is null ||
             !original.Handler.ValidateReceipt(original.Context, original.Intent.Payload, observed.Receipt, true) ||
             original.Handler.IdentityConfirmation(original.Context, original.Intent.Payload, observed.Receipt)?.ValidationPayload !=

@@ -88,6 +88,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         private WorkloadAdoptionIntent? adoption;
         public async ValueTask<WorkloadSubmissionStep> InspectAsync(CancellationToken token)
         {
+            using var measurement = timing?.Measure(SubmissionPrefixTimingStage.Inspect);
             var inspection = await WorkloadGenerationAuthority.InspectAsync(owner.Contexts, owner.Configuration, owner.Actions,
                 owner.DeploymentAction, owner.Identity.ActionContract, deployment, generation, token);
             if (inspection.Reason is not null) return new(inspection.Reason);
@@ -100,6 +101,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
 
         public async ValueTask<WorkloadSubmissionStep> RecoverAsync(CancellationToken token)
         {
+            using var measurement = timing?.Measure(SubmissionPrefixTimingStage.Recover);
             // Saved immutable history is inspected before current-authority preparation.
             foreach (var subject in subjects)
             {
@@ -124,8 +126,10 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                     if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject), true);
                 }
             }
+            initialProgressPending = true;
             return new();
         }
+        private bool initialProgressPending;
         private bool publicationStopped;
 
         public async ValueTask<WorkloadSubmissionStep> PrepareAsync(WorkloadSubmissionStage stage, CancellationToken token)
@@ -133,22 +137,28 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
             switch (stage)
             {
                 case WorkloadSubmissionStage.Documents:
-                    if (adoption is not null)
                     {
-                        var takeover = await AdoptionEffectsAsync(AdoptionObjectAction.Adopt, token);
-                        if (takeover.Reason is not null) return takeover;
+                        using var measurement = timing?.Measure(SubmissionPrefixTimingStage.Documents);
+                        if (adoption is not null)
+                        {
+                            var takeover = await AdoptionEffectsAsync(AdoptionObjectAction.Adopt, token);
+                            if (takeover.Reason is not null) return takeover;
+                        }
+                        var prepared = await owner.Configuration.PrepareCoreAsync(accepted, actor, token, timing);
+                        return prepared.Failure is null && !prepared.Cancelled ? new() : new(prepared.Cancelled ? "cancelled" : "configuration-incomplete", prepared.Failed is { } target ? target.Component.Value + "/" + target.Document.Value : null, true);
                     }
-                    var prepared = await owner.Configuration.PrepareCoreAsync(accepted, actor, token);
-                    return prepared.Failure is null && !prepared.Cancelled ? new() : new(prepared.Cancelled ? "cancelled" : "configuration-incomplete", prepared.Failed is { } target ? target.Component.Value + "/" + target.Document.Value : null, true);
                 case WorkloadSubmissionStage.Identity:
-                    if (adoption is not null)
                     {
-                        var dependencies = await AdoptionEffectsAsync(AdoptionObjectAction.Create, token);
-                        if (dependencies.Reason is not null) return dependencies;
+                        using var measurement = timing?.Measure(SubmissionPrefixTimingStage.Identity);
+                        if (adoption is not null)
+                        {
+                            var dependencies = await AdoptionEffectsAsync(AdoptionObjectAction.Create, token);
+                            if (dependencies.Reason is not null) return dependencies;
+                        }
+                        var identities = await owner.Identity.PrepareCoreAsync(accepted, actor, token, timing);
+                        var blocked = identities.FirstOrDefault(x => x.Result.Outcome != InternalActionOutcome.Confirmed);
+                        return blocked is null ? new() : new(blocked.Result.Code, Subject(blocked.Workload), true);
                     }
-                    var identities = await owner.Identity.PrepareCoreAsync(accepted, actor, token);
-                    var blocked = identities.FirstOrDefault(x => x.Result.Outcome != InternalActionOutcome.Confirmed);
-                    return blocked is null ? new() : new(blocked.Result.Code, Subject(blocked.Workload), true);
                 case WorkloadSubmissionStage.Publication:
                     try
                     {
@@ -234,6 +244,8 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
 
         public async ValueTask<WorkloadSubmissionProgress> ReadAsync(CancellationToken token)
         {
+            using var initial = initialProgressPending ? timing?.Measure(SubmissionPrefixTimingStage.InitialProgress) : null;
+            initialProgressPending = false;
             if (publicationStopped) timing?.Enter(PublicationTimingStage.SameRead);
             try { return await owner.ReadAsync(deployment, generation, token) ?? throw new InvalidDataException("Generation unavailable."); }
             finally { if (publicationStopped) timing?.Pause(); }

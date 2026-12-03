@@ -74,8 +74,8 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     {
         if (line.Length > PublicationMaximumBytes) return false;
         var parts = line.Split(' ');
-        if (parts.Length != 14 || parts[0] is not ("Boundary" or "Preflight" or "Recipients" or "Origin" or "RequestLock" or "OwnerLock" or "Write" or "Commit") ||
-            parts[^1] is not ("CommitUnknown" or "NoAmbiguousCommit")) return false;
+        if (parts.Length != 21 || parts[0] is not ("Boundary" or "Preflight" or "Recipients" or "Origin" or "RequestLock" or "OwnerLock" or "Write" or "Commit") ||
+            parts[13] is not ("CommitUnknown" or "NoAmbiguousCommit")) return false;
         for (var index = 1; index <= 12; index++)
         {
             var maximum = index switch { 11 => 65535, 12 => 3, _ => 360000 };
@@ -83,7 +83,15 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
                 !int.TryParse(parts[index], NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value > maximum)
                 return false;
         }
-        return true;
+        Span<int> prefix = stackalloc int[7];
+        for (var index = 0; index < prefix.Length; index++)
+        {
+            var field = parts[14 + index];
+            if (field.Length is 0 or > 6 ||
+                !int.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out prefix[index]) || prefix[index] > 360000)
+                return false;
+        }
+        return prefix[5] <= prefix[3] && prefix[6] <= prefix[4];
     }
 
     private void RecordPublication(string line)

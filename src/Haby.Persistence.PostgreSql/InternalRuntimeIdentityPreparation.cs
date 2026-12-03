@@ -20,13 +20,15 @@ internal sealed class InternalRuntimeIdentityPreparation(IDbContextFactory<Manif
                 (key, ct) => actions.ExecuteCoreAsync(key, false, ct), token)), token);
 
     // Only the server submission owner calls this while holding its deployment gate.
-    internal Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token) =>
+    internal Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token,
+        PublicationFailureTiming? timing = null) =>
         PrepareWithAsync(accepted, (subject, action, request, ct) => actions.AcceptCoreAsync(accepted, subject, action, request, actor, ct),
-            (key, ct) => actions.ExecuteCoreAsync(key, false, ct, actor), token);
+            (key, ct) => actions.ExecuteCoreAsync(key, false, ct, actor, timing), token, timing);
 
     private async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareWithAsync(DurableChangeSetCommit accepted,
         Func<ProviderInput.Workload, string, string, CancellationToken, ValueTask<DurableOperationKey>> accept,
-        Func<DurableOperationKey, CancellationToken, ValueTask<InternalActionResult>> execute, CancellationToken token)
+        Func<DurableOperationKey, CancellationToken, ValueTask<InternalActionResult>> execute, CancellationToken token,
+        PublicationFailureTiming? timing = null)
     {
         ProviderInput.Workload[] subjects;
         await using (var db = await contexts.CreateDbContextAsync(token))
@@ -50,7 +52,7 @@ internal sealed class InternalRuntimeIdentityPreparation(IDbContextFactory<Manif
         var results = new List<PreparedRuntimeIdentity>();
         foreach (var subject in subjects.OrderBy(x => x.Component.Value, StringComparer.Ordinal).ThenBy(x => x.Id.Value, StringComparer.Ordinal))
         {
-            var retained = await actions.ObserveRetainedIdentityAsync(accepted, subject, token);
+            var retained = await actions.ObserveRetainedIdentityAsync(accepted, subject, token, timing);
             if (retained is not null)
             {
                 results.Add(retained);

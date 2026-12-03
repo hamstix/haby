@@ -151,12 +151,14 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $timingPrefix='Q331 migration publication-timing '
         $timings=@($lines | Where-Object { $_.StartsWith($timingPrefix, [StringComparison]::Ordinal) })
         if($timings.Count -gt 0){
-            $timingPattern='^Q331 migration publication-timing (Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)$'
+            $timingPattern='^Q331 migration publication-timing (Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7}$'
             $validTiming=$timings.Count -eq 1 -and $timings[0] -cmatch $timingPattern
             $validFailure=$failures.Count -eq 1 -and $failures[0] -cmatch "^${prefix}Submit (response (Cancelled|Stopped|Unavailable)|no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled))$"
             if($validTiming -and $validFailure){
                 $timingFields=$timings[0].Substring($timingPrefix.Length) -csplit ' '
-                $validTiming=@($timingFields[1..10] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and [int]$timingFields[11] -le 65535
+                $validTiming=@($timingFields[1..10 + 14..20] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
+                    [int]$timingFields[11] -le 65535 -and [int]$timingFields[19] -le [int]$timingFields[17] -and
+                    [int]$timingFields[20] -le [int]$timingFields[18]
             }
             if($validTiming -and $validFailure){
                 $record.Add($timings[0].Replace($timingPrefix, 'Migration previous publication-timing ', [StringComparison]::Ordinal))

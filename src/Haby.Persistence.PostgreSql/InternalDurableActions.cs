@@ -155,7 +155,8 @@ internal sealed partial class InternalDurableActions(
     internal ValueTask<InternalActionResult> RecoverByObservationAsync(DurableOperationKey key, CancellationToken token) =>
         serialization.RunAsync(key, () => ExecuteCoreAsync(key, true, token), token);
 
-    internal async ValueTask<InternalActionResult> ExecuteCoreAsync(DurableOperationKey key, bool observationOnly, CancellationToken token, string? actor = null)
+    internal async ValueTask<InternalActionResult> ExecuteCoreAsync(DurableOperationKey key, bool observationOnly, CancellationToken token, string? actor = null,
+        PublicationFailureTiming? identityTiming = null)
     {
         Loaded loaded;
         await using (var db = await contexts.CreateDbContextAsync(token)) loaded = await LoadAsync(db, key, token);
@@ -180,7 +181,9 @@ internal sealed partial class InternalDurableActions(
                 token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
             }
             // No catalog connection is retained over the API read.
-            var observed = await loaded.Handler.ObserveAsync(loaded.Context, loaded.Intent.Payload, token);
+            InternalActionResult observed;
+            using (identityTiming?.Measure(SubmissionPrefixTimingStage.IdentityProvider))
+                observed = await loaded.Handler.ObserveAsync(loaded.Context, loaded.Intent.Payload, token);
             return await PublishAsync(key, loaded, observed, true, token, actor, reuse);
         }
         if (loaded.Operation.State is not (nameof(DurableOperationState.Pending) or nameof(DurableOperationState.Preparing))) return new(InternalActionOutcome.Refused, "terminal-failure");
@@ -207,7 +210,9 @@ internal sealed partial class InternalDurableActions(
             token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
         }
         fault?.Invoke(InternalActionFault.AfterMarkerCommit);
-        var result = await loaded.Handler.ExecuteAsync(loaded.Context, loaded.Intent.Payload, token);
+        InternalActionResult result;
+        using (identityTiming?.Measure(SubmissionPrefixTimingStage.IdentityProvider))
+            result = await loaded.Handler.ExecuteAsync(loaded.Context, loaded.Intent.Payload, token);
         fault?.Invoke(InternalActionFault.AfterExternalResult);
         if (result.Outcome == InternalActionOutcome.Confirmed) return await PublishAsync(key, loaded, result, false, token, actor, reuse);
         // Even a pre-send or positively rejected kernel result cannot reopen this durable barrier.

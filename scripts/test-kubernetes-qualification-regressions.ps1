@@ -1287,7 +1287,7 @@ if($IsLinux){
                             if($operation -ceq 'migration-successor-cancelled'){
                                 $result.Output+="`nQ331 migration successor-failure Submit response Cancelled"
                                 $result.Output+="`nQ331 migration successor-sample 75000 210000 135000 bound absent pending inspection"
-                                $result.Output+="`nQ331 migration publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit"
+                                $result.Output+="`nQ331 migration publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222"
                             }
                             if($operation -ceq 'migration-successor-no-reply'){
                                 $result.Output+="`nQ331 migration submit successor no-reply none rpc-cancelled"
@@ -1298,7 +1298,7 @@ if($IsLinux){
                                 $result.Output+="`nQ331 migration successor-failure Plan response UnsupportedShape"
                                 $result.Output+="`nQ331 migration successor-failure Plan response protected-successor-sentinel"
                                 $result.Output+="`nQ331 migration successor-sample 75000 210000 135000 bound absent pending inspection"
-                                $result.Output+="`nQ331 migration publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit"
+                                $result.Output+="`nQ331 migration publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222"
                                 $result.Output+="`nQ331 migration successor-sample protected-successor-sentinel"
                                 $result.Output+="`nQ331 migration publication-timing protected-publication-sentinel"
                             }
@@ -1475,7 +1475,7 @@ if($IsLinux){
                 }
             }elseif($sampleLines.Count){throw 'Unrelated migration outcome emitted a successor submission sample'}
             $timingReceipt=switch -CaseSensitive ($operation){
-                'migration-successor-cancelled' {'Migration previous publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit'}
+                'migration-successor-cancelled' {'Migration previous publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222'}
                 'migration-successor-ambiguous' {'Migration previous publication-timing: invalid'}
             }
             $timingLines=@($lines -cmatch '^Migration previous publication-timing')
