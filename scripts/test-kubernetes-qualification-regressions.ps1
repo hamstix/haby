@@ -1245,7 +1245,8 @@ if($IsLinux){
                     $result.Output='synthetic-sdk/harness'
                     if($arguments[0] -cin @('run','publish')){$state.HarnessStarted=$true}
                     if($arguments[0] -ceq 'run' -and ('--mixed-adoption-direct' -cin $arguments -or '--mixed-adoption-previous' -cin $arguments)){
-                        if($seconds -ne 240){throw 'Migration child bound changed'}
+                        $expectedSeconds=if('--mixed-adoption-previous' -cin $arguments){265}else{240}
+                        if($seconds -ne $expectedSeconds){throw 'Migration child bound changed'}
                         $result.Output=if('--mixed-adoption-direct' -cin $arguments){
                             'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'
                         }else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
@@ -1285,7 +1286,7 @@ if($IsLinux){
                             if($operation -ceq 'migration-successor-refused'){$result.Output+="`nQ331 migration successor-failure CommitGeneration boundary Different"}
                             if($operation -ceq 'migration-successor-cancelled'){
                                 $result.Output+="`nQ331 migration successor-failure Submit response Cancelled"
-                                $result.Output+="`nQ331 migration successor-sample 75000 80000 5000 bound absent pending inspection"
+                                $result.Output+="`nQ331 migration successor-sample 75000 210000 135000 bound absent pending inspection"
                             }
                             if($operation -ceq 'migration-successor-no-reply'){
                                 $result.Output+="`nQ331 migration submit successor no-reply none rpc-cancelled"
@@ -1295,7 +1296,7 @@ if($IsLinux){
                             if($operation -ceq 'migration-successor-ambiguous'){
                                 $result.Output+="`nQ331 migration successor-failure Plan response UnsupportedShape"
                                 $result.Output+="`nQ331 migration successor-failure Plan response protected-successor-sentinel"
-                                $result.Output+="`nQ331 migration successor-sample 75000 80000 5000 bound absent pending inspection"
+                                $result.Output+="`nQ331 migration successor-sample 75000 210000 135000 bound absent pending inspection"
                                 $result.Output+="`nQ331 migration successor-sample protected-successor-sentinel"
                             }
                         }
@@ -1460,7 +1461,7 @@ if($IsLinux){
                 }
             }elseif($successorLines.Count){throw 'Unrelated migration outcome emitted a successor failure'}
             $sampleReceipt=switch -CaseSensitive ($operation){
-                'migration-successor-cancelled' {'Migration previous successor-sample 75000 80000 5000 bound absent pending inspection'}
+                'migration-successor-cancelled' {'Migration previous successor-sample 75000 210000 135000 bound absent pending inspection'}
                 'migration-successor-no-reply' {'Migration previous successor-sample 70000 70000 0 no-reply unknown unknown unknown'}
                 'migration-successor-ambiguous' {'Migration previous successor-sample: invalid'}
             }

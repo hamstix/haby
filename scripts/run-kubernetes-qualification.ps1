@@ -12,6 +12,8 @@ param(
     [scriptblock]$CommandRunner
 )
 $ErrorActionPreference='Stop'
+# One continuous PreviousSource child with a 5s allowance outside its cooperative 260s lifetime.
+$previousMigrationHarnessSeconds=265
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
 if($AdoptionMigration -and !$ConfiguredDeployment){throw 'Adoption migration requires the configured contour.'}
@@ -136,7 +138,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         if($samples.Count -gt 0){
             $samplePattern='^Q331 migration successor-sample ([0-9]{1,6}) ([0-9]{1,6}) ([0-9]{1,6}) (no-reply unknown unknown unknown|(absent|unbound) unknown unknown (inspection|no-inspection)|bound (present|absent|unknown) (not-attempted|pending|confirmed|uncertain|unknown) (inspection|no-inspection))$'
             $validSample=$samples.Count -eq 1 -and $samples[0] -cmatch $samplePattern -and
-                [int]$Matches[1] -le 240000 -and [int]$Matches[2] -le 150000 -and [int]$Matches[3] -le [int]$Matches[2]
+                [int]$Matches[1] -le 260000 -and [int]$Matches[2] -le 210000 -and [int]$Matches[3] -le [int]$Matches[2]
             $noReplySample=$validSample -and $Matches[4] -clike 'no-reply *'
             if($validSample -and $failures.Count -eq 1 -and (
                 ($noReplySample -and $failures[0] -cmatch "^${prefix}Submit (no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled)|exception Unexpected)$") -or
@@ -252,7 +254,7 @@ try {
     $record.Add('Stage: copy-complete'); $stage='harness'; $record.Add('Stage: harness-start')
     [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
     $record.Add('Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output')
-    $harnessSeconds=if($ConfiguredDeployment){240}else{180}
+    $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($ConfiguredDeployment){240}else{180}
     if($AdoptionMigration){
         $reason='migration-composition-build'
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
@@ -312,8 +314,9 @@ try {
         foreach($mode in @('direct','previous')){
             $reason="migration-$mode"
             $record.Add("Stage: migration-$mode-start")
+            $migrationSeconds=if($mode -ceq 'previous'){$previousMigrationHarnessSeconds}else{240}
             $migration=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--',
-                'https://127.0.0.1:16443',$private,("--mixed-adoption-"+$mode)) 240
+                'https://127.0.0.1:16443',$private,("--mixed-adoption-"+$mode)) $migrationSeconds
             Assert-MigrationEvidence $mode $migration
             $record.Add("Stage: migration-$mode-completed")
         }

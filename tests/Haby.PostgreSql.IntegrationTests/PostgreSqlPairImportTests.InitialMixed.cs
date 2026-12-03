@@ -1006,7 +1006,7 @@ internal sealed class MigrationSuccessorSubmissionSample(TimeProvider clock, Fun
         return FormattableString.Invariant($"{elapsed} {entry} {exit} {evidence}");
     }
 
-    private static int Milliseconds(TimeSpan elapsed) => (int)Math.Clamp(elapsed.TotalMilliseconds, 0, 240000);
+    private static int Milliseconds(TimeSpan elapsed) => (int)Math.Clamp(elapsed.TotalMilliseconds, 0, 260000);
 
     private static string Describe(GenerationRequest expected, WorkloadSubmissionReply reply)
     {

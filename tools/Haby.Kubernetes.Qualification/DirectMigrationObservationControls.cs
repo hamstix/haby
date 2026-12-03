@@ -43,6 +43,58 @@ internal static class DirectMigrationObservationControls
         Console.WriteLine("PASS configured migration Wait producer controls: 3 deterministic cases");
         CheckSuccessorFailureEvidence();
         CheckSuccessorSubmissionSample();
+        CheckPreviousSourceLifecycle();
+    }
+
+    private static void CheckPreviousSourceLifecycle()
+    {
+        foreach (var previous in new[] { false, true })
+        {
+            var clock = new MigrationPodSnapshotControls.ManualClock();
+            var records = new List<string>();
+            using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, previousSource: previous);
+            var functional = previous ? 210 : 150;
+            var overall = previous ? 260 : 240;
+            Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(functional) &&
+                lifetime.Remaining == TimeSpan.FromSeconds(overall), "initial limits");
+
+            clock.Advance(TimeSpan.FromSeconds(functional - 2));
+            using var delivery = lifetime.Start(ConfiguredLifecycle.Kind.Delivery);
+            Require(delivery.Remaining == TimeSpan.FromSeconds(2), "delivery nested under Functional");
+            clock.Advance(TimeSpan.FromSeconds(2));
+            Require(lifetime.Functional.Token.IsCancellationRequested && delivery.Token.IsCancellationRequested &&
+                !lifetime.Token.IsCancellationRequested && delivery.Cause == "Functional", "Functional expiry");
+
+            using var cleanup = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
+            Require(cleanup.Remaining == TimeSpan.FromSeconds(20) && !cleanup.Token.IsCancellationRequested,
+                "independent namespace cleanup");
+            clock.Advance(TimeSpan.FromSeconds(20));
+            Require(cleanup.Token.IsCancellationRequested && !lifetime.Token.IsCancellationRequested, "namespace cap");
+            clock.Advance(TimeSpan.FromSeconds(overall - functional - 20));
+            Require(lifetime.Token.IsCancellationRequested && lifetime.Remaining == TimeSpan.Zero, "outer expiry");
+            Require(records.Contains($"Q243 configured budget Overall Start 0 {overall * 1000} {overall * 1000} None"),
+                "untruncated startup evidence");
+        }
+
+        // Match the observed successor entry. The existing per-RPC request
+        // timer wins first only in the extended fixture; there is no renewal.
+        foreach (var previous in new[] { false, true })
+        {
+            var clock = new MigrationPodSnapshotControls.ManualClock();
+            using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, previousSource: previous);
+            clock.Advance(TimeSpan.FromMilliseconds(85_870));
+            using var request = new CancellationTokenSource(TimeSpan.FromSeconds(75), clock);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);
+            clock.Advance(TimeSpan.FromMilliseconds(previous ? 75_000 : 64_130));
+            Require(linked.IsCancellationRequested && request.IsCancellationRequested == previous &&
+                lifetime.Functional.Token.IsCancellationRequested != previous, "existing request deadline ordering");
+        }
+        Console.WriteLine("PASS configured PreviousSource lifecycle and unchanged direct limits");
+
+        static void Require(bool condition, string fact)
+        {
+            if (!condition) throw new InvalidOperationException("Migration lifecycle differed: " + fact);
+        }
     }
 
     private static void CheckSuccessorSubmissionSample()

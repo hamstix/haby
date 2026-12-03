@@ -55,14 +55,16 @@ try
         // The composition fixture launches the published managed entry point through dotnet.
         Environment.SetEnvironmentVariable("HABY_COMPOSITION_SAMPLE_PATH",
             Path.Combine(directory, "composition-sample", "Haby.Operator.Composition.Sample.dll"));
-        using var lifetime = new ConfiguredLifecycle(report: line => Console.WriteLine(line.Replace("Q243 configured budget ", "Q243 staged budget ", StringComparison.Ordinal)));
-        using var bootstrap = ClientFactory.Create(endpoint, directory);
-        await StagedAcquisitionCases.Run(bootstrap, endpoint, directory, lifetime, args[2] switch
+        Haby.Operator.Contracts.AdoptionSource? adoption = args[2] switch
         {
             "--mixed-adoption-direct" => Haby.Operator.Contracts.AdoptionSource.HabyDelivery,
             "--mixed-adoption-previous" => Haby.Operator.Contracts.AdoptionSource.PreviousSource,
             _ => null
-        });
+        };
+        using var lifetime = new ConfiguredLifecycle(report: line => Console.WriteLine(line.Replace("Q243 configured budget ", "Q243 staged budget ", StringComparison.Ordinal)),
+            previousSource: adoption == Haby.Operator.Contracts.AdoptionSource.PreviousSource);
+        using var bootstrap = ClientFactory.Create(endpoint, directory);
+        await StagedAcquisitionCases.Run(bootstrap, endpoint, directory, lifetime, adoption);
         lifetime.Complete();
         return 0;
     }

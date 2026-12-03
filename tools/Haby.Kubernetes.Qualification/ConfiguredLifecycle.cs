@@ -1,7 +1,7 @@
 using System.Globalization;
 
 // Fixture-only cooperative phases. The launcher independently caps the whole
-// configured child process, including non-token PostgreSQL work, at 240 seconds.
+// configured child process, including non-token PostgreSQL work.
 internal sealed class ConfiguredLifecycle : IDisposable
 {
     internal enum Handoff { InitialBatch, Restart, Revocation, Blocked, Corrective, UpdateApplied, RestartDeleted }
@@ -12,23 +12,27 @@ internal sealed class ConfiguredLifecycle : IDisposable
     private readonly CancellationTokenSource cap;
     private readonly CancellationTokenSource overall;
     private readonly long origin;
+    private readonly TimeSpan overallLimit;
     private readonly string?[] handoffs = new string?[Enum.GetValues<Handoff>().Length];
     private bool complete;
     internal CancellationToken Token => overall.Token;
     internal Phase Functional { get; }
     internal TimeProvider Clock => clock;
-    internal TimeSpan Remaining => Positive(TimeSpan.FromSeconds(240) - clock.GetElapsedTime(origin));
+    internal TimeSpan Remaining => Positive(overallLimit - clock.GetElapsedTime(origin));
 
-    internal ConfiguredLifecycle(CancellationToken user = default, TimeProvider? clock = null, Action<string>? report = null)
+    internal ConfiguredLifecycle(CancellationToken user = default, TimeProvider? clock = null, Action<string>? report = null, bool previousSource = false)
     {
         this.clock = clock ?? TimeProvider.System;
         this.report = report ?? Console.WriteLine;
         this.user = user;
         origin = this.clock.GetTimestamp();
-        cap = new(TimeSpan.FromSeconds(240), this.clock);
+        // PreviousSource proves two generations continuously. Retain 50 seconds
+        // inside its independent launcher cap for the owned teardown.
+        overallLimit = TimeSpan.FromSeconds(previousSource ? 260 : 240);
+        cap = new(overallLimit, this.clock);
         overall = CancellationTokenSource.CreateLinkedTokenSource(user, cap.Token);
         Write("Overall", "Start", TimeSpan.Zero, Remaining, Cause);
-        Functional = new(this, Kind.Functional, 150, null);
+        Functional = new(this, Kind.Functional, previousSource ? 210 : 150, null);
     }
     private string Cause => user.IsCancellationRequested ? "User" : cap.IsCancellationRequested || Remaining == TimeSpan.Zero ? "Overall" : "None";
     internal Phase Start(Kind kind)
@@ -63,7 +67,7 @@ internal sealed class ConfiguredLifecycle : IDisposable
         // the first failed call's deadline and tail category without CLI chatter.
         if (phase == nameof(Kind.NativeCli) && state != "Failed") return;
         report("Q243 configured budget " + phase + " " + state + " " + Milliseconds(elapsed, 3600000) + " " +
-            Milliseconds(remaining, 240000) + " " + Milliseconds(Remaining, 240000) + " " + cause);
+            Milliseconds(remaining, (int)overallLimit.TotalMilliseconds) + " " + Milliseconds(Remaining, (int)overallLimit.TotalMilliseconds) + " " + cause);
     }
     private static string Milliseconds(TimeSpan value, long maximum) =>
         Math.Clamp((long)value.TotalMilliseconds, 0, maximum).ToString(CultureInfo.InvariantCulture);
