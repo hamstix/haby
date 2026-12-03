@@ -1236,7 +1236,7 @@ if($IsLinux){
             'nodes-refused'='node-query'; 'nodes-stalled'='node-query'
             'nodes-malformed'='node-response-decode'; 'node-not-ready'='node-ready-condition'
         }
-        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-previous','migration-successor-refused','migration-successor-cancelled','migration-successor-no-reply','migration-successor-ambiguous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-out-of-order'))){
+        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-previous','migration-successor-refused','migration-successor-cancelled','migration-successor-no-reply','migration-successor-ambiguous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order'))){
             $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;HarnessStarted=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
@@ -1304,8 +1304,12 @@ if($IsLinux){
                                 $result.Output+="`nQ331 migration publication-timing protected-publication-sentinel"
                             }
                         }
-                        if('--mixed-adoption-direct' -cin $arguments -and $operation -cin @('migration-direct-fails-clean','migration-direct-peer-stop')){
-                            $result.ExitCode=if($operation -ceq 'migration-direct-peer-stop'){130}else{23}
+                        if('--mixed-adoption-direct' -cin $arguments -and $operation -cin @('migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit')){
+                            $result.ExitCode=switch -CaseSensitive ($operation){
+                                'migration-direct-peer-stop' {130}
+                                'migration-direct-unknown-exit' {139}
+                                default {1}
+                            }
                         }
                         if($operation -ceq 'migration-previous'){
                             $result.Output+="`nQ331 migration wait initial entry`nQ331 migration wait initial return observed Complete 1 1 1 match Ready ready"
@@ -1330,7 +1334,7 @@ if($IsLinux){
                         if($operation -ceq 'staged-failure'){$result.ExitCode=21}
                         $result.Error='protected-staged-sentinel'
                     }elseif($arguments[0] -ceq 'run'){
-                        $result.Output=if($operation -cin @('none','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-out-of-order')){"Q243 configured entry start`nQ243 configured completed completed"}else{"Q243 configured entry start`nQ243 configured C07 failed"}
+                        $result.Output=if($operation -cin @('none','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order')){"Q243 configured entry start`nQ243 configured completed completed"}else{"Q243 configured entry start`nQ243 configured C07 failed"}
                         $result.Error='protected-child-sentinel'
                         if($operation -ceq 'harness-failure'){$result.ExitCode=17}
                         if($operation -ceq 'harness-invalid'){$result.Output+="`nQ243 configured protected-child-sentinel passed"}
@@ -1414,9 +1418,9 @@ if($IsLinux){
             if($operation -cin @('migration-direct-fails-clean','migration-direct-out-of-order') -and (
                 'Stage: migration-direct-failed' -cnotin $lines -or 'Stage: migration-previous-completed' -cnotin $lines -or
                 'Harness: PASS' -cin $lines)){throw 'Independent previous proof was lost or replaced failed direct proof'}
-            if($operation -ceq 'migration-direct-peer-stop' -and (
+            if($operation -cin @('migration-direct-peer-stop','migration-direct-unknown-exit') -and (
                 'Stage: migration-direct-failed' -cnotin $lines -or 'Stage: migration-previous-start' -cin $lines -or
-                'Harness: PASS' -cin $lines)){throw 'Migration continued after peer stop'}
+                'Harness: PASS' -cin $lines)){throw 'Migration continued after peer stop or unknown exit'}
             if($operation -ceq 'migration-missing-receipt' -and ('Harness: PASS' -cin $lines -or
                 'Migration previous submit initial: invalid' -cnotin $lines)){throw 'Missing migration cleanup or invalid Submit evidence misreported'}
             if($operation -cin @('migration-direct','migration-previous') -and ('Harness: PASS' -cnotin $lines -or

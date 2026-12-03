@@ -363,7 +363,7 @@ try {
                 if(!$firstFailedMode){$firstFailedMode=$mode}
                 # Continue only after a normal child exit and positive independent cleanup.
                 # A peer stop, timed-out child or missing cleanup still stops the shared launcher.
-                if($mode -ceq 'previous' -or $migration.ExitCode -isnot [int] -or $migration.ExitCode -in 124,125,130,137,143 -or
+                if($mode -ceq 'previous' -or $migration.ExitCode -isnot [int] -or $migration.ExitCode -notin 0,1 -or
                     "PASS migration-$mode-owned-namespace-absent" -cnotin $record -or
                     "PASS migration-$mode-owned-catalog-cleanup" -cnotin $record){break}
             }

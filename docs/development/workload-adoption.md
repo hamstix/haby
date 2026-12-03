@@ -296,9 +296,10 @@ namespace cleanup window.
 Ordinary and installed Merge require both mode proofs in the configured job
 after the existing configured and staged checks on the same disposable node.
 The runner executes the modes sequentially with separately owned fixture state.
-A normal Direct failure can be followed by PreviousSource evidence if both
-Direct cleanup receipts are confirmed. The aggregate still fails, and a peer
-stop or unconfirmed cleanup prevents another child from starting.
+A Direct proof failure can be followed by PreviousSource evidence only after
+a supported Direct exit (0 or 1) and both Direct cleanup receipts. The
+aggregate still fails. A peer stop, unknown exit or unconfirmed cleanup
+prevents another child from starting.
 The separate [large-block workflow](../../.github/workflows/block-postgresql.yml)
 runs the full PostgreSQL regression against exact main after the declared
 `workload-adoption-328-331` block is merged under #337. The two focused
