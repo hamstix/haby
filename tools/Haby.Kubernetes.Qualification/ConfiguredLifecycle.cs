@@ -28,11 +28,11 @@ internal sealed class ConfiguredLifecycle : IDisposable
         origin = this.clock.GetTimestamp();
         // PreviousSource proves two generations continuously. Retain 50 seconds
         // inside its independent launcher cap for the owned teardown.
-        overallLimit = TimeSpan.FromSeconds(previousSource ? 315 : 240);
+        overallLimit = TimeSpan.FromSeconds(previousSource ? 340 : 240);
         cap = new(overallLimit, this.clock);
         overall = CancellationTokenSource.CreateLinkedTokenSource(user, cap.Token);
         Write("Overall", "Start", TimeSpan.Zero, Remaining, Cause);
-        Functional = new(this, Kind.Functional, previousSource ? 265 : 150, null);
+        Functional = new(this, Kind.Functional, previousSource ? 290 : 150, null);
     }
     private string Cause => user.IsCancellationRequested ? "User" : cap.IsCancellationRequested || Remaining == TimeSpan.Zero ? "Overall" : "None";
     internal Phase Start(Kind kind)

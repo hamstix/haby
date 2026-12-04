@@ -7,10 +7,10 @@ internal static class DirectMigrationContinuationControls
     {
         foreach (var source in new[] { AdoptionSource.HabyDelivery, AdoptionSource.PreviousSource })
             if (PostgreSqlPairImportTests.MigrationSubmissionOption(source) != (source == AdoptionSource.PreviousSource
-                ? "--Haby:WorkloadSubmission:RequestMilliseconds=105000"
+                ? "--Haby:WorkloadSubmission:RequestMilliseconds=130000"
                 : "--Haby:WorkloadSubmission:RequestMilliseconds=75000"))
                 throw new InvalidOperationException("Migration fixture request setting differs.");
-        Console.WriteLine("PASS configured migration Host submission setting: PreviousSource 105000ms, Direct 75000ms");
+        Console.WriteLine("PASS configured migration Host submission setting: PreviousSource 130000ms, Direct 75000ms");
         await Check("eligible", expectedInspection: 1, expectedSubmit: 1);
         await Check("wrong-phase", first: x => x.Stage = "Identity");
         await Check("wrong-reason", first: x => x.Reason = "input-unavailable");

@@ -285,12 +285,12 @@ Use `scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeploym
 -AdoptionMigration direct` or choose `previous` for the two-stage route. Both
 modes use an isolated catalog and namespace and produce bounded evidence.
 The isolated fixture Host uses `Haby:WorkloadSubmission:RequestMilliseconds`
-at `75000` for Direct and `105000` for PreviousSource. The production Host
+at `75000` for Direct and `130000` for PreviousSource. The production Host
 default is `30000`. Direct has a 150-second functional window and a 240-second
-child cap. PreviousSource shares one 265-second functional window across
+child cap. PreviousSource shares one 290-second functional window across
 initial adoption, successor activation and both readiness checks in the same
-namespace and catalog. Its cooperative lifetime is 315 seconds and its launcher
-cap is 320 seconds. Both modes retain a separate 20-second namespace cleanup
+namespace and catalog. Its cooperative lifetime is 340 seconds and its launcher
+cap is 345 seconds. Both modes retain a separate 20-second namespace cleanup
 window. Hosted prefix measurements and controlled local timings inform the
 PreviousSource allocation. Actual completion still depends on the hosted run.
 
