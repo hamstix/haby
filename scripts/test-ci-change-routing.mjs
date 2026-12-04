@@ -155,14 +155,15 @@ test('manual focused contours preserve automatic and reusable full defaults', ()
 // Missing context properties are empty strings, as in GitHub expressions. This
 // reads producer expressions, rather than copying routing into a test policy.
 function workflowExpression(expression, context) {
-  const tokens = expression.match(/\|\||&&|==|!=|[()]|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*/g) ?? [];
+  const tokens = expression.match(/\|\||&&|==|!=|[()]|'[^']*'|[A-Za-z_][A-Za-z0-9_.-]*/g) ?? [];
   assert.equal(tokens.join(''), expression.replace(/\s+(?=(?:[^']*'[^']*')*[^']*$)/g, ''));
   let index = 0;
   const atom = () => {
     const token = tokens[index++];
     if (token === '(') { const value = or(); assert.equal(tokens[index++], ')'); return value; }
+    if (token === 'always') { assert.equal(tokens[index++], '('); assert.equal(tokens[index++], ')'); return true; }
     if (token?.startsWith("'")) return token.slice(1, -1);
-    assert.match(token ?? '', /^(github|inputs|needs|steps)\.[A-Za-z0-9_.]+$/);
+    assert.match(token ?? '', /^(github|inputs|needs|steps|matrix)\.[A-Za-z0-9_.-]+$/);
     return token.split('.').reduce((value, key) => value?.[key], context) ?? '';
   };
   const equality = () => {
@@ -176,10 +177,11 @@ function workflowExpression(expression, context) {
   const or = () => { let value = and(); while (tokens[index] === '||') { index++; const right = and(); value = value || right; } return value; };
   const value = or(); assert.equal(index, tokens.length); return value;
 }
-function workloadRoute(event, inputs = {}) {
+function workloadRoute(event, inputs = {}, split = '') {
   const source = readFileSync(new URL('../.github/workflows/kubernetes-deployment-kernel.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n').split('\njobs:\n')[1];
   const headings = [...source.matchAll(/^  ([a-z][a-z0-9-]*):\n/gm)];
-  const context = { inputs, github: { event_name: event, sha: 'a'.repeat(40), run_attempt: '1', event: { pull_request: { head: { sha: '' } } } } };
+  const context = { inputs, github: { event_name: event, sha: 'a'.repeat(40), run_id: '42', run_attempt: '1', event: { pull_request: { head: { sha: '' } } } },
+    needs: { 'configured-policy': { outputs: { split } } }, matrix: { contour: 'update' } };
   const render = value => value.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => String(workflowExpression(expression.trim(), context)));
   return headings.map((heading, i) => {
     const block = source.slice(heading.index, headings[i + 1]?.index);
@@ -201,6 +203,7 @@ function workloadRoute(event, inputs = {}) {
 const workloadIds = ['configured-deployment', 'durable-actions', 'deployment-kernel'];
 function assertFullWorkloads(route, source) {
   assert.equal(route.find(job => job.id === 'validate-focused-selection').enabled, false);
+  assert.equal(route.find(job => job.id === 'configured-members').enabled, false);
   const jobs = route.filter(job => workloadIds.includes(job.id));
   assert.equal(jobs.length, 3);
   for (const job of jobs) {
@@ -213,6 +216,18 @@ test('dispatch caller with reusable candidate and absent focused inputs runs all
   // A caller's focused-looking inputs cannot override required reusable candidate.
   assertFullWorkloads(workloadRoute('workflow_dispatch', { candidate: 'b'.repeat(40), contour: 'unknown', expected_head: 'stale' }), 'b'.repeat(40));
 });
+test('configured matrix is selected only by the actual installed activation output', () => {
+  const inputs = { candidate: 'b'.repeat(40) };
+  for (const [split, enabled] of [['', false], ['false', false], ['true', true]]) {
+    const route = workloadRoute('workflow_dispatch', inputs, split);
+    const member = route.find(job => job.id === 'configured-members');
+    assert.equal(member.enabled, enabled);
+    assert.equal(member.name, 'configured-update');
+    assert.equal(member.artifact, 'configured-member-update-42-1');
+    assert.equal(route.find(job => job.id === 'configured-deployment').name, 'configured-deployment');
+  }
+});
+
 test('direct all and automatic PR preserve full identities while each focused contour is isolated', () => {
   assertFullWorkloads(workloadRoute('workflow_dispatch', { contour: 'all' }), 'a'.repeat(40));
   assertFullWorkloads(workloadRoute('pull_request'), 'a'.repeat(40));
