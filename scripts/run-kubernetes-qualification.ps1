@@ -7,6 +7,7 @@ param(
     [switch]$DurableActions,
     [switch]$ConfiguredDeployment,
     [ValidateSet('direct','previous')][string]$AdoptionMigration,
+    [switch]$ConfiguredUpdateDiagnostic,
     [ValidateRange(1,120)][int]$CommandTimeoutSeconds=20,
     [ValidateRange(1,300)][int]$ReadinessTimeoutSeconds=120,
     [scriptblock]$CommandRunner
@@ -16,6 +17,7 @@ $ErrorActionPreference='Stop'
 $previousMigrationHarnessSeconds=345
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
+if($ConfiguredUpdateDiagnostic -and (!$ConfiguredDeployment -or $AdoptionMigration)){throw 'Focused UPDATE requires the configured contour alone.'}
 if($AdoptionMigration -and !$ConfiguredDeployment){throw 'Adoption migration requires the configured contour.'}
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-process.ps1')
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-diagnostics.ps1')
@@ -299,7 +301,7 @@ try {
         Complete-CopyOperation
     }
     $record.Add('Stage: copy-complete'); $stage='harness'; $record.Add('Stage: harness-start')
-    [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
+    [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($ConfiguredUpdateDiagnostic){@('--configured-update-diagnostic')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
     $record.Add('Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output')
     $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($ConfiguredDeployment){240}else{180}
     if($AdoptionMigration){
@@ -338,7 +340,19 @@ try {
     }else{
         foreach($line in (($result.Output+"`n"+$result.Error) -split "`r?`n")){if($line){$record.Add($line)}}
     }
-    if($ConfiguredDeployment -and !$AdoptionMigration){
+    if($ConfiguredUpdateDiagnostic){
+        $reason='focused-update-evidence'
+        $updates=@($workloadEvidence.Records | Where-Object {$_ -cmatch '^PASS configured-U[0-9]{2}-'})
+        $ids=@($updates | ForEach-Object {$_.Substring(16,3)})
+        $expected=@(1..12 | ForEach-Object {'U{0:d2}' -f $_})
+        if(($ids -join ' ') -cne ($expected -join ' ') -or
+            @($workloadEvidence.Records | Where-Object {$_ -cmatch '^Diagnostic workload: configured retirement FinalWaitRemaining '}).Count -ne 1 -or
+            @($workloadEvidence.Records | Where-Object {$_ -ceq 'PASS configured-owned-namespace-absent'}).Count -ne 1 -or
+            @($workloadEvidence.Records | Where-Object {$_ -ceq 'PASS configured-owned-catalog-cleanup'}).Count -ne 1){
+            throw 'Focused UPDATE proof or owned cleanup is incomplete.'
+        }
+    }
+    if($ConfiguredDeployment -and !$AdoptionMigration -and !$ConfiguredUpdateDiagnostic){
         $reason='staged-acquisition'
         $record.Add('Stage: staged-acquisition-start')
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90

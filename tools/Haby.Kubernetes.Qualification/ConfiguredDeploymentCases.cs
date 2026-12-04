@@ -24,7 +24,7 @@ using Microsoft.Extensions.Logging;
 internal static class ConfiguredDeploymentCases
 {
     private sealed class LostConfirmation : IOException;
-    internal static async Task Run(Kubernetes admin, Uri api, string directory, ConfiguredLifecycle lifetime, PostgreSqlFixture? fixture = null)
+    internal static async Task Run(Kubernetes admin, Uri api, string directory, ConfiguredLifecycle lifetime, PostgreSqlFixture? fixture = null, bool focusedUpdate = false)
     {
         var token = lifetime.Functional.Token;
         var hostAddress = IPAddress.Parse((await File.ReadAllTextAsync(Path.Combine(directory, "pod-host-address"), token)).Trim());
@@ -226,6 +226,18 @@ internal static class ConfiguredDeploymentCases
                     await Task.Delay(100, wait.Token);
                 }
             }
+            Task RunUpdate() => WithHost(() => ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
+                identity, deployment, configurationPreparation, requests, async ct =>
+                {
+                    drainOwnershipRefused = true;
+                    try
+                    {
+                        drainReceipts = await ConfiguredDrainInventory.ReadAsync(contexts, confirmedDrain, ct);
+                        drainOwnershipRefused = false;
+                        await ConfiguredFixtureDrain.RunAsync(admin, ownedNamespace, drainReceipts, ct);
+                    }
+                    catch (ConfiguredFixtureDrain.OwnershipRefused) { drainOwnershipRefused = true; throw; }
+                }, token, lifetime, focusedUpdate));
             await WithHost(async () =>
             {
                 var listener = activeHost!.Urls.Single();
@@ -393,6 +405,7 @@ internal static class ConfiguredDeploymentCases
                     complete.RootElement.GetProperty("data"u8).GetProperty("members"u8).EnumerateArray().All(x => x.GetProperty("currentReady"u8).GetBoolean() && x.GetProperty("currentApplied"u8).GetBoolean() &&
                         x.GetProperty("retirementId"u8).GetString() is not null) && deploymentWrites == 2,
                     "B03-native-batch-complete-fresh-exact-generations-zero-extra-writes");
+                if (focusedUpdate) return;
                 using var replayBatch = JsonDocument.Parse(await ConfiguredNativeCli.Run(lifetime, directory, binary, localOperator.AbsoluteUri, batchArguments, expectedExit: 1, credential: issuedCredential));
                 Check(!replayBatch.RootElement.GetProperty("data"u8).GetProperty("currentReady"u8).GetBoolean() &&
                     replayBatch.RootElement.GetProperty("data"u8).GetProperty("members"u8).EnumerateArray().All(x => x.GetProperty("replayed"u8).GetBoolean() &&
@@ -400,6 +413,7 @@ internal static class ConfiguredDeploymentCases
                         !x.GetProperty("currentReady"u8).GetBoolean() && !x.GetProperty("currentApplied"u8).GetBoolean()), "B04-native-batch-replay-history-is-not-fresh-ready");
             });
             lifetime.Mark(ConfiguredLifecycle.Handoff.InitialBatch);
+            if (focusedUpdate) { await RunUpdate(); return; }
             requests.Clear(); var beforeRestart = reviews;
             await WithHost(async () =>
             {
@@ -508,18 +522,7 @@ internal static class ConfiguredDeploymentCases
                 confirmedDrain.Add(await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime));
             });
             lifetime.Mark(ConfiguredLifecycle.Handoff.Corrective);
-            await WithHost(() => ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
-                identity, deployment, configurationPreparation, requests, async ct =>
-                {
-                    drainOwnershipRefused = true;
-                    try
-                    {
-                        drainReceipts = await ConfiguredDrainInventory.ReadAsync(contexts, confirmedDrain, ct);
-                        drainOwnershipRefused = false;
-                        await ConfiguredFixtureDrain.RunAsync(admin, ownedNamespace, drainReceipts, ct);
-                    }
-                    catch (ConfiguredFixtureDrain.OwnershipRefused) { drainOwnershipRefused = true; throw; }
-                }, token, lifetime));
+            await RunUpdate();
         }
         catch (Exception error) { lifetime.Functional.Fail(); primary = error; throw; }
         finally

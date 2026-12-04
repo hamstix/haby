@@ -40,7 +40,7 @@ if (args is ["--configured-setup-controls"])
     return 0;
 }
 
-if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] is not ("--probe-stock-tls" or "--deployment-kernel" or "--durable-actions" or "--configured-deployment" or "--staged-acquisition" or "--mixed-adoption-direct" or "--mixed-adoption-previous")))
+if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] is not ("--probe-stock-tls" or "--deployment-kernel" or "--durable-actions" or "--configured-deployment" or "--configured-update-diagnostic" or "--staged-acquisition" or "--mixed-adoption-direct" or "--mixed-adoption-previous")))
 {
     Console.Error.WriteLine("Usage: qualification <explicit-https-endpoint> <private-credential-directory>");
     return 2;
@@ -68,7 +68,7 @@ try
         lifetime.Complete();
         return 0;
     }
-    if (args.Length == 3 && args[2] == "--configured-deployment")
+    if (args.Length == 3 && args[2] is "--configured-deployment" or "--configured-update-diagnostic")
     {
         Console.WriteLine("Q243 configured entry start");
         using var canceled = new CancellationTokenSource();
@@ -78,7 +78,8 @@ try
         {
             using var lifetime = new ConfiguredLifecycle(canceled.Token);
             using var bootstrap = ClientFactory.Create(endpoint, directory);
-            await ConfiguredDeploymentCases.Run(bootstrap, endpoint, directory, lifetime);
+            await ConfiguredDeploymentCases.Run(bootstrap, endpoint, directory, lifetime,
+                focusedUpdate: args[2] == "--configured-update-diagnostic");
             lifetime.Complete();
         }
         finally { Console.CancelKeyPress -= cancel; }

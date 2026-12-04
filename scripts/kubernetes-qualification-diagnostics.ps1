@@ -491,6 +491,9 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 if($Mode -cne 'configured' -or $parts.Count -lt 4){return $invalid}
                 $phase=$parts[3];$shape=$false
                 if($phase -cin @('WaitStart','RecipientWaitExpired','DrainStart','DrainComplete','DrainOwnershipRefused','DrainExhausted','HeldReadStart','HeldReadReturned','MembersOverflow')){$shape=$parts.Count -eq 4}
+                elseif($phase -ceq 'FinalWaitRemaining'){
+                    $shape=$parts.Count -eq 5 -and $parts[4] -cmatch '^(0|[1-9][0-9]{0,5})$' -and [int]$parts[4] -le 150000
+                }
                 elseif($phase -ceq 'WaitMembers'){
                     $shape=$parts.Count -eq 9 -and @($parts[4..6] | Where-Object {$_ -cnotmatch '^(0|[1-9]|1[0-6])$'}).Count -eq 0 -and $parts[7] -cin @('true','false') -and $parts[8] -ceq 'Unknown'
                     if($shape){$shape=[int]$parts[5] -le [int]$parts[4] -and [int]$parts[6] -le [int]$parts[4]}

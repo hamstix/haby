@@ -15,8 +15,11 @@ internal static class ConfiguredReportingControls
         var root = Environment.GetEnvironmentVariable("HABY_TEST_SOURCE_ROOT");
         if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root)) throw new InvalidOperationException("Explicit source root required.");
         string Source(string file) => File.ReadAllText(Path.Combine(root, "tools/Haby.Kubernetes.Qualification", file + ".cs"));
-        if (Regex.Matches(Source("ConfiguredDeploymentCases"), "await WithHost\\(").Count != 6 ||
-            Regex.Matches(Source("ConfiguredDeploymentCases"), "await Startup\\(").Count != 4 ||
+        var configured = Source("ConfiguredDeploymentCases");
+        if (Regex.Matches(configured, "await WithHost\\(").Count != 5 ||
+            Regex.Matches(configured, "Task RunUpdate\\(\\) => WithHost\\(").Count != 1 ||
+            Regex.Matches(configured, "await RunUpdate\\(\\);").Count != 2 ||
+            Regex.Matches(configured, "await Startup\\(").Count != 4 ||
             !Source("ConfiguredUpdateRetirement").Contains("MaximumRounds: 128", StringComparison.Ordinal))
             throw new InvalidOperationException("Configured caller multiplicities changed; re-inventory reporting bounds.");
         var updateCaller = Source("ConfiguredDeploymentUpdateCases");

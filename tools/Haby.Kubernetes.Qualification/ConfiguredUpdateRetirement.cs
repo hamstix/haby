@@ -53,7 +53,8 @@ internal static class ConfiguredUpdateRetirement
         Func<InternalDurableActions> actions, DurableChangeSetCommit accepted, DeploymentReceipt prior, RuntimeBootstrap target, DeploymentIntent targetIntent,
         V1Pod held, ConcurrentQueue<Guid> requests,
         Func<CancellationToken, Action<DeploymentRecipientDiagnostic>, Task<RecipientObservation>> recipients,
-        Func<RecipientObservation, bool> validateRecipients, Func<CancellationToken, Task> drain, CancellationToken token, ConfiguredLifecycle lifetime)
+        Func<RecipientObservation, bool> validateRecipients, Func<CancellationToken, Task> drain, CancellationToken token, ConfiguredLifecycle lifetime,
+        ConfiguredRetirementDiagnostics.Output? focusedDiagnostics = null)
     {
         Console.WriteLine("Q243 configured update-retirement-ready start");
         var options = new RolloutOptions(MaximumCalls: 128, MaximumRounds: 128, PollMilliseconds: 250, RequestMilliseconds: 60000);
@@ -90,8 +91,14 @@ internal static class ConfiguredUpdateRetirement
                 Console.WriteLine("Q243 configured retirement RecipientWaitExpired");
             }, completionToken);
         Console.WriteLine("Q243 configured update-retirement-complete start");
-        var complete = await ConfiguredRetirementDiagnostics.WaitAsync(() => actions().WaitUpdateAsync(accepted,
-            "configured-update-finished-recipients", "qualification", options, new(), completionToken), accepted.Generation.Value);
+        focusedDiagnostics?.BeginFocusedFinalWait(lifetime.Functional.Remaining);
+        RolloutResult complete;
+        try
+        {
+            complete = await ConfiguredRetirementDiagnostics.WaitAsync(() => actions().WaitUpdateAsync(accepted,
+                "configured-update-finished-recipients", "qualification", options, new(), completionToken), accepted.Generation.Value);
+        }
+        finally { focusedDiagnostics?.EndFocusedFinalWait(); }
         Require("U11Ready", complete.Ready);
         Require("U11Applied", complete.Applied);
         Require("U11Generation", complete.AppliedGeneration == accepted.Generation.Value);

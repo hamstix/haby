@@ -12,7 +12,7 @@ on:
       contour:
         description: One focused contour, or unchanged full workload qualification
         type: choice
-        options: [all, configured-deployment, durable-actions, deployment-kernel, previous-source]
+        options: [all, configured-deployment, durable-actions, deployment-kernel, previous-source, configured-update]
         default: all
       expected_head:
         description: Required immutable checkout SHA for focused execution
@@ -65,7 +65,7 @@ jobs:
           EXPECTED_HEAD: ${{ inputs.expected_head }}
           ACTUAL_HEAD: ${{ github.sha }}
         run: |
-          node -e "if (!['configured-deployment','durable-actions','deployment-kernel','previous-source'].includes(process.env.CONTOUR.toLowerCase()) || !/^[0-9a-f]{40}$/i.test(process.env.EXPECTED_HEAD) || process.env.EXPECTED_HEAD.toLowerCase() !== process.env.ACTUAL_HEAD.toLowerCase()) process.exit(1)"
+          node -e "if (!['configured-deployment','durable-actions','deployment-kernel','previous-source','configured-update'].includes(process.env.CONTOUR.toLowerCase()) || !/^[0-9a-f]{40}$/i.test(process.env.EXPECTED_HEAD) || process.env.EXPECTED_HEAD.toLowerCase() !== process.env.ACTUAL_HEAD.toLowerCase()) process.exit(1)"
       - name: Publish bounded test-control outcome
         if: always()
         uses: actions/upload-artifact@v4
@@ -114,8 +114,8 @@ jobs:
           retention-days: 14
 
   configured-deployment:
-    if: inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || (inputs.contour == 'configured-deployment' && inputs.expected_head == github.sha && inputs.expected_head != '')
-    name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'Focused configured-deployment' || 'configured-deployment' }}
+    if: inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || ((inputs.contour == 'configured-deployment' || inputs.contour == 'configured-update') && inputs.expected_head == github.sha && inputs.expected_head != '')
+    name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && (inputs.contour == 'configured-update' && 'Focused configured UPDATE diagnostic' || 'Focused configured-deployment') || 'configured-deployment' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -138,8 +138,14 @@ jobs:
           echo "HABY_AOT_CLI_PATH=$GITHUB_WORKSPACE/.artifacts/operator-cli/habyctl" >> "$GITHUB_ENV"
       - name: Run production-projected consumer in one disposable node
         shell: pwsh
-        run: ./scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment -EvidencePath .artifacts/configured-deployment/evidence.txt
+        env:
+          FOCUSED_CONFIGURED_UPDATE: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour == 'configured-update' && inputs.expected_head == github.sha }}
+        run: |
+          $options = @{}
+          if ($env:FOCUSED_CONFIGURED_UPDATE -ceq 'true') { $options.ConfiguredUpdateDiagnostic = $true }
+          ./scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment -EvidencePath .artifacts/configured-deployment/evidence.txt @options
       - name: Verify complete configured workload evidence
+        if: inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour != 'configured-update'
         shell: pwsh
         run: |
           $lines = @(Get-Content .artifacts/configured-deployment/evidence.txt)

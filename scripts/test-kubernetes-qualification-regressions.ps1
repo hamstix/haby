@@ -1120,6 +1120,13 @@ Write-Output 'PASS kernel K24 replacement phases and finite 601-read evidence; u
 Write-Output 'PASS fixed K14 substeps: closed results/receipt/status/count, exception failure, hostile/unknown/mode rejection and unchanged bounds (synthetic)'
 
 # Pure parser controls for both existing workload modes, never a cluster execution.
+foreach($sample in @('0','16942','150000','150001','01','-1','1 protected-sentinel')){
+    $parsed=Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`nQ243 configured retirement FinalWaitRemaining $sample") ''
+    if($sample -cin @('0','16942','150000')){
+        if($parsed.Status -cne 'valid' -or "Diagnostic workload: configured retirement FinalWaitRemaining $sample" -cnotin $parsed.Records){throw 'Focused UPDATE Wait-entry remainder was lost.'}
+    }elseif($parsed.Status -cne 'invalid' -or ($parsed.Records -join ' ') -match 'protected-sentinel'){throw 'Invalid focused UPDATE Wait-entry remainder escaped.'}
+}
+
 foreach($suffix in @('Status Invalid','RvClassifier false','Shape unknown','Cause FieldValueInvalid BootstrapValueTest',
     'Cause UnexpectedServerResponse unknown','Probe Control 200','Probe BootstrapValueTest 422')){
     $line="Q243 configured update rejection $suffix"
