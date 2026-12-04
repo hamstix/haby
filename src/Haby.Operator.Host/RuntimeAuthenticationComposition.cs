@@ -31,8 +31,18 @@ internal static class RuntimeAuthenticationComposition
         services.AddSingleton<IRuntimeIdentityStore>(p =>
         {
             var contexts = p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
-            // Private metadata validation composition only. The executor is not registered or exposed.
-            IInternalActionHandler[] handlers = [new InternalRuntimeIdentityAction(p.GetRequiredService<ISecretStore>())];
+            // The private authentication reader can reconstruct the exact identity origin and its
+            // adoption predecessors. It does not expose this executor or register workload effects.
+            var secrets = p.GetRequiredService<ISecretStore>();
+            IInternalActionHandler[] handlers =
+            [
+                new InternalRuntimeIdentityAction(secrets),
+                new InternalAdoptionTakeoverAction(secrets, "deployment"),
+                new InternalAdoptionTakeoverAction(secrets, "service"),
+                new InternalAdoptionTakeoverAction(secrets, "ingress"),
+                new InternalRuntimeIdentityAction(secrets, adoptionAccountOnly: true),
+                new InternalRuntimeIdentityAction(secrets, activateAdoptedDelivery: true)
+            ];
             var codecs = p.GetServices<IProviderConfigurationCodec>().ToArray();
             var outputs = p.GetServices<IExternalOperationOutputContract>().ToArray();
             var admission = p.GetRequiredService<DurableActionAdmission>();

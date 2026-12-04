@@ -39,7 +39,14 @@ public sealed partial class PostgreSqlPairImportTests
 
     internal sealed record StagedWorkloadCluster(string KubernetesEndpoint, string CredentialsDirectory, string DeliveryCertificate,
         string DeliveryCa, string DeliveryHost, string Namespace, string Image, Func<CancellationToken, Task> RequireNoWorkloads,
-        Func<GrpcChannel, GenerationRequest, string, CancellationToken, Task> VerifyDelivery, CancellationToken Token);
+        Func<GrpcChannel, GenerationRequest, string, CancellationToken, Task> VerifyDelivery, CancellationToken Token)
+    {
+        internal AdoptionSource? Adoption { get; init; }
+        internal string? PreviousImage { get; init; }
+        internal Func<CancellationToken, Task>? VerifyPrevious { get; init; }
+        internal Action<bool>? PendingMigrationReadiness { get; init; }
+        internal (TimeProvider Clock, Func<TimeSpan> Remaining)? SuccessorTiming { get; init; }
+    }
 
     internal Task RunStagedWorkloadAsync(StagedWorkloadCluster cluster) => RunInitialMixedAsync("staged-workload", cluster);
 
@@ -67,6 +74,7 @@ public sealed partial class PostgreSqlPairImportTests
                 await issue.RequireExitAsync(0);
             credential = (await File.ReadAllTextAsync(Path.Combine(root, "operator.token"))).TrimEnd();
             DurableCommitSummary? committed = null;
+            JsonNode? successorEnvelope = null;
             ConfigurationAccessReply? grant = null;
             Guid[] completedReceipts = [];
             int completedAttempts = 0;
@@ -78,6 +86,8 @@ public sealed partial class PostgreSqlPairImportTests
                     ["--contentRoot=" + root, "--Haby:Port=" + port, "--Haby:Tls:Enabled=false"] :
                     ["--contentRoot=" + root, "--Haby:Port=" + port, "--Haby:Tls:Enabled=true",
                         "--Haby:Tls:CertificatePath=" + cluster.DeliveryCertificate, "--Haby:ListenAddress=0.0.0.0"];
+                if (cluster?.Adoption is { } migrationMode)
+                    hostArguments = [.. hostArguments, .. MigrationHostOptions(migrationMode)];
                 var interruptImport = stagedWorkload && startup == 0 && cluster is null;
                 if (interruptImport)
                     hostArguments = [.. hostArguments, "--Sample:InterruptStagedImport=true"];
@@ -130,6 +140,14 @@ public sealed partial class PostgreSqlPairImportTests
                         await ConfigureDeferredWorkloadAsync(client, envelope, catalog, environment.Environment.RecordId, deliveryPort, cluster);
                     }
                     var authored = new EnvelopeRequest { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) };
+                    if (cluster?.Adoption == AdoptionSource.PreviousSource)
+                    {
+                        successorEnvelope = envelope.DeepClone();
+                        successorEnvelope["applicationVersion"] = "migration-successor";
+                        var workload = successorEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!;
+                        workload["image"]!["reference"] = cluster.Image;
+                        workload["configuration"] = JsonNode.Parse("""{"documents":["settings","other"]}"""u8);
+                    }
                     var next = await client.ImportAsync(authored);
                     if (stagedWorkload)
                     {
@@ -173,6 +191,22 @@ public sealed partial class PostgreSqlPairImportTests
                         Mode = AcquisitionMode.Reference,
                         Input = new() { Format = "sample.reference-input/v1", Json = "{\"Identity\":\"sample-service\"}" }
                     });
+                    if (cluster?.Adoption is { } source)
+                    {
+                        var clusterProvider = await client.GetProviderAsync(new() { Environment = "pilot", Name = "cluster", Revision = 1 }, cancellationToken: cluster.Token);
+                        Assert.Equal(ProviderStatus.Found, clusterProvider.Status);
+                        changeRequest.Acquisitions.WorkloadAdoption = new() { Source = source };
+                        var member = new AdoptionWorkloadRequest { Component = "worker", Workload = "main", Scope = cluster.Namespace,
+                            ProviderInstanceId = clusterProvider.Provider.InstanceId, ProviderConfigurationRevision = 1 };
+                        member.Objects.AddRange([
+                            new() { Role = "deployment", Action = AdoptionAction.Adopt },
+                            new() { Role = "service", Action = AdoptionAction.Adopt },
+                            new() { Role = "ingress", Action = AdoptionAction.Adopt },
+                            new() { Role = "service-account", Action = AdoptionAction.Create },
+                            new() { Role = "headless", Action = AdoptionAction.Create }
+                        ]);
+                        changeRequest.Acquisitions.WorkloadAdoption.Members.Add(member);
+                    }
                     await OperatorHostIntegrationTests.AuthDenied(async () => await new ManifestOperator.ManifestOperatorClient(channel).CreateChangeSetAsync(changeRequest));
                     if (scenario is "incomplete-pair" or "missing-capability")
                     {
@@ -540,26 +574,144 @@ public sealed partial class PostgreSqlPairImportTests
                     else
                     {
                         await cluster.RequireNoWorkloads(cluster.Token);
-                        var submitted = await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token);
-                        Assert.Equal("submitted", submitted.Outcome);
+                        if (cluster.Adoption is not null)
+                        {
+                            Assert.Equal("adoption-manager-handoff-required", (await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token)).Reason);
+                            await cluster.RequireNoWorkloads(cluster.Token);
+                            generation.AdoptionManagerHandoff = true;
+                        }
+                        var submitted = cluster.Adoption is null
+                            ? await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token)
+                            : await SubmitMigrationAsync(client, generation, "initial", cluster.Token);
+                        string? observedSubmittedId = null;
+                        if (cluster.Adoption == AdoptionSource.HabyDelivery)
+                        {
+                            if (DirectMigrationObservation.HasSubmittedHint(submitted))
+                            {
+                                observedSubmittedId = await DirectMigrationObservation.ObserveAsync(submitted, generation, completed.Progress.ResourcesReady,
+                                    async ct => await client.GetGenerationAsync(generation, cancellationToken: ct), cluster.Token);
+                                Console.WriteLine(observedSubmittedId is null
+                                    ? "Q331 migration submitted observation refused"
+                                    : "Q331 migration submitted observation confirmed");
+                            }
+                            else
+                            {
+                                submitted = await DirectMigrationContinuation.RunAsync(submitted, generation, completed.Progress.ResourcesReady,
+                                    async ct => await client.GetGenerationAsync(generation, cancellationToken: ct),
+                                    ct => SubmitMigrationAsync(client, generation, "continuation", ct), cluster.Token);
+                            }
+                        }
+                        if (observedSubmittedId is null) Assert.Equal("submitted", submitted.Outcome);
                         Assert.Equal(completed.Progress.ResourcesReady.CheckpointId, submitted.Progress.ResourcesReadyId);
                         Assert.False(submitted.Progress.HasAppliedGeneration);
-                        var ready = await client.WaitGenerationAsync(new()
+                        var initialWait = new GenerationWaitRequest
                         {
                             DeploymentId = generation.DeploymentId, Generation = generation.Generation,
-                            RequestId = Guid.NewGuid().ToString("N")
-                        }, cancellationToken: cluster.Token);
+                            RequestId = Guid.NewGuid().ToString("N"),
+                            Settings = MigrationWaitSettings(cluster.Adoption, successor: false)
+                        };
+                        var ready = cluster.Adoption is null
+                            ? await client.WaitGenerationAsync(initialWait, cancellationToken: cluster.Token)
+                            : await WaitMigrationAsync(client, initialWait, "initial", observedSubmittedId ?? submitted.Progress.SubmittedId, cluster.Token);
+                        NotePendingMigration(cluster, ready, observedSubmittedId ?? submitted.Progress.SubmittedId, successor: false);
+                        if (cluster.Adoption is not null)
+                            Assert.True(HasExactMigrationCompletion(ready, observedSubmittedId ?? submitted.Progress.SubmittedId, generation.Generation));
                         Assert.True(ready.CurrentReady);
                         Assert.True(ready.RetirementCompleted);
                         Assert.True(ready.CurrentApplied);
                         Assert.Equal(generation.Generation, ready.AppliedGeneration);
+                        if (successorEnvelope is not null)
+                        {
+                            await cluster.VerifyPrevious!(cluster.Token);
+                            await using (var baseline = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
+                            {
+                                Assert.Empty(await baseline.RuntimeIdentityBindings.AsNoTracking().ToArrayAsync(cluster.Token));
+                                Assert.Empty(await baseline.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync(cluster.Token));
+                                Assert.Empty(await baseline.WorkloadConfigurationRecipients.AsNoTracking().ToArrayAsync(cluster.Token));
+                            }
+                            Console.WriteLine("Q331 migration boundary previous-proven");
+                            var receipt = new MigrationSuccessorEvidence();
+                            WorkloadSubmissionReply successorSubmit;
+                            try
+                            {
+                                receipt.Begin(MigrationSuccessorStage.Import);
+                                var next = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(successorEnvelope.ToJsonString()) }, cancellationToken: cluster.Token);
+                                receipt.Reply(next.OutcomeCase);
+                                Assert.Equal(ImportReply.OutcomeOneofCase.Created, next.OutcomeCase);
+                                receipt.Begin(MigrationSuccessorStage.ChangeSet);
+                                var change = await client.CreateChangeSetAsync(new()
+                                {
+                                    EnvironmentId = "pilot",
+                                    Reference = next.Created.Revision.Reference,
+                                    Precondition = PlanningPrecondition.ExpectedGeneration,
+                                    ExpectedGeneration = generation.Generation
+                                }, cancellationToken: cluster.Token);
+                                receipt.Reply(change.Status);
+                                Assert.Equal(PlanningStatus.Created, change.Status);
+                                receipt.Begin(MigrationSuccessorStage.Plan);
+                                var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId }, cancellationToken: cluster.Token);
+                                receipt.Reply(plan.Status);
+                                Assert.Equal(PlanningStatus.Planned, plan.Status);
+                                receipt.Begin(MigrationSuccessorStage.Check);
+                                var checkedPlan = await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId }, cancellationToken: cluster.Token);
+                                receipt.Reply(checkedPlan.Status);
+                                Assert.Equal(PlanningStatus.Current, checkedPlan.Status);
+                                receipt.Begin(MigrationSuccessorStage.Commit);
+                                var committedSuccessor = await client.CommitDesiredStateAsync(new()
+                                {
+                                    ChangeSetId = change.ChangeSet.ChangeSetId,
+                                    PlanId = plan.Plan.PlanId
+                                }, cancellationToken: cluster.Token);
+                                receipt.Reply(committedSuccessor.Status);
+                                Assert.Equal(CommitStatus.Committed, committedSuccessor.Status);
+                                receipt.Begin(MigrationSuccessorStage.CommitDeployment);
+                                receipt.Compare(committedSuccessor.Commit is not null,
+                                    committedSuccessor.Commit?.DeploymentId == generation.DeploymentId);
+                                Assert.Equal(generation.DeploymentId, committedSuccessor.Commit!.DeploymentId);
+                                receipt.Begin(MigrationSuccessorStage.CommitGeneration);
+                                receipt.Compare(committedSuccessor.Commit is not null,
+                                    committedSuccessor.Commit?.Generation == generation.Generation + 1);
+                                Assert.Equal(generation.Generation + 1, committedSuccessor.Commit!.Generation);
+                                generation = new() { DeploymentId = generation.DeploymentId, Generation = committedSuccessor.Commit.Generation };
+                                receipt.Begin(MigrationSuccessorStage.Submit);
+                                successorSubmit = await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.PreviousSourceSuccessorSubmit,
+                                    () => SubmitSuccessorAsync(client, generation, cluster));
+                                receipt.Reply(successorSubmit);
+                                Assert.Equal("submitted", successorSubmit.Outcome);
+                                if (MigrationSuccessorWaitAdmissionFailure(cluster.SuccessorTiming?.Remaining, cluster.Token) is { } refusal)
+                                {
+                                    receipt.RefuseWaitAdmission(refusal);
+                                    cluster.Token.ThrowIfCancellationRequested();
+                                    throw new InvalidOperationException("Successor Wait admission refused.");
+                                }
+                            }
+                            catch (Exception error)
+                            {
+                                Console.WriteLine("Q331 migration successor-failure " + receipt.Failure(error));
+                                if (child.ReadPublicationTiming() is { } timing)
+                                    Console.WriteLine("Q331 migration publication-timing " + timing);
+                                throw;
+                            }
+                            var migrated = await WaitMigrationAsync(client, new()
+                            {
+                                DeploymentId = generation.DeploymentId, Generation = generation.Generation,
+                                RequestId = "migration-successor-wait",
+                                Settings = MigrationWaitSettings(cluster.Adoption, successor: true)
+                            }, "successor", successorSubmit.Progress?.SubmittedId ?? "", cluster.Token);
+                            NotePendingMigration(cluster, migrated, successorSubmit.Progress?.SubmittedId ?? "", successor: true);
+                            Assert.True(HasExactMigrationCompletion(migrated, successorSubmit.Progress?.SubmittedId, generation.Generation));
+                        }
+                        if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-start");
                         await cluster.VerifyDelivery(channel, generation, pair.Password, cluster.Token);
+                        if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-complete");
                         await using var applied = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
                         Assert.Equal(2, await applied.ResourceObservationReceipts.CountAsync(cluster.Token));
                         Assert.Empty(await applied.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync(cluster.Token));
                         Assert.Equal(2, await applied.WorkloadConfigurationRecipients.CountAsync(cluster.Token));
+                        if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary terminal-checks-complete");
                     }
                     await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
+                    if (cluster?.Adoption is not null) Console.WriteLine("Q331 migration boundary composition-stopped");
                     continue;
                 }
                 if (scenario is "import-failure" or "reference-failure")
@@ -588,6 +740,162 @@ public sealed partial class PostgreSqlPairImportTests
         }
         finally { Directory.Delete(root, true); }
     }
+    internal static bool HasExactMigrationCompletion(GenerationReadinessReply reply, string? submittedId, long generation) =>
+        !string.IsNullOrEmpty(submittedId) && reply.SubmittedId == submittedId && reply.CurrentReady &&
+        reply.RetirementCompleted && reply.CurrentApplied && reply.HasAppliedGeneration && reply.AppliedGeneration == generation;
+
+    private const int PreviousSourceSuccessorWaitMilliseconds = 42000;
+    // Leave the existing 35s delivery allowance plus 5s for terminal verification and shutdown.
+    private const int PreviousSourceAfterWaitReserveMilliseconds = 40000;
+
+    internal static MigrationWaitAdmissionFailure? MigrationSuccessorWaitAdmissionFailure(Func<TimeSpan>? remaining, CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return MigrationWaitAdmissionFailure.CallerCancelled;
+        if (remaining is null) return MigrationWaitAdmissionFailure.MissingClock;
+        var available = remaining();
+        if (token.IsCancellationRequested) return MigrationWaitAdmissionFailure.CallerCancelled;
+        return available < TimeSpan.FromMilliseconds(PreviousSourceSuccessorWaitMilliseconds + PreviousSourceAfterWaitReserveMilliseconds)
+            ? MigrationWaitAdmissionFailure.InsufficientTime : null;
+    }
+
+    internal static string[] MigrationHostOptions(AdoptionSource source) => source switch
+    {
+        AdoptionSource.HabyDelivery => ["--Haby:WorkloadSubmission:RequestMilliseconds=75000"],
+        AdoptionSource.PreviousSource => ["--Haby:WorkloadSubmission:RequestMilliseconds=130000",
+            $"--Haby:WorkloadObservation:RequestMilliseconds={PreviousSourceSuccessorWaitMilliseconds}"],
+        _ => throw new ArgumentOutOfRangeException(nameof(source))
+    };
+
+    internal static Haby.Operator.Contracts.GenerationObservationSettings? MigrationWaitSettings(AdoptionSource? source, bool successor) =>
+        source == AdoptionSource.PreviousSource
+            ? new() { RequestMilliseconds = successor ? PreviousSourceSuccessorWaitMilliseconds : 30000 }
+            : null;
+
+    private static void NotePendingMigration(StagedWorkloadCluster cluster, GenerationReadinessReply reply, string submittedId, bool successor)
+    {
+        if (cluster.Adoption is not null && submittedId.Length > 0 && reply.SubmittedId == submittedId && !reply.CurrentReady &&
+            reply.Members is [{ Outcome: "Pending", Code: "rollout-pending" }])
+            cluster.PendingMigrationReadiness?.Invoke(successor);
+    }
+
+    private static async Task<GenerationReadinessReply> WaitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
+        GenerationWaitRequest request, string step, string expectedSubmittedId, CancellationToken token)
+    {
+        Console.WriteLine($"Q331 migration wait {step} entry");
+        GenerationReadinessReply reply;
+        try
+        {
+            reply = await client.WaitGenerationAsync(request, cancellationToken: token);
+        }
+        catch (RpcException error)
+        {
+            var reason = error.StatusCode switch
+            {
+                StatusCode.Cancelled => "rpc-cancelled",
+                StatusCode.DeadlineExceeded => "rpc-deadline",
+                _ => "rpc-failed"
+            };
+            Console.WriteLine($"Q331 migration wait {step} no-reply {reason}");
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine($"Q331 migration wait {step} no-reply caller-cancelled");
+            throw;
+        }
+
+        Console.WriteLine($"Q331 migration wait {step} {MigrationWaitEvidence(reply, expectedSubmittedId)}");
+        return reply;
+    }
+
+    internal static string MigrationWaitEvidence(GenerationReadinessReply reply, string expectedSubmittedId)
+    {
+        var outcome = reply.Outcome is "observed" or "invalidRequest" or "notFound" or "unsupportedShape" or "unknown" or
+            "conflict" or "refused" or "canceled" or "deadline" or "unavailable" ? reply.Outcome : "other";
+        var stop = reply.Stop switch
+        {
+            "Complete" or "CallLimit" or "RequestDeadline" or "Canceled" or "Interrupted" => reply.Stop,
+            "" => "none",
+            _ => "other"
+        };
+        var checkpoint = expectedSubmittedId.Length == 0 || !reply.HasSubmittedId ? "missing" :
+            expectedSubmittedId == reply.SubmittedId ? "match" : "different";
+        var memberStatus = reply.Members.Count == 0 ? "none" : "multiple";
+        var memberCode = "none";
+        if (reply.Members is [var member])
+        {
+            memberStatus = member.Outcome is "Ready" or "Pending" or "Conflict" or "Unavailable" or "Refused" or
+                "NotSubmitted" or "NotObserved" ? member.Outcome : "other";
+            memberCode = member.Code is "ready" or "rollout-pending" or "status-invalid" or "progress-deadline" or
+                "owned-state-conflict" or "input-invalid" or "object-absent" or "api-access-denied" or "api-rejected" or
+                "observation-unavailable" ? member.Code : "other";
+        }
+        return $"return {outcome} {stop} {(reply.CurrentReady ? 1 : 0)} {(reply.RetirementCompleted ? 1 : 0)} {(reply.CurrentApplied ? 1 : 0)} {checkpoint} {memberStatus} {memberCode}";
+    }
+
+    private static async Task<WorkloadSubmissionReply> SubmitSuccessorAsync(ManifestOperator.ManifestOperatorClient client,
+        GenerationRequest generation, StagedWorkloadCluster cluster)
+    {
+        if (cluster.SuccessorTiming is not { } timing)
+            return await SubmitMigrationAsync(client, generation, "successor", cluster.Token);
+
+        var sample = new MigrationSuccessorSubmissionSample(timing.Clock, timing.Remaining);
+        WorkloadSubmissionReply? reply = null;
+        try
+        {
+            reply = await SubmitMigrationAsync(client, generation, "successor", cluster.Token);
+            return reply;
+        }
+        finally
+        {
+            if (sample.Finish(generation, reply) is { } evidence)
+                Console.WriteLine("Q331 migration successor-sample " + evidence);
+        }
+    }
+
+    private static async Task<WorkloadSubmissionReply> SubmitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
+        GenerationRequest generation, string step, CancellationToken token)
+    {
+        WorkloadSubmissionReply reply;
+        try
+        {
+            reply = await client.SubmitGenerationAsync(generation, cancellationToken: token);
+        }
+        catch (RpcException error)
+        {
+            var reason = error.StatusCode switch
+            {
+                StatusCode.Cancelled => "rpc-cancelled",
+                StatusCode.DeadlineExceeded => "rpc-deadline",
+                _ => "rpc-failed"
+            };
+            Console.WriteLine($"Q331 migration submit {step} no-reply none {reason}");
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine($"Q331 migration submit {step} no-reply none caller-cancelled");
+            throw;
+        }
+        var outcome = reply.Outcome is "submitted" or "stopped" or "cancelled" or "unavailable" or "unsupportedShape" or "notFound" ? reply.Outcome : "other";
+        var stage = reply.Stage switch
+        {
+            "Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment" => reply.Stage,
+            "" => "none",
+            _ => "other"
+        };
+        var closedReason = reply.Reason switch
+        {
+            "cancelled" or "input-unavailable" or "storage-unavailable" or "resources-not-ready" or "submission-proof-unavailable" or
+                "configuration-incomplete" or "adoption-baseline-refused" or "adoption-proof-unavailable" or "adoption-api-unavailable" or
+                "resource-reuse-conflict" or "resource-reuse-connectivity" or "resource-reuse-unavailable" => reply.Reason,
+            "" => "none",
+            _ => "other"
+        };
+        Console.WriteLine($"Q331 migration submit {step} {outcome} {stage} {closedReason}");
+        return reply;
+    }
+
     private static async Task ConfigureDeferredWorkloadAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope,
         string catalog, string environment, int deliveryPort, StagedWorkloadCluster? cluster)
     {
@@ -637,6 +945,12 @@ public sealed partial class PostgreSqlPairImportTests
                 ["client"] = new JsonObject { ["totalTimeoutSeconds"] = 30 }
             };
             DurableDeploymentPlanningTests.ApplyPortsAndProbes(placement["spec"]!);
+            if (cluster.Adoption is not null)
+            {
+                placement["spec"]!["service"] = JsonNode.Parse("""{"enabled":true}"""u8);
+                placement["spec"]!["headlessService"] = JsonNode.Parse("""{"enabled":true}"""u8);
+                placement["spec"]!["ingress"] = JsonNode.Parse("""{"enabled":true,"domain":"example.test","className":"fixture"}"""u8);
+            }
         }
         Assert.Equal(PlacementStatus.Created, (await client.ImportPlacementAsync(new()
         {
@@ -655,11 +969,118 @@ public sealed partial class PostgreSqlPairImportTests
             var worker = envelope["manifest"]!["spec"]!["components"]!["worker"]!;
             worker["documents"]!["other"] = JsonNode.Parse("""{"fileName":"other.json","format":"json","template":{}}"""u8);
             var properties = worker["workloads"]!["main"]!["properties"]!;
-            properties["image"]!["reference"] = cluster.Image;
+            properties["image"]!["reference"] = cluster.PreviousImage ?? cluster.Image;
+            if (cluster.Adoption is not null)
+            {
+                properties["nameOverride"] = "migration-consumer";
+                properties["routes"] = JsonNode.Parse("""[{"hostLabel":"migration","path":"/","pathType":"Prefix","port":"web"}]"""u8);
+            }
             properties["containerName"] = "configured-consumer";
-            properties["configuration"] = JsonNode.Parse("""{"documents":["settings","other"]}"""u8);
+            if (cluster.Adoption != AdoptionSource.PreviousSource)
+                properties["configuration"] = JsonNode.Parse("""{"documents":["settings","other"]}"""u8);
             properties["overrides"] = JsonNode.Parse("""{"minReadySeconds":1,"resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1","memory":"512Mi"}}}"""u8);
         }
     }
 
+}
+
+
+internal enum MigrationSuccessorStage { Import, ChangeSet, Plan, Check, Commit, CommitDeployment, CommitGeneration, Submit, WaitAdmission }
+internal enum MigrationWaitAdmissionFailure { MissingClock, InsufficientTime, CallerCancelled }
+
+internal sealed class MigrationSuccessorEvidence
+{
+    private MigrationSuccessorStage stage;
+    private string? evidence;
+
+    internal void Begin(MigrationSuccessorStage value)
+    {
+        stage = value;
+        evidence = null;
+    }
+
+    internal void Reply(ImportReply.OutcomeOneofCase status) => Response(status);
+    internal void Reply(PlanningStatus status) => Response(status);
+    internal void Reply(CommitStatus status) => Response(status);
+
+    internal void Reply(WorkloadSubmissionReply reply) => evidence = "response " + (reply.Outcome switch
+    {
+        "submitted" => "Submitted",
+        "stopped" => "Stopped",
+        "cancelled" => "Cancelled",
+        "unavailable" => "Unavailable",
+        "unsupportedShape" => "UnsupportedShape",
+        "notFound" => "NotFound",
+        _ => "Other"
+    });
+
+    internal void Compare(bool present, bool equal) => evidence = "boundary " + (present ? equal ? "Match" : "Different" : "Missing");
+
+    internal void RefuseWaitAdmission(MigrationWaitAdmissionFailure refusal)
+    {
+        stage = MigrationSuccessorStage.WaitAdmission;
+        evidence = refusal switch
+        {
+            MigrationWaitAdmissionFailure.MissingClock => "boundary MissingClock",
+            MigrationWaitAdmissionFailure.CallerCancelled => "boundary CallerCancelled",
+            _ => "boundary InsufficientTime"
+        };
+    }
+
+    private void Response<T>(T status) where T : struct, Enum =>
+        evidence = "response " + (Enum.IsDefined(status) ? status.ToString() : "Other");
+
+    internal string Failure(Exception error) => stage + " " + (evidence ?? (error switch
+    {
+        RpcException { StatusCode: StatusCode.Cancelled } => "no-reply rpc-cancelled",
+        RpcException { StatusCode: StatusCode.DeadlineExceeded } => "no-reply rpc-deadline",
+        RpcException => "no-reply rpc-failed",
+        OperationCanceledException => "no-reply caller-cancelled",
+        _ => "exception Unexpected"
+    }));
+}
+
+internal sealed class MigrationSuccessorSubmissionSample(TimeProvider clock, Func<TimeSpan> remaining)
+{
+    private readonly long started = clock.GetTimestamp();
+    private readonly TimeSpan enteredWith = remaining();
+
+    internal string? Finish(GenerationRequest expected, WorkloadSubmissionReply? reply)
+    {
+        if (reply is not null && reply is not { Outcome: "cancelled", Stage: "Deployment", Reason: "cancelled" })
+            return null;
+
+        var elapsed = Milliseconds(clock.GetElapsedTime(started));
+        var entry = Milliseconds(enteredWith);
+        var exit = Milliseconds(remaining());
+        var evidence = reply is null ? "no-reply unknown unknown unknown" : Describe(expected, reply);
+        return FormattableString.Invariant($"{elapsed} {entry} {exit} {evidence}");
+    }
+
+    private static int Milliseconds(TimeSpan elapsed) => (int)Math.Clamp(elapsed.TotalMilliseconds, 0, 340000);
+
+    private static string Describe(GenerationRequest expected, WorkloadSubmissionReply reply)
+    {
+        var inspection = reply.RequiresInspection ? "inspection" : "no-inspection";
+        if (reply.Progress is not { } progress)
+            return $"absent unknown unknown {inspection}";
+        if (expected.DeploymentId.Length == 0 || expected.Generation <= 0 ||
+            progress.DeploymentId != expected.DeploymentId || progress.Generation != expected.Generation ||
+            progress.DesiredGeneration != expected.Generation || progress.Total != 1 ||
+            progress.Members is not [{ Component: "worker", Workload: "main" } member])
+            return $"unbound unknown unknown {inspection}";
+
+        var checkpoint = NonemptyId(progress.SubmittedId) ? "present" : progress.SubmittedId.Length == 0 ? "absent" : "unknown";
+        var state = member.Submission switch
+        {
+            "notAttempted" when member.OperationId.Length == 0 && progress.Completed == 0 && checkpoint == "absent" => "not-attempted",
+            "confirmed" when member.OperationId.Length > 0 && progress.Completed == 1 => "confirmed",
+            "pending" when member.OperationId.Length > 0 && progress.Completed == 0 && checkpoint == "absent" => "pending",
+            "uncertain" when member.OperationId.Length > 0 && progress.Completed == 0 && checkpoint == "absent" => "uncertain",
+            _ => "unknown"
+        };
+        return $"bound {checkpoint} {state} {inspection}";
+    }
+
+    private static bool NonemptyId(string id) => Guid.TryParseExact(id, "D", out var value) && value != Guid.Empty;
 }

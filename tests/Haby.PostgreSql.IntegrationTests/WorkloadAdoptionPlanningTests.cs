@@ -163,7 +163,7 @@ public sealed partial class DurableDeploymentPlanningTests
                     await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
                     resumedChannel = GrpcChannel.ForAddress(restarted.Urls.Single());
                     return OperatorTestCredentials.Client(resumedChannel);
-                });
+                }, fixture);
             }
             finally { resumedChannel?.Dispose(); }
             throw new AdoptionPreviewFinished();
@@ -264,7 +264,8 @@ public sealed partial class DurableDeploymentPlanningTests
         }
     }
 
-    private static async Task CheckReferencePreviewAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope, Guid provider, List<string>? effects = null, Func<Task<ManifestOperator.ManifestOperatorClient>>? restart = null)
+    private static async Task CheckReferencePreviewAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope, Guid provider, List<string>? effects = null, Func<Task<ManifestOperator.ManifestOperatorClient>>? restart = null,
+        AdoptionPreviewReader? executableFixture = null)
     {
         envelope["applicationVersion"] = effects is null ? "adoption-reference-only" : "adoption-reference-executable";
         envelope["manifest"]!["spec"]!["resources"] = JsonNode.Parse("""
@@ -347,6 +348,29 @@ public sealed partial class DurableDeploymentPlanningTests
         });
         Assert.True(ready.CurrentReady && ready.CurrentApplied && ready.RetirementCompleted,
             "Adoption completion: " + ready.Outcome + "/" + ready.CompletionReason);
+
+        var successor = envelope.DeepClone();
+        successor["applicationVersion"] = "adoption-reference-successor";
+        successor["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =
+            "registry.example/app:successor";
+        var next = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(successor.ToJsonString()) });
+        Assert.Equal(ImportReply.OutcomeOneofCase.Created, next.OutcomeCase);
+        var transition = await client.CreateChangeSetAsync(new()
+        {
+            EnvironmentId = "initial",
+            Reference = next.Created.Revision.Reference,
+            Precondition = PlanningPrecondition.ExpectedGeneration,
+            ExpectedGeneration = generation.Generation
+        });
+        Assert.Equal(PlanningStatus.Created, transition.Status);
+        var successorPlan = await client.CreatePlanAsync(new() { ChangeSetId = transition.ChangeSet.ChangeSetId });
+        Assert.Equal(PlanningStatus.Planned, successorPlan.Status);
+        var successorKey = new PlanRequest { PlanId = successorPlan.Plan.PlanId };
+        Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(successorKey)).Status);
+        Assert.NotNull(executableFixture);
+        executableFixture.RejectRetainedMember = true;
+        Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CheckPlanAsync(successorKey)).Status);
+        Assert.Equal(5, effects.Count);
     }
 
     private class AdoptionJournalEffect(string role, List<string> effects) : IInternalActionHandler
@@ -356,11 +380,17 @@ public sealed partial class DurableDeploymentPlanningTests
             "fixture.adopt-action/v1", "fixture.adopt-result/v1");
         public string AdoptionEffectRole => role;
         public bool ObservationRecovery => true;
+        public bool RequiresInstallationIdentity => role == "service-account";
         public IReadOnlyList<ManifestLocalId> PreparationDocuments(InternalActionContext context) => [];
         public string Prepare(InternalActionContext context)
         {
             Assert.Equal("fixture.adoption/v1", context.Adoption?.Format);
             if (role == "target") Assert.Equal(3, context.AdoptionReceipts?.Count);
+            if (RequiresInstallationIdentity)
+            {
+                Assert.NotEqual(Guid.Empty, context.InstallationId);
+                return context.Marker.ToString("N") + ":" + context.InstallationId.ToString("N");
+            }
             return context.Marker.ToString("N");
         }
         public bool Validate(InternalActionContext context, string payload) => Prepare(context) == payload;
@@ -381,8 +411,22 @@ public sealed partial class DurableDeploymentPlanningTests
         }
     }
 
-    private sealed class AdoptionJournalTarget(List<string> effects) : AdoptionJournalEffect("target", effects), IInternalReadinessHandler
+    private sealed class AdoptionJournalTarget(List<string> effects) : AdoptionJournalEffect("target", effects),
+        IInternalActionHandler, IInternalReadinessHandler, IInternalWorkloadUpdatePlanner
     {
+        public InternalManagedTarget ManagedTarget(InternalActionContext context) => new("haby.logical-workload/v1", 1, "{}");
+
+        public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target,
+            string targetVersion, string intent, string receipt)
+        {
+            Assert.Equal(AdoptionConfigurationSource.PreviousSource, previous.Inputs.Acquisitions.WorkloadAdoption?.Source);
+            Assert.Null(target.Acquisitions.WorkloadAdoption);
+            Assert.Equal("adoption-reference-successor", targetVersion);
+            Assert.Equal(previous.Marker.ToString("N"), intent);
+            Assert.Equal("confirmed:" + intent, receipt);
+            return new("fixture.adoption-successor/v1", "{}");
+        }
+
         public int ObservationSeconds(string intent, string receipt) => 30;
         public bool ValidateObservation(string intent, string receipt, RolloutObservation observation) => observation.Outcome == RolloutOutcome.Ready;
         public ValueTask<RolloutObservation> ReadinessAsync(InternalActionContext context, string intent, string receipt, CancellationToken token) =>
@@ -404,6 +448,16 @@ public sealed partial class DurableDeploymentPlanningTests
     {
         internal int ExpectedResources { get; set; }
         internal string Uid { get; set; } = "original";
+        internal bool RejectRetainedMember { get; set; }
+
+        public IReadOnlyList<ManifestLocalId> PreparationDocuments(InternalActionContext context)
+        {
+            if (context.ApplicationVersion == "adoption-reference-successor" &&
+                (RejectRetainedMember || context.RetainedAdoption is not { Component: "api", Workload: "main", Scope: "test" }))
+                throw new InvalidDataException("Exact retained adoption preparation unavailable.");
+            return [];
+        }
+
         public InternalActionContract Contract { get; } = new("kubernetes.workload/v1alpha1", KubernetesProviderConfigurationCodec.Kind,
             KubernetesProviderConfigurationCodec.Shape, KubernetesProviderConfigurationCodec.Implementation, InternalDeploymentAction.Create,
             "fixture.intent/v1", "fixture.result/v1");

@@ -95,6 +95,44 @@ public sealed class RuntimeIdentityTests
         Assert.Equal(payload, RuntimeIdentityCodec.Encode(RuntimeIdentityCodec.Receipt(result.Receipt!).Intent));
     }
     [Fact]
+    public async Task Adopted_account_activation_is_get_only_and_refuses_a_replacement_uid()
+    {
+        var seed = Context();
+        var original = seed with { Key = seed.Key with { Generation = Haby.Domain.DeploymentGeneration.Create(1) } };
+        var api = new Api();
+        var create = Handler(api);
+        var created = await create.ExecuteAsync(original, create.Prepare(original), default);
+        Assert.Equal(InternalActionOutcome.Confirmed, created.Outcome);
+        var saved = RuntimeIdentityCodec.Receipt(created.Receipt!);
+        Assert.Equal(1, saved.Intent.Generation);
+        var delta = DeploymentImageUpdate.Payload(new(1, "AdoptedDelivery", "legacy", "configured", saved.Uid, "", ""));
+        var successor = original with
+        {
+            Key = original.Key with { Generation = Haby.Domain.DeploymentGeneration.Create(2) },
+            Marker = Guid.NewGuid(),
+            Update = new(original, delta, "", ""),
+            RetainedIdentityReceipt = created.Receipt
+        };
+        var activation = new InternalRuntimeIdentityAction(null!, (_, _) => ValueTask.FromResult(new KernelClient(
+            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api))), activateAdoptedDelivery: true);
+        api.Writes.Clear();
+        api.Reviews.Clear();
+
+        var payload = activation.Prepare(successor);
+        var result = await activation.ExecuteAsync(successor, payload, default);
+        Assert.Equal(InternalActionOutcome.Confirmed, result.Outcome);
+        Assert.True(activation.ValidateReceipt(successor, payload, result.Receipt!, false));
+        Assert.Equal(saved.Uid, RuntimeIdentityCodec.Receipt(result.Receipt!).Uid);
+
+        api.Account!["metadata"]!["uid"] = "replacement";
+        var replaced = await activation.ObserveAsync(successor, payload, default);
+        Assert.NotEqual(InternalActionOutcome.Confirmed, replaced.Outcome);
+        Assert.Null(replaced.Receipt);
+        Assert.Empty(api.Writes);
+        Assert.Empty(api.Reviews);
+    }
+
+    [Fact]
     public void No_configuration_and_changed_trust_refuse_without_network()
     {
         var api = new Api(); var handler = Handler(api); var context = Context(); var payload = handler.Prepare(context);

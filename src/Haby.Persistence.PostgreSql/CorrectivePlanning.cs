@@ -35,6 +35,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             return new(DurableChangeSetCreateStatus.ExpectedGenerationUnsupported);
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == owner.Id && x.Generation == owner.DesiredGeneration, token);
         if (source is not { InternalEffects: true }) return new(DurableChangeSetCreateStatus.UnsupportedShape);
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        if (graph.Acquisitions.WorkloadAdoption is not null ||
+            graph.WorkloadUpdate?.Document.Members.Any(x => x.ActivateIdentityFromRole is not null) == true)
+            return new(DurableChangeSetCreateStatus.UnsupportedShape);
         DeploymentChangeSet change;
         try
         {

@@ -164,12 +164,13 @@ internal static class InitialRetirementCompletion
         var deployment = source.DeploymentId;
         var generation = source.Generation;
         var characters = await db.ActionIntents.Where(x => x.DeploymentId == deployment && x.Generation == generation).SumAsync(x => (long)x.Payload.Length, token) +
-            await db.OwnedObjects.Where(x => x.DeploymentId == deployment).SumAsync(x => (long)x.Payload.Length, token) +
+            await db.OwnedObjects.Where(x => x.DeploymentId == deployment && x.Generation <= generation).SumAsync(x => (long)x.Payload.Length, token) +
             await db.OperationOutputs.Where(x => x.DeploymentId == deployment && x.Generation == generation).SumAsync(x => (long)x.Payload.Length, token) +
             await db.ManagedWorkloads.Where(x => x.DeploymentId == deployment).SumAsync(x => (long)x.TargetPayload.Length, token) +
             await (from b in db.RuntimeIdentityBindings
                    join w in db.ManagedWorkloads on b.ManagedWorkloadId equals w.Id
-                   where w.DeploymentId == deployment
+                   join o in db.OwnedObjects on new { b.ManagedWorkloadId, b.Role } equals new { o.ManagedWorkloadId, o.Role }
+                   where w.DeploymentId == deployment && o.Generation <= generation
                    select (long)b.ValidationPayload.Length).SumAsync(token);
         if (characters > 2097152) throw new InvalidDataException("Completion prerequisite text exceeds bound.");
         // Completion proves this immutable generation. Accepted successor actions do
@@ -190,16 +191,20 @@ internal static class InitialRetirementCompletion
         var managed = await db.ManagedWorkloads.AsNoTracking().Where(x => x.EnvironmentId == source.EnvironmentRecordId && x.ApplicationId == source.ApplicationRecordId)
             .OrderBy(x => x.Id).Take(513).ToArrayAsync(token);
         if (managed.Length > 512 || managed.Any(x => x.DeploymentId != deployment)) throw new InvalidDataException("Managed inventory bound/scope mismatch.");
-        var owned = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == deployment).OrderBy(x => x.ManagedWorkloadId).ThenBy(x => x.Role).Take(1025).ToArrayAsync(token);
+        var owned = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation <= generation).OrderBy(x => x.ManagedWorkloadId).ThenBy(x => x.Role).Take(1025).ToArrayAsync(token);
         var recipients = await db.WorkloadConfigurationRecipients.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation)
             .OrderBy(x => x.Component).ThenBy(x => x.Workload).ThenBy(x => x.Document).Take(513).ToArrayAsync(token);
         var documents = await db.ConfigurationDocuments.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation)
             .OrderBy(x => x.Id).Select(x => new CompletedDocumentEvidence(x.Id, x.DeploymentId, x.Generation, x.Component, x.Document, x.Fingerprint)).Take(513).ToArrayAsync(token);
         if (owned.Length > 1024 || recipients.Length > 512 || documents.Length > 512 || owned.Any(x => (DurableOperationGraphCodec.Decode(source.GraphJson) is { WorkloadUpdate: null, Correction: null } && x.Generation != generation) || x.Payload.Length > 1048576)) throw new InvalidDataException("Preparation inventory bound exceeded.");
         var managedIds = managed.Select(x => x.Id).ToArray();
-        var bindings = await db.RuntimeIdentityBindings.AsNoTracking().Where(x => managedIds.Contains(x.ManagedWorkloadId)).OrderBy(x => x.Id)
-            .Select(x => new CompletedBindingEvidence(x.Id, x.InstallationId, x.EnvironmentId, x.ManagedWorkloadId, x.ProviderId, x.ConfigurationRevision,
-                x.Authenticator, x.Audience, x.Role, x.Contract, x.Format, x.ValidationPayload)).Take(513).ToArrayAsync(token);
+        var bindings = await (from row in db.RuntimeIdentityBindings.AsNoTracking()
+                              join origin in db.OwnedObjects.AsNoTracking() on new { row.ManagedWorkloadId, row.Role } equals new { origin.ManagedWorkloadId, origin.Role }
+                              where managedIds.Contains(row.ManagedWorkloadId) && origin.Generation <= generation
+                              orderby row.Id
+                              select new CompletedBindingEvidence(row.Id, row.InstallationId, row.EnvironmentId, row.ManagedWorkloadId, row.ProviderId,
+                                  row.ConfigurationRevision, row.Authenticator, row.Audience, row.Role, row.Contract, row.Format, row.ValidationPayload))
+            .Take(513).ToArrayAsync(token);
         if (bindings.Length > 512) throw new InvalidDataException("Binding bound exceeded.");
         var targets = CompletionTargets(source);
         var required = targets.SelectMany(x => x.Documents.Select(document => (x.Subject, Document: document))).ToHashSet();

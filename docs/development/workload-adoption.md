@@ -231,6 +231,97 @@ Review focus: full public path rather than accepted-row seeding, actual standard
 import and authority, exact pin/proof continuity, mode transitions, publication before
 startup, readiness/retirement, no bypass via legacy mode and honest runtime evidence.
 
+### Running the generated API sequence
+
+1. Use the authenticated `ManifestOperator.Import` RPC for the complete Application
+   envelope. For protected imports, stage the typed import request with
+   `StageResourceImport` in the same Environment for that exact revision. Retain the
+   request ID. Keep the existing database and login available.
+2. Call `CreateChangeSet` with expected absence, the full revision reference,
+   exact Resource acquisition members and typed Workload adoption membership.
+   Choose `HabyDelivery` or `PreviousSource` explicitly. The supported two-stage
+   successor starts with no Haby documents selected on the PreviousSource
+   Workload. Its component may already declare the documents it will select
+   at transition. A Reference uses its registered input contract.
+   Management authority, if required, is a separate
+   typed selection on the relevant import member.
+3. Call `CreatePlan`, read the expected identities and rollout preview, then call
+   `CheckPlan`. Change the Plan if meaningful baseline state has drifted before
+   authorization. Call `CommitDesiredState` with that exact ChangeSet and Plan.
+4. Call `ExecuteGeneration` for the committed deployment and generation. Verify
+   `ResourcesReady` and that the generation is awaiting Workload advance. Stop the
+   previous Workload manager and keep its configuration source serving existing
+   clients. Call `SubmitGeneration` with `adoption_manager_handoff` true for that
+   exact generation. Inspect persisted progress after an interrupted response.
+5. Call `WaitGeneration` on the same deployment and generation to obtain readiness,
+   retirement and Applied. Direct delivery prepares documents and publishes
+   authorized access before startup. In PreviousSource mode, the existing
+   configuration stays available across the planned ServiceAccount rollout and
+   the account receives no Haby configuration permission.
+6. For the PreviousSource successor, import the complete new revision with an
+   updated image and selected startup documents. Keep the exact Resource,
+   Placement, Workload and unrelated settings. Create an ordinary ChangeSet
+   with the exact current Applied generation, then Plan, Check and Commit.
+   Submit and wait for the successor. The Host confirms the existing account
+   and activates delivery for the selected documents before dispatching the
+   same-UID target. Leave the old source available until all affected clients
+   have moved and the target's retirement and Applied are confirmed.
+
+The CLI can inspect a Plan with `habyctl plan get <plan-id>` and check it with
+`habyctl plan check <plan-id>`. Use the generated API for typed acquisition
+membership and the explicit handoff. The ordinary successor uses
+`habyctl changeset create <application-record-id> <revision-number> --expected-generation <generation>`
+and the existing Plan and Commit commands. The #320 operator rehearsal and CLI
+integration remain separate.
+
+Existing Deployment rollout strategy, readiness, scheduling capacity and
+application behavior determine availability. A ServiceAccount or image
+change can roll Pods under that strategy. Operational ownership metadata
+does not require a rollout. The migration does not guarantee uninterrupted
+availability.
+
+The scoped real fixture runs on the existing configured Linux Docker contour.
+Use `scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment
+-AdoptionMigration direct` or choose `previous` for the two-stage route. Both
+modes use an isolated catalog and namespace and produce bounded evidence.
+The isolated fixture Host uses `Haby:WorkloadSubmission:RequestMilliseconds`
+at `75000` for Direct and `130000` for PreviousSource. The production Host
+default is `30000`. Direct has a 150-second functional window and a 240-second
+child cap. The PreviousSource fixture Host enables a 42-second Wait request
+limit. Its initial Wait explicitly requests 30 seconds, and its successor
+Wait requests 42 seconds on the same persisted observation attempt. The
+fixture starts that call only with at least 82 seconds remaining in its
+monotonic functional window, leaving 35 seconds for delivery and five for
+terminal verification and shutdown. Direct and the production Host default
+use the existing 30-second Wait limit.
+PreviousSource shares one 290-second functional window across
+initial adoption, successor activation and both readiness checks in the same
+namespace and catalog. Its cooperative lifetime is 340 seconds and its launcher
+cap is 345 seconds. Hosted prefix measurements and controlled local timings inform
+the PreviousSource allocation. Actual completion still depends on the hosted run.
+
+Ordinary checks and installed Merge and Final qualification require the historical
+configured, UPDATE, staged acquisition, Direct and PreviousSource proofs. Each runs
+in an independent disposable Kubernetes node with a fresh namespace and catalog.
+The PreviousSource baseline and successor share their namespace and catalog for the
+entire migration. Each member proves catalog cleanup and disposal of its owned node,
+volumes and private directory. The configured gate verifies the exact source,
+invocation, distinct member transcripts and their digests before counting the 28
+historical and 12 UPDATE cases. Kubernetes fixture teardown is handled by disposing
+the node. Business retirement still requires exact old-recipient absence and
+authorization checks before Applied.
+
+For focused hosted diagnosis, dispatch the existing Kubernetes Deployment
+kernel workflow at the candidate branch with `contour=previous-source` and
+`expected_head` set to the full commit SHA. The admission job rejects absent
+or stale identities and the diagnostic checks out that immutable event SHA.
+The job publishes PreviousSource diagnostics under a separate check and artifact.
+
+The separate [large-block workflow](../../.github/workflows/block-postgresql.yml)
+runs the full PostgreSQL regression against exact main after the declared
+`workload-adoption-328-331` block is merged under #337. The two focused
+configured runs do not replace that block qualification.
+
 ## Common validation, deliverables and independent review instructions
 
 Code agent delivers scoped draft PR, linked issue, full HEAD/tree, focused regression

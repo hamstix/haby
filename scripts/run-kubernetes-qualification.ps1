@@ -6,13 +6,23 @@ param(
     [switch]$DeploymentKernel,
     [switch]$DurableActions,
     [switch]$ConfiguredDeployment,
+    [ValidateSet('direct','previous')][string]$AdoptionMigration,
+    [switch]$ConfiguredUpdateDiagnostic,
+    [switch]$ConfiguredHistory,
+    [switch]$StagedAcquisition,
     [ValidateRange(1,120)][int]$CommandTimeoutSeconds=20,
     [ValidateRange(1,300)][int]$ReadinessTimeoutSeconds=120,
     [scriptblock]$CommandRunner
 )
 $ErrorActionPreference='Stop'
+# One continuous PreviousSource child with a 5s allowance outside its cooperative 340s lifetime.
+$previousMigrationHarnessSeconds=345
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
+if($ConfiguredUpdateDiagnostic -and (!$ConfiguredDeployment -or $AdoptionMigration)){throw 'Focused UPDATE requires the configured contour alone.'}
+if($ConfiguredHistory -and (!$ConfiguredDeployment -or $AdoptionMigration -or $ConfiguredUpdateDiagnostic -or $StagedAcquisition)){throw 'Configured history requires the configured contour alone.'}
+if($StagedAcquisition -and (!$ConfiguredDeployment -or $AdoptionMigration -or $ConfiguredUpdateDiagnostic)){throw 'Staged acquisition requires the configured contour alone.'}
+if($AdoptionMigration -and !$ConfiguredDeployment){throw 'Adoption migration requires the configured contour.'}
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-process.ps1')
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-diagnostics.ps1')
 . (Join-Path $PSScriptRoot 'runtime-consumer-image.ps1')
@@ -46,6 +56,179 @@ function RuntimeCall([string[]]$Arguments,[int]$Seconds=$CommandTimeoutSeconds) 
         throw 'Runtime command failed.'
     }
     return $result.Output
+}
+function Assert-StagedEvidence($staged) {
+    if($staged.Output -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($staged.Output) -gt 1048576){
+        throw 'Staged configured acquisition evidence unavailable or oversized.'
+    }
+    $expectedStaged=@('PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied',
+        'PASS staged owned catalog cleanup')
+    $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
+    foreach($line in $stagedLines){
+        if($line -cin $expectedStaged -or $line -cmatch '^Q243 staged budget (Overall|Functional) (Start|Complete|Failed) [0-9]+ [0-9]+ [0-9]+ (None|Overall|Phase|User)$'){
+            $record.Add($line)
+        }
+    }
+    if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
+    $record.Add('Staged harness exit code: '+$staged.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture))
+    if($staged.ExitCode -ne 0 -or @($expectedStaged | Where-Object { $expected = $_; @($stagedLines | Where-Object { $_ -ceq $expected }).Count -ne 1 }).Count){
+        throw 'Staged configured acquisition failed.'
+    }
+}
+
+function Assert-MigrationEvidence([string]$Mode,$Result) {
+    $expected=if($Mode -ceq 'direct'){'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'}else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
+    $exit=if($Result.ExitCode -is [int] -and $Result.ExitCode -ge 0 -and $Result.ExitCode -le 255){$Result.ExitCode}else{'unavailable'}
+    $record.Add("Migration ${Mode} exit: $exit")
+    if($Result.Output -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($Result.Output) -gt 1048576){
+        $record.Add("Migration ${Mode} evidence: unavailable")
+        throw 'Migration evidence unavailable or oversized.'
+    }
+    $lines=@($Result.Output -split "`r?`n")
+    $hasWaitAdmission=$Mode -ceq 'previous' -and [bool]($lines -cmatch '^Q331 migration successor-failure WaitAdmission(?: |$)')
+    $receipts=[ordered]@{
+        'catalog-cleanup'='PASS staged owned catalog cleanup'
+    }
+    $complete=$true
+    foreach($kind in $receipts.Keys){
+        $count=@($lines | Where-Object { $_ -ceq $receipts[$kind] }).Count
+        if($count -eq 1){$record.Add("PASS migration-$Mode-owned-$kind")}
+        else{
+            $complete=$false
+            $state=if($count -eq 0){'missing'}else{'repeated'}
+            $record.Add("Migration ${Mode} ${kind}: $state")
+        }
+    }
+    foreach($phase in @('Functional','Overall')){
+        $terminal=@($lines | Where-Object { $_ -cmatch ("^Q243 staged budget $phase (Complete|Failed) [0-9]{1,7} [0-9]{1,6} [0-9]{1,6} (None|Overall|Phase|User)$") })
+        if($terminal.Count -eq 1){$record.Add($terminal[0].Replace('Q243 staged budget ', "Migration $Mode budget ", [StringComparison]::Ordinal))}
+    }
+    $steps=if($Mode -ceq 'direct'){@('initial','continuation')}else{@('initial','successor')}
+    $successorSubmit=$null
+    foreach($step in $steps){
+        $prefix="Q331 migration submit $step "
+        $submissions=@($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
+        if($submissions.Count -eq 1 -and $submissions[0] -cmatch ("^$prefix(submitted|stopped|cancelled|unavailable|unsupportedShape|notFound|no-reply|other) (Inspection|Recovery|Documents|Identity|Publication|Deployment|none|other) (cancelled|input-unavailable|storage-unavailable|resources-not-ready|submission-proof-unavailable|configuration-incomplete|adoption-baseline-refused|adoption-proof-unavailable|adoption-api-unavailable|resource-reuse-conflict|resource-reuse-connectivity|resource-reuse-unavailable|rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled|none|other)$")){
+            if($step -ceq 'successor'){$successorSubmit=$submissions[0].Substring($prefix.Length) -csplit ' '}
+            $record.Add($submissions[0].Replace('Q331 migration submit ', "Migration $Mode submit ", [StringComparison]::Ordinal))
+        }else{
+            $status=if($submissions.Count -eq 0){'missing'}elseif($submissions.Count -gt 1){'repeated'}else{'invalid'}
+            $record.Add("Migration $Mode submit ${step}: $status")
+        }
+    }
+    if($Mode -ceq 'direct'){
+        $observed=@($lines | Where-Object { $_ -cin @('Q331 migration submitted observation confirmed','Q331 migration submitted observation refused') })
+        if($observed.Count -eq 1){$record.Add($observed[0].Replace('Q331 migration submitted observation ', 'Migration direct submitted observation: ', [StringComparison]::Ordinal))}
+    }
+    $waitSteps=if($Mode -ceq 'direct' -or $hasWaitAdmission){@('initial')}else{@('initial','successor')}
+    foreach($step in $waitSteps){
+        $prefix="Q331 migration wait $step "
+        $podPrefix="Q331 migration pod $step "
+        $snapshots=@($lines | Where-Object { $_.StartsWith($podPrefix, [StringComparison]::Ordinal) })
+        if($snapshots.Count -eq 1 -and $snapshots[0] -cmatch ("^$podPrefix(Unknown|Absent|Unscheduled|UnscheduledCpu|UnscheduledMemory|UnscheduledCpuMemory|Waiting|WaitingCreating|WaitingInitializing|WaitingConfiguration|WaitingStartError|WaitingCrashLoop|WaitingCrashLoopOom|WaitingCrashLoopSignal|WaitingCrashLoopExitZero|WaitingCrashLoopExitOne( Marker (PrimaryStarted|InvalidBootstrap|CredentialUnavailable|InvalidCredential|InvalidResponse|OutputLimit|IdentityRefused|AccessDenied|ConfigurationUnavailable|TransportFailure|CallerCancelled|StartupDeadlineExceeded|RefusedUnknown|RefusedArgs|RefusedEndpointPolicy|RefusedChannel|RefusedClient|RefusedFetch|RefusedPrimary))?|WaitingCrashLoopExitOther|ImagePull|RunningUnready|Ready|Exited|Terminating)$")){
+            $record.Add($snapshots[0].Replace('Q331 migration pod ', "Migration $Mode pod ", [StringComparison]::Ordinal))
+        }elseif($snapshots.Count -gt 0){$record.Add("Migration $Mode pod ${step}: invalid")}
+        $entry=$prefix+'entry'
+        $count=@($lines | Where-Object { $_ -ceq $entry }).Count
+        $results=@($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) -and $_ -cne $entry })
+        if($count -eq 1){$record.Add("Migration $Mode wait $step entry")}
+        elseif($count -gt 1){$record.Add("Migration $Mode wait ${step} entry: repeated")}
+        if($count -eq 1 -and $results.Count -eq 1 -and $results[0] -cmatch ("^$prefix(return (observed|invalidRequest|notFound|unsupportedShape|unknown|conflict|refused|canceled|deadline|unavailable|other) (Complete|CallLimit|RequestDeadline|Canceled|Interrupted|none|other) [01] [01] [01] (match|different|missing) (Ready|Pending|Conflict|Unavailable|Refused|NotSubmitted|NotObserved|none|multiple|other) (ready|rollout-pending|status-invalid|progress-deadline|owned-state-conflict|input-invalid|object-absent|api-access-denied|api-rejected|observation-unavailable|none|other)|no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled))$")){
+            $record.Add($results[0].Replace('Q331 migration wait ', "Migration $Mode wait ", [StringComparison]::Ordinal))
+        }else{
+            $status=if($results.Count -eq 0){'missing'}elseif($results.Count -gt 1){'repeated'}else{'invalid'}
+            $record.Add("Migration $Mode wait ${step}: $status")
+        }
+    }
+    if($Mode -ceq 'previous' -and $exit -cne 0){
+        $prefix='Q331 migration successor-failure '
+        $failures=@($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
+        if($failures.Count -eq 1){
+            $parts=$failures[0].Substring($prefix.Length) -csplit ' '
+            $allowed=switch -CaseSensitive ($parts[0]){
+                'Import' {@('None','Created','ExistingEquivalent','InvalidRequest','InvalidManifest','VersionContentConflict','Other')}
+                {$_ -cin @('ChangeSet','Plan','Check')} {@('Unspecified','Created','Found','Planned','Current','Closed','AlreadyClosed','InvalidRequest','EnvironmentNotFound','RevisionNotFound','RevisionNotOwnedByApplication','UnsupportedPrecondition','ChangeSetNotFound','ChangeSetStale','AliasNotResolved','ProviderRevisionUnavailable','ProviderCapabilityMismatch','UnsupportedShape','PlanNotFound','Expired','PlanStale','PlanInputUnavailable','ConfigurationRefused','ImportNotSupported','ReferenceNotSupported','Other')}
+                'Commit' {@('Unspecified','Committed','Found','InvalidRequest','ChangeSetNotFound','PlanNotFound','PlanDoesNotBelongToChangeSet','Closed','Expired','ChangeSetStale','PlanStale','PlanInputUnavailable','UnsupportedPrecondition','UnsupportedShape','CommitNotFound','GenerationNotFound','Other')}
+                'Submit' {@('Submitted','Stopped','Cancelled','Unavailable','UnsupportedShape','NotFound','Other')}
+            }
+            $boundaryStage=$parts[0] -cin @('CommitDeployment','CommitGeneration')
+            $valid=$parts.Count -eq 3 -and (($parts[1] -ceq 'response' -and $parts[2] -cin $allowed) -or
+                ($boundaryStage -and $parts[1] -ceq 'boundary' -and $parts[2] -cin @('Missing','Different')) -or
+                ($parts[0] -ceq 'WaitAdmission' -and $parts[1] -ceq 'boundary' -and $parts[2] -cin @('MissingClock','InsufficientTime','CallerCancelled')) -or
+                (($allowed -or $boundaryStage) -and $parts[1] -ceq 'exception' -and $parts[2] -ceq 'Unexpected') -or
+                ($allowed -and $parts[1] -ceq 'no-reply' -and $parts[2] -cin @('rpc-cancelled','rpc-deadline','rpc-failed','caller-cancelled')))
+            if($parts[0] -ceq 'WaitAdmission'){
+                $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
+                $refusalIndex=[Array]::IndexOf($lines,$failures[0])
+                $laterEvidence=$lines -cmatch '^Q331 migration (?:(?:wait|pod) successor(?: |$)|boundary (?:delivery-start|delivery-complete|terminal-checks-complete|composition-stopped)(?: |$))'
+                $valid=$valid -and ($successorSubmit -join ' ') -ceq 'submitted none none' -and
+                    $submitIndex -ge 0 -and $submitIndex -lt $refusalIndex -and !$laterEvidence
+            }
+            if($valid){$record.Add('Migration previous successor-failure '+($parts -join ' '))}
+            else{$record.Add('Migration previous successor-failure: invalid')}
+        }elseif($failures.Count -gt 1){$record.Add('Migration previous successor-failure: invalid')}
+
+        $samplePrefix='Q331 migration successor-sample '
+        $samples=@($lines | Where-Object { $_.StartsWith($samplePrefix, [StringComparison]::Ordinal) })
+        if($samples.Count -gt 0){
+            $samplePattern='^Q331 migration successor-sample ([0-9]{1,6}) ([0-9]{1,6}) ([0-9]{1,6}) (no-reply unknown unknown unknown|(absent|unbound) unknown unknown (inspection|no-inspection)|bound (present|absent|unknown) (not-attempted|pending|confirmed|uncertain|unknown) (inspection|no-inspection))$'
+            $validSample=$samples.Count -eq 1 -and $samples[0] -cmatch $samplePattern -and
+                [int]$Matches[1] -le 340000 -and [int]$Matches[2] -le 290000 -and [int]$Matches[3] -le [int]$Matches[2]
+            $noReplySample=$validSample -and $Matches[4] -clike 'no-reply *'
+            if($validSample -and $failures.Count -eq 1 -and (
+                ($noReplySample -and $failures[0] -cmatch "^${prefix}Submit (no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled)|exception Unexpected)$") -or
+                (!$noReplySample -and $failures[0] -ceq "${prefix}Submit response Cancelled"))){
+                $record.Add($samples[0].Replace($samplePrefix, 'Migration previous successor-sample ', [StringComparison]::Ordinal))
+            }else{$record.Add('Migration previous successor-sample: invalid')}
+        }
+    }
+    if($Mode -ceq 'previous' -and $exit -cne 0){
+        $timingPrefix='Q331 migration publication-timing '
+        $timings=@($lines | Where-Object { $_.StartsWith($timingPrefix, [StringComparison]::Ordinal) })
+        if($timings.Count -gt 0){
+            $timingPattern='^Q331 migration publication-timing (Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7} (NotEntered|Entered|Prepare|Accept|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
+            $validTiming=$timings.Count -eq 1 -and $timings[0] -cmatch $timingPattern
+            $validFailure=$false
+            if($validTiming){
+                $timingFields=$timings[0].Substring($timingPrefix.Length) -csplit ' '
+                $validTiming=@($timingFields[1..10 + 14..20] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
+                    [int]$timingFields[11] -le 65535 -and [int]$timingFields[19] -le [int]$timingFields[17] -and
+                    [int]$timingFields[20] -le [int]$timingFields[18] -and
+                    [int]$timingFields[24] -le 511 -and [int]$timingFields[25] -le 511 -and
+                    [int]$timingFields[26] -le 127 -and [int]$timingFields[27] -le 127 -and
+                    ([int]$timingFields[25] -band (-bnot [int]$timingFields[24])) -eq 0 -and
+                    ([int]$timingFields[27] -band (-bnot [int]$timingFields[26])) -eq 0 -and
+                    [int]$timingFields[28] -le 360000 -and [int]$timingFields[29] -le [int]$timingFields[28] -and
+                    (($timingFields[23] -ceq 'Cancelled') -eq ($timingFields[30] -cne 'None'))
+                $wireOutcome=switch -CaseSensitive ($timingFields[23]){
+                    'UnsupportedShape' {'unsupportedShape'}
+                    'NotFound' {'notFound'}
+                    default {$timingFields[23].ToLowerInvariant()}
+                }
+                $validFailure=$failures.Count -eq 1 -and $failures[0] -ceq "${prefix}Submit response $($timingFields[23])" -and
+                    $successorSubmit.Count -eq 3 -and $successorSubmit[0] -ceq $wireOutcome -and $successorSubmit[1] -ceq $timingFields[22]
+            }
+            if($validTiming -and $validFailure){
+                $record.Add($timings[0].Replace($timingPrefix, 'Migration previous publication-timing ', [StringComparison]::Ordinal))
+            }else{$record.Add('Migration previous publication-timing: invalid')}
+        }
+    }
+    $boundaries=@('delivery-start','delivery-complete','terminal-checks-complete','composition-stopped')
+    if($Mode -ceq 'previous'){$boundaries=@('previous-proven')+$boundaries}
+    $expectedBoundaries=@($boundaries | ForEach-Object { "Q331 migration boundary $_" })
+    $observedBoundaries=@($lines | Where-Object { $_ -cin $expectedBoundaries })
+    foreach($boundary in $boundaries){
+        if($hasWaitAdmission -and $boundary -cne 'previous-proven'){continue}
+        $count=@($observedBoundaries | Where-Object { $_ -ceq "Q331 migration boundary $boundary" }).Count
+        if($count -eq 1){$record.Add("Migration $Mode boundary $boundary")}
+        elseif($count -gt 1){$record.Add("Migration $Mode boundary ${boundary}: repeated")}
+    }
+    if($exit -cne 0){throw 'Scoped migration harness failed.'}
+    if(!$complete -or $hasWaitAdmission -or ($observedBoundaries -join ',') -cne ($expectedBoundaries -join ',') -or
+        @($lines | Where-Object { $_ -ceq $expected }).Count -ne 1){
+        throw 'Required migration proof or cleanup is missing, repeated or out of order.'
+    }
+    $record.Add($expected)
 }
 function Start-CopyOperation([ValidateSet('copy-server-ca','copy-admin-certificate','copy-admin-key','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address')][string]$Id) {
     $script:copyOperation=$Id; $script:copyNativeExit=$null
@@ -100,16 +283,20 @@ try {
     $launch=Call $Runtime $launchArguments 180
     if($launch.ExitCode -ne 0){$reason='nonzero';throw 'Launch refused.'}
     $record.Add('Stage: launch-complete'); $stage='readiness'; $record.Add('Stage: readiness-start'); $record.Add('Readiness budget seconds: '+$ReadinessTimeoutSeconds)
-    $timer=[Diagnostics.Stopwatch]::StartNew(); $ready=$false
+    $timer=[Diagnostics.Stopwatch]::StartNew(); $ready=$false; $readinessPredicate='not-started'
     while($timer.Elapsed.TotalSeconds -lt $ReadinessTimeoutSeconds){
         $remaining=[Math]::Max(1,[int][Math]::Ceiling($ReadinessTimeoutSeconds-$timer.Elapsed.TotalSeconds))
         $record.Add('Stage: readiness-probe')
+        $readinessPredicate='api-ready-command'
         $probe=Call $Runtime @('exec',$run,'/bin/kubectl','--kubeconfig','/etc/rancher/k3s/k3s.yaml','--request-timeout=3s','get','--raw=/readyz') ([Math]::Min($CommandTimeoutSeconds,$remaining))
         if($probe.ExitCode -eq 0){
             if(!$ConfiguredDeployment){$ready=$true;break}
+            $readinessPredicate='node-query'
             $nodes=Call $Runtime @('exec',$run,'/bin/kubectl','--kubeconfig','/etc/rancher/k3s/k3s.yaml','--request-timeout=3s','get','nodes','-o','json') ([Math]::Min($CommandTimeoutSeconds,$remaining))
             if($nodes.ExitCode -eq 0){
+                $readinessPredicate='node-response-decode'
                 $nodeList=$nodes.Output | ConvertFrom-Json
+                $readinessPredicate='node-ready-condition'
                 if(@($nodeList.items | Where-Object { @($_.status.conditions | Where-Object { $_.type -ceq 'Ready' -and $_.status -ceq 'True' }).Count -eq 1 }).Count -eq 1){$ready=$true;break}
             }
         }
@@ -136,9 +323,15 @@ try {
         Complete-CopyOperation
     }
     $record.Add('Stage: copy-complete'); $stage='harness'; $record.Add('Stage: harness-start')
-    [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
+    [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($StagedAcquisition){@('--staged-acquisition')}elseif($ConfiguredHistory){@('--configured-history')}elseif($ConfiguredUpdateDiagnostic){@('--configured-update-diagnostic')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
     $record.Add('Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output')
-    $harnessSeconds=if($ConfiguredDeployment){240}else{180}
+    $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($ConfiguredDeployment){240}else{180}
+    if($AdoptionMigration -or $StagedAcquisition){
+        $reason=if($StagedAcquisition){'staged-composition-build'}else{'migration-composition-build'}
+        $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
+        if($sample.ExitCode -ne 0){throw 'Migration composition sample build failed.'}
+        if($AdoptionMigration){$reason="migration-$AdoptionMigration"}
+    }
     $result=Call 'dotnet' (@('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private)+$probeArgs) $harnessSeconds
     if($result.ExitCode -isnot [int]){throw 'Harness result unavailable.'}
     $record.Add('Harness exit code: '+$result.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture))
@@ -147,46 +340,75 @@ try {
     if($elapsed -is [long] -and $elapsed -ge 0 -and $elapsed -le 3600000){
         $record.Add('Harness command elapsed milliseconds: '+$elapsed.ToString([Globalization.CultureInfo]::InvariantCulture))
     }else{$record.Add('Harness command elapsed milliseconds: unavailable')}
-    if($DeploymentKernel -or $ConfiguredDeployment){
+    if($DeploymentKernel -or ($ConfiguredDeployment -and !$AdoptionMigration -and !$StagedAcquisition)){
         $mode=if($DeploymentKernel){'kernel'}else{'configured'}
-        $workloadEvidence=Read-QualificationWorkloadEvidence $mode $result.Output $result.Error
+        $workloadEvidence=Read-QualificationWorkloadEvidence $mode $result.Output $result.Error -FocusedConfiguredUpdate:$ConfiguredUpdateDiagnostic
         foreach($line in $workloadEvidence.Records){$record.Add($line)}
         $record.Add('Diagnostic workload: '+$workloadEvidence.Status)
         if($workloadEvidence.Status -cne 'valid' -or $workloadEvidence.HasFailure){$failed=$true}
     }
-    if($result.ExitCode -ne 0){
+    if($result.ExitCode -ne 0 -and !$AdoptionMigration -and !$StagedAcquisition){
         if($ProbeStockTls -and $result.ExitCode -eq 1 -and $result.Error.Trim() -ceq
             'FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'){
             $record.Add('FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.')
         }
         $reason='nonzero';throw 'Harness failed.'
     }
-    if($DeploymentKernel -or $ConfiguredDeployment){
+    if($AdoptionMigration){
+        Assert-MigrationEvidence $AdoptionMigration $result
+    }elseif($StagedAcquisition){
+        $reason='staged-acquisition'
+        Assert-StagedEvidence $result
+    }elseif($DeploymentKernel -or $ConfiguredDeployment){
         if($workloadEvidence.Status -cne 'valid'){$reason='diagnostic-invalid';throw 'Workload evidence invalid.'}
         if($workloadEvidence.HasFailure){$reason='diagnostic-failed';throw 'Workload failure record present.'}
     }else{
         foreach($line in (($result.Output+"`n"+$result.Error) -split "`r?`n")){if($line){$record.Add($line)}}
     }
-    if($ConfiguredDeployment){
+    if($ConfiguredUpdateDiagnostic){
+        $reason='focused-update-evidence'
+        $updates=@($workloadEvidence.Records | Where-Object {$_ -cmatch '^PASS configured-U[0-9]{2}-'})
+        $ids=@($updates | ForEach-Object {$_.Substring(16,3)})
+        $expected=@(1..12 | ForEach-Object {'U{0:d2}' -f $_})
+        if(($ids -join ' ') -cne ($expected -join ' ') -or
+            @($workloadEvidence.Records | Where-Object {$_ -cmatch '^Diagnostic workload: configured retirement FinalWaitRemaining '}).Count -ne 1 -or
+            @($workloadEvidence.Records | Where-Object {$_ -ceq 'PASS configured-owned-catalog-cleanup'}).Count -ne 1){
+            throw 'Focused UPDATE proof or owned cleanup is incomplete.'
+        }
+    }
+    if($ConfiguredDeployment -and !$AdoptionMigration -and !$ConfiguredUpdateDiagnostic -and !$ConfiguredHistory -and !$StagedAcquisition){
         $reason='staged-acquisition'
         $record.Add('Stage: staged-acquisition-start')
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
         if($sample.ExitCode -ne 0){$reason='staged-composition-build';throw 'Staged composition sample build failed.'}
         $staged=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private,'--staged-acquisition') 240
-        $expectedStaged=@('PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied',
-            'PASS staged owned namespace absent','PASS staged owned catalog cleanup')
-        $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
-        foreach($line in $stagedLines){
-            if($line -cin $expectedStaged -or $line -cmatch '^Q243 staged budget (Overall|Functional|NamespaceCleanup) (Start|Complete|Failed) [0-9]+ [0-9]+ [0-9]+ (None|Overall|Phase|User)$'){
-                $record.Add($line)
+        Assert-StagedEvidence $staged
+        $record.Add('Stage: staged-acquisition-completed')
+    }
+    if($ConfiguredDeployment -and !$AdoptionMigration -and !$ConfiguredUpdateDiagnostic -and !$ConfiguredHistory -and !$StagedAcquisition){
+        $firstFailedMode=$null
+        foreach($mode in @('direct','previous')){
+            $reason="migration-$mode"
+            $record.Add("Stage: migration-$mode-start")
+            $migrationSeconds=if($mode -ceq 'previous'){$previousMigrationHarnessSeconds}else{240}
+            $migration=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--',
+                'https://127.0.0.1:16443',$private,("--mixed-adoption-"+$mode)) $migrationSeconds
+            try {
+                Assert-MigrationEvidence $mode $migration
+                $record.Add("Stage: migration-$mode-completed")
+            } catch {
+                $record.Add("Stage: migration-$mode-failed")
+                if(!$firstFailedMode){$firstFailedMode=$mode}
+                # Continue only after a normal child exit and positive catalog cleanup.
+                # A peer stop, timed-out child or missing catalog cleanup still stops the launcher.
+                if($mode -ceq 'previous' -or $migration.ExitCode -isnot [int] -or $migration.ExitCode -notin 0,1 -or
+                    "PASS migration-$mode-owned-catalog-cleanup" -cnotin $record){break}
             }
         }
-        if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
-        $record.Add('Staged harness exit code: '+$staged.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture))
-        if($staged.ExitCode -ne 0 -or @($expectedStaged | Where-Object { $_ -cnotin $stagedLines }).Count){
-            throw 'Staged configured acquisition failed.'
+        if($firstFailedMode){
+            $reason="migration-$firstFailedMode"
+            throw 'Configured migration proof incomplete.'
         }
-        $record.Add('Stage: staged-acquisition-completed')
     }
     $record.Add('Harness: PASS')
 } catch {
@@ -207,7 +429,11 @@ try {
     $diagnostic=Get-QualificationProcessDiagnostic $_.Exception
     if($diagnostic.Kind -cne 'unknown'){$record.Add('Diagnostic process: '+$diagnostic.Kind+'; elapsed-ms='+$diagnostic.ElapsedMilliseconds)}
     else{$record.Add('Diagnostic process: unknown')}
-    if($stage -eq 'readiness'){$record.Add('Readiness elapsed milliseconds: '+$timer.ElapsedMilliseconds); if($_.Exception -is [TimeoutException]){$reason=if($timer.Elapsed.TotalSeconds -ge $ReadinessTimeoutSeconds){'deadline'}else{'child-deadline'}}}
+    if($stage -eq 'readiness'){
+        $record.Add('Readiness elapsed milliseconds: '+$timer.ElapsedMilliseconds)
+        $record.Add('Readiness failure: predicate='+$readinessPredicate)
+        if($_.Exception -is [TimeoutException]){$reason=if($timer.Elapsed.TotalSeconds -ge $ReadinessTimeoutSeconds){'deadline'}else{'child-deadline'}}
+    }
     $record.Add('Failure: stage='+$stage+'; reason='+$reason+'; category='+$_.Exception.GetType().Name)
 }
 finally {

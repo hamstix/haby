@@ -22,6 +22,9 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         return await KubernetesAdoptionPlanning.ObserveAsync(access.Client, effective, source, request, token);
     }
 
+    public string? RetainedIdentitySource(DurableActionPayload delta) =>
+        DeploymentImageUpdate.ActivatesAdoptedDelivery(delta) ? InternalRuntimeIdentityAction.AdoptionAccountRole : null;
+
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt) =>
         DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt));
     public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt)
@@ -57,11 +60,17 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public bool ValidateObservation(string intent, string receipt, RolloutObservation observation) => DeploymentReadiness.Validate(intent, receipt, observation);
     public async ValueTask<RolloutObservation> ReadinessAsync(InternalActionContext context, string intent, string receipt, CancellationToken token) =>
         await Kernel(context).ReadinessAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), token,
-            verifyAdoption: adoption ? (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, context, ct) : null);
+            verifyAdoption: VerifyAdoption(context));
     public async ValueTask<RolloutObservation> ReadinessAsync(InternalActionContext context, string intent, string receipt,
         IReadinessReadAdmission admission, CancellationToken token) =>
         await Kernel(context).ReadinessAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), token, admission,
-            adoption ? (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, context, ct, admission) : null);
+            VerifyAdoption(context, admission));
+    internal Func<k8s.Kubernetes, CancellationToken, Task>? VerifyAdoption(InternalActionContext context, IReadinessReadAdmission? admission = null)
+    {
+        var original = adoption ? context : context.Update?.Original;
+        if (original?.Inputs.Acquisitions.WorkloadAdoption is null) return null;
+        return (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, original, ct, admission);
+    }
     public InternalManagedTarget ManagedTarget(InternalActionContext context) => RuntimeIdentityCodec.Target(Resolve(context));
     public string Prepare(InternalActionContext context)
     {
@@ -89,6 +98,28 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         if (update)
         {
             previous = UpdateReceipt(context);
+            if (context.Update?.Original.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource)
+            {
+                if (context.Update.Correction is not null || runtime is null)
+                    throw new InvalidDataException("Approved adoption delivery transition requires prepared runtime authority.");
+                var original = DeploymentIntents.Decode(context.Update.Intent);
+                var target = DeploymentIntents.ProjectionFor(workload) with
+                {
+                    AdoptedSelector = previous.Projection.AdoptedSelector,
+                    AdoptedAccount = previous.Projection.AdoptedAccount,
+                    Runtime = runtime
+                };
+                return DeploymentIntents.Encode(original with
+                {
+                    TargetGeneration = context.Key.Generation.Value,
+                    Operation = context.Marker,
+                    Target = target,
+                    ExpectedUid = previous.Uid,
+                    LastConfirmed = previous.Projection,
+                    TakeoverOperation = null,
+                    ActivatesAdoptedDelivery = true
+                });
+            }
         }
         else if (context.Update is not null) throw new InvalidDataException("CREATE cannot consume update authority.");
         return DeploymentIntents.Encode(DeploymentIntents.Prepare(workload, Guid.Parse(context.Key.DeploymentId.ToString()),
@@ -159,6 +190,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
             _ = InternalAdoptionTakeoverAction.Proof(context);
             if (context.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource) return [];
         }
+        else if (context.RetainedAdoption is { } inherited)
+            KubernetesAdoptionPlanning.ValidateRequest(workload, AdoptionConfigurationSource.HabyDelivery, inherited);
         else DeploymentIntents.ValidatePreparation(workload);
         var layout = context.Inputs.Configuration?.Layouts.Single(x => x.Component == workload.Input.Component)
             ?? throw new InvalidDataException("Frozen configuration unavailable.");
@@ -247,12 +280,12 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     {
         if (!Validate(context, payload)) return new(InternalActionOutcome.Refused, "intent-invalid");
         return Result(await Kernel(context).ExecuteAsync(DeploymentIntents.Decode(payload),
-            adoption ? (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, context, ct) : null, token));
+            VerifyAdoption(context), token));
     }
     public async ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token)
     {
         if (!Validate(context, payload)) return new(InternalActionOutcome.Refused, "intent-invalid");
         return Result(await Kernel(context).ObserveAsync(DeploymentIntents.Decode(payload),
-            adoption ? (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, context, ct) : null, token));
+            VerifyAdoption(context), token));
     }
 }

@@ -64,18 +64,26 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var provider = await db.ProviderConfigurationRevisions.AsNoTracking().SingleAsync(x => x.ProviderInstanceId == intent.ProviderId && x.RevisionNumber == intent.ConfigurationRevision, token);
             var oldContext = new InternalActionContext(new(ApplicationDeploymentId.Parse(owner.Id.ToString()), DeploymentGeneration.Create(source.Generation), OperationId.Create(intent.OperationId)),
                 previous, subject, previous.Providers.Entries[subject], PreparedConfiguration(intent.ProviderKind, provider), previousVersion, intent.Marker, stable.Id, InternalPlacementInput.Decode(exact.Placement!).Declaration);
+            if (previous.Acquisitions.WorkloadAdoption is { } adopted)
+                oldContext = oldContext with { Adoption = DurableOperationGraphCodec.Decode(source.GraphJson).AdoptionProof[adopted.RequireMember(subject).Ordinal] };
             oldContext = await InternalDurableActions.UpdateContextAsync(db, source, oldContext, match.Handler, token);
             if (match.Handler.ManagedTarget(oldContext) != new InternalManagedTarget(stable.TargetContract, stable.TargetFormat, stable.TargetPayload) ||
                 output.Contract != intent.OutputContract) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
-            var delta = ((IInternalWorkloadUpdatePlanner)match.Handler).CaptureUpdate(oldContext, inputs, version, intent.Payload, output.Payload);
+            var adapter = (IInternalWorkloadUpdatePlanner)match.Handler;
+            var delta = adapter.CaptureUpdate(oldContext, inputs, version, intent.Payload, output.Payload);
             members.Add(new(stable.Component, stable.Workload, stable.Id, stable.TargetContract, stable.TargetFormat,
                 stable.TargetPayload, intent.OperationId, operation.CurrentAttemptId.Value, observation?.Id, delta,
-                equivalent ? [] : selected[subject].Select(x => x.Value).Order(StringComparer.Ordinal).ToArray()));
+                equivalent ? [] : selected[subject].Select(x => x.Value).Order(StringComparer.Ordinal).ToArray())
+            { ActivateIdentityFromRole = adapter.RetainedIdentitySource(delta) });
         }
         var objects = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == owner.Id)
             .OrderBy(x => x.ManagedWorkloadId).ThenBy(x => x.Role).ToArrayAsync(token);
         var ids = managed.Select(x => x.Id).ToArray();
         var bindings = await db.RuntimeIdentityBindings.AsNoTracking().Where(x => ids.Contains(x.ManagedWorkloadId)).OrderBy(x => x.Id).ToArrayAsync(token);
+        foreach (var member in members.Where(x => x.ActivateIdentityFromRole is not null))
+            if (equivalent || member.PrepareDocuments.Length == 0 || bindings.Any(x => x.ManagedWorkloadId == member.ManagedIdentity) ||
+                !objects.Any(x => x.ManagedWorkloadId == member.ManagedIdentity && x.Role == member.ActivateIdentityFromRole && x.Generation == source.Generation))
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
         var publications = proof.Publications.OrderBy(x => x.Permission).ToArray();
         foreach (var binding in bindings)
             if (binding.Status != "Prepared") throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
