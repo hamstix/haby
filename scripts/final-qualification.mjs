@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, lstatSync, realpathSync, writeFileSync } from 'node:fs';
 import { resolve, relative, isAbsolute, join } from 'node:path';
 import { git, immutableRoute } from './ci-change-routing.mjs';
+import { configuredContourContract, verifyConfiguredContours } from './configured-contours.mjs';
 
 const sha = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value) && !/^0+$/.test(value);
 class QualificationFailure extends Error {
@@ -216,7 +217,7 @@ function cleanup(text, identity, marker, gate = 'kubernetes-provider-access', me
 
 // Read only the compact, existing per-gate reports and the candidate's existing
 // coverage plan. Never import, execute or print candidate artifacts.
-export function validateEvidence(identity, plan, artifacts, attempt, selection = null, purpose = 'release') {
+export function validateEvidence(identity, plan, artifacts, attempt, selection = null, purpose = 'release', runId = null) {
   requireThat(Array.isArray(plan.entries) && plan.entries.length > 0, 'Coverage plan is missing.', { code: 'coverage-plan-incomplete', gate: 'control', member: 'suite-gate-map.json' });
   const names = artifactNames(identity, attempt, purpose);
   const gates = { fast: 'validate', windows: 'Native AOT (win-x64)', linux: 'Native AOT (linux-x64)', postgresql: 'postgresql-integration', composition: 'postgresql-integration', provider: 'kubernetes-provider-access', configured: 'kubernetes-configured-deployment', durable: 'kubernetes-durable-actions', kernel: 'kubernetes-deployment-kernel' };
@@ -249,7 +250,20 @@ export function validateEvidence(identity, plan, artifacts, attempt, selection =
   ]) {
     const content = files(key); const members = expected(name);
     gate(content, '', identity, name, members);
-    cleanup(content.get('evidence.txt') ?? '', identity, markers, name);
+    const splitConfigured = key === 'configured' && ('configuredContourContract' in plan || content.has('contours.json'));
+    cleanup(content.get('evidence.txt') ?? '', identity, splitConfigured ? ['PASS configured-owned-catalog-cleanup'] : markers, name);
+    if (splitConfigured) {
+      requireThat(plan.configuredContourContract === configuredContourContract && content.has('contours.json'),
+        'Configured contour contract mismatch.', { code: 'configured-contour-mismatch', gate: name });
+      try {
+        const { receipt } = verifyConfiguredContours(content, plan, identity.merge, runId, attempt);
+        requireThat(receipt.contours.length === 5 && JSON.stringify(receipt) === JSON.stringify(json(content, 'contours.json')) &&
+          Buffer.compare(content.get('evidence.txt'), content.get('contours/history.txt')) === 0,
+          'Configured contour receipt mismatch.', { code: 'configured-contour-mismatch', gate: name });
+      } catch {
+        throw new QualificationFailure('Configured contour assurance failed.', { code: 'configured-contour-mismatch', gate: name, cleanup: 'not-confirmed' });
+      }
+    }
     summary.push({ gate: name, cases: members.length, status: 'complete', cleanup: 'confirmed' });
   }
   const provider = files('provider'); const members = expected('kubernetes-provider-access');
@@ -347,7 +361,7 @@ export async function reduce(github, identity, results, directory, runId, attemp
       const plan = typeof planResponse.data === 'string' ? JSON.parse(planResponse.data) : planResponse.data;
       requireThat(plan && Buffer.byteLength(JSON.stringify(plan)) <= 4 * 1024 * 1024, 'Coverage plan unavailable or exceeds bound.');
       stage = 'evidence';
-      report = validateEvidence(identity, plan, readArtifacts(directory, artifactNames(identity, attempt)), attempt);
+      report = validateEvidence(identity, plan, readArtifacts(directory, artifactNames(identity, attempt)), attempt, null, 'release', runId);
       cleanupState = 'confirmed-by-required-gates';
       scope = 'full'; runtimeExecuted = true;
     }

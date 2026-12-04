@@ -63,7 +63,7 @@ jobs:
         run: node ./scripts/test-execution-control.mjs node --test ./scripts/test-test-execution-control.mjs
 
       - name: Verify installed final control isolation and fail-closed reduction
-        run: node ./scripts/test-execution-control.mjs node --test ./scripts/test-final-qualification.mjs
+        run: node ./scripts/test-execution-control.mjs node --test ./scripts/test-final-qualification.mjs ./scripts/test-configured-contours.mjs
 
       - name: Verify exact PostgreSQL union accounting without runtime
         shell: pwsh
