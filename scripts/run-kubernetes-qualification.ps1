@@ -129,6 +129,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             $boundaryStage=$parts[0] -cin @('CommitDeployment','CommitGeneration')
             $valid=$parts.Count -eq 3 -and (($parts[1] -ceq 'response' -and $parts[2] -cin $allowed) -or
                 ($boundaryStage -and $parts[1] -ceq 'boundary' -and $parts[2] -cin @('Missing','Different')) -or
+                ($parts[0] -ceq 'WaitAdmission' -and $parts[1] -ceq 'boundary' -and $parts[2] -cin @('MissingClock','InsufficientTime','CallerCancelled')) -or
                 (($allowed -or $boundaryStage) -and $parts[1] -ceq 'exception' -and $parts[2] -ceq 'Unexpected') -or
                 ($allowed -and $parts[1] -ceq 'no-reply' -and $parts[2] -cin @('rpc-cancelled','rpc-deadline','rpc-failed','caller-cancelled')))
             if($valid){$record.Add('Migration previous successor-failure '+($parts -join ' '))}

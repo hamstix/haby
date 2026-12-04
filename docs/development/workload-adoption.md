@@ -289,8 +289,11 @@ at `75000` for Direct and `130000` for PreviousSource. The production Host
 default is `30000`. Direct has a 150-second functional window and a 240-second
 child cap. The PreviousSource fixture Host enables a 42-second Wait request
 limit. Its initial Wait explicitly requests 30 seconds, and its successor
-Wait requests 42 seconds on the same persisted observation attempt. Direct and
-the production Host default use the existing 30-second Wait limit.
+Wait requests 42 seconds on the same persisted observation attempt. The
+fixture starts that call only with at least 82 seconds remaining in its
+monotonic functional window, leaving 35 seconds for delivery and five for
+terminal verification and shutdown. Direct and the production Host default
+use the existing 30-second Wait limit.
 PreviousSource shares one 290-second functional window across
 initial adoption, successor activation and both readiness checks in the same
 namespace and catalog. Its cooperative lifetime is 340 seconds and its launcher

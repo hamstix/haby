@@ -270,7 +270,30 @@ internal static class DirectMigrationObservationControls
             Require(linked.IsCancellationRequested && request.IsCancellationRequested == previous &&
                 lifetime.Functional.Token.IsCancellationRequested != previous, "existing request deadline ordering");
         }
-        Console.WriteLine("PASS configured PreviousSource lifecycle and unchanged direct limits");
+        var admissionClock = new MigrationPodSnapshotControls.ManualClock();
+        using var admissionLifetime = new ConfiguredLifecycle(clock: admissionClock, report: _ => { }, previousSource: true);
+        TimeSpan Remaining() => admissionLifetime.Functional.Remaining;
+        admissionClock.Advance(TimeSpan.FromMilliseconds(207999));
+        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
+            "successor Wait above reserve threshold");
+        admissionClock.Advance(TimeSpan.FromMilliseconds(1));
+        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
+            "successor Wait exactly at reserve threshold");
+        admissionClock.Advance(TimeSpan.FromMilliseconds(1));
+        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) ==
+            MigrationWaitAdmissionFailure.InsufficientTime, "successor Wait below reserve threshold");
+        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(null, default) ==
+            MigrationWaitAdmissionFailure.MissingClock, "successor Wait missing budget");
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(
+            () => throw new InvalidOperationException("Cancelled admission sampled the clock."), cancelled.Token) ==
+            MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller already cancelled");
+        using var cancelsDuringSample = new CancellationTokenSource();
+        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(() =>
+            { cancelsDuringSample.Cancel(); return TimeSpan.FromSeconds(82); }, cancelsDuringSample.Token) ==
+            MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller cancelled during budget sample");
+        Console.WriteLine("PASS configured PreviousSource lifecycle, successor Wait reserve and unchanged direct limits");
 
         static void Require(bool condition, string fact)
         {
@@ -380,7 +403,13 @@ internal static class DirectMigrationObservationControls
         Require("Submit exception Unexpected", assertion);
         receipt.Reply(new WorkloadSubmissionReply { Outcome = privateText });
         Require("Submit response Other", assertion);
-        Console.WriteLine("PASS configured migration successor failure controls: 12 deterministic cases");
+        receipt.RefuseWaitAdmission(MigrationWaitAdmissionFailure.MissingClock);
+        Require("WaitAdmission boundary MissingClock", assertion);
+        receipt.RefuseWaitAdmission(MigrationWaitAdmissionFailure.InsufficientTime);
+        Require("WaitAdmission boundary InsufficientTime", assertion);
+        receipt.RefuseWaitAdmission(MigrationWaitAdmissionFailure.CallerCancelled);
+        Require("WaitAdmission boundary CallerCancelled", assertion);
+        Console.WriteLine("PASS configured migration successor failure controls: 15 deterministic cases");
 
         void Require(string expected, Exception error)
         {

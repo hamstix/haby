@@ -678,6 +678,12 @@ public sealed partial class PostgreSqlPairImportTests
                                     () => SubmitSuccessorAsync(client, generation, cluster));
                                 receipt.Reply(successorSubmit);
                                 Assert.Equal("submitted", successorSubmit.Outcome);
+                                if (MigrationSuccessorWaitAdmissionFailure(cluster.SuccessorTiming?.Remaining, cluster.Token) is { } refusal)
+                                {
+                                    receipt.RefuseWaitAdmission(refusal);
+                                    cluster.Token.ThrowIfCancellationRequested();
+                                    throw new InvalidOperationException("Successor Wait admission refused.");
+                                }
                             }
                             catch (Exception error)
                             {
@@ -739,6 +745,18 @@ public sealed partial class PostgreSqlPairImportTests
         reply.RetirementCompleted && reply.CurrentApplied && reply.HasAppliedGeneration && reply.AppliedGeneration == generation;
 
     private const int PreviousSourceSuccessorWaitMilliseconds = 42000;
+    // Leave the existing 35s delivery allowance plus 5s for terminal verification and shutdown.
+    private const int PreviousSourceAfterWaitReserveMilliseconds = 40000;
+
+    internal static MigrationWaitAdmissionFailure? MigrationSuccessorWaitAdmissionFailure(Func<TimeSpan>? remaining, CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return MigrationWaitAdmissionFailure.CallerCancelled;
+        if (remaining is null) return MigrationWaitAdmissionFailure.MissingClock;
+        var available = remaining();
+        if (token.IsCancellationRequested) return MigrationWaitAdmissionFailure.CallerCancelled;
+        return available < TimeSpan.FromMilliseconds(PreviousSourceSuccessorWaitMilliseconds + PreviousSourceAfterWaitReserveMilliseconds)
+            ? MigrationWaitAdmissionFailure.InsufficientTime : null;
+    }
 
     internal static string[] MigrationHostOptions(AdoptionSource source) => source switch
     {
@@ -967,7 +985,8 @@ public sealed partial class PostgreSqlPairImportTests
 }
 
 
-internal enum MigrationSuccessorStage { Import, ChangeSet, Plan, Check, Commit, CommitDeployment, CommitGeneration, Submit }
+internal enum MigrationSuccessorStage { Import, ChangeSet, Plan, Check, Commit, CommitDeployment, CommitGeneration, Submit, WaitAdmission }
+internal enum MigrationWaitAdmissionFailure { MissingClock, InsufficientTime, CallerCancelled }
 
 internal sealed class MigrationSuccessorEvidence
 {
@@ -996,6 +1015,17 @@ internal sealed class MigrationSuccessorEvidence
     });
 
     internal void Compare(bool present, bool equal) => evidence = "boundary " + (present ? equal ? "Match" : "Different" : "Missing");
+
+    internal void RefuseWaitAdmission(MigrationWaitAdmissionFailure refusal)
+    {
+        stage = MigrationSuccessorStage.WaitAdmission;
+        evidence = refusal switch
+        {
+            MigrationWaitAdmissionFailure.MissingClock => "boundary MissingClock",
+            MigrationWaitAdmissionFailure.CallerCancelled => "boundary CallerCancelled",
+            _ => "boundary InsufficientTime"
+        };
+    }
 
     private void Response<T>(T status) where T : struct, Enum =>
         evidence = "response " + (Enum.IsDefined(status) ? status.ToString() : "Other");
