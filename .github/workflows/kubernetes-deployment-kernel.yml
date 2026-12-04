@@ -12,7 +12,7 @@ on:
       contour:
         description: One focused contour, or unchanged full workload qualification
         type: choice
-        options: [all, configured-deployment, durable-actions, deployment-kernel, previous-source, configured-update]
+        options: [all, configured-deployment, durable-actions, deployment-kernel]
         default: all
       expected_head:
         description: Required immutable checkout SHA for focused execution
@@ -65,7 +65,7 @@ jobs:
           EXPECTED_HEAD: ${{ inputs.expected_head }}
           ACTUAL_HEAD: ${{ github.sha }}
         run: |
-          node -e "if (!['configured-deployment','durable-actions','deployment-kernel','previous-source','configured-update'].includes(process.env.CONTOUR.toLowerCase()) || !/^[0-9a-f]{40}$/i.test(process.env.EXPECTED_HEAD) || process.env.EXPECTED_HEAD.toLowerCase() !== process.env.ACTUAL_HEAD.toLowerCase()) process.exit(1)"
+          node -e "if (!['configured-deployment','durable-actions','deployment-kernel'].includes(process.env.CONTOUR.toLowerCase()) || !/^[0-9a-f]{40}$/i.test(process.env.EXPECTED_HEAD) || process.env.EXPECTED_HEAD.toLowerCase() !== process.env.ACTUAL_HEAD.toLowerCase()) process.exit(1)"
       - name: Publish bounded test-control outcome
         if: always()
         uses: actions/upload-artifact@v4
@@ -75,46 +75,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  focused-previous-source:
-    if: inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour == 'previous-source' && inputs.expected_head == github.sha && inputs.expected_head != ''
-    needs: validate-focused-selection
-    name: Focused PreviousSource diagnostic
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      HABY_TEST_SOURCE_ROOT: ${{ github.workspace }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          global-json-file: global.json
-      - name: Restore existing pinned contour
-        run: dotnet restore tools/Haby.Kubernetes.Qualification --locked-mode
-      - name: Run focused PreviousSource adoption in one disposable node
-        shell: pwsh
-        run: ./scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment -AdoptionMigration previous -EvidencePath .artifacts/focused-previous-source/evidence.txt
-      - name: Upload bounded diagnostic evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: focused-only-not-final-kubernetes-adoption-previous-${{ github.sha }}-${{ github.run_attempt }}
-          path: .artifacts/focused-previous-source/evidence.txt
-          if-no-files-found: error
-          retention-days: 7
-      - name: Publish focused test-control outcome
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: focused-previous-source-test-control-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .artifacts/test-control/**/outcome.json
-          if-no-files-found: ignore
-          retention-days: 14
-
   configured-policy:
-    if: inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || ((inputs.contour == 'configured-deployment' || inputs.contour == 'configured-update') && inputs.expected_head == github.sha && inputs.expected_head != '')
+    if: inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || (inputs.contour == 'configured-deployment' && inputs.expected_head == github.sha && inputs.expected_head != '')
     runs-on: ubuntu-latest
     outputs:
       split: ${{ steps.policy.outputs.split }}
@@ -131,7 +93,7 @@ jobs:
 
   configured-members:
     needs: configured-policy
-    if: needs.configured-policy.outputs.split == 'true' && (inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour != 'configured-update')
+    if: needs.configured-policy.outputs.split == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -191,8 +153,8 @@ jobs:
 
   configured-deployment:
     needs: [configured-policy, configured-members]
-    if: always() && (inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || ((inputs.contour == 'configured-deployment' || inputs.contour == 'configured-update') && inputs.expected_head == github.sha && inputs.expected_head != ''))
-    name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && (inputs.contour == 'configured-update' && 'Focused configured UPDATE diagnostic' || 'Focused configured-deployment') || 'configured-deployment' }}
+    if: always() && (inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || (inputs.contour == 'configured-deployment' && inputs.expected_head == github.sha && inputs.expected_head != ''))
+    name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && 'Focused configured-deployment' || 'configured-deployment' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -204,11 +166,10 @@ jobs:
           POLICY_RESULT: ${{ needs.configured-policy.result }}
           CONFIGURED_SPLIT: ${{ needs.configured-policy.outputs.split }}
           MEMBER_RESULT: ${{ needs.configured-members.result }}
-          FOCUSED_CONFIGURED_UPDATE: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour == 'configured-update' }}
         run: |
           test "$POLICY_RESULT" = success
-          case "$CONFIGURED_SPLIT:$FOCUSED_CONFIGURED_UPDATE:$MEMBER_RESULT" in
-            true:false:success|true:true:skipped|false:*:skipped) ;;
+          case "$CONFIGURED_SPLIT:$MEMBER_RESULT" in
+            true:success|false:skipped) ;;
             *) exit 1 ;;
           esac
       - uses: actions/checkout@v4
@@ -232,14 +193,9 @@ jobs:
       - name: Run production-projected consumer in one disposable node
         if: needs.configured-members.result != 'success'
         shell: pwsh
-        env:
-          FOCUSED_CONFIGURED_UPDATE: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour == 'configured-update' && inputs.expected_head == github.sha }}
-        run: |
-          $options = @{}
-          if ($env:FOCUSED_CONFIGURED_UPDATE -ceq 'true') { $options.ConfiguredUpdateDiagnostic = $true }
-          ./scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment -EvidencePath .artifacts/configured-deployment/evidence.txt @options
+        run: ./scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment -EvidencePath .artifacts/configured-deployment/evidence.txt
       - name: Verify complete configured workload evidence
-        if: needs.configured-members.result != 'success' && (inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour != 'configured-update')
+        if: needs.configured-members.result != 'success'
         shell: pwsh
         run: |
           $lines = @(Get-Content .artifacts/configured-deployment/evidence.txt)

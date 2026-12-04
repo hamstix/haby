@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { peerFailure } from './test-execution-control.mjs';
 import { classify, eventRange, git, localLinks, ordinaryDocumentation, parseDiff, route } from './ci-change-routing.mjs';
 
 const sha = '1'.repeat(40);
@@ -141,9 +140,9 @@ test('workflow keeps mandatory gate, names, conditions and permissions', () => {
 
 test('manual focused contours preserve automatic and reusable full defaults', () => {
   const workloads = readFileSync(new URL('../.github/workflows/kubernetes-deployment-kernel.yml', import.meta.url), 'utf8');
-  assert.ok(workloads.includes('options: [all, configured-deployment, durable-actions, deployment-kernel, previous-source]'));
+  assert.ok(workloads.includes('options: [all, configured-deployment, durable-actions, deployment-kernel]'));
   assert.ok(workloads.includes('default: all'));
-  assert.equal((workloads.match(/focused-only-not-final-/g) ?? []).length, 4);
+  assert.equal((workloads.match(/focused-only-not-final-/g) ?? []).length, 3);
   const pg = readFileSync(new URL('../.github/workflows/infrastructure-qualification.yml', import.meta.url), 'utf8');
   assert.ok(pg.includes('focused-only-not-final-postgresql-'));
   assert.ok(pg.includes('Focused PostgreSQL (not final)'));
@@ -156,14 +155,15 @@ test('manual focused contours preserve automatic and reusable full defaults', ()
 // Missing context properties are empty strings, as in GitHub expressions. This
 // reads producer expressions, rather than copying routing into a test policy.
 function workflowExpression(expression, context) {
-  const tokens = expression.match(/\|\||&&|==|!=|[()]|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*/g) ?? [];
+  const tokens = expression.match(/\|\||&&|==|!=|[()]|'[^']*'|[A-Za-z_][A-Za-z0-9_.-]*/g) ?? [];
   assert.equal(tokens.join(''), expression.replace(/\s+(?=(?:[^']*'[^']*')*[^']*$)/g, ''));
   let index = 0;
   const atom = () => {
     const token = tokens[index++];
     if (token === '(') { const value = or(); assert.equal(tokens[index++], ')'); return value; }
+    if (token === 'always') { assert.equal(tokens[index++], '('); assert.equal(tokens[index++], ')'); return true; }
     if (token?.startsWith("'")) return token.slice(1, -1);
-    assert.match(token ?? '', /^(github|inputs|needs|steps)\.[A-Za-z0-9_.]+$/);
+    assert.match(token ?? '', /^(github|inputs|needs|steps|matrix)\.[A-Za-z0-9_.-]+$/);
     return token.split('.').reduce((value, key) => value?.[key], context) ?? '';
   };
   const equality = () => {
@@ -177,10 +177,11 @@ function workflowExpression(expression, context) {
   const or = () => { let value = and(); while (tokens[index] === '||') { index++; const right = and(); value = value || right; } return value; };
   const value = or(); assert.equal(index, tokens.length); return value;
 }
-function workloadRoute(event, inputs = {}) {
+function workloadRoute(event, inputs = {}, split = '') {
   const source = readFileSync(new URL('../.github/workflows/kubernetes-deployment-kernel.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n').split('\njobs:\n')[1];
   const headings = [...source.matchAll(/^  ([a-z][a-z0-9-]*):\n/gm)];
-  const context = { inputs, github: { event_name: event, sha: 'a'.repeat(40), run_attempt: '1', event: { pull_request: { head: { sha: '' } } } } };
+  const context = { inputs, github: { event_name: event, sha: 'a'.repeat(40), run_id: '42', run_attempt: '1', event: { pull_request: { head: { sha: '' } } } },
+    needs: { 'configured-policy': { outputs: { split } } }, matrix: { contour: 'update' } };
   const render = value => value.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => String(workflowExpression(expression.trim(), context)));
   return headings.map((heading, i) => {
     const block = source.slice(heading.index, headings[i + 1]?.index);
@@ -200,10 +201,9 @@ function workloadRoute(event, inputs = {}) {
   });
 }
 const workloadIds = ['configured-deployment', 'durable-actions', 'deployment-kernel'];
-const previousDiagnostic = 'focused-previous-source';
 function assertFullWorkloads(route, source) {
   assert.equal(route.find(job => job.id === 'validate-focused-selection').enabled, false);
-  assert.equal(route.find(job => job.id === previousDiagnostic).enabled, false);
+  assert.equal(route.find(job => job.id === 'configured-members').enabled, false);
   const jobs = route.filter(job => workloadIds.includes(job.id));
   assert.equal(jobs.length, 3);
   for (const job of jobs) {
@@ -216,6 +216,18 @@ test('dispatch caller with reusable candidate and absent focused inputs runs all
   // A caller's focused-looking inputs cannot override required reusable candidate.
   assertFullWorkloads(workloadRoute('workflow_dispatch', { candidate: 'b'.repeat(40), contour: 'unknown', expected_head: 'stale' }), 'b'.repeat(40));
 });
+test('configured matrix is selected only by the actual installed activation output', () => {
+  const inputs = { candidate: 'b'.repeat(40) };
+  for (const [split, enabled] of [['', false], ['false', false], ['true', true]]) {
+    const route = workloadRoute('workflow_dispatch', inputs, split);
+    const member = route.find(job => job.id === 'configured-members');
+    assert.equal(member.enabled, enabled);
+    assert.equal(member.name, 'configured-update');
+    assert.equal(member.artifact, 'configured-member-update-42-1');
+    assert.equal(route.find(job => job.id === 'configured-deployment').name, 'configured-deployment');
+  }
+});
+
 test('direct all and automatic PR preserve full identities while each focused contour is isolated', () => {
   assertFullWorkloads(workloadRoute('workflow_dispatch', { contour: 'all' }), 'a'.repeat(40));
   assertFullWorkloads(workloadRoute('pull_request'), 'a'.repeat(40));
@@ -223,50 +235,11 @@ test('direct all and automatic PR preserve full identities while each focused co
     const route = workloadRoute('workflow_dispatch', { contour, expected_head: 'a'.repeat(40) });
     assert.equal(route.find(job => job.id === 'validate-focused-selection').enabled, true);
     assert.equal(route.find(job => job.id === 'validate-focused-selection').admitted, true);
-    assert.equal(route.find(job => job.id === previousDiagnostic).enabled, false);
     const jobs = route.filter(job => workloadIds.includes(job.id) && job.enabled);
     assert.equal(jobs.length, 1); assert.equal(jobs[0].id, contour); assert.equal(jobs[0].name, `Focused ${contour}`);
     assert.equal(jobs[0].artifact, `focused-only-not-final-kubernetes-${contour}-${'a'.repeat(40)}${contour === 'durable-actions' ? '-1' : ''}`);
   }
 });
-test('PreviousSource diagnostic is an exact-head manual route without mandatory gate credit', () => {
-  const sha = 'a'.repeat(40);
-  const route = workloadRoute('workflow_dispatch', { contour: 'previous-source', expected_head: sha });
-  const admission = route.find(job => job.id === 'validate-focused-selection');
-  assert.equal(admission.enabled, true);
-  assert.equal(admission.admitted, true);
-  const diagnostic = route.find(job => job.id === previousDiagnostic);
-  assert.equal(diagnostic.enabled, true);
-  assert.equal(diagnostic.name, 'Focused PreviousSource diagnostic');
-  assert.equal(diagnostic.artifact, 'focused-only-not-final-kubernetes-adoption-previous-' + sha + '-1');
-  assert.equal(route.filter(job => workloadIds.includes(job.id) && job.enabled).length, 0);
-  assertFullWorkloads(workloadRoute('pull_request', { contour: 'previous-source', expected_head: sha }), sha);
-  assertFullWorkloads(workloadRoute('workflow_dispatch', { candidate: 'b'.repeat(40), contour: 'previous-source', expected_head: sha }), 'b'.repeat(40));
-  for (const expected_head of ['', 'bad', 'b'.repeat(40)]) {
-    const rejected = workloadRoute('workflow_dispatch', { contour: 'previous-source', expected_head });
-    assert.equal(rejected.find(job => job.id === 'validate-focused-selection').admitted, false);
-    assert.equal(rejected.find(job => job.id === previousDiagnostic).enabled, false);
-    assert.equal(rejected.filter(job => workloadIds.includes(job.id) && job.enabled).length, 0);
-  }
-
-  const repository = 'hamstix/haby';
-  const peer = { repository: { full_name: repository }, display_title: 'Haby tests ' + sha + ' merge',
-    path: '.github/workflows/kubernetes-deployment-kernel.yml', event: 'workflow_dispatch', id: 21, run_attempt: 1,
-    jobs: [{ name: diagnostic.name, status: 'completed', conclusion: 'failure', id: 22 }] };
-  assert.equal(peerFailure(repository, sha, [peer]), null);
-  peer.jobs[0].name = 'configured-deployment';
-  assert.equal(peerFailure(repository, sha, [peer]).gate, 'configured-deployment');
-
-  const source = readFileSync(new URL('../.github/workflows/kubernetes-deployment-kernel.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
-  const job = source.split('\n  ' + previousDiagnostic + ':\n')[1].split(/\n  [a-z][a-z0-9-]*:\n/)[0];
-  assert.match(job, /needs: validate-focused-selection/);
-  assert.match(job, /runs-on: ubuntu-24\.04/);
-  assert.match(job, /ref: \$\{\{ github\.sha \}\}/);
-  assert.match(job, /persist-credentials: false/);
-  assert.match(job, /-Runtime docker -ConfiguredDeployment -AdoptionMigration previous -EvidencePath /);
-  assert.doesNotMatch(job, /cases\.json|gate\.json|Assert-HabyGatePlan|postgresql|permissions:/i);
-});
-
 test('unknown stale or absent direct focused inputs launch no runtime workload', () => {
   for (const inputs of [{}, { contour: 'unknown', expected_head: 'a'.repeat(40) }, { contour: 'deployment-kernel', expected_head: 'b'.repeat(40) }, { contour: 'durable-actions' }]) {
     const route = workloadRoute('workflow_dispatch', inputs);

@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { peerFailure } from './test-execution-control.mjs';
 import { qualificationFixture } from './qualification-test-fixture.mjs';
 import { validateEvidence } from './final-qualification.mjs';
 import { configuredContourContract, verifyConfiguredContours } from './configured-contours.mjs';
@@ -95,9 +96,42 @@ test('installed Merge and Final reject mismatched split receipt digest or invoca
     assert.ok(validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId)
       .some(gate => gate.gate === 'kubernetes-configured-deployment' && gate.cases === 40));
     assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId + 1), /contour assurance failed/);
+    full.put('configured', 'contours.json', { ...receipt, attempt: attempt + 1 });
+    assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId), /contour assurance failed/);
+    full.put('configured', 'contours.json', receipt);
+    configured.delete('contours/update.txt');
+    assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId), /contour assurance failed/);
+    configured.set('contours/update.txt', members.get('contours/update.txt'));
     const changed = structuredClone(receipt);
     changed.contours[0].sha256 = 'f'.repeat(64);
     full.put('configured', 'contours.json', changed);
     assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId), /contour assurance failed/);
+  }
+});
+test('only exact configured mandatory members can stop same-candidate peers', () => {
+  const repository = 'example/project';
+  const base = { id: runId, run_attempt: attempt, path: '.github/workflows/kubernetes-deployment-kernel.yml',
+    repository: { full_name: repository }, event: 'pull_request', display_title: `Haby tests ${source} merge` };
+  for (const mode of ['history', 'update', 'staged', 'direct', 'previous']) {
+    const job = { id: 5, name: `workloads / configured-${mode}`, status: 'completed', conclusion: 'failure' };
+    const run = { ...base, jobs: [job] };
+    assert.equal(peerFailure(repository, source, [run])?.gate, `configured-${mode}`);
+    assert.equal(peerFailure(repository, 'b'.repeat(40), [run]), null);
+    assert.equal(peerFailure(repository, source, [{ ...run, jobs: [{ ...job, name: 'Focused configured UPDATE diagnostic' }] }]), null);
+  }
+});
+test('marker-free Merge and Final retain the original configured cleanup contract', () => {
+  for (const purpose of ['merge', 'release']) {
+    const full = qualificationFixture({ merge: source });
+    assert.ok(validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId)
+      .some(gate => gate.gate === 'kubernetes-configured-deployment'));
+    const original = full.artifacts.get(full.names.configured).get('evidence.txt').toString();
+    for (const line of ['Diagnostic workload: configured retirement DrainComplete',
+      'PASS configured-owned-namespace-absent', 'PASS configured-owned-catalog-cleanup',
+      'Run-owned private directory removed.', 'Run-owned container and 4 anonymous volumes absent.']) {
+      assert.ok(original.includes(line));
+      full.put('configured', 'evidence.txt', original.replace(line, ''));
+      assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId), /cleanup|lifecycle member/);
+    }
   }
 });

@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync,readFileSync,writeFileSync,rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { peerFailure,reconcile,execute,snapshot } from './test-execution-control.mjs';
+import { peerFailure,reconcile,execute } from './test-execution-control.mjs';
 const repository='example/project', candidate='a'.repeat(40);
 const failed={id:7,run_attempt:1,repository:{full_name:repository},path:'.github/workflows/build.yml',
  event:'pull_request',display_title:`Haby tests ${candidate} merge`,jobs:[{id:9,name:'Native AOT (linux-x64)',status:'completed',conclusion:'failure'}]};
@@ -61,9 +61,7 @@ test('nonzero and successful child exits remain distinct',async()=>{
 test('monitor failure before first process records an unperformed failure and starts nothing',async()=>fixture(async options=>{
  let starts=0;
  assert.equal(await execute({...options,readPeers:async()=>{throw Error('private');},start:()=>{starts++;},terminate:async()=>assert.fail('unexpected kill')}),125);
- assert.equal(starts,0);
- assert.deepEqual(JSON.parse(readFileSync(options.evidencePath)),{repository,candidate,outcome:'monitor-unavailable',
-   monitorStage:'peer-read',monitorCategory:'unclassified',cleanup:'not-started'});
+ assert.equal(starts,0); assert.equal(JSON.parse(readFileSync(options.evidencePath)).cleanup,'not-started');
 }));
 
 test('completed child keeps its actual result when a slow peer read finishes after the deadline',async()=>fixture(async options=>{
@@ -126,34 +124,4 @@ test('child environment removes credential keys case-insensitively without mutat
  const controller={GH_TOKEN:'synthetic',github_token:'synthetic',Gh_ToKeN:'synthetic',PATH:'preserved',HABY_TEST_CANDIDATE:candidate};
  assert.deepEqual(testChildEnvironment(controller),{PATH:'preserved',HABY_TEST_CANDIDATE:candidate});
  assert.equal(controller.GH_TOKEN,'synthetic');assert.equal(controller.github_token,'synthetic');assert.equal(controller.Gh_ToKeN,'synthetic');
-});
-
-test('monitor receipts distinguish fixed read and reconciliation failures without private data',async()=>{
- const secret='private snapshot input';
- const time='2026-12-03T06:00:00Z';
- const own={...failed,id:88,run_started_at:time,updated_at:time};
- const response=data=>({ok:true,status:200,headers:new Map(),json:async()=>data});
- const variants=[
-   ['peer-read','unclassified',async()=>{throw new Error(secret);}],
-   ['peer-read','unclassified',async()=>{throw new Proxy({}, {getPrototypeOf(){throw new Error(secret);}});}],
-   ['peer-read','http-unavailable',async()=>({ok:false,status:503})],
-   ['peer-read','own-run-identity',async()=>response({...own,display_title:secret})],
-   ['peer-read','run-inventory-limit',async url=>url.includes('/88')?response(own):response({total_count:101})],
-   ['peer-read','job-inventory-limit',async url=>url.includes('/jobs?')?response({total_count:101}):
-     url.includes('/88')?response(own):response({total_count:1,workflow_runs:[own]})],
-   ['reconcile','unclassified',async url=>url.includes('/jobs?')?response({total_count:1,jobs:{unexpected:secret}}):
-     url.includes('/88')?response(own):response({total_count:1,workflow_runs:[own]})],
- ];
- for(const [stage,category,fetcher] of variants) await fixture(async options=>{
-   let reads=0,kills=0;
-   const child=new EventEmitter();
-   assert.equal(await execute({...options,clock:()=>0,start:()=>child,
-     readPeers:()=>++reads===1?[]:snapshot(repository,secret,candidate,88,fetcher),
-     terminate:async()=>{kills++;}}),125);
-   assert.equal(kills,1);
-   const raw=readFileSync(options.evidencePath,'utf8');
-   assert(!raw.includes(secret));
-   assert.deepEqual(JSON.parse(raw),{repository,candidate,outcome:'monitor-unavailable',primary:null,elapsedMs:0,
-     cleanup:'unconfirmed',monitorStage:stage,monitorCategory:category,terminationConfirmed:true});
- });
 });

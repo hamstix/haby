@@ -208,6 +208,15 @@ exact-document tokens, transient formatting and one shared configurable Host
 endpoint. Delivery authorization is separate from the still-trusted operator
 surface; static operator-admin tokens are the immediately following slice.
 
+### Ordinary configuration from confirmed Resource outputs (2026-12-02)
+
+1. Allow ordinary configuration to use confirmed Resource outputs without requiring secrets.
+2. Extend the existing rendering and delivery path with the smallest necessary change.
+3. Preserve confidential protection and require authorization for every delivered document.
+
+These decisions are accepted. Implementation and review are pending in
+[#348](https://github.com/hamstix/haby/issues/348).
+
 ## Required evidence
 
 ### Accepted first composition slice
