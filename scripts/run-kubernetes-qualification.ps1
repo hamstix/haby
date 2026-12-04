@@ -320,7 +320,7 @@ try {
     }else{$record.Add('Harness command elapsed milliseconds: unavailable')}
     if($DeploymentKernel -or ($ConfiguredDeployment -and !$AdoptionMigration)){
         $mode=if($DeploymentKernel){'kernel'}else{'configured'}
-        $workloadEvidence=Read-QualificationWorkloadEvidence $mode $result.Output $result.Error
+        $workloadEvidence=Read-QualificationWorkloadEvidence $mode $result.Output $result.Error -FocusedConfiguredUpdate:$ConfiguredUpdateDiagnostic
         foreach($line in $workloadEvidence.Records){$record.Add($line)}
         $record.Add('Diagnostic workload: '+$workloadEvidence.Status)
         if($workloadEvidence.Status -cne 'valid' -or $workloadEvidence.HasFailure){$failed=$true}

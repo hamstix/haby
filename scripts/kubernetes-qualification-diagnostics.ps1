@@ -317,10 +317,10 @@ function Format-QualificationJournal($Journal) {
 }
 
 # Only this finite workload channel is retained from child output, including on nonzero exit.
-function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[string]$ErrorOutput) {
+function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[string]$ErrorOutput,[switch]$FocusedConfiguredUpdate) {
     $invalid=[pscustomobject]@{Status='invalid';Records=@()}
     $oversized=[pscustomobject]@{Status='oversized';Records=@()}
-    if($Mode -cnotin @('kernel','configured')){return $invalid}
+    if($Mode -cnotin @('kernel','configured') -or ($FocusedConfiguredUpdate -and $Mode -cne 'configured')){return $invalid}
     if($Output.Length+$ErrorOutput.Length -gt 1048576){return $oversized}
     $passes=if($Mode -ceq 'kernel'){
         @('PASS kernel-K01-create-mtls',
@@ -469,7 +469,12 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
             }elseif($parts[2] -ceq 'handoffs'){
                 if($Mode -cne 'configured' -or $parts.Count -ne 10 -or $handoffs){return $invalid}
                 $last=-1;$missing=$false
-                foreach($value in $parts[3..9]){
+                $values=$parts[3..9]
+                if($FocusedConfiguredUpdate){
+                    if($parts[3] -ceq 'unknown' -or @($parts[4..7] | Where-Object {$_ -cne 'unknown'}).Count){return $invalid}
+                    $values=@($parts[3],$parts[8],$parts[9])
+                }
+                foreach($value in $values){
                     if($value -ceq 'unknown'){$missing=$true;continue}
                     if($missing -or $value -cnotmatch '^(0|[1-9][0-9]{0,5})$' -or [int]$value -gt 240000 -or [int]$value -lt $last){return $invalid}
                     $last=[int]$value
