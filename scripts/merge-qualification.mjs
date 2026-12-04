@@ -33,7 +33,7 @@ export async function reduce(github, identity, results, directory, runId, attemp
       const plan = typeof planResponse.data === 'string' ? JSON.parse(planResponse.data) : planResponse.data;
       requireThat(plan && Buffer.byteLength(JSON.stringify(plan)) <= 4 * 1024 * 1024, 'Coverage plan unavailable or exceeds bound.');
       stage = 'evidence';
-      report = validateEvidence(identity, plan, readArtifacts(directory, artifactNames(identity, attempt, 'merge')), attempt, null, 'merge');
+      report = validateEvidence(identity, plan, readArtifacts(directory, artifactNames(identity, attempt, 'merge')), attempt, null, 'merge', runId);
       cleanupState = 'confirmed-by-required-gates';
       scope = 'merge-non-postgresql'; runtimeExecuted = true;
     }
