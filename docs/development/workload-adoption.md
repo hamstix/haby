@@ -287,7 +287,11 @@ modes use an isolated catalog and namespace and produce bounded evidence.
 The isolated fixture Host uses `Haby:WorkloadSubmission:RequestMilliseconds`
 at `75000` for Direct and `130000` for PreviousSource. The production Host
 default is `30000`. Direct has a 150-second functional window and a 240-second
-child cap. PreviousSource shares one 290-second functional window across
+child cap. The PreviousSource fixture Host enables a 42-second Wait request
+limit. Its initial Wait explicitly requests 30 seconds, and its successor
+Wait requests 42 seconds on the same persisted observation attempt. Direct and
+the production Host default use the existing 30-second Wait limit.
+PreviousSource shares one 290-second functional window across
 initial adoption, successor activation and both readiness checks in the same
 namespace and catalog. Its cooperative lifetime is 340 seconds and its launcher
 cap is 345 seconds. Both modes retain a separate 20-second namespace cleanup

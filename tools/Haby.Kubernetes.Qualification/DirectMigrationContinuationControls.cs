@@ -5,12 +5,18 @@ internal static class DirectMigrationContinuationControls
 {
     internal static async Task Run()
     {
-        foreach (var source in new[] { AdoptionSource.HabyDelivery, AdoptionSource.PreviousSource })
-            if (PostgreSqlPairImportTests.MigrationSubmissionOption(source) != (source == AdoptionSource.PreviousSource
-                ? "--Haby:WorkloadSubmission:RequestMilliseconds=130000"
-                : "--Haby:WorkloadSubmission:RequestMilliseconds=75000"))
-                throw new InvalidOperationException("Migration fixture request setting differs.");
-        Console.WriteLine("PASS configured migration Host submission setting: PreviousSource 130000ms, Direct 75000ms");
+        if (PostgreSqlPairImportTests.MigrationHostOptions(AdoptionSource.HabyDelivery) is not
+                ["--Haby:WorkloadSubmission:RequestMilliseconds=75000"] ||
+            PostgreSqlPairImportTests.MigrationHostOptions(AdoptionSource.PreviousSource) is not
+                ["--Haby:WorkloadSubmission:RequestMilliseconds=130000", "--Haby:WorkloadObservation:RequestMilliseconds=42000"] ||
+            PostgreSqlPairImportTests.MigrationWaitSettings(null, successor: false) is not null ||
+            PostgreSqlPairImportTests.MigrationWaitSettings(AdoptionSource.HabyDelivery, successor: false) is not null ||
+            !new GenerationObservationSettings { RequestMilliseconds = 30000 }
+                .Equals(PostgreSqlPairImportTests.MigrationWaitSettings(AdoptionSource.PreviousSource, successor: false)) ||
+            !new GenerationObservationSettings { RequestMilliseconds = 42000 }
+                .Equals(PostgreSqlPairImportTests.MigrationWaitSettings(AdoptionSource.PreviousSource, successor: true)))
+            throw new InvalidOperationException("Migration fixture Submit or Wait setting differs.");
+        Console.WriteLine("PASS migration fixture limits: Direct unchanged, PreviousSource initial Wait 30000ms and successor Wait 42000ms");
         await Check("eligible", expectedInspection: 1, expectedSubmit: 1);
         await Check("wrong-phase", first: x => x.Stage = "Identity");
         await Check("wrong-reason", first: x => x.Reason = "input-unavailable");

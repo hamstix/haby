@@ -87,7 +87,7 @@ public sealed partial class PostgreSqlPairImportTests
                     ["--contentRoot=" + root, "--Haby:Port=" + port, "--Haby:Tls:Enabled=true",
                         "--Haby:Tls:CertificatePath=" + cluster.DeliveryCertificate, "--Haby:ListenAddress=0.0.0.0"];
                 if (cluster?.Adoption is { } migrationMode)
-                    hostArguments = [.. hostArguments, MigrationSubmissionOption(migrationMode)];
+                    hostArguments = [.. hostArguments, .. MigrationHostOptions(migrationMode)];
                 var interruptImport = stagedWorkload && startup == 0 && cluster is null;
                 if (interruptImport)
                     hostArguments = [.. hostArguments, "--Sample:InterruptStagedImport=true"];
@@ -607,7 +607,8 @@ public sealed partial class PostgreSqlPairImportTests
                         var initialWait = new GenerationWaitRequest
                         {
                             DeploymentId = generation.DeploymentId, Generation = generation.Generation,
-                            RequestId = Guid.NewGuid().ToString("N")
+                            RequestId = Guid.NewGuid().ToString("N"),
+                            Settings = MigrationWaitSettings(cluster.Adoption, successor: false)
                         };
                         var ready = cluster.Adoption is null
                             ? await client.WaitGenerationAsync(initialWait, cancellationToken: cluster.Token)
@@ -688,7 +689,8 @@ public sealed partial class PostgreSqlPairImportTests
                             var migrated = await WaitMigrationAsync(client, new()
                             {
                                 DeploymentId = generation.DeploymentId, Generation = generation.Generation,
-                                RequestId = "migration-successor-wait"
+                                RequestId = "migration-successor-wait",
+                                Settings = MigrationWaitSettings(cluster.Adoption, successor: true)
                             }, "successor", successorSubmit.Progress?.SubmittedId ?? "", cluster.Token);
                             NotePendingMigration(cluster, migrated, successorSubmit.Progress?.SubmittedId ?? "", successor: true);
                             Assert.True(HasExactMigrationCompletion(migrated, successorSubmit.Progress?.SubmittedId, generation.Generation));
@@ -736,12 +738,20 @@ public sealed partial class PostgreSqlPairImportTests
         !string.IsNullOrEmpty(submittedId) && reply.SubmittedId == submittedId && reply.CurrentReady &&
         reply.RetirementCompleted && reply.CurrentApplied && reply.HasAppliedGeneration && reply.AppliedGeneration == generation;
 
-    internal static string MigrationSubmissionOption(AdoptionSource source) => source switch
+    private const int PreviousSourceSuccessorWaitMilliseconds = 42000;
+
+    internal static string[] MigrationHostOptions(AdoptionSource source) => source switch
     {
-        AdoptionSource.HabyDelivery => "--Haby:WorkloadSubmission:RequestMilliseconds=75000",
-        AdoptionSource.PreviousSource => "--Haby:WorkloadSubmission:RequestMilliseconds=130000",
+        AdoptionSource.HabyDelivery => ["--Haby:WorkloadSubmission:RequestMilliseconds=75000"],
+        AdoptionSource.PreviousSource => ["--Haby:WorkloadSubmission:RequestMilliseconds=130000",
+            $"--Haby:WorkloadObservation:RequestMilliseconds={PreviousSourceSuccessorWaitMilliseconds}"],
         _ => throw new ArgumentOutOfRangeException(nameof(source))
     };
+
+    internal static Haby.Operator.Contracts.GenerationObservationSettings? MigrationWaitSettings(AdoptionSource? source, bool successor) =>
+        source == AdoptionSource.PreviousSource
+            ? new() { RequestMilliseconds = successor ? PreviousSourceSuccessorWaitMilliseconds : 30000 }
+            : null;
 
     private static void NotePendingMigration(StagedWorkloadCluster cluster, GenerationReadinessReply reply, string submittedId, bool successor)
     {
