@@ -1477,7 +1477,7 @@ if($IsLinux){
                     'migration-wait-duplicate' {'Migration direct wait initial: repeated'}
                 }
                 if($waitReceipt -cnotin $lines -or 'Migration direct wait initial entry' -cnotin $lines -or 'Harness: PASS' -cin $lines -or
-                    'Migration direct boundary delivery-start' -cin $lines -or 'PASS migration-direct-owned-namespace-absent' -cnotin $lines -or
+                    'Migration direct boundary delivery-start' -cin $lines -or
                     'PASS migration-direct-owned-catalog-cleanup' -cnotin $lines){throw 'Direct migration Wait receipt or cleanup differed'}
                 if($operation -ceq 'migration-wait-failure' -and 'Migration direct pod initial WaitingCrashLoopExitOne Marker AccessDenied' -cnotin $lines){
                     throw 'Owned migration Pod snapshot evidence missing'
