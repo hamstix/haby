@@ -60,6 +60,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         throw 'Migration evidence unavailable or oversized.'
     }
     $lines=@($Result.Output -split "`r?`n")
+    $hasWaitAdmission=$Mode -ceq 'previous' -and [bool]($lines -cmatch '^Q331 migration successor-failure WaitAdmission(?: |$)')
     $receipts=[ordered]@{
         'namespace-absent'='PASS staged owned namespace absent'
         'catalog-cleanup'='PASS staged owned catalog cleanup'
@@ -95,7 +96,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $observed=@($lines | Where-Object { $_ -cin @('Q331 migration submitted observation confirmed','Q331 migration submitted observation refused') })
         if($observed.Count -eq 1){$record.Add($observed[0].Replace('Q331 migration submitted observation ', 'Migration direct submitted observation: ', [StringComparison]::Ordinal))}
     }
-    $waitSteps=if($Mode -ceq 'direct'){@('initial')}else{@('initial','successor')}
+    $waitSteps=if($Mode -ceq 'direct' -or $hasWaitAdmission){@('initial')}else{@('initial','successor')}
     foreach($step in $waitSteps){
         $prefix="Q331 migration wait $step "
         $podPrefix="Q331 migration pod $step "
@@ -132,6 +133,13 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
                 ($parts[0] -ceq 'WaitAdmission' -and $parts[1] -ceq 'boundary' -and $parts[2] -cin @('MissingClock','InsufficientTime','CallerCancelled')) -or
                 (($allowed -or $boundaryStage) -and $parts[1] -ceq 'exception' -and $parts[2] -ceq 'Unexpected') -or
                 ($allowed -and $parts[1] -ceq 'no-reply' -and $parts[2] -cin @('rpc-cancelled','rpc-deadline','rpc-failed','caller-cancelled')))
+            if($parts[0] -ceq 'WaitAdmission'){
+                $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
+                $refusalIndex=[Array]::IndexOf($lines,$failures[0])
+                $laterEvidence=$lines -cmatch '^Q331 migration (?:(?:wait|pod) successor(?: |$)|boundary (?:delivery-start|delivery-complete|terminal-checks-complete|composition-stopped)(?: |$))'
+                $valid=$valid -and ($successorSubmit -join ' ') -ceq 'submitted none none' -and
+                    $submitIndex -ge 0 -and $submitIndex -lt $refusalIndex -and !$laterEvidence
+            }
             if($valid){$record.Add('Migration previous successor-failure '+($parts -join ' '))}
             else{$record.Add('Migration previous successor-failure: invalid')}
         }elseif($failures.Count -gt 1){$record.Add('Migration previous successor-failure: invalid')}
@@ -186,12 +194,13 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
     $expectedBoundaries=@($boundaries | ForEach-Object { "Q331 migration boundary $_" })
     $observedBoundaries=@($lines | Where-Object { $_ -cin $expectedBoundaries })
     foreach($boundary in $boundaries){
+        if($hasWaitAdmission -and $boundary -cne 'previous-proven'){continue}
         $count=@($observedBoundaries | Where-Object { $_ -ceq "Q331 migration boundary $boundary" }).Count
         if($count -eq 1){$record.Add("Migration $Mode boundary $boundary")}
         elseif($count -gt 1){$record.Add("Migration $Mode boundary ${boundary}: repeated")}
     }
     if($exit -cne 0){throw 'Scoped migration harness failed.'}
-    if(!$complete -or ($observedBoundaries -join ',') -cne ($expectedBoundaries -join ',') -or
+    if(!$complete -or $hasWaitAdmission -or ($observedBoundaries -join ',') -cne ($expectedBoundaries -join ',') -or
         @($lines | Where-Object { $_ -ceq $expected }).Count -ne 1){
         throw 'Required migration proof or cleanup is missing, repeated or out of order.'
     }
