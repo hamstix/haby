@@ -10,7 +10,6 @@ internal static class ConfiguredCorrectivePodSnapshot
 {
     internal const int Limit = 16;
     private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan CleanupReserve = TimeSpan.FromSeconds(40);
 
     internal enum Replacement { Unknown, Absent, Unscheduled, UnscheduledCpu, UnscheduledMemory, UnscheduledCpuMemory, Waiting, ImagePull, RunningUnready, Ready, Exited, Terminating }
 
@@ -25,8 +24,7 @@ internal static class ConfiguredCorrectivePodSnapshot
         try
         {
             var functional = lifetime.Functional;
-            if (functional.Token.IsCancellationRequested || functional.Remaining <= ReadBudget ||
-                lifetime.Remaining <= CleanupReserve + ReadBudget) return default;
+            if (functional.Token.IsCancellationRequested || functional.Remaining <= ReadBudget) return default;
 
             using var cap = new CancellationTokenSource(ReadBudget, lifetime.Clock);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(functional.Token, cap.Token);

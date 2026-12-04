@@ -1257,14 +1257,13 @@ if($IsLinux){
                         $result.Output=if('--mixed-adoption-direct' -cin $arguments){
                             'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'
                         }else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
-                        $result.Output+="`nPASS staged owned namespace absent"
                         if($operation -cne 'migration-missing-receipt'){$result.Output+="`nPASS staged owned catalog cleanup"}
                         if($operation -ceq 'migration-child-failure'){
                             $result.ExitCode=23
                             $result.Output+="`nQ243 staged budget Functional Failed 31000 119000 209000 None"
                             $result.Output+="`nQ243 staged budget Functional Failed protected-phase-sentinel"
                         }
-                        if($operation -ceq 'migration-repeated-cleanup'){$result.Output+="`nPASS staged owned namespace absent"}
+                        if($operation -ceq 'migration-repeated-cleanup'){$result.Output+="`nPASS staged owned catalog cleanup"}
                         if($operation -ceq 'migration-child-failure'){$result.Output+="`nQ331 migration submit initial cancelled Identity cancelled"}
                         elseif($operation -ceq 'migration-missing-receipt'){$result.Output+="`nQ331 migration submit initial stopped Identity protected-submit-sentinel"}
                         elseif($operation -cin @('migration-observed','migration-observation-refused')){
@@ -1346,7 +1345,7 @@ if($IsLinux){
                         $result.Error='protected-migration-sentinel'
                     }elseif($arguments[0] -ceq 'run' -and '--staged-acquisition' -cin $arguments){
                         if($seconds -ne 240){throw 'Staged child bound changed'}
-                        $result.Output="PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied`nPASS staged owned namespace absent"
+                        $result.Output="PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
                         if($operation -cne 'staged-missing-receipt'){$result.Output+="`nPASS staged owned catalog cleanup"}
                         if($operation -ceq 'staged-failure'){$result.ExitCode=21}
                         $result.Error='protected-staged-sentinel'
@@ -1446,16 +1445,15 @@ if($IsLinux){
                 'Migration direct exit: 23' -cnotin $lines -or
                 'Migration direct submit initial cancelled Identity cancelled' -cnotin $lines -or
                 'Migration direct budget Functional Failed 31000 119000 209000 None' -cnotin $lines -or
-                'PASS migration-direct-owned-namespace-absent' -cnotin $lines -or
                 'PASS migration-direct-owned-catalog-cleanup' -cnotin $lines -or
                 'Failure: stage=harness; reason=migration-direct; category=RuntimeException' -cnotin $lines -or
                 'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied' -cin $lines -or
                 'Stage: migration-previous-start' -cin $lines)){throw 'Nonzero migration lost bounded failure/cleanup receipts or earned gate credit'}
             if($operation -ceq 'migration-repeated-cleanup' -and (
-                'Migration previous namespace-absent: repeated' -cnotin $lines -or
+                'Migration previous catalog-cleanup: repeated' -cnotin $lines -or
                 'Migration previous submit initial: repeated' -cnotin $lines -or
                 'Migration previous submit initial submitted none none' -cin $lines -or
-                'PASS migration-previous-owned-namespace-absent' -cin $lines -or
+                'PASS migration-previous-owned-catalog-cleanup' -cin $lines -or
                 'Harness: PASS' -cin $lines)){throw 'Repeated migration cleanup reported success'}
             if($operation -ceq 'migration-oversized' -and ('Migration previous evidence: unavailable' -cnotin $lines -or
                 'Harness: PASS' -cin $lines)){throw 'Oversized migration evidence reported success'}
@@ -1464,7 +1462,6 @@ if($IsLinux){
                 if("Migration direct submitted observation: $status" -cnotin $lines -or
                     'Migration direct submit initial cancelled Deployment cancelled' -cnotin $lines -or
                     'Migration direct submit continuation: missing' -cnotin $lines -or
-                    'PASS migration-direct-owned-namespace-absent' -cnotin $lines -or
                     'PASS migration-direct-owned-catalog-cleanup' -cnotin $lines){
                     throw 'Direct migration observation evidence or cleanup missing'
                 }
@@ -1502,7 +1499,7 @@ if($IsLinux){
             $successorLines=@($lines -cmatch '^Migration previous successor-failure')
             if($successorReceipt){
                 if($successorLines.Count -ne 1 -or $successorLines[0] -cne $successorReceipt -or 'Harness: PASS' -cin $lines -or
-                    'PASS migration-previous-owned-namespace-absent' -cnotin $lines -or 'PASS migration-previous-owned-catalog-cleanup' -cnotin $lines){
+                    'PASS migration-previous-owned-catalog-cleanup' -cnotin $lines){
                     throw 'Closed successor failure receipt or cleanup differed'
                 }
             }elseif($successorLines.Count){throw 'Unrelated migration outcome emitted a successor failure'}

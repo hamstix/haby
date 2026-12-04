@@ -8,7 +8,6 @@ using Haby.Configuration.Contracts;
 using Haby.Operator.Contracts;
 using Haby.PostgreSql.IntegrationTests;
 using k8s;
-using k8s.Autorest;
 using k8s.Models;
 using Npgsql;
 
@@ -99,25 +98,8 @@ internal static class StagedAcquisitionCases
         }
         finally
         {
-            var faults = new List<Exception>();
-            try
-            {
-                using var cleanup = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
-                await admin.CoreV1.DeleteNamespaceAsync(name, new V1DeleteOptions
-                { Preconditions = new() { Uid = owned.Metadata.Uid } }, cancellationToken: cleanup.Token);
-                while (true)
-                {
-                    try { await admin.CoreV1.ReadNamespaceAsync(name, cancellationToken: cleanup.Token); }
-                    catch (HttpOperationException error) when (error.Response.StatusCode == HttpStatusCode.NotFound) { break; }
-                    await Task.Delay(100, cleanup.Token);
-                }
-                cleanup.Complete();
-                Console.WriteLine("PASS staged owned namespace absent");
-            }
-            catch (Exception error) { faults.Add(error); }
             try { await postgres.DisposeAsync(); Console.WriteLine("PASS staged owned catalog cleanup"); }
-            catch (Exception error) { faults.Add(error); }
-            if (faults.Count > 0) throw ConfiguredLifecycle.Combine(primary, faults);
+            catch (Exception error) { throw ConfiguredLifecycle.Combine(primary, [error]); }
         }
 
         async Task VerifyDeliveryAsync(GrpcChannel channel, GenerationRequest generation, string expectedPassword, CancellationToken cancellation)

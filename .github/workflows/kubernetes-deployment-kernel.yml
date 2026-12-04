@@ -113,9 +113,30 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  configured-deployment:
+  configured-policy:
     if: inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || ((inputs.contour == 'configured-deployment' || inputs.contour == 'configured-update') && inputs.expected_head == github.sha && inputs.expected_head != '')
-    name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && (inputs.contour == 'configured-update' && 'Focused configured UPDATE diagnostic' || 'Focused configured-deployment') || 'configured-deployment' }}
+    runs-on: ubuntu-latest
+    outputs:
+      split: ${{ steps.policy.outputs.split }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          persist-credentials: false
+      - name: Read exact configured contour contract
+        id: policy
+        shell: bash
+        run: |
+          node -e 'const fs = require("node:fs"); const value = JSON.parse(fs.readFileSync("tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json")).configuredContourContract; if (value !== undefined && value !== "isolated-configured-v1") process.exit(1); fs.appendFileSync(process.env.GITHUB_OUTPUT, `split=${value === "isolated-configured-v1"}\n`)'
+
+  configured-members:
+    needs: configured-policy
+    if: needs.configured-policy.outputs.split == 'true' && (inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour != 'configured-update')
+    strategy:
+      fail-fast: false
+      matrix:
+        contour: [history, update, staged, direct, previous]
+    name: configured-${{ matrix.contour }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -131,12 +152,85 @@ jobs:
       - name: Restore existing pinned contour
         run: dotnet restore tools/Haby.Kubernetes.Qualification --locked-mode
       - name: Publish the operator CLI used by production submission qualification
+        if: matrix.contour == 'history' || matrix.contour == 'update'
+        shell: bash
+        run: |
+          bash ./scripts/ensure-native-aot-prerequisites.sh
+          dotnet publish ./src/habyctl/habyctl.csproj -c Release -r linux-x64 --self-contained true -p:PublishAot=true -p:TreatWarningsAsErrors=true "-p:CppCompilerAndLinker=$HABY_AOT_C_COMPILER" -p:LinkerFlavor=bfd -o ./.artifacts/operator-cli
+          echo "HABY_AOT_CLI_PATH=$GITHUB_WORKSPACE/.artifacts/operator-cli/habyctl" >> "$GITHUB_ENV"
+      - name: Run one configured contour in its own disposable node
+        shell: pwsh
+        env:
+          CONFIGURED_MEMBER: ${{ matrix.contour }}
+        run: |
+          $options = switch -CaseSensitive ($env:CONFIGURED_MEMBER) {
+            'history' { @{ ConfiguredHistory = $true } }
+            'update' { @{ ConfiguredUpdateDiagnostic = $true } }
+            'staged' { @{ StagedAcquisition = $true } }
+            'direct' { @{ AdoptionMigration = 'direct' } }
+            'previous' { @{ AdoptionMigration = 'previous' } }
+            default { throw 'Unknown configured member.' }
+          }
+          ./scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment -EvidencePath .artifacts/configured-member/evidence.txt @options
+      - name: Upload this contour's bounded evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: configured-member-${{ matrix.contour }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/configured-member/evidence.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish bounded test-control outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-control-configured-${{ matrix.contour }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/test-control/**/outcome.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  configured-deployment:
+    needs: [configured-policy, configured-members]
+    if: always() && (inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour == 'all' || ((inputs.contour == 'configured-deployment' || inputs.contour == 'configured-update') && inputs.expected_head == github.sha && inputs.expected_head != ''))
+    name: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour != 'all' && (inputs.contour == 'configured-update' && 'Focused configured UPDATE diagnostic' || 'Focused configured-deployment') || 'configured-deployment' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HABY_TEST_SOURCE_ROOT: ${{ github.workspace }}
+    steps:
+      - name: Require exact configured route and success of mandatory members
+        shell: bash
+        env:
+          POLICY_RESULT: ${{ needs.configured-policy.result }}
+          CONFIGURED_SPLIT: ${{ needs.configured-policy.outputs.split }}
+          MEMBER_RESULT: ${{ needs.configured-members.result }}
+          FOCUSED_CONFIGURED_UPDATE: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour == 'configured-update' }}
+        run: |
+          test "$POLICY_RESULT" = success
+          case "$CONFIGURED_SPLIT:$FOCUSED_CONFIGURED_UPDATE:$MEMBER_RESULT" in
+            true:false:success|true:true:skipped|false:*:skipped) ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        if: needs.configured-members.result != 'success'
+        with:
+          global-json-file: global.json
+      - name: Restore existing pinned contour
+        if: needs.configured-members.result != 'success'
+        run: dotnet restore tools/Haby.Kubernetes.Qualification --locked-mode
+      - name: Publish the operator CLI used by production submission qualification
+        if: needs.configured-members.result != 'success'
         shell: bash
         run: |
           bash ./scripts/ensure-native-aot-prerequisites.sh
           dotnet publish ./src/habyctl/habyctl.csproj -c Release -r linux-x64 --self-contained true -p:PublishAot=true -p:TreatWarningsAsErrors=true "-p:CppCompilerAndLinker=$HABY_AOT_C_COMPILER" -p:LinkerFlavor=bfd -o ./.artifacts/operator-cli
           echo "HABY_AOT_CLI_PATH=$GITHUB_WORKSPACE/.artifacts/operator-cli/habyctl" >> "$GITHUB_ENV"
       - name: Run production-projected consumer in one disposable node
+        if: needs.configured-members.result != 'success'
         shell: pwsh
         env:
           FOCUSED_CONFIGURED_UPDATE: ${{ inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.contour == 'configured-update' && inputs.expected_head == github.sha }}
@@ -145,7 +239,7 @@ jobs:
           if ($env:FOCUSED_CONFIGURED_UPDATE -ceq 'true') { $options.ConfiguredUpdateDiagnostic = $true }
           ./scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeployment -EvidencePath .artifacts/configured-deployment/evidence.txt @options
       - name: Verify complete configured workload evidence
-        if: inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour != 'configured-update'
+        if: needs.configured-members.result != 'success' && (inputs.candidate != '' || github.event_name != 'workflow_dispatch' || inputs.contour != 'configured-update')
         shell: pwsh
         run: |
           $lines = @(Get-Content .artifacts/configured-deployment/evidence.txt)
@@ -194,6 +288,26 @@ jobs:
           $cases | ConvertTo-Json -Depth 4 | Set-Content .artifacts/configured-deployment/cases.json -Encoding utf8
           [pscustomobject]@{ source = (& git rev-parse HEAD); dirty = [bool](& git status --porcelain); gate = 'kubernetes-configured-deployment'; cases = $cases.Count; status = 'complete' } |
             ConvertTo-Json | Set-Content .artifacts/configured-deployment/gate.json -Encoding utf8
+      - name: Load the exact verifier shipped with this workflow
+        if: needs.configured-members.result == 'success'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .configured-control
+          persist-credentials: false
+      - name: Download configured evidence from this invocation
+        if: needs.configured-members.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: configured-member-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/configured-members
+      - name: Verify configured contours and publish one exact inventory
+        if: needs.configured-members.result == 'success'
+        shell: bash
+        env:
+          CONFIGURED_SOURCE: ${{ inputs.candidate || github.sha }}
+        run: |
+          node .configured-control/scripts/configured-contours.mjs .artifacts/configured-members tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json "$CONFIGURED_SOURCE" .artifacts/configured-deployment "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
       - name: Upload bounded consumer evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -203,6 +317,8 @@ jobs:
             .artifacts/configured-deployment/evidence.txt
             .artifacts/configured-deployment/cases.json
             .artifacts/configured-deployment/gate.json
+            .artifacts/configured-deployment/contours.json
+            .artifacts/configured-deployment/contours/*.txt
           if-no-files-found: error
           retention-days: 7
       - name: Publish bounded test-control outcome

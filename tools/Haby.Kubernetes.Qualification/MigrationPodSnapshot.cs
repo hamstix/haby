@@ -8,7 +8,7 @@ using static ConfiguredCorrectivePodSnapshot;
 internal static class MigrationPodSnapshot
 {
     private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan CleanupReserve = TimeSpan.FromSeconds(40);
+    private static readonly TimeSpan CatalogDisposalReserve = TimeSpan.FromSeconds(20);
     internal const int PreviousLogLimit = 4096;
     private const string ExitOne = "WaitingCrashLoopExitOne";
     private const string Container = "configured-consumer";
@@ -18,7 +18,7 @@ internal static class MigrationPodSnapshot
         Func<V1Pod, CancellationToken, Task<Stream>>? readPreviousLog = null,
         Func<V1Pod, CancellationToken, Task<V1Pod>>? confirmPod = null)
     {
-        if (lifetime.Token.IsCancellationRequested || lifetime.Remaining < CleanupReserve + ReadBudget)
+        if (lifetime.Token.IsCancellationRequested || lifetime.Remaining < CatalogDisposalReserve + ReadBudget)
             return nameof(Replacement.Unknown);
 
         try

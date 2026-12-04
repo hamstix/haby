@@ -297,17 +297,19 @@ use the existing 30-second Wait limit.
 PreviousSource shares one 290-second functional window across
 initial adoption, successor activation and both readiness checks in the same
 namespace and catalog. Its cooperative lifetime is 340 seconds and its launcher
-cap is 345 seconds. Both modes retain a separate 20-second namespace cleanup
-window. Hosted prefix measurements and controlled local timings inform the
-PreviousSource allocation. Actual completion still depends on the hosted run.
+cap is 345 seconds. Hosted prefix measurements and controlled local timings inform
+the PreviousSource allocation. Actual completion still depends on the hosted run.
 
-Ordinary and installed Merge require both mode proofs in the configured job
-after the existing configured and staged checks on the same disposable node.
-The runner executes the modes sequentially with separately owned fixture state.
-A Direct proof failure can be followed by PreviousSource evidence only after
-a supported Direct exit (0 or 1) and both Direct cleanup receipts. The
-aggregate still fails. A peer stop, unknown exit or unconfirmed cleanup
-prevents another child from starting.
+Ordinary checks and installed Merge and Final qualification require the historical
+configured, UPDATE, staged acquisition, Direct and PreviousSource proofs. Each runs
+in an independent disposable Kubernetes node with a fresh namespace and catalog.
+The PreviousSource baseline and successor share their namespace and catalog for the
+entire migration. Each member proves catalog cleanup and disposal of its owned node,
+volumes and private directory. The configured gate verifies the exact source,
+invocation, distinct member transcripts and their digests before counting the 28
+historical and 12 UPDATE cases. Kubernetes fixture teardown is handled by disposing
+the node. Business retirement still requires exact old-recipient absence and
+authorization checks before Applied.
 
 For focused hosted diagnosis, dispatch the existing Kubernetes Deployment
 kernel workflow at the candidate branch with `contour=previous-source` and

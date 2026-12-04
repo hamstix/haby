@@ -57,16 +57,16 @@ internal static class MigrationPodSnapshotControls
             throw new InvalidOperationException("Previous-source target without bootstrap was not recognized.");
         set.Spec.Template.Spec.Containers[0].Env = [bootstrap];
         pod.Spec.Containers[0].Env = [bootstrap];
-        testClock.Advance(TimeSpan.FromSeconds(49));
+        testClock.Advance(TimeSpan.FromSeconds(69));
         if (await Capture() != nameof(ConfiguredCorrectivePodSnapshot.Replacement.Unscheduled) || reads != 4)
-            throw new InvalidOperationException("Exactly one read-second plus cleanup reserve did not admit the snapshot.");
+            throw new InvalidOperationException("Exactly one read-second plus catalog disposal reserve did not admit the snapshot.");
         var expired = await MigrationPodSnapshot.CaptureAsync(lifetime, baseline, "target-image", false,
             _ => { reads++; testClock.Advance(TimeSpan.FromSeconds(1)); return Task.FromResult(sets); },
             _ => { reads++; return Task.FromResult(pods); });
         if (expired != nameof(ConfiguredCorrectivePodSnapshot.Replacement.Unknown) || reads != 5)
             throw new InvalidOperationException("Migration snapshot performed the second read after its cap.");
         if (await Capture() != nameof(ConfiguredCorrectivePodSnapshot.Replacement.Unknown) || reads != 5)
-            throw new InvalidOperationException("Migration snapshot consumed the cleanup reserve.");
+            throw new InvalidOperationException("Migration snapshot consumed the catalog disposal reserve.");
         pod.Spec.NodeName = "synthetic-node";
         var waiting = new V1ContainerStateWaiting { Message = "protected-wait-message" };
         pod.Status.ContainerStatuses = [new() { Name = "configured-consumer", State = new() { Waiting = waiting } }];
@@ -218,7 +218,7 @@ internal static class MigrationPodSnapshotControls
             if (MigrationPodSnapshot.Classify(baseline, "target-image", false, sets, pods) != expected)
                 throw new InvalidOperationException("Migration snapshot record differed.");
         }
-        Console.WriteLine("PASS configured migration Pod snapshot controls: owner chain, ambiguity, closed categories and cleanup reserve");
+        Console.WriteLine("PASS configured migration Pod snapshot controls: owner chain, ambiguity, closed categories and catalog disposal reserve");
 
         async Task<string> Capture() =>
             await MigrationPodSnapshot.CaptureAsync(lifetime, baseline, "target-image", false,

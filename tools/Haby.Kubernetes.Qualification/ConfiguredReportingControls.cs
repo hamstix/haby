@@ -32,7 +32,7 @@ internal static class ConfiguredReportingControls
         {
             Console.SetOut(text);
             Console.WriteLine("Q243 configured entry start");
-            foreach (var file in new[] { "ConfiguredDeploymentCases", "ConfiguredDeploymentUpdateCases", "ConfiguredCorrectiveCases", "ConfiguredUpdateRetirement", "ConfiguredFixtureDrain" })
+            foreach (var file in new[] { "ConfiguredDeploymentCases", "ConfiguredDeploymentUpdateCases", "ConfiguredCorrectiveCases", "ConfiguredUpdateRetirement" })
             {
                 var source = Source(file);
                 // Every fixed success emission at its actual lexical caller; all
@@ -73,8 +73,6 @@ internal static class ConfiguredReportingControls
                 }
                 using (var delivery = lifetime.Start(ConfiguredLifecycle.Kind.Delivery)) delivery.Complete();
                 lifetime.Functional.Complete();
-                foreach (var kind in new[] { ConfiguredLifecycle.Kind.Drain, ConfiguredLifecycle.Kind.ReleaseCleanup, ConfiguredLifecycle.Kind.NamespaceCleanup })
-                { using var phase = lifetime.Start(kind); phase.Complete(); }
                 lifetime.Complete();
             }
             var updateSource = Source("ConfiguredDeploymentUpdateCases");

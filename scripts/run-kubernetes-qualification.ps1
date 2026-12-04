@@ -8,6 +8,8 @@ param(
     [switch]$ConfiguredDeployment,
     [ValidateSet('direct','previous')][string]$AdoptionMigration,
     [switch]$ConfiguredUpdateDiagnostic,
+    [switch]$ConfiguredHistory,
+    [switch]$StagedAcquisition,
     [ValidateRange(1,120)][int]$CommandTimeoutSeconds=20,
     [ValidateRange(1,300)][int]$ReadinessTimeoutSeconds=120,
     [scriptblock]$CommandRunner
@@ -18,6 +20,8 @@ $previousMigrationHarnessSeconds=345
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
 if($ConfiguredUpdateDiagnostic -and (!$ConfiguredDeployment -or $AdoptionMigration)){throw 'Focused UPDATE requires the configured contour alone.'}
+if($ConfiguredHistory -and (!$ConfiguredDeployment -or $AdoptionMigration -or $ConfiguredUpdateDiagnostic -or $StagedAcquisition)){throw 'Configured history requires the configured contour alone.'}
+if($StagedAcquisition -and (!$ConfiguredDeployment -or $AdoptionMigration -or $ConfiguredUpdateDiagnostic)){throw 'Staged acquisition requires the configured contour alone.'}
 if($AdoptionMigration -and !$ConfiguredDeployment){throw 'Adoption migration requires the configured contour.'}
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-process.ps1')
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-diagnostics.ps1')
@@ -53,6 +57,25 @@ function RuntimeCall([string[]]$Arguments,[int]$Seconds=$CommandTimeoutSeconds) 
     }
     return $result.Output
 }
+function Assert-StagedEvidence($staged) {
+    if($staged.Output -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($staged.Output) -gt 1048576){
+        throw 'Staged configured acquisition evidence unavailable or oversized.'
+    }
+    $expectedStaged=@('PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied',
+        'PASS staged owned catalog cleanup')
+    $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
+    foreach($line in $stagedLines){
+        if($line -cin $expectedStaged -or $line -cmatch '^Q243 staged budget (Overall|Functional) (Start|Complete|Failed) [0-9]+ [0-9]+ [0-9]+ (None|Overall|Phase|User)$'){
+            $record.Add($line)
+        }
+    }
+    if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
+    $record.Add('Staged harness exit code: '+$staged.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture))
+    if($staged.ExitCode -ne 0 -or @($expectedStaged | Where-Object { $expected = $_; @($stagedLines | Where-Object { $_ -ceq $expected }).Count -ne 1 }).Count){
+        throw 'Staged configured acquisition failed.'
+    }
+}
+
 function Assert-MigrationEvidence([string]$Mode,$Result) {
     $expected=if($Mode -ceq 'direct'){'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'}else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
     $exit=if($Result.ExitCode -is [int] -and $Result.ExitCode -ge 0 -and $Result.ExitCode -le 255){$Result.ExitCode}else{'unavailable'}
@@ -64,7 +87,6 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
     $lines=@($Result.Output -split "`r?`n")
     $hasWaitAdmission=$Mode -ceq 'previous' -and [bool]($lines -cmatch '^Q331 migration successor-failure WaitAdmission(?: |$)')
     $receipts=[ordered]@{
-        'namespace-absent'='PASS staged owned namespace absent'
         'catalog-cleanup'='PASS staged owned catalog cleanup'
     }
     $complete=$true
@@ -77,7 +99,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             $record.Add("Migration ${Mode} ${kind}: $state")
         }
     }
-    foreach($phase in @('Functional','NamespaceCleanup','Overall')){
+    foreach($phase in @('Functional','Overall')){
         $terminal=@($lines | Where-Object { $_ -cmatch ("^Q243 staged budget $phase (Complete|Failed) [0-9]{1,7} [0-9]{1,6} [0-9]{1,6} (None|Overall|Phase|User)$") })
         if($terminal.Count -eq 1){$record.Add($terminal[0].Replace('Q243 staged budget ', "Migration $Mode budget ", [StringComparison]::Ordinal))}
     }
@@ -301,14 +323,14 @@ try {
         Complete-CopyOperation
     }
     $record.Add('Stage: copy-complete'); $stage='harness'; $record.Add('Stage: harness-start')
-    [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($ConfiguredUpdateDiagnostic){@('--configured-update-diagnostic')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
+    [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($StagedAcquisition){@('--staged-acquisition')}elseif($ConfiguredHistory){@('--configured-history')}elseif($ConfiguredUpdateDiagnostic){@('--configured-update-diagnostic')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
     $record.Add('Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output')
     $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($ConfiguredDeployment){240}else{180}
-    if($AdoptionMigration){
-        $reason='migration-composition-build'
+    if($AdoptionMigration -or $StagedAcquisition){
+        $reason=if($StagedAcquisition){'staged-composition-build'}else{'migration-composition-build'}
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
         if($sample.ExitCode -ne 0){throw 'Migration composition sample build failed.'}
-        $reason="migration-$AdoptionMigration"
+        if($AdoptionMigration){$reason="migration-$AdoptionMigration"}
     }
     $result=Call 'dotnet' (@('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private)+$probeArgs) $harnessSeconds
     if($result.ExitCode -isnot [int]){throw 'Harness result unavailable.'}
@@ -318,14 +340,14 @@ try {
     if($elapsed -is [long] -and $elapsed -ge 0 -and $elapsed -le 3600000){
         $record.Add('Harness command elapsed milliseconds: '+$elapsed.ToString([Globalization.CultureInfo]::InvariantCulture))
     }else{$record.Add('Harness command elapsed milliseconds: unavailable')}
-    if($DeploymentKernel -or ($ConfiguredDeployment -and !$AdoptionMigration)){
+    if($DeploymentKernel -or ($ConfiguredDeployment -and !$AdoptionMigration -and !$StagedAcquisition)){
         $mode=if($DeploymentKernel){'kernel'}else{'configured'}
         $workloadEvidence=Read-QualificationWorkloadEvidence $mode $result.Output $result.Error -FocusedConfiguredUpdate:$ConfiguredUpdateDiagnostic
         foreach($line in $workloadEvidence.Records){$record.Add($line)}
         $record.Add('Diagnostic workload: '+$workloadEvidence.Status)
         if($workloadEvidence.Status -cne 'valid' -or $workloadEvidence.HasFailure){$failed=$true}
     }
-    if($result.ExitCode -ne 0 -and !$AdoptionMigration){
+    if($result.ExitCode -ne 0 -and !$AdoptionMigration -and !$StagedAcquisition){
         if($ProbeStockTls -and $result.ExitCode -eq 1 -and $result.Error.Trim() -ceq
             'FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'){
             $record.Add('FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.')
@@ -334,6 +356,9 @@ try {
     }
     if($AdoptionMigration){
         Assert-MigrationEvidence $AdoptionMigration $result
+    }elseif($StagedAcquisition){
+        $reason='staged-acquisition'
+        Assert-StagedEvidence $result
     }elseif($DeploymentKernel -or $ConfiguredDeployment){
         if($workloadEvidence.Status -cne 'valid'){$reason='diagnostic-invalid';throw 'Workload evidence invalid.'}
         if($workloadEvidence.HasFailure){$reason='diagnostic-failed';throw 'Workload failure record present.'}
@@ -347,31 +372,20 @@ try {
         $expected=@(1..12 | ForEach-Object {'U{0:d2}' -f $_})
         if(($ids -join ' ') -cne ($expected -join ' ') -or
             @($workloadEvidence.Records | Where-Object {$_ -cmatch '^Diagnostic workload: configured retirement FinalWaitRemaining '}).Count -ne 1 -or
-            @($workloadEvidence.Records | Where-Object {$_ -ceq 'PASS configured-owned-namespace-absent'}).Count -ne 1 -or
             @($workloadEvidence.Records | Where-Object {$_ -ceq 'PASS configured-owned-catalog-cleanup'}).Count -ne 1){
             throw 'Focused UPDATE proof or owned cleanup is incomplete.'
         }
     }
-    if($ConfiguredDeployment -and !$AdoptionMigration -and !$ConfiguredUpdateDiagnostic){
+    if($ConfiguredDeployment -and !$AdoptionMigration -and !$ConfiguredUpdateDiagnostic -and !$ConfiguredHistory -and !$StagedAcquisition){
         $reason='staged-acquisition'
         $record.Add('Stage: staged-acquisition-start')
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
         if($sample.ExitCode -ne 0){$reason='staged-composition-build';throw 'Staged composition sample build failed.'}
         $staged=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private,'--staged-acquisition') 240
-        $expectedStaged=@('PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied',
-            'PASS staged owned namespace absent','PASS staged owned catalog cleanup')
-        $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
-        foreach($line in $stagedLines){
-            if($line -cin $expectedStaged -or $line -cmatch '^Q243 staged budget (Overall|Functional|NamespaceCleanup) (Start|Complete|Failed) [0-9]+ [0-9]+ [0-9]+ (None|Overall|Phase|User)$'){
-                $record.Add($line)
-            }
-        }
-        if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
-        $record.Add('Staged harness exit code: '+$staged.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture))
-        if($staged.ExitCode -ne 0 -or @($expectedStaged | Where-Object { $_ -cnotin $stagedLines }).Count){
-            throw 'Staged configured acquisition failed.'
-        }
+        Assert-StagedEvidence $staged
         $record.Add('Stage: staged-acquisition-completed')
+    }
+    if($ConfiguredDeployment -and !$AdoptionMigration -and !$ConfiguredUpdateDiagnostic -and !$ConfiguredHistory -and !$StagedAcquisition){
         $firstFailedMode=$null
         foreach($mode in @('direct','previous')){
             $reason="migration-$mode"
@@ -385,10 +399,9 @@ try {
             } catch {
                 $record.Add("Stage: migration-$mode-failed")
                 if(!$firstFailedMode){$firstFailedMode=$mode}
-                # Continue only after a normal child exit and positive independent cleanup.
-                # A peer stop, timed-out child or missing cleanup still stops the shared launcher.
+                # Continue only after a normal child exit and positive catalog cleanup.
+                # A peer stop, timed-out child or missing catalog cleanup still stops the launcher.
                 if($mode -ceq 'previous' -or $migration.ExitCode -isnot [int] -or $migration.ExitCode -notin 0,1 -or
-                    "PASS migration-$mode-owned-namespace-absent" -cnotin $record -or
                     "PASS migration-$mode-owned-catalog-cleanup" -cnotin $record){break}
             }
         }

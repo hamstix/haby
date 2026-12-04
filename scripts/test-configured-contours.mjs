@@ -1,0 +1,103 @@
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { qualificationFixture } from './qualification-test-fixture.mjs';
+import { validateEvidence } from './final-qualification.mjs';
+import { configuredContourContract, verifyConfiguredContours } from './configured-contours.mjs';
+
+const source = 'a'.repeat(40);
+const runId = 42;
+const attempt = 1;
+const method = 'Haby.Kubernetes.Qualification.ConfiguredDeploymentCases.Run';
+const plan = JSON.parse(readFileSync(new URL('../tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json', import.meta.url)));
+plan.configuredContourContract = configuredContourContract;
+const knownCases = readFileSync(new URL('kubernetes-qualification-diagnostics.ps1', import.meta.url), 'utf8');
+const caseById = new Map(Array.from(knownCases.matchAll(/'PASS configured-([CRBAU][0-9]{2}-[a-zA-Z0-9-]+)'/g),
+  match => [match[1].slice(0, 3), `PASS configured-${match[1]}`]));
+const historical = 'C01 C02 C03 C04 C05 C06 C13 C07 C12 R01 R04 R06 R05 A01 B01 B02 B03 B04 C08 A02 R02 C09 R03 C10 C11 A03 R07 R08'.split(' ');
+const updates = Array.from({ length: 12 }, (_, i) => 'U' + String(i + 1).padStart(2, '0'));
+const cleanup = ['Diagnostic workload: valid', 'PASS configured-owned-catalog-cleanup'];
+const staged = ['PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied',
+  'PASS staged owned catalog cleanup', 'Staged harness exit code: 0'];
+
+function fixture() {
+  const members = new Map();
+  function add(mode, ordinal, lines) {
+    const evidence = ['Evidence ID: ' + String(ordinal).repeat(32), 'Run ID: haby179-' + String(ordinal).repeat(12), `Source: ${source}`,
+      'Dirty: False', ...lines, 'Harness: PASS', 'Run-owned container and 4 anonymous volumes absent.', 'Run-owned private directory removed.'];
+    members.set(`contours/${mode}.txt`, Buffer.from(evidence.join('\n')));
+  }
+  add('history', 1, [...historical.map(id => caseById.get(id)), ...cleanup]);
+  add('update', 2, [caseById.get('B03'), ...updates.map(id => caseById.get(id)), ...cleanup,
+    'Diagnostic workload: configured retirement FinalWaitRemaining 101614']);
+  add('staged', 5, staged);
+  for (const [mode, ordinal, proof] of [
+    ['direct', 3, 'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'],
+    ['previous', 4, 'PASS mixed previous-source adoption, authenticated same-UID successor and Applied']
+  ]) add(mode, ordinal, [proof, `Migration ${mode} exit: 0`, `PASS migration-${mode}-owned-catalog-cleanup`]);
+  return members;
+}
+
+test('configured contours bind disjoint proof and cleanup to each member and digest', () => {
+  const files = fixture();
+  const { cases, receipt } = verifyConfiguredContours(files, plan, source, runId, attempt);
+  assert.equal(cases.length, 40);
+  assert.equal(new Set(cases.map(row => row.case)).size, 40);
+  assert.equal(receipt.runId, runId);
+  assert.equal(receipt.attempt, attempt);
+  assert.equal(receipt.contours.length, 5);
+  for (const row of receipt.contours) {
+    assert.equal(row.sha256, createHash('sha256').update(files.get(`contours/${row.mode}.txt`)).digest('hex'));
+  }
+});
+
+for (const [name, mode, old, replacement] of [
+  ['foreign source', 'update', source, 'b'.repeat(40)],
+  ['foreign run reuse', 'update', `Run ID: haby179-${'2'.repeat(12)}`, `Run ID: haby179-${'1'.repeat(12)}`],
+  ['duplicate case', 'update', caseById.get('U12'), caseById.get('U11')],
+  ['missing B03', 'update', caseById.get('B03'), ''],
+  ['failed cleanup', 'staged', staged[1], 'cleanup: FAIL'],
+  ['wrong migration mode', 'direct', 'Migration direct exit: 0', 'Migration previous exit: 0'],
+  ['missing migration cleanup', 'previous', 'PASS migration-previous-owned-catalog-cleanup', ''],
+  ['missing node cleanup', 'previous', 'Run-owned private directory removed.', '']
+]) test(`configured contours reject ${name}`, () => {
+  const members = fixture();
+  const key = `contours/${mode}.txt`;
+  const content = members.get(key).toString();
+  assert.ok(content.includes(old));
+  members.set(key, Buffer.from(content.replace(old, replacement)));
+  assert.throws(() => verifyConfiguredContours(members, plan, source, runId, attempt), /Invalid configured contour/);
+});
+
+test('configured contours reject missing members and unsupported receipt routes', () => {
+  const members = fixture();
+  members.delete('contours/update.txt');
+  assert.throws(() => verifyConfiguredContours(members, plan, source, runId, attempt), /Invalid configured contour/);
+  assert.throws(() => verifyConfiguredContours(fixture(), { ...plan, configuredContourContract: null }, source, runId, attempt), /Invalid configured contour/);
+  assert.throws(() => verifyConfiguredContours(fixture(), plan, source, runId, 0), /Invalid configured contour/);
+});
+
+test('installed Merge and Final reject mismatched split receipt digest or invocation', () => {
+  const members = fixture();
+  const { cases, receipt } = verifyConfiguredContours(members, plan, source, runId, attempt);
+  for (const purpose of ['merge', 'release']) {
+    const full = qualificationFixture({ merge: source });
+    full.plan.configuredContourContract = configuredContourContract;
+    full.plan.entries = full.plan.entries.filter(row => row.gate !== 'kubernetes-configured-deployment')
+      .concat(plan.entries.filter(row => row.gate === 'kubernetes-configured-deployment'));
+    const configured = full.artifacts.get(full.names.configured);
+    for (const [file, contents] of members) configured.set(file, contents);
+    configured.set('evidence.txt', members.get('contours/history.txt'));
+    full.put('configured', 'cases.json', cases);
+    full.put('configured', 'gate.json', { source, status: 'complete', gate: 'kubernetes-configured-deployment', cases: 40, dirty: false });
+    full.put('configured', 'contours.json', receipt);
+    assert.ok(validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId)
+      .some(gate => gate.gate === 'kubernetes-configured-deployment' && gate.cases === 40));
+    assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId + 1), /contour assurance failed/);
+    const changed = structuredClone(receipt);
+    changed.contours[0].sha256 = 'f'.repeat(64);
+    full.put('configured', 'contours.json', changed);
+    assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId), /contour assurance failed/);
+  }
+});
