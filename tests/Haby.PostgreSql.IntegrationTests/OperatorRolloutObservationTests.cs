@@ -5,8 +5,10 @@ using Haby.Domain;
 using Haby.Operator.Contracts;
 using Haby.Operator.Host;
 using Haby.Persistence.PostgreSql;
+using Haby.TestDiagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace Haby.PostgreSql.IntegrationTests;
@@ -151,8 +153,14 @@ public sealed partial class DurableDeploymentPlanningTests
         var scenario = await RolloutScenario(configured: false); var deployment = new ConfiguredSubmissionFixture(); var identity = new IdentityFixture();
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         var actions = await PrepareRollout(services, scenario, deployment, identity, configured: false); await SubmitRollout(actions, scenario, deployment);
+        var receiptIdentity = new CompositionDiagnosticIdentity("unknown", "unknown", "unknown", "unknown", "unknown", "unknown");
+        var receipts = new List<string>();
+        var recorder = new CompositionExceptionDiagnostics(receiptIdentity, () => CompositionDiagnosticStage.PreviousSourceSuccessorWait,
+            _ => { }, writeWait: receipts.Add);
+        using var loggerFactory = LoggerFactory.Create(logging => logging.SetMinimumLevel(LogLevel.Debug).AddProvider(recorder));
         var facade = new PostgreSqlOperatorRolloutObservation(services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
-            ConfigurationPreparation(services).Preparation, actions, new(), scenario.Time, deployment.Contract.Action, identity.Contract.Action);
+            ConfigurationPreparation(services).Preparation, actions, new(), scenario.Time, deployment.Contract.Action, identity.Contract.Action,
+            logger: loggerFactory.CreateLogger<PostgreSqlOperatorRolloutObservation>());
         var gate = services.GetRequiredService<DurableOperationSerialization>();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -166,11 +174,17 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(GenerationReadinessOutcome.Deadline, blocked.Outcome); Assert.Equal(0, deployment.ReadinessReads);
         }
         finally { release.SetResult(); await holding; }
-        var expired = await facade.WaitAsync(scenario.Commit.DeploymentId, scenario.Commit.Generation, "arrival-expired", "public-operator",
-            null, scenario.Time.GetUtcNow().AddSeconds(-1), default);
-        Assert.Equal(GenerationReadinessOutcome.Deadline, expired.Outcome); Assert.Equal(0, deployment.ReadinessReads);
+        var blockedReceipt = Assert.Single(receipts).Split(' ');
+        Assert.Equal("Deadline", blockedReceipt[^1]);
+        Assert.True(blockedReceipt[3] == "1" || blockedReceipt[5] == "1");
         var current = await facade.WaitAsync(scenario.Commit.DeploymentId, scenario.Commit.Generation, "fresh", "public-operator", new(MaximumRounds: 1), null, default);
         Assert.True(current.CurrentReady); Assert.Equal(1, deployment.ReadinessReads);
+        Assert.Single(receipts);
+        var expired = await facade.WaitAsync(scenario.Commit.DeploymentId, scenario.Commit.Generation, "arrival-expired", "public-operator",
+            null, scenario.Time.GetUtcNow().AddSeconds(-1), default);
+        Assert.Equal(GenerationReadinessOutcome.Deadline, expired.Outcome); Assert.Equal(1, deployment.ReadinessReads);
+        Assert.Equal(2, receipts.Count);
+        Assert.Matches(@"^Inspect \d+ 0 0 0 1 Deadline$", receipts[1]);
     }
 
 }

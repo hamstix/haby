@@ -186,6 +186,30 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         }
     }
     if($Mode -ceq 'previous' -and $exit -cne 0){
+        $waitTimingPrefix='Q331 migration wait-timing '
+        $waitTimings=@($lines | Where-Object { $_.StartsWith($waitTimingPrefix, [StringComparison]::Ordinal) })
+        if($waitTimings.Count -gt 0){
+            $waitPattern='^Q331 migration wait-timing (Inspect|Gate|Prepare|Sample|SampleClosure|FinishClosure|UpdateCompletion) ([0-9]{1,6}) ([01]) ([01]) ([01]) ([01]) (Deadline|Canceled)$'
+            $validWaitTiming=$waitTimings.Count -eq 1 -and $waitTimings[0] -cmatch $waitPattern
+            if($validWaitTiming){
+                $stage, $elapsed, $caller, $inner, $window, $outcome=$Matches[1], [int]$Matches[2], $Matches[3], $Matches[5], $Matches[6], $Matches[7]
+                $waitEntry='Q331 migration wait successor entry'
+                $waitResults=@($lines | Where-Object { $_ -clike 'Q331 migration wait successor *' -and $_ -cne $waitEntry })
+                $expectedReply=if($outcome -ceq 'Deadline'){'^Q331 migration wait successor return deadline none 0 0 0 missing none none$'}
+                    else{'^Q331 migration wait successor (return canceled none 0 0 0 missing none none|no-reply (rpc-cancelled|caller-cancelled))$'}
+                $validWaitTiming=$elapsed -le 360000 -and ($inner -ceq '0' -or $stage -cin @('SampleClosure','FinishClosure')) -and
+                    ($window -ceq '0' -or ($stage -ceq 'Inspect' -and $outcome -ceq 'Deadline')) -and
+                    ($outcome -ceq 'Deadline' -or $caller -ceq '1') -and
+                    ($successorSubmit -join ' ') -ceq 'submitted none none' -and
+                    @($lines | Where-Object { $_ -ceq $waitEntry }).Count -eq 1 -and
+                    $waitResults.Count -eq 1 -and $waitResults[0] -cmatch $expectedReply -and
+                    [Array]::IndexOf($lines,$waitEntry) -lt [Array]::IndexOf($lines,$waitResults[0]) -and
+                    [Array]::IndexOf($lines,$waitResults[0]) -lt [Array]::IndexOf($lines,$waitTimings[0]) -and
+                    !($lines -cmatch '^Q331 migration boundary (delivery-start|delivery-complete|terminal-checks-complete|composition-stopped)(?: |$)')
+            }
+            if($validWaitTiming){$record.Add($waitTimings[0].Replace($waitTimingPrefix, 'Migration previous wait-timing ', [StringComparison]::Ordinal))}
+            else{$record.Add('Migration previous wait-timing: invalid')}
+        }
         $timingPrefix='Q331 migration publication-timing '
         $timings=@($lines | Where-Object { $_.StartsWith($timingPrefix, [StringComparison]::Ordinal) })
         if($timings.Count -gt 0){

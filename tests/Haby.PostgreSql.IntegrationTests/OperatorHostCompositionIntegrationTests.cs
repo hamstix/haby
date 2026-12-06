@@ -149,6 +149,7 @@ public sealed partial class OperatorHostIntegrationTests
         internal int? DiagnosticExitCode { get; private set; }
         private readonly string? _stagePath;
         private readonly string? _publicationPath;
+        private readonly string? _waitPath;
         internal CompositionProcess(string binary, string connection, string working, string[] args, bool retainDiagnostics = false)
         {
             var start = new ProcessStartInfo("dotnet")
@@ -189,6 +190,7 @@ public sealed partial class OperatorHostIntegrationTests
                 var recordsPath = Path.Combine(output, "composition-" + id + ".exceptions.jsonl");
                 start.Environment["HABY_TEST_COMPOSITION_RECORDS"] = recordsPath;
                 _publicationPath = recordsPath + ".publication";
+                _waitPath = recordsPath + ".wait";
             }
             _process = Process.Start(start)!;
             _error = _process.StandardError.ReadToEndAsync();
@@ -205,17 +207,22 @@ public sealed partial class OperatorHostIntegrationTests
             try { return await body(); }
             finally { SetDiagnosticStage(CompositionDiagnosticStage.Inactive); }
         }
-        internal string? ReadPublicationTiming()
+        internal string? ReadPublicationTiming() => ReadDiagnostic(_publicationPath,
+            CompositionExceptionDiagnostics.PublicationMaximumBytes, CompositionExceptionDiagnostics.IsPublicationTiming);
+        internal string? ReadWaitTiming() => ReadDiagnostic(_waitPath,
+            CompositionExceptionDiagnostics.WaitMaximumBytes, CompositionExceptionDiagnostics.IsWaitTiming);
+
+        private static string? ReadDiagnostic(string? path, int maximumBytes, Func<string, bool> validate)
         {
-            if (_publicationPath is null) return null;
+            if (path is null) return null;
             try
             {
-                using var input = File.OpenRead(_publicationPath);
-                Span<byte> bytes = stackalloc byte[CompositionExceptionDiagnostics.PublicationMaximumBytes + 1];
+                using var input = File.OpenRead(path);
+                Span<byte> bytes = stackalloc byte[maximumBytes + 1];
                 var count = input.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
                 if (count < 2 || count == bytes.Length || bytes[count - 1] != (byte)'\n') return null;
                 var line = System.Text.Encoding.ASCII.GetString(bytes[..(count - 1)]);
-                return CompositionExceptionDiagnostics.IsPublicationTiming(line) ? line : null;
+                return validate(line) ? line : null;
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
         }

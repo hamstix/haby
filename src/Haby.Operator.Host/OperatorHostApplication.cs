@@ -267,7 +267,8 @@ public static class OperatorHostApplication
         builder.Services.AddSingleton<IOperatorRolloutObservation>(p => new PostgreSqlOperatorRolloutObservation(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<InternalWorkloadConfiguration>(), p.GetRequiredService<InternalDurableActions>(), observationLimits,
-            p.GetRequiredService<TimeProvider>(), InternalDeploymentAction.Create, InternalRuntimeIdentityAction.Create, batchLimits));
+            p.GetRequiredService<TimeProvider>(), InternalDeploymentAction.Create, InternalRuntimeIdentityAction.Create, batchLimits,
+            p.GetRequiredService<ILogger<PostgreSqlOperatorRolloutObservation>>()));
         builder.Services.AddSingleton<IProviderAliasResolver, PostgreSqlProviderAliasResolver>();
         builder.Services.AddPostgreSqlDurableDesiredStateCommitter();
         // Explicit pilot storage choice under ADR-006: database rows and backups contain recoverable secrets.

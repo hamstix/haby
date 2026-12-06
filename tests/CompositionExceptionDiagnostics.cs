@@ -7,13 +7,13 @@ using Microsoft.Extensions.Logging;
 namespace Haby.TestDiagnostics;
 
 // Linked only into the verification executable and its tests. Never serializes an Exception.
-internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization, PreviousSourceSuccessorSubmit }
+internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization, PreviousSourceSuccessorSubmit, PreviousSourceSuccessorWait }
 internal sealed record CompositionDiagnosticIdentity(string Source, string SampleSha256, string PersistenceSha256,
     string ApplicationSha256, string TestSource, string TestSha256);
 internal sealed record CompositionExceptionRecord(CompositionDiagnosticIdentity Identity, CompositionDiagnosticStage Stage, string Type, string[] Frames);
 
 internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdentity identity,
-    Func<CompositionDiagnosticStage> stage, Action<string> write, Action<string>? writePublication = null) : ILoggerProvider
+    Func<CompositionDiagnosticStage> stage, Action<string> write, Action<string>? writePublication = null, Action<string>? writeWait = null) : ILoggerProvider
 {
     internal const int MaxRecords = 16;
     internal const int MaxFrames = 24;
@@ -23,6 +23,9 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     internal const string PublicationCategory = "Haby.Persistence.PostgreSql.PostgreSqlWorkloadSubmission";
     private int _records;
     private int _publicationRecords;
+    internal const int WaitMaximumBytes = 96;
+    internal const string WaitCategory = "Haby.Persistence.PostgreSql.PostgreSqlOperatorRolloutObservation";
+    private int _waitRecords;
     private readonly CompositionDiagnosticIdentity _identity = new(Hex(identity.Source, 40), Hex(identity.SampleSha256, 64),
         Hex(identity.PersistenceSha256, 64), Hex(identity.ApplicationSha256, 64), Hex(identity.TestSource, 40), Hex(identity.TestSha256, 64));
 
@@ -41,7 +44,8 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
             var value = JsonSerializer.Deserialize(File.ReadAllText(identityPath), CompositionDiagnosticJson.Default.CompositionDiagnosticIdentity);
             return value is null ? null : new(value, () => new FileInfo(stagePath).Length <= 64 && Enum.TryParse<CompositionDiagnosticStage>(File.ReadAllText(stagePath), out var current) ? current : CompositionDiagnosticStage.Inactive,
                 line => File.AppendAllText(outputPath, line + Environment.NewLine),
-                line => File.AppendAllText(outputPath + ".publication", line + "\n"));
+                line => File.AppendAllText(outputPath + ".publication", line + "\n"),
+                line => File.AppendAllText(outputPath + ".wait", line + "\n"));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
@@ -132,6 +136,39 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
         }
     }
 
+    internal static bool IsWaitTiming(string line)
+    {
+        if (line.Length > WaitMaximumBytes) return false;
+        var fields = line.Split(' ');
+        return fields.Length == 7 &&
+            fields[0] is "Inspect" or "Gate" or "Prepare" or "Sample" or "SampleClosure" or "FinishClosure" or "UpdateCompletion" &&
+            fields[1].Length is > 0 and <= 6 && int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out var elapsed) && elapsed <= 360000 &&
+            fields[2] is "0" or "1" && fields[3] is "0" or "1" && fields[4] is "0" or "1" && fields[5] is "0" or "1" &&
+            (fields[4] == "0" || fields[0] is "SampleClosure" or "FinishClosure") &&
+            (fields[5] == "0" || fields[0] == "Inspect" && fields[6] == "Deadline") &&
+            (fields[6] == "Deadline" || fields[6] == "Canceled" && fields[2] == "1");
+    }
+
+    private bool WaitActive()
+    {
+        try { return writeWait is not null && stage() == CompositionDiagnosticStage.PreviousSourceSuccessorWait; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private void RecordWait(string line)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (_waitRecords >= 2 || !WaitActive() || !IsWaitTiming(line)) return;
+                writeWait!(line);
+                _waitRecords++;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
     private static string Hex(string? value, int length) => value?.Length == length && value.All(char.IsAsciiHexDigit) ? value.ToLowerInvariant() : "unknown";
     private static string Name(string? value) => new((value ?? "unknown").Take(MaxName)
         .Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '+' or '`' or '<' or '>' ? c : '_').ToArray());
@@ -141,12 +178,19 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) =>
-            logLevel != LogLevel.Debug || category != PublicationCategory || owner.PublicationActive();
+            logLevel != LogLevel.Debug || category switch
+            {
+                PublicationCategory => owner.PublicationActive(),
+                WaitCategory => owner.WaitActive(),
+                _ => true
+            };
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
             if (exception is not null) owner.Record(exception);
             else if (category == PublicationCategory && logLevel == LogLevel.Debug && eventId.Id == 2292 && eventId.Name == "PublicationFailureTiming" && state is string receipt)
                 owner.RecordPublication(receipt);
+            else if (category == WaitCategory && logLevel == LogLevel.Debug && eventId.Id == 2293 && eventId.Name == "WaitFailureTiming" && state is string wait)
+                owner.RecordWait(wait);
         }
     }
 }

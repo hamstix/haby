@@ -724,12 +724,22 @@ public sealed partial class PostgreSqlPairImportTests
                                     Console.WriteLine("Q331 migration publication-timing " + timing);
                                 throw;
                             }
-                            var migrated = await WaitMigrationAsync(client, new()
+                            GenerationReadinessReply migrated;
+                            try
                             {
-                                DeploymentId = generation.DeploymentId, Generation = generation.Generation,
-                                RequestId = "migration-successor-wait",
-                                Settings = MigrationWaitSettings(cluster.Adoption, successor: true)
-                            }, "successor", successorSubmit.Progress?.SubmittedId ?? "", cluster.Token);
+                                migrated = await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.PreviousSourceSuccessorWait,
+                                    () => WaitMigrationAsync(client, new()
+                                    {
+                                        DeploymentId = generation.DeploymentId, Generation = generation.Generation,
+                                        RequestId = "migration-successor-wait",
+                                        Settings = MigrationWaitSettings(cluster.Adoption, successor: true)
+                                    }, "successor", successorSubmit.Progress?.SubmittedId ?? "", cluster.Token));
+                            }
+                            finally
+                            {
+                                if (child.ReadWaitTiming() is { } timing)
+                                    Console.WriteLine("Q331 migration wait-timing " + timing);
+                            }
                             NotePendingMigration(cluster, migrated, successorSubmit.Progress?.SubmittedId ?? "", successor: true);
                             Assert.True(HasExactMigrationCompletion(migrated, successorSubmit.Progress?.SubmittedId, generation.Generation));
                         }

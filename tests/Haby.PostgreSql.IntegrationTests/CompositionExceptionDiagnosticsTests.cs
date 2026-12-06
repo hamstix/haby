@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Haby.Application;
+using Haby.Persistence.PostgreSql;
 using Haby.TestDiagnostics;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -42,6 +44,55 @@ public sealed partial class HostFailureDiagnosticsTests
         Assert.Equal(new[] { valid, valid }, observed); // Two is visibly ambiguous to the reader.
     }
 
+    private static void CheckWaitReceipt(CompositionDiagnosticIdentity identity, string secret)
+    {
+        var clock = new FixedWaitClock();
+        using var canceled = new CancellationTokenSource();
+        canceled.Cancel();
+        var stopped = canceled.Token;
+        Assert.Null(WaitFailureTiming.TryStart(null, clock, 0));
+
+        foreach (var (phase, outcome, caller, linked, closure, window, expected) in new[]
+        {
+            (WaitFailureStage.Gate, GenerationReadinessOutcome.Deadline, default(CancellationToken), stopped, default(CancellationToken), false, "Gate 42000 0 1 0 0 Deadline"),
+            (WaitFailureStage.SampleClosure, GenerationReadinessOutcome.Deadline, default, default, stopped, false, "SampleClosure 42000 0 0 1 0 Deadline"),
+            (WaitFailureStage.FinishClosure, GenerationReadinessOutcome.Deadline, default, stopped, stopped, false, "FinishClosure 42000 0 1 1 0 Deadline"),
+            (WaitFailureStage.Sample, GenerationReadinessOutcome.Canceled, stopped, stopped, default, false, "Sample 42000 1 1 0 0 Canceled"),
+            (WaitFailureStage.Prepare, GenerationReadinessOutcome.Deadline, default, default, default, false, "Prepare 42000 0 0 0 0 Deadline"),
+            (WaitFailureStage.Inspect, GenerationReadinessOutcome.Deadline, default, default, default, true, "Inspect 42000 0 0 0 1 Deadline")
+        })
+        {
+            var stage = CompositionDiagnosticStage.DiagnosticSentinel;
+            var observed = new List<string>();
+            using var provider = new CompositionExceptionDiagnostics(identity, () => stage,
+                _ => throw new InvalidOperationException(secret), writeWait: observed.Add);
+            var logger = provider.CreateLogger(CompositionExceptionDiagnostics.WaitCategory);
+            Assert.Null(WaitFailureTiming.TryStart(logger, clock, 0));
+            stage = CompositionDiagnosticStage.PreviousSourceSuccessorWait;
+            var timing = Assert.IsType<WaitFailureTiming>(WaitFailureTiming.TryStart(logger, clock, 0));
+            timing.Mark(phase, closure);
+            timing.Emit(GenerationReadinessOutcome.Observed, caller, linked);
+            var eventId = new EventId(WaitFailureTiming.EventNumber, WaitFailureTiming.EventName);
+            logger.Log(LogLevel.Debug, eventId, secret, null, static (value, _) => value);
+            logger.Log(LogLevel.Debug, eventId, "Gate 42000 0 0 1 0 Deadline", null, static (value, _) => value);
+            logger.Log(LogLevel.Debug, eventId, "Gate 42000 0 0 0 0 Canceled", null, static (value, _) => value);
+            logger.Log(LogLevel.Debug, eventId, "Gate 360001 0 1 0 0 Deadline", null, static (value, _) => value);
+            Assert.Empty(observed);
+            for (var index = 0; index < 3; index++) timing.Emit(outcome, caller, linked, window);
+            Assert.Equal(new[] { expected, expected }, observed);
+        }
+        using var broken = new CompositionExceptionDiagnostics(identity, () => CompositionDiagnosticStage.PreviousSourceSuccessorWait,
+            _ => { }, writeWait: _ => throw new InvalidOperationException(secret));
+        WaitFailureTiming.TryStart(broken.CreateLogger(CompositionExceptionDiagnostics.WaitCategory), clock, 0)!
+            .Emit(GenerationReadinessOutcome.Deadline, default);
+    }
+
+    private sealed class FixedWaitClock : TimeProvider
+    {
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => 42000;
+    }
+
     private sealed class DiagnosticSecretException : Exception
     {
         public override string Message => throw new InvalidOperationException("SECRET-MESSAGE-MUST-NOT-BE-READ");
@@ -73,6 +124,7 @@ public sealed partial class HostFailureDiagnosticsTests
         Assert.DoesNotContain(secret, lines.Single());
         Assert.DoesNotContain("SECRET-", lines.Single());
         CheckPublicationReceipt(identity, secret);
+        CheckWaitReceipt(identity, secret);
         var root = Path.Combine(Path.GetTempPath(), "haby-composition-sentinel-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try

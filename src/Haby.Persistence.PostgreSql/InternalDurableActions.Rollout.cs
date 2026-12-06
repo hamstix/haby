@@ -23,9 +23,9 @@ internal sealed partial class InternalDurableActions
     // Trusted public composition supplies the original total-budget timestamp and token.
     internal ValueTask<RolloutResult> ObserveOperatorRolloutAsync(DurableChangeSetCommit accepted, string request, string actor,
         RolloutOptions options, long started, TimeSpan totalBudget, CancellationToken callerToken, CancellationToken token,
-        BatchMemberObservation? batch = null) =>
+        BatchMemberObservation? batch = null, WaitFailureTiming? timing = null) =>
         serialization.RunAsync(RolloutKey(accepted), () => ObserveRolloutCoreAsync(accepted, request, options, started,
-            callerToken, token, actor, true, totalBudget, batch), token);
+            callerToken, token, actor, true, totalBudget, batch, timing: timing), token);
 
     private async ValueTask<ObservationCall> BeginObservationCallAsync(DurableChangeSetCommit accepted, string request,
         RolloutOptions? options, RolloutResume[]? resumes, string actor, CancellationToken token, bool publicRequest = false, BatchReadBudget? batch = null, bool updateWait = false, RecipientObservationOptions? recipientOptions = null)
@@ -93,12 +93,14 @@ internal sealed partial class InternalDurableActions
     }
     private async ValueTask<RolloutResult> ObserveRolloutCoreAsync(DurableChangeSetCommit accepted, string request,
         RolloutOptions options, long started, CancellationToken callerToken, CancellationToken callToken,
-        string actor = "observer", bool publicRequest = false, TimeSpan? totalBudget = null, BatchMemberObservation? batch = null, bool updateWait = false, RecipientObservationOptions? recipientOptions = null)
+        string actor = "observer", bool publicRequest = false, TimeSpan? totalBudget = null, BatchMemberObservation? batch = null, bool updateWait = false, RecipientObservationOptions? recipientOptions = null,
+        WaitFailureTiming? timing = null)
     {
         callToken.ThrowIfCancellationRequested();
         var requestBudget = totalBudget ?? TimeSpan.FromMilliseconds(options.RequestMilliseconds);
         if (clock.GetElapsedTime(started) >= requestBudget) throw new OperationCanceledException(callToken);
         batch?.Start();
+        timing?.Mark(WaitFailureStage.Prepare);
         if (publicRequest && !updateWait)
         {
             await using var db = await contexts.CreateDbContextAsync(callToken);
@@ -141,6 +143,7 @@ internal sealed partial class InternalDurableActions
                 using var readBudget = CancellationTokenSource.CreateLinkedTokenSource(callToken); readBudget.CancelAfter(readLimit);
                 using var activeBudget = CancellationTokenSource.CreateLinkedTokenSource(readBudget.Token);
                 activeBudget.CancelAfter(activeLimit > TimeSpan.Zero ? activeLimit : TimeSpan.FromMilliseconds(1));
+                timing?.Mark(WaitFailureStage.Sample);
                 var reservation = await ReserveReadAsync(call, member, round, knownExpired, recoveryConsumed.Contains(member.Subject),
                     monotonicRemaining > TimeSpan.Zero, callToken, publicRequest, batch?.Budget);
                 if (reservation.Expired) expiredMembers.Add(member.Subject);
@@ -183,10 +186,16 @@ internal sealed partial class InternalDurableActions
                 }
                 // Single-generation closure has a finite grace; batch closure retains the original deadline.
                 using var publish = ClosureBudget();
+                timing?.Mark(WaitFailureStage.SampleClosure, publish.Token);
                 var publication = await PublishReadAsync(call, member, reservation.Id.Value, observed, samples, observations, publish.Token, batch?.Budget);
                 if (publication.Expired) expiredMembers.Add(member.Subject);
-                if (publication.Completed is not null) return call.UpdateWait
-                    ? await CompleteUpdateGuardedAsync(call, publication.Completed, options, recipientOptions!, callToken) : publication.Completed;
+                if (publication.Completed is not null)
+                {
+                    timing?.Mark(WaitFailureStage.UpdateCompletion);
+                    return call.UpdateWait
+                        ? await CompleteUpdateGuardedAsync(call, publication.Completed, options, recipientOptions!, callToken) : publication.Completed;
+                }
+                timing?.Mark(WaitFailureStage.Sample);
                 var current = publication.Current;
                 observations[member.Subject] = current ? observed : new(RolloutOutcome.Refused, "attempt-superseded");
                 if (current) samples[member.Subject] = reservation.Id.Value;
@@ -202,6 +211,7 @@ internal sealed partial class InternalDurableActions
             catch (OperationCanceledException) { stop = callerToken.IsCancellationRequested ? RolloutStop.Canceled : RolloutStop.RequestDeadline; break; }
         }
         using var finalBudget = ClosureBudget();
+        timing?.Mark(WaitFailureStage.FinishClosure, finalBudget.Token);
         return await FinishObservationCallAsync(call, observations, stop, finalBudget.Token, batch?.Budget);
 
         CancellationTokenSource ClosureBudget() => batch is null
