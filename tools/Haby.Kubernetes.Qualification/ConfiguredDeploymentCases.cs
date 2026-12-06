@@ -24,6 +24,18 @@ using Microsoft.Extensions.Logging;
 internal static class ConfiguredDeploymentCases
 {
     private sealed class LostConfirmation : IOException;
+    internal static async Task<bool> HasAdmittedResourcesAsync(ManifestOperator.ManifestOperatorClient client,
+        GenerationRequest request, CancellationToken token)
+    {
+        var executed = await client.ExecuteGenerationAsync(request, cancellationToken: token);
+        return executed.Status == GenerationExecutionStatus.ResourcesReady &&
+            Guid.TryParse(executed.ExecutionId, out var executionId) && executionId != Guid.Empty &&
+            executed.Progress is { RequiresSeparateWorkloadAdvance: true, ResourcesReady: not null } progress &&
+            progress.DeploymentId == request.DeploymentId && progress.Generation == request.Generation &&
+            progress.DesiredGeneration == request.Generation && progress.Completed == progress.Total &&
+            (!progress.HasAppliedGeneration || progress.AppliedGeneration < request.Generation);
+    }
+
     internal static async Task Run(Kubernetes admin, Uri api, string directory, ConfiguredLifecycle lifetime, PostgreSqlFixture? fixture = null, bool focusedUpdate = false, bool historyOnly = false)
     {
         var token = lifetime.Functional.Token;
@@ -234,6 +246,8 @@ internal static class ConfiguredDeploymentCases
                 { HttpHandler = new HttpClientHandler { ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator } });
                 var client = OperatorTestCredentials.Client(channel, issuedCredential);
                 var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = scenario.Commit.Generation.Value };
+                if (!await HasAdmittedResourcesAsync(client, request, token))
+                    throw new InvalidOperationException("Configured initial Resource admission failed.");
                 loseIdentityConfirmation = true;
                 WorkloadSubmissionReply partial;
                 var firstStatus = Grpc.Core.StatusCode.Unknown;
@@ -357,7 +371,10 @@ internal static class ConfiguredDeploymentCases
                 await using (var peerRead = await contexts.CreateDbContextAsync(token))
                     updateEnvelope["manifest"]!["metadata"]!["id"] = (await peerRead.DeploymentGenerations.AsNoTracking().SingleAsync(x =>
                         x.DeploymentId == Guid.Parse(peer.DeploymentId.ToString()) && x.Generation == peer.Generation.Value, token)).Inputs().Providers.Declaration.ApplicationId.Value;
-                var submittedPeer = await client.SubmitGenerationAsync(new GenerationRequest { DeploymentId = peer.DeploymentId.ToString(), Generation = peer.Generation.Value }, cancellationToken: token);
+                var peerRequest = new GenerationRequest { DeploymentId = peer.DeploymentId.ToString(), Generation = peer.Generation.Value };
+                if (!await HasAdmittedResourcesAsync(client, peerRequest, token))
+                    throw new InvalidOperationException("Configured peer Resource admission failed.");
+                var submittedPeer = await client.SubmitGenerationAsync(peerRequest, cancellationToken: token);
                 DeploymentIntent disabledIntent;
                 await using (var read = await contexts.CreateDbContextAsync(token))
                     disabledIntent = DeploymentIntents.Decode((await read.ActionIntents.AsNoTracking().SingleAsync(x =>
@@ -455,7 +472,10 @@ internal static class ConfiguredDeploymentCases
                 using var channel = GrpcChannel.ForAddress(LocalOperatorEndpoint(activeHost!.Urls.Single()), new GrpcChannelOptions
                 { HttpHandler = new HttpClientHandler { ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator } });
                 var client = OperatorTestCredentials.Client(channel, OperatorTestCredentials.Credential(activeHost.Urls.Single()));
-                var submitted = await client.SubmitGenerationAsync(new GenerationRequest { DeploymentId = blocked.DeploymentId.ToString(), Generation = blocked.Generation.Value }, cancellationToken: token);
+                var blockedRequest = new GenerationRequest { DeploymentId = blocked.DeploymentId.ToString(), Generation = blocked.Generation.Value };
+                if (!await HasAdmittedResourcesAsync(client, blockedRequest, token))
+                    throw new InvalidOperationException("Configured unready Resource admission failed.");
+                var submitted = await client.SubmitGenerationAsync(blockedRequest, cancellationToken: token);
                 if (submitted.Outcome != "submitted") throw new InvalidOperationException("Configured negative readiness submission failed.");
                 await using (var read = await contexts.CreateDbContextAsync(token))
                 {

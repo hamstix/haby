@@ -151,12 +151,12 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
                 'Commit' {@('Unspecified','Committed','Found','InvalidRequest','ChangeSetNotFound','PlanNotFound','PlanDoesNotBelongToChangeSet','Closed','Expired','ChangeSetStale','PlanStale','PlanInputUnavailable','UnsupportedPrecondition','UnsupportedShape','CommitNotFound','GenerationNotFound','Other')}
                 'Submit' {@('Submitted','Stopped','Cancelled','Unavailable','UnsupportedShape','NotFound','Other')}
             }
-            $boundaryStage=$parts[0] -cin @('CommitDeployment','CommitGeneration')
+            $boundaryStage=$parts[0] -cin @('CommitDeployment','CommitGeneration','ExecuteResources')
             $valid=$parts.Count -eq 3 -and (($parts[1] -ceq 'response' -and $parts[2] -cin $allowed) -or
                 ($boundaryStage -and $parts[1] -ceq 'boundary' -and $parts[2] -cin @('Missing','Different')) -or
                 ($parts[0] -ceq 'WaitAdmission' -and $parts[1] -ceq 'boundary' -and $parts[2] -cin @('MissingClock','InsufficientTime','CallerCancelled')) -or
                 (($allowed -or $boundaryStage) -and $parts[1] -ceq 'exception' -and $parts[2] -ceq 'Unexpected') -or
-                ($allowed -and $parts[1] -ceq 'no-reply' -and $parts[2] -cin @('rpc-cancelled','rpc-deadline','rpc-failed','caller-cancelled')))
+                (($allowed -or $parts[0] -ceq 'ExecuteResources') -and $parts[1] -ceq 'no-reply' -and $parts[2] -cin @('rpc-cancelled','rpc-deadline','rpc-failed','caller-cancelled')))
             if($parts[0] -ceq 'WaitAdmission'){
                 $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
                 $refusalIndex=[Array]::IndexOf($lines,$failures[0])

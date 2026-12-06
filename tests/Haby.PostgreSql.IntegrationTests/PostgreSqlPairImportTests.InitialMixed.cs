@@ -78,6 +78,7 @@ public sealed partial class PostgreSqlPairImportTests
             ConfigurationAccessReply? grant = null;
             Guid[] completedReceipts = [];
             int completedAttempts = 0;
+            string? executionId = null;
             var deliveryPort = cluster is null ? 0 : OperatorHostCompositionTests.AvailablePort();
             for (var startup = 0; startup < 2; startup++)
             {
@@ -311,7 +312,18 @@ public sealed partial class PostgreSqlPairImportTests
                     {
                         var generation = new GenerationRequest { DeploymentId = committed.DeploymentId, Generation = committed.Generation };
                         await OperatorHostIntegrationTests.AuthDenied(async () => await new ManifestOperator.ManifestOperatorClient(channel).SubmitGenerationAsync(generation));
-                        Assert.Equal("resources-not-ready", (await client.SubmitGenerationAsync(generation)).Reason);
+                        var unadmitted = await client.SubmitGenerationAsync(generation);
+                        Assert.Equal("stopped", unadmitted.Outcome);
+                        Assert.Equal("execution-not-admitted", unadmitted.Reason);
+                        Assert.Null(unadmitted.Progress);
+                        await using (var beforeExecution = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
+                        {
+                            Assert.Empty(await beforeExecution.DeploymentExecutions.AsNoTracking().ToArrayAsync());
+                            Assert.Empty(await beforeExecution.DurableOperationAttempts.AsNoTracking().ToArrayAsync());
+                            Assert.Empty(await beforeExecution.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
+                            Assert.Empty(await beforeExecution.ActionIntents.AsNoTracking().ToArrayAsync());
+                            Assert.Null((await beforeExecution.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                        }
                         var importOperation = new OperationRequest
                         {
                             DeploymentId = committed.DeploymentId, Generation = committed.Generation, OperationId = "db-import"
@@ -401,7 +413,10 @@ public sealed partial class PostgreSqlPairImportTests
                         await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
                         continue;
                     }
-                    Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = committed.DeploymentId, Generation = committed.Generation })).Status);
+                    var executed = await client.ExecuteGenerationAsync(new() { DeploymentId = committed.DeploymentId, Generation = committed.Generation });
+                    Assert.Equal(GenerationExecutionStatus.Succeeded, executed.Status);
+                    Assert.True(Guid.TryParse(executed.ExecutionId, out var acceptedExecutionId) && acceptedExecutionId != Guid.Empty);
+                    executionId = executed.ExecutionId;
                     Assert.Equal(Haby.Operator.Contracts.ConfigurationApplicationStatus.Succeeded, (await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.InitialMixedMaterialization,
                             async () => await client.MaterializeApplicationConfigurationAsync(new() { Environment = "pilot", ApplicationId = "transition-consumer" }))).Status);
                     await using (var confirmed = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
@@ -498,10 +513,17 @@ public sealed partial class PostgreSqlPairImportTests
                 {
                     var generation = new GenerationRequest { DeploymentId = committed!.DeploymentId, Generation = committed.Generation };
                     var completed = await client.ExecuteGenerationAsync(generation);
-                    Assert.Equal(GenerationExecutionStatus.ResourcesReady, completed.Status);
+                    // The initial per-operation Import admitted this generation before the Host restarted.
+                    Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, completed.Status);
+                    Assert.True(Guid.TryParse(completed.ExecutionId, out var resumedExecutionId) && resumedExecutionId != Guid.Empty);
                     Assert.True(completed.Progress.RequiresSeparateWorkloadAdvance);
                     Assert.False(completed.Progress.HasAppliedGeneration);
-                    var replay = (await client.ExecuteGenerationAsync(generation)).Progress.ResourcesReady;
+                    Assert.Equal(completed.Progress.Total, completed.Progress.Completed);
+                    Assert.NotNull(completed.Progress.ResourcesReady);
+                    var repeated = await client.ExecuteGenerationAsync(generation);
+                    Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, repeated.Status);
+                    Assert.Equal(completed.ExecutionId, repeated.ExecutionId);
+                    var replay = repeated.Progress.ResourcesReady;
                     Assert.Equal(completed.Progress.ResourcesReady, replay);
                     if (managedImport)
                     {
@@ -673,6 +695,16 @@ public sealed partial class PostgreSqlPairImportTests
                                     committedSuccessor.Commit?.Generation == generation.Generation + 1);
                                 Assert.Equal(generation.Generation + 1, committedSuccessor.Commit!.Generation);
                                 generation = new() { DeploymentId = generation.DeploymentId, Generation = committedSuccessor.Commit.Generation };
+                                receipt.Begin(MigrationSuccessorStage.ExecuteResources);
+                                var executedSuccessor = await client.ExecuteGenerationAsync(generation, cancellationToken: cluster.Token);
+                                var admitted = executedSuccessor.Status == GenerationExecutionStatus.ResourcesReady &&
+                                    Guid.TryParse(executedSuccessor.ExecutionId, out var successorExecutionId) && successorExecutionId != Guid.Empty &&
+                                    executedSuccessor.Progress is { RequiresSeparateWorkloadAdvance: true, ResourcesReady: not null } progress &&
+                                    progress.DeploymentId == generation.DeploymentId && progress.Generation == generation.Generation &&
+                                    progress.DesiredGeneration == generation.Generation && progress.Completed == progress.Total &&
+                                    progress.HasAppliedGeneration && progress.AppliedGeneration == generation.Generation - 1;
+                                receipt.Compare(executedSuccessor.Progress is not null, admitted);
+                                Assert.True(admitted);
                                 receipt.Begin(MigrationSuccessorStage.Submit);
                                 successorSubmit = await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.PreviousSourceSuccessorSubmit,
                                     () => SubmitSuccessorAsync(client, generation, cluster));
@@ -726,7 +758,11 @@ public sealed partial class PostgreSqlPairImportTests
                     await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
                     continue;
                 }
-                Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = committed!.DeploymentId, Generation = committed.Generation })).Status);
+                var existing = await client.ExecuteGenerationAsync(new() { DeploymentId = committed!.DeploymentId, Generation = committed.Generation });
+                Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, existing.Status);
+                Assert.Equal(executionId, existing.ExecutionId);
+                Assert.Equal(committed.Generation, existing.Progress.AppliedGeneration);
+                Assert.NotNull(existing.Progress.ResourcesReady);
                 var delivery = new ConfigurationDelivery.ConfigurationDeliveryClient(channel);
                 var delivered = await delivery.DeliverAsync(new() { RevisionId = grant!.Grant.Document.RevisionId }, new Metadata { { "authorization", "Bearer " + grant.Credential } });
                 using var json = JsonDocument.Parse(delivered.Json.Memory);
@@ -985,7 +1021,7 @@ public sealed partial class PostgreSqlPairImportTests
 }
 
 
-internal enum MigrationSuccessorStage { Import, ChangeSet, Plan, Check, Commit, CommitDeployment, CommitGeneration, Submit, WaitAdmission }
+internal enum MigrationSuccessorStage { Import, ChangeSet, Plan, Check, Commit, CommitDeployment, CommitGeneration, ExecuteResources, Submit, WaitAdmission }
 internal enum MigrationWaitAdmissionFailure { MissingClock, InsufficientTime, CallerCancelled }
 
 internal sealed class MigrationSuccessorEvidence

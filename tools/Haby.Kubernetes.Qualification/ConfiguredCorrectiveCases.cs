@@ -100,7 +100,10 @@ internal static class ConfiguredCorrectiveCases
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.ExecuteResource);
         var resourceExecution = await client.ExecuteGenerationAsync(originalRequest, cancellationToken: token);
-        if (resourceExecution.Status != GenerationExecutionStatus.Blocked || resourceExecution.Progress?.ResourcesReady is null ||
+        if (resourceExecution.Status != GenerationExecutionStatus.ResourcesReady ||
+            !Guid.TryParse(resourceExecution.ExecutionId, out var executionId) || executionId == Guid.Empty ||
+            resourceExecution.Progress?.ResourcesReady is null || !resourceExecution.Progress.RequiresSeparateWorkloadAdvance ||
+            resourceExecution.Progress.DeploymentId != original.DeploymentId || resourceExecution.Progress.Generation != original.Generation ||
             resourceExecution.Progress.Total == 0 || resourceExecution.Progress.Completed != resourceExecution.Progress.Total ||
             resourceExecution.Progress.HasAppliedGeneration || resourceExecution.Progress.ResourcesReady.ActiveResources != 1)
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.ResourceProof); throw new InvalidOperationException("Actual initial Resource stage did not confirm without Applied."); }
@@ -159,7 +162,9 @@ internal static class ConfiguredCorrectiveCases
             var awaitSite = ConfiguredCorrectiveWaitDiagnostics.AwaitSite.Unknown;
             try
             {
-                if ((await client.SubmitGenerationAsync(new() { DeploymentId = original.DeploymentId, Generation = accepted.Commit.Generation }, cancellationToken: token)).Outcome != "submitted")
+                var correctedRequest = new GenerationRequest { DeploymentId = original.DeploymentId, Generation = accepted.Commit.Generation };
+                if (!await ConfiguredDeploymentCases.HasAdmittedResourcesAsync(client, correctedRequest, token) ||
+                    (await client.SubmitGenerationAsync(correctedRequest, cancellationToken: token)).Outcome != "submitted")
                 { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectiveSubmit); throw new InvalidOperationException("Configured corrective continuation refused."); }
                 waitDiagnostics.Submitted();
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token); deadline.CancelAfter(TimeSpan.FromSeconds(30));
