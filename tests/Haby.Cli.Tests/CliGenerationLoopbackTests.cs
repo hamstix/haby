@@ -22,6 +22,8 @@ public sealed partial class CliLoopbackTests
         ActiveResources = 1,
         OriginalResults = 1
     };
+    private const string AdmittedExecutionId = "019d0000-0000-7000-8000-000000000002";
+
     private sealed class GenerationRegistry : ManifestOperator.ManifestOperatorBase
     {
         internal static int Executions;
@@ -34,7 +36,9 @@ public sealed partial class CliLoopbackTests
                 throw new RpcException(new Status(StatusCode.Unavailable, "secret-transport-sentinel"));
             var status = Enum.Parse<GenerationExecutionStatus>(request.DeploymentId);
             var reply = new GenerationExecutionReply { Status = status };
-            if (status is GenerationExecutionStatus.Succeeded or GenerationExecutionStatus.ResourcesReady)
+            if (status == GenerationExecutionStatus.AlreadyAdmitted)
+                reply.ExecutionId = AdmittedExecutionId;
+            else if (status is GenerationExecutionStatus.Succeeded or GenerationExecutionStatus.ResourcesReady)
             {
                 reply.Progress = new()
                 {
@@ -87,7 +91,13 @@ public sealed partial class CliLoopbackTests
             foreach (var status in Enum.GetValues<GenerationExecutionStatus>().Where(s => s != GenerationExecutionStatus.Unspecified))
                 foreach (var format in new[] { "text", "json" })
                 {
-                    var exit = status is GenerationExecutionStatus.Succeeded or GenerationExecutionStatus.ResourcesReady ? 0 : status == GenerationExecutionStatus.HandlerUnavailable ? 2 : status == GenerationExecutionStatus.Canceled ? 3 : 1;
+                    var exit = status switch
+                    {
+                        GenerationExecutionStatus.Succeeded or GenerationExecutionStatus.ResourcesReady or GenerationExecutionStatus.AlreadyAdmitted => 0,
+                        GenerationExecutionStatus.HandlerUnavailable => 2,
+                        GenerationExecutionStatus.Canceled => 3,
+                        _ => 1
+                    };
                     var args = new[] { "deployment", "generation", "execute", status.ToString(), "1", "--config", config, "-o", format };
                     using var output = new StringWriter(); using var error = new StringWriter();
                     var cli = new CliApplication(new FixedEndpoint(endpoint), new GrpcRegistryClientFactory(), output, error);
@@ -111,11 +121,18 @@ public sealed partial class CliLoopbackTests
                     void Verify(string text)
                     {
                         Assert.Contains(GenerationPresentation.Outcome(status), text);
-                        if (format != "json") return;
+                        if (format != "json")
+                        {
+                            if (status == GenerationExecutionStatus.AlreadyAdmitted)
+                                Assert.Contains("Execution: " + AdmittedExecutionId, text);
+                            return;
+                        }
                         Assert.EndsWith(Environment.NewLine, text);
                         using var json = JsonDocument.Parse(text);
                         Assert.Equal("deployment generation execute", json.RootElement.GetProperty("command").GetString());
                         Assert.Equal(GenerationPresentation.Outcome(status), json.RootElement.GetProperty("outcome").GetString());
+                        if (status == GenerationExecutionStatus.AlreadyAdmitted)
+                            Assert.Equal(AdmittedExecutionId, json.RootElement.GetProperty("data").GetProperty("executionId").GetString());
                         if (status == GenerationExecutionStatus.ResourcesReady)
                             Assert.False(json.RootElement.GetProperty("data").GetProperty("progress").TryGetProperty("appliedGeneration", out _));
                         if (status is GenerationExecutionStatus.RetryableFailure or GenerationExecutionStatus.Canceled)
