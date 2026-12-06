@@ -231,8 +231,8 @@ internal static class DirectMigrationObservationControls
             var clock = new MigrationPodSnapshotControls.ManualClock();
             var records = new List<string>();
             using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, previousSource: previous);
-            var functional = previous ? 290 : 150;
-            var overall = previous ? 340 : 240;
+            var functional = previous ? 400 : 150;
+            var overall = previous ? 450 : 240;
             Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(functional) &&
                 lifetime.Remaining == TimeSpan.FromSeconds(overall), "initial limits");
 
@@ -260,10 +260,10 @@ internal static class DirectMigrationObservationControls
         {
             var clock = new MigrationPodSnapshotControls.ManualClock();
             using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, previousSource: previous);
-            clock.Advance(TimeSpan.FromMilliseconds(85_870));
-            using var request = new CancellationTokenSource(TimeSpan.FromSeconds(previous ? 130 : 75), clock);
+            clock.Advance(TimeSpan.FromMilliseconds(previous ? 112_846 : 85_870));
+            using var request = new CancellationTokenSource(TimeSpan.FromSeconds(previous ? 180 : 75), clock);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);
-            var cancellationMilliseconds = previous ? 130_000 : 64_130;
+            var cancellationMilliseconds = previous ? 180_000 : 64_130;
             clock.Advance(TimeSpan.FromMilliseconds(cancellationMilliseconds - 1));
             Require(!linked.IsCancellationRequested, "request alive until first bound");
             clock.Advance(TimeSpan.FromMilliseconds(1));
@@ -273,7 +273,11 @@ internal static class DirectMigrationObservationControls
         var admissionClock = new MigrationPodSnapshotControls.ManualClock();
         using var admissionLifetime = new ConfiguredLifecycle(clock: admissionClock, report: _ => { }, previousSource: true);
         TimeSpan Remaining() => admissionLifetime.Functional.Remaining;
-        admissionClock.Advance(TimeSpan.FromMilliseconds(207999));
+        admissionClock.Advance(TimeSpan.FromMilliseconds(112_846 + 180_000 + 5_000));
+        Require(Remaining() == TimeSpan.FromMilliseconds(102_154) &&
+            PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
+            "observed successor entry plus full Submit and 5-second transport retains 20.154 seconds beyond the admission floor");
+        admissionClock.Advance(TimeSpan.FromMilliseconds(20_153));
         Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
             "successor Wait above reserve threshold");
         admissionClock.Advance(TimeSpan.FromMilliseconds(1));

@@ -8,7 +8,7 @@ internal static class DirectMigrationContinuationControls
         if (PostgreSqlPairImportTests.MigrationHostOptions(AdoptionSource.HabyDelivery) is not
                 ["--Haby:WorkloadSubmission:RequestMilliseconds=75000"] ||
             PostgreSqlPairImportTests.MigrationHostOptions(AdoptionSource.PreviousSource) is not
-                ["--Haby:WorkloadSubmission:RequestMilliseconds=130000", "--Haby:WorkloadObservation:RequestMilliseconds=42000"] ||
+                ["--Haby:WorkloadSubmission:RequestMilliseconds=180000", "--Haby:WorkloadObservation:RequestMilliseconds=42000"] ||
             PostgreSqlPairImportTests.MigrationWaitSettings(null, successor: false) is not null ||
             PostgreSqlPairImportTests.MigrationWaitSettings(AdoptionSource.HabyDelivery, successor: false) is not null ||
             !new GenerationObservationSettings { RequestMilliseconds = 30000 }

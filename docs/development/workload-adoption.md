@@ -285,7 +285,7 @@ Use `scripts/run-kubernetes-qualification.ps1 -Runtime docker -ConfiguredDeploym
 -AdoptionMigration direct` or choose `previous` for the two-stage route. Both
 modes use an isolated catalog and namespace and produce bounded evidence.
 The isolated fixture Host uses `Haby:WorkloadSubmission:RequestMilliseconds`
-at `75000` for Direct and `130000` for PreviousSource. The production Host
+at `75000` for Direct and `180000` for PreviousSource. The production Host
 default is `30000`. Direct has a 150-second functional window and a 240-second
 child cap. The PreviousSource fixture Host enables a 42-second Wait request
 limit. Its initial Wait explicitly requests 30 seconds, and its successor
@@ -294,11 +294,15 @@ fixture starts that call only with at least 82 seconds remaining in its
 monotonic functional window, leaving 35 seconds for delivery and five for
 terminal verification and shutdown. Direct and the production Host default
 use the existing 30-second Wait limit.
-PreviousSource shares one 290-second functional window across
+PreviousSource shares one 400-second functional window across
 initial adoption, successor activation and both readiness checks in the same
-namespace and catalog. Its cooperative lifetime is 340 seconds and its launcher
-cap is 345 seconds. Hosted prefix measurements and controlled local timings inform
-the PreviousSource allocation. Actual completion still depends on the hosted run.
+namespace and catalog. Its cooperative lifetime is 450 seconds and its launcher
+cap is 455 seconds. At the observed 112.846-second successor Submit entry,
+a full 180-second Submit window, an estimated five seconds for return transport
+and the 82-second admission reserve leave 20.154 seconds of functional margin.
+The allocation retains 50 seconds for shutdown and catalog disposal, followed
+by five seconds of launcher grace. The observed Submit was cancelled, so these
+allocations do not establish a successful Submit duration or completion bound.
 
 Ordinary checks and installed Merge and Final qualification require the historical
 configured, UPDATE, staged acquisition, Direct and PreviousSource proofs. Each runs

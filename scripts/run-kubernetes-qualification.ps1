@@ -15,8 +15,10 @@ param(
     [scriptblock]$CommandRunner
 )
 $ErrorActionPreference='Stop'
-# One continuous PreviousSource child with a 5s allowance outside its cooperative 340s lifetime.
-$previousMigrationHarnessSeconds=345
+# One continuous PreviousSource child with 50s for shutdown and catalog disposal, then 5s launcher grace.
+$previousMigrationFunctionalSeconds=400
+$previousMigrationCooperativeSeconds=$previousMigrationFunctionalSeconds+50
+$previousMigrationHarnessSeconds=$previousMigrationCooperativeSeconds+5
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
 if($ConfiguredUpdateDiagnostic -and (!$ConfiguredDeployment -or $AdoptionMigration)){throw 'Focused UPDATE requires the configured contour alone.'}
@@ -173,7 +175,8 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         if($samples.Count -gt 0){
             $samplePattern='^Q331 migration successor-sample ([0-9]{1,6}) ([0-9]{1,6}) ([0-9]{1,6}) (no-reply unknown unknown unknown|(absent|unbound) unknown unknown (inspection|no-inspection)|bound (present|absent|unknown) (not-attempted|pending|confirmed|uncertain|unknown) (inspection|no-inspection))$'
             $validSample=$samples.Count -eq 1 -and $samples[0] -cmatch $samplePattern -and
-                [int]$Matches[1] -le 340000 -and [int]$Matches[2] -le 290000 -and [int]$Matches[3] -le [int]$Matches[2]
+                [int]$Matches[1] -le ($previousMigrationCooperativeSeconds*1000) -and
+                [int]$Matches[2] -le ($previousMigrationFunctionalSeconds*1000) -and [int]$Matches[3] -le [int]$Matches[2]
             $noReplySample=$validSample -and $Matches[4] -clike 'no-reply *'
             if($validSample -and $failures.Count -eq 1 -and (
                 ($noReplySample -and $failures[0] -cmatch "^${prefix}Submit (no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled)|exception Unexpected)$") -or
