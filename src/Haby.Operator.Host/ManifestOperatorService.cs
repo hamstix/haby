@@ -15,7 +15,7 @@ public sealed partial class ManifestOperatorService(ManifestContractCatalog cata
     ProfileAssignmentAdministration assignments, ImportConfigurationProfile profileImporter, IConfigurationProfileRevisionQuery profileRevisions,
     IConfigurationDocumentStore configurationDocuments, IConfigurationAccessStore configurationAccess,
     IOperatorAccessStore operatorAccess, IHttpContextAccessor httpContext, ILogger<ManifestOperatorService> submissionLogger, IProfileDiscoveryQuery profileDiscovery, MaterializeApplicationConfiguration applicationConfiguration, IResourceNamingStore naming, PlacementAdministration placements, PlacementSelectionAdministration placementSelections,
-    CreatePreparedOperatorImport importCreation, OperatorImportRequests importRequests) : ManifestOperator.ManifestOperatorBase
+    CreatePreparedOperatorImport importCreation, OperatorImportRequests importRequests, IDeploymentExecutionAdmission executionAdmission) : ManifestOperator.ManifestOperatorBase
 {
     private string Actor => httpContext.HttpContext?.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
         ?? throw new InvalidOperationException("Authenticated operator identity is required.");

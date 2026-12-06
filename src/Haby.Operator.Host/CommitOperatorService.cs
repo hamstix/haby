@@ -37,6 +37,7 @@ public sealed partial class ManifestOperatorService
             DurableCommitResult.Expired => CommitStatus.Expired,
             DurableCommitResult.ChangeSetStale => CommitStatus.ChangeSetStale,
             DurableCommitResult.PlanStale => CommitStatus.PlanStale,
+            DurableCommitResult.ExecutionInProgress => CommitStatus.ExecutionInProgress,
             DurableCommitResult.PlanInputUnavailable => CommitStatus.PlanInputUnavailable,
             DurableCommitResult.UnsupportedPrecondition => CommitStatus.UnsupportedPrecondition,
             DurableCommitResult.UnsupportedShape => CommitStatus.UnsupportedShape,

@@ -579,6 +579,7 @@ enum CommitStatus {
   COMMIT_STATUS_UNSUPPORTED_SHAPE = 13;
   COMMIT_STATUS_COMMIT_NOT_FOUND = 14;
   COMMIT_STATUS_GENERATION_NOT_FOUND = 15;
+  COMMIT_STATUS_EXECUTION_IN_PROGRESS = 16;
 }
 message DurableCommitSummary {
   string change_set_id = 1;
@@ -939,12 +940,15 @@ enum GenerationExecutionStatus {
   GENERATION_EXECUTION_STATUS_HANDLER_UNAVAILABLE = 11;
   GENERATION_EXECUTION_STATUS_CANCELED = 12;
   GENERATION_EXECUTION_STATUS_RESOURCES_READY = 13;
+  GENERATION_EXECUTION_STATUS_EXECUTION_IN_PROGRESS = 14;
+  GENERATION_EXECUTION_STATUS_ALREADY_ADMITTED = 15;
 }
 message GenerationExecutionReply {
   GenerationExecutionStatus status = 1;
   GenerationProgress progress = 2;
   optional string stopped_operation_id = 3;
   optional OperationStatus stop_outcome = 4;
+  optional string execution_id = 5;
 }
 
 // Installation-scoped immutable configuration declaration administration only.

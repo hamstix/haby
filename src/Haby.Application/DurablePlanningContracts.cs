@@ -116,6 +116,7 @@ public abstract record DurableCommitResult
     public sealed record Expired : DurableCommitResult;
     public sealed record ChangeSetStale(DeploymentGeneration? ActualGeneration) : DurableCommitResult;
     public sealed record PlanStale : DurableCommitResult;
+    public sealed record ExecutionInProgress : DurableCommitResult;
     public sealed record PlanInputUnavailable : DurableCommitResult;
     public sealed record UnsupportedPrecondition : DurableCommitResult;
     public sealed record UnsupportedShape : DurableCommitResult;

@@ -29,7 +29,14 @@ public sealed partial class ManifestOperatorService
             };
         return await OperationCall(async () =>
         {
-            try { return await recovery.RecoverAsync(key!, assignment, Actor, context.CancellationToken); }
+            try
+            {
+                if (assignment is null) return await recovery.RecoverAsync(key!, null, Actor, context.CancellationToken);
+                var execution = await executionAdmission.FindAsync(key!.DeploymentId, key.Generation, context.CancellationToken);
+                if (execution is null) return new RecoveryReply { Status = RecoveryStatus.Rejected };
+                using var scope = new DeploymentExecutionScope(key.DeploymentId, key.Generation, execution.Id);
+                return await recovery.RecoverAsync(key, assignment, Actor, context.CancellationToken);
+            }
             catch (ArgumentException) { return new RecoveryReply { Status = RecoveryStatus.InvalidRequest }; }
         }, context);
     }

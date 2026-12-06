@@ -14,6 +14,15 @@ public sealed class DurableOperationSerialization
         return RunDeploymentAsync(key.DeploymentId, call, cancellationToken);
     }
 
+    internal async ValueTask<T?> TryRunDeploymentAsync<T>(ApplicationDeploymentId deployment, Func<ValueTask<T>> call,
+        CancellationToken cancellationToken) where T : class
+    {
+        var gate = gates.GetOrAdd(deployment, _ => new SemaphoreSlim(1, 1));
+        if (!await gate.WaitAsync(0, cancellationToken)) return null;
+        try { return await call(); }
+        finally { gate.Release(); }
+    }
+
     /// <summary>Runs one deployment transition across all generations; callers must not acquire recursively.</summary>
     public async ValueTask<T> RunDeploymentAsync<T>(ApplicationDeploymentId deployment, Func<ValueTask<T>> call,
         CancellationToken cancellationToken)
@@ -54,7 +63,8 @@ public sealed class ExactDurableOperationExecutor(IDurableOperationJournal journ
         var readOnlyImport = operation.Node.Action.Admission.Mode is ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Reference &&
             registry.Find(operation.Node.Action) is IReadOnlyResourceObservationHandler observational &&
             registry.MatchesEvidence(operation.Node) && observational.Supports(operation.Node);
-        if (operation.State == DurableOperationState.Dispatching && !readOnlyImport)
+        if (operation.State == DurableOperationState.Dispatching && !readOnlyImport &&
+            DeploymentExecutionScope.Current is null)
         {
             await journal.TryRecoverDispatchingAsync(key, clock.GetUtcNow(), cancellationToken);
             operation = await journal.FindAsync(key, cancellationToken);

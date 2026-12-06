@@ -22,6 +22,9 @@ internal static partial class InternalGenerationAuthority
 
     internal static async Task RequireCurrentStageAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
     {
+        if (db.Database.CurrentTransaction is not null &&
+            !await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, source.DeploymentId, source.Generation, token))
+            throw new InvalidDataException("Execution no longer authorizes a current stage transition.");
         if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == source.DeploymentId && x.DesiredGeneration == source.Generation, token))
             throw new InvalidDataException("Superseded generation cannot authorize current effects.");
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);

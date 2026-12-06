@@ -1,5 +1,6 @@
 using Grpc.Core;
 using Google.Protobuf;
+using DeploymentExecutionScope = Haby.Application.DeploymentExecutionScope;
 using Haby.Domain;
 using Haby.Operator.Contracts;
 
@@ -13,12 +14,28 @@ public sealed partial class ManifestOperatorService
         DeploymentGeneration generation;
         try { deployment = ApplicationDeploymentId.Parse(request.DeploymentId); generation = DeploymentGeneration.Create(request.Generation); }
         catch (ArgumentException) { return new() { Outcome = "invalidRequest" }; }
+        var continuation = await OperationCall(() => executionAdmission.FindAsync(deployment, generation, context.CancellationToken), context);
+        if (continuation is null) return new() { Outcome = "stopped", Reason = "execution-not-admitted" };
+        if (!continuation.Active)
+        {
+            var savedProgress = await OperationCall(() => workloadSubmission.ReadAsync(deployment, generation, context.CancellationToken), context);
+            return savedProgress?.Submitted is not null
+                ? new() { Outcome = "submitted", Progress = SubmissionSummary(savedProgress) }
+                : new() { Outcome = "stopped", Reason = "execution-already-released" };
+        }
+        using var scope = new DeploymentExecutionScope(deployment, generation, continuation.Id);
         WorkloadSubmissionAudit.Started(submissionLogger, Actor, deployment.ToString(), generation.Value);
         var result = await OperationCall(() => request.AdoptionManagerHandoff
             ? workloadSubmission is Haby.Application.IAdoptionWorkloadSubmission adoption
                 ? adoption.SubmitWithHandoffAsync(deployment, generation, Actor, context.CancellationToken)
                 : ValueTask.FromResult(new Haby.Application.WorkloadSubmissionResult("unsupportedShape", Reason: "adoption-handoff-unavailable"))
             : workloadSubmission.SubmitAsync(deployment, generation, Actor, context.CancellationToken), context);
+        if (result.Outcome == "submitted" && result.Progress?.Submitted is { } submitted)
+            await OperationCall(async () =>
+            {
+                await executionAdmission.ReleaseObservedSubmissionAsync(deployment, generation, continuation.Id, submitted, context.CancellationToken);
+                return true;
+            }, context);
         WorkloadSubmissionAudit.Finished(submissionLogger, Actor, deployment.ToString(), generation.Value, result.Outcome, result.RequiresInspection);
         var reply = new WorkloadSubmissionReply { Outcome = result.Outcome, RequiresInspection = result.RequiresInspection };
         if (result.Progress is { } progress) reply.Progress = SubmissionSummary(progress);

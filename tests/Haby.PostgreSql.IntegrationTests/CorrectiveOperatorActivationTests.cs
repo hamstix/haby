@@ -102,6 +102,9 @@ public sealed partial class DurableDeploymentPlanningTests
             var resumedChannel = GrpcChannel.ForAddress(restarted.Urls.Single());
             defer(() => { resumedChannel.Dispose(); return ValueTask.CompletedTask; });
             var resumed = OperatorTestCredentials.Client(resumedChannel);
+            var execution = await resumed.ExecuteGenerationAsync(accepted);
+            Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
+            Assert.True(Guid.TryParse(execution.ExecutionId, out _));
             Assert.Equal("submitted", (await resumed.SubmitGenerationAsync(accepted)).Outcome);
             var ready = await resumed.WaitGenerationAsync(new() { DeploymentId = accepted.DeploymentId, Generation = accepted.Generation,
                 RequestId = "rpc-corrected-wait", Settings = new() { MaximumRounds = 1 } });

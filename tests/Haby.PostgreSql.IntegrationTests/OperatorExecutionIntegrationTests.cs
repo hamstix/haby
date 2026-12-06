@@ -253,13 +253,10 @@ public sealed partial class OperatorHostIntegrationTests
             Assert.Equal(OperationState.Dispatching, dispatching.Operation.State);
             Assert.Equal(OperationAttemptOutcome.Unspecified, Assert.Single(dispatching.Attempts).Outcome);
             Assert.Equal(dispatching, await client.GetOperationAsync(request));
-            Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(request)).Status);
-            var attention = await client.GetOperationAsync(request);
-            Assert.Equal(OperationState.NeedsAttention, attention.Operation.State);
-            Assert.Equal(OperationReason.UncertainAfterDispatch, attention.Operation.Reason);
-            Assert.Equal(OperationAttemptOutcome.Uncertain, Assert.Single(attention.Attempts).Outcome);
-            Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(request)).Status);
-            Assert.Equal(attention, await client.GetOperationAsync(request));
+            Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(request)).Status);
+            Assert.Equal(dispatching, await client.GetOperationAsync(request));
+            Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(request)).Status);
+            Assert.Equal(dispatching, await client.GetOperationAsync(request));
         }
         await AssertExecutionCatalog(scenario, exists: created, applied: false, dispatched: 1);
     }

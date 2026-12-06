@@ -21,6 +21,18 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
     InternalRuntimePublicationPreparation publication, DurableOperationSerialization serialization, WorkloadSubmissionOptions options,
     string deploymentAction, ILogger<PostgreSqlWorkloadSubmission>? logger = null) : IOperatorWorkloadSubmission, IAdoptionWorkloadSubmission
 {
+    private static readonly AsyncLocal<DeploymentExecutionScope?> deploymentLoads = new();
+
+    internal static bool IsDeploymentLoad(DeploymentExecutionScope? execution) =>
+        execution is not null && ReferenceEquals(deploymentLoads.Value, execution);
+
+    private sealed class DeploymentLoads : IDisposable
+    {
+        private readonly DeploymentExecutionScope? previous = deploymentLoads.Value;
+        internal DeploymentLoads() => deploymentLoads.Value = DeploymentExecutionScope.Current;
+        public void Dispose() => deploymentLoads.Value = previous;
+    }
+
     private IDbContextFactory<ManifestCatalogDbContext> Contexts => contexts;
     private InternalWorkloadConfiguration Configuration => configuration;
     private InternalDurableActions Actions => actions;
@@ -170,35 +182,38 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                     }
                     finally { timing?.Pause(); }
                 case WorkloadSubmissionStage.Deployment:
-                    foreach (var subject in subjects)
                     {
-                        token.ThrowIfCancellationRequested();
-                        string request;
-                        string action;
-                        await using (var db = await owner.Contexts.CreateDbContextAsync(token))
+                        using var loads = new DeploymentLoads();
+                        foreach (var subject in subjects)
                         {
-                            var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
-                            action = await owner.Actions.DeploymentSubmissionActionAsync(db, source, subject, owner.DeploymentAction, token);
-                            var existing = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == Guid.Parse(deployment.ToString()) && x.Generation == generation.Value &&
-                                x.Component == subject.Component.Value && x.LocalId == subject.Id.Value && x.ActionContract == action, token);
-                            if (existing is not null)
+                            token.ThrowIfCancellationRequested();
+                            string request;
+                            string action;
+                            await using (var db = await owner.Contexts.CreateDbContextAsync(token))
                             {
-                                var state = await db.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == existing.DeploymentId && x.Generation == existing.Generation && x.OperationId == existing.OperationId, token);
-                                if (state.State == "Succeeded")
+                                var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
+                                action = await owner.Actions.DeploymentSubmissionActionAsync(db, source, subject, owner.DeploymentAction, token);
+                                var existing = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == Guid.Parse(deployment.ToString()) && x.Generation == generation.Value &&
+                                    x.Component == subject.Component.Value && x.LocalId == subject.Id.Value && x.ActionContract == action, token);
+                                if (existing is not null)
                                 {
-                                    await owner.Actions.RequireConfirmedSubmissionAsync(db, Key(existing.OperationId), token);
-                                    continue;
+                                    var state = await db.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == existing.DeploymentId && x.Generation == existing.Generation && x.OperationId == existing.OperationId, token);
+                                    if (state.State == "Succeeded")
+                                    {
+                                        await owner.Actions.RequireConfirmedSubmissionAsync(db, Key(existing.OperationId), token);
+                                        continue;
+                                    }
                                 }
+                                request = existing?.RequestId ?? "submit-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("v1|" + subject.Component.Value + "|" + subject.Id.Value)));
                             }
-                            request = existing?.RequestId ?? "submit-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("v1|" + subject.Component.Value + "|" + subject.Id.Value)));
+                            var key = await owner.Actions.AcceptCoreAsync(accepted, subject, action, request, actor, token);
+                            token.ThrowIfCancellationRequested();
+                            var result = await owner.Actions.ExecuteCoreAsync(key, false, token, actor);
+                            if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject), true);
                         }
-                        var key = await owner.Actions.AcceptCoreAsync(accepted, subject, action, request, actor, token);
-                        token.ThrowIfCancellationRequested();
-                        var result = await owner.Actions.ExecuteCoreAsync(key, false, token, actor);
-                        if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject), true);
+                        deploymentPrepared = true;
+                        return new();
                     }
-                    deploymentPrepared = true;
-                    return new();
                 default: throw new InvalidOperationException("Unknown submission stage.");
             }
         }

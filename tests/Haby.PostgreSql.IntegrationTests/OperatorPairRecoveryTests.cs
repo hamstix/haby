@@ -44,7 +44,7 @@ public sealed partial class OperatorHostIntegrationTests
             }
             else request = await CommitExecutionAsync(client, scenario.Database);
             await Assert.ThrowsAsync<RpcException>(async () => await client.ExecuteOperationAsync(request));
-            Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(request)).Status);
+            Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(request)).Status);
         }
         Assert.Equal(1L, await ExecutionScalar(scenario.Connection, "SELECT count(*) FROM pg_database WHERE datname = @name",
             c => c.Parameters.AddWithValue("name", scenario.Database)));
@@ -55,7 +55,8 @@ public sealed partial class OperatorHostIntegrationTests
             var client = OperatorTestCredentials.Client(channel);
             var operation = await client.GetOperationAsync(request);
             var attempt = Assert.Single(operation.Attempts);
-            Assert.Equal(OperationAttemptOutcome.Uncertain, attempt.Outcome);
+            Assert.Equal(!pair && restart == 1 ? OperationAttemptOutcome.Uncertain : OperationAttemptOutcome.Unspecified,
+                attempt.Outcome);
             var before = await RecoveryCatalog(scenario);
             var preview = await client.InspectOperationRecoveryAsync(request);
             Assert.Equal(RecoveryStatus.Found, preview.Status);
@@ -88,7 +89,7 @@ public sealed partial class OperatorHostIntegrationTests
             Assert.Empty(await verify.OperationOutputs.AsNoTracking().ToArrayAsync());
             Assert.Equal(pair ? 0 : 1, await verify.PostgreSqlDatabaseRecoveryDecisions.CountAsync());
             Assert.Equal(pair ? null : 1L, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
-            Assert.Equal("Uncertain", (await verify.DurableOperationAttempts.AsNoTracking().SingleAsync()).Outcome);
+            Assert.Equal(pair ? null : "Uncertain", (await verify.DurableOperationAttempts.AsNoTracking().SingleAsync()).Outcome);
         }
     }
 }

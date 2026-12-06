@@ -16,7 +16,9 @@ internal sealed partial class InternalDurableActions
     };
 
     private async Task<(InternalActionContext Context, IInternalActionHandler Handler)> ContextAsync(ManifestCatalogDbContext db,
-        DeploymentGenerationRow source, DurableOperationKey key, ProviderInput subject, string action, Guid marker, Guid managed, CancellationToken token, bool completedRead = false)
+        DeploymentGenerationRow source, DurableOperationKey key, ProviderInput subject, string action, Guid marker, Guid managed, CancellationToken token, bool completedRead = false, bool joinFrozen = false,
+        bool adoptionAdmission = false, AdoptedPredecessors? predecessors = null, Guid? adoptionCheckpoint = null, PostResponseConfirmation? confirmation = null,
+        IReadOnlyDictionary<string, string>? refreshedConfirmationReceipts = null)
     {
         var inputs = source.Inputs();
         if (!inputs.Providers.Entries.TryGetValue(subject, out var exact)) throw new InvalidDataException("Subject is not declared in this generation.");
@@ -27,10 +29,14 @@ internal sealed partial class InternalDurableActions
             _ => throw new InvalidDataException("Subject contract unavailable.")
         };
         var provider = Guid.Parse(exact.Instance.ToString());
-        var instance = await db.ProviderInstances.AsNoTracking().SingleOrDefaultAsync(x => x.Id == provider && x.EnvironmentRecordId == source.EnvironmentRecordId, token)
+        var pinnedProvider = joinFrozen
+            ? await ResourceProviderDispatch.ReadPinnedProviderAsync(db, provider, source.EnvironmentRecordId, exact.Configuration.Value, token)
+            : null;
+        var instance = (joinFrozen ? pinnedProvider?.Owner : await db.ProviderInstances.AsNoTracking().SingleOrDefaultAsync(
+            x => x.Id == provider && x.EnvironmentRecordId == source.EnvironmentRecordId, token))
             ?? throw new InvalidDataException("Exact Provider owner unavailable.");
-        var revision = await db.ProviderConfigurationRevisions.AsNoTracking().SingleOrDefaultAsync(x => x.ProviderInstanceId == provider &&
-            x.EnvironmentRecordId == source.EnvironmentRecordId && x.RevisionNumber == exact.Configuration.Value && x.IsSealed, token)
+        var revision = (joinFrozen ? pinnedProvider?.Revision : await db.ProviderConfigurationRevisions.AsNoTracking().SingleOrDefaultAsync(
+            x => x.ProviderInstanceId == provider && x.EnvironmentRecordId == source.EnvironmentRecordId && x.RevisionNumber == exact.Configuration.Value && x.IsSealed, token))
             ?? throw new InvalidDataException("Exact Provider revision unavailable.");
         if (revision.ImplementationId != exact.Implementation.Value) throw new InvalidDataException("Exact implementation mismatch.");
         // Exact handler selection precedes codec decode and all material reads.
@@ -75,7 +81,7 @@ internal sealed partial class InternalDurableActions
         // Pure pre-acceptance shape validation has no installation authority; the final acceptance replaces this placeholder.
         var context = new InternalActionContext(key, inputs, subject, exact, prepared, manifestRow.ApplicationVersion, marker, managed, placement,
             installation == Guid.Empty && handler.RequiresInstallationIdentity ? managed : installation);
-        context = await AdoptionContextAsync(db, source, stageGraph, context, handler, token, historical: completedRead);
+        context = await AdoptionContextAsync(db, source, stageGraph, context, handler, token, historical: completedRead, adoptionAdmission: adoptionAdmission, predecessors: predecessors, adoptionCheckpoint: adoptionCheckpoint, confirmation: confirmation, refreshedConfirmationReceipts: refreshedConfirmationReceipts);
         context = await UpdateContextAsync(db, source, context, handler, token);
         if (handler is IInternalReadinessHandler && handler.UpdatesObject)
             context = await RetainedDeploymentDependenciesAsync(db, context, token);
@@ -85,40 +91,69 @@ internal sealed partial class InternalDurableActions
     }
 
     private enum OriginPurpose { CompleteConfiguration, AuthenticationIdentity, HistoricalRead }
-    private Task<Loaded> LoadAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token) =>
-        LoadProofAsync(db, key, OriginPurpose.CompleteConfiguration, token);
+    private Task<Loaded> LoadAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token,
+        bool adoptionAdmission = false, AdoptedPredecessors? predecessors = null, PostResponseConfirmation? confirmation = null) =>
+        LoadProofAsync(db, key, OriginPurpose.CompleteConfiguration, token, adoptionAdmission, predecessors, confirmation);
     private Task<Loaded> LoadReadAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token) =>
         LoadProofAsync(db, key, OriginPurpose.HistoricalRead, token);
     private Task<Loaded> LoadAuthenticationIdentityAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token) =>
         LoadProofAsync(db, key, OriginPurpose.AuthenticationIdentity, token);
 
-    private async Task<Loaded> LoadProofAsync(ManifestCatalogDbContext db, DurableOperationKey key, OriginPurpose purpose, CancellationToken token)
+    private async Task<Loaded> LoadProofAsync(ManifestCatalogDbContext db, DurableOperationKey key, OriginPurpose purpose, CancellationToken token,
+        bool adoptionAdmission = false, AdoptedPredecessors? predecessors = null, PostResponseConfirmation? confirmation = null)
     {
         await db.Database.OpenConnectionAsync(token);
-        try { return await LoadProofCoreAsync(db, key, purpose, token); }
+        try { return await LoadProofCoreAsync(db, key, purpose, token, adoptionAdmission, predecessors, confirmation); }
         finally { await db.Database.CloseConnectionAsync(); }
     }
 
-    private async Task<Loaded> LoadProofCoreAsync(ManifestCatalogDbContext db, DurableOperationKey key, OriginPurpose purpose, CancellationToken token)
+    private async Task<Loaded> LoadProofCoreAsync(ManifestCatalogDbContext db, DurableOperationKey key, OriginPurpose purpose, CancellationToken token,
+        bool adoptionAdmission, AdoptedPredecessors? predecessors, PostResponseConfirmation? confirmation)
     {
         var deployment = Guid.Parse(key.DeploymentId.ToString());
-        var intent = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == key.Generation.Value && x.OperationId == key.OperationId.Value, token)
-            ?? throw new InvalidDataException("Immutable action intent unavailable.");
-        var generation = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == key.Generation.Value, token)
-            ?? throw new InvalidDataException("Accepted action generation unavailable.");
-        var accepted = await db.ChangeSetCommits.AsNoTracking().SingleOrDefaultAsync(x => x.ChangeSetId == generation.ChangeSetId, token)
-            ?? throw new InvalidDataException("Accepted action commit unavailable.");
+        var execution = DeploymentExecutionScope.Current;
+        var currentExecutionLoad = purpose == OriginPurpose.CompleteConfiguration && execution is { Generation: 1 } &&
+            execution.DeploymentId == deployment && execution.Generation == key.Generation.Value;
+        var joinFrozen = currentExecutionLoad && execution?.ResourceHistory is not null;
+        var snapshotProviderInputs = currentExecutionLoad && PostgreSqlWorkloadSubmission.IsDeploymentLoad(execution);
+        DurableActionIntentRow intent;
+        DeploymentGenerationRow generation;
+        ChangeSetCommitRow accepted;
+        if (joinFrozen)
+        {
+            var linked = await (
+                from action in db.ActionIntents.AsNoTracking()
+                where action.DeploymentId == deployment && action.Generation == key.Generation.Value && action.OperationId == key.OperationId.Value
+                join source in db.DeploymentGenerations.AsNoTracking()
+                    on new { action.DeploymentId, action.Generation } equals new { source.DeploymentId, source.Generation } into sources
+                from source in sources.DefaultIfEmpty()
+                join commit in db.ChangeSetCommits.AsNoTracking()
+                    on source.ChangeSetId equals commit.ChangeSetId into commits
+                from commit in commits.DefaultIfEmpty()
+                select new { Intent = action, Generation = source, Commit = commit }).SingleOrDefaultAsync(token);
+            intent = linked?.Intent ?? throw new InvalidDataException("Immutable action intent unavailable.");
+            generation = linked?.Generation ?? throw new InvalidDataException("Accepted action generation unavailable.");
+            accepted = linked?.Commit ?? throw new InvalidDataException("Accepted action commit unavailable.");
+        }
+        else
+        {
+            intent = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == key.Generation.Value && x.OperationId == key.OperationId.Value, token)
+                ?? throw new InvalidDataException("Immutable action intent unavailable.");
+            generation = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == key.Generation.Value, token)
+                ?? throw new InvalidDataException("Accepted action generation unavailable.");
+            accepted = await db.ChangeSetCommits.AsNoTracking().SingleOrDefaultAsync(x => x.ChangeSetId == generation.ChangeSetId, token)
+                ?? throw new InvalidDataException("Accepted action commit unavailable.");
+        }
         var receipt = new DurableChangeSetCommit(DeploymentChangeSetId.Parse(accepted.ChangeSetId.ToString()), DeploymentPlanId.Parse(accepted.PlanId.ToString()),
             key.DeploymentId, key.Generation, accepted.CommittedAt, accepted.ActorId);
         var completedRead = purpose != OriginPurpose.CompleteConfiguration;
         var referenceHistory = purpose == OriginPurpose.AuthenticationIdentity &&
             generation.Inputs().Acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Reference);
-        generation = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, receipt, token) : completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, receipt, token) : await InternalGenerationAuthority.RequireStageAsync(db, receipt, token);
+        generation = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, receipt, token) : completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, receipt, token) : await InternalGenerationAuthority.RequireStageAsync(db, receipt, token, joinFrozen);
         var proof = await DurableAggregateCompletion.ReadAsync(db, generation, token, true, completedRead, referenceHistory);
-        if (intent.FormatVersion != 1 || intent.Marker == Guid.Empty || intent.ManagedIdentity == Guid.Empty || intent.InputFingerprint != generation.Fingerprint ||
-            proof is null || proof.Id != intent.CheckpointId || intent.Payload.Length is 0 or > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(intent.Payload) > 1_048_576 ||
-            intent.OperationId != "effect-" + intent.RequestId) throw new InvalidDataException("Immutable action authority mismatch.");
-        var selected = await ContextAsync(db, generation, key, Subject(intent), intent.ActionContract, intent.Marker, intent.ManagedIdentity, token, completedRead);
+        RequireActionIntent(intent, generation, proof?.Id);
+        var confirmationInputs = confirmation is null ? null : await confirmation.InputsAsync(db, generation, proof!, typedCodecs, token);
+        var selected = await ContextAsync(db, generation, key, Subject(intent), intent.ActionContract, intent.Marker, intent.ManagedIdentity, token, completedRead, joinFrozen, adoptionAdmission, predecessors, adoptionCheckpoint: adoptionAdmission ? proof?.Id : null, confirmation: confirmation);
         if (Subject(intent) is ProviderInput.Workload workload)
         {
             await RefuseUnboundHistoryAsync(db, deployment, token);
@@ -127,18 +162,36 @@ internal sealed partial class InternalDurableActions
             if (purpose != OriginPurpose.AuthenticationIdentity && selected.Handler.RequiresPreparedConfiguration)
                 await (configurationPreparation ?? throw new InvalidDataException("Configuration authority required.")).RequireCompleteAsync(db, generation, token, completedRead);
         }
-        var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, deployment, key.Generation.Value, resourceOutputs, typedCodecs, token, resourceAdmission, internalResourceStage: true, completedRead: completedRead, referenceHistory: referenceHistory);
+        var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, deployment, key.Generation.Value, resourceOutputs, typedCodecs, token, resourceAdmission, internalResourceStage: true, completedRead: completedRead, referenceHistory: referenceHistory, joinFrozen: joinFrozen, snapshotProviderInputs: snapshotProviderInputs, confirmationInputs: confirmationInputs);
         var credentialsValid = metadata is not null && (purpose == OriginPurpose.AuthenticationIdentity
             ? await DurableAggregateCompletion.CheckAuthenticationOriginCredentialMetadataAsync(db, metadata, token)
             : await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token));
         if (!credentialsValid) throw new InvalidDataException("Current Resource evidence metadata unavailable.");
-        var contract = selected.Handler.Contract;
+        RequireActionContract(intent, selected.Context, selected.Handler);
+        return new(intent, confirmation?.TargetState(key) ?? await ReadActionStateAsync(db, key, token), selected.Context, selected.Handler);
+    }
+
+    private static void RequireActionIntent(DurableActionIntentRow intent, DeploymentGenerationRow generation, Guid? checkpoint)
+    {
+        if (intent.FormatVersion != 1 || intent.Marker == Guid.Empty || intent.ManagedIdentity == Guid.Empty || intent.InputFingerprint != generation.Fingerprint ||
+            checkpoint is null || checkpoint != intent.CheckpointId || intent.Payload.Length is 0 or > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(intent.Payload) > 1_048_576 ||
+            intent.OperationId != "effect-" + intent.RequestId) throw new InvalidDataException("Immutable action authority mismatch.");
+    }
+
+    private static void RequireActionContract(DurableActionIntentRow intent, InternalActionContext context, IInternalActionHandler handler)
+    {
+        var contract = handler.Contract;
         if (contract != new InternalActionContract(intent.SubjectContract, intent.ProviderKind, intent.ConfigurationContract, intent.Implementation,
-                intent.ActionContract, intent.InputFormat, intent.OutputContract) || selected.Handler.ObservationRecovery != intent.ObservationRecovery ||
-            selected.Context.Provider.Instance.ToString() != intent.ProviderId.ToString() || selected.Context.Provider.Configuration.Value != intent.ConfigurationRevision ||
-            (selected.Context.Provider.Placement is { } placement ? InternalPlacementInput.Decode(placement).Id : (Guid?)null) != intent.PlacementId ||
-            !selected.Handler.Validate(selected.Context, intent.Payload) || selected.Handler.Prepare(selected.Context) != intent.Payload)
+                intent.ActionContract, intent.InputFormat, intent.OutputContract) || handler.ObservationRecovery != intent.ObservationRecovery ||
+            context.Provider.Instance.ToString() != intent.ProviderId.ToString() || context.Provider.Configuration.Value != intent.ConfigurationRevision ||
+            (context.Provider.Placement is { } placement ? InternalPlacementInput.Decode(placement).Id : (Guid?)null) != intent.PlacementId ||
+            !handler.Validate(context, intent.Payload) || handler.Prepare(context) != intent.Payload)
             throw new InvalidDataException("Immutable action payload or handler mismatch.");
+    }
+
+    private static async Task<DurableOperationRow> ReadActionStateAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token)
+    {
+        var deployment = Guid.Parse(key.DeploymentId.ToString());
         var operation = await DurableOperationTransitions.Operation(db, key).AsNoTracking().SingleOrDefaultAsync(token)
             ?? throw new InvalidDataException("Shared action state unavailable.");
         if (operation.State == nameof(DurableOperationState.Pending))
@@ -161,6 +214,6 @@ internal sealed partial class InternalDurableActions
             };
             if (!consistent) throw new InvalidDataException("Inconsistent retained action state.");
         }
-        return new(intent, operation, selected.Context, selected.Handler);
+        return operation;
     }
 }

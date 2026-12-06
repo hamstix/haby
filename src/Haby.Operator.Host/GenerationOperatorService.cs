@@ -17,6 +17,24 @@ public sealed partial class ManifestOperatorService
             generation = DeploymentGeneration.Create(request.Generation);
         }
         catch (ArgumentException) { return new() { Status = GenerationExecutionStatus.InvalidRequest }; }
+        var admitted = await OperationCall(() => executionAdmission.AdmitAsync(deployment, generation, Actor, context.CancellationToken), context);
+        if (admitted.Status == DeploymentExecutionAdmissionStatus.Conflict)
+            return new() { Status = GenerationExecutionStatus.ExecutionInProgress };
+        if (admitted.Status == DeploymentExecutionAdmissionStatus.Unavailable)
+            return new() { Status = GenerationExecutionStatus.NotFound };
+        using var scope = new DeploymentExecutionScope(deployment, generation, admitted.ExecutionId!.Value);
+        if (admitted.Status == DeploymentExecutionAdmissionStatus.Existing)
+        {
+            var savedProgress = await OperationCall(() => admitted.Active
+                ? generationRunner.ResumeAsync(deployment, generation, context.CancellationToken)
+                : generationRunner.ProgressAsync(deployment, generation, context.CancellationToken), context);
+            return new()
+            {
+                Status = GenerationExecutionStatus.AlreadyAdmitted,
+                ExecutionId = admitted.ExecutionId!.Value.ToString(),
+                Progress = savedProgress is null ? null : Summary(savedProgress)
+            };
+        }
         // The real runner owns the shared generation gate and calls the exact executor without reacquiring it.
         var result = await OperationCall(() => generationRunner.RunAsync(deployment, generation, context.CancellationToken), context);
         var reply = new GenerationExecutionReply
@@ -40,6 +58,7 @@ public sealed partial class ManifestOperatorService
                     null => GenerationExecutionStatus.Blocked,
                     _ => throw new InvalidOperationException("Unknown generation outcome.")
                 },
+            ExecutionId = admitted.ExecutionId!.Value.ToString(),
             Progress = result.Progress is { } progress ? Summary(progress) : null
         };
         if (result.StoppedAt is { } stopped) reply.StoppedOperationId = stopped.Value;

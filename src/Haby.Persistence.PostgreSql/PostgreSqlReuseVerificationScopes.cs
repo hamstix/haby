@@ -103,13 +103,26 @@ public sealed class PostgreSqlReuseVerificationScopes
             !permit.Token.IsCancellationRequested && !permit.IsDisposed;
     }
 
-    internal static async Task UpdatedAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token, bool begun = false, ResourceReuseValidationResult? verification = null)
+    internal sealed record PermitUpdate(Permit Permit, OperationState? State, bool Begun)
     {
-        var permit = verification?.Status == ResourceReuseValidationStatus.Confirmed ? verification.Scope as Permit : null;
+        internal void Apply()
+        {
+            Permit.State = State;
+            if (Begun) Permit.Begun = true;
+        }
+    }
+
+    internal static async Task UpdatedAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token,
+        bool begun = false, ResourceReuseValidationResult? verification = null) =>
+        (await ReadUpdatedAsync(db, key, token, begun, verification))?.Apply();
+
+    internal static async Task<PermitUpdate?> ReadUpdatedAsync(ManifestCatalogDbContext db, DurableOperationKey key,
+        CancellationToken token, bool begun, ResourceReuseValidationResult? verification)
+    {
+        var permit = verification?.Scope as Permit;
         if (permit is null || !ReferenceEquals(permit.Owner, db.ReuseVerificationScopes) || permit.Deployment != Guid.Parse(key.DeploymentId.ToString()) ||
-            permit.Generation != key.Generation.Value || permit.Operation != key.OperationId || permit.IsDisposed) return;
-        permit.State = await OwnStateAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token);
-        if (begun) permit.Begun = true;
+            permit.Generation != key.Generation.Value || permit.Operation != key.OperationId || permit.IsDisposed) return null;
+        return new(permit, await OwnStateAsync(db, permit.Deployment, permit.Generation, key.OperationId, token), begun);
     }
 
     internal static async Task<Capture?> ReadAsync(ManifestCatalogDbContext db, Guid deployment, long generation, OperationId? operation,
@@ -178,9 +191,14 @@ public sealed class PostgreSqlReuseVerificationScopes
                     else if (!await HasCurrentReferenceAuthorityAsync(db, row, node, codecs, token)) return null;
                 }
             }
+            var inventory = initialAcquisition ? await LoadOperationInventoryAsync(db, deployment, generation, token) : null;
             if (internalResourceStage)
             {
-                foreach (var item in await db.ActionIntents.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation).OrderBy(x => x.OperationId).ToArrayAsync(token))
+                var intents = inventory is null
+                    ? await db.ActionIntents.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation)
+                        .OrderBy(x => x.OperationId).ToArrayAsync(token)
+                    : inventory.Where(x => x.Intent is not null).Select(x => x.Intent!).ToArray();
+                foreach (var item in intents)
                     fields.AddRange([item.OperationId, item.RequestId, item.Marker.ToString(), item.ManagedIdentity.ToString(), item.SubjectKind, item.Component, item.LocalId,
                         item.SubjectContract, item.ProviderKind, item.ConfigurationContract, item.Implementation, item.ActionContract, item.InputFormat, item.OutputContract,
                         item.ProviderId.ToString(), item.ConfigurationRevision.ToString(CultureInfo.InvariantCulture), ResourcesReadyCheckpointCodec.Hash(item.Payload), item.CheckpointId.ToString(), item.InputFingerprint]);
@@ -193,20 +211,66 @@ public sealed class PostgreSqlReuseVerificationScopes
                         configuration.ImplementationId, configuration.IsSealed.ToString(), configuration.PayloadJson]);
                 }
             }
-            var operations = await db.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation)
-                .OrderBy(x => x.OperationId).ToArrayAsync(token);
-            foreach (var item in operations.Where(x => x.OperationId != operation?.Value))
+            OperationState? own;
+            if (inventory is not null)
             {
-                var state = await OwnStateAsync(db, deployment, generation, OperationId.Create(item.OperationId), token);
-                if (state is null) return null;
-                fields.AddRange([state.Id, state.State, state.Attempt?.ToString() ?? "-", state.Number.ToString(CultureInfo.InvariantCulture),
-                    state.Dispatched?.ToString("O", CultureInfo.InvariantCulture) ?? "-", state.Finalized?.ToString("O", CultureInfo.InvariantCulture) ?? "-",
-                    state.Reason ?? "-", state.Outcome ?? "-", state.AttemptFinished?.ToString("O", CultureInfo.InvariantCulture) ?? "-"]);
+                foreach (var member in inventory.Where(x => x.State.Id != operation?.Value))
+                {
+                    _ = OperationId.Create(member.State.Id);
+                    AppendState(fields, member.State);
+                }
+                own = operation is null ? null : inventory.SingleOrDefault(x => x.State.Id == operation?.Value)?.State;
+            }
+            else
+            {
+                var operations = await db.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation)
+                    .OrderBy(x => x.OperationId).ToArrayAsync(token);
+                foreach (var item in operations.Where(x => x.OperationId != operation?.Value))
+                {
+                    var state = await OwnStateAsync(db, deployment, generation, OperationId.Create(item.OperationId), token);
+                    if (state is null) return null;
+                    AppendState(fields, state);
+                }
+                own = operation is null ? null : await OwnStateAsync(db, deployment, generation, operation, token);
             }
             return new(ResourcesReadyCheckpointCodec.Hash(JsonSerializer.Serialize(fields.ToArray(), ManifestCatalogJsonContext.Default.StringArray)),
-                operation is null ? null : await OwnStateAsync(db, deployment, generation, operation, token), originals);
+                own, originals);
         }
         catch (Exception e) when (e is InvalidDataException or JsonException or ArgumentException) { return null; }
+    }
+
+    private static void AppendState(List<string> fields, OperationState state) =>
+        fields.AddRange([state.Id, state.State, state.Attempt?.ToString() ?? "-", state.Number.ToString(CultureInfo.InvariantCulture),
+            state.Dispatched?.ToString("O", CultureInfo.InvariantCulture) ?? "-", state.Finalized?.ToString("O", CultureInfo.InvariantCulture) ?? "-",
+            state.Reason ?? "-", state.Outcome ?? "-", state.AttemptFinished?.ToString("O", CultureInfo.InvariantCulture) ?? "-"]);
+
+    private sealed record InventoryMember(OperationState State, DurableActionIntentRow? Intent);
+
+    private static async Task<InventoryMember[]?> LoadOperationInventoryAsync(ManifestCatalogDbContext db, Guid deployment,
+        long generation, CancellationToken token)
+    {
+        // An oversized inventory uses the original complete capture. Optional
+        // intents and attempts are one-to-one on their exact catalog keys.
+        const int probeLimit = 64;
+        var operations = db.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation)
+            .OrderBy(x => x.OperationId).Take(probeLimit + 1);
+        var rows = await (
+            from operation in operations
+            join attempt in db.DurableOperationAttempts.AsNoTracking()
+                on new { Attempt = operation.CurrentAttemptId, operation.DeploymentId, operation.Generation, operation.OperationId, operation.AttemptNumber }
+                equals new { Attempt = (Guid?)attempt.AttemptId, attempt.DeploymentId, attempt.Generation, attempt.OperationId, attempt.AttemptNumber }
+                into attempts
+            from attempt in attempts.DefaultIfEmpty()
+            join intent in db.ActionIntents.AsNoTracking()
+                on new { operation.DeploymentId, operation.Generation, operation.OperationId }
+                equals new { intent.DeploymentId, intent.Generation, intent.OperationId }
+                into intents
+            from intent in intents.DefaultIfEmpty()
+            orderby operation.OperationId
+            select new InventoryMember(new OperationState(operation.OperationId, operation.State, operation.CurrentAttemptId,
+                operation.AttemptNumber, operation.DispatchedAt, operation.FinalizedAt, operation.ReasonCode,
+                attempt == null ? null : attempt.Outcome, attempt == null ? null : attempt.FinishedAt), intent)).ToArrayAsync(token);
+        return rows.Length <= probeLimit ? rows : null;
     }
 
     // Current grants and dispatch share the Provider lock with shared-credential
@@ -228,7 +292,7 @@ public sealed class PostgreSqlReuseVerificationScopes
         return true;
     }
 
-    private static async Task<bool> HasCurrentReferenceAuthorityAsync(ManifestCatalogDbContext db, DeploymentGenerationRow row,
+    internal static async Task<bool> HasCurrentReferenceAuthorityAsync(ManifestCatalogDbContext db, DeploymentGenerationRow row,
         DurableOperationNode node, IProviderConfigurationCodec[] codecs, CancellationToken token)
     {
         var provider = Guid.Parse(node.References.ProviderInstance.ToString());

@@ -1,4 +1,5 @@
 using Haby.Application;
+using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
 
 namespace Haby.Persistence.PostgreSql;
@@ -126,13 +127,34 @@ internal static partial class DurableAggregateCompletion
 
     private static async Task<bool> ValidateTypedOutputAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         DurablePlanningInputs inputs, DurableOperationGraph graph, DurableOperationNode node, OperationOutputRow output,
-        IExternalOperationOutputContract validator, IProviderConfigurationCodec[] codecs, CancellationToken token, bool publication = false)
+        IExternalOperationOutputContract validator, IProviderConfigurationCodec[] codecs, CancellationToken token, bool publication = false, ProviderValidationInputs? capturedInputs = null)
     {
         var exact = inputs.Providers.Resource(node.ResourceId);
         var providerId = Guid.Parse(exact.Instance.ToString());
-        var instance = await db.ProviderInstances.AsNoTracking().SingleOrDefaultAsync(x => x.Id == providerId && x.EnvironmentRecordId == source.EnvironmentRecordId, token);
-        var revision = await db.ProviderConfigurationRevisions.AsNoTracking().SingleOrDefaultAsync(x => x.ProviderInstanceId == providerId &&
-            x.EnvironmentRecordId == source.EnvironmentRecordId && x.RevisionNumber == exact.Configuration.Value && x.IsSealed, token);
+        var useBoundedInputs = !publication && source.Generation == 1 && source.InternalEffects &&
+            inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource &&
+            graph.WorkloadUpdate is null && graph.Correction is null;
+        ProviderInstanceRow? instance;
+        ProviderConfigurationRevisionRow? revision;
+        if (useBoundedInputs)
+        {
+            var pins = await (
+                from owner in db.ProviderInstances.AsNoTracking()
+                join pinned in db.ProviderConfigurationRevisions.AsNoTracking()
+                    on new { Provider = owner.Id, owner.EnvironmentRecordId }
+                    equals new { Provider = pinned.ProviderInstanceId, pinned.EnvironmentRecordId }
+                where owner.Id == providerId && owner.EnvironmentRecordId == source.EnvironmentRecordId &&
+                    pinned.RevisionNumber == exact.Configuration.Value && pinned.IsSealed
+                select new { Instance = owner, Revision = pinned }).SingleOrDefaultAsync(token);
+            instance = pins?.Instance;
+            revision = pins?.Revision;
+        }
+        else
+        {
+            instance = await db.ProviderInstances.AsNoTracking().SingleOrDefaultAsync(x => x.Id == providerId && x.EnvironmentRecordId == source.EnvironmentRecordId, token);
+            revision = await db.ProviderConfigurationRevisions.AsNoTracking().SingleOrDefaultAsync(x => x.ProviderInstanceId == providerId &&
+                x.EnvironmentRecordId == source.EnvironmentRecordId && x.RevisionNumber == exact.Configuration.Value && x.IsSealed, token);
+        }
         if (instance is null || revision is null || revision.ImplementationId != exact.Implementation.Value) return false;
         var matches = codecs.Where(x => x.ProviderKindId == instance.ProviderKindId && x.ShapeId == revision.ConfigurationShapeId && x.PayloadFormatVersion == revision.PayloadFormatVersion).ToArray();
         if (matches is not [var codec]) return false;
@@ -140,11 +162,9 @@ internal static partial class DurableAggregateCompletion
         try { prepared = codec.Encode(codec.Decode(revision.PayloadJson)); }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.Text.Json.JsonException) { return false; }
         if (prepared.PayloadJson != revision.PayloadJson || prepared.ImplementationId != exact.Implementation.Value) return false;
-        var outputs = await db.OperationOutputs.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation).ToArrayAsync(token);
-        var references = outputs.Select(x => new ConfirmedOperationOutput(OperationId.Create(x.OperationId), new(x.Contract, x.Key, x.Payload))).ToArray();
-        var rows = await db.ProviderResourceReservations.AsNoTracking().Where(x => x.EnvironmentRecordId == source.EnvironmentRecordId && x.ApplicationRecordId == source.ApplicationRecordId).ToArrayAsync(token);
-        var reservations = rows.Select(x => new ProviderResourceReservation(Haby.Domain.ProviderInstanceId.Parse(x.ProviderInstanceId.ToString()),
-            inputs.Environment, inputs.Revision.ApplicationRecordId, Haby.Domain.ManifestLocalId.Create(x.ResourceLocalId), x.Namespace, x.Value)).ToArray();
+
+        var (references, reservations) = capturedInputs ??
+            await ReadValidatorInputsAsync(db, source, inputs, useBoundedInputs, token);
         var key = new DurableOperationKey(Haby.Domain.ApplicationDeploymentId.Parse(source.DeploymentId.ToString()), Haby.Domain.DeploymentGeneration.Create(source.Generation), node.Id);
         if (source.InternalEffects)
         {
@@ -155,5 +175,86 @@ internal static partial class DurableAggregateCompletion
         var evidence = new ExternalOperationOutput(output.Contract, output.Key, output.Payload);
         return publication ? validator.ValidatePublicationMetadata(key, accepted, evidence, references, prepared, reservations)
             : validator.ValidateReuse(key, accepted, evidence, references, prepared, reservations);
+    }
+
+    internal sealed record ProviderValidationInputs(IReadOnlyList<ConfirmedOperationOutput> References,
+        IReadOnlyCollection<ProviderResourceReservation> Reservations);
+
+    private static IQueryable<OperationOutputRow> ValidatorOutputs(ManifestCatalogDbContext db, DeploymentGenerationRow source) =>
+        db.OperationOutputs.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation);
+
+    private static IQueryable<ProviderResourceReservationRow> ValidatorReservations(ManifestCatalogDbContext db, DeploymentGenerationRow source) =>
+        db.ProviderResourceReservations.AsNoTracking().Where(x => x.EnvironmentRecordId == source.EnvironmentRecordId &&
+            x.ApplicationRecordId == source.ApplicationRecordId);
+
+    internal static async Task<ProviderValidationInputs> CaptureProviderValidationInputsAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, DurablePlanningInputs inputs, CancellationToken token)
+    {
+        // A single statement captures both full collections before callbacks. Overflow must not split
+        // the sets into different Read Committed snapshots, and no transaction crosses provider I/O.
+        return await ReadCombinedValidatorInputsAsync(ValidatorOutputs(db, source), ValidatorReservations(db, source),
+            inputs, null, token) ?? throw new InvalidDataException("Complete provider validation inputs unavailable.");
+    }
+
+    private static async Task<ProviderValidationInputs> ReadValidatorInputsAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, DurablePlanningInputs inputs, bool useBoundedInputs, CancellationToken token)
+    {
+        var outputs = ValidatorOutputs(db, source);
+        var reservationsQuery = ValidatorReservations(db, source);
+        const int probeLimit = 64;
+        var bounded = useBoundedInputs ? await ReadCombinedValidatorInputsAsync(outputs, reservationsQuery, inputs, probeLimit, token) : null;
+        return bounded ?? new(
+            (await outputs.ToArrayAsync(token)).Select(x => new ConfirmedOperationOutput(OperationId.Create(x.OperationId), new(x.Contract, x.Key, x.Payload))).ToArray(),
+            (await reservationsQuery.ToArrayAsync(token)).Select(x => new ProviderResourceReservation(ProviderInstanceId.Parse(x.ProviderInstanceId.ToString()),
+                inputs.Environment, inputs.Revision.ApplicationRecordId, ManifestLocalId.Create(x.ResourceLocalId), x.Namespace, x.Value)).ToArray());
+    }
+
+    private static async Task<ProviderValidationInputs?> ReadCombinedValidatorInputsAsync(
+        IQueryable<OperationOutputRow> outputs, IQueryable<ProviderResourceReservationRow> reservations, DurablePlanningInputs inputs,
+        int? probeLimit, CancellationToken token)
+    {
+        // Only the existing per-callback reader may fall back on cap miss. The logical step
+        // capture leaves both query arms complete and uses this one statement at all sizes.
+        if (probeLimit is { } limit)
+        {
+            outputs = outputs.Take(limit + 1);
+            reservations = reservations.Take(limit + 1);
+        }
+        var rows = await outputs.Select(x => new
+        {
+            IsOutput = true,
+            Producer = x.OperationId,
+            Contract = x.Contract,
+            Key = x.Key,
+            Payload = x.Payload,
+            Provider = "",
+            Resource = "",
+            Namespace = "",
+            Value = ""
+        })
+            .Concat(reservations.Select(x => new
+            {
+                IsOutput = false,
+                Producer = "",
+                Contract = "",
+                Key = "",
+                Payload = "",
+                Provider = x.ProviderInstanceId.ToString(),
+                Resource = x.ResourceLocalId,
+                Namespace = x.Namespace,
+                Value = x.Value
+            }))
+            .ToArrayAsync(token);
+        if (probeLimit is { } size)
+        {
+            var count = rows.Count(x => x.IsOutput);
+            if (count > size || rows.Length - count > size) return null;
+        }
+        var references = rows.Where(x => x.IsOutput)
+            .Select(x => new ConfirmedOperationOutput(OperationId.Create(x.Producer), new(x.Contract, x.Key, x.Payload))).ToArray();
+        var reserved = rows.Where(x => !x.IsOutput)
+            .Select(x => new ProviderResourceReservation(ProviderInstanceId.Parse(x.Provider),
+                inputs.Environment, inputs.Revision.ApplicationRecordId, ManifestLocalId.Create(x.Resource), x.Namespace, x.Value)).ToArray();
+        return probeLimit is null ? new(Array.AsReadOnly(references), Array.AsReadOnly(reserved)) : new(references, reserved);
     }
 }

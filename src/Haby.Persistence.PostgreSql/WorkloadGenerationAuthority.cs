@@ -26,7 +26,7 @@ internal static class WorkloadGenerationAuthority
         var retirement = graph.Retirement?.Document;
         if (!transition && (retirement is null || retirement.ObsoleteObjects.Length != 0 || retirement.ObsoletePublications.Length != 0)) return new(null, [], "unsupported-inventory");
         source = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, accepted, token) : await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
-        if (!completedRead && InternalResourceStage.IsInitialObservedAcquisition(source.Inputs(), graph) &&
+        if (!completedRead && (DeploymentExecutionScope.Current is not null || InternalResourceStage.IsInitialObservedAcquisition(source.Inputs(), graph)) &&
             await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true) is null)
             return new(null, [], "resources-not-ready");
         var selection = await configuration.SelectAsync(db, source, token);

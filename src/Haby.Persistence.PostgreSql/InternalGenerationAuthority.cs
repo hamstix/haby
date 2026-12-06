@@ -12,8 +12,8 @@ internal static partial class InternalGenerationAuthority
 
     // Preparation/submission capability only. Initial retirement and public lifecycle
     // callers deliberately keep RequireAsync, which does not admit successors.
-    internal static Task<DeploymentGenerationRow> RequireStageAsync(ManifestCatalogDbContext db, DurableChangeSetCommit accepted, CancellationToken token) =>
-        WithConnectionAsync(db, () => RequireCoreAsync(db, accepted, false, token, true), token);
+    internal static Task<DeploymentGenerationRow> RequireStageAsync(ManifestCatalogDbContext db, DurableChangeSetCommit accepted, CancellationToken token, bool joinFrozen = false) =>
+        WithConnectionAsync(db, () => RequireCoreAsync(db, accepted, false, token, true, joinFrozen: joinFrozen), token);
 
     // Linked proof reads share one bounded catalog connection. No transaction or
     // connection scope crosses adapter I/O; nested callers balance their own opens.
@@ -40,12 +40,12 @@ internal static partial class InternalGenerationAuthority
             ? RequireReadAsync(db, accepted, token) : RequireUpdateReadAsync(db, source, token), token);
     }
 
-    internal static async Task<DeploymentGenerationRow> RequireStageAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
+    internal static async Task<DeploymentGenerationRow> RequireStageAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token, bool joinFrozen = false)
     {
         var commit = await db.ChangeSetCommits.AsNoTracking().SingleAsync(x => x.ChangeSetId == source.ChangeSetId, token);
         var verified = await RequireStageAsync(db, new DurableChangeSetCommit(DeploymentChangeSetId.Parse(commit.ChangeSetId.ToString()),
             DeploymentPlanId.Parse(commit.PlanId.ToString()), ApplicationDeploymentId.Parse(commit.DeploymentId.ToString()),
-            DeploymentGeneration.Create(commit.Generation), commit.CommittedAt, commit.ActorId), token);
+            DeploymentGeneration.Create(commit.Generation), commit.CommittedAt, commit.ActorId), token, joinFrozen);
         if (verified.PlanId != source.PlanId || verified.Fingerprint != source.Fingerprint || verified.GraphJson != source.GraphJson ||
             verified.ConfigurationJson != source.ConfigurationJson || verified.ProviderInputsJson != source.ProviderInputsJson || !source.InternalEffects)
             throw new InvalidDataException("Stage source mismatch.");
@@ -104,15 +104,38 @@ internal static partial class InternalGenerationAuthority
     }
 
     private static async Task<DeploymentGenerationRow> RequireCoreAsync(ManifestCatalogDbContext db, DurableChangeSetCommit accepted, bool readOnly, CancellationToken token,
-        bool stage = false, bool referenceHistory = false)
+        bool stage = false, bool referenceHistory = false, bool joinFrozen = false)
     {
         var deployment = Guid.Parse(accepted.DeploymentId.ToString());
         var row = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == accepted.Generation.Value, token)
             ?? throw new InvalidDataException("Accepted internal generation unavailable.");
         var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == deployment, token);
-        var plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == row.PlanId, token);
-        var commit = await db.ChangeSetCommits.AsNoTracking().SingleOrDefaultAsync(x => x.ChangeSetId == row.ChangeSetId, token);
-        var change = await db.DurableChangeSets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == row.ChangeSetId, token);
+        DurablePlanRow? plan;
+        ChangeSetCommitRow? commit;
+        DurableChangeSetRow? change;
+        if (joinFrozen)
+        {
+            // The generation and owner remain separate reads at their existing authority boundary.
+            var linked = await (
+                from source in db.DeploymentGenerations.AsNoTracking()
+                where source.DeploymentId == deployment && source.Generation == row.Generation
+                join candidatePlan in db.DurablePlans.AsNoTracking() on source.PlanId equals candidatePlan.Id into plans
+                from candidatePlan in plans.DefaultIfEmpty()
+                join candidateCommit in db.ChangeSetCommits.AsNoTracking() on source.ChangeSetId equals candidateCommit.ChangeSetId into commits
+                from candidateCommit in commits.DefaultIfEmpty()
+                join candidateChange in db.DurableChangeSets.AsNoTracking() on source.ChangeSetId equals candidateChange.Id into changes
+                from candidateChange in changes.DefaultIfEmpty()
+                select new { Plan = candidatePlan, Commit = candidateCommit, Change = candidateChange }).SingleOrDefaultAsync(token);
+            plan = linked?.Plan;
+            commit = linked?.Commit;
+            change = linked?.Change;
+        }
+        else
+        {
+            plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == row.PlanId, token);
+            commit = await db.ChangeSetCommits.AsNoTracking().SingleOrDefaultAsync(x => x.ChangeSetId == row.ChangeSetId, token);
+            change = await db.DurableChangeSets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == row.ChangeSetId, token);
+        }
         var inputs = row.Inputs();
         var graph = DurableOperationGraphCodec.Decode(row.GraphJson); graph.ValidateReferences(inputs);
         if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != row.Fingerprint) throw new InvalidDataException("Accepted generation fingerprint mismatch.");

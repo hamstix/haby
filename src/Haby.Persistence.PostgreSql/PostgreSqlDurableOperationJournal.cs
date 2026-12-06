@@ -85,12 +85,17 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == id && x.Generation == generation.Value, cancellationToken);
             if (source is null) return false;
             var internalStage = source.InternalEffects;
-            if (internalStage && !InternalResourceStage.IsInitialWithResources(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson))) return false;
+            var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+            var usualStage = InternalResourceStage.IsInitialWithResources(source.Inputs(), graph);
+            var executionStage = internalStage && ScopedWorkloadExecution(source, graph);
+            if (internalStage && !usualStage && !executionStage) return false;
             if (owner?.AppliedGeneration >= generation.Value)
                 return await DurableAggregateCompletion.ReadAsync(db, source, cancellationToken, internalResourceStage: internalStage, completedRead: true) is not null;
             if (internalStage) _ = await InternalGenerationAuthority.RequireStageAsync(db, source, cancellationToken);
-            using var verification = await PostgreSqlReuseVerificationScopes.VerifyAsync(contexts, outputContracts, codecs ?? [], reuseVerifiers ?? [],
-                () => admission, deployment, generation, cancellationToken);
+            using var verification = executionStage && !usualStage
+                ? await ValidateInternalReuseAsync(deployment, generation, admission, cancellationToken)
+                : await PostgreSqlReuseVerificationScopes.VerifyAsync(contexts, outputContracts, codecs ?? [], reuseVerifiers ?? [],
+                    () => admission, deployment, generation, cancellationToken);
             if (verification.Status != ResourceReuseValidationStatus.Confirmed) return false;
             var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, id, generation.Value, outputContracts, codecs ?? [], cancellationToken, admission, internalResourceStage: internalStage);
             var prepared = await DurableAggregateCompletion.PrepareAsync(db, metadata, cancellationToken);
@@ -112,9 +117,10 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         var id = Guid.Parse(deployment.ToString());
         var gen = await context.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(r => r.DeploymentId == id && r.Generation == generation.Value, cancellationToken);
         if (gen is null) return null;
-        if (gen.InternalEffects && !InternalResourceStage.IsInitialWithResources(gen.Inputs(), DurableOperationGraphCodec.Decode(gen.GraphJson))) return null;
-        _ = gen.Inputs();
+        var inputs = gen.Inputs();
         var graph = DurableOperationGraphCodec.Decode(gen.GraphJson);
+        var executionStage = ScopedWorkloadExecution(gen, graph);
+        if (gen.InternalEffects && !InternalResourceStage.IsInitialWithResources(inputs, graph) && !executionStage) return null;
         var owner = await context.ApplicationDeployments.AsNoTracking().SingleAsync(r => r.Id == id, cancellationToken);
         var supersededBy = await (from audit in context.ImportSupersessions.AsNoTracking()
                                   join successor in context.OperatorImportRequestRecords.AsNoTracking() on audit.SuccessorRequest equals successor.Id
@@ -138,10 +144,16 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             Retained = graph.RetainedResources.Count,
             Reintroduced = graph.ReusedResources.Count(x => x.Reintroduced),
             ResourcesReady = checkpoint,
-            DeferredWorkloadAdvance = gen.InternalEffects && InternalResourceStage.IsInitialObservedAcquisition(gen.Inputs(), graph),
+            DeferredWorkloadAdvance = gen.InternalEffects && (executionStage || InternalResourceStage.IsInitialObservedAcquisition(inputs, graph)),
             SupersededByGeneration = supersededBy
         };
     }
+
+    private static bool ScopedWorkloadExecution(DeploymentGenerationRow source, DurableOperationGraph graph) =>
+        DeploymentExecutionScope.Current is { } scope && scope.DeploymentId == source.DeploymentId &&
+        scope.Generation == source.Generation && source.InternalEffects &&
+        (InternalResourceStage.IsInitialWithResources(source.Inputs(), graph) ||
+            InternalResourceStage.IsEmpty(source.Inputs(), graph) || graph.WorkloadUpdate is not null || graph.Correction is not null);
 
     public async ValueTask<DurableOperation?> FindAsync(DurableOperationKey key,
         CancellationToken cancellationToken)
@@ -204,7 +216,9 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         if (verification.Status != ResourceReuseValidationStatus.Confirmed) return new DurableMarkerResult.Rejected(local);
         var (deployment, generation, resourceId) = Identity(key);
         await using var context = await contexts.CreateDbContextAsync(cancellationToken);
-        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+        await using var transaction = DeploymentExecutionScope.Current is null
+            ? await context.Database.BeginTransactionAsync(cancellationToken)
+            : await context.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
         if (!await DurableOperationTransitions.MarkerAsync(context, key, attemptId, at, cancellationToken, verification))
         {
             await transaction.RollbackAsync(cancellationToken);
@@ -230,6 +244,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         var (deployment, generation, resourceId) = Identity(key);
         await using var context = await contexts.CreateDbContextAsync(cancellationToken);
         await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+        if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(context, deployment, generation, cancellationToken)) return false;
         var held = await context.DurableOperations
             .Where(row => row.DeploymentId == deployment && row.Generation == generation &&
                           row.OperationId == resourceId &&
@@ -265,6 +280,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         var (deployment, generation, resourceId) = Identity(key);
         await using var context = await contexts.CreateDbContextAsync(cancellationToken);
         await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+        if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(context, deployment, generation, cancellationToken)) return false;
         var affected = await context.DurableOperations
             .Where(row => row.DeploymentId == deployment && row.Generation == generation &&
                           row.OperationId == resourceId &&
@@ -289,6 +305,12 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
                 .SetProperty(row => row.FinishedAt, at)
                 .SetProperty(row => row.Outcome, outcome.ToString()), cancellationToken);
         if (closed != 1) throw new InvalidOperationException("Create operation attempt is inconsistent.");
+        if (DeploymentExecutionScope.Current is not null &&
+            outcome is DurableAttemptOutcome.Conflict or DurableAttemptOutcome.ServerRejected &&
+            !await context.DurableOperations.AsNoTracking().AnyAsync(row => row.DeploymentId == deployment &&
+                row.Generation == generation && (row.State == nameof(DurableOperationState.Preparing) ||
+                row.State == nameof(DurableOperationState.Dispatching) || row.State == nameof(DurableOperationState.NeedsAttention)), cancellationToken))
+            await PostgreSqlDeploymentExecutionAdmission.ReleaseAsync(context, deployment, generation, at, cancellationToken);
         await transaction.CommitAsync(CancellationToken.None);
         return true;
     }

@@ -47,6 +47,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
         ConfigureInternalActions(modelBuilder);
         ConfigureWorkloadConfigurationRecipients(modelBuilder);
         ConfigureGenerationStageCheckpoints(modelBuilder);
+        ConfigureDeploymentExecutions(modelBuilder);
         ConfigureResourceNaming(modelBuilder);
         ConfigureResourceManagement(modelBuilder);
         ConfigureApplicationCredentials(modelBuilder);

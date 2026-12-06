@@ -121,12 +121,12 @@ public sealed partial class OperatorHostIntegrationTests
         var before = await next.GetGenerationAsync(request);
         Assert.Equal(OperationState.Dispatching, Assert.Single(before.Progress.Nodes).Operation.State);
         Assert.Equal(before, await next.GetGenerationAsync(request)); // reads never recover
-        Assert.Equal(GenerationExecutionStatus.NeedsAttention, (await next.ExecuteGenerationAsync(request)).Status);
-        var attention = await next.GetGenerationAsync(request);
-        Assert.Equal(OperationAttemptOutcome.Uncertain, attention.Progress.Nodes[0].LastAttemptOutcome);
-        Assert.Equal(GenerationExecutionStatus.NeedsAttention, (await next.ExecuteGenerationAsync(request)).Status);
-        Assert.Equal(attention, await next.GetGenerationAsync(request));
-        Assert.Equal(OperationStatus.NeedsAttention, (await next.ExecuteOperationAsync(operation)).Status);
+        var duplicate = await next.ExecuteGenerationAsync(request);
+        Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, duplicate.Status);
+        Assert.Equal(OperationState.Dispatching, Assert.Single(duplicate.Progress.Nodes).Operation.State);
+        Assert.Equal(duplicate.ExecutionId, (await next.ExecuteGenerationAsync(request)).ExecutionId);
+        Assert.Equal(before, await next.GetGenerationAsync(request));
+        Assert.Equal(OperationStatus.DispatchUncertain, (await next.ExecuteOperationAsync(operation)).Status);
         Assert.Single((await next.GetOperationAsync(operation)).Attempts);
         await AssertExecutionCatalog(scenario, exists: true, applied: false, dispatched: 1);
     }

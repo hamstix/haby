@@ -180,6 +180,17 @@ public sealed partial class CliLoopbackTests
         Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
         reply.Progress.ClearAppliedGeneration();
         Assert.Equal(0, GenerationPresentation.Exit(reply));
+        reply.Progress.Nodes.Clear();
+        reply.Progress.Total = reply.Progress.Completed = 0;
+        reply.Progress.ResourcesReady.ActiveResources = reply.Progress.ResourcesReady.OriginalResults = 0;
+        Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
+        reply.ExecutionId = Guid.NewGuid().ToString();
+        Assert.Equal(0, GenerationPresentation.Exit(reply));
+        reply.Status = GenerationExecutionStatus.AlreadyAdmitted;
+        Assert.Equal(0, GenerationPresentation.Exit(reply));
+        reply.ClearExecutionId();
+        Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
+        Assert.Equal(1, GenerationPresentation.Exit(new() { Status = GenerationExecutionStatus.ExecutionInProgress }));
     }
 
     [Fact]

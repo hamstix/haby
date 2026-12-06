@@ -90,7 +90,7 @@ public sealed partial class OperatorHostIntegrationTests
             Assert.Equal("db-create", Assert.Single(generationReply.DesiredGeneration.Operations[1].Dependencies));
             await Assert.ThrowsAsync<IOException>(() => source.Services.GetRequiredService<IDurableOperationExecutor>()
                 .ExecuteAsync(ExecutionKey(request), default).AsTask());
-            Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(request)).Status);
+            Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(request)).Status);
             var progress = await source.Services.GetRequiredService<DurableGenerationRunner>().ProgressAsync(
                 ExecutionKey(request).DeploymentId, DeploymentGeneration.Create(1), default);
             Assert.Equal(0, progress!.Completed); Assert.Null(progress.AppliedGeneration);
@@ -131,7 +131,7 @@ public sealed partial class OperatorHostIntegrationTests
             Assert.Equal(before, await RestoreCatalogDigests(restored, false));
             Assert.Equal(0, trap.Calls); Assert.Equal(0, boundary.Effects);
             var completed = await runner.RunAsync(key.DeploymentId, key.Generation, default);
-            Assert.Equal(DurableExecutionOutcome.NeedsAttention, completed.StopOutcome);
+            Assert.Equal(DurableExecutionOutcome.DispatchUncertain, completed.StopOutcome);
             Assert.Equal(0, completed.Progress!.Completed); Assert.Null(completed.Progress.AppliedGeneration);
             Assert.Equal(0, boundary.Effects); Assert.Equal(0, trap.Calls);
             Assert.Equal(RecoveryStatus.Rejected, (await client.AssignExistingOperationAsync(assignment)).Status);

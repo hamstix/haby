@@ -79,7 +79,12 @@ internal sealed partial class InternalDurableActions
         {
             var evidence = RolloutJson.Encode(new SubmittedProof(1, "WorkloadsSubmitted", source.DeploymentId, source.Generation,
                 source.Fingerprint, confirmed.Select(x => x.Origin).ToArray()));
-            if (persist) checkpoint = await CheckpointAsync(db, source, "WorkloadsSubmitted", evidence, token);
+            if (persist)
+            {
+                checkpoint = await CheckpointAsync(db, source, "WorkloadsSubmitted", evidence, token);
+                await PostgreSqlDeploymentExecutionAdmission.ReleaseAsync(db, source.DeploymentId, source.Generation,
+                    clock.GetUtcNow(), token);
+            }
             else
             {
                 var saved = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
