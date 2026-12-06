@@ -193,7 +193,9 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             $validWaitTiming=$waitTimings.Count -eq 1 -and $waitTimings[0] -cmatch $waitPattern
             if($validWaitTiming){
                 $stage, $elapsed, $caller, $inner, $window, $outcome=$Matches[1], [int]$Matches[2], $Matches[3], $Matches[5], $Matches[6], $Matches[7]
+                $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
                 $waitEntry='Q331 migration wait successor entry'
+                $waitIndex=[Array]::IndexOf($lines,$waitEntry)
                 $waitResults=@($lines | Where-Object { $_ -clike 'Q331 migration wait successor *' -and $_ -cne $waitEntry })
                 $expectedReply=if($outcome -ceq 'Deadline'){'^Q331 migration wait successor return deadline none 0 0 0 missing none none$'}
                     else{'^Q331 migration wait successor (return canceled none 0 0 0 missing none none|no-reply (rpc-cancelled|caller-cancelled))$'}
@@ -203,7 +205,8 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
                     ($successorSubmit -join ' ') -ceq 'submitted none none' -and
                     @($lines | Where-Object { $_ -ceq $waitEntry }).Count -eq 1 -and
                     $waitResults.Count -eq 1 -and $waitResults[0] -cmatch $expectedReply -and
-                    [Array]::IndexOf($lines,$waitEntry) -lt [Array]::IndexOf($lines,$waitResults[0]) -and
+                    $submitIndex -ge 0 -and $submitIndex -lt $waitIndex -and
+                    $waitIndex -lt [Array]::IndexOf($lines,$waitResults[0]) -and
                     [Array]::IndexOf($lines,$waitResults[0]) -lt [Array]::IndexOf($lines,$waitTimings[0]) -and
                     !($lines -cmatch '^Q331 migration boundary (delivery-start|delivery-complete|terminal-checks-complete|composition-stopped)(?: |$)')
             }
