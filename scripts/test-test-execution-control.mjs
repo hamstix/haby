@@ -61,7 +61,9 @@ test('nonzero and successful child exits remain distinct',async()=>{
 test('monitor failure before first process records an unperformed failure and starts nothing',async()=>fixture(async options=>{
  let starts=0;
  assert.equal(await execute({...options,readPeers:async()=>{throw Error('private');},start:()=>{starts++;},terminate:async()=>assert.fail('unexpected kill')}),125);
- assert.equal(starts,0); assert.equal(JSON.parse(readFileSync(options.evidencePath)).cleanup,'not-started');
+ assert.equal(starts,0);
+ assert.deepEqual(JSON.parse(readFileSync(options.evidencePath)),{repository,candidate,outcome:'monitor-unavailable',
+   monitorStage:'peer-read',monitorCategory:'unclassified',cleanup:'not-started'});
 }));
 
 test('completed child keeps its actual result when a slow peer read finishes after the deadline',async()=>fixture(async options=>{
@@ -124,4 +126,43 @@ test('child environment removes credential keys case-insensitively without mutat
  const controller={GH_TOKEN:'synthetic',github_token:'synthetic',Gh_ToKeN:'synthetic',PATH:'preserved',HABY_TEST_CANDIDATE:candidate};
  assert.deepEqual(testChildEnvironment(controller),{PATH:'preserved',HABY_TEST_CANDIDATE:candidate});
  assert.equal(controller.GH_TOKEN,'synthetic');assert.equal(controller.github_token,'synthetic');assert.equal(controller.Gh_ToKeN,'synthetic');
+});
+
+test('monitor receipts distinguish snapshot and reconciliation failures without private data',async context=>{
+ const {snapshot}=await import('./test-execution-control.mjs');
+ const privateValue='private fixture sentinel';
+ const time='2026-12-06T21:03:00Z';
+ const own={...failed,id:88,run_started_at:time,updated_at:time};
+ const response=data=>new Response(JSON.stringify(data));
+ const broken=()=>{throw new Error(privateValue);};
+ const variants=[
+   ['peer-read','transport-unavailable',broken],
+   ['peer-read','http-unavailable',async()=>new Response(null,{status:503})],
+   ['peer-read','response-decode',async()=>new Response(privateValue)],
+   ['peer-read','own-run-identity',async()=>response({...own,display_title:privateValue})],
+   ['peer-read','run-inventory-limit',async url=>url.includes('/88')?response(own):response({total_count:101})],
+   ['peer-read','job-inventory-limit',async url=>url.includes('/jobs?')?response({total_count:101}):
+     url.includes('/88')?response(own):response({total_count:1,workflow_runs:[own]})],
+   ['reconcile','reconciliation-failure',async url=>url.includes('/jobs?')?response({total_count:1,jobs:{unexpected:privateValue}}):
+     url.includes('/88')?response(own):response({total_count:1,workflow_runs:[own]})],
+ ];
+ for(const [stage,category,fetcher] of variants) await check(stage,category,fetcher);
+ const deadline=context.mock.method(AbortSignal,'timeout',()=>AbortSignal.abort());
+ try { await check('peer-read','read-deadline',broken); }
+ finally { deadline.mock.restore(); }
+
+ async function check(monitorStage,monitorCategory,fetcher){
+   await fixture(async options=>{
+     let reads=0,stops=0;
+     const child=new EventEmitter();
+     assert.equal(await execute({...options,clock:()=>0,start:()=>child,
+       readPeers:()=>++reads===1?[]:snapshot(repository,privateValue,candidate,88,fetcher),
+       terminate:async()=>{stops++;return true;}}),125);
+     assert.equal(stops,1);
+     const raw=readFileSync(options.evidencePath,'utf8');
+     assert(!raw.includes(privateValue));
+     assert.deepEqual(JSON.parse(raw),{repository,candidate,outcome:'monitor-unavailable',primary:null,elapsedMs:0,
+       cleanup:'unconfirmed',monitorStage,monitorCategory,terminationConfirmed:true});
+   });
+ }
 });
