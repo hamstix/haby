@@ -584,7 +584,9 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                     $parts[13] -cnotin @('true','false') -or $parts[14] -cnotin @('true','false')){return $invalid}
                 foreach($index in 7..12){if($parts[$index] -cnotmatch '^([0-3]|u)$'){return $invalid}}
                 if($parts.Count -eq 18 -and ($parts[15] -cne 'Reject' -or
-                    $parts[16] -cnotin @('unknown','S400','S401','S403','S404','S409','S422') -or $parts[17] -cne 'unknown' -or
+                    $parts[16] -cnotin @('unknown','S400','S401','S403','S404','S409','S422') -or
+                    $parts[17] -cnotin @('unknown','rv-test','invalid-patch','invalid-other','other-422') -or
+                    ($parts[17] -cne 'unknown' -and $parts[16] -cne 'S422') -or
                     ($parts[16] -cne 'unknown' -and $parts[9] -cnotin @('1','2','3')))){return $invalid}
                 $k28Snapshot=$true
                 $records.Add('Diagnostic workload: '+$line.Substring(5))

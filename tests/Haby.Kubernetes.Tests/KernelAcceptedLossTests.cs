@@ -66,7 +66,10 @@ public sealed class KernelAcceptedLossTests
         });
         using var loss = new DeploymentKernelAcceptedLoss(patch: true);
         var kernel = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
-            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, loss, api))));
+            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, loss, api))))
+        {
+            CapturePatchRejectionShape = true
+        };
         var result = await kernel.ExecuteAsync(intent);
         Assert.Equal(KernelOutcome.Uncertain, result.Outcome);
         Assert.Equal(rejections + 1, result.WriteDispatches);
@@ -74,6 +77,7 @@ public sealed class KernelAcceptedLossTests
         Assert.Equal(1, loss.AcceptedResponses);
         Assert.Equal(rejections, loss.RejectedResponses);
         Assert.Equal(rejections == 0 ? RejectedPatchStatus.Unknown : RejectedPatchStatus.S422, loss.LastRejectedPatchStatus);
+        Assert.Equal(rejections == 0 ? DeploymentKernel.PatchRejectionShape.Unknown : DeploymentKernel.PatchRejectionShape.ResourceVersionTest, kernel.LastPatchRejectionShape);
         Assert.Equal(1, accepted);
         Assert.Equal("saved-uid", loss.AcceptedUid);
         var observationApi = new KernelTests.FakeApi((_, _) => KernelTests.Reply(200, live));
@@ -98,10 +102,17 @@ public sealed class KernelAcceptedLossTests
     {
         var old = KernelTests.Intent();
         var intent = old with { ExpectedUid = "saved-uid", LastConfirmed = old.Target, TargetGeneration = 2, Operation = Guid.NewGuid() };
-        var api = new KernelTests.FakeApi((request, _) => KernelTests.Reply(request.Method == HttpMethod.Get ? 200 : status, KernelTests.Object(old)));
+        var api = new KernelTests.FakeApi((request, _) => KernelTests.Reply(request.Method == HttpMethod.Get ? 200 : status,
+            request.Method == HttpMethod.Patch && status == 422 ? JsonNode.Parse("""
+                {"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Invalid","code":422,
+                "details":{"causes":[{"field":"patch","reason":"FieldValueInvalid","message":"private-sentinel"}]}}
+                """u8)!.AsObject() : KernelTests.Object(old)));
         using var loss = new DeploymentKernelAcceptedLoss(patch: true);
         var kernel = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
-            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, loss, api))));
+            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, loss, api))))
+        {
+            CapturePatchRejectionShape = true
+        };
         var result = await kernel.ExecuteAsync(intent);
         Assert.Equal(expected, result.Outcome);
         Assert.Equal(1, result.WriteDispatches);
@@ -110,6 +121,11 @@ public sealed class KernelAcceptedLossTests
         Assert.Equal(rejected, loss.RejectedResponses);
         Assert.Null(loss.AcceptedUid);
         Assert.Equal(rejected == 0 ? RejectedPatchStatus.Unknown : (RejectedPatchStatus)status, loss.LastRejectedPatchStatus);
+        Assert.Equal(status == 422 ? DeploymentKernel.PatchRejectionShape.InvalidPatch : DeploymentKernel.PatchRejectionShape.Unknown,
+            kernel.LastPatchRejectionShape);
+        Assert.DoesNotContain("private-sentinel", Format(result.Outcome, result.Code, KernelOutcome.NotConfirmed, null,
+            loss.Dispatches, loss.AcceptedResponses, loss.RejectedResponses, result.WriteDispatches, 0, 0, false, false,
+            loss.LastRejectedPatchStatus, kernel.LastPatchRejectionShape));
     }
 
     [Fact]
@@ -130,7 +146,10 @@ public sealed class KernelAcceptedLossTests
         });
         using var loss = new DeploymentKernelAcceptedLoss(patch: true);
         var kernel = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
-            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, loss, api))));
+            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, loss, api))))
+        {
+            CapturePatchRejectionShape = true
+        };
         var initial = await kernel.ExecuteAsync(intent);
         var recoveryApi = new KernelTests.FakeApi((_, _) => KernelTests.Reply(200, live));
         var observer = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
@@ -141,8 +160,8 @@ public sealed class KernelAcceptedLossTests
         Assert.Equal(new[] { "GET" }, recoveryApi.Methods);
         var record = Format(initial.Outcome, initial.Code, recovered.Outcome, recovered.Code, loss.Dispatches,
             loss.AcceptedResponses, loss.RejectedResponses, initial.WriteDispatches, recovered.WriteDispatches, recoveryApi.Methods.Count(method => method != "GET"),
-            loss.AcceptedUid == intent.ExpectedUid, recovered.Receipt?.Uid == intent.ExpectedUid, loss.LastRejectedPatchStatus);
-        Assert.Equal("Q243 kernel k28 Conflict api-conflict NotConfirmed evidence-not-confirmed 1 0 1 1 0 0 false false Reject S422 unknown", record);
+            loss.AcceptedUid == intent.ExpectedUid, recovered.Receipt?.Uid == intent.ExpectedUid, loss.LastRejectedPatchStatus, kernel.LastPatchRejectionShape);
+        Assert.Equal("Q243 kernel k28 Conflict api-conflict NotConfirmed evidence-not-confirmed 1 0 1 1 0 0 false false Reject S422 rv-test", record);
     }
 
     [Fact]
