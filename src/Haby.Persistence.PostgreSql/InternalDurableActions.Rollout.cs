@@ -187,7 +187,7 @@ internal sealed partial class InternalDurableActions
                 // Single-generation closure has a finite grace; batch closure retains the original deadline.
                 using var publish = ClosureBudget();
                 timing?.Mark(WaitFailureStage.SampleClosure, publish.Token);
-                var publication = await PublishReadAsync(call, member, reservation.Id.Value, observed, samples, observations, publish.Token, batch?.Budget);
+                var publication = await PublishReadAsync(call, member, reservation.Id.Value, observed, samples, observations, publish.Token, batch?.Budget, timing);
                 if (publication.Expired) expiredMembers.Add(member.Subject);
                 if (publication.Completed is not null)
                 {
@@ -304,19 +304,23 @@ internal sealed partial class InternalDurableActions
         return true;
     }
     private async Task<(bool Current, bool Expired, RolloutResult? Completed)> PublishReadAsync(ObservationCall call, SubmittedMember member, Guid reservation,
-        RolloutObservation observation, Dictionary<string, Guid> samples, Dictionary<string, RolloutObservation> observations, CancellationToken token, BatchReadBudget? batch = null)
+        RolloutObservation observation, Dictionary<string, Guid> samples, Dictionary<string, RolloutObservation> observations, CancellationToken token, BatchReadBudget? batch = null, WaitFailureTiming? timing = null)
     {
         using var lifecycle = CancellationTokenSource.CreateLinkedTokenSource(token, call.LifecycleToken);
         // A canceled/non-ready sample only closes its existing reservation under the bounded grace.
         // It cannot promote readiness or Applied and must not start a new Provider verification.
-        using var reuse = observation.Outcome != RolloutOutcome.Ready || lifecycle.IsCancellationRequested
+        var promote = observation.Outcome == RolloutOutcome.Ready && !lifecycle.IsCancellationRequested;
+        if (promote) timing?.MarkClosure(SampleClosurePhase.Promotion);
+        using var reuse = !promote
             ? new ResourceReuseValidationResult(ResourceReuseValidationStatus.InputUnavailable)
             : await VerifyReadPromotionAsync(call, lifecycle.Token, token);
         if (observation.Outcome == RolloutOutcome.Ready && !call.LifecycleToken.IsCancellationRequested) RequireReuse(reuse);
+        timing?.MarkClosure(SampleClosurePhase.Lock);
         var payload = RolloutJson.Encode(observation);
         if (Encoding.UTF8.GetByteCount(payload) > 16384) throw new InvalidDataException("Observation exceeds bound.");
         await using var db = await contexts.CreateDbContextAsync(token); await using var tx = await db.Database.BeginTransactionAsync(token);
         await DurableAggregateCompletion.LockAsync(db, call.Set.Source.DeploymentId, token);
+        timing?.MarkClosure(SampleClosurePhase.Guards);
         var expired = await ExpireAsync(db, member.Attempt, call.Request.Request, token);
         if (await db.ObservationRecords.Where(x => x.Id == reservation && x.AttemptId == member.Attempt.Id && x.FinishedAt == null)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.FinishedAt, Now()).SetProperty(x => x.Payload, payload), token) != 1)
@@ -329,11 +333,14 @@ internal sealed partial class InternalDurableActions
         {
             samples[member.Subject] = reservation; observations[member.Subject] = observation;
             if (reuse.Status == ResourceReuseValidationStatus.Confirmed && !call.LifecycleToken.IsCancellationRequested)
-                completed = await FinishRoundAsync(db, call, samples, observations, token, reuse);
+                completed = await FinishRoundAsync(db, call, samples, observations, token, reuse, timing);
         }
+        timing?.MarkClosure(SampleClosurePhase.Persist);
         await db.SaveChangesAsync(token);
         if (completed?.Applied == true) call.LifecycleToken.ThrowIfCancellationRequested();
-        await CommitRolloutAsync(tx, token, batch); return (latest.Id == member.Attempt.Id && currentOwner, expired, completed);
+        await CommitRolloutAsync(tx, token, batch);
+        timing?.MarkClosure(SampleClosurePhase.Closed);
+        return (latest.Id == member.Attempt.Id && currentOwner, expired, completed);
     }
     private async ValueTask<ResourceReuseValidationResult> VerifyReadPromotionAsync(ObservationCall call, CancellationToken lifecycle, CancellationToken closure)
     {
@@ -348,11 +355,13 @@ internal sealed partial class InternalDurableActions
         }
     }
     private async Task<RolloutResult?> FinishRoundAsync(ManifestCatalogDbContext db, ObservationCall call, Dictionary<string, Guid> samples,
-        Dictionary<string, RolloutObservation> observations, CancellationToken token, ResourceReuseValidationResult verification)
+        Dictionary<string, RolloutObservation> observations, CancellationToken token, ResourceReuseValidationResult verification, WaitFailureTiming? timing = null)
     {
         if (call.Set.Checkpoint is null || samples.Count != call.Set.Targets.Length || observations.Count != call.Set.Targets.Length ||
             observations.Values.Any(x => x.Outcome != RolloutOutcome.Ready)) return null;
+        timing?.MarkClosure(SampleClosurePhase.Capture);
         var current = await CaptureSubmittedAsync(db, call.Set.Source, token, completedRead: true);
+        timing?.MarkClosure(SampleClosurePhase.Finish);
         if (current.Members.Any(x => call.Set.Members.Single(old => old.Subject == x.Subject).Attempt.Id != x.Attempt.Id)) return null;
         var saved = await SavedReadyAsync(db, current, token);
         var proof = new ReadyProof(1, "RolloutReady", current.Source.DeploymentId, current.Source.Generation, current.Source.Fingerprint,

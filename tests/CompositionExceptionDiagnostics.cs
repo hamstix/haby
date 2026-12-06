@@ -140,14 +140,30 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     {
         if (line.Length > WaitMaximumBytes) return false;
         var fields = line.Split(' ');
-        return fields.Length == 7 &&
+        return fields.Length is 7 or 10 &&
             fields[0] is "Inspect" or "Gate" or "Prepare" or "Sample" or "SampleClosure" or "FinishClosure" or "UpdateCompletion" &&
             fields[1].Length is > 0 and <= 6 && int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out var elapsed) && elapsed <= 360000 &&
             fields[2] is "0" or "1" && fields[3] is "0" or "1" && fields[4] is "0" or "1" && fields[5] is "0" or "1" &&
             (fields[4] == "0" || fields[0] is "SampleClosure" or "FinishClosure") &&
             (fields[5] == "0" || fields[0] == "Inspect" && fields[6] == "Deadline") &&
-            (fields[6] == "Deadline" || fields[6] == "Canceled" && fields[2] == "1");
+            (fields[6] == "Deadline" || fields[6] == "Canceled" && fields[2] == "1") &&
+            (fields.Length == 7 || fields[0] == "SampleClosure" &&
+                fields[8].Length is > 0 and <= 6 && int.TryParse(fields[8], NumberStyles.None, CultureInfo.InvariantCulture, out var phaseElapsed) && phaseElapsed <= elapsed &&
+                ValidSampleClosure(fields[7], fields[9]));
     }
+
+    private static bool ValidSampleClosure(string phase, string completed) => phase switch
+    {
+        "Promotion" => completed == "0",
+        "Lock" => completed is "0" or "1",
+        "Guards" => completed is "2" or "3",
+        "Capture" => completed is "6" or "7",
+        "Finish" => completed is "14" or "15",
+        "Persist" => completed is "6" or "7" or "30" or "31",
+        "Closed" => completed is "38" or "39" or "62" or "63",
+        _ => false
+    };
+
 
     private bool WaitActive()
     {

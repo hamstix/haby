@@ -189,17 +189,22 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $waitTimingPrefix='Q331 migration wait-timing '
         $waitTimings=@($lines | Where-Object { $_.StartsWith($waitTimingPrefix, [StringComparison]::Ordinal) })
         if($waitTimings.Count -gt 0){
-            $waitPattern='^Q331 migration wait-timing (Inspect|Gate|Prepare|Sample|SampleClosure|FinishClosure|UpdateCompletion) ([0-9]{1,6}) ([01]) ([01]) ([01]) ([01]) (Deadline|Canceled)$'
+            $waitPattern='^Q331 migration wait-timing (Inspect|Gate|Prepare|Sample|SampleClosure|FinishClosure|UpdateCompletion) ([0-9]{1,6}) ([01]) ([01]) ([01]) ([01]) (Deadline|Canceled)(?: (Promotion|Lock|Guards|Capture|Finish|Persist|Closed) ([0-9]{1,6}) ([0-9]{1,2}))?$'
             $validWaitTiming=$waitTimings.Count -eq 1 -and $waitTimings[0] -cmatch $waitPattern
             if($validWaitTiming){
                 $stage, $elapsed, $caller, $inner, $window, $outcome=$Matches[1], [int]$Matches[2], $Matches[3], $Matches[5], $Matches[6], $Matches[7]
+                $validPhase=$true
+                if($Matches.ContainsKey(8)){
+                    $mask=@{Promotion=@('0');Lock=@('0','1');Guards=@('2','3');Capture=@('6','7');Finish=@('14','15');Persist=@('6','7','30','31');Closed=@('38','39','62','63')}
+                    $validPhase=$stage -ceq 'SampleClosure' -and [int]$Matches[9] -le $elapsed -and $Matches[10] -cin $mask[$Matches[8]]
+                }
                 $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
                 $waitEntry='Q331 migration wait successor entry'
                 $waitIndex=[Array]::IndexOf($lines,$waitEntry)
                 $waitResults=@($lines | Where-Object { $_ -clike 'Q331 migration wait successor *' -and $_ -cne $waitEntry })
                 $expectedReply=if($outcome -ceq 'Deadline'){'^Q331 migration wait successor return deadline none 0 0 0 missing none none$'}
                     else{'^Q331 migration wait successor (return canceled none 0 0 0 missing none none|no-reply (rpc-cancelled|caller-cancelled))$'}
-                $validWaitTiming=$elapsed -le 360000 -and ($inner -ceq '0' -or $stage -cin @('SampleClosure','FinishClosure')) -and
+                $validWaitTiming=$validPhase -and $elapsed -le 360000 -and ($inner -ceq '0' -or $stage -cin @('SampleClosure','FinishClosure')) -and
                     ($window -ceq '0' -or ($stage -ceq 'Inspect' -and $outcome -ceq 'Deadline')) -and
                     ($outcome -ceq 'Deadline' -or $caller -ceq '1') -and
                     ($successorSubmit -join ' ') -ceq 'submitted none none' -and

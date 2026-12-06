@@ -51,6 +51,10 @@ public sealed partial class HostFailureDiagnosticsTests
         canceled.Cancel();
         var stopped = canceled.Token;
         Assert.Null(WaitFailureTiming.TryStart(null, clock, 0));
+        Assert.True(CompositionExceptionDiagnostics.IsWaitTiming("SampleClosure 42000 0 0 1 0 Deadline Capture 5386 7"));
+        Assert.False(CompositionExceptionDiagnostics.IsWaitTiming("SampleClosure 42000 0 0 1 0 Deadline Capture 5386 15"));
+        Assert.False(CompositionExceptionDiagnostics.IsWaitTiming("SampleClosure 42000 0 0 1 0 Deadline Capture 42001 7"));
+        Assert.False(CompositionExceptionDiagnostics.IsWaitTiming("Gate 42000 0 0 0 0 Deadline Capture 5386 7"));
 
         foreach (var (phase, outcome, caller, linked, closure, window, expected) in new[]
         {
@@ -81,6 +85,32 @@ public sealed partial class HostFailureDiagnosticsTests
             for (var index = 0; index < 3; index++) timing.Emit(outcome, caller, linked, window);
             Assert.Equal(new[] { expected, expected }, observed);
         }
+        var phases = new List<string>();
+        using var phaseProvider = new CompositionExceptionDiagnostics(identity, () => CompositionDiagnosticStage.PreviousSourceSuccessorWait,
+            _ => throw new InvalidOperationException(secret), writeWait: phases.Add);
+        var phaseLogger = phaseProvider.CreateLogger(CompositionExceptionDiagnostics.WaitCategory);
+        var closureTiming = Assert.IsType<WaitFailureTiming>(WaitFailureTiming.TryStart(phaseLogger, clock, 0));
+        closureTiming.Mark(WaitFailureStage.SampleClosure, stopped);
+        clock.Timestamp = 32000;
+        closureTiming.MarkClosure(SampleClosurePhase.Promotion);
+        clock.Timestamp = 33600;
+        closureTiming.MarkClosure(SampleClosurePhase.Lock);
+        closureTiming.MarkClosure(SampleClosurePhase.Guards);
+        clock.Timestamp = 33700;
+        closureTiming.MarkClosure(SampleClosurePhase.Capture);
+        clock.Timestamp = 42000;
+        closureTiming.Emit(GenerationReadinessOutcome.Observed, default);
+        Assert.Empty(phases);
+        closureTiming.Emit(GenerationReadinessOutcome.Deadline, default);
+        Assert.Equal("SampleClosure 42000 0 0 1 0 Deadline Capture 8300 7", Assert.Single(phases));
+        closureTiming.Mark(WaitFailureStage.SampleClosure, stopped);
+        closureTiming.MarkClosure(SampleClosurePhase.Lock);
+        closureTiming.MarkClosure(SampleClosurePhase.Guards);
+        closureTiming.MarkClosure(SampleClosurePhase.Persist);
+        closureTiming.MarkClosure(SampleClosurePhase.Closed);
+        closureTiming.Emit(GenerationReadinessOutcome.Deadline, default);
+        Assert.Equal("SampleClosure 42000 0 0 1 0 Deadline Closed 0 38", phases[1]);
+
         using var broken = new CompositionExceptionDiagnostics(identity, () => CompositionDiagnosticStage.PreviousSourceSuccessorWait,
             _ => { }, writeWait: _ => throw new InvalidOperationException(secret));
         WaitFailureTiming.TryStart(broken.CreateLogger(CompositionExceptionDiagnostics.WaitCategory), clock, 0)!
@@ -90,7 +120,8 @@ public sealed partial class HostFailureDiagnosticsTests
     private sealed class FixedWaitClock : TimeProvider
     {
         public override long TimestampFrequency => 1000;
-        public override long GetTimestamp() => 42000;
+        internal long Timestamp { get; set; } = 42000;
+        public override long GetTimestamp() => Timestamp;
     }
 
     private sealed class DiagnosticSecretException : Exception
