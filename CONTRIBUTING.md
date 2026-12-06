@@ -57,7 +57,7 @@ gates and the initial M2.1 execution wave.
 1. Synchronize the default branch and create a topic branch.
 2. Reproduce the current behavior before editing it.
 3. For a defect, add a focused failing test before changing production code.
-4. Implement the smallest coherent change that satisfies the issue.
+4. Implement the smallest coherent change that satisfies the issue. Consider the cost of the normal execution path as described in [ADR-069](docs/adr/0069-simple-designs-and-execution-cost.md).
 5. Run the relevant focused tests while iterating.
 6. Run the full applicable validation before opening the pull request.
 7. Open a draft pull request early when design feedback would reduce rework.
