@@ -7,6 +7,7 @@ internal static class DirectMigrationObservationControls
 {
     internal static async Task Run()
     {
+        await PreviousSourceSuccessorWaitControls.Run();
         await Check("observed", calls: 1, match: true);
         await Check("missing-first-hint", first: x => x.Progress = null);
         await Check("earlier-stage", first: x => x.Stage = "Identity");

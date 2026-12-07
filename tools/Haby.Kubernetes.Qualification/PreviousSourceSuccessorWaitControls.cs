@@ -1,0 +1,141 @@
+using Haby.Operator.Contracts;
+using Haby.PostgreSql.IntegrationTests;
+
+internal static class PreviousSourceSuccessorWaitControls
+{
+    internal static async Task Run()
+    {
+        await Check("deadline then Applied", "deadline", expectedCalls: 2);
+        await Check("pending then old recipients then Applied", "pending", expectedCalls: 3);
+        await Check("terminal refusal", "refused");
+        await Check("unavailable", "unavailable");
+        await Check("canceled", "canceled");
+        await Check("terminal member", "pending", changeReply: x => x.Members[0].Code = "progress-deadline");
+        await Check("expired member", "pending", changeReply: x => x.Members[0].Budget = "Expired");
+        await Check("foreign submitted member", "pending", changeReply: x => x.SubmittedId = "foreign");
+        await Check("replayed Wait", "pending", changeReply: x => x.Replayed = true, rejected: true);
+        await Check("mismatched Wait echo", "pending", changeReply: x => x.RequestId = "foreign", rejected: true);
+        await Check("foreign desired generation", "deadline", changeSaved: x => x.Progress.DesiredGeneration++, rejected: true);
+        await Check("missing checkpoint", "deadline", changeSaved: x => x.WorkloadSubmission.ClearSubmittedId(), rejected: true);
+        await Check("different operation", "deadline", changeSaved: x => x.WorkloadSubmission.Members[0].OperationId = "foreign", rejected: true);
+        await Check("closed while inspecting", "deadline", remainingAtProbe: 81);
+        await Check("canceled while inspecting", "deadline", cancelAtProbe: true, rejected: true);
+        await Check("changed observation attempt", "pending", expectedCalls: 2, changeAttempt: true, rejected: true);
+        Console.WriteLine("PASS configured PreviousSource successor Wait: 16 continuity and terminal controls");
+
+        static async Task Check(string name, string first, int expectedCalls = 1,
+            Action<GenerationReadinessReply>? changeReply = null, Action<CommitReply>? changeSaved = null,
+            int remainingAtProbe = 100, bool cancelAtProbe = false, bool changeAttempt = false, bool rejected = false)
+        {
+            var generation = new GenerationRequest { DeploymentId = "test-deployment", Generation = 2 };
+            var submitted = new WorkloadSubmissionProgress
+            {
+                DeploymentId = generation.DeploymentId,
+                Generation = 2,
+                DesiredGeneration = 2,
+                AppliedGeneration = 1,
+                Submission = "submitted",
+                ResourcesReadyId = "test-resources-ready",
+                SubmittedId = "test-submitted",
+                Completed = 1,
+                Total = 1
+            };
+            submitted.Members.Add(new WorkloadSubmissionMember
+            {
+                Component = "worker",
+                Workload = "main",
+                Documents = "prepared",
+                Identity = "confirmed",
+                Publication = "published",
+                Submission = "confirmed",
+                RuntimeAuthority = "available",
+                OperationId = "test-operation"
+            });
+            var saved = new CommitReply
+            {
+                Status = CommitStatus.Found,
+                DesiredGeneration = new() { DeploymentId = generation.DeploymentId, Generation = generation.Generation },
+                Progress = new()
+                {
+                    DeploymentId = generation.DeploymentId,
+                    Generation = 2,
+                    DesiredGeneration = 2,
+                    AppliedGeneration = 1,
+                    ResourcesReady = new() { CheckpointId = submitted.ResourcesReadyId }
+                },
+                WorkloadSubmission = submitted.Clone()
+            };
+            var clock = new MigrationPodSnapshotControls.ManualClock();
+            using var cancel = new CancellationTokenSource();
+            var requests = new HashSet<string>();
+            var inspected = 0;
+            var remaining = 100;
+            var observed = PostgreSqlPairImportTests.WaitForPreviousSourceSuccessorAsync(generation, submitted,
+                (clock, () => TimeSpan.FromSeconds(remaining)), (request, token) =>
+                {
+                    if (request.DeploymentId != generation.DeploymentId || request.Generation != 2 ||
+                        request.Settings.RequestMilliseconds != 42000 || token != cancel.Token || !requests.Add(request.RequestId))
+                        throw new Exception("Wait changed frozen scope, settings, token or request ID policy.");
+                    var result = new GenerationReadinessReply { RequestId = request.RequestId, CompletionReason = "not-ready" };
+                    if (requests.Count == 1 && first != "pending")
+                    {
+                        result.Outcome = first;
+                    }
+                    else
+                    {
+                        var applied = requests.Count == expectedCalls && requests.Count > 1;
+                        var recipientsPending = requests.Count == 2 && !applied;
+                        result.Outcome = "observed";
+                        result.Stop = applied || recipientsPending ? "Complete" : "CallLimit";
+                        result.SubmittedId = submitted.SubmittedId;
+                        result.Total = 1;
+                        result.CurrentReady = applied || recipientsPending;
+                        result.CompletionReason = applied ? "applied" : recipientsPending ? "old-recipients-present" : "not-ready";
+                        result.Members.Add(new GenerationReadinessMember
+                        {
+                            Subject = "Workload/worker/main",
+                            AttemptId = changeAttempt && applied ? "foreign" : "test-attempt",
+                            DeadlineUtc = "2026-12-07T10:00:00Z",
+                            Budget = "Active",
+                            Outcome = result.CurrentReady ? "Ready" : "Pending",
+                            Code = result.CurrentReady ? "ready" : "rollout-pending"
+                        });
+                        if (applied)
+                        {
+                            result.CurrentApplied = true;
+                            result.RetirementCompleted = true;
+                            result.AppliedGeneration = 2;
+                        }
+                    }
+                    if (requests.Count == 1) changeReply?.Invoke(result);
+                    return Task.FromResult(result);
+                }, token =>
+                {
+                    if (token != cancel.Token || ++inspected != requests.Count)
+                        throw new Exception("Successor continuation did not inspect exactly once per returned progress.");
+                    remaining = remainingAtProbe;
+                    if (cancelAtProbe) cancel.Cancel();
+                    changeSaved?.Invoke(saved);
+                    return Task.FromResult(saved);
+                }, cancel.Token);
+            while (!observed.IsCompleted)
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                await Task.Yield();
+            }
+            try
+            {
+                var reply = await observed;
+                if (rejected || reply.CurrentApplied != (expectedCalls > 1))
+                    throw new Exception("Unexpected successor Wait result: " + name);
+            }
+            catch (Exception error) when (error is InvalidOperationException or OperationCanceledException)
+            {
+                if (!rejected) throw;
+            }
+            var expectedReads = expectedCalls - 1 + (changeSaved is not null || remainingAtProbe != 100 || cancelAtProbe ? 1 : 0);
+            if (requests.Count != expectedCalls || inspected != expectedReads)
+                throw new InvalidOperationException("Unexpected successor Wait call/read count: " + name);
+        }
+    }
+}

@@ -288,14 +288,19 @@ The isolated fixture Host uses `Haby:WorkloadSubmission:RequestMilliseconds`
 at `75000` for Direct and `180000` for PreviousSource. The production Host
 default is `30000`. Direct has a 150-second functional window and a 240-second
 child cap. The PreviousSource fixture Host enables a 42-second Wait request
-limit. Its initial Wait explicitly requests 30 seconds, and its successor
-Wait requests 42 seconds on the same persisted observation attempt. The
-fixture starts that call only with at least 82 seconds remaining in its
-monotonic functional window, leaving 35 seconds for delivery and five for
-terminal verification and shutdown. Direct and the production Host default
-use the existing 30-second Wait limit.
+limit. Its initial Wait explicitly requests 30 seconds. Each successor Wait
+requests 42 seconds with a fresh request ID for the same deployment, generation,
+and persisted submission. After a typed Deadline, pending rollout, or an observed
+ready target still waiting on old recipients, the fixture reads the exact current
+submitted checkpoint and confirmed member before waiting again. A refusal,
+unavailable result, mismatched proof or caller cancellation stops the scenario.
+The fixture admits a successor Wait only with at least 82 seconds remaining in
+its monotonic functional window, leaving 35 seconds for delivery and five for
+terminal verification and shutdown. It requires readiness, retirement and
+Applied before verifying authorized delivery. Direct and the production Host
+default use the existing 30-second Wait limit.
 PreviousSource shares one 400-second functional window across
-initial adoption, successor activation and both readiness checks in the same
+initial adoption, successor activation and readiness observation in the same
 namespace and catalog. Its cooperative lifetime is 450 seconds and its launcher
 cap is 455 seconds. At the observed 112.846-second successor Submit entry,
 a full 180-second Submit window, an estimated five seconds for return transport

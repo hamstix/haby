@@ -724,22 +724,9 @@ public sealed partial class PostgreSqlPairImportTests
                                     Console.WriteLine("Q331 migration publication-timing " + timing);
                                 throw;
                             }
-                            GenerationReadinessReply migrated;
-                            try
-                            {
-                                migrated = await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.PreviousSourceSuccessorWait,
-                                    () => WaitMigrationAsync(client, new()
-                                    {
-                                        DeploymentId = generation.DeploymentId, Generation = generation.Generation,
-                                        RequestId = "migration-successor-wait",
-                                        Settings = MigrationWaitSettings(cluster.Adoption, successor: true)
-                                    }, "successor", successorSubmit.Progress?.SubmittedId ?? "", cluster.Token));
-                            }
-                            finally
-                            {
-                                if (child.ReadWaitTiming() is { } timing)
-                                    Console.WriteLine("Q331 migration wait-timing " + timing);
-                            }
+                            var migrated = await WaitPreviousSourceSuccessorAsync(client, generation, successorSubmit.Progress,
+                                cluster.SuccessorTiming!.Value, call => child.AtDiagnosticStageAsync(
+                                    CompositionDiagnosticStage.PreviousSourceSuccessorWait, call), child.ReadWaitTiming, cluster.Token);
                             NotePendingMigration(cluster, migrated, successorSubmit.Progress?.SubmittedId ?? "", successor: true);
                             Assert.True(HasExactMigrationCompletion(migrated, successorSubmit.Progress?.SubmittedId, generation.Generation));
                         }
@@ -828,10 +815,19 @@ public sealed partial class PostgreSqlPairImportTests
         GenerationWaitRequest request, string step, string expectedSubmittedId, CancellationToken token)
     {
         Console.WriteLine($"Q331 migration wait {step} entry");
+        var reply = await CallMigrationWaitAsync(
+            () => client.WaitGenerationAsync(request, cancellationToken: token).ResponseAsync, step);
+        Console.WriteLine($"Q331 migration wait {step} {MigrationWaitEvidence(reply, expectedSubmittedId)}");
+        return reply;
+    }
+
+    private static async Task<GenerationReadinessReply> CallMigrationWaitAsync(
+        Func<Task<GenerationReadinessReply>> call, string step)
+    {
         GenerationReadinessReply reply;
         try
         {
-            reply = await client.WaitGenerationAsync(request, cancellationToken: token);
+            reply = await call();
         }
         catch (RpcException error)
         {
@@ -850,7 +846,6 @@ public sealed partial class PostgreSqlPairImportTests
             throw;
         }
 
-        Console.WriteLine($"Q331 migration wait {step} {MigrationWaitEvidence(reply, expectedSubmittedId)}");
         return reply;
     }
 
