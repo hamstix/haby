@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Net;
 using System.Net.Http.Headers;
 using Grpc.Net.Client;
@@ -42,6 +43,24 @@ internal static class ConfiguredOperatorClientControls
                 throw new InvalidOperationException("Explicit CLI destination/credential association failed.");
         }
         finally { File.Delete(config); }
+        const string applied = """
+            {"data":{"desiredGeneration":{"deploymentId":"deployment","generation":2},"workloadStage":{"submission":"unknown","appliedGeneration":2}}}
+            """;
+        using var snapshot = JsonDocument.Parse(applied);
+        ConfiguredDeploymentUpdateCases.RequireAppliedGeneration(snapshot, "deployment", 2);
+        foreach (var invalid in new[]
+        {
+            applied.Replace("\"deployment\"", "\"other\"", StringComparison.Ordinal),
+            applied.Replace("\"generation\":2", "\"generation\":1", StringComparison.Ordinal),
+            applied.Replace("\"appliedGeneration\":2", "\"appliedGeneration\":1", StringComparison.Ordinal),
+            applied.Replace(",\"appliedGeneration\":2", "", StringComparison.Ordinal)
+        })
+        {
+            using var refused = JsonDocument.Parse(invalid);
+            try { ConfiguredDeploymentUpdateCases.RequireAppliedGeneration(refused, "deployment", 2); }
+            catch (InvalidOperationException) { continue; }
+            throw new InvalidOperationException("Stale, foreign or unavailable Applied evidence was accepted.");
+        }
         Console.WriteLine("PASS configured-operator-client-controls exact-loopback-same-port; explicit-RPC-credential; explicit-CLI-config-credential; no-network");
     }
 }

@@ -249,12 +249,7 @@ internal static class ConfiguredDeploymentUpdateCases
                 sample => update.ValidateRecipients(DeploymentIntents.Encode(intent), result.Receipt!, sample), token, lifetime, focusedUpdate ? diagnostics : null);
             using var applied = await cli(environment, "found", ["deployment", "generation", "get", accepted.DeploymentId.ToString(),
                 accepted.Generation.Value.ToString(CultureInfo.InvariantCulture)]);
-            var data = applied.RootElement.GetProperty("data"u8);
-            var appliedProgress = data.GetProperty("progress"u8);
-            if (appliedProgress.GetProperty("deploymentId"u8).GetString() != accepted.DeploymentId.ToString() ||
-                appliedProgress.GetProperty("generation"u8).GetInt64() != accepted.Generation.Value ||
-                appliedProgress.GetProperty("appliedGeneration"u8).GetInt64() != accepted.Generation.Value)
-                throw new InvalidOperationException("Operator CLI did not observe the exact Applied update.");
+            RequireAppliedGeneration(applied, accepted.DeploymentId.ToString(), accepted.Generation.Value);
         }
         catch (Exception error)
         {
@@ -374,5 +369,15 @@ internal static class ConfiguredDeploymentUpdateCases
                 evidence.Response = JsonNode.Parse(await response.Content.ReadAsStringAsync(token))!.AsObject();
             return response;
         }
+    }
+    internal static void RequireAppliedGeneration(JsonDocument applied, string deploymentId, long generation)
+    {
+        var data = applied.RootElement.GetProperty("data"u8);
+        var desired = data.GetProperty("desiredGeneration"u8);
+        var stage = data.GetProperty("workloadStage"u8);
+        if (!desired.TryGetProperty("deploymentId"u8, out var actualDeployment) || actualDeployment.GetString() != deploymentId ||
+            !desired.TryGetProperty("generation"u8, out var actualGeneration) || actualGeneration.GetInt64() != generation ||
+            !stage.TryGetProperty("appliedGeneration"u8, out var appliedGeneration) || appliedGeneration.GetInt64() != generation)
+            throw new InvalidOperationException("Operator CLI did not observe the exact Applied update.");
     }
 }
