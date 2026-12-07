@@ -315,6 +315,12 @@ internal sealed partial class InternalDurableActions
             ? new ResourceReuseValidationResult(ResourceReuseValidationStatus.InputUnavailable)
             : await VerifyReadPromotionAsync(call, lifecycle.Token, token);
         if (observation.Outcome == RolloutOutcome.Ready && !call.LifecycleToken.IsCancellationRequested) RequireReuse(reuse);
+        WaitReadinessProof? captured = null;
+        if (reuse.Status == ResourceReuseValidationStatus.Confirmed && !call.LifecycleToken.IsCancellationRequested &&
+            call.PublicWait && call.UpdateWait && batch is null &&
+            member.Loaded.Context.Update?.Original.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource &&
+            call.Set.Targets is [var subject] && subject == member.Subject && call.Set.Checkpoint is not null)
+            captured = await CaptureWaitReadinessAsync(call.Set, lifecycle.Token);
         timing?.MarkClosure(SampleClosurePhase.Lock);
         var payload = RolloutJson.Encode(observation);
         if (Encoding.UTF8.GetByteCount(payload) > 16384) throw new InvalidDataException("Observation exceeds bound.");
@@ -333,7 +339,7 @@ internal sealed partial class InternalDurableActions
         {
             samples[member.Subject] = reservation; observations[member.Subject] = observation;
             if (reuse.Status == ResourceReuseValidationStatus.Confirmed && !call.LifecycleToken.IsCancellationRequested)
-                completed = await FinishRoundAsync(db, call, samples, observations, token, reuse, timing);
+                completed = await FinishRoundAsync(db, call, samples, observations, token, reuse, timing, captured);
         }
         timing?.MarkClosure(SampleClosurePhase.Persist);
         await db.SaveChangesAsync(token);
@@ -355,13 +361,16 @@ internal sealed partial class InternalDurableActions
         }
     }
     private async Task<RolloutResult?> FinishRoundAsync(ManifestCatalogDbContext db, ObservationCall call, Dictionary<string, Guid> samples,
-        Dictionary<string, RolloutObservation> observations, CancellationToken token, ResourceReuseValidationResult verification, WaitFailureTiming? timing = null)
+        Dictionary<string, RolloutObservation> observations, CancellationToken token, ResourceReuseValidationResult verification, WaitFailureTiming? timing = null, WaitReadinessProof? captured = null)
     {
         if (call.Set.Checkpoint is null || samples.Count != call.Set.Targets.Length || observations.Count != call.Set.Targets.Length ||
             observations.Values.Any(x => x.Outcome != RolloutOutcome.Ready)) return null;
         timing?.MarkClosure(SampleClosurePhase.Capture);
-        var current = await CaptureSubmittedAsync(db, call.Set.Source, token, completedRead: true);
+        var current = captured is null
+            ? await CaptureSubmittedAsync(db, call.Set.Source, token, completedRead: true)
+            : await RebindWaitReadinessAsync(db, call, captured, samples, observations, token);
         timing?.MarkClosure(SampleClosurePhase.Finish);
+        if (current is null) return null;
         if (current.Members.Any(x => call.Set.Members.Single(old => old.Subject == x.Subject).Attempt.Id != x.Attempt.Id)) return null;
         var saved = await SavedReadyAsync(db, current, token);
         var proof = new ReadyProof(1, "RolloutReady", current.Source.DeploymentId, current.Source.Generation, current.Source.Fingerprint,

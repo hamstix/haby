@@ -2,6 +2,7 @@ using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
+using System.Data;
 
 namespace Haby.Persistence.PostgreSql;
 
@@ -10,6 +11,172 @@ internal sealed partial class InternalDurableActions
     private sealed record SubmittedMember(string Subject, Loaded Loaded, string Receipt, RolloutOrigin Origin,
         GenerationObservationAttemptRow Attempt, bool Expired = false);
     private sealed record SubmittedSet(DeploymentGenerationRow Source, string[] Targets, SubmittedMember[] Members, Guid? Checkpoint);
+    private sealed record WaitReadinessProof(SubmittedSet Set, OwnedObjectRow[] Objects, WaitDependency[] Dependencies, RuntimeIdentityBindingRow? Binding);
+    private sealed record WaitDependency(long Generation, string Operation, Guid Marker, Guid Managed, Guid Checkpoint, string Action, string Intent, Guid? Attempt, long Number,
+        DateTimeOffset? Dispatched, DateTimeOffset? Finalized, string? Reason, string? Outcome, DateTimeOffset? AttemptFinished,
+        Guid? Observation, Guid? ObservationAttempt, string? ObservationReceipt, string Contract, string Output, string Payload);
+
+    private async Task<WaitReadinessProof> CaptureWaitReadinessAsync(SubmittedSet sampled, CancellationToken token)
+    {
+        var target = sampled.Source;
+        var graph = DurableOperationGraphCodec.Decode(target.GraphJson);
+        var update = graph.WorkloadUpdate ?? throw new InvalidDataException("Wait readiness requires an exact update.");
+        await using var catalog = await contexts.CreateDbContextAsync(token);
+        // The adapter sample and Provider work are over. The detached proof lives only
+        // until this sample's RC publication, which independently fences current state.
+        await using var snapshot = await catalog.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
+        await catalog.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY", token);
+        var validations = new ResourceObservationReceiptIntegrity.WaitReadinessCapture(snapshot.TransactionId, target.DeploymentId);
+        catalog.WaitReadinessReceipts = validations;
+        var baseline = await catalog.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
+            row.DeploymentId == target.DeploymentId && row.Generation == update.Document.BaselineGeneration, token);
+        if (baseline.Inputs().Acquisitions.WorkloadAdoption?.Source != AdoptionConfigurationSource.PreviousSource ||
+            baseline.PlanId != update.Document.Plan || baseline.ChangeSetId != update.Document.ChangeSet ||
+            baseline.Fingerprint != update.Document.Fingerprint || baseline.EnvironmentRecordId != target.EnvironmentRecordId ||
+            baseline.ApplicationRecordId != target.ApplicationRecordId)
+            throw new InvalidDataException("Wait Reference baseline differs.");
+        var originGraph = DurableOperationGraphCodec.Decode(baseline.GraphJson);
+        foreach (var reuse in graph.ReusedResources)
+        {
+            var nodes = originGraph.Nodes.Where(node => node.ResourceId == reuse.Resource &&
+                node.Action.Admission.Mode == ResourceAcquisitionMode.Reference).ToArray();
+            if (nodes.Length == 0) continue;
+            if (reuse.SourceGeneration != baseline.Generation ||
+                !await catalog.CurrentResourceManagement.AsNoTracking().AnyAsync(row => row.Id == reuse.ManagementId &&
+                    row.Deployment == target.DeploymentId && row.SourceGeneration == baseline.Generation &&
+                    row.Environment == target.EnvironmentRecordId && row.Application == target.ApplicationRecordId &&
+                    row.Resource == reuse.Resource.Value && row.Origin == ResourceOrigin.Referenced &&
+                    row.Authority == ResourceLifecycleAuthority.ConsumptionOnly, token))
+                throw new InvalidDataException("Wait Reference association differs.");
+            foreach (var node in nodes)
+            {
+                var key = new DurableOperationKey(ApplicationDeploymentId.Parse(target.DeploymentId.ToString()),
+                    DeploymentGeneration.Create(baseline.Generation), node.Id);
+                var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(catalog, key, token, knownSource: baseline);
+                if (receipt is null || !await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(catalog, receipt, token, reuse.Resource) ||
+                    !await PostgreSqlReuseVerificationScopes.HasCurrentReferenceAuthorityAsync(catalog, baseline, node, typedCodecs, token))
+                    throw new InvalidDataException("Wait Reference authority unavailable.");
+            }
+        }
+        var captured = await InspectSubmittedAsync(catalog, target, persist: false, token, completedRead: true);
+        if (captured.Checkpoint != sampled.Checkpoint || captured.Members is not [var member] ||
+            sampled.Members is not [var original] || member.Origin != original.Origin || member.Attempt.Id != original.Attempt.Id ||
+            member.Attempt.Deadline != original.Attempt.Deadline || !captured.Targets.SequenceEqual(sampled.Targets))
+            throw new InvalidDataException("Wait readiness capture differs from the observed set.");
+        var objects = await WaitOwnedObjectsAsync(catalog, member.Origin.Managed, token);
+        var dependencyKeys = validations.Dependencies.Concat(objects.Select(row => (row.Generation, row.OperationId))).Distinct();
+        var dependencies = await ReadWaitDependenciesAsync(catalog, target.DeploymentId, dependencyKeys, token);
+        return new(captured, objects, dependencies, await WaitIdentityBindingAsync(catalog, member.Origin.Managed, token));
+    }
+
+    private async Task<SubmittedSet?> RebindWaitReadinessAsync(ManifestCatalogDbContext db, ObservationCall call,
+        WaitReadinessProof proof, Dictionary<string, Guid> samples, Dictionary<string, RolloutObservation> observations, CancellationToken token)
+    {
+        var captured = proof.Set;
+        var target = captured.Source;
+        var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(row => row.Id == target.DeploymentId, token);
+        if (owner.DesiredGeneration != target.Generation || owner.EnvironmentRecordId != target.EnvironmentRecordId ||
+            owner.ApplicationRecordId != target.ApplicationRecordId) return null;
+        var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == target.DeploymentId &&
+            row.Generation == target.Generation, token);
+        if (!SameConfirmationSource(target, source)) return null;
+        var member = captured.Members.Single();
+        var intents = await SubmittedIntentsAsync(db, source, token);
+        var candidate = SelectSubmittedAction(intents, member.Subject);
+        if (candidate is null || !SameConfirmationIntent(member.Loaded.Intent, candidate)) return null;
+        var loaded = member.Loaded with { Intent = candidate, Operation = await ReadActionStateAsync(db, member.Loaded.Context.Key, token) };
+        if (loaded.Operation.State != nameof(DurableOperationState.Succeeded) || loaded.Operation.CurrentAttemptId != member.Origin.DispatchAttempt ||
+            loaded.Operation.AttemptNumber != member.Loaded.Operation.AttemptNumber || loaded.Operation.FinalizedAt != member.Loaded.Operation.FinalizedAt)
+            return null;
+        await RefuseUnboundHistoryAsync(db, target.DeploymentId, token);
+        if ((await ManagedAsync(db, source, (ProviderInput.Workload)loaded.Context.Subject, loaded.Context, loaded.Handler, false, token)).Id != candidate.ManagedIdentity)
+            return null;
+        var currentObjects = await WaitOwnedObjectsAsync(db, member.Origin.Managed, token);
+        var currentBinding = await WaitIdentityBindingAsync(db, member.Origin.Managed, token);
+        if (!currentObjects.Select(WaitObjectIdentity).SequenceEqual(proof.Objects.Select(WaitObjectIdentity)) ||
+            WaitBindingIdentity(currentBinding) != WaitBindingIdentity(proof.Binding)) return null;
+        var dependencyKeys = proof.Dependencies.Select(row => (row.Generation, row.Operation));
+        if (!(await ReadWaitDependenciesAsync(db, target.DeploymentId, dependencyKeys, token)).SequenceEqual(proof.Dependencies)) return null;
+        var terminal = await TerminalAsync(db, loaded, token);
+        if (terminal.Receipt != member.Receipt ||
+            !((IInternalReadinessHandler)loaded.Handler).ValidateObservation(candidate.Payload, member.Receipt, observations[member.Subject])) return null;
+        var observation = await db.ActionObservations.AsNoTracking().Where(row => row.DeploymentId == target.DeploymentId &&
+            row.Generation == target.Generation && row.OperationId == candidate.OperationId && row.Confirmed).Select(row => (Guid?)row.Id).SingleOrDefaultAsync(token);
+        if (observation != member.Origin.Confirmation) return null;
+        var attempts = db.ObservationAttempts.AsNoTracking().Where(row => row.DeploymentId == target.DeploymentId &&
+            row.Generation == target.Generation && row.Subject == member.Subject);
+        var first = await attempts.SingleAsync(row => row.Ordinal == 1, token);
+        var latest = await attempts.OrderByDescending(row => row.Ordinal).FirstAsync(token);
+        var origin = RolloutJson.Encode(member.Origin);
+        ValidateAttempt(first, source, candidate.OperationId, origin, member.Attempt.BudgetSeconds);
+        ValidateAttempt(latest, source, candidate.OperationId, origin, member.Attempt.BudgetSeconds);
+        if (first.StartedAt != loaded.Operation.FinalizedAt || first.Previous is not null ||
+            latest.Id != member.Attempt.Id || latest.Deadline != member.Attempt.Deadline || latest.Ordinal != member.Attempt.Ordinal ||
+            latest.Previous != member.Attempt.Previous || latest.StartedAt != member.Attempt.StartedAt || latest.Actor != member.Attempt.Actor) return null;
+        var sample = await db.ObservationRecords.AsNoTracking().SingleAsync(row => row.Id == samples[member.Subject], token);
+        if (sample.Kind != "Read" || sample.Request != call.Request.Request || sample.Subject != member.Subject ||
+            sample.DeploymentId != target.DeploymentId || sample.Generation != target.Generation || sample.AttemptId != latest.Id ||
+            sample.FinishedAt is null || sample.Payload != RolloutJson.Encode(observations[member.Subject])) return null;
+        var checkpoint = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(row => row.DeploymentId == target.DeploymentId &&
+            row.Generation == target.Generation && row.Stage == "WorkloadsSubmitted", token);
+        var evidence = RolloutJson.Encode(new SubmittedProof(1, "WorkloadsSubmitted", target.DeploymentId, target.Generation,
+            target.Fingerprint, [member.Origin]));
+        if (checkpoint is null || checkpoint.Id != captured.Checkpoint || checkpoint.FormatVersion != 1 ||
+            checkpoint.InputFingerprint != source.Fingerprint || checkpoint.EvidenceJson != evidence ||
+            checkpoint.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(evidence)) return null;
+        var expired = await ReadExpiryAsync(db, latest, source, member.Subject, token) is not null;
+        await PostgreSqlDeploymentExecutionAdmission.ReleaseAsync(db, target.DeploymentId, target.Generation, Now(), token);
+        return captured with { Source = source, Members = [member with { Loaded = loaded, Attempt = latest, Expired = expired }] };
+    }
+
+    private static async Task<WaitDependency[]> ReadWaitDependenciesAsync(ManifestCatalogDbContext db, Guid deployment,
+        IEnumerable<(long Generation, string Operation)> keys, CancellationToken token)
+    {
+        var dependencies = new List<WaitDependency>();
+        foreach (var group in keys.GroupBy(row => row.Generation).OrderBy(group => group.Key))
+        {
+            var generation = group.Key;
+            var ids = group.Select(row => row.Operation).ToArray();
+            var rows = await (from operation in db.DurableOperations.AsNoTracking()
+                              join intent in db.ActionIntents.AsNoTracking()
+                                  on new { operation.DeploymentId, operation.Generation, operation.OperationId }
+                                  equals new { intent.DeploymentId, intent.Generation, intent.OperationId }
+                              join output in db.OperationOutputs.AsNoTracking()
+                                  on new { operation.DeploymentId, operation.Generation, operation.OperationId }
+                                  equals new { output.DeploymentId, output.Generation, output.OperationId }
+                              join attempt in db.DurableOperationAttempts.AsNoTracking()
+                                  on new { operation.DeploymentId, operation.Generation, operation.OperationId, Attempt = operation.CurrentAttemptId, Number = operation.AttemptNumber }
+                                  equals new { attempt.DeploymentId, attempt.Generation, attempt.OperationId, Attempt = (Guid?)attempt.AttemptId, Number = attempt.AttemptNumber }
+                              join observation in db.ActionObservations.AsNoTracking().Where(row => row.Confirmed)
+                                  on new { operation.DeploymentId, operation.Generation, operation.OperationId }
+                                  equals new { observation.DeploymentId, observation.Generation, observation.OperationId } into confirmations
+                              from observation in confirmations.DefaultIfEmpty()
+                              where operation.DeploymentId == deployment && operation.Generation == generation && ids.Contains(operation.OperationId) &&
+                                  operation.State == nameof(DurableOperationState.Succeeded) && attempt.DispatchedAt == operation.DispatchedAt && attempt.FinishedAt != null
+                              select new WaitDependency(operation.Generation, operation.OperationId, intent.Marker, intent.ManagedIdentity, intent.CheckpointId,
+                                  intent.ActionContract, intent.Payload, operation.CurrentAttemptId, operation.AttemptNumber,
+                                  operation.DispatchedAt, operation.FinalizedAt, operation.ReasonCode, attempt.Outcome, attempt.FinishedAt,
+                                  (Guid?)observation.Id, (Guid?)observation.AttemptId, observation.Receipt, output.Contract, output.Key, output.Payload)).ToArrayAsync(token);
+            if (rows.Length != ids.Length || rows.Select(row => row.Operation).Distinct(StringComparer.Ordinal).Count() != ids.Length)
+                throw new InvalidDataException("Wait readiness dependency receipt differs.");
+            dependencies.AddRange(rows.OrderBy(row => row.Operation, StringComparer.Ordinal));
+        }
+        return dependencies.ToArray();
+    }
+
+    private static Task<OwnedObjectRow[]> WaitOwnedObjectsAsync(ManifestCatalogDbContext db, Guid managed, CancellationToken token) =>
+        db.OwnedObjects.AsNoTracking().Where(row => row.ManagedWorkloadId == managed).OrderBy(row => row.Role).ToArrayAsync(token);
+
+    private static (Guid, long, string, string, string, int, string) WaitObjectIdentity(OwnedObjectRow row) =>
+        (row.DeploymentId, row.Generation, row.OperationId, row.Role, row.Contract, row.Format, row.Payload);
+
+    private static Task<RuntimeIdentityBindingRow?> WaitIdentityBindingAsync(ManifestCatalogDbContext db, Guid managed, CancellationToken token) =>
+        db.RuntimeIdentityBindings.AsNoTracking().SingleOrDefaultAsync(row => row.ManagedWorkloadId == managed, token);
+
+    private static (Guid, Guid, Guid, Guid, long, string, string, string, string, int, string)? WaitBindingIdentity(RuntimeIdentityBindingRow? row) =>
+        row is null ? null : (row.Id, row.InstallationId, row.EnvironmentId, row.ProviderId, row.ConfigurationRevision,
+            row.Authenticator, row.Audience, row.Role, row.Contract, row.Format, row.ValidationPayload);
+
     private static string Logical(ProviderInput.Workload value) => "Workload/" + value.Component.Value + "/" + value.Id.Value;
     private static string[] Targets(DeploymentGenerationRow source)
     {
@@ -28,19 +195,11 @@ internal sealed partial class InternalDurableActions
     {
         source = await InternalGenerationAuthority.RequireStageReadAsync(db, source, token);
         var targets = Targets(source); var confirmed = new List<SubmittedMember>();
-        var intents = await db.ActionIntents.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.SubjectKind == "Workload").ToArrayAsync(token);
+        var intents = await SubmittedIntentsAsync(db, source, token);
         foreach (var subject in targets)
         {
-            if (intents.Any(x => Logical((ProviderInput.Workload)Subject(x)) == subject && !handlers.Any(h =>
-                h.Contract == new InternalActionContract(x.SubjectContract, x.ProviderKind, x.ConfigurationContract,
-                    x.Implementation, x.ActionContract, x.InputFormat, x.OutputContract))))
-                throw new InvalidDataException("Exact submitted action handler unavailable.");
-            var candidates = intents.Where(x => Logical((ProviderInput.Workload)Subject(x)) == subject && handlers.Any(h =>
-                h is IInternalReadinessHandler && h.Contract == new InternalActionContract(x.SubjectContract, x.ProviderKind, x.ConfigurationContract,
-                    x.Implementation, x.ActionContract, x.InputFormat, x.OutputContract))).ToArray();
-            if (candidates.Length == 0) continue;
-            if (candidates.Length != 1) throw new InvalidDataException("Ambiguous submitted action.");
-            var candidate = candidates[0];
+            var candidate = SelectSubmittedAction(intents, subject);
+            if (candidate is null) continue;
             var key = new DurableOperationKey(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
                 DeploymentGeneration.Create(source.Generation), OperationId.Create(candidate.OperationId));
             var loaded = completedRead ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token);
@@ -67,11 +226,7 @@ internal sealed partial class InternalDurableActions
             var latest = await db.ObservationAttempts.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation &&
                 x.Subject == subject).OrderByDescending(x => x.Ordinal).FirstOrDefaultAsync(token) ?? initial;
             ValidateAttempt(latest, source, candidate.OperationId, originJson, seconds);
-            var expiry = db.ObservationRecords.Local.SingleOrDefault(x => x.AttemptId == latest.Id && x.Kind == "Expired") ??
-                await db.ObservationRecords.AsNoTracking().SingleOrDefaultAsync(x => x.AttemptId == latest.Id && x.Kind == "Expired", token);
-            if (expiry is not null && (expiry.FinishedAt is null || expiry.Payload != "expired" || expiry.Subject != subject ||
-                expiry.DeploymentId != source.DeploymentId || expiry.Generation != source.Generation || expiry.ReservedAt != latest.Deadline))
-                throw new InvalidDataException("Retained observation expiry mismatch.");
+            var expiry = await ReadExpiryAsync(db, latest, source, subject, token);
             confirmed.Add(new(subject, loaded, result.Receipt!, origin, latest, expiry is not null));
         }
         Guid? checkpoint = null;
@@ -99,6 +254,30 @@ internal sealed partial class InternalDurableActions
         }
         return new(source, targets, confirmed.ToArray(), checkpoint);
     }
+    private static async Task<GenerationObservationRecordRow?> ReadExpiryAsync(ManifestCatalogDbContext db, GenerationObservationAttemptRow latest,
+        DeploymentGenerationRow source, string subject, CancellationToken token)
+    {
+        var expiry = db.ObservationRecords.Local.SingleOrDefault(x => x.AttemptId == latest.Id && x.Kind == "Expired") ??
+            await db.ObservationRecords.AsNoTracking().SingleOrDefaultAsync(x => x.AttemptId == latest.Id && x.Kind == "Expired", token);
+        if (expiry is not null && (expiry.FinishedAt is null || expiry.Payload != "expired" || expiry.Subject != subject ||
+            expiry.DeploymentId != source.DeploymentId || expiry.Generation != source.Generation || expiry.ReservedAt != latest.Deadline))
+            throw new InvalidDataException("Retained observation expiry mismatch.");
+        return expiry;
+    }
+
+    private static Task<DurableActionIntentRow[]> SubmittedIntentsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token) =>
+        db.ActionIntents.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.SubjectKind == "Workload").ToArrayAsync(token);
+
+    private DurableActionIntentRow? SelectSubmittedAction(DurableActionIntentRow[] intents, string subject)
+    {
+        var candidates = intents.Where(x => Logical((ProviderInput.Workload)Subject(x)) == subject).Select(x => (Intent: x,
+            Contract: new InternalActionContract(x.SubjectContract, x.ProviderKind, x.ConfigurationContract, x.Implementation, x.ActionContract, x.InputFormat, x.OutputContract))).ToArray();
+        if (candidates.Any(x => !handlers.Any(h => h.Contract == x.Contract)))
+            throw new InvalidDataException("Exact submitted action handler unavailable.");
+        var matches = candidates.Where(x => handlers.Any(h => h is IInternalReadinessHandler && h.Contract == x.Contract)).ToArray();
+        return matches.Length > 1 ? throw new InvalidDataException("Ambiguous submitted action.") : matches.SingleOrDefault().Intent;
+    }
+
     private static GenerationObservationAttemptRow NewObservationAttempt(DeploymentGenerationRow source, string subject, string operation,
         string origin, int ordinal, Guid? previous, DateTimeOffset start, int seconds, string actor) => new()
         {

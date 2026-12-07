@@ -89,10 +89,37 @@ internal static class ResourceObservationReceiptIntegrity
             header.Source.Fingerprint == knownSource.Fingerprint ? header : null;
     }
 
+    internal sealed class WaitReadinessCapture(Guid transaction, Guid deployment)
+    {
+        private readonly Dictionary<DurableOperationKey, ResourceObservationReceipt> groups = [];
+        private readonly HashSet<(long Generation, string Operation)> dependencies = [];
+
+        internal IReadOnlyCollection<(long Generation, string Operation)> Dependencies => dependencies;
+        internal void RememberDependency(ManifestCatalogDbContext db, DurableOperationKey key)
+        {
+            if (Matches(db, Guid.Parse(key.DeploymentId.ToString())))
+                dependencies.Add((key.Generation.Value, key.OperationId.Value));
+        }
+
+        internal bool Matches(ManifestCatalogDbContext db, Guid id) => id == deployment && db.Database.CurrentTransaction?.TransactionId == transaction;
+        internal ResourceObservationReceipt? Find(DurableOperationKey key) => groups.GetValueOrDefault(key);
+        internal void Remember(ResourceObservationReceipt receipt)
+        {
+            foreach (var member in receipt.Operations) groups.Add(member.Key, receipt);
+        }
+    }
+
     internal static async Task<ResourceObservationReceipt?> ReadAsync(ManifestCatalogDbContext db,
         DurableOperationKey key, CancellationToken token, bool asynchronous = true, DeploymentGenerationRow? knownSource = null)
     {
         var deployment = Guid.Parse(key.DeploymentId.ToString());
+        var capture = db.WaitReadinessReceipts;
+        if (capture?.Matches(db, deployment) != true) capture = null;
+        if (capture?.Find(key) is { } known)
+        {
+            token.ThrowIfCancellationRequested();
+            return known;
+        }
         var header = await ReadKnownHeaderAsync(db, key, deployment, knownSource, asynchronous, token);
         if (header is null)
         {
@@ -166,7 +193,9 @@ internal static class ResourceObservationReceiptIntegrity
             }
         }
         else if (!await CheckReservationsAsync(db, source, document.Reservations, asynchronous, token)) return null;
-        return new(row.Id, new(document.EvidenceFormat, document.EvidenceJson), operations);
+        var receipt = new ResourceObservationReceipt(row.Id, new(document.EvidenceFormat, document.EvidenceJson), operations);
+        capture?.Remember(receipt);
+        return receipt;
     }
 
     private static async Task<bool> CheckReservationsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,

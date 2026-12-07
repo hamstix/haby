@@ -153,7 +153,9 @@ internal sealed partial class InternalDurableActions
             : historical ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token, predecessors: predecessors, confirmation: confirmation);
         if (loaded.Operation.State != nameof(DurableOperationState.Succeeded))
             throw new InvalidDataException("Adoption predecessor has not confirmed.");
-        return (loaded, (await TerminalAsync(db, loaded, token)).Receipt!);
+        var receipt = (await TerminalAsync(db, loaded, token)).Receipt!;
+        if (historical) db.WaitReadinessReceipts?.RememberDependency(db, key);
+        return (loaded, receipt);
     }
 
     // The target Load already established this exact source and checkpoint and will
