@@ -7,7 +7,7 @@ using Microsoft.Extensions.Logging;
 namespace Haby.TestDiagnostics;
 
 // Linked only into the verification executable and its tests. Never serializes an Exception.
-internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization, PreviousSourceSuccessorSubmit, PreviousSourceSuccessorWait, StagedOrdinarySubmit }
+internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization, PreviousSourceSuccessorSubmit, PreviousSourceSuccessorWait, StagedSubmit }
 internal sealed record CompositionDiagnosticIdentity(string Source, string SampleSha256, string PersistenceSha256,
     string ApplicationSha256, string TestSource, string TestSha256);
 internal sealed record CompositionExceptionRecord(CompositionDiagnosticIdentity Identity, CompositionDiagnosticStage Stage, string Type, string[] Frames);
@@ -122,7 +122,7 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     }
 
     private static bool IsPublicationStage(CompositionDiagnosticStage stage) =>
-        stage is CompositionDiagnosticStage.PreviousSourceSuccessorSubmit or CompositionDiagnosticStage.StagedOrdinarySubmit;
+        stage is CompositionDiagnosticStage.PreviousSourceSuccessorSubmit or CompositionDiagnosticStage.StagedSubmit;
 
     private void RecordPublication(string line)
     {

@@ -20,7 +20,12 @@ internal sealed class ConfiguredLifecycle : IDisposable
     internal TimeProvider Clock => clock;
     internal TimeSpan Remaining => Positive(overallLimit - clock.GetElapsedTime(origin));
 
-    internal ConfiguredLifecycle(CancellationToken user = default, TimeProvider? clock = null, Action<string>? report = null, bool previousSource = false)
+    internal enum Profile { Standard, PureStaged, PreviousSource }
+    internal const int PureStagedFunctionalSeconds = 195;
+    internal const int PureStagedCooperativeSeconds = 245;
+    internal const int PureStagedHarnessSeconds = 250;
+
+    internal ConfiguredLifecycle(CancellationToken user = default, TimeProvider? clock = null, Action<string>? report = null, Profile profile = Profile.Standard)
     {
         this.clock = clock ?? TimeProvider.System;
         this.report = report ?? Console.WriteLine;
@@ -28,11 +33,17 @@ internal sealed class ConfiguredLifecycle : IDisposable
         origin = this.clock.GetTimestamp();
         // PreviousSource proves two generations continuously. Retain 50 seconds
         // inside its independent launcher cap for the owned teardown.
-        overallLimit = TimeSpan.FromSeconds(previousSource ? 450 : 240);
+        var (functionalSeconds, overallSeconds) = profile switch
+        {
+            Profile.PureStaged => (PureStagedFunctionalSeconds, PureStagedCooperativeSeconds),
+            Profile.PreviousSource => (400, 450),
+            _ => (150, 240)
+        };
+        overallLimit = TimeSpan.FromSeconds(overallSeconds);
         cap = new(overallLimit, this.clock);
         overall = CancellationTokenSource.CreateLinkedTokenSource(user, cap.Token);
         Write("Overall", "Start", TimeSpan.Zero, Remaining, Cause);
-        Functional = new(this, Kind.Functional, previousSource ? 400 : 150, null);
+        Functional = new(this, Kind.Functional, functionalSeconds, null);
     }
     private string Cause => user.IsCancellationRequested ? "User" : cap.IsCancellationRequested || Remaining == TimeSpan.Zero ? "Overall" : "None";
     internal Phase Start(Kind kind)

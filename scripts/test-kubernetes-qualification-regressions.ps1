@@ -1344,12 +1344,12 @@ if($IsLinux){
                         if($operation -ceq 'migration-oversized'){$result.Output+='x'*1048577}
                         $result.Error='protected-migration-sentinel'
                     }elseif($arguments[0] -ceq 'run' -and '--staged-acquisition' -cin $arguments){
-                        if($seconds -ne 240){throw 'Staged child bound changed'}
-                        $result.Output="PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
+                        if($seconds -ne 250){throw 'Staged child bound changed'}
+                        $result.Output="Q320 staged profile 45000 195 245 250`nQ320 staged submit-window InitialSubmit Returned 19000 172000`nQ320 staged submit-window OrdinarySubmit Returned 31000 128000`nPASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
                         if($operation -cne 'staged-missing-receipt'){$result.Output+="`nPASS staged owned catalog cleanup"}
                         if($operation -cne 'staged-missing-operator-update'){$result.Output+="`nQ320 staged ordinary CLI image update applied and delivery verified"}
                         if($operation -ceq 'staged-failure'){
-                            $result.Output="Q320 staged failure OrdinarySubmit SubmitCanceled`nQ320 staged submit-stage Publication`nQ320 staged submit-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly`nPASS staged owned catalog cleanup"
+                            $result.Output="Q320 staged profile 45000 195 245 250`nQ320 staged submit-window InitialSubmit Returned 19000 172000`nQ320 staged submit-window OrdinarySubmit Failed 45000 128000`nQ320 staged failure OrdinarySubmit SubmitCanceled`nQ320 staged submit-stage Publication`nQ320 staged submit-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly`nPASS staged owned catalog cleanup"
                             $result.ExitCode=21
                         }
                         $result.Error='protected-staged-sentinel'

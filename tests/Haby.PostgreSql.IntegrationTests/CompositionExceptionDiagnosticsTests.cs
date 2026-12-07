@@ -44,7 +44,7 @@ public sealed partial class HostFailureDiagnosticsTests
         Assert.Equal(new[] { valid, valid }, observed); // Two is visibly ambiguous to the reader.
 
         var staged = new List<string>();
-        stage = CompositionDiagnosticStage.StagedOrdinarySubmit;
+        stage = CompositionDiagnosticStage.StagedSubmit;
         using var stagedProvider = new CompositionExceptionDiagnostics(identity, () => stage,
             _ => throw new InvalidOperationException(secret), staged.Add);
         var stagedLogger = stagedProvider.CreateLogger(CompositionExceptionDiagnostics.PublicationCategory);

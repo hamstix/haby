@@ -47,6 +47,7 @@ internal static class DirectMigrationObservationControls
         CheckSuccessorFailureEvidence();
         CheckSuccessorSubmissionSample();
         CheckPreviousSourceLifecycle();
+        CheckPureStagedLifecycle();
         CheckPublicationTiming();
         CheckSubmissionPrefixTiming();
         CheckSubmissionTerminalTiming();
@@ -225,13 +226,38 @@ internal static class DirectMigrationObservationControls
         Console.WriteLine("PASS configured bounded typed terminal timing and cancellation controls");
     }
 
+    private static void CheckPureStagedLifecycle()
+    {
+        var clock = new MigrationPodSnapshotControls.ManualClock();
+        var records = new List<string>();
+        using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, profile: ConfiguredLifecycle.Profile.PureStaged);
+        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(195) &&
+            lifetime.Remaining == TimeSpan.FromSeconds(245) && ConfiguredLifecycle.PureStagedHarnessSeconds == 250 &&
+            PostgreSqlPairImportTests.StagedSubmitHostOption() == "--Haby:WorkloadSubmission:RequestMilliseconds=45000", "pure Staged exact profile");
+        clock.Advance(TimeSpan.FromMilliseconds(66_514));
+        using var request = new CancellationTokenSource(TimeSpan.FromMilliseconds(PostgreSqlPairImportTests.StagedSubmitMilliseconds), clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);
+        clock.Advance(TimeSpan.FromMilliseconds(44_999));
+        Require(!linked.IsCancellationRequested, "Staged Submit alive to approved deadline");
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        Require(linked.IsCancellationRequested && request.IsCancellationRequested && !lifetime.Functional.Token.IsCancellationRequested &&
+            lifetime.Functional.Remaining == TimeSpan.FromMilliseconds(83_486), "Staged Submit expiry retains Wait and delivery reserve");
+        clock.Advance(lifetime.Functional.Remaining);
+        Require(lifetime.Functional.Token.IsCancellationRequested && !lifetime.Token.IsCancellationRequested &&
+            lifetime.Remaining == TimeSpan.FromSeconds(50), "Staged cleanup has independent cooperative window");
+        clock.Advance(TimeSpan.FromSeconds(50));
+        Require(lifetime.Token.IsCancellationRequested && records.Contains("Q243 configured budget Overall Start 0 245000 245000 None"),
+            "Staged cooperative boundary and evidence");
+        Console.WriteLine("PASS configured pure Staged: Submit 45s, functional 195s, cooperative 245s, launcher 250s");
+    }
+
     private static void CheckPreviousSourceLifecycle()
     {
         foreach (var previous in new[] { false, true })
         {
             var clock = new MigrationPodSnapshotControls.ManualClock();
             var records = new List<string>();
-            using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, previousSource: previous);
+            using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, profile: previous ? ConfiguredLifecycle.Profile.PreviousSource : ConfiguredLifecycle.Profile.Standard);
             var functional = previous ? 400 : 150;
             var overall = previous ? 450 : 240;
             Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(functional) &&
@@ -260,7 +286,7 @@ internal static class DirectMigrationObservationControls
         foreach (var previous in new[] { false, true })
         {
             var clock = new MigrationPodSnapshotControls.ManualClock();
-            using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, previousSource: previous);
+            using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, profile: previous ? ConfiguredLifecycle.Profile.PreviousSource : ConfiguredLifecycle.Profile.Standard);
             clock.Advance(TimeSpan.FromMilliseconds(previous ? 112_846 : 85_870));
             using var request = new CancellationTokenSource(TimeSpan.FromSeconds(previous ? 180 : 75), clock);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);
@@ -272,7 +298,7 @@ internal static class DirectMigrationObservationControls
                 lifetime.Functional.Token.IsCancellationRequested != previous, "existing request deadline ordering");
         }
         var admissionClock = new MigrationPodSnapshotControls.ManualClock();
-        using var admissionLifetime = new ConfiguredLifecycle(clock: admissionClock, report: _ => { }, previousSource: true);
+        using var admissionLifetime = new ConfiguredLifecycle(clock: admissionClock, report: _ => { }, profile: ConfiguredLifecycle.Profile.PreviousSource);
         TimeSpan Remaining() => admissionLifetime.Functional.Remaining;
         admissionClock.Advance(TimeSpan.FromMilliseconds(112_846 + 180_000 + 5_000));
         Require(Remaining() == TimeSpan.FromMilliseconds(102_154) &&
@@ -300,10 +326,11 @@ internal static class DirectMigrationObservationControls
             MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller cancelled during budget sample");
         Console.WriteLine("PASS configured PreviousSource lifecycle, successor Wait reserve and unchanged direct limits");
 
-        static void Require(bool condition, string fact)
-        {
-            if (!condition) throw new InvalidOperationException("Migration lifecycle differed: " + fact);
-        }
+    }
+
+    private static void Require(bool condition, string fact)
+    {
+        if (!condition) throw new InvalidOperationException("Configured lifecycle differed: " + fact);
     }
 
     private static void CheckSuccessorSubmissionSample()

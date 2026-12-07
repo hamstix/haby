@@ -19,6 +19,7 @@ $ErrorActionPreference='Stop'
 $previousMigrationFunctionalSeconds=400
 $previousMigrationCooperativeSeconds=$previousMigrationFunctionalSeconds+50
 $previousMigrationHarnessSeconds=$previousMigrationCooperativeSeconds+5
+$stagedHarnessSeconds=250
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
 if($ConfiguredUpdateDiagnostic -and (!$ConfiguredDeployment -or $AdoptionMigration)){throw 'Focused UPDATE requires the configured contour alone.'}
@@ -84,6 +85,28 @@ function Assert-StagedEvidence($staged) {
         'PASS staged owned catalog cleanup')
     $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
     if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
+    $profile='Q320 staged profile 45000 195 245 250'
+    $profiles=@($stagedLines | Where-Object { $_ -clike 'Q320 staged profile*' })
+    if($profiles.Count -gt 1 -or ($profiles.Count -eq 1 -and $profiles[0] -cne $profile) -or
+        ($staged.ExitCode -eq 0 -and $profiles.Count -ne 1)){
+        throw 'Staged configured acquisition profile differs.'
+    }
+    if($profiles.Count -eq 1){$record.Add($profiles[0])}
+    $windows=@($stagedLines | Where-Object { $_ -clike 'Q320 staged submit-window*' })
+    $windowPhases=@()
+    foreach($window in $windows){
+        if($window -cnotmatch '^Q320 staged submit-window (InitialSubmit|OrdinarySubmit) (Returned|Failed) ([0-9]{1,6}) ([0-9]{1,6})$' -or
+            [int]$Matches[3] -gt 250000 -or [int]$Matches[4] -gt 195000 -or $Matches[1] -cin $windowPhases -or
+            ($staged.ExitCode -eq 0 -and $Matches[2] -cne 'Returned')){
+            throw 'Invalid staged Submit window evidence.'
+        }
+        $windowPhases+=@($Matches[1])
+    }
+    if(($windows.Count -gt 0 -and $profiles.Count -ne 1) -or
+        ($staged.ExitCode -eq 0 -and ($windowPhases -join ' ') -cne 'InitialSubmit OrdinarySubmit')){
+        throw 'Staged configured acquisition Submit windows are incomplete.'
+    }
+    foreach($window in $windows){$record.Add($window)}
     $failures=@($stagedLines | Where-Object { $_ -clike 'Q320 staged failure*' })
     if($failures.Count -gt 0){
         $phase='Setup|InitialChangeSet|InitialResources|InitialSubmit|InitialWait|InitialDelivery|OrdinaryImport|OrdinaryChangeSet|OrdinaryPlan|OrdinaryCheck|OrdinaryCommit|OrdinaryExecute|OrdinarySubmit|OrdinaryWait|OrdinaryDelivery|Terminal'
@@ -99,9 +122,11 @@ function Assert-StagedEvidence($staged) {
     $timings=@($stagedLines | Where-Object { $_ -clike 'Q320 staged submit-timing*' })
     if($stages.Count -gt 0 -or $timings.Count -gt 0){
         $stage=$null
+        $submitPhase=$null
         if($failures.Count -eq 1 -and $stages.Count -eq 1 -and
-            $failures[0] -cmatch '^Q320 staged failure OrdinarySubmit (CliRefused|SubmitCanceled|SubmitUnavailable|SubmitStopped|SubmitUnsupported)$' -and
+            $failures[0] -cmatch '^Q320 staged failure (InitialSubmit|OrdinarySubmit) (CliRefused|SubmitCanceled|SubmitUnavailable|SubmitStopped|SubmitUnsupported)$' -and
             $stages[0] -cmatch '^Q320 staged submit-stage (Inspection|Recovery|Documents|Identity|Publication|Deployment|Unavailable)$'){
+            $submitPhase=($failures[0] -csplit ' ')[3]
             $stage=$stages[0].Substring($stagePrefix.Length)
             $record.Add($stages[0])
         }
@@ -117,7 +142,7 @@ function Assert-StagedEvidence($staged) {
             }
         }
         if($stage -and $category -and $fields[22] -ceq $stage -and
-            $failures[0] -ceq "Q320 staged failure OrdinarySubmit $category"){
+            $failures[0] -ceq "Q320 staged failure $submitPhase $category"){
             $record.Add($timings[0])
         }elseif($timings.Count -gt 0 -or !$stage){
             $record.Add('Q320 staged submit-timing invalid')
@@ -408,7 +433,7 @@ try {
     $record.Add('Stage: copy-complete'); $stage='harness'; $record.Add('Stage: harness-start')
     [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($StagedAcquisition){@('--staged-acquisition')}elseif($ConfiguredHistory){@('--configured-history')}elseif($ConfiguredUpdateDiagnostic){@('--configured-update-diagnostic')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
     $record.Add('Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output')
-    $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($ConfiguredDeployment){240}else{180}
+    $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($StagedAcquisition){$stagedHarnessSeconds}elseif($ConfiguredDeployment){240}else{180}
     if($AdoptionMigration -or $StagedAcquisition){
         $reason=if($StagedAcquisition){'staged-composition-build'}else{'migration-composition-build'}
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
@@ -464,7 +489,7 @@ try {
         $record.Add('Stage: staged-acquisition-start')
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
         if($sample.ExitCode -ne 0){$reason='staged-composition-build';throw 'Staged composition sample build failed.'}
-        $staged=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private,'--staged-acquisition') 240
+        $staged=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private,'--staged-acquisition') $stagedHarnessSeconds
         Assert-StagedEvidence $staged
         $record.Add('Stage: staged-acquisition-completed')
     }

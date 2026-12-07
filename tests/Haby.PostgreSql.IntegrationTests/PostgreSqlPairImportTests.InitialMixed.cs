@@ -93,6 +93,8 @@ public sealed partial class PostgreSqlPairImportTests
                         "--Haby:Tls:CertificatePath=" + cluster.DeliveryCertificate, "--Haby:ListenAddress=0.0.0.0"];
                 if (cluster?.Adoption is { } migrationMode)
                     hostArguments = [.. hostArguments, .. MigrationHostOptions(migrationMode)];
+                else if (startup == 1 && cluster?.OrdinaryUpdateImage is not null)
+                    hostArguments = [.. hostArguments, StagedSubmitHostOption()];
                 var interruptImport = stagedWorkload && startup == 0 && cluster is null;
                 if (interruptImport)
                     hostArguments = [.. hostArguments, "--Sample:InterruptStagedImport=true"];
@@ -106,14 +108,28 @@ public sealed partial class PostgreSqlPairImportTests
                 var cli = cluster?.OperatorCli;
                 Task<JsonDocument> Cli(string[] arguments, bool allowObservedWait = false, CancellationToken callToken = default) => cli!(
                     new Uri($"https://127.0.0.1:{port}"), credential, arguments, allowObservedWait, callToken.CanBeCanceled ? callToken : cluster!.Token);
-                async Task<JsonDocument> ObserveOrdinarySubmit(Func<Task<JsonDocument>> submit)
+                async Task<JsonDocument> ObserveStagedSubmit(StagedOperatorPhase phase, Func<Task<JsonDocument>> submit)
                 {
-                    try { return await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.StagedOrdinarySubmit, submit); }
+                    var (clock, remaining) = cluster!.SuccessorTiming!.Value;
+                    var entry = clock.GetTimestamp();
+                    var available = (int)Math.Clamp(remaining().TotalMilliseconds, 0, 195000);
+                    var success = false;
+                    try
+                    {
+                        var response = await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.StagedSubmit, submit);
+                        success = true;
+                        return response;
+                    }
                     catch
                     {
                         if (child.ReadPublicationTiming() is { } timing)
                             Console.WriteLine("Q320 staged submit-timing " + timing);
                         throw;
+                    }
+                    finally
+                    {
+                        var elapsed = (int)Math.Clamp(clock.GetElapsedTime(entry).TotalMilliseconds, 0, 250000);
+                        Console.WriteLine(FormattableString.Invariant($"Q320 staged submit-window {phase} {(success ? "Returned" : "Failed")} {elapsed} {available}"));
                     }
                 }
                 if (startup == 0)
@@ -671,7 +687,8 @@ public sealed partial class PostgreSqlPairImportTests
                         else
                         {
                             cluster.StagedPhase?.Invoke(StagedOperatorPhase.InitialSubmit);
-                            using var response = await Cli(["deployment", "generation", "submit", generation.DeploymentId, generationArgument]);
+                            using var response = await ObserveStagedSubmit(StagedOperatorPhase.InitialSubmit,
+                                () => Cli(["deployment", "generation", "submit", generation.DeploymentId, generationArgument]));
                             var progress = StagedCliData(response, "deployment generation submit", "submitted").GetProperty("progress"u8);
                             Assert.Equal(generation.DeploymentId, progress.GetProperty("deploymentId"u8).GetString());
                             Assert.Equal(generation.Generation, progress.GetProperty("generation"u8).GetInt64());
@@ -841,7 +858,7 @@ public sealed partial class PostgreSqlPairImportTests
                             var originalReceipts = await receipts.Where(x => x.Generation == generation.Generation)
                                 .OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token);
                             Assert.Equal(2, originalReceipts.Length);
-                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.SuccessorTiming!.Value, ObserveOrdinarySubmit, cluster.Token);
+                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.SuccessorTiming!.Value, call => ObserveStagedSubmit(StagedOperatorPhase.OrdinarySubmit, call), cluster.Token);
                             cluster.StagedPhase?.Invoke(StagedOperatorPhase.OrdinaryDelivery);
                             await cluster.VerifyDelivery(channel, successor, pair.Password, cluster.Token);
                             Assert.Equal(originalReceipts, await receipts.OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token));
@@ -972,6 +989,10 @@ public sealed partial class PostgreSqlPairImportTests
         return available < TimeSpan.FromMilliseconds(PreviousSourceSuccessorWaitMilliseconds + AfterSuccessorWaitReserveMilliseconds)
             ? MigrationWaitAdmissionFailure.InsufficientTime : null;
     }
+
+    internal const int StagedSubmitMilliseconds = 45000;
+    internal static string StagedSubmitHostOption() =>
+        FormattableString.Invariant($"--Haby:WorkloadSubmission:RequestMilliseconds={StagedSubmitMilliseconds}");
 
     internal static string[] MigrationHostOptions(AdoptionSource source) => source switch
     {

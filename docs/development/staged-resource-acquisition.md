@@ -35,11 +35,16 @@ Use the generated ManifestOperator client and existing operator-admin access.
    the submitted checkpoint when available. `WaitGeneration` reports readiness
    and Applied according to the existing readiness and retirement checks.
 
-The existing configured Kubernetes qualification runs this mixed scenario
-after its original checks in the same owned cluster. Each child retains the
-existing 240-second process bound and 150-second Functional budget, with separate
-namespace and catalog cleanup receipts. A staged failure prevents configured
-gate success. The existing configured gate inventoried cases are unchanged.
+The pure configured Staged contour runs in its own owned cluster and catalog.
+Its restarted fixture Host uses a 45-second Submit setting for the initial
+and ordinary successor requests. The production default stays at 30 seconds.
+The contour uses a 195-second functional window, a 245-second cooperative
+limit and a 250-second launcher limit, retaining 50 seconds for shutdown and
+catalog disposal and five seconds for launcher grace. Wait still requests
+30 seconds and any repeat preserves the established 40-second delivery and
+terminal reserve. Both staged submissions emit bounded elapsed time and
+remaining functional time at entry. These limits are an allocation to verify
+under hosted execution. A staged failure prevents configured gate success.
 
 ## CLI rehearsal
 

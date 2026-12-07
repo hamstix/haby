@@ -179,7 +179,7 @@ internal static class StagedAcquisitionCases
                     _ => "Other"
                 };
                 Console.WriteLine($"Q320 staged failure {stagedPhase} {category}");
-                if (stagedPhase == StagedOperatorPhase.OrdinarySubmit && error is CliRefusedException refusedSubmit)
+                if (stagedPhase is StagedOperatorPhase.InitialSubmit or StagedOperatorPhase.OrdinarySubmit && error is CliRefusedException refusedSubmit)
                     Console.WriteLine("Q320 staged submit-stage " + refusedSubmit.Stage);
             }
             if (baseline is not null && pendingMigrationSuccessor is { } successor)
