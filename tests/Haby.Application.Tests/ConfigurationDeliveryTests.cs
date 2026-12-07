@@ -132,7 +132,7 @@ public sealed partial class ConfigurationDeliveryTests
         public ValueTask<ConfigurationDeliveryResult> Run() => Service().ExecuteAsync("opaque", Store.Grant.Document.Id, default);
     }
     private static async Task<Harness> Prepare(int projections = 1, bool separateRequests = false, bool configurationSecret = false,
-        int ordinaryPadding = 0, bool ordinaryOutput = false)
+        int ordinaryPadding = 0, bool ordinaryOutput = false, bool pinnedFormatter = false)
     {
         var declaration = JsonNode.Parse("""
             {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"sample"},"spec":{
@@ -166,10 +166,11 @@ public sealed partial class ConfigurationDeliveryTests
         var reference = ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1));
         var scopes = ConfigurationPlanningSnapshot.Targets(manifest).Select((t, i) => new ConfigurationPlanningScope(t, i == 0 ? AssignmentToken.New() : null, new(t, i == 0 ? [new ProfileDecision.Use(profile.Reference)] : [])));
         var adapter = new Adapter();
-        var formatters = ordinaryOutput ? new ConfigurationFormatterCatalog([], []) : new([new FormatDefinition()], [new(Implementation, Formatter)]);
-        ConfigurationRendererContract definition = ordinaryOutput ? new OrdinaryDefinition() : new Definition();
+        var hasFormatter = !ordinaryOutput || pinnedFormatter;
+        var formatters = hasFormatter ? new ConfigurationFormatterCatalog([new FormatDefinition()], [new(Implementation, Formatter)]) : new([], []);
+        ConfigurationRendererContract definition = hasFormatter ? new Definition() : new OrdinaryDefinition();
         IConfigurationRenderer renderer = ordinaryOutput ? new OrdinaryRenderer() : new SyntheticRenderer(adapter);
-        var catalog = new ConfigurationRenderingCatalog([definition], [renderer], formatters, ordinaryOutput ? [] : [adapter]);
+        var catalog = new ConfigurationRenderingCatalog([definition], [renderer], formatters, hasFormatter ? [adapter] : []);
         var configurationReference = new SecretRef(SecretId.New(), SecretVersionId.New());
         var named = configurationSecret ? Assert.Single(Assert.Single(profile.Contributions).SecretProjections).SecretRef : null;
         var frozen = ConfigurationPlanningSnapshot.PrepareCore(reference, manifest, scopes, [profile], catalog, producers:
@@ -179,7 +180,8 @@ public sealed partial class ConfigurationDeliveryTests
         Assert.NotNull(frozen);
         var environment = EnvironmentRecordId.New();
         var target = new ConfigurationDocumentTarget(ApplicationDeploymentId.New(), DeploymentGeneration.Create(1), ManifestLocalId.Create("api"), ManifestLocalId.Create("settings"));
-        var composed = (await new ComposeConfigurationDocument(catalog, formatters, new Evidence(adapter)).ExecuteAsync(frozen, target, environment, default))!;
+        var composed = await new ComposeConfigurationDocument(catalog, formatters, new Evidence(adapter)).ExecuteAsync(frozen, target, environment, default);
+        Assert.NotNull(composed);
         var attempt = Guid.CreateVersion7();
         var associations = ConfigurationDocumentCodec.EncodeBounded(w =>
         {
@@ -198,10 +200,12 @@ public sealed partial class ConfigurationDeliveryTests
         return new(store, adapter, new([definition], [], formatters, ordinaryOutput ? [] : [adapter]));
     }
 
-    [Fact]
-    public async Task Ordinary_confirmed_output_delivers_only_under_document_authority_without_a_formatter_or_secret_read()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ordinary_confirmed_output_delivers_only_under_document_authority_without_a_formatter_or_secret_read(bool pinnedFormatter)
     {
-        var h = await Prepare(ordinaryOutput: true);
+        var h = await Prepare(ordinaryOutput: true, pinnedFormatter: pinnedFormatter);
         var service = new DeliverConfiguration(h.Store, h.Store, h.Store, h.Catalog, []);
         h.Store.Allowed = false;
         using (var denied = await service.ExecuteAsync("opaque", h.Store.Grant.Document.Id, default))
@@ -212,19 +216,35 @@ public sealed partial class ConfigurationDeliveryTests
         Assert.Equal(ConfigurationDeliveryStatus.Delivered, delivered.Status);
         using var json = JsonDocument.Parse(delivered.Json);
         Assert.Equal("confirmed ordinary output", json.RootElement.GetProperty("value"u8).GetString());
+
+        if (pinnedFormatter)
+        {
+            var replacement = ManifestLocalId.Create("unrelated");
+            var mismatched = new ConfigurationRenderingCatalog([new Definition()], [],
+                new([new FormatDefinition()], [new(replacement, Formatter)]), []);
+            using var refused = await new DeliverConfiguration(h.Store, h.Store, h.Store, mismatched, [])
+                .ExecuteAsync("opaque", h.Store.Grant.Document.Id, default);
+            Assert.Equal(ConfigurationDeliveryStatus.InputUnavailable, refused.Status);
+            Assert.True(refused.Json.IsEmpty);
+        }
+
         Assert.Equal(0, h.Store.Resolutions);
         Assert.Equal(0, h.Adapter.Calls);
     }
 
-    [Fact]
-    public async Task Ordinary_render_and_delivery_refuse_nested_typed_confidential_nodes_before_material()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ordinary_render_and_delivery_refuse_nested_typed_confidential_nodes_before_material(bool pinnedFormatter)
     {
-        var h = await Prepare(ordinaryOutput: true);
+        var h = await Prepare(ordinaryOutput: true, pinnedFormatter: pinnedFormatter);
         var revision = h.Store.Artifact.Revision;
         var frozen = ConfigurationPlanningSnapshotCodec.Decode(revision.FrozenInputs, revision.Metadata.Revision);
         var pin = Assert.Single(frozen.RenderPins);
-        Assert.Null(pin.Formatter);
-        Assert.Null(pin.FormatterImplementation);
+        Assert.Equal(pinnedFormatter ? Formatter : null, pin.Formatter);
+        Assert.Equal(pinnedFormatter ? Implementation : null, pin.FormatterImplementation);
+        ConfigurationRendererContract definition = pinnedFormatter ? new Definition() : new OrdinaryDefinition();
+        var formatters = pinnedFormatter ? new ConfigurationFormatterCatalog([new FormatDefinition()], [new(Implementation, Formatter)]) : new([], []);
         var output = new ExternalOperationOutput(pin.OutputContract, pin.OutputKey, "test-output");
 
         var jsonData = new ConfigurationObject(new Dictionary<string, ConfigurationValue>
@@ -232,10 +252,10 @@ public sealed partial class ConfigurationDeliveryTests
             ["secretRef"] = new ConfigurationString("literal"),
             ["formatter"] = new ConfigurationString("literal")
         });
-        var ordinaryCatalog = new ConfigurationRenderingCatalog([new OrdinaryDefinition()], [new OrdinaryRenderer(jsonData)], new([], []), []);
+        var ordinaryCatalog = new ConfigurationRenderingCatalog([definition], [new OrdinaryRenderer(jsonData)], formatters, pinnedFormatter ? [h.Adapter] : []);
         Assert.Equal(jsonData, ordinaryCatalog.Render(pin, output)?.Value);
-        Assert.False(ordinaryCatalog.Supports(pin with { FormatterImplementation = Implementation }));
-        Assert.False(ordinaryCatalog.Supports(pin with { Formatter = Formatter }));
+        Assert.False(ordinaryCatalog.Supports(pin with { FormatterImplementation = ManifestLocalId.Create("unrelated") }));
+        Assert.False(ordinaryCatalog.Supports(pin with { Formatter = ConfigurationFormatterId.Create("unrelated/v1") }));
         Assert.False(ordinaryCatalog.Supports(pin with { RendererImplementation = ManifestLocalId.Create("unrelated") }));
 
         var exact = h.Adapter.Reference;
@@ -248,7 +268,7 @@ public sealed partial class ConfigurationDeliveryTests
         {
             var nested = new ConfigurationObject(new Dictionary<string, ConfigurationValue>
             { ["nested"] = new ConfigurationArray([new ConfigurationObject(new Dictionary<string, ConfigurationValue> { ["value"] = node })]) });
-            var rendering = new ConfigurationRenderingCatalog([new OrdinaryDefinition()], [new OrdinaryRenderer(nested)], new([], []), []);
+            var rendering = new ConfigurationRenderingCatalog([definition], [new OrdinaryRenderer(nested)], formatters, pinnedFormatter ? [h.Adapter] : []);
             Assert.Null(rendering.Render(pin, output));
 
             var tainted = revision with
