@@ -61,8 +61,9 @@ internal static class HostCatalogComposition
         {
             if (!manifest.TryGet(definition.Resource, out _) || !manifest.TryGet(OutputContractId.Create(definition.OutputContract), out _) ||
                 renderers.Count(x => x.Contract == definition.Id) != 1 ||
-                formatters.SingleOrDefault(x => x.Contract == definition.Formatter) is not { } formatter ||
-                bindings.Count(x => x.Formatter == formatter.Contract && x.Implementation == formatter.Identity) != 1 ||
+                (definition.Formatter is { } contract &&
+                    (formatters.SingleOrDefault(x => x.Contract == contract) is not { } formatter ||
+                        bindings.Count(x => x.Formatter == formatter.Contract && x.Implementation == formatter.Identity) != 1)) ||
                 // Stock capability absence remains a runtime safe-refusal condition for stored history.
                 (definition.Id != PostgreSqlConnectionRendering.Renderer && registry.Find(definition.ProducerAction) is null))
                 throw new InvalidOperationException("Configuration capability registration is incomplete.");

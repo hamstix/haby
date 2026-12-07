@@ -71,6 +71,14 @@ internal sealed record ConfigurationResolutionPlan(
             if (confirmed.TryGetValue(key, out var prior) && (prior.Attempt != output.Attempt || prior.Output != output.Output))
                 throw new InvalidDataException();
             confirmed[key] = (output.Attempt, output.Output);
+            if (pin.Formatter is null)
+            {
+                if (!rendering.SupportsOrdinaryDelivery(pin) ||
+                    projections.Any(p => At(revision.Tree, p.Path) is not { } value || !ConfigurationRenderingCatalog.IsOrdinary(value)))
+                    throw new InvalidDataException();
+                continue;
+            }
+
             var adapters = bindings.Where(x => x.Formatter == pin.Formatter && x.Implementation == pin.FormatterImplementation).ToArray();
             if (adapters.Length != 1 || !rendering.SupportsDeliveryFormatter(pin)) throw new InvalidDataException();
             foreach (var projection in projections)
