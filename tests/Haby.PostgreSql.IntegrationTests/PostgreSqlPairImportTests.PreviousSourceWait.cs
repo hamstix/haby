@@ -5,6 +5,9 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class PostgreSqlPairImportTests
 {
+    // Keep a useful request window in the range of measured local Waits, without extending any deadline.
+    private const int PreviousSourceMinimumRepeatWaitMilliseconds = 35000;
+
     private static async Task<GenerationReadinessReply> WaitPreviousSourceSuccessorAsync(
         ManifestOperator.ManifestOperatorClient client, GenerationRequest generation, WorkloadSubmissionProgress submitted,
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
@@ -45,16 +48,26 @@ public sealed partial class PostgreSqlPairImportTests
         if (!IsExactSuccessorSubmission(submitted, generation))
             throw new InvalidOperationException("Successor Wait lacks exact submitted proof.");
 
+        GenerationReadinessReply? previous = null;
         while (true)
         {
             token.ThrowIfCancellationRequested();
             var id = Guid.NewGuid().ToString("N");
+            var requestMilliseconds = PreviousSourceSuccessorWaitMilliseconds;
+            if (previous is not null)
+            {
+                var available = (timing.Remaining() - TimeSpan.FromMilliseconds(PreviousSourceAfterWaitReserveMilliseconds))
+                    .Ticks / TimeSpan.TicksPerMillisecond;
+                if (available < PreviousSourceMinimumRepeatWaitMilliseconds) return previous;
+                requestMilliseconds = (int)Math.Min(requestMilliseconds, available);
+                token.ThrowIfCancellationRequested();
+            }
             var reply = await wait(new()
             {
                 DeploymentId = generation.DeploymentId,
                 Generation = generation.Generation,
                 RequestId = id,
-                Settings = MigrationWaitSettings(AdoptionSource.PreviousSource, successor: true)
+                Settings = new() { RequestMilliseconds = requestMilliseconds }
             }, token);
             token.ThrowIfCancellationRequested();
             if (reply.RequestId != id || reply.Replayed)
@@ -74,9 +87,9 @@ public sealed partial class PostgreSqlPairImportTests
             if (!CanContinueSuccessorWait(reply, boundMember, submitted, generation))
                 return reply;
 
-            // Both the cadence and checkpoint read must leave the established Wait and delivery reserve intact.
+            // Both the cadence and checkpoint read must leave time for a useful repeat and the delivery reserve.
             var probeBudget = timing.Remaining() - TimeSpan.FromMilliseconds(
-                PreviousSourceSuccessorWaitMilliseconds + PreviousSourceAfterWaitReserveMilliseconds);
+                PreviousSourceMinimumRepeatWaitMilliseconds + PreviousSourceAfterWaitReserveMilliseconds);
             var cadence = TimeSpan.FromSeconds(1);
             if (probeBudget <= cadence) return reply;
             using var reserve = new CancellationTokenSource(probeBudget, timing.Clock);
@@ -86,6 +99,7 @@ public sealed partial class PostgreSqlPairImportTests
             try
             {
                 await Task.Delay(cadence, timing.Clock, probe.Token);
+                probe.Token.ThrowIfCancellationRequested();
                 saved = await inspect(probe.Token);
             }
             catch (OperationCanceledException) when (reserve.IsCancellationRequested && !token.IsCancellationRequested)
@@ -102,8 +116,7 @@ public sealed partial class PostgreSqlPairImportTests
             if (reserve.IsCancellationRequested) return reply;
             if (!MatchesSuccessorWaitCheckpoint(saved, generation, submitted))
                 throw new InvalidOperationException("Successor Wait checkpoint is no longer current.");
-            if (MigrationSuccessorWaitAdmissionFailure(timing.Remaining, token) is not null)
-                return reply;
+            previous = reply;
         }
     }
 
