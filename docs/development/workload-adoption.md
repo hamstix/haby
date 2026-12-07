@@ -296,8 +296,9 @@ submitted checkpoint and confirmed member before waiting again. A refusal,
 unavailable result, mismatched proof or caller cancellation stops the scenario.
 The fixture admits a successor Wait only with at least 82 seconds remaining in
 its monotonic functional window, leaving 35 seconds for delivery and five for
-terminal verification and shutdown. It requires readiness, retirement and
-Applied before verifying authorized delivery. Direct and the production Host
+terminal verification and shutdown. The pause and checkpoint read between Wait
+calls can use only the time above that reserve. The scenario requires readiness,
+retirement and Applied before verifying authorized delivery. Direct and the production Host
 default use the existing 30-second Wait limit.
 PreviousSource shares one 400-second functional window across
 initial adoption, successor activation and readiness observation in the same

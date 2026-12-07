@@ -1,3 +1,4 @@
+using Grpc.Core;
 using Haby.Operator.Contracts;
 
 namespace Haby.PostgreSql.IntegrationTests;
@@ -44,8 +45,6 @@ public sealed partial class PostgreSqlPairImportTests
         if (!IsExactSuccessorSubmission(submitted, generation))
             throw new InvalidOperationException("Successor Wait lacks exact submitted proof.");
 
-        string? attempt = null;
-        string? attemptDeadline = null;
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -64,10 +63,6 @@ public sealed partial class PostgreSqlPairImportTests
             var boundMember = reply.Total == 1 && reply.Members is
                 [{ Subject: "Workload/worker/main", HasAttemptId: true, HasDeadlineUtc: true } member] &&
                 member.AttemptId.Length != 0 && member.DeadlineUtc.Length != 0 ? member : null;
-            if (boundMember is not null && attempt is not null &&
-                (boundMember.AttemptId != attempt || boundMember.DeadlineUtc != attemptDeadline))
-                throw new InvalidOperationException("Successor Wait changed observation attempt.");
-
             if (HasExactMigrationCompletion(reply, submitted.SubmittedId, generation.Generation))
             {
                 if (reply is not { Outcome: "observed", Stop: "Complete", CompletionReason: "applied" } ||
@@ -76,27 +71,39 @@ public sealed partial class PostgreSqlPairImportTests
                 return reply;
             }
 
-            if (!CanContinueSuccessorWait(reply, boundMember, submitted, generation) ||
-                MigrationSuccessorWaitAdmissionFailure(timing.Remaining, token) is not null)
+            if (!CanContinueSuccessorWait(reply, boundMember, submitted, generation))
                 return reply;
 
-            // Match the existing observer poll cadence even when an RPC returns immediate progress.
-            await Task.Delay(TimeSpan.FromSeconds(1), timing.Clock, token);
-            if (MigrationSuccessorWaitAdmissionFailure(timing.Remaining, token) is not null)
-                return reply;
+            // Both the cadence and checkpoint read must leave the established Wait and delivery reserve intact.
+            var probeBudget = timing.Remaining() - TimeSpan.FromMilliseconds(
+                PreviousSourceSuccessorWaitMilliseconds + PreviousSourceAfterWaitReserveMilliseconds);
+            var cadence = TimeSpan.FromSeconds(1);
+            if (probeBudget <= cadence) return reply;
+            using var reserve = new CancellationTokenSource(probeBudget, timing.Clock);
+            using var probe = CancellationTokenSource.CreateLinkedTokenSource(token, reserve.Token);
 
-            var saved = await inspect(token);
+            CommitReply saved;
+            try
+            {
+                await Task.Delay(cadence, timing.Clock, probe.Token);
+                saved = await inspect(probe.Token);
+            }
+            catch (OperationCanceledException) when (reserve.IsCancellationRequested && !token.IsCancellationRequested)
+            {
+                return reply;
+            }
+            catch (RpcException error) when (error.StatusCode == StatusCode.Cancelled &&
+                reserve.IsCancellationRequested && !token.IsCancellationRequested)
+            {
+                return reply;
+            }
+
             token.ThrowIfCancellationRequested();
+            if (reserve.IsCancellationRequested) return reply;
             if (!MatchesSuccessorWaitCheckpoint(saved, generation, submitted))
                 throw new InvalidOperationException("Successor Wait checkpoint is no longer current.");
             if (MigrationSuccessorWaitAdmissionFailure(timing.Remaining, token) is not null)
                 return reply;
-
-            if (boundMember is not null)
-            {
-                attempt = boundMember.AttemptId;
-                attemptDeadline = boundMember.DeadlineUtc;
-            }
         }
     }
 

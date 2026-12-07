@@ -20,12 +20,13 @@ internal static class PreviousSourceSuccessorWaitControls
         await Check("different operation", "deadline", changeSaved: x => x.WorkloadSubmission.Members[0].OperationId = "foreign", rejected: true);
         await Check("closed while inspecting", "deadline", remainingAtProbe: 81);
         await Check("canceled while inspecting", "deadline", cancelAtProbe: true, rejected: true);
-        await Check("changed observation attempt", "pending", expectedCalls: 2, changeAttempt: true, rejected: true);
-        Console.WriteLine("PASS configured PreviousSource successor Wait: 16 continuity and terminal controls");
+        await Check("changed observation attempt retains submission", "pending", expectedCalls: 2, changeAttempt: true);
+        await Check("probe cannot spend Wait reserve", "deadline", stallProbe: true);
+        Console.WriteLine("PASS configured PreviousSource successor Wait: 17 continuity and terminal controls");
 
         static async Task Check(string name, string first, int expectedCalls = 1,
             Action<GenerationReadinessReply>? changeReply = null, Action<CommitReply>? changeSaved = null,
-            int remainingAtProbe = 100, bool cancelAtProbe = false, bool changeAttempt = false, bool rejected = false)
+            int remainingAtProbe = 100, bool cancelAtProbe = false, bool changeAttempt = false, bool rejected = false, bool stallProbe = false)
         {
             var generation = new GenerationRequest { DeploymentId = "test-deployment", Generation = 2 };
             var submitted = new WorkloadSubmissionProgress
@@ -65,13 +66,12 @@ internal static class PreviousSourceSuccessorWaitControls
                 },
                 WorkloadSubmission = submitted.Clone()
             };
-            var clock = new MigrationPodSnapshotControls.ManualClock();
             using var cancel = new CancellationTokenSource();
             var requests = new HashSet<string>();
             var inspected = 0;
-            var remaining = 100;
+            var remaining = stallProbe ? 84 : 100;
             var observed = PostgreSqlPairImportTests.WaitForPreviousSourceSuccessorAsync(generation, submitted,
-                (clock, () => TimeSpan.FromSeconds(remaining)), (request, token) =>
+                (TimeProvider.System, () => TimeSpan.FromSeconds(remaining)), (request, token) =>
                 {
                     if (request.DeploymentId != generation.DeploymentId || request.Generation != 2 ||
                         request.Settings.RequestMilliseconds != 42000 || token != cancel.Token || !requests.Add(request.RequestId))
@@ -109,23 +109,24 @@ internal static class PreviousSourceSuccessorWaitControls
                     }
                     if (requests.Count == 1) changeReply?.Invoke(result);
                     return Task.FromResult(result);
-                }, token =>
+                }, async token =>
                 {
-                    if (token != cancel.Token || ++inspected != requests.Count)
-                        throw new Exception("Successor continuation did not inspect exactly once per returned progress.");
+                    if (!token.CanBeCanceled || token == cancel.Token || ++inspected != requests.Count)
+                        throw new Exception("Successor checkpoint probe lacks a bounded linked cancellation token.");
+                    if (stallProbe)
+                        await Task.Delay(Timeout.InfiniteTimeSpan, token);
                     remaining = remainingAtProbe;
-                    if (cancelAtProbe) cancel.Cancel();
+                    if (cancelAtProbe)
+                    {
+                        cancel.Cancel();
+                        token.ThrowIfCancellationRequested();
+                    }
                     changeSaved?.Invoke(saved);
-                    return Task.FromResult(saved);
+                    return saved;
                 }, cancel.Token);
-            while (!observed.IsCompleted)
-            {
-                clock.Advance(TimeSpan.FromSeconds(1));
-                await Task.Yield();
-            }
             try
             {
-                var reply = await observed;
+                var reply = await observed.WaitAsync(TimeSpan.FromSeconds(8));
                 if (rejected || reply.CurrentApplied != (expectedCalls > 1))
                     throw new Exception("Unexpected successor Wait result: " + name);
             }
@@ -133,7 +134,7 @@ internal static class PreviousSourceSuccessorWaitControls
             {
                 if (!rejected) throw;
             }
-            var expectedReads = expectedCalls - 1 + (changeSaved is not null || remainingAtProbe != 100 || cancelAtProbe ? 1 : 0);
+            var expectedReads = expectedCalls - 1 + (changeSaved is not null || remainingAtProbe != 100 || cancelAtProbe || stallProbe ? 1 : 0);
             if (requests.Count != expectedCalls || inspected != expectedReads)
                 throw new InvalidOperationException("Unexpected successor Wait call/read count: " + name);
         }
