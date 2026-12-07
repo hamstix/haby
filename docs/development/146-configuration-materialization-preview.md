@@ -80,6 +80,31 @@ fully applied desired selection. Explicit-generation historical reads need only
 the stored generic codec/serializer, not an active renderer, formatter, SecretStore
 or external Provider connection.
 
+## Ordinary Resource-output projections
+
+A registered formatterless renderer can project ordinary JSON data from an exact,
+confirmed Resource output. Planning freezes the producer and Provider revision,
+renderer and implementation, and effective Component options. Document
+materialization saves the confirmed producer attempt and output association as well
+as the semantic result. Components can use one output with different frozen options.
+
+Ordinary renderer results permit only JSON scalars, arrays and objects. Typed
+secret references, projected secrets and deferred values are refused at any depth.
+JSON member names and strings remain literal data. A document can combine ordinary
+output with distinct confidential projections that declare their formatter.
+Existing projection limits, conflict checks, confidential preview and revocation
+rules apply to the combined document.
+
+Static and runtime delivery use the saved artifact under their existing exact document
+authorization. An ordinary projection needs no formatter, resolution binding or
+secret material. Delivery does not run the renderer or make a Provider probe.
+
+The frozen pin uses two null formatter fields for an ordinary projection.
+Confidential pins retain their existing fields and representation. Materializing
+or delivering artifacts with ordinary output requires a Host that recognizes
+that form. Existing confidential artifacts stay readable; no schema migration or
+catalog reset is needed.
+
 ## Explicit Application materialization
 
 Issue #156 implements ADR-044's convenience slice:

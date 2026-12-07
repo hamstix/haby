@@ -6,7 +6,7 @@ namespace Haby.Application;
 /// <summary>Adapter-owned pure semantics, separate from executable registrations.</summary>
 public abstract record ConfigurationRendererContract(ConfigurationRendererId Id, ResourceTypeId Resource,
     string OutputContract, string OutputKey, DurableActionExecutionKey ProducerAction,
-    ConfigurationFormatterId Formatter)
+    ConfigurationFormatterId? Formatter)
 {
     /// <summary>Explicit equivalent producers share the ordinary consumer shape. Default remains exact.</summary>
     public virtual bool SupportsProducer(DurableActionExecutionKey producer) => producer == ProducerAction;
@@ -41,7 +41,7 @@ public sealed class ConfidentialConfigurationValue(ConfigurationValue value)
 
 public sealed record ConfigurationRenderPin(ManifestLocalId Component, int Request,
     ConfigurationRendererId Renderer, ManifestLocalId RendererImplementation,
-    ConfigurationFormatterId Formatter, ManifestLocalId FormatterImplementation,
+    ConfigurationFormatterId? Formatter, ManifestLocalId? FormatterImplementation,
     ResourceTypeId Resource, ManifestLocalId ResourceLocalId, string OutputContract, string OutputKey, OperationId Producer, DurableActionExecutionKey ProducerAction,
     ConfigurationObject Defaults, ConfigurationObject Options,
     ImmutableDictionary<string, ProfileOptionScope> OptionOrigins);
@@ -86,7 +86,9 @@ public sealed class ConfigurationRenderingCatalog
     {
         if (!_definitions.TryGetValue(request.Renderer, out var definition)) return (null, "render.renderer.unknown");
         if (!_renderers.TryGetValue(request.Renderer, out var renderer)) return (null, "render.renderer.unavailable");
-        if (!_formatters.TryGetValue(definition.Formatter, out var formatter)) return (null, "render.formatter.unavailable");
+        IConfigurationFormatter? formatter = null;
+        if (definition.Formatter is { } contract && !_formatters.TryGetValue(contract, out formatter))
+            return (null, "render.formatter.unavailable");
         if (request.Binding.Target is not NormalizedLocalResourceTarget local ||
             !spec.Resources.TryGetValue(local.ResourceRef, out var resource) || resource.Type != definition.Resource)
             return (null, "render.output.incompatible");
@@ -99,7 +101,7 @@ public sealed class ConfigurationRenderingCatalog
         if (!definition.ValidateOptions(complete, true)) return (null, "render.options.invalid");
         var matches = producers.Where(n => n.ResourceId == local.ResourceRef && definition.SupportsProducer(n.Action)).ToArray();
         if (matches.Length != 1) return (null, "render.producer.unavailable");
-        return (new(component, index, request.Renderer, renderer.Identity, definition.Formatter, formatter.Identity,
+        return (new(component, index, request.Renderer, renderer.Identity, definition.Formatter, formatter?.Identity,
             definition.Resource, local.ResourceRef, definition.OutputContract, definition.OutputKey, matches[0].Id, matches[0].Action,
             definition.NormalizeOptions(definition.Defaults), definition.NormalizeOptions(complete), origins.ToImmutableDictionary(StringComparer.Ordinal)), null);
     }
@@ -109,36 +111,57 @@ public sealed class ConfigurationRenderingCatalog
         try { return SupportsCore(pin); }
         catch (Exception) { return false; }
     }
-    private bool SupportsCore(ConfigurationRenderPin pin) => _definitions.TryGetValue(pin.Renderer, out var d) &&
-        _renderers.TryGetValue(pin.Renderer, out var r) && r.Identity == pin.RendererImplementation &&
-        _formatters.TryGetValue(pin.Formatter, out var f) && f.Identity == pin.FormatterImplementation &&
-        d.Formatter == pin.Formatter && d.Resource == pin.Resource && d.OutputContract == pin.OutputContract &&
-        d.OutputKey == pin.OutputKey && d.SupportsProducer(pin.ProducerAction) && d.ValidateOptions(pin.Defaults, true) && d.ValidateOptions(pin.Options, true);
+    private bool SupportsCore(ConfigurationRenderPin pin) => _definitions.TryGetValue(pin.Renderer, out var definition) &&
+        _renderers.TryGetValue(pin.Renderer, out var renderer) && renderer.Identity == pin.RendererImplementation &&
+        MatchesDefinition(pin, definition) && definition.ValidateOptions(pin.Defaults, true) &&
+        (pin.Formatter is null ? pin.FormatterImplementation is null : HasExactFormatter(pin));
 
     public ConfigurationFragment? Render(ConfigurationRenderPin pin, ExternalOperationOutput confirmedOutput)
     {
         if (!Supports(pin) || confirmedOutput.Contract != pin.OutputContract || confirmedOutput.Key != pin.OutputKey) return null;
-        try
-        {
-            var fragment = _renderers[pin.Renderer].Render(confirmedOutput, pin.Options);
-            return fragment?.Value is ConfigurationDeferredValue value && value.Formatter == pin.Formatter &&
-                _contracts.Validate(value) is null ? fragment : null;
-        }
+        ConfigurationFragment? fragment;
+        try { fragment = _renderers[pin.Renderer].Render(confirmedOutput, pin.Options); }
         catch (Exception) { return null; }
+        if (fragment is null) return null;
+        if (pin.Formatter is not null)
+            return fragment.Value is ConfigurationDeferredValue value && value.Formatter == pin.Formatter &&
+                _contracts.Validate(value) is null ? fragment : null;
+
+        ConfigurationDocumentCodec.ValidateTree(fragment.Value);
+        return IsOrdinary(fragment.Value) ? fragment : null;
     }
+
+    // Callers validate the tree's limits before traversing ordinary data.
+    internal static bool IsOrdinary(ConfigurationValue value) => value switch
+    {
+        ConfigurationNull or ConfigurationBoolean or ConfigurationNumber or ConfigurationString => true,
+        ConfigurationArray array => array.Items.All(IsOrdinary),
+        ConfigurationObject obj => obj.Members.Values.All(IsOrdinary),
+        _ => false
+    };
 
     public ConfidentialConfigurationValue? Format(ConfigurationRenderPin pin, ConfigurationDeferredValue value, ReadOnlySpan<char> material)
     {
         if (!Supports(pin) || value.Formatter != pin.Formatter || _contracts.Validate(value) is not null || material.IsEmpty) return null;
-        try { return _formatters[pin.Formatter].Format(value.Arguments, material); }
+        try { return _formatters[value.Formatter].Format(value.Arguments, material); }
         catch (Exception) { return null; }
     }
 
+    private static bool MatchesDefinition(ConfigurationRenderPin pin, ConfigurationRendererContract definition) =>
+        definition.Formatter == pin.Formatter && definition.Resource == pin.Resource &&
+        definition.OutputContract == pin.OutputContract && definition.OutputKey == pin.OutputKey &&
+        definition.SupportsProducer(pin.ProducerAction) && definition.ValidateOptions(pin.Options, true);
+
+    private bool HasExactFormatter(ConfigurationRenderPin pin) => pin.Formatter is { } formatter &&
+        _formatters.TryGetValue(formatter, out var implementation) && implementation.Identity == pin.FormatterImplementation;
+
+    // Saved-artifact delivery uses registered contract metadata without a renderer instance.
+    internal bool SupportsOrdinaryDelivery(ConfigurationRenderPin pin) => pin.Formatter is null && pin.FormatterImplementation is null &&
+        _definitions.TryGetValue(pin.Renderer, out var definition) && MatchesDefinition(pin, definition);
+
     /// <summary>Delivery requires exact formatter and pure contract metadata, never a renderer instance.</summary>
-    public bool SupportsDeliveryFormatter(ConfigurationRenderPin pin) => _definitions.TryGetValue(pin.Renderer, out var d) &&
-        d.Formatter == pin.Formatter && d.Resource == pin.Resource && d.OutputContract == pin.OutputContract && d.OutputKey == pin.OutputKey &&
-        d.SupportsProducer(pin.ProducerAction) && d.ValidateOptions(pin.Options, true) &&
-        _formatters.TryGetValue(pin.Formatter, out var f) && f.Identity == pin.FormatterImplementation;
+    public bool SupportsDeliveryFormatter(ConfigurationRenderPin pin) =>
+        _definitions.TryGetValue(pin.Renderer, out var definition) && MatchesDefinition(pin, definition) && HasExactFormatter(pin);
 
     public bool CanFormatDelivery(ConfigurationRenderPin pin, ConfigurationDeferredValue value) =>
         SupportsDeliveryFormatter(pin) && value.Formatter == pin.Formatter && _contracts.Validate(value) is null;
@@ -146,7 +169,7 @@ public sealed class ConfigurationRenderingCatalog
     public ConfidentialConfigurationValue? FormatDelivery(ConfigurationRenderPin pin, ConfigurationDeferredValue value, ReadOnlySpan<char> material)
     {
         if (!CanFormatDelivery(pin, value)) return null;
-        try { return _formatters[pin.Formatter].Format(value.Arguments, material); }
+        try { return _formatters[value.Formatter].Format(value.Arguments, material); }
         catch (Exception) { return null; }
     }
 

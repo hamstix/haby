@@ -77,8 +77,8 @@ public sealed class PostgreSqlConfigurationApplicationAuthorization(IDbContextFa
         Version = Guid.Parse(use.Scope.Reference.SecretVersionId.ToString()),
         Producer = use.Pin.Producer.Value,
         Attempt = use.Attempt,
-        Formatter = use.Pin.Formatter.Value,
-        Implementation = use.Pin.FormatterImplementation.Value
+        Formatter = use.Pin.Formatter?.Value ?? throw new InvalidDataException(),
+        Implementation = use.Pin.FormatterImplementation?.Value ?? throw new InvalidDataException()
     };
 
     private static async Task<DeploymentGenerationRow?> SourceAsync(ManifestCatalogDbContext db, ConfigurationDeliveryArtifact artifact,

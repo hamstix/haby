@@ -296,10 +296,37 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
         }
     }
 
-    private static ServiceProvider Services(string connection, Boundary boundary, string? registrationFault = null)
+    private static readonly ConfigurationRendererId OrdinaryReferenceRendererId = ConfigurationRendererId.Create("sample.shared-settings/v1");
+
+    private sealed record OrdinaryReferenceDefinition() : ConfigurationRendererContract(OrdinaryReferenceRendererId, Type,
+        Output.Contract, Output.Key, Action, null)
+    {
+        public override ConfigurationObject Defaults => new Definition().Defaults;
+        public override bool ValidateOptions(ConfigurationObject options, bool complete) => new Definition().ValidateOptions(options, complete);
+        public override ConfigurationObject NormalizeOptions(ConfigurationObject options) => options;
+    }
+
+    private sealed class OrdinaryReferenceRenderer : IConfigurationRenderer
+    {
+        public ConfigurationRendererId Contract => OrdinaryReferenceRendererId;
+        public ManifestLocalId Identity => Implementation;
+
+        public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject options) =>
+            Decode(output.Payload) is { } evidence ? new(new ConfigurationObject(new Dictionary<string, ConfigurationValue>
+            {
+                ["Host"] = new ConfigurationString(evidence.Host),
+                ["Consumer"] = options.Members["consumer"]
+            })) : null;
+    }
+
+    private static ServiceProvider Services(string connection, Boundary boundary, string? registrationFault = null, bool ordinary = false)
     {
         var rendering = new Rendering(boundary);
         var formatters = new ConfigurationFormatterCatalog([new FormatDefinition()], [new(Implementation, FormatterId)]);
+        var definition = new Definition(registrationFault == "defaults" ? Options("9", "6000", "90", "new-default") : null);
+        var catalog = new ConfigurationRenderingCatalog(ordinary ? [definition, new OrdinaryReferenceDefinition()] : [definition],
+            registrationFault == "renderer" ? [] : ordinary ? [rendering, new OrdinaryReferenceRenderer()] : [rendering],
+            formatters, registrationFault == "formatter" ? [] : [rendering]);
         var services = new ServiceCollection().AddSingleton(boundary).AddPostgreSqlManifestCatalog(connection).AddPostgreSqlPlaintextSecretStore()
             .AddPostgreSqlProviderConfigurationStore().AddSingleton<ICheckpointProviderCapability, PostgreSqlDatabaseCheckpointCapability>()
             .AddPostgreSqlProviderConfigurationCodec().AddPostgreSqlProviderAliasStore().AddSingleton<IProviderRevisionPreflight, Ready>()
@@ -308,7 +335,7 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
             .AddSingleton<IDurableOperationExecutor>(p => p.GetRequiredService<ExactDurableOperationExecutor>()).AddSingleton<DurableGenerationRunner>()
             .AddSingleton<Handler>().AddSingleton<IDurableActionAdmissionHandler>(p => p.GetRequiredService<Handler>())
             .AddSingleton<IDurableActionHandler>(p => p.GetRequiredService<Handler>()).AddSingleton<IExternalOperationOutputContract, Evidence>()
-            .AddSingleton(formatters).AddSingleton(new ConfigurationRenderingCatalog([new Definition(registrationFault == "defaults" ? Options("9", "6000", "90", "new-default") : null)], registrationFault == "renderer" ? [] : [rendering], formatters, registrationFault == "formatter" ? [] : [rendering]))
+            .AddSingleton(formatters).AddSingleton(catalog)
             .AddSingleton<IConfigurationResolutionBinding>(rendering).AddSingleton<ComposeConfigurationDocument>()
             .AddSingleton<PostgreSqlConfigurationApplicationAuthorization>().AddSingleton<IConfigurationApplicationAuthorization>(p => p.GetRequiredService<PostgreSqlConfigurationApplicationAuthorization>())
             .AddSingleton<PostgreSqlConfigurationDocumentStore>().AddSingleton<IConfigurationDocumentStore>(p => p.GetRequiredService<PostgreSqlConfigurationDocumentStore>())
@@ -331,6 +358,13 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
     {
         public override string ToString() => "[Reference delivery scenario]";
     }
+    private const string ReferenceProfileText = """
+            {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfile","metadata":{"id":"shared-layout","revision":1},"spec":{
+             "documents":{"settings":{"fileName":"appsettings.json","format":"json","template":{"Mode":"frozen"}}},
+             "bindingRules":{"shared":{"slot":"service","rendererRef":"sample.shared-access/v1","options":{"consumer":2,"client":{"timeout":20}},
+              "documentProjections":[{"documentRef":"settings","path":"/Access"}]}}}}
+            """;
+
     private async Task<Scenario> Database()
     {
         var name = "haby_reference_delivery_" + Guid.NewGuid().ToString("N");
@@ -350,12 +384,7 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
         Assert.Equal(ProviderAliasChangeOutcome.Changed, (await services.GetRequiredService<IProviderAliasStore>().ChangeAsync(environment.RecordId,
             ProviderAlias.Create("shared.primary"), null, new(provider.Provider!.InstanceId, ProviderConfigurationRevisionNumber.Create(1)), "operator", default)).Outcome);
         var profile = Assert.IsType<ImportConfigurationProfileResult.Succeeded>(await new ImportConfigurationProfile(
-            services.GetRequiredService<IConfigurationProfileImportStore>(), TimeProvider.System).ExecuteAsync(Encoding.UTF8.GetBytes("""
-            {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfile","metadata":{"id":"shared-layout","revision":1},"spec":{
-             "documents":{"settings":{"fileName":"appsettings.json","format":"json","template":{"Mode":"frozen"}}},
-             "bindingRules":{"shared":{"slot":"service","rendererRef":"sample.shared-access/v1","options":{"consumer":2,"client":{"timeout":20}},
-              "documentProjections":[{"documentRef":"settings","path":"/Access"}]}}}}
-            """), "profile-author"));
+            services.GetRequiredService<IConfigurationProfileImportStore>(), TimeProvider.System).ExecuteAsync(Encoding.UTF8.GetBytes(ReferenceProfileText), "profile-author"));
         Assert.Equal(AssignmentOutcome.Created, (await services.GetRequiredService<IProfileAssignmentStore>().ApplyAsync(environment,
             new(new ProfileAssignmentTarget.Environment(), [new ProfileDecision.Use(profile.Revision.Reference)]), new AssignmentPrecondition.ExpectedAbsence(),
             new("operator", DateTimeOffset.UtcNow, null), default)).Outcome);

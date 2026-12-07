@@ -22,6 +22,22 @@ public sealed partial class ConfigurationDeliveryTests
         public override bool ValidateOptions(ConfigurationObject options, bool complete) => options.Members.Count == 0;
         public override ConfigurationObject NormalizeOptions(ConfigurationObject options) => options;
     }
+    private sealed record OrdinaryDefinition() : ConfigurationRendererContract(Renderer, ConfigurationDeliveryTests.Resource,
+        "sample.output/v1", "value", Action, null)
+    {
+        public override ConfigurationObject Defaults => new([]);
+        public override bool ValidateOptions(ConfigurationObject options, bool complete) => options.Members.Count == 0;
+        public override ConfigurationObject NormalizeOptions(ConfigurationObject options) => options;
+    }
+
+    private sealed class OrdinaryRenderer(ConfigurationValue? value = null) : IConfigurationRenderer
+    {
+        public ConfigurationRendererId Contract => Renderer;
+        public ManifestLocalId Identity => Implementation;
+        public ConfigurationFragment Render(ExternalOperationOutput output, ConfigurationObject settings) =>
+            new(value ?? new ConfigurationString("confirmed ordinary output"));
+    }
+
     private sealed record FormatDefinition() : ConfigurationFormatterContract(Formatter)
     {
         public override bool ValidateArguments(ConfigurationObject a) => a.Members.Count == 1 && a.Members.GetValueOrDefault("credential") is ConfigurationSecretReference;
@@ -116,7 +132,7 @@ public sealed partial class ConfigurationDeliveryTests
         public ValueTask<ConfigurationDeliveryResult> Run() => Service().ExecuteAsync("opaque", Store.Grant.Document.Id, default);
     }
     private static async Task<Harness> Prepare(int projections = 1, bool separateRequests = false, bool configurationSecret = false,
-        int ordinaryPadding = 0)
+        int ordinaryPadding = 0, bool ordinaryOutput = false)
     {
         var declaration = JsonNode.Parse("""
             {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"sample"},"spec":{
@@ -150,14 +166,17 @@ public sealed partial class ConfigurationDeliveryTests
         var reference = ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1));
         var scopes = ConfigurationPlanningSnapshot.Targets(manifest).Select((t, i) => new ConfigurationPlanningScope(t, i == 0 ? AssignmentToken.New() : null, new(t, i == 0 ? [new ProfileDecision.Use(profile.Reference)] : [])));
         var adapter = new Adapter();
-        var formatters = new ConfigurationFormatterCatalog([new FormatDefinition()], [new(Implementation, Formatter)]);
-        var catalog = new ConfigurationRenderingCatalog([new Definition()], [new SyntheticRenderer(adapter)], formatters, [adapter]);
+        var formatters = ordinaryOutput ? new ConfigurationFormatterCatalog([], []) : new([new FormatDefinition()], [new(Implementation, Formatter)]);
+        ConfigurationRendererContract definition = ordinaryOutput ? new OrdinaryDefinition() : new Definition();
+        IConfigurationRenderer renderer = ordinaryOutput ? new OrdinaryRenderer() : new SyntheticRenderer(adapter);
+        var catalog = new ConfigurationRenderingCatalog([definition], [renderer], formatters, ordinaryOutput ? [] : [adapter]);
         var configurationReference = new SecretRef(SecretId.New(), SecretVersionId.New());
         var named = configurationSecret ? Assert.Single(Assert.Single(profile.Contributions).SecretProjections).SecretRef : null;
         var frozen = ConfigurationPlanningSnapshot.PrepareCore(reference, manifest, scopes, [profile], catalog, producers:
             [new(OperationId.Create("create"), ManifestLocalId.Create("resource"), Action,
                 new(EnvironmentRecordId.New(), ProviderInstanceId.New(), ProviderConfigurationRevisionNumber.Create(1), "sample/v1"), new("sample/v1", "{}"), [])],
             frozenSecrets: configurationSecret ? new Dictionary<ProfileNamedSecretRef, SecretRef> { [named!] = configurationReference } : null).Snapshot!;
+        Assert.NotNull(frozen);
         var environment = EnvironmentRecordId.New();
         var target = new ConfigurationDocumentTarget(ApplicationDeploymentId.New(), DeploymentGeneration.Create(1), ManifestLocalId.Create("api"), ManifestLocalId.Create("settings"));
         var composed = (await new ComposeConfigurationDocument(catalog, formatters, new Evidence(adapter)).ExecuteAsync(frozen, target, environment, default))!;
@@ -176,7 +195,79 @@ public sealed partial class ConfigurationDeliveryTests
             ConfigurationReference = configurationSecret ? configurationReference : null
         };
         // Delivery has no renderer registration at all, proving that it cannot rerender.
-        return new(store, adapter, new([new Definition()], [], formatters, [adapter]));
+        return new(store, adapter, new([definition], [], formatters, ordinaryOutput ? [] : [adapter]));
+    }
+
+    [Fact]
+    public async Task Ordinary_confirmed_output_delivers_only_under_document_authority_without_a_formatter_or_secret_read()
+    {
+        var h = await Prepare(ordinaryOutput: true);
+        var service = new DeliverConfiguration(h.Store, h.Store, h.Store, h.Catalog, []);
+        h.Store.Allowed = false;
+        using (var denied = await service.ExecuteAsync("opaque", h.Store.Grant.Document.Id, default))
+            Assert.Equal(ConfigurationDeliveryStatus.Denied, denied.Status);
+        Assert.Equal(0, h.Store.Reads);
+        h.Store.Allowed = true;
+        using var delivered = await service.ExecuteAsync("opaque", h.Store.Grant.Document.Id, default);
+        Assert.Equal(ConfigurationDeliveryStatus.Delivered, delivered.Status);
+        using var json = JsonDocument.Parse(delivered.Json);
+        Assert.Equal("confirmed ordinary output", json.RootElement.GetProperty("value"u8).GetString());
+        Assert.Equal(0, h.Store.Resolutions);
+        Assert.Equal(0, h.Adapter.Calls);
+    }
+
+    [Fact]
+    public async Task Ordinary_render_and_delivery_refuse_nested_typed_confidential_nodes_before_material()
+    {
+        var h = await Prepare(ordinaryOutput: true);
+        var revision = h.Store.Artifact.Revision;
+        var frozen = ConfigurationPlanningSnapshotCodec.Decode(revision.FrozenInputs, revision.Metadata.Revision);
+        var pin = Assert.Single(frozen.RenderPins);
+        Assert.Null(pin.Formatter);
+        Assert.Null(pin.FormatterImplementation);
+        var output = new ExternalOperationOutput(pin.OutputContract, pin.OutputKey, "test-output");
+
+        var jsonData = new ConfigurationObject(new Dictionary<string, ConfigurationValue>
+        {
+            ["secretRef"] = new ConfigurationString("literal"),
+            ["formatter"] = new ConfigurationString("literal")
+        });
+        var ordinaryCatalog = new ConfigurationRenderingCatalog([new OrdinaryDefinition()], [new OrdinaryRenderer(jsonData)], new([], []), []);
+        Assert.Equal(jsonData, ordinaryCatalog.Render(pin, output)?.Value);
+        Assert.False(ordinaryCatalog.Supports(pin with { FormatterImplementation = Implementation }));
+        Assert.False(ordinaryCatalog.Supports(pin with { Formatter = Formatter }));
+        Assert.False(ordinaryCatalog.Supports(pin with { RendererImplementation = ManifestLocalId.Create("unrelated") }));
+
+        var exact = h.Adapter.Reference;
+        foreach (var node in new ConfigurationValue[]
+        {
+            new ConfigurationSecretReference(exact),
+            new ConfigurationProjectedSecret(exact, ProfileSecretFormat.String),
+            new ConfigurationDeferredValue(Formatter, new([]))
+        })
+        {
+            var nested = new ConfigurationObject(new Dictionary<string, ConfigurationValue>
+            { ["nested"] = new ConfigurationArray([new ConfigurationObject(new Dictionary<string, ConfigurationValue> { ["value"] = node })]) });
+            var rendering = new ConfigurationRenderingCatalog([new OrdinaryDefinition()], [new OrdinaryRenderer(nested)], new([], []), []);
+            Assert.Null(rendering.Render(pin, output));
+
+            var tainted = revision with
+            {
+                Tree = new ConfigurationObject(new Dictionary<string, ConfigurationValue> { ["value"] = nested })
+            };
+            h.Store.Artifact = h.Store.Artifact with { Revision = tainted };
+            using var refused = await new DeliverConfiguration(h.Store, h.Store, h.Store, h.Catalog, [])
+                .ExecuteAsync("opaque", revision.Metadata.Id, default);
+            Assert.Equal(ConfigurationDeliveryStatus.InputUnavailable, refused.Status);
+            Assert.True(refused.Json.IsEmpty);
+        }
+
+        h.Store.Artifact = h.Store.Artifact with { Revision = revision with { OutputAssociations = "[]" } };
+        using var missing = await new DeliverConfiguration(h.Store, h.Store, h.Store, h.Catalog, [])
+            .ExecuteAsync("opaque", revision.Metadata.Id, default);
+        Assert.Equal(ConfigurationDeliveryStatus.InputUnavailable, missing.Status);
+        Assert.Equal(0, h.Store.Resolutions);
+        Assert.Equal(0, h.Adapter.Calls);
     }
 
     [Fact]

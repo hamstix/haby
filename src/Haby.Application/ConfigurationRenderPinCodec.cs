@@ -15,7 +15,8 @@ internal static class ConfigurationRenderPinCodec
             if (!Enum.IsDefined(p.ProducerAction.Admission.Mode)) throw new InvalidDataException("Invalid producer acquisition mode.");
             w.WriteStartObject(); w.WriteString("component"u8, p.Component.Value); w.WriteNumber("request"u8, p.Request);
             w.WriteString("renderer"u8, p.Renderer.Value); w.WriteString("rendererImplementation"u8, p.RendererImplementation.Value);
-            w.WriteString("formatter"u8, p.Formatter.Value); w.WriteString("formatterImplementation"u8, p.FormatterImplementation.Value);
+            if ((p.Formatter is null) != (p.FormatterImplementation is null)) throw new InvalidDataException("Invalid formatter pair.");
+            w.WriteString("formatter"u8, p.Formatter?.Value); w.WriteString("formatterImplementation"u8, p.FormatterImplementation?.Value);
             w.WriteString("resource"u8, p.Resource.Value); w.WriteString("resourceLocalId"u8, p.ResourceLocalId.Value); w.WriteString("outputContract"u8, p.OutputContract); w.WriteString("outputKey"u8, p.OutputKey);
             w.WriteString("producer"u8, p.Producer.Value);
             w.WriteStartObject("producerAction"u8);
@@ -35,9 +36,14 @@ internal static class ConfigurationRenderPinCodec
         { w.WritePropertyName(name); w.WriteRawValue(ConfigurationJson.SerializeCanonical(value).Json ?? throw new InvalidDataException()); }
     }
     internal static IReadOnlyList<ConfigurationRenderPin> Read(JsonElement root) => root.EnumerateArray().Select(p =>
-        new ConfigurationRenderPin(ManifestLocalId.Create(p.GetProperty("component"u8).GetString()!), p.GetProperty("request"u8).GetInt32(),
+    {
+        var formatter = p.GetProperty("formatter"u8).GetString();
+        var implementation = p.GetProperty("formatterImplementation"u8).GetString();
+        if ((formatter is null) != (implementation is null)) throw new InvalidDataException("Invalid formatter pair.");
+        return new ConfigurationRenderPin(ManifestLocalId.Create(p.GetProperty("component"u8).GetString()!), p.GetProperty("request"u8).GetInt32(),
             ConfigurationRendererId.Create(p.GetProperty("renderer"u8).GetString()!), ManifestLocalId.Create(p.GetProperty("rendererImplementation"u8).GetString()!),
-            ConfigurationFormatterId.Create(p.GetProperty("formatter"u8).GetString()!), ManifestLocalId.Create(p.GetProperty("formatterImplementation"u8).GetString()!),
+            formatter is null ? null : ConfigurationFormatterId.Create(formatter),
+            implementation is null ? null : ManifestLocalId.Create(implementation),
             ResourceTypeId.Create(p.GetProperty("resource"u8).GetString()!), ManifestLocalId.Create(p.GetProperty("resourceLocalId"u8).GetString()!), p.GetProperty("outputContract"u8).GetString()!, p.GetProperty("outputKey"u8).GetString()!,
             OperationId.Create(p.GetProperty("producer"u8).GetString()!), Action(p.GetProperty("producerAction"u8)), Object(p, "defaults"), Object(p, "options"),
             p.GetProperty("origins"u8).EnumerateObject().ToImmutableDictionary(x => x.Name,
@@ -47,7 +53,8 @@ internal static class ConfigurationRenderPinCodec
                     "Profile" => ProfileOptionScope.Profile,
                     "Binding" => ProfileOptionScope.Binding,
                     _ => throw new InvalidDataException()
-                }, StringComparer.Ordinal))).ToImmutableArray();
+                }, StringComparer.Ordinal));
+    }).ToImmutableArray();
     private static DurableActionExecutionKey Action(JsonElement a)
     {
         var mode = a.GetProperty("mode"u8).GetInt32() switch
@@ -66,7 +73,8 @@ internal static class ConfigurationRenderPinCodec
 
     internal static void ValidateFrozen(ConfigurationRenderPin p, ProfileBindingRenderRequest r, NormalizedManifestSpec spec)
     {
-        if (p.Renderer != r.Renderer || r.Binding.Target is not NormalizedLocalResourceTarget local ||
+        if ((p.Formatter is null) != (p.FormatterImplementation is null) ||
+            p.Renderer != r.Renderer || r.Binding.Target is not NormalizedLocalResourceTarget local ||
             !spec.Resources.TryGetValue(local.ResourceRef, out var resource) || resource.Type != p.Resource || p.ProducerAction.Admission.ResourceContract != p.Resource || local.ResourceRef != p.ResourceLocalId ||
             string.IsNullOrWhiteSpace(p.OutputContract) || string.IsNullOrWhiteSpace(p.OutputKey)) throw new InvalidDataException();
         var options = p.Defaults.Members.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);

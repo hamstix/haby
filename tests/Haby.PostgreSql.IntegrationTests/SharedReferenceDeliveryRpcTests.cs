@@ -17,7 +17,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class SharedReferenceDeliveryTests
 {
-    private static async Task<WebApplication> DeliveryHost(Scenario scenario, InternalDurableActions actions)
+    private static async Task<WebApplication> DeliveryHost(Scenario scenario, InternalDurableActions actions, bool ordinary = false)
     {
         var rendering = new Rendering(scenario.Boundary);
         var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection,
@@ -34,6 +34,9 @@ public sealed partial class SharedReferenceDeliveryTests
             services.AddSingleton(new ConfigurationFormatterImplementation(Implementation, FormatterId));
             services.AddSingleton<IConfigurationRenderer>(rendering).AddSingleton<IConfigurationFormatter>(rendering)
                 .AddSingleton<IConfigurationResolutionBinding>(rendering);
+            if (ordinary)
+                services.AddSingleton<ConfigurationRendererContract, OrdinaryReferenceDefinition>()
+                    .AddSingleton<IConfigurationRenderer, OrdinaryReferenceRenderer>();
             services.RemoveAll<IRuntimeAuthenticator>();
             services.AddSingleton<IRuntimeAuthenticator, ExactRuntimeIdentity>();
             // Real catalog origin verification, with the same closed test-only identity I/O backend.
@@ -44,7 +47,7 @@ public sealed partial class SharedReferenceDeliveryTests
         catch { await host.DisposeAsync(); throw; }
     }
     private static async Task RpcDelivery(WebApplication host, Scenario scenario, ReadyApplication baseline,
-        RuntimePublicationRequest[] requests, bool allowed)
+        RuntimePublicationRequest[] requests, bool allowed, bool ordinary = false)
     {
         using var channel = GrpcChannel.ForAddress(host.Urls.Single());
         var client = new ConfigurationDelivery.ConfigurationDeliveryClient(channel);
@@ -81,6 +84,9 @@ public sealed partial class SharedReferenceDeliveryTests
                 Assert.Equal(1, scenario.Boundary.MaterialReads); Assert.Equal(2, scenario.Boundary.PayloadQueries);
                 using var runtimeJson = JsonDocument.Parse(live.Json.Memory);
                 Assert.Equal("shared-application-test-material", runtimeJson.RootElement.GetProperty("Access"u8).GetProperty("Password"u8).GetString());
+                if (ordinary)
+                    Assert.Equal(component == "api" ? 0 : 3,
+                        runtimeJson.RootElement.GetProperty("Connection"u8).GetProperty("Consumer"u8).GetInt32());
                 scenario.Boundary.ResetMaterial();
                 var wrong = requests.Single(x => x.Binding != request.Binding);
                 Assert.Equal(StatusCode.PermissionDenied, (await Assert.ThrowsAsync<RpcException>(async () =>

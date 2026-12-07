@@ -20,7 +20,7 @@ public sealed partial class SharedReferenceDeliveryTests
         var scenario = await Database();
         var baselineDocuments = await Materialize(scenario);
         var baseline = baselineDocuments.Commit;
-        await using var services = Services(scenario.Connection, scenario.Boundary);
+        await using var services = Services(scenario.Connection, scenario.Boundary, ordinary: true);
         var secret = new SecretRef(SecretId.New(), SecretVersionId.New());
         await services.GetRequiredService<ISecretStore>().CreateAsync(new(new SecretOwner.Environment(scenario.Environment),
             SecretPurpose.ProviderAdministrator), secret, "test-runtime-administration"u8.ToArray(), default);
@@ -41,13 +41,37 @@ public sealed partial class SharedReferenceDeliveryTests
         await new PostgreSqlPlacementRevisionStore(contexts, codec).CompareAndCreateAsync(reference, placement, new("operator", DateTimeOffset.UtcNow), default);
         await new PostgreSqlPlacementSelectionStore(contexts, codec).ApplyAsync(PlacementSelectionTarget.Create("environment", "", "", ""), reference,
             new PlacementSelectionPrecondition.ExpectedAbsence(), new("operator", DateTimeOffset.UtcNow, null), default);
+        var profile = JsonNode.Parse(ReferenceProfileText)!;
+        profile["metadata"]!["revision"] = 2;
+        profile["spec"]!["bindingRules"]!["ordinary"] = JsonNode.Parse("""
+            {"slot":"ordinary","rendererRef":"sample.shared-settings/v1","documentProjections":[{"documentRef":"settings","path":"/Connection"}]}
+            """u8);
+        var importedProfile = Assert.IsType<ImportConfigurationProfileResult.Succeeded>(await new ImportConfigurationProfile(
+            services.GetRequiredService<IConfigurationProfileImportStore>(), TimeProvider.System).ExecuteAsync(
+                Encoding.UTF8.GetBytes(profile.ToJsonString()), "profile-author"));
+        var environment = (await services.GetRequiredService<IEnvironmentCatalog>().GetAsync(EnvironmentId.Create("pilot"), default))!;
+        var assignments = services.GetRequiredService<IProfileAssignmentStore>();
+        var target = new ProfileAssignmentTarget.Environment();
+        var prior = (await assignments.FindAsync(environment, target, default))!;
+        Assert.Equal(AssignmentOutcome.Updated, (await assignments.ApplyAsync(environment,
+            new(target, [new ProfileDecision.Use(importedProfile.Revision.Reference)]),
+            new AssignmentPrecondition.ExpectedConcurrencyToken(prior.Token), new("operator", DateTimeOffset.UtcNow, null), default)).Outcome);
         var declaration = Declaration("reference-consumer");
         declaration["applicationVersion"] = "2";
         foreach (var component in declaration["manifest"]!["spec"]!["components"]!.AsObject())
+        {
             component.Value!["workloads"] = JsonNode.Parse("""
                 {"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/app:v1"},"configuration":{"documents":["settings"]}}}}
                 """u8);
-        var catalog = new ManifestContractCatalog([new(Type, "{\"type\":\"object\",\"additionalProperties\":false}", OptionsSchema)], [KubernetesContract.Definition], [], [new(RendererId)]);
+            var original = component.Value!["bindings"]!["service"]!;
+            component.Value["bindings"]!["ordinary"] = new JsonObject
+            {
+                ["target"] = original["target"]!.DeepClone(),
+                ["options"] = original["options"]!.DeepClone(),
+                ["configurationSlot"] = "ordinary"
+            };
+        }
+        var catalog = new ManifestContractCatalog([new(Type, "{\"type\":\"object\",\"additionalProperties\":false}", OptionsSchema)], [KubernetesContract.Definition], [], [new(RendererId), new(OrdinaryReferenceRendererId)]);
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), catalog, TimeProvider.System).ExecuteAsync(Encoding.UTF8.GetBytes(declaration.ToJsonString()), "manifest-author"));
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
@@ -105,8 +129,8 @@ public sealed partial class SharedReferenceDeliveryTests
             Assert.Equal(1, scenario.Boundary.MaterialReads);
             Assert.Equal(2, scenario.Boundary.PayloadQueries);
         }
-        await using var host = await DeliveryHost(scenario, actions);
-        await RpcDelivery(host, scenario, baselineDocuments, requests, allowed: true);
+        await using var host = await DeliveryHost(scenario, actions, ordinary: true);
+        await RpcDelivery(host, scenario, baselineDocuments, requests, allowed: true, ordinary: true);
         await using (var maintenance = await contexts.CreateDbContextAsync())
         {
             var owner = Guid.Parse(imported.ManifestRevisionRef.ApplicationRecordId.ToString());
