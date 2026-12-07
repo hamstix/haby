@@ -27,23 +27,26 @@ internal static class StagedAcquisitionCases
         {
             if (allowObservedWait && exit != 0 && error.GetStringBuilder().Length == 0 &&
                 arguments is ["deployment", "generation", "wait", ..] &&
-                ReadCliOutcome(output.GetStringBuilder(), "deployment generation wait", requireUnapplied: true) == "observed")
+                ReadCliOutcome(output.GetStringBuilder(), "deployment generation wait", requireUnapplied: true).Outcome == "observed")
                 return JsonDocument.Parse(output.ToString());
             var submit = arguments is ["deployment", "generation", "submit", ..];
             throw new CliRefusedException(submit && exit != 0 && error.GetStringBuilder().Length == 0
                 ? ClassifySubmitRefusal(output.GetStringBuilder())
-                : "CliRefused");
+                : ("CliRefused", "Unavailable"));
         }
         return JsonDocument.Parse(output.ToString());
     }
 
-    private sealed class CliRefusedException(string category) : Exception("Staged operator CLI refused; output withheld.")
+    private sealed class CliRefusedException((string Category, string Stage) refusal) : Exception("Staged operator CLI refused; output withheld.")
     {
-        internal string Category { get; } = category;
+        internal string Category => refusal.Category;
+        internal string Stage => refusal.Stage;
     }
 
-    internal static string ClassifySubmitRefusal(System.Text.StringBuilder output) =>
-        ReadCliOutcome(output, "deployment generation submit") switch
+    internal static (string Category, string Stage) ClassifySubmitRefusal(System.Text.StringBuilder output)
+    {
+        var (outcome, stage) = ReadCliOutcome(output, "deployment generation submit");
+        var category = outcome switch
         {
             "cancelled" => "SubmitCanceled",
             "unavailable" => "SubmitUnavailable",
@@ -51,23 +54,29 @@ internal static class StagedAcquisitionCases
             "unsupportedShape" => "SubmitUnsupported",
             _ => "CliRefused"
         };
+        return (category, category == "CliRefused" ? "Unavailable" : stage);
+    }
 
-    private static string? ReadCliOutcome(System.Text.StringBuilder output, string command, bool requireUnapplied = false)
+    private static (string? Outcome, string Stage) ReadCliOutcome(System.Text.StringBuilder output, string command, bool requireUnapplied = false)
     {
-        if (output.Length is 0 or > 1024 * 1024) return null;
+        if (output.Length is 0 or > 1024 * 1024) return (null, "Unavailable");
         try
         {
             using var document = JsonDocument.Parse(output.ToString());
             var root = document.RootElement;
             if (root.GetProperty("formatVersion"u8).GetInt32() != 1 ||
                 root.GetProperty("command"u8).GetString() != command)
-                return null;
-            if (requireUnapplied && root.GetProperty("data"u8).GetProperty("currentApplied"u8).GetBoolean()) return null;
-            return root.GetProperty("outcome"u8).GetString();
+                return (null, "Unavailable");
+            if (requireUnapplied && root.GetProperty("data"u8).GetProperty("currentApplied"u8).GetBoolean())
+                return (null, "Unavailable");
+            var stage = !requireUnapplied && root.TryGetProperty("data"u8, out var data) && data.ValueKind == JsonValueKind.Object &&
+                data.TryGetProperty("stage"u8, out var typed) && typed.ValueKind == JsonValueKind.String ? typed.GetString() : null;
+            return (root.GetProperty("outcome"u8).GetString(),
+                stage is "Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment" ? stage : "Unavailable");
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
         {
-            return null;
+            return (null, "Unavailable");
         }
     }
 
@@ -170,6 +179,8 @@ internal static class StagedAcquisitionCases
                     _ => "Other"
                 };
                 Console.WriteLine($"Q320 staged failure {stagedPhase} {category}");
+                if (stagedPhase == StagedOperatorPhase.OrdinarySubmit && error is CliRefusedException refusedSubmit)
+                    Console.WriteLine("Q320 staged submit-stage " + refusedSubmit.Stage);
             }
             if (baseline is not null && pendingMigrationSuccessor is { } successor)
             {

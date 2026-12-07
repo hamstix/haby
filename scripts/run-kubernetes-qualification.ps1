@@ -59,6 +59,22 @@ function RuntimeCall([string[]]$Arguments,[int]$Seconds=$CommandTimeoutSeconds) 
     }
     return $result.Output
 }
+function Read-SubmitTimingFields([string]$line) {
+    $timingPattern='^(Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7} (NotEntered|Entered|Prepare|Accept|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
+    if($line.Length -gt 256 -or $line -cnotmatch $timingPattern){return}
+    $timingFields=$line -csplit ' '
+    $validTiming=@($timingFields[1..10 + 14..20] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
+        [int]$timingFields[11] -le 65535 -and [int]$timingFields[19] -le [int]$timingFields[17] -and
+        [int]$timingFields[20] -le [int]$timingFields[18] -and
+        [int]$timingFields[24] -le 511 -and [int]$timingFields[25] -le 511 -and
+        [int]$timingFields[26] -le 127 -and [int]$timingFields[27] -le 127 -and
+        ([int]$timingFields[25] -band (-bnot [int]$timingFields[24])) -eq 0 -and
+        ([int]$timingFields[27] -band (-bnot [int]$timingFields[26])) -eq 0 -and
+        [int]$timingFields[28] -le 360000 -and [int]$timingFields[29] -le [int]$timingFields[28] -and
+        (($timingFields[23] -ceq 'Cancelled') -eq ($timingFields[30] -cne 'None'))
+    if($validTiming){return $timingFields}
+}
+
 function Assert-StagedEvidence($staged) {
     if($staged.Output -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($staged.Output) -gt 1048576){
         throw 'Staged configured acquisition evidence unavailable or oversized.'
@@ -76,6 +92,38 @@ function Assert-StagedEvidence($staged) {
             throw 'Invalid staged failure evidence.'
         }
         $record.Add($failures[0])
+    }
+    $stagePrefix='Q320 staged submit-stage '
+    $timingPrefix='Q320 staged submit-timing '
+    $stages=@($stagedLines | Where-Object { $_ -clike 'Q320 staged submit-stage*' })
+    $timings=@($stagedLines | Where-Object { $_ -clike 'Q320 staged submit-timing*' })
+    if($stages.Count -gt 0 -or $timings.Count -gt 0){
+        $stage=$null
+        if($failures.Count -eq 1 -and $stages.Count -eq 1 -and
+            $failures[0] -cmatch '^Q320 staged failure OrdinarySubmit (CliRefused|SubmitCanceled|SubmitUnavailable|SubmitStopped|SubmitUnsupported)$' -and
+            $stages[0] -cmatch '^Q320 staged submit-stage (Inspection|Recovery|Documents|Identity|Publication|Deployment|Unavailable)$'){
+            $stage=$stages[0].Substring($stagePrefix.Length)
+            $record.Add($stages[0])
+        }
+        $fields=if($timings.Count -eq 1 -and $timings[0].StartsWith($timingPrefix,[StringComparison]::Ordinal)){
+            @(Read-SubmitTimingFields $timings[0].Substring($timingPrefix.Length))
+        }
+        $category=if($fields.Count -eq 31){
+            switch -CaseSensitive ($fields[23]){
+                'Cancelled' {'SubmitCanceled'}
+                'Unavailable' {'SubmitUnavailable'}
+                'Stopped' {'SubmitStopped'}
+                'UnsupportedShape' {'SubmitUnsupported'}
+            }
+        }
+        if($stage -and $category -and $fields[22] -ceq $stage -and
+            $failures[0] -ceq "Q320 staged failure OrdinarySubmit $category"){
+            $record.Add($timings[0])
+        }elseif($timings.Count -gt 0 -or !$stage){
+            $record.Add('Q320 staged submit-timing invalid')
+        }else{
+            $record.Add('Q320 staged submit-timing unavailable')
+        }
     }
     foreach($line in $stagedLines){
         if($line -cin $expectedStaged -or $line -cmatch '^Q243 staged budget (Overall|Functional) (Start|Complete|Failed) [0-9]+ [0-9]+ [0-9]+ (None|Overall|Phase|User)$'){
@@ -231,20 +279,10 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $timingPrefix='Q331 migration publication-timing '
         $timings=@($lines | Where-Object { $_.StartsWith($timingPrefix, [StringComparison]::Ordinal) })
         if($timings.Count -gt 0){
-            $timingPattern='^Q331 migration publication-timing (Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7} (NotEntered|Entered|Prepare|Accept|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
-            $validTiming=$timings.Count -eq 1 -and $timings[0] -cmatch $timingPattern
+            $timingFields=if($timings.Count -eq 1){@(Read-SubmitTimingFields $timings[0].Substring($timingPrefix.Length))}
+            $validTiming=$timingFields.Count -eq 31
             $validFailure=$false
             if($validTiming){
-                $timingFields=$timings[0].Substring($timingPrefix.Length) -csplit ' '
-                $validTiming=@($timingFields[1..10 + 14..20] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
-                    [int]$timingFields[11] -le 65535 -and [int]$timingFields[19] -le [int]$timingFields[17] -and
-                    [int]$timingFields[20] -le [int]$timingFields[18] -and
-                    [int]$timingFields[24] -le 511 -and [int]$timingFields[25] -le 511 -and
-                    [int]$timingFields[26] -le 127 -and [int]$timingFields[27] -le 127 -and
-                    ([int]$timingFields[25] -band (-bnot [int]$timingFields[24])) -eq 0 -and
-                    ([int]$timingFields[27] -band (-bnot [int]$timingFields[26])) -eq 0 -and
-                    [int]$timingFields[28] -le 360000 -and [int]$timingFields[29] -le [int]$timingFields[28] -and
-                    (($timingFields[23] -ceq 'Cancelled') -eq ($timingFields[30] -cne 'None'))
                 $wireOutcome=switch -CaseSensitive ($timingFields[23]){
                     'UnsupportedShape' {'unsupportedShape'}
                     'NotFound' {'notFound'}

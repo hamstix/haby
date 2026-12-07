@@ -7,7 +7,7 @@ using Microsoft.Extensions.Logging;
 namespace Haby.TestDiagnostics;
 
 // Linked only into the verification executable and its tests. Never serializes an Exception.
-internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization, PreviousSourceSuccessorSubmit, PreviousSourceSuccessorWait }
+internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization, PreviousSourceSuccessorSubmit, PreviousSourceSuccessorWait, StagedOrdinarySubmit }
 internal sealed record CompositionDiagnosticIdentity(string Source, string SampleSha256, string PersistenceSha256,
     string ApplicationSha256, string TestSource, string TestSha256);
 internal sealed record CompositionExceptionRecord(CompositionDiagnosticIdentity Identity, CompositionDiagnosticStage Stage, string Type, string[] Frames);
@@ -117,9 +117,12 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
 
     private bool PublicationActive()
     {
-        try { return writePublication is not null && stage() == CompositionDiagnosticStage.PreviousSourceSuccessorSubmit; }
+        try { return writePublication is not null && IsPublicationStage(stage()); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
+
+    private static bool IsPublicationStage(CompositionDiagnosticStage stage) =>
+        stage is CompositionDiagnosticStage.PreviousSourceSuccessorSubmit or CompositionDiagnosticStage.StagedOrdinarySubmit;
 
     private void RecordPublication(string line)
     {
@@ -127,7 +130,7 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
         {
             try
             {
-                if (_publicationRecords >= 2 || stage() != CompositionDiagnosticStage.PreviousSourceSuccessorSubmit ||
+                if (_publicationRecords >= 2 || !IsPublicationStage(stage()) ||
                     writePublication is null || !IsPublicationTiming(line)) return;
                 writePublication(line);
                 _publicationRecords++;

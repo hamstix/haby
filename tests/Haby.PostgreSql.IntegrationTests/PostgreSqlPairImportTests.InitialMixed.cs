@@ -106,6 +106,16 @@ public sealed partial class PostgreSqlPairImportTests
                 var cli = cluster?.OperatorCli;
                 Task<JsonDocument> Cli(string[] arguments, bool allowObservedWait = false, CancellationToken callToken = default) => cli!(
                     new Uri($"https://127.0.0.1:{port}"), credential, arguments, allowObservedWait, callToken.CanBeCanceled ? callToken : cluster!.Token);
+                async Task<JsonDocument> ObserveOrdinarySubmit(Func<Task<JsonDocument>> submit)
+                {
+                    try { return await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.StagedOrdinarySubmit, submit); }
+                    catch
+                    {
+                        if (child.ReadPublicationTiming() is { } timing)
+                            Console.WriteLine("Q320 staged submit-timing " + timing);
+                        throw;
+                    }
+                }
                 if (startup == 0)
                 {
                     var checkedPlans = 0;
@@ -831,7 +841,7 @@ public sealed partial class PostgreSqlPairImportTests
                             var originalReceipts = await receipts.Where(x => x.Generation == generation.Generation)
                                 .OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token);
                             Assert.Equal(2, originalReceipts.Length);
-                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.SuccessorTiming!.Value, cluster.Token);
+                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.SuccessorTiming!.Value, ObserveOrdinarySubmit, cluster.Token);
                             cluster.StagedPhase?.Invoke(StagedOperatorPhase.OrdinaryDelivery);
                             await cluster.VerifyDelivery(channel, successor, pair.Password, cluster.Token);
                             Assert.Equal(originalReceipts, await receipts.OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token));
@@ -884,7 +894,7 @@ public sealed partial class PostgreSqlPairImportTests
     }
     private static async Task<GenerationRequest> RunStagedOrdinaryUpdateAsync(ManifestOperator.ManifestOperatorClient client,
         Func<string[], bool, CancellationToken, Task<JsonDocument>> invoke, JsonNode envelope, GenerationRequest original, Action<StagedOperatorPhase>? notePhase,
-        (TimeProvider Clock, Func<TimeSpan> Remaining) timing, CancellationToken token)
+        (TimeProvider Clock, Func<TimeSpan> Remaining) timing, Func<Func<Task<JsonDocument>>, Task<JsonDocument>> observeSubmit, CancellationToken token)
     {
         Task<JsonDocument> Cli(string[] args) => invoke(args, false, token);
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryImport);
@@ -917,7 +927,7 @@ public sealed partial class PostgreSqlPairImportTests
         Assert.True(ready.GetProperty("requiresSeparateWorkloadAdvance"u8).GetBoolean());
         Assert.Equal(original.Generation, ready.GetProperty("appliedGeneration"u8).GetInt64());
         notePhase?.Invoke(StagedOperatorPhase.OrdinarySubmit);
-        using var submitted = await Cli(["deployment", "generation", "submit", generation.DeploymentId, number]);
+        using var submitted = await observeSubmit(() => Cli(["deployment", "generation", "submit", generation.DeploymentId, number]));
         var submission = StagedCliData(submitted, "deployment generation submit", "submitted").GetProperty("progress"u8);
         Assert.Equal(generation.DeploymentId, submission.GetProperty("deploymentId"u8).GetString());
         Assert.Equal(generation.Generation, submission.GetProperty("generation"u8).GetInt64());

@@ -71,8 +71,16 @@ internal static class ConfiguredOperatorClientControls
             ("""{"formatVersion":1,"command":"deployment generation submit","outcome":"private"}""", "CliRefused"),
             ("{invalid", "CliRefused")
         })
-            if (StagedAcquisitionCases.ClassifySubmitRefusal(new(json)) != category)
+            if (StagedAcquisitionCases.ClassifySubmitRefusal(new(json)).Category != category)
                 throw new InvalidOperationException("Staged Submit failure classification differs.");
+        var typedSubmit = StagedAcquisitionCases.ClassifySubmitRefusal(new("""
+            {"formatVersion":1,"command":"deployment generation submit","outcome":"cancelled","data":{"stage":"Publication","reason":"private"}}
+            """));
+        var absentSubmit = StagedAcquisitionCases.ClassifySubmitRefusal(new("""
+            {"formatVersion":1,"command":"deployment generation submit","outcome":"cancelled","data":{"stage":"private"}}
+            """));
+        if (typedSubmit != ("SubmitCanceled", "Publication") || absentSubmit != ("SubmitCanceled", "Unavailable"))
+            throw new InvalidOperationException("Staged Submit stage classification differs.");
         Console.WriteLine("PASS configured-operator-client-controls exact-loopback-same-port; explicit-RPC-credential; explicit-CLI-config-credential; no-network");
     }
 }

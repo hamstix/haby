@@ -42,6 +42,19 @@ public sealed partial class HostFailureDiagnosticsTests
         Assert.Empty(observed);
         for (var index = 0; index < 3; index++) Log(valid, eventId);
         Assert.Equal(new[] { valid, valid }, observed); // Two is visibly ambiguous to the reader.
+
+        var staged = new List<string>();
+        stage = CompositionDiagnosticStage.StagedOrdinarySubmit;
+        using var stagedProvider = new CompositionExceptionDiagnostics(identity, () => stage,
+            _ => throw new InvalidOperationException(secret), staged.Add);
+        var stagedLogger = stagedProvider.CreateLogger(CompositionExceptionDiagnostics.PublicationCategory);
+        Assert.True(stagedLogger.IsEnabled(LogLevel.Debug));
+        var both = valid.Replace("LinkedOnly", "CallerAndLinked", StringComparison.Ordinal);
+        stagedLogger.Log(LogLevel.Debug, eventId, valid, null, static (value, _) => value);
+        stagedLogger.Log(LogLevel.Debug, eventId, both, null, static (value, _) => value);
+        Assert.Equal(new[] { valid, both }, staged);
+        stage = CompositionDiagnosticStage.Inactive;
+        Assert.False(stagedLogger.IsEnabled(LogLevel.Debug));
     }
 
     private static void CheckWaitReceipt(CompositionDiagnosticIdentity identity, string secret)
