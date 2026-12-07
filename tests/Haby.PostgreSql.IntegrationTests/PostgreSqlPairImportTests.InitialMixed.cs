@@ -45,7 +45,7 @@ public sealed partial class PostgreSqlPairImportTests
         internal string? PreviousImage { get; init; }
         internal Func<CancellationToken, Task>? VerifyPrevious { get; init; }
         internal Action<bool>? PendingMigrationReadiness { get; init; }
-        internal Func<Uri, string, string[], CancellationToken, Task<JsonDocument>>? OperatorCli { get; init; }
+        internal Func<Uri, string, string[], bool, CancellationToken, Task<JsonDocument>>? OperatorCli { get; init; }
         internal string? OrdinaryUpdateImage { get; init; }
         internal Action<StagedOperatorPhase>? StagedPhase { get; init; }
         internal (TimeProvider Clock, Func<TimeSpan> Remaining)? SuccessorTiming { get; init; }
@@ -104,8 +104,8 @@ public sealed partial class PostgreSqlPairImportTests
                     RuntimeBootstrapChannel.Create(new($"https://{cluster.DeliveryHost}:{port}/", new("custom-ca", cluster.DeliveryCa), new()));
                 var client = OperatorTestCredentials.Client(channel, credential);
                 var cli = cluster?.OperatorCli;
-                Task<JsonDocument> Cli(string[] arguments) => cli!(
-                    new Uri($"https://127.0.0.1:{port}"), credential, arguments, cluster!.Token);
+                Task<JsonDocument> Cli(string[] arguments, bool allowObservedWait = false, CancellationToken callToken = default) => cli!(
+                    new Uri($"https://127.0.0.1:{port}"), credential, arguments, allowObservedWait, callToken.CanBeCanceled ? callToken : cluster!.Token);
                 if (startup == 0)
                 {
                     var checkedPlans = 0;
@@ -831,7 +831,7 @@ public sealed partial class PostgreSqlPairImportTests
                             var originalReceipts = await receipts.Where(x => x.Generation == generation.Generation)
                                 .OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token);
                             Assert.Equal(2, originalReceipts.Length);
-                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.Token);
+                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.SuccessorTiming!.Value, cluster.Token);
                             cluster.StagedPhase?.Invoke(StagedOperatorPhase.OrdinaryDelivery);
                             await cluster.VerifyDelivery(channel, successor, pair.Password, cluster.Token);
                             Assert.Equal(originalReceipts, await receipts.OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token));
@@ -883,55 +883,56 @@ public sealed partial class PostgreSqlPairImportTests
         finally { Directory.Delete(root, true); }
     }
     private static async Task<GenerationRequest> RunStagedOrdinaryUpdateAsync(ManifestOperator.ManifestOperatorClient client,
-        Func<string[], Task<JsonDocument>> cli, JsonNode envelope, GenerationRequest original, Action<StagedOperatorPhase>? notePhase, CancellationToken token)
+        Func<string[], bool, CancellationToken, Task<JsonDocument>> invoke, JsonNode envelope, GenerationRequest original, Action<StagedOperatorPhase>? notePhase,
+        (TimeProvider Clock, Func<TimeSpan> Remaining) timing, CancellationToken token)
     {
+        Task<JsonDocument> Cli(string[] args) => invoke(args, false, token);
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryImport);
         var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) }, cancellationToken: token);
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
         var revision = imported.Created.Revision.Reference;
         static string Number(long value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture);
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryChangeSet);
-        using var change = await cli(["changeset", "create", revision.ApplicationRecordId, Number(revision.RevisionNumber),
+        using var change = await Cli(["changeset", "create", revision.ApplicationRecordId, Number(revision.RevisionNumber),
             "--expected-generation", Number(original.Generation)]);
         var changeId = StagedCliData(change, "changeset create", "created")
             .GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()!;
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryPlan);
-        using var planned = await cli(["plan", "create", changeId]);
+        using var planned = await Cli(["plan", "create", changeId]);
         var plan = StagedCliData(planned, "plan create", "planned").GetProperty("plan"u8);
         var planId = plan.GetProperty("planId"u8).GetString()!;
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryCheck);
-        using var checkedPlan = await cli(["plan", "check", planId]);
+        using var checkedPlan = await Cli(["plan", "check", planId]);
         Assert.Equal(planId, StagedCliData(checkedPlan, "plan check", "current").GetProperty("plan"u8).GetProperty("planId"u8).GetString());
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryCommit);
-        using var committed = await cli(["changeset", "commit", changeId, "--plan", planId]);
+        using var committed = await Cli(["changeset", "commit", changeId, "--plan", planId]);
         var commit = StagedCliData(committed, "changeset commit", "committed").GetProperty("commit"u8);
         Assert.Equal(original.DeploymentId, commit.GetProperty("deploymentId"u8).GetString());
         Assert.Equal(original.Generation + 1, commit.GetProperty("generation"u8).GetInt64());
         var generation = new GenerationRequest { DeploymentId = original.DeploymentId, Generation = original.Generation + 1 };
         var number = Number(generation.Generation);
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryExecute);
-        using var executed = await cli(["deployment", "generation", "execute", generation.DeploymentId, number]);
+        using var executed = await Cli(["deployment", "generation", "execute", generation.DeploymentId, number]);
         var ready = StagedCliData(executed, "deployment generation execute", "resourcesReady").GetProperty("progress"u8);
         Assert.True(ready.GetProperty("requiresSeparateWorkloadAdvance"u8).GetBoolean());
         Assert.Equal(original.Generation, ready.GetProperty("appliedGeneration"u8).GetInt64());
         notePhase?.Invoke(StagedOperatorPhase.OrdinarySubmit);
-        using var submitted = await cli(["deployment", "generation", "submit", generation.DeploymentId, number]);
+        using var submitted = await Cli(["deployment", "generation", "submit", generation.DeploymentId, number]);
         var submission = StagedCliData(submitted, "deployment generation submit", "submitted").GetProperty("progress"u8);
         Assert.Equal(generation.DeploymentId, submission.GetProperty("deploymentId"u8).GetString());
         Assert.Equal(generation.Generation, submission.GetProperty("generation"u8).GetInt64());
         Assert.Equal(ready.GetProperty("resourcesReady"u8).GetProperty("checkpointId"u8).GetString(),
             submission.GetProperty("resourcesReadyId"u8).GetString());
-        var submittedId = submission.GetProperty("submittedId"u8).GetString();
-        Assert.False(string.IsNullOrEmpty(submittedId));
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryWait);
-        using var waited = await cli(["deployment", "generation", "wait", generation.DeploymentId, number,
-            "--request-id", Guid.NewGuid().ToString("D")]);
-        var applied = StagedCliData(waited, "deployment generation wait", "observed");
-        Assert.Equal(submittedId, applied.GetProperty("submittedId"u8).GetString());
-        Assert.True(applied.GetProperty("currentReady"u8).GetBoolean());
-        Assert.True(applied.GetProperty("retirementCompleted"u8).GetBoolean());
-        Assert.True(applied.GetProperty("currentApplied"u8).GetBoolean());
-        Assert.Equal(generation.Generation, applied.GetProperty("appliedGeneration"u8).GetInt64());
+        var submittedProof = ReadStagedSubmission(submission);
+        var applied = await WaitForSubmittedSuccessorAsync(generation, submittedProof, timing, async (request, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            using var waited = await invoke(["deployment", "generation", "wait", generation.DeploymentId, number,
+                "--request-id", request.RequestId, "--request-ms", Number(request.Settings.RequestMilliseconds)], true, ct);
+            return ReadStagedWait(StagedCliData(waited, "deployment generation wait", "observed"));
+        }, ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token, stagedOrdinary: true);
+        Assert.True(HasExactMigrationCompletion(applied, submittedProof.SubmittedId, generation.Generation));
         return generation;
     }
 
@@ -950,7 +951,7 @@ public sealed partial class PostgreSqlPairImportTests
 
     private const int PreviousSourceSuccessorWaitMilliseconds = 42000;
     // Leave the existing 35s delivery allowance plus 5s for terminal verification and shutdown.
-    private const int PreviousSourceAfterWaitReserveMilliseconds = 40000;
+    private const int AfterSuccessorWaitReserveMilliseconds = 40000;
 
     internal static MigrationWaitAdmissionFailure? MigrationSuccessorWaitAdmissionFailure(Func<TimeSpan>? remaining, CancellationToken token)
     {
@@ -958,7 +959,7 @@ public sealed partial class PostgreSqlPairImportTests
         if (remaining is null) return MigrationWaitAdmissionFailure.MissingClock;
         var available = remaining();
         if (token.IsCancellationRequested) return MigrationWaitAdmissionFailure.CallerCancelled;
-        return available < TimeSpan.FromMilliseconds(PreviousSourceSuccessorWaitMilliseconds + PreviousSourceAfterWaitReserveMilliseconds)
+        return available < TimeSpan.FromMilliseconds(PreviousSourceSuccessorWaitMilliseconds + AfterSuccessorWaitReserveMilliseconds)
             ? MigrationWaitAdmissionFailure.InsufficientTime : null;
     }
 

@@ -1,0 +1,63 @@
+using System.Text.Json;
+using Haby.Operator.Contracts;
+
+namespace Haby.PostgreSql.IntegrationTests;
+
+public sealed partial class PostgreSqlPairImportTests
+{
+    internal static WorkloadSubmissionProgress ReadStagedSubmission(JsonElement json)
+    {
+        var proof = new WorkloadSubmissionProgress
+        {
+            DeploymentId = RequiredString(json, "deploymentId"u8),
+            Generation = json.GetProperty("generation"u8).GetInt64(),
+            DesiredGeneration = json.GetProperty("desiredGeneration"u8).GetInt64(),
+            AppliedGeneration = json.GetProperty("appliedGeneration"u8).GetInt64(),
+            ResourcesReadyId = RequiredString(json, "resourcesReadyId"u8),
+            SubmittedId = RequiredString(json, "submittedId"u8),
+            Submission = RequiredString(json, "submission"u8),
+            Completed = json.GetProperty("completed"u8).GetInt32(),
+            Total = json.GetProperty("total"u8).GetInt32()
+        };
+        var members = json.GetProperty("members"u8);
+        if (members.GetArrayLength() != 1) throw new InvalidDataException("Staged Submit did not return one exact member.");
+        var member = members[0];
+        proof.Members.Add(new WorkloadSubmissionMember
+        {
+            Component = RequiredString(member, "component"u8), Workload = RequiredString(member, "workload"u8),
+            Documents = RequiredString(member, "documents"u8), Identity = RequiredString(member, "identity"u8),
+            Publication = RequiredString(member, "publication"u8), Submission = RequiredString(member, "submission"u8),
+            RuntimeAuthority = RequiredString(member, "runtimeAuthority"u8), OperationId = RequiredString(member, "operationId"u8)
+        });
+        return proof;
+    }
+
+    internal static GenerationReadinessReply ReadStagedWait(JsonElement json)
+    {
+        var reply = new GenerationReadinessReply
+        {
+            Outcome = "observed", RequestId = RequiredString(json, "requestId"u8),
+            CurrentReady = json.GetProperty("currentReady"u8).GetBoolean(), CurrentApplied = json.GetProperty("currentApplied"u8).GetBoolean(),
+            Replayed = json.GetProperty("replayed"u8).GetBoolean(), RetirementCompleted = json.GetProperty("retirementCompleted"u8).GetBoolean(),
+            CompletionReason = RequiredString(json, "completionReason"u8), Total = json.GetProperty("total"u8).GetInt32()
+        };
+        if (json.TryGetProperty("stop"u8, out var stop)) reply.Stop = stop.GetString()!;
+        if (json.TryGetProperty("submittedId"u8, out var submitted)) reply.SubmittedId = submitted.GetString()!;
+        if (json.TryGetProperty("appliedGeneration"u8, out var applied)) reply.AppliedGeneration = applied.GetInt64();
+        var members = json.GetProperty("members"u8);
+        if (members.GetArrayLength() != 1) throw new InvalidDataException("Staged Wait did not return one exact member.");
+        var member = members[0];
+        var proof = new GenerationReadinessMember
+        {
+            Subject = RequiredString(member, "subject"u8), Budget = RequiredString(member, "budget"u8),
+            Outcome = RequiredString(member, "outcome"u8), Code = RequiredString(member, "code"u8)
+        };
+        if (member.TryGetProperty("attemptId"u8, out var attempt)) proof.AttemptId = attempt.GetString()!;
+        if (member.TryGetProperty("deadlineUtc"u8, out var deadline)) proof.DeadlineUtc = deadline.GetString()!;
+        reply.Members.Add(proof);
+        return reply;
+    }
+
+    private static string RequiredString(JsonElement json, ReadOnlySpan<byte> name) =>
+        json.GetProperty(name).GetString() ?? throw new InvalidDataException("Staged operator reply lacks required evidence.");
+}

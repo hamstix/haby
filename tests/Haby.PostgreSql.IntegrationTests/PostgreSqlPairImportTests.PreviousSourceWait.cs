@@ -20,7 +20,7 @@ public sealed partial class PostgreSqlPairImportTests
         GenerationReadinessReply? lastReply = null;
         try
         {
-            return await WaitForPreviousSourceSuccessorAsync(generation, submitted, timing,
+            return await WaitForSubmittedSuccessorAsync(generation, submitted, timing,
                 async (request, ct) =>
                 {
                     lastReply = null;
@@ -39,37 +39,43 @@ public sealed partial class PostgreSqlPairImportTests
         }
     }
 
-    internal static async Task<GenerationReadinessReply> WaitForPreviousSourceSuccessorAsync(
+    internal static async Task<GenerationReadinessReply> WaitForSubmittedSuccessorAsync(
         GenerationRequest generation, WorkloadSubmissionProgress submitted,
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
         Func<GenerationWaitRequest, CancellationToken, Task<GenerationReadinessReply>> wait,
-        Func<CancellationToken, Task<CommitReply>> inspect, CancellationToken token)
+        Func<CancellationToken, Task<CommitReply>> inspect, CancellationToken token, bool stagedOrdinary = false)
     {
         if (!IsExactSuccessorSubmission(submitted, generation))
             throw new InvalidOperationException("Successor Wait lacks exact submitted proof.");
 
+        // The staged contour retains its existing default 30s request and only repeats when one full request fits.
+        var maximumWait = stagedOrdinary ? 30000 : PreviousSourceSuccessorWaitMilliseconds;
+        var minimumRepeat = stagedOrdinary ? maximumWait : PreviousSourceMinimumRepeatWaitMilliseconds;
         GenerationReadinessReply? previous = null;
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            var id = Guid.NewGuid().ToString("N");
-            var requestMilliseconds = PreviousSourceSuccessorWaitMilliseconds;
+            var id = Guid.NewGuid().ToString(stagedOrdinary ? "D" : "N");
+            var requestMilliseconds = maximumWait;
+            var duringRepeat = TimeSpan.Zero;
             if (previous is not null)
             {
-                var available = (timing.Remaining() - TimeSpan.FromMilliseconds(PreviousSourceAfterWaitReserveMilliseconds))
-                    .Ticks / TimeSpan.TicksPerMillisecond;
-                if (available < PreviousSourceMinimumRepeatWaitMilliseconds) return previous;
+                duringRepeat = timing.Remaining() - TimeSpan.FromMilliseconds(AfterSuccessorWaitReserveMilliseconds);
+                var available = duringRepeat.Ticks / TimeSpan.TicksPerMillisecond;
+                if (available < minimumRepeat) return previous;
                 requestMilliseconds = (int)Math.Min(requestMilliseconds, available);
                 token.ThrowIfCancellationRequested();
             }
+            using var repeatCap = stagedOrdinary && previous is not null ? new CancellationTokenSource(duringRepeat, timing.Clock) : null;
+            using var repeat = repeatCap is null ? null : CancellationTokenSource.CreateLinkedTokenSource(token, repeatCap.Token);
             var reply = await wait(new()
             {
                 DeploymentId = generation.DeploymentId,
                 Generation = generation.Generation,
                 RequestId = id,
                 Settings = new() { RequestMilliseconds = requestMilliseconds }
-            }, token);
-            token.ThrowIfCancellationRequested();
+            }, repeat?.Token ?? token);
+            (repeat?.Token ?? token).ThrowIfCancellationRequested();
             if (reply.RequestId != id || reply.Replayed)
                 throw new InvalidOperationException("Successor Wait did not answer the current request.");
 
@@ -84,12 +90,13 @@ public sealed partial class PostgreSqlPairImportTests
                 return reply;
             }
 
-            if (!CanContinueSuccessorWait(reply, boundMember, submitted, generation))
+            if (stagedOrdinary && reply.Outcome != "observed" ||
+                !CanContinueSuccessorWait(reply, boundMember, submitted, generation))
                 return reply;
 
             // Both the cadence and checkpoint read must leave time for a useful repeat and the delivery reserve.
             var probeBudget = timing.Remaining() - TimeSpan.FromMilliseconds(
-                PreviousSourceMinimumRepeatWaitMilliseconds + PreviousSourceAfterWaitReserveMilliseconds);
+                minimumRepeat + AfterSuccessorWaitReserveMilliseconds);
             var cadence = TimeSpan.FromSeconds(1);
             if (probeBudget <= cadence) return reply;
             using var reserve = new CancellationTokenSource(probeBudget, timing.Clock);
@@ -114,7 +121,8 @@ public sealed partial class PostgreSqlPairImportTests
 
             token.ThrowIfCancellationRequested();
             if (reserve.IsCancellationRequested) return reply;
-            if (!MatchesSuccessorWaitCheckpoint(saved, generation, submitted))
+            if (!(stagedOrdinary ? MatchesStagedWaitCheckpoint(saved, generation, submitted)
+                : MatchesSuccessorWaitCheckpoint(saved, generation, submitted)))
                 throw new InvalidOperationException("Successor Wait checkpoint is no longer current.");
             previous = reply;
         }
@@ -148,6 +156,18 @@ public sealed partial class PostgreSqlPairImportTests
             Publication: "published", Submission: "confirmed", RuntimeAuthority: "available", HasOperationId: true
         } member] &&
         member.OperationId.Length != 0;
+
+    private static bool MatchesStagedWaitCheckpoint(CommitReply saved, GenerationRequest generation, WorkloadSubmissionProgress expected) =>
+        saved is { Status: CommitStatus.Found, DesiredGeneration: { } desired,
+            WorkloadStage: { Submission: "submitted", HasAppliedGeneration: true } stage, WorkloadSubmission: { } proof } &&
+        desired.DeploymentId == generation.DeploymentId && desired.Generation == generation.Generation &&
+        proof.DeploymentId == generation.DeploymentId && proof.Generation == generation.Generation &&
+        proof.DesiredGeneration == generation.Generation && proof.HasAppliedGeneration &&
+        proof.AppliedGeneration == stage.AppliedGeneration &&
+        (proof.AppliedGeneration == generation.Generation - 1 || proof.AppliedGeneration == generation.Generation) &&
+        proof.Submission == "submitted" && proof.SubmittedId == expected.SubmittedId &&
+        proof.ResourcesReadyId == expected.ResourcesReadyId && proof.Completed == 1 && proof.Total == 1 &&
+        proof.Members.Equals(expected.Members);
 
     private static bool MatchesSuccessorWaitCheckpoint(CommitReply saved, GenerationRequest generation,
         WorkloadSubmissionProgress submitted) =>

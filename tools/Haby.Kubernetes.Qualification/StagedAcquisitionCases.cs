@@ -14,7 +14,7 @@ using Npgsql;
 
 internal static class StagedAcquisitionCases
 {
-    private static async Task<JsonDocument> RunOperatorCli(Uri endpoint, string credential, string[] arguments, CancellationToken token)
+    private static async Task<JsonDocument> RunOperatorCli(Uri endpoint, string credential, string[] arguments, bool allowObservedWait, CancellationToken token)
     {
         if (endpoint.Scheme != "https" || !endpoint.IsLoopback) throw new InvalidOperationException("Staged CLI endpoint differs.");
         using var output = new StringWriter();
@@ -25,6 +25,10 @@ internal static class StagedAcquisitionCases
         var exit = await runtime.RunAsync([.. arguments, "-o", "json"], token);
         if (exit != 0 || error.GetStringBuilder().Length != 0)
         {
+            if (allowObservedWait && exit != 0 && error.GetStringBuilder().Length == 0 &&
+                arguments is ["deployment", "generation", "wait", ..] &&
+                ReadCliOutcome(output.GetStringBuilder(), "deployment generation wait", requireUnapplied: true) == "observed")
+                return JsonDocument.Parse(output.ToString());
             var submit = arguments is ["deployment", "generation", "submit", ..];
             throw new CliRefusedException(submit && exit != 0 && error.GetStringBuilder().Length == 0
                 ? ClassifySubmitRefusal(output.GetStringBuilder())
@@ -38,28 +42,32 @@ internal static class StagedAcquisitionCases
         internal string Category { get; } = category;
     }
 
-    internal static string ClassifySubmitRefusal(System.Text.StringBuilder output)
+    internal static string ClassifySubmitRefusal(System.Text.StringBuilder output) =>
+        ReadCliOutcome(output, "deployment generation submit") switch
+        {
+            "cancelled" => "SubmitCanceled",
+            "unavailable" => "SubmitUnavailable",
+            "stopped" => "SubmitStopped",
+            "unsupportedShape" => "SubmitUnsupported",
+            _ => "CliRefused"
+        };
+
+    private static string? ReadCliOutcome(System.Text.StringBuilder output, string command, bool requireUnapplied = false)
     {
-        if (output.Length is 0 or > 1024 * 1024) return "CliRefused";
+        if (output.Length is 0 or > 1024 * 1024) return null;
         try
         {
             using var document = JsonDocument.Parse(output.ToString());
             var root = document.RootElement;
             if (root.GetProperty("formatVersion"u8).GetInt32() != 1 ||
-                root.GetProperty("command"u8).GetString() != "deployment generation submit")
-                return "CliRefused";
-            return root.GetProperty("outcome"u8).GetString() switch
-            {
-                "cancelled" => "SubmitCanceled",
-                "unavailable" => "SubmitUnavailable",
-                "stopped" => "SubmitStopped",
-                "unsupportedShape" => "SubmitUnsupported",
-                _ => "CliRefused"
-            };
+                root.GetProperty("command"u8).GetString() != command)
+                return null;
+            if (requireUnapplied && root.GetProperty("data"u8).GetProperty("currentApplied"u8).GetBoolean()) return null;
+            return root.GetProperty("outcome"u8).GetString();
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
         {
-            return "CliRefused";
+            return null;
         }
     }
 
