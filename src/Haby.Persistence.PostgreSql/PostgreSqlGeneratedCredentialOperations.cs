@@ -52,6 +52,8 @@ public sealed class PostgreSqlGeneratedCredentialOperations(IDbContextFactory<Ma
             if (await context.DurableOperations.AnyAsync(r => r.DeploymentId == deployment && r.Generation == producer.Generation.Value &&
                 r.OperationId == producer.OperationId.Value && r.State == nameof(DurableOperationState.Succeeded), cancellationToken))
                 return await PostgreSqlGeneratedCredentialReader.ConfirmPublicationAsync(context, producer, attempt, output, cancellationToken);
+            if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(context, deployment,
+                producer.Generation.Value, cancellationToken)) return false;
             var locked = await DurableAggregateCompletion.InspectPublicationAsync(context, pending, contracts ?? [], codecs ?? [], cancellationToken);
             if (locked is null || !DurableAggregateCompletion.SamePublication(metadata, locked) ||
                 !await DurableAggregateCompletion.CheckCredentialMetadataAsync(context, locked, cancellationToken)) return false;

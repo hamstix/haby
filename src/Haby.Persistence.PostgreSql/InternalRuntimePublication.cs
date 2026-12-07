@@ -33,20 +33,23 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
             row.ChangedBy, row.ChangedAt, row.LastRequest);
     }
 
-    internal async Task<RuntimePublicationRequest[]> PreparationRequestsAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token)
+    internal async Task<RuntimePublicationRequest[]> PreparationRequestsAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
     {
-        try { return await PreparationRequestsCoreAsync(accepted, actor, token); }
+        try { return await PreparationRequestsCoreAsync(accepted, actor, token, timing); }
         catch (Exception error) when (error is Npgsql.NpgsqlException or DbUpdateException)
         { throw new IOException("Runtime publication storage unavailable."); }
     }
 
-    private async Task<RuntimePublicationRequest[]> PreparationRequestsCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token)
+    private async Task<RuntimePublicationRequest[]> PreparationRequestsCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
     {
+        timing?.Enter(PublicationTimingStage.Preflight);
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);
         await using var db = await contexts.CreateDbContextAsync(token);
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
+        timing?.Enter(PublicationTimingStage.Recipients);
         var recipients = await configuration.RequireRecipientsAsync(db, source, token);
+        timing?.Enter(PublicationTimingStage.Origin);
         var result = new List<RuntimePublicationRequest>();
         foreach (var recipient in recipients.OrderBy(x => x.Workload.Component.Value, StringComparer.Ordinal)
             .ThenBy(x => x.Workload.Id.Value, StringComparer.Ordinal).ThenBy(x => x.Document.Value, StringComparer.Ordinal))
@@ -134,15 +137,16 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
         identities.SerializeDeploymentAsync(deployment, call, token);
 
     // Caller owns the process gate; this transaction retains request-key then owner lock order.
-    internal async Task<RuntimePublicationResult> ApplyCoreAsync(RuntimePublicationRequest request, CancellationToken token)
+    internal async Task<RuntimePublicationResult> ApplyCoreAsync(RuntimePublicationRequest request, CancellationToken token, PublicationFailureTiming? timing = null)
     {
-        try { return await ApplyTransactionAsync(request, token); }
+        try { return await ApplyTransactionAsync(request, token, timing); }
         catch (Exception error) when (error is Npgsql.NpgsqlException or DbUpdateException)
         { throw new IOException("Runtime publication storage unavailable."); }
     }
 
-    private async Task<RuntimePublicationResult> ApplyTransactionAsync(RuntimePublicationRequest request, CancellationToken token)
+    private async Task<RuntimePublicationResult> ApplyTransactionAsync(RuntimePublicationRequest request, CancellationToken token, PublicationFailureTiming? timing)
     {
+        timing?.Enter(PublicationTimingStage.RequestLock);
         RuntimePublicationCodec.Validate(request);
         await using var db = await contexts.CreateDbContextAsync(token);
         await using var tx = await db.Database.BeginTransactionAsync(token);
@@ -158,7 +162,9 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
                                 where b.Id == request.Binding
                                 select w.DeploymentId).SingleOrDefaultAsync(token);
         if (deployment == Guid.Empty) throw new InvalidDataException("Runtime binding unavailable.");
+        timing?.Enter(PublicationTimingStage.OwnerLock);
         await DurableAggregateCompletion.LockAsync(db, deployment, token);
+        timing?.Enter(PublicationTimingStage.Write);
         var binding = await db.RuntimeIdentityBindings.SingleAsync(x => x.Id == request.Binding, token);
         var managed = await db.ManagedWorkloads.AsNoTracking().SingleAsync(x => x.Id == binding.ManagedWorkloadId, token);
         if (managed.DeploymentId != deployment) throw new InvalidDataException("Runtime binding owner mismatch.");
@@ -225,7 +231,10 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
             Payload = RuntimePublicationCodec.Encode(receipt)
         });
         await db.SaveChangesAsync(token);
-        token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
+        token.ThrowIfCancellationRequested();
+        timing?.BeginCommit();
+        await tx.CommitAsync(CancellationToken.None);
+        timing?.ConfirmCommit();
         afterCommit?.Invoke(receipt);
         return new(receipt, BindingState(binding), PermissionState(permission));
     }

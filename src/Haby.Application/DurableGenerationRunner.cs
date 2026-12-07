@@ -44,8 +44,16 @@ public sealed class DurableGenerationRunner(ExactDurableOperationExecutor execut
         { return new(await ProgressAsync(deployment, generation, CancellationToken.None), Canceled: true); }
     }
 
+    internal async ValueTask<DurableGenerationProgress?> ResumeAsync(ApplicationDeploymentId deployment,
+        DeploymentGeneration generation, CancellationToken token)
+    {
+        var resumed = await serialization.TryRunDeploymentAsync(deployment,
+            () => RunCoreAsync(deployment, generation, token, resume: true), token);
+        return resumed?.Progress ?? await ProgressAsync(deployment, generation, token);
+    }
+
     private async ValueTask<DurableGenerationRunResult> RunCoreAsync(ApplicationDeploymentId deployment,
-        DeploymentGeneration generation, CancellationToken cancellationToken)
+        DeploymentGeneration generation, CancellationToken cancellationToken, bool resume = false)
     {
         while (true)
         {
@@ -53,11 +61,14 @@ public sealed class DurableGenerationRunner(ExactDurableOperationExecutor execut
             var progress = await ProgressAsync(deployment, generation, cancellationToken);
             if (progress is null) return new(null);
             if (progress.SupersededByGeneration is not null) return new(progress, StopOutcome: DurableExecutionOutcome.InputUnavailable);
+            if ((resume || progress.DeferredWorkloadAdvance) && progress.ResourcesReady is not null &&
+                progress.Completed == progress.Total) return new(progress);
             if (progress.Completed == progress.Total)
             {
                 // Historical success is metadata, not a new consequential transition or a health probe.
                 if (progress.AppliedGeneration >= generation.Value && progress.ResourcesReady is not null) return new(progress);
-                using var reuse = progress.Reused > 0 ? await journal.ValidateReuseAsync(deployment, generation, admission, cancellationToken)
+                using var reuse = progress.Reused > 0 && !(progress.DeferredWorkloadAdvance && DeploymentExecutionScope.Current is not null)
+                    ? await journal.ValidateReuseAsync(deployment, generation, admission, cancellationToken)
                     : new ResourceReuseValidationResult(ResourceReuseValidationStatus.Confirmed);
                 if (reuse.Status != ResourceReuseValidationStatus.Confirmed)
                     return new(progress, StopOutcome: reuse.FailureOutcome) { ReuseStatus = reuse.Status };
@@ -71,6 +82,9 @@ public sealed class DurableGenerationRunner(ExactDurableOperationExecutor execut
             var next = stop ?? progress.Nodes.FirstOrDefault(n => n.Operation.State != DurableOperationState.Succeeded &&
                 n.BlockingDependencies.Count == 0);
             if (next is null) return new(progress, StopOutcome: DurableExecutionOutcome.Blocked);
+            if (resume && next.Operation.State == DurableOperationState.Dispatching &&
+                next.Operation.Node.Action.Admission.Mode == ResourceAcquisitionMode.Provision)
+                return new(progress, next.Operation.Key.OperationId, DurableExecutionOutcome.DispatchUncertain);
             var result = await executor.ExecuteCoreAsync(next.Operation.Key, cancellationToken);
             if (result.Outcome != DurableExecutionOutcome.Succeeded)
                 return new(await ProgressAsync(deployment, generation, CancellationToken.None), next.Operation.Key.OperationId, result.Outcome, cancellationToken.IsCancellationRequested)

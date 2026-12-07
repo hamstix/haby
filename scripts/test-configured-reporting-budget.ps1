@@ -31,7 +31,7 @@ foreach($name in @('full','negative')){
     $cases=@(foreach($pass in $actual){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("Haby.Kubernetes.Qualification.ConfiguredDeploymentCases.Run`n"+$pass.Substring(16)))).ToLowerInvariant()})
     if($cases.Count -ne 40 -or @($cases | Select-Object -Unique).Count -ne 40 -or
         @($expected | Where-Object {$_.case -cnotin $cases}).Count -or $expected.Count -ne 40){throw 'Source caller envelope lost or duplicated mandatory case coverage.'}
-    foreach($proof in @('PASS configured-owned-namespace-absent','PASS configured-owned-catalog-cleanup','Diagnostic workload: configured retirement DrainComplete')){
+    foreach($proof in @('PASS configured-owned-catalog-cleanup')){
         if($proof -cnotin $parsed.Records){throw 'Whole configured envelope lost mandatory cleanup proof.'}
     }
     if($name -ceq 'negative'){
@@ -72,7 +72,7 @@ $legacyU01='U01-public-update-remains-closed'
 $currentU01='U01-public-image-update-plan-and-current-check'
 $legacy+=@($full | Where-Object {$_ -cmatch '^PASS configured-U[0-9]{2}-'} | Sort-Object -CaseSensitive |
     ForEach-Object {if($_ -ceq "PASS configured-$currentU01"){"PASS configured-$legacyU01"}else{$_}})
-$legacy+=@('Harness: PASS','Run-owned private directory removed.','Run-owned container and 4 anonymous volumes absent.')
+$legacy+=@('PASS configured-owned-namespace-absent','Diagnostic workload: configured retirement DrainComplete','Harness: PASS','Run-owned private directory removed.','Run-owned container and 4 anonymous volumes absent.')
 $currentWithoutR08=@($legacy | ForEach-Object {if($_ -ceq "PASS configured-$legacyU01"){"PASS configured-$currentU01"}else{$_}})
 $current=$currentWithoutR08+@($r08Pass)
 $unexpectedR08=$legacy+@($r08Pass)

@@ -16,8 +16,23 @@ internal static class ConfiguredRetirementDiagnostics
             recipientSeen = true;
             recipientFailureSeen |= failed;
         }
+        private string? finalWaitStage;
+        internal void BeginFocusedFinalWait(TimeSpan remaining)
+        {
+            finalWaitStage = "Unknown";
+            Console.WriteLine("Q243 configured retirement FinalWaitRemaining " +
+                Math.Clamp((long)remaining.TotalMilliseconds, 0, 150000).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        internal void EndFocusedFinalWait()
+        {
+            Console.WriteLine(Closure(finalWaitStage ?? "Unknown", "Unknown"));
+            finalWaitStage = null;
+        }
+
         internal void Completion(string stage, string predicate)
         {
+            if (finalWaitStage is not null) finalWaitStage = stage;
             // Successful closure steps repeat during bounded polling; U09-U12
             // and returned complete member sets carry the outcome proof. Retain
             // the first failed prerequisite, even after every successful poll.

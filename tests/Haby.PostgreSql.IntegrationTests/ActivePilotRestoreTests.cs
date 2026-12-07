@@ -79,7 +79,7 @@ public sealed partial class OperatorHostIntegrationTests
                         Assert.IsType<DurableMarkerResult.Committed>(await journal.TryCommitDispatchMarkerAsync(
                             ExecutionKey(key), started.AttemptId, DateTimeOffset.UtcNow, default));
                         if (state == "attention")
-                            Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(key)).Status);
+                            Assert.True(await journal.TryRecoverDispatchingAsync(ExecutionKey(key), DateTimeOffset.UtcNow, default));
                     }
                     if (state == "confirmed")
                         Assert.Equal(OperationStatus.Succeeded, (await client.ExecuteOperationAsync(key)).Status);
@@ -87,7 +87,7 @@ public sealed partial class OperatorHostIntegrationTests
                     {
                         loseConfirmation = true;
                         await Assert.ThrowsAsync<RpcException>(async () => await client.ExecuteOperationAsync(key));
-                        Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(key)).Status);
+                        Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
                         assignment = RecoveryAssignment(await client.InspectOperationRecoveryAsync(key));
                         var assigned = await client.AssignExistingOperationAsync(assignment);
                         Assert.Equal(RecoveryStatus.Assigned, assigned.Status);

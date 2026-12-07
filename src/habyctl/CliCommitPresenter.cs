@@ -30,6 +30,7 @@ internal static class CommitPresentation
         CommitStatus.Closed => "closed",
         CommitStatus.Expired => "expired",
         CommitStatus.ChangeSetStale => "changeSetStale",
+        CommitStatus.ExecutionInProgress => "executionInProgress",
         CommitStatus.PlanStale => "planStale",
         CommitStatus.PlanInputUnavailable => "planInputUnavailable",
         CommitStatus.UnsupportedPrecondition => "unsupportedPrecondition",

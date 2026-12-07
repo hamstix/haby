@@ -1,6 +1,7 @@
 using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace Haby.Persistence.PostgreSql;
 
@@ -9,7 +10,8 @@ internal sealed class RolloutPermissionException : Exception;
 
 internal sealed partial class PostgreSqlOperatorRolloutObservation(IDbContextFactory<ManifestCatalogDbContext> contexts,
     InternalWorkloadConfiguration configuration, InternalDurableActions actions, RolloutOptions limits,
-    TimeProvider clock, string deploymentAction, string identityAction, BatchObservationOptions? batchLimits = null) : IOperatorRolloutObservation
+    TimeProvider clock, string deploymentAction, string identityAction, BatchObservationOptions? batchLimits = null,
+    ILogger<PostgreSqlOperatorRolloutObservation>? logger = null) : IOperatorRolloutObservation
 {
     public ValueTask<GenerationReadinessResult> WaitAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,
         string request, string actor, GenerationObservationSettings? settings, DateTimeOffset? deadline, CancellationToken token) =>
@@ -44,8 +46,13 @@ internal sealed partial class PostgreSqlOperatorRolloutObservation(IDbContextFac
         if (batch is not null && batch.Budget.Duration < duration) duration = batch.Budget.Duration;
         // Batch transport time was capped once at entry; recalculating it here would charge queued time twice.
         if (batch is null && deadline is { } end && end - clock.GetUtcNow() < duration) duration = end - clock.GetUtcNow();
+        var timing = batch is null && resumes is null ? WaitFailureTiming.TryStart(logger, clock, started) : null;
         var remaining = duration - clock.GetElapsedTime(started);
-        if (remaining <= TimeSpan.Zero) return new(GenerationReadinessOutcome.Deadline, request);
+        if (remaining <= TimeSpan.Zero)
+        {
+            timing?.Emit(GenerationReadinessOutcome.Deadline, token, windowElapsed: true);
+            return new(GenerationReadinessOutcome.Deadline, request);
+        }
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         // The batch owns its one total timer. Only a genuinely shorter stable member limit needs another timer.
         if (batch is null || duration < batch.Budget.Duration) budget.CancelAfter(remaining);
@@ -56,9 +63,14 @@ internal sealed partial class PostgreSqlOperatorRolloutObservation(IDbContextFac
                 identityAction, deployment, generation, budget.Token, completedRead: true);
             if (inspected.Reason is not null) return new(inspected.Reason == "generation-not-found" ? GenerationReadinessOutcome.NotFound :
                 GenerationReadinessOutcome.UnsupportedShape, request, CompletionReason: inspected.Reason == "unsupported-inventory" ? "unsupported-inventory" : "not-ready");
-            if (clock.GetElapsedTime(started) >= duration) return new(GenerationReadinessOutcome.Deadline, request);
+            if (clock.GetElapsedTime(started) >= duration)
+            {
+                timing?.Emit(GenerationReadinessOutcome.Deadline, token, budget.Token, windowElapsed: true);
+                return new(GenerationReadinessOutcome.Deadline, request);
+            }
+            timing?.Mark(WaitFailureStage.Gate);
             var result = resumes is null
-                ? await actions.ObserveOperatorRolloutAsync(inspected.Accepted!, request, actor, options, started, duration, token, budget.Token, batch)
+                ? await actions.ObserveOperatorRolloutAsync(inspected.Accepted!, request, actor, options, started, duration, token, budget.Token, batch, timing)
                 : await actions.ResumeOperatorRolloutAsync(inspected.Accepted!, request, actor, resumes, started, duration, budget.Token);
             return new(resumes is null ? GenerationReadinessOutcome.Observed : GenerationReadinessOutcome.Resumed, request,
                 result.Ready && !result.Replayed, result.Ready, result.Replayed, result.Submitted, result.SavedReady,
@@ -71,8 +83,10 @@ internal sealed partial class PostgreSqlOperatorRolloutObservation(IDbContextFac
         catch (RolloutBatchExhaustedException) { return new(batch?.Started == true ? GenerationReadinessOutcome.BudgetExhausted : GenerationReadinessOutcome.NotStartedBudget, request); }
         catch (OperationCanceledException)
         {
-            return new(batch is not null ? batch.Started ? GenerationReadinessOutcome.Interrupted : GenerationReadinessOutcome.NotStartedBudget :
-                token.IsCancellationRequested ? GenerationReadinessOutcome.Canceled : GenerationReadinessOutcome.Deadline, request);
+            var outcome = batch is not null ? batch.Started ? GenerationReadinessOutcome.Interrupted : GenerationReadinessOutcome.NotStartedBudget :
+                token.IsCancellationRequested ? GenerationReadinessOutcome.Canceled : GenerationReadinessOutcome.Deadline;
+            timing?.Emit(outcome, token, budget.Token);
+            return new(outcome, request);
         }
         catch (ArgumentException) { return new(GenerationReadinessOutcome.InvalidRequest, request); }
         catch (Exception error) when (error is InvalidDataException or System.Text.Json.JsonException or InvalidOperationException or OverflowException)

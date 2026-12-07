@@ -63,6 +63,17 @@ public sealed class PostgreSqlDatabaseRecoveryJournal(IDbContextFactory<Manifest
                 return new(PostgreSqlDatabaseAssignmentOutcome.AlreadyAssigned,
                     ToAudit(key, existing).Receipt);
             }
+            if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(context, deployment, generation, cancellationToken))
+                return Rejected();
+            if (operation?.State == nameof(DurableOperationState.Dispatching))
+            {
+                // Acknowledged specific positive assignment, not a speculative recovery on duplicate Execute.
+                if (DeploymentExecutionScope.Current is null || operation.CurrentAttemptId != command.ExpectedAttemptId ||
+                    !await DurableOperationTransitions.RecoverAsync(context, key, at, cancellationToken))
+                    return Rejected();
+                operation = await context.DurableOperations.AsNoTracking().SingleAsync(row =>
+                    row.DeploymentId == deployment && row.Generation == generation && row.OperationId == resource, cancellationToken);
+            }
             if (operation is null || operation.State != nameof(DurableOperationState.NeedsAttention) ||
                 operation.ReasonCode != nameof(DurableOperationReason.UncertainAfterDispatch) ||
                 operation.CurrentAttemptId != command.ExpectedAttemptId || operation.DispatchedAt is null ||

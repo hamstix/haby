@@ -1,5 +1,6 @@
 using Haby.Application;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Haby.Persistence.PostgreSql;
 
@@ -12,11 +13,32 @@ internal static class DurableOperationTransitions
         var deployment = Guid.Parse(key.DeploymentId.ToString());
         return db.DurableOperations.Where(x => x.DeploymentId == deployment && x.Generation == key.Generation.Value && x.OperationId == key.OperationId.Value);
     }
-    internal static async Task<DurableOperationRow?> BeginAsync(ManifestCatalogDbContext db, DurableOperationKey key, DateTimeOffset at, CancellationToken token, string? actor = null, ResourceReuseValidationResult? verification = null)
+    internal static Task<DurableOperationRow?> BeginAsync(ManifestCatalogDbContext db, DurableOperationKey key, DateTimeOffset at, CancellationToken token, string? actor = null, ResourceReuseValidationResult? verification = null) =>
+        BeginCoreAsync(db, key, at, token, actor, verification, updatePermit: true);
+
+    // The internal action has no preparatory adapter I/O between attempt creation and dispatch.
+    // Its caller owns one Repeatable Read transaction for the complete admission decision.
+    internal static async Task<DurableOperationRow?> AdmitInternalActionAsync(ManifestCatalogDbContext db,
+        DurableOperationKey key, DateTimeOffset at, CancellationToken token, string? actor, ResourceReuseValidationResult verification)
+    {
+        if (db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel != System.Data.IsolationLevel.RepeatableRead)
+            throw new InvalidOperationException("Action admission requires a consistent transaction.");
+        var begun = await BeginCoreAsync(db, key, at, token, actor, verification, updatePermit: false);
+        if (begun?.CurrentAttemptId is not { } attempt || !await WriteMarkerAsync(db, key, attempt, at, token)) return null;
+        begun.State = nameof(DurableOperationState.Dispatching);
+        begun.DispatchedAt = at;
+        begun.UpdatedAt = at;
+        return begun;
+    }
+
+    private static async Task<DurableOperationRow?> BeginCoreAsync(ManifestCatalogDbContext db,
+        DurableOperationKey key, DateTimeOffset at, CancellationToken token, string? actor,
+        ResourceReuseValidationResult? verification, bool updatePermit)
     {
         if (!await ImportAdmissionAuthority.BeforeExecutionAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token)) return null;
         if (!await PostgreSqlReuseVerificationScopes.BeforeAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value,
             key.OperationId, PostgreSqlReuseVerificationScopes.Transition.Begin, token, verification: verification)) return null;
+        if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, token)) return null;
         var attempt = Guid.CreateVersion7();
         var changed = await Operation(db, key).Where(x => x.State == nameof(DurableOperationState.Pending) || x.State == nameof(DurableOperationState.Preparing))
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, nameof(DurableOperationState.Preparing))
@@ -39,7 +61,7 @@ internal static class DurableOperationTransitions
             Actor = actor
         });
         await db.SaveChangesAsync(token);
-        await PostgreSqlReuseVerificationScopes.UpdatedAsync(db, key, token, begun: true, verification: verification);
+        if (updatePermit) await PostgreSqlReuseVerificationScopes.UpdatedAsync(db, key, token, begun: true, verification: verification);
         return row;
     }
     internal static async Task<bool> MarkerAsync(ManifestCatalogDbContext db, DurableOperationKey key, Guid attempt, DateTimeOffset at, CancellationToken token, ResourceReuseValidationResult? verification = null)
@@ -47,18 +69,28 @@ internal static class DurableOperationTransitions
         if (!await ImportAdmissionAuthority.BeforeExecutionAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token)) return false;
         if (!await PostgreSqlReuseVerificationScopes.BeforeAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value,
             key.OperationId, PostgreSqlReuseVerificationScopes.Transition.Marker, token, attempt, verification)) return false;
+        if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, token)) return false;
+        if (!await WriteMarkerAsync(db, key, attempt, at, token)) return false;
+        await PostgreSqlReuseVerificationScopes.UpdatedAsync(db, key, token, verification: verification);
+        return true;
+    }
+
+    private static async Task<bool> WriteMarkerAsync(ManifestCatalogDbContext db, DurableOperationKey key, Guid attempt,
+        DateTimeOffset at, CancellationToken token)
+    {
         var changed = await Operation(db, key).Where(x => x.State == nameof(DurableOperationState.Preparing) && x.CurrentAttemptId == attempt)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, nameof(DurableOperationState.Dispatching))
                 .SetProperty(x => x.DispatchedAt, at).SetProperty(x => x.UpdatedAt, at), token);
         if (changed != 1) return false;
         if (await db.DurableOperationAttempts.Where(x => x.AttemptId == attempt && x.FinishedAt == null)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.DispatchedAt, at), token) != 1) throw new InvalidDataException("Dispatch attempt mismatch.");
-        await PostgreSqlReuseVerificationScopes.UpdatedAsync(db, key, token, verification: verification);
         return true;
     }
+
     internal static async Task<bool> RecoverAsync(ManifestCatalogDbContext db, DurableOperationKey key, DateTimeOffset at, CancellationToken token, ResourceReuseValidationResult? verification = null)
     {
         if (!await ImportAdmissionAuthority.BeforeExecutionAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token)) return false;
+        if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, token)) return false;
         var row = await Operation(db, key).AsNoTracking().SingleOrDefaultAsync(token);
         if (row?.State != nameof(DurableOperationState.Dispatching)) return false;
         if (await Operation(db, key).Where(x => x.State == nameof(DurableOperationState.Dispatching) && x.CurrentAttemptId == row.CurrentAttemptId)
@@ -76,6 +108,7 @@ internal static class DurableOperationTransitions
     {
         if (!await PostgreSqlReuseVerificationScopes.BeforeAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value,
             key.OperationId, PostgreSqlReuseVerificationScopes.Transition.Completion, token, attempt, verification)) return false;
+        if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, token)) return false;
         return await ConfirmCoreAsync(db, key, attempt, at, observation, token, verification);
     }
 
@@ -95,6 +128,7 @@ internal static class DurableOperationTransitions
         if (group is null || group.Operations.Count != members.Count || !group.Operations.ToHashSet().SetEquals(members.Select(x => x.Key.OperationId)) ||
             !await PostgreSqlReuseVerificationScopes.BeforeAsync(db, deployment, first.Generation.Value, null,
                 PostgreSqlReuseVerificationScopes.Transition.Aggregate, token, verification: verification)) return false;
+        if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, deployment, first.Generation.Value, token)) return false;
         foreach (var member in members)
             if (!await ConfirmCoreAsync(db, member.Key, member.AttemptId, at, false, token)) return false;
         return true;
@@ -105,6 +139,7 @@ internal static class DurableOperationTransitions
     {
         var expected = observation ? nameof(DurableOperationState.NeedsAttention) : nameof(DurableOperationState.Dispatching);
         var outcome = observation ? nameof(DurableAttemptOutcome.Uncertain) : null;
+        if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, token)) return false;
         var row = await Operation(db, key).AsNoTracking().SingleOrDefaultAsync(token);
         if (row is null || row.CurrentAttemptId != attempt || row.DispatchedAt is null ||
             !await db.DurableOperationAttempts.AsNoTracking().AnyAsync(x => x.AttemptId == attempt && x.DeploymentId == row.DeploymentId &&

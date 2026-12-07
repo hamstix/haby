@@ -71,6 +71,7 @@ internal static partial class DurableAggregateCompletion
                 PostgreSqlReuseVerificationScopes.Transition.Aggregate, token, verification: verification)) return false;
             if (emptyStage && await context.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation, token)) return false;
             // Applied is never an authority for backfilling evidence.
+            if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(context, deployment, generation, token)) return false;
             if (owner.DesiredGeneration != generation || owner.AppliedGeneration >= generation ||
                 graph.Baseline?.Generation != owner.AppliedGeneration) return false;
             if (prepared is null && graph.Baseline is not null) return false;
@@ -109,9 +110,11 @@ internal static partial class DurableAggregateCompletion
             });
             await context.SaveChangesAsync(token);
             if (internalResourceStage) return true;
-            return await context.ApplicationDeployments.Where(r => r.Id == deployment && r.DesiredGeneration == generation && r.AppliedGeneration == owner.AppliedGeneration)
+            var applied = await context.ApplicationDeployments.Where(r => r.Id == deployment && r.DesiredGeneration == generation && r.AppliedGeneration == owner.AppliedGeneration)
                 .ExecuteUpdateAsync(s => s.SetProperty(r => r.AppliedGeneration, generation)
                     .SetProperty(r => r.ConcurrencyToken, r => r.ConcurrencyToken + 1), token) == 1;
+            if (applied) await PostgreSqlDeploymentExecutionAdmission.ReleaseAsync(context, deployment, generation, at, token);
+            return applied;
         }
         catch (InvalidDataException) { return false; }
     }
@@ -156,12 +159,22 @@ internal static partial class DurableAggregateCompletion
             !ResourceReadinessCoverage.IsComplete(inputs.Configuration!.Manifest.Spec.Resources.Keys.Select(x => x.Value),
                 graph.Nodes.Select(x => x.ResourceId.Value), graph.ReusedResources.Select(x => x.Resource.Value)))
             throw new InvalidDataException("Resource checkpoint declaration mismatch.");
+        var execution = ExecutionHistoryScope(source, inputs, graph, internalResourceStage, referenceHistory);
+        if (execution?.ResourceHistory is { } history)
+        {
+            if (history.PlanId != source.PlanId || history.ChangeSetId != source.ChangeSetId || history.Evidence != row.EvidenceJson ||
+                !await HasCurrentHistoryDependenciesAsync(context, source, inputs, graph, history.Proof, token))
+                throw new InvalidDataException("Execution Resource history or its current dependencies differ.");
+            return history.Proof;
+        }
+
         // Historical reads do not resolve credentials or require continued secret availability.
         var expected = await BuildResultsAsync(context, source, graph, null, [], token, checkCredential: false, referenceHistory: referenceHistory);
         if (expected is null || ResourcesReadyCheckpointCodec.Encode(new ResourcesReadyCheckpoint(proof.Id, proof.DeploymentId, proof.Generation,
                 proof.InputFingerprint, proof.ConfirmedAt, expected)
         { ManagementGrants = Array.AsReadOnly(await BuildManagementGrantsAsync(context, source, inputs, graph, expected, token)) }) != row.EvidenceJson)
             throw new InvalidDataException("Resource checkpoint evidence mismatch.");
+        if (execution is not null) execution.ResourceHistory = new(source.PlanId, source.ChangeSetId, row.EvidenceJson, proof);
         return proof;
     }
 

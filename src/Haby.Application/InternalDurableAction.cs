@@ -7,7 +7,8 @@ internal sealed record InternalActionContract(string Subject, string ProviderKin
 internal sealed record InternalActionContext(DurableOperationKey Key, DurablePlanningInputs Inputs,
     ProviderInput Subject, ExactProviderResolution Provider, PreparedProviderConfiguration Configuration,
     string ApplicationVersion, Guid Marker, Guid ManagedIdentity, PlacementDeclaration? Placement, Guid InstallationId = default,
-    InternalPreparedRuntime? Runtime = null, InternalUpdatePreparation? Update = null, DurableActionPayload? Adoption = null, IReadOnlyDictionary<string, string>? AdoptionReceipts = null);
+    InternalPreparedRuntime? Runtime = null, InternalUpdatePreparation? Update = null, DurableActionPayload? Adoption = null, IReadOnlyDictionary<string, string>? AdoptionReceipts = null,
+    WorkloadAdoptionMember? RetainedAdoption = null, string? RetainedIdentityReceipt = null);
 internal sealed record InternalUpdatePreparation(InternalActionContext Original, DurableActionPayload Delta, string Intent, string Receipt,
     InternalCorrectiveUpdateOrigin? Correction = null);
 // Catalog-derived origin for a confirmed member of an explicitly superseded incomplete
@@ -25,7 +26,9 @@ internal interface IInternalActionHandler
     InternalManagedTarget? ManagedTarget(InternalActionContext context) => null;
     bool RequiresPreparedConfiguration => false;
     bool EstablishesIdentity => false;
+    bool RequiresInstallationIdentity => EstablishesIdentity || RequiresRuntimePublication;
     bool RequiresRuntimePublication => false;
+    string? RetainsIdentityFromRole => null;
     bool UpdatesObject => false;
     string? AdoptionEffectRole => null;
     string? AdoptionIdentityRole => null;

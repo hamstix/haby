@@ -22,6 +22,9 @@ internal static partial class InternalGenerationAuthority
 
     internal static async Task RequireCurrentStageAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
     {
+        if (db.Database.CurrentTransaction is not null &&
+            !await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, source.DeploymentId, source.Generation, token))
+            throw new InvalidDataException("Execution no longer authorizes a current stage transition.");
         if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == source.DeploymentId && x.DesiredGeneration == source.Generation, token))
             throw new InvalidDataException("Superseded generation cannot authorize current effects.");
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
@@ -99,13 +102,34 @@ internal static partial class InternalGenerationAuthority
                 throw new InvalidDataException("Update original action proof mismatch.");
         }
         var objects = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId).ToArrayAsync(token);
-        if (objects.Length != update.RetainedObjects.Length || update.RetainedObjects.Any(x => !objects.Any(o => o.ManagedWorkloadId == x.ManagedIdentity && o.Role == x.Role &&
+        if (update.RetainedObjects.Any(x => !objects.Any(o => o.ManagedWorkloadId == x.ManagedIdentity && o.Role == x.Role &&
             o.Contract == x.Contract && o.Format == x.Format && o.Payload == x.Payload && o.Generation == x.OriginGeneration && o.OperationId == x.OriginOperation)))
             throw new InvalidDataException("Original owned object inventory mismatch.");
         var ids = managed.Select(x => x.Id).ToArray();
         var bindings = await db.RuntimeIdentityBindings.AsNoTracking().Where(x => ids.Contains(x.ManagedWorkloadId)).ToArrayAsync(token);
-        if (bindings.Length != update.RetainedBindings.Length || update.RetainedBindings.Any(x => !bindings.Any(b => b.Id == x.Id && b.ManagedWorkloadId == x.ManagedIdentity &&
+        if (update.RetainedBindings.Any(x => !bindings.Any(b => b.Id == x.Id && b.ManagedWorkloadId == x.ManagedIdentity &&
             b.Contract == x.Contract && b.Format == x.Format && b.ValidationPayload == x.Payload))) throw new InvalidDataException("Original binding inventory mismatch.");
+        var activationObjects = objects.Where(o => !update.RetainedObjects.Any(x => x.ManagedIdentity == o.ManagedWorkloadId && x.Role == o.Role)).ToArray();
+        var activationBindings = bindings.Where(b => !update.RetainedBindings.Any(x => x.Id == b.Id)).ToArray();
+        if (activationObjects.Length != activationBindings.Length)
+            throw new InvalidDataException("Activated identity inventory mismatch.");
+        foreach (var binding in activationBindings)
+        {
+            var member = update.Members.SingleOrDefault(x => x.ManagedIdentity == binding.ManagedWorkloadId && x.ActivateIdentityFromRole is not null);
+            var identity = activationObjects.SingleOrDefault(x => x.ManagedWorkloadId == binding.ManagedWorkloadId && x.Role == binding.Role);
+            if (member is null || identity is null || identity.Generation != source.Generation)
+                throw new InvalidDataException("Identity activation is outside the frozen inventory.");
+            var action = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
+                x.Generation == source.Generation && x.OperationId == identity.OperationId, token);
+            if (action is null || action.ManagedIdentity != member.ManagedIdentity || action.InputFingerprint != source.Fingerprint ||
+                action.OutputContract != identity.Contract || binding.EnvironmentId != source.EnvironmentRecordId ||
+                binding.ProviderId != action.ProviderId || binding.ConfigurationRevision != action.ConfigurationRevision ||
+                !await db.DurableOperations.AnyAsync(x => x.DeploymentId == action.DeploymentId && x.Generation == action.Generation &&
+                    x.OperationId == action.OperationId && x.State == nameof(DurableOperationState.Succeeded), token) ||
+                !await db.OperationOutputs.AnyAsync(x => x.DeploymentId == action.DeploymentId && x.Generation == action.Generation &&
+                    x.OperationId == action.OperationId && x.Contract == identity.Contract && x.Payload == identity.Payload, token))
+                throw new InvalidDataException("Activated identity has no exact confirmed operation.");
+        }
         if (proof.Publications.Length != update.ObsoletePublications.Length || proof.Publications.Any(x => !update.ObsoletePublications.Any(p =>
             p.Permission == x.Permission && p.Binding == x.Binding && p.Revision == x.Revision && p.PermissionToken == x.PermissionToken && p.BindingToken == x.BindingToken &&
             p.Request == x.Request && p.Receipt == x.Receipt && p.ReceiptHash == x.ReceiptHash))) throw new InvalidDataException("Complete old publication inventory required.");

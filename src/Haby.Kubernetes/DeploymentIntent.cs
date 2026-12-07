@@ -23,7 +23,8 @@ public sealed record DeploymentIntent(int Format, KubernetesBinding Binding, str
     string Placement, int PlacementRevision, string Namespace, string Name, Guid Owner, Guid ManagedWorkload,
     long TargetGeneration, Guid Operation, DeploymentProjection Target, string? ExpectedUid,
     DeploymentProjection? LastConfirmed,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? TakeoverOperation = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? TakeoverOperation = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ActivatesAdoptedDelivery = false);
 public enum ConfirmationSource { Response = 1, Observation = 2 }
 public sealed record DeploymentReceipt(int Format, KubernetesBinding Binding, string Namespace, string Name,
     Guid Owner, Guid ManagedWorkload, long TargetGeneration, Guid Operation, string Uid, long KubernetesGeneration,
@@ -143,12 +144,19 @@ public static class DeploymentIntents
         if (i.TakeoverOperation is not null)
             Need(i.TakeoverOperation != Guid.Empty && i.TakeoverOperation != i.Operation && i.TargetGeneration == 1 &&
                 i.Target.AdoptedSelector is not null && i.LastConfirmed is { Runtime: null }, "adoption-transition");
+        if (i.ActivatesAdoptedDelivery)
+            Need(i.TakeoverOperation is null && i.TargetGeneration == 2 && i.ExpectedUid is not null &&
+                i.Target is { AdoptedSelector: not null, Runtime: not null } &&
+                i.LastConfirmed is { AdoptedSelector: not null, Runtime: null } &&
+                i.Target.Image != i.LastConfirmed.Image &&
+                JsonSerializer.Serialize(i.Target with { Image = i.LastConfirmed.Image, Runtime = null }, KernelJson.Default.DeploymentProjection) ==
+                JsonSerializer.Serialize(i.LastConfirmed, KernelJson.Default.DeploymentProjection), "adopted-delivery-transition");
         if (i.LastConfirmed is not null)
         {
             Text(i.ExpectedUid!, 128); Projection(i.LastConfirmed, i.TakeoverOperation is not null);
             Need(i.LastConfirmed.Container == i.Target.Container && i.LastConfirmed.AdoptedSelector == i.Target.AdoptedSelector &&
                 (i.TakeoverOperation is not null || i.LastConfirmed.AdoptedAccount == i.Target.AdoptedAccount), "immutable-container");
-            Need(i.TakeoverOperation is not null || (i.LastConfirmed.Runtime is null) == (i.Target.Runtime is null), "immutable-runtime-mode");
+            Need(i.TakeoverOperation is not null || i.ActivatesAdoptedDelivery || (i.LastConfirmed.Runtime is null) == (i.Target.Runtime is null), "immutable-runtime-mode");
             if (i.LastConfirmed.Runtime is { } prior && i.Target.Runtime is { } next)
             {
                 var oldBootstrap = RuntimeBootstrapCodec.Decode(prior.Bootstrap);

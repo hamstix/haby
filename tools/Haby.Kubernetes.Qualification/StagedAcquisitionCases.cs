@@ -8,13 +8,12 @@ using Haby.Configuration.Contracts;
 using Haby.Operator.Contracts;
 using Haby.PostgreSql.IntegrationTests;
 using k8s;
-using k8s.Autorest;
 using k8s.Models;
 using Npgsql;
 
 internal static class StagedAcquisitionCases
 {
-    internal static async Task Run(Kubernetes admin, Uri endpoint, string directory, ConfiguredLifecycle lifetime)
+    internal static async Task Run(Kubernetes admin, Uri endpoint, string directory, ConfiguredLifecycle lifetime, AdoptionSource? adoption = null)
     {
         var token = lifetime.Functional.Token;
         var hostAddress = IPAddress.Parse((await File.ReadAllTextAsync(Path.Combine(directory, "pod-host-address"), token)).Trim());
@@ -36,7 +35,7 @@ internal static class StagedAcquisitionCases
         using var publicLeaf = leafRequest.Create(root, DateTimeOffset.UtcNow.AddMinutes(-2),
             DateTimeOffset.UtcNow.AddMinutes(45), RandomNumberGenerator.GetBytes(16));
         using var leaf = publicLeaf.CopyWithPrivateKey(leafKey);
-        var certificate = Path.Combine(directory, "staged-delivery.pfx");
+        var certificate = Path.Combine(directory, name + "-delivery.pfx");
         var pfx = leaf.Export(X509ContentType.Pfx);
         try { await File.WriteAllBytesAsync(certificate, pfx, token); }
         finally { CryptographicOperations.ZeroMemory(pfx); }
@@ -45,49 +44,68 @@ internal static class StagedAcquisitionCases
             Metadata = new() { Name = name, Labels = new Dictionary<string, string> { ["haby.dev/qualification"] = name } }
         }, cancellationToken: token);
         if (owned.Metadata.Uid is not { Length: > 0 }) throw new InvalidDataException("Staged namespace UID missing.");
+        MigrationBaseline? baseline = null;
+        bool? pendingMigrationSuccessor = null;
         var postgres = new PostgreSqlFixture();
         Exception? primary = null;
         try
         {
+            if (adoption is { } source)
+                baseline = await MigrationBaseline.CreateAsync(admin, name, source, token);
             await postgres.InitializeAsync();
             var scenario = new PostgreSqlPairImportTests(postgres);
             await scenario.InitializeAsync();
             try
             {
                 await scenario.RunStagedWorkloadAsync(new(endpoint.AbsoluteUri, directory, certificate, root.ExportCertificatePem(),
-                    hostAddress.ToString(), name, image, RequireNoWorkloadsAsync, VerifyDeliveryAsync, token));
+                    hostAddress.ToString(), name, image, RequireNoWorkloadsAsync, VerifyDeliveryAsync, token)
+                {
+                    Adoption = adoption,
+                    PreviousImage = adoption == AdoptionSource.PreviousSource ? MigrationBaseline.OldImage : null,
+                    VerifyPrevious = baseline is null ? null : ct => baseline.RequirePreviousAsync(admin, name, ct),
+                    PendingMigrationReadiness = successor => pendingMigrationSuccessor ??= successor,
+                    SuccessorTiming = (lifetime.Clock, () => lifetime.Functional.Remaining)
+                });
             }
             finally { await scenario.DisposeAsync(); }
             lifetime.Functional.Complete();
-            Console.WriteLine("PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied");
+            Console.WriteLine(adoption switch
+            {
+                AdoptionSource.HabyDelivery => "PASS mixed direct adoption stage, real delivery, unchanged identities and Applied",
+                AdoptionSource.PreviousSource => "PASS mixed previous-source adoption, authenticated same-UID successor and Applied",
+                _ => "PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
+            });
         }
-        catch (Exception error) { primary = error; throw; }
+        catch (Exception error)
+        {
+            primary = error;
+            if (baseline is not null && pendingMigrationSuccessor is { } successor)
+            {
+                var previousInitial = adoption == AdoptionSource.PreviousSource && !successor;
+                var selector = "app=" + baseline.Deployment.Metadata.Name;
+                var state = await MigrationPodSnapshot.CaptureAsync(lifetime, baseline.Deployment,
+                    previousInitial ? MigrationBaseline.OldImage : image, previousInitial,
+                    ct => admin.AppsV1.ListNamespacedReplicaSetAsync(name, labelSelector: selector,
+                        limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
+                    ct => admin.CoreV1.ListNamespacedPodAsync(name, labelSelector: selector,
+                        limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
+                    (pod, ct) => admin.CoreV1.ReadNamespacedPodLogAsync(pod.Metadata.Name, name,
+                        container: "configured-consumer", previous: true, limitBytes: MigrationPodSnapshot.PreviousLogLimit, cancellationToken: ct),
+                    (pod, ct) => admin.CoreV1.ReadNamespacedPodAsync(pod.Metadata.Name, name, cancellationToken: ct));
+                Console.WriteLine($"Q331 migration pod {(successor ? "successor" : "initial")} {state}");
+            }
+            throw;
+        }
         finally
         {
-            var faults = new List<Exception>();
-            try
-            {
-                using var cleanup = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
-                await admin.CoreV1.DeleteNamespaceAsync(name, new V1DeleteOptions
-                { Preconditions = new() { Uid = owned.Metadata.Uid } }, cancellationToken: cleanup.Token);
-                while (true)
-                {
-                    try { await admin.CoreV1.ReadNamespaceAsync(name, cancellationToken: cleanup.Token); }
-                    catch (HttpOperationException error) when (error.Response.StatusCode == HttpStatusCode.NotFound) { break; }
-                    await Task.Delay(100, cleanup.Token);
-                }
-                cleanup.Complete();
-                Console.WriteLine("PASS staged owned namespace absent");
-            }
-            catch (Exception error) { faults.Add(error); }
             try { await postgres.DisposeAsync(); Console.WriteLine("PASS staged owned catalog cleanup"); }
-            catch (Exception error) { faults.Add(error); }
-            if (faults.Count > 0) throw ConfiguredLifecycle.Combine(primary, faults);
+            catch (Exception error) { throw ConfiguredLifecycle.Combine(primary, [error]); }
         }
 
         async Task VerifyDeliveryAsync(GrpcChannel channel, GenerationRequest generation, string expectedPassword, CancellationToken cancellation)
         {
             var deployment = (await admin.AppsV1.ListNamespacedDeploymentAsync(name, cancellationToken: cancellation)).Items.Single();
+            if (baseline is not null) await baseline.RequireRetainedAsync(admin, name, deployment, cancellation);
             var pod = (await admin.CoreV1.ListNamespacedPodAsync(name, cancellationToken: cancellation)).Items
                 .Single(x => x.Metadata.DeletionTimestamp is null);
             var controller = ConfiguredFreshDelivery.Controller(pod.Metadata, "ReplicaSet") ?? throw new InvalidDataException("Staged Pod owner missing.");
@@ -130,6 +148,11 @@ internal static class StagedAcquisitionCases
 
         async Task RequireNoWorkloadsAsync(CancellationToken cancellation)
         {
+            if (baseline is not null)
+            {
+                await baseline.RequireUntouchedAsync(admin, name, cancellation);
+                return;
+            }
             var deployments = await admin.AppsV1.ListNamespacedDeploymentAsync(name, cancellationToken: cancellation);
             var pods = await admin.CoreV1.ListNamespacedPodAsync(name, cancellationToken: cancellation);
             if (deployments.Items.Count != 0 || pods.Items.Count != 0)

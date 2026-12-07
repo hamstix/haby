@@ -12,6 +12,18 @@ public sealed partial class ManifestOperatorService
         context.CancellationToken.ThrowIfCancellationRequested();
         var validation = OperationKey(request, out var key);
         if (validation != OperationStatus.Unspecified) return new OperationReply { Status = validation };
+        var current = await OperationCall(() => executor.ObserveAsync(key!, context.CancellationToken), context);
+        if (current is null) return new() { Status = OperationStatus.OperationNotFound };
+        if (current.Operation.State is DurableOperationState.Succeeded or DurableOperationState.Failed)
+            return new()
+            {
+                Status = current.Operation.State == DurableOperationState.Succeeded ? OperationStatus.Succeeded : OperationStatus.Failed,
+                Operation = Summary(current.Operation)
+            };
+        var admission = await OperationCall(() => executionAdmission.AdmitAsync(key!.DeploymentId, key.Generation, Actor,
+            context.CancellationToken), context);
+        if (!admission.Active) return new() { Status = OperationStatus.Blocked, Operation = Summary(current.Operation) };
+        using var scope = new DeploymentExecutionScope(key!.DeploymentId, key.Generation, admission.ExecutionId!.Value);
         // The singleton executor alone owns serialization, the dispatch barrier and retry decisions.
         var result = await OperationCall(() => executor.ExecuteAsync(key!, context.CancellationToken), context);
         return new OperationReply

@@ -4,7 +4,8 @@ $snapshot = 'Q243 kernel k28 Uncertain dispatch-uncertain Confirmed observation-
 $unknown = 'Q243 kernel k28 unknown unknown unknown unknown u u u u u u false false'
 $longest = 'Q243 kernel k28 ObservationUnavailable observation-unavailable ObservationUnavailable observation-unavailable u u u u u u false false'
 $withStatus = @('S400','S401','S403','S404','S409','S422','unknown') | ForEach-Object { "$snapshot Reject $_ unknown" }
-foreach ($line in (@($snapshot, $unknown, $longest, "$longest Reject unknown unknown") + $withStatus)) {
+$withShape = @('rv-test','invalid-patch','invalid-other','other-422') | ForEach-Object { "$snapshot Reject S422 $_" }
+foreach ($line in (@($snapshot, $unknown, $longest, "$longest Reject unknown unknown") + $withStatus + $withShape)) {
     $parsed = Read-QualificationWorkloadEvidence kernel ("Q243 kernel entry start`n" + $line + "`nQ243 kernel K28 failed") 'private-error-sentinel'
     if ($parsed.Status -cne 'valid' -or ('Diagnostic workload: ' + $line.Substring(5)) -cnotin $parsed.Records -or -not $parsed.HasFailure) { throw 'Fixed K28 snapshot did not survive sanitized failure export.' }
     if (($parsed.Records -join "`n").Contains('private-error-sentinel')) { throw 'K28 snapshot retained private error output.' }
@@ -23,6 +24,7 @@ $bad = @(
     ($snapshot + ' Reject 422 unknown'),
     ($snapshot + ' Reject S500 unknown'),
     ($snapshot + ' Reject s422 unknown'),
+    ($snapshot + ' Reject S409 rv-test'),
     ($snapshot + ' Reject S422 protected-reason'),
     ($snapshot + ' Reject S422 unknown protected-message'),
     ($snapshot.Replace(' 2 1 1 2 0 0 ', ' 2 1 0 2 0 0 ') + ' Reject S422 unknown'),
@@ -41,4 +43,4 @@ if ((Read-QualificationWorkloadEvidence kernel $full '').Status -cne 'valid' -or
     (Read-QualificationWorkloadEvidence kernel ($full + "`nQ243 kernel entry start") '').Status -cne 'oversized') {
     throw 'K28 snapshot record cap changed.'
 }
-'PASS fixed K28 snapshot: sanitized failure retention, closed last rejected status and unknown reason, privacy, duplicate/mode/count/length rejection and unchanged record cap.'
+'PASS fixed K28 snapshot: sanitized failure retention, closed last rejected status and response shape, privacy, duplicate/mode/count/length rejection and unchanged record cap.'

@@ -8,16 +8,27 @@ internal static class DeploymentKernelK28Diagnostics
 
     // Fixed positions: lost outcome/code, recovery outcome/code, physical attempts, accepted/rejected
     // responses, lost/recovery/observed writes, accepted/recovery UID matches, last rejected PATCH
-    // status and reason. u = unknown count. The fixture never reads rejected-response content.
+    // status and reason. u = unknown count. Only the closed shape of the already-read API exception is retained.
     internal static string Format(KernelOutcome lostOutcome, string? lostCode, KernelOutcome recoveredOutcome, string? recoveredCode,
         int physical, int accepted, int rejected, int lostWrites, int recoveredWrites, int observedWrites,
-        bool acceptedUidMatches, bool recoveredUidMatches, RejectedPatchStatus lastRejectedStatus = RejectedPatchStatus.Unknown) =>
+        bool acceptedUidMatches, bool recoveredUidMatches, RejectedPatchStatus lastRejectedStatus = RejectedPatchStatus.Unknown,
+        DeploymentKernel.PatchRejectionShape shape = DeploymentKernel.PatchRejectionShape.Unknown) =>
         $"Q243 kernel k28 {Outcome(lostOutcome)} {Code(lostCode)} {Outcome(recoveredOutcome)} {Code(recoveredCode)} " +
         $"{Count(physical)} {Count(accepted)} {Count(rejected)} {Count(lostWrites)} {Count(recoveredWrites)} {Count(observedWrites)} " +
-        $"{(acceptedUidMatches ? "true" : "false")} {(recoveredUidMatches ? "true" : "false")} Reject {Status(rejected, lastRejectedStatus)} unknown";
+        $"{(acceptedUidMatches ? "true" : "false")} {(recoveredUidMatches ? "true" : "false")} Reject {Status(rejected, lastRejectedStatus)} {Shape(rejected, lastRejectedStatus, shape)}";
 
     private static string Status(int rejected, RejectedPatchStatus value) =>
         rejected is >= 1 and <= 3 && value is not RejectedPatchStatus.Unknown && Enum.IsDefined(value) ? value.ToString() : "unknown";
+
+    private static string Shape(int rejected, RejectedPatchStatus status, DeploymentKernel.PatchRejectionShape value) =>
+        rejected is >= 1 and <= 3 && status == RejectedPatchStatus.S422 ? value switch
+        {
+            DeploymentKernel.PatchRejectionShape.ResourceVersionTest => "rv-test",
+            DeploymentKernel.PatchRejectionShape.InvalidPatch => "invalid-patch",
+            DeploymentKernel.PatchRejectionShape.InvalidOther => "invalid-other",
+            DeploymentKernel.PatchRejectionShape.Other422 => "other-422",
+            _ => "unknown"
+        } : "unknown";
 
     private static string Count(int value) => value is >= 0 and <= 3 ? value.ToString(CultureInfo.InvariantCulture) : "u";
     private static string Outcome(KernelOutcome value) => value switch

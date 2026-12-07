@@ -317,10 +317,10 @@ function Format-QualificationJournal($Journal) {
 }
 
 # Only this finite workload channel is retained from child output, including on nonzero exit.
-function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[string]$ErrorOutput) {
+function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[string]$ErrorOutput,[switch]$FocusedConfiguredUpdate) {
     $invalid=[pscustomobject]@{Status='invalid';Records=@()}
     $oversized=[pscustomobject]@{Status='oversized';Records=@()}
-    if($Mode -cnotin @('kernel','configured')){return $invalid}
+    if($Mode -cnotin @('kernel','configured') -or ($FocusedConfiguredUpdate -and $Mode -cne 'configured')){return $invalid}
     if($Output.Length+$ErrorOutput.Length -gt 1048576){return $oversized}
     $passes=if($Mode -ceq 'kernel'){
         @('PASS kernel-K01-create-mtls',
@@ -469,7 +469,12 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
             }elseif($parts[2] -ceq 'handoffs'){
                 if($Mode -cne 'configured' -or $parts.Count -ne 10 -or $handoffs){return $invalid}
                 $last=-1;$missing=$false
-                foreach($value in $parts[3..9]){
+                $values=$parts[3..9]
+                if($FocusedConfiguredUpdate){
+                    if($parts[3] -ceq 'unknown' -or @($parts[4..7] | Where-Object {$_ -cne 'unknown'}).Count){return $invalid}
+                    $values=@($parts[3],$parts[8],$parts[9])
+                }
+                foreach($value in $values){
                     if($value -ceq 'unknown'){$missing=$true;continue}
                     if($missing -or $value -cnotmatch '^(0|[1-9][0-9]{0,5})$' -or [int]$value -gt 240000 -or [int]$value -lt $last){return $invalid}
                     $last=[int]$value
@@ -491,6 +496,9 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 if($Mode -cne 'configured' -or $parts.Count -lt 4){return $invalid}
                 $phase=$parts[3];$shape=$false
                 if($phase -cin @('WaitStart','RecipientWaitExpired','DrainStart','DrainComplete','DrainOwnershipRefused','DrainExhausted','HeldReadStart','HeldReadReturned','MembersOverflow')){$shape=$parts.Count -eq 4}
+                elseif($phase -ceq 'FinalWaitRemaining'){
+                    $shape=$parts.Count -eq 5 -and $parts[4] -cmatch '^(0|[1-9][0-9]{0,5})$' -and [int]$parts[4] -le 150000
+                }
                 elseif($phase -ceq 'WaitMembers'){
                     $shape=$parts.Count -eq 9 -and @($parts[4..6] | Where-Object {$_ -cnotmatch '^(0|[1-9]|1[0-6])$'}).Count -eq 0 -and $parts[7] -cin @('true','false') -and $parts[8] -ceq 'Unknown'
                     if($shape){$shape=[int]$parts[5] -le [int]$parts[4] -and [int]$parts[6] -le [int]$parts[4]}
@@ -576,7 +584,9 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                     $parts[13] -cnotin @('true','false') -or $parts[14] -cnotin @('true','false')){return $invalid}
                 foreach($index in 7..12){if($parts[$index] -cnotmatch '^([0-3]|u)$'){return $invalid}}
                 if($parts.Count -eq 18 -and ($parts[15] -cne 'Reject' -or
-                    $parts[16] -cnotin @('unknown','S400','S401','S403','S404','S409','S422') -or $parts[17] -cne 'unknown' -or
+                    $parts[16] -cnotin @('unknown','S400','S401','S403','S404','S409','S422') -or
+                    $parts[17] -cnotin @('unknown','rv-test','invalid-patch','invalid-other','other-422') -or
+                    ($parts[17] -cne 'unknown' -and $parts[16] -cne 'S422') -or
                     ($parts[16] -cne 'unknown' -and $parts[9] -cnotin @('1','2','3')))){return $invalid}
                 $k28Snapshot=$true
                 $records.Add('Diagnostic workload: '+$line.Substring(5))

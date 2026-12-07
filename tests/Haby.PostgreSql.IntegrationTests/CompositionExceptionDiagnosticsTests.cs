@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Haby.Application;
+using Haby.Persistence.PostgreSql;
 using Haby.TestDiagnostics;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -9,6 +11,119 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class HostFailureDiagnosticsTests
 {
+    private static void CheckPublicationReceipt(CompositionDiagnosticIdentity identity, string secret)
+    {
+        const string valid = "OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly";
+        var stage = CompositionDiagnosticStage.DiagnosticSentinel;
+        var observed = new List<string>();
+        using var provider = new CompositionExceptionDiagnostics(identity, () => stage,
+            _ => throw new InvalidOperationException(secret), observed.Add);
+        var logger = provider.CreateLogger(CompositionExceptionDiagnostics.PublicationCategory);
+        var eventId = new EventId(2292, "PublicationFailureTiming");
+        void Log(string value, EventId id) => logger.Log(LogLevel.Debug, id, value, null, (_, _) => throw new InvalidOperationException(secret));
+
+        Assert.False(logger.IsEnabled(LogLevel.Debug));
+        Log(valid, eventId);
+        stage = CompositionDiagnosticStage.PreviousSourceSuccessorSubmit;
+        Assert.True(logger.IsEnabled(LogLevel.Debug));
+        provider.CreateLogger(secret).Log(LogLevel.Debug, eventId, valid, null, static (value, _) => value);
+        Log(valid.Replace("503 503", "0 503", StringComparison.Ordinal), eventId);
+        Log(valid.Replace("LinkedOnly", secret, StringComparison.Ordinal), eventId);
+        Log(valid.Replace("Publication Cancelled", "Publication Stopped", StringComparison.Ordinal), eventId);
+        Log(valid, new EventId(1, "PublicationFailureTiming"));
+        Log(valid, new EventId(2292, secret));
+        Log(valid.Replace("OwnerLock", secret, StringComparison.Ordinal), eventId);
+        Log(valid.Replace("64021", "360001", StringComparison.Ordinal), eventId);
+        Log(valid.Replace("1 3 NoAmbiguousCommit", "65536 3 NoAmbiguousCommit", StringComparison.Ordinal), eventId);
+        Log(valid + "\n" + secret, eventId);
+        Log(valid.Replace("11111", "12001", StringComparison.Ordinal), eventId);
+        Log(valid.Replace("22222", "50001", StringComparison.Ordinal), eventId);
+        Log(valid.Replace(" 200 ", " 360001 ", StringComparison.Ordinal), eventId);
+        Assert.Empty(observed);
+        for (var index = 0; index < 3; index++) Log(valid, eventId);
+        Assert.Equal(new[] { valid, valid }, observed); // Two is visibly ambiguous to the reader.
+    }
+
+    private static void CheckWaitReceipt(CompositionDiagnosticIdentity identity, string secret)
+    {
+        var clock = new FixedWaitClock();
+        using var canceled = new CancellationTokenSource();
+        canceled.Cancel();
+        var stopped = canceled.Token;
+        Assert.Null(WaitFailureTiming.TryStart(null, clock, 0));
+        Assert.True(CompositionExceptionDiagnostics.IsWaitTiming("SampleClosure 42000 0 0 1 0 Deadline Capture 5386 7"));
+        Assert.False(CompositionExceptionDiagnostics.IsWaitTiming("SampleClosure 42000 0 0 1 0 Deadline Capture 5386 15"));
+        Assert.False(CompositionExceptionDiagnostics.IsWaitTiming("SampleClosure 42000 0 0 1 0 Deadline Capture 42001 7"));
+        Assert.False(CompositionExceptionDiagnostics.IsWaitTiming("Gate 42000 0 0 0 0 Deadline Capture 5386 7"));
+
+        foreach (var (phase, outcome, caller, linked, closure, window, expected) in new[]
+        {
+            (WaitFailureStage.Gate, GenerationReadinessOutcome.Deadline, default(CancellationToken), stopped, default(CancellationToken), false, "Gate 42000 0 1 0 0 Deadline"),
+            (WaitFailureStage.SampleClosure, GenerationReadinessOutcome.Deadline, default, default, stopped, false, "SampleClosure 42000 0 0 1 0 Deadline"),
+            (WaitFailureStage.FinishClosure, GenerationReadinessOutcome.Deadline, default, stopped, stopped, false, "FinishClosure 42000 0 1 1 0 Deadline"),
+            (WaitFailureStage.Sample, GenerationReadinessOutcome.Canceled, stopped, stopped, default, false, "Sample 42000 1 1 0 0 Canceled"),
+            (WaitFailureStage.Prepare, GenerationReadinessOutcome.Deadline, default, default, default, false, "Prepare 42000 0 0 0 0 Deadline"),
+            (WaitFailureStage.Inspect, GenerationReadinessOutcome.Deadline, default, default, default, true, "Inspect 42000 0 0 0 1 Deadline")
+        })
+        {
+            var stage = CompositionDiagnosticStage.DiagnosticSentinel;
+            var observed = new List<string>();
+            using var provider = new CompositionExceptionDiagnostics(identity, () => stage,
+                _ => throw new InvalidOperationException(secret), writeWait: observed.Add);
+            var logger = provider.CreateLogger(CompositionExceptionDiagnostics.WaitCategory);
+            Assert.Null(WaitFailureTiming.TryStart(logger, clock, 0));
+            stage = CompositionDiagnosticStage.PreviousSourceSuccessorWait;
+            var timing = Assert.IsType<WaitFailureTiming>(WaitFailureTiming.TryStart(logger, clock, 0));
+            timing.Mark(phase, closure);
+            timing.Emit(GenerationReadinessOutcome.Observed, caller, linked);
+            var eventId = new EventId(WaitFailureTiming.EventNumber, WaitFailureTiming.EventName);
+            logger.Log(LogLevel.Debug, eventId, secret, null, static (value, _) => value);
+            logger.Log(LogLevel.Debug, eventId, "Gate 42000 0 0 1 0 Deadline", null, static (value, _) => value);
+            logger.Log(LogLevel.Debug, eventId, "Gate 42000 0 0 0 0 Canceled", null, static (value, _) => value);
+            logger.Log(LogLevel.Debug, eventId, "Gate 360001 0 1 0 0 Deadline", null, static (value, _) => value);
+            Assert.Empty(observed);
+            for (var index = 0; index < 3; index++) timing.Emit(outcome, caller, linked, window);
+            Assert.Equal(new[] { expected, expected }, observed);
+        }
+        var phases = new List<string>();
+        using var phaseProvider = new CompositionExceptionDiagnostics(identity, () => CompositionDiagnosticStage.PreviousSourceSuccessorWait,
+            _ => throw new InvalidOperationException(secret), writeWait: phases.Add);
+        var phaseLogger = phaseProvider.CreateLogger(CompositionExceptionDiagnostics.WaitCategory);
+        var closureTiming = Assert.IsType<WaitFailureTiming>(WaitFailureTiming.TryStart(phaseLogger, clock, 0));
+        closureTiming.Mark(WaitFailureStage.SampleClosure, stopped);
+        clock.Timestamp = 32000;
+        closureTiming.MarkClosure(SampleClosurePhase.Promotion);
+        clock.Timestamp = 33600;
+        closureTiming.MarkClosure(SampleClosurePhase.Lock);
+        closureTiming.MarkClosure(SampleClosurePhase.Guards);
+        clock.Timestamp = 33700;
+        closureTiming.MarkClosure(SampleClosurePhase.Capture);
+        clock.Timestamp = 42000;
+        closureTiming.Emit(GenerationReadinessOutcome.Observed, default);
+        Assert.Empty(phases);
+        closureTiming.Emit(GenerationReadinessOutcome.Deadline, default);
+        Assert.Equal("SampleClosure 42000 0 0 1 0 Deadline Capture 8300 7", Assert.Single(phases));
+        closureTiming.Mark(WaitFailureStage.SampleClosure, stopped);
+        closureTiming.MarkClosure(SampleClosurePhase.Lock);
+        closureTiming.MarkClosure(SampleClosurePhase.Guards);
+        closureTiming.MarkClosure(SampleClosurePhase.Persist);
+        closureTiming.MarkClosure(SampleClosurePhase.Closed);
+        closureTiming.Emit(GenerationReadinessOutcome.Deadline, default);
+        Assert.Equal("SampleClosure 42000 0 0 1 0 Deadline Closed 0 38", phases[1]);
+
+        using var broken = new CompositionExceptionDiagnostics(identity, () => CompositionDiagnosticStage.PreviousSourceSuccessorWait,
+            _ => { }, writeWait: _ => throw new InvalidOperationException(secret));
+        WaitFailureTiming.TryStart(broken.CreateLogger(CompositionExceptionDiagnostics.WaitCategory), clock, 0)!
+            .Emit(GenerationReadinessOutcome.Deadline, default);
+    }
+
+    private sealed class FixedWaitClock : TimeProvider
+    {
+        public override long TimestampFrequency => 1000;
+        internal long Timestamp { get; set; } = 42000;
+        public override long GetTimestamp() => Timestamp;
+    }
+
     private sealed class DiagnosticSecretException : Exception
     {
         public override string Message => throw new InvalidOperationException("SECRET-MESSAGE-MUST-NOT-BE-READ");
@@ -39,6 +154,8 @@ public sealed partial class HostFailureDiagnosticsTests
         Assert.All(captured.Frames, frame => { Assert.True(frame.Length <= CompositionExceptionDiagnostics.MaxName); Assert.DoesNotContain('/', frame); Assert.DoesNotContain('\\', frame); Assert.DoesNotContain(':', frame); });
         Assert.DoesNotContain(secret, lines.Single());
         Assert.DoesNotContain("SECRET-", lines.Single());
+        CheckPublicationReceipt(identity, secret);
+        CheckWaitReceipt(identity, secret);
         var root = Path.Combine(Path.GetTempPath(), "haby-composition-sentinel-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try

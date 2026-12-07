@@ -81,6 +81,8 @@ public sealed class CliCommitPresentationTests
         Assert.Equal("desiredStateOnly", data.GetProperty("stateMeaning"u8).GetString());
         Assert.Equal("original-plan", data.GetProperty("commit"u8).GetProperty("planId"u8).GetString());
         Assert.False(data.TryGetProperty("appliedGeneration"u8, out _));
+        Assert.Equal("executionInProgress", CommitPresentation.Outcome(CommitStatus.ExecutionInProgress));
+        Assert.Equal(1, CommitPresentation.Exit(new() { Status = CommitStatus.ExecutionInProgress }));
     }
 
     [Theory]

@@ -1,11 +1,16 @@
+using System.Data;
 using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Haby.Persistence.PostgreSql;
 
 internal static partial class DurableAggregateCompletion
 {
+    internal sealed record ConfirmationProviderInputs(Guid Deployment, long Generation, Guid Environment, Guid Application,
+        string Fingerprint, ProviderValidationInputs Inputs);
+
     internal enum EvidencePurpose { Aggregate, Publication, InternalResourceStage }
     internal sealed record PendingResult(DurableOperationKey Key, Guid AttemptId, ExternalOperationOutput? Output);
     internal sealed record ValidatedCandidate(PendingResult Request, long AttemptNumber, DateTimeOffset? DispatchedAt);
@@ -24,8 +29,8 @@ internal static partial class DurableAggregateCompletion
     internal static Task<ReadinessMetadata?> InspectMetadataAsync(ManifestCatalogDbContext db, Guid deployment,
         long generation, IEnumerable<IExternalOperationOutputContract> registrations,
         IEnumerable<IProviderConfigurationCodec> codecs, CancellationToken token,
-        DurableActionAdmission? admission = null, PendingResult? pending = null, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false) =>
-        InspectMetadataCoreAsync(db, deployment, generation, registrations, codecs, token, admission, pending, internalResourceStage ? EvidencePurpose.InternalResourceStage : EvidencePurpose.Aggregate, completedRead, referenceHistory);
+        DurableActionAdmission? admission = null, PendingResult? pending = null, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, ConfirmationProviderInputs? confirmationInputs = null) =>
+        InspectMetadataCoreAsync(db, deployment, generation, registrations, codecs, token, admission, pending, internalResourceStage ? EvidencePurpose.InternalResourceStage : EvidencePurpose.Aggregate, completedRead, referenceHistory, joinFrozen, snapshotProviderInputs, confirmationInputs);
 
     internal static Task<ReadinessMetadata?> InspectPublicationAsync(ManifestCatalogDbContext db, PendingResult pending,
         IEnumerable<IExternalOperationOutputContract> registrations, IEnumerable<IProviderConfigurationCodec> codecs,
@@ -35,7 +40,7 @@ internal static partial class DurableAggregateCompletion
     private static async Task<ReadinessMetadata?> InspectMetadataCoreAsync(ManifestCatalogDbContext db, Guid deployment,
         long generation, IEnumerable<IExternalOperationOutputContract> registrations,
         IEnumerable<IProviderConfigurationCodec> codecs, CancellationToken token,
-        DurableActionAdmission? admission, PendingResult? pending, EvidencePurpose purpose, bool completedRead = false, bool referenceHistory = false)
+        DurableActionAdmission? admission, PendingResult? pending, EvidencePurpose purpose, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, ConfirmationProviderInputs? confirmationInputs = null)
     {
         try
         {
@@ -97,7 +102,7 @@ internal static partial class DurableAggregateCompletion
                         graph.Nodes.Select(x => x.ResourceId.Value), graph.ReusedResources.Select(x => x.Resource.Value)) ||
                     graph.Nodes.Count + graph.ReusedResources.Count == 0 && !(row.InternalEffects && InternalResourceStage.IsEmpty(inputs, graph))) return null;
                 var sourceRead = completedRead || number != generation && (target.Correction is not null || target.WorkloadUpdate is not null);
-                if (row.InternalEffects) _ = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, row, token) : sourceRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, row, token) : await InternalGenerationAuthority.RequireStageAsync(db, row, token);
+                if (row.InternalEffects) _ = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, row, token) : sourceRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, row, token) : await InternalGenerationAuthority.RequireStageAsync(db, row, token, joinFrozen);
                 if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != row.Fingerprint || admission is not null && !admission.Supports(graph)) return null;
                 var revision = await db.Revisions.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationRecordId == row.ApplicationRecordId && x.LocalRevisionNumber == row.RevisionNumber, token);
                 if (revision is null) return null;
@@ -116,7 +121,7 @@ internal static partial class DurableAggregateCompletion
                         ? matches is not [var validator] || node.RequiredOutput != validator.Identity
                         : matches.Length != 0 || node.RequiredOutput is not null) return null;
                 }
-                if (admission is not null && !await ValidateSourceGraphAsync(db, row, inputs, graph, typedCodecs, admission, token, completedRead, referenceHistory)) return null;
+                if (admission is not null && !await ValidateSourceGraphAsync(db, row, inputs, graph, typedCodecs, admission, token, completedRead, referenceHistory, joinFrozen)) return null;
                 sources.Add(new(row, inputs, graph, selected));
             }
             // All registration identities and accepted source contexts above precede
@@ -124,8 +129,27 @@ internal static partial class DurableAggregateCompletion
             var credentials = new List<PreparedCredential>();
             ValidatedCandidate? validatedCandidate = null;
             var complete = true;
+            if (confirmationInputs is { } scoped && (purpose != EvidencePurpose.InternalResourceStage ||
+                sources is not [var exact] || exact.Row.DeploymentId != scoped.Deployment || exact.Row.Generation != scoped.Generation ||
+                exact.Row.EnvironmentRecordId != scoped.Environment || exact.Row.ApplicationRecordId != scoped.Application ||
+                exact.Row.Fingerprint != scoped.Fingerprint))
+                return null;
             foreach (var source in sources)
             {
+                // Receipt membership is a partition of the validated frozen graph.
+                // Keep the full positive proof inside this source and snapshot only.
+                Dictionary<DurableOperationKey, ResourceObservationReceipt>? observations =
+                    purpose == EvidencePurpose.InternalResourceStage && !referenceHistory &&
+                    source.Row.Generation == generation &&
+                    source.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource &&
+                    InternalResourceStage.IsInitialObservedAcquisition(source.Inputs, source.Graph) &&
+                    db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel == IsolationLevel.RepeatableRead
+                    ? new() : null;
+                var capturedInputs = confirmationInputs?.Inputs ?? (snapshotProviderInputs && purpose == EvidencePurpose.InternalResourceStage &&
+                    source.Row.Generation == generation &&
+                    source.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource &&
+                    InternalResourceStage.IsInitialObservedAcquisition(source.Inputs, source.Graph)
+                    ? await CaptureProviderValidationInputsAsync(db, source.Row, source.Inputs, token) : null);
                 var ids = source.Nodes.Select(x => x.Id.Value).ToArray();
                 var operationsQuery = db.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == source.Row.Generation);
                 if (closure is not null || source.Row.InternalEffects) operationsQuery = operationsQuery.Where(x => ids.Contains(x.OperationId));
@@ -172,10 +196,21 @@ internal static partial class DurableAggregateCompletion
                     {
                         if (node.Action.Admission.Mode != ResourceAcquisitionMode.Provision)
                         {
-                            var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(db, new(Haby.Domain.ApplicationDeploymentId.Parse(deployment.ToString()),
-                                Haby.Domain.DeploymentGeneration.Create(source.Row.Generation), node.Id), token);
-                            if (receipt is null || node.Action.Admission.Mode == ResourceAcquisitionMode.Reference && !referenceHistory &&
-                                !await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(db, new(Haby.Domain.ApplicationDeploymentId.Parse(deployment.ToString()), Haby.Domain.DeploymentGeneration.Create(source.Row.Generation), node.Id), token) ||
+                            var key = new DurableOperationKey(Haby.Domain.ApplicationDeploymentId.Parse(deployment.ToString()),
+                                Haby.Domain.DeploymentGeneration.Create(source.Row.Generation), node.Id);
+                            var receipt = observations?.GetValueOrDefault(key);
+                            if (receipt is null)
+                            {
+                                receipt = await ResourceObservationReceiptIntegrity.ReadAsync(db, key, token, knownSource: source.Row);
+                                if (receipt is null) return null;
+                                if (observations is not null)
+                                    foreach (var member in receipt.Operations)
+                                        observations.Add(member.Key, receipt);
+                            }
+                            if (node.Action.Admission.Mode == ResourceAcquisitionMode.Reference && !referenceHistory &&
+                                !(observations is null
+                                    ? await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(db, key, token, knownSource: source.Row)
+                                    : await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(db, receipt, token)) ||
                                 contracts.Single(x => x.Producer == node.Action) is not IResourceObservationOutputContract observation || !observation.ValidateObservationEvidence(
                                 new(source.Inputs, source.Graph, node, source.Inputs.Configuration!.Manifest.Spec), receipt.Evidence)) return null;
                         }
@@ -195,7 +230,7 @@ internal static partial class DurableAggregateCompletion
                         var validator = contracts.Single(x => x.Producer == node.Action);
                         if (rows is not [var output] || node.RequiredOutput != new ExternalOperationOutputIdentity(output.Contract, output.Key) ||
                             !validator.Validate(node, new(output.Contract, output.Key, output.Payload)) ||
-                            !await ValidateTypedOutputAsync(db, source.Row, source.Inputs, source.Graph, node, output, validator, typedCodecs, token, publication: purpose == EvidencePurpose.Publication)) return null;
+                            !await ValidateTypedOutputAsync(db, source.Row, source.Inputs, source.Graph, node, output, validator, typedCodecs, token, publication: purpose == EvidencePurpose.Publication, capturedInputs: capturedInputs)) return null;
                     }
                     else if (rows.Length != 0) return null;
                 }
@@ -215,7 +250,7 @@ internal static partial class DurableAggregateCompletion
 
     private static async Task<bool> ValidateSourceGraphAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         DurablePlanningInputs inputs, DurableOperationGraph graph, IProviderConfigurationCodec[] codecs,
-        DurableActionAdmission admission, CancellationToken token, bool completedRead = false, bool referenceHistory = false)
+        DurableActionAdmission admission, CancellationToken token, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false)
     {
         if (source.InternalEffects && InternalResourceStage.IsEmpty(inputs, graph))
         {
@@ -228,7 +263,7 @@ internal static partial class DurableAggregateCompletion
             graph = new(graph.Nodes, graph.ReusedResources, graph.Baseline, graph.RetainedResources)
             { Import = graph.Import, Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups };
         }
-        return await ResourceProviderDispatch.ValidateCreationAsync(db, inputs, graph, codecs, admission, token);
+        return await ResourceProviderDispatch.ValidateCreationAsync(db, inputs, graph, codecs, admission, token, joinFrozen);
     }
     internal static async Task<bool> CheckCredentialMetadataAsync(ManifestCatalogDbContext db, ReadinessMetadata metadata, CancellationToken token)
     {

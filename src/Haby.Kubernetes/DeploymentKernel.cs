@@ -15,6 +15,10 @@ namespace Haby.Kubernetes;
 /// <summary>Bounded adapter kernel. It neither persists dispatch authority nor advances Haby lifecycle state.</summary>
 public sealed partial class DeploymentKernel
 {
+    internal enum PatchRejectionShape { Unknown, ResourceVersionTest, InvalidPatch, InvalidOther, Other422 }
+    internal bool CapturePatchRejectionShape { get; init; }
+    internal PatchRejectionShape LastPatchRejectionShape { get; private set; }
+
     private readonly KubernetesBinding _binding;
     private readonly Func<RecipientObservationOptions, CancellationToken, ValueTask<KernelClient>> _connectRecipients;
     private readonly Func<CancellationToken, ValueTask<KernelClient>> _connect;
@@ -79,6 +83,7 @@ public sealed partial class DeploymentKernel
                 }
                 catch (HttpOperationException error) when (IsResourceVersionTestRejection(error))
                 {
+                    if (CapturePatchRejectionShape) LastPatchRejectionShape = PatchRejectionShape.ResourceVersionTest;
                     dispatchInFlight = false;
                     if (writes >= 3 || clock.Elapsed >= TimeSpan.FromSeconds(10)) return new(KernelOutcome.Conflict, "precondition-limit", writes);
                     // A positively rejected test changed nothing. Next iteration reads and validates everything again.
@@ -94,6 +99,8 @@ public sealed partial class DeploymentKernel
         catch (HttpOperationException error)
         {
             var status = (int?)error.Response?.StatusCode;
+            if (CapturePatchRejectionShape && dispatchInFlight && intent.ExpectedUid is not null && status == 422)
+                LastPatchRejectionShape = ClassifyOtherPatchRejection(error.Response?.Content);
             if (dispatchInFlight && status is not (400 or 401 or 403 or 404 or 409 or 422)) return new(KernelOutcome.Uncertain, "dispatch-uncertain", writes);
             return new(KernelOutcome.Conflict, status is 401 or 403 ? "api-access-denied" : "api-conflict", writes);
         }
@@ -140,6 +147,8 @@ public sealed partial class DeploymentKernel
             using var account = await client.CoreV1.ReadNamespacedServiceAccountWithHttpMessagesAsync(runtime.ServiceAccount, intent.Namespace, cancellationToken: token);
             Need(account.Body.Metadata.Name == runtime.ServiceAccount && account.Body.Metadata.NamespaceProperty == intent.Namespace &&
                 account.Body.Metadata.Uid == runtime.ServiceAccountUid && account.Body.AutomountServiceAccountToken == false &&
+                (!intent.ActivatesAdoptedDelivery || KubernetesAdoptionOwnership.ActiveWithoutOwner(
+                    account.Body.Metadata.DeletionTimestamp is not null, account.Body.Metadata.OwnerReferences is { Count: > 0 })) &&
                 account.Body.Metadata.Labels is { } labels && labels.TryGetValue(OwnerKey, out var owner) && owner == intent.Owner.ToString("N") &&
                 labels.TryGetValue(ManagedKey, out var managed) && managed == intent.ManagedWorkload.ToString("N"), "runtime-account-unconfirmed");
         }
@@ -151,6 +160,29 @@ public sealed partial class DeploymentKernel
         try { using var response = await client.AppsV1.ReadNamespacedDeploymentWithHttpMessagesAsync(i.Name, i.Namespace, cancellationToken: token); return DeploymentObjects.Read(response.Body); }
         catch (HttpOperationException error) when (error.Response?.StatusCode == HttpStatusCode.NotFound) { return null; }
     }
+    private static PatchRejectionShape ClassifyOtherPatchRejection(string? content)
+    {
+        if (content is not { Length: > 0 and <= 131072 }) return PatchRejectionShape.Unknown;
+        try
+        {
+            using var json = JsonDocument.Parse(content);
+            var root = json.RootElement;
+            if (root.GetProperty("code"u8).GetInt32() != 422 || root.GetProperty("reason"u8).GetString() is not { Length: > 0 } reason)
+                return PatchRejectionShape.Unknown;
+            if (reason != "Invalid") return PatchRejectionShape.Other422;
+            if (root.TryGetProperty("details"u8, out var details) && details.ValueKind == JsonValueKind.Object &&
+                details.TryGetProperty("causes"u8, out var causes) && causes.ValueKind == JsonValueKind.Array && causes.GetArrayLength() == 1 &&
+                causes[0].TryGetProperty("field"u8, out var field) && field.GetString() == "patch" &&
+                causes[0].TryGetProperty("reason"u8, out var cause) && cause.GetString() == "FieldValueInvalid")
+                return PatchRejectionShape.InvalidPatch;
+            return PatchRejectionShape.InvalidOther;
+        }
+        catch (Exception malformed) when (malformed is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            return PatchRejectionShape.Unknown;
+        }
+    }
+
     internal static bool IsResourceVersionTestRejection(HttpOperationException error)
     {
         if ((int?)error.Response?.StatusCode != 422 || error.Response.Content is not { Length: <= 131072 } body) return false;

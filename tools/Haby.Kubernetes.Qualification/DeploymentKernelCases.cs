@@ -137,13 +137,17 @@ internal static class DeploymentKernelCases
             var lostPatch = Decode(Encode(DeploymentKernelK28Fixture.Patch(patchFixture, fixtureUid)));
             using (var patchLoss = new DeploymentKernelAcceptedLoss(patch: true))
             {
-                var lost = await Kernel(null, patchLoss).ExecuteAsync(lostPatch, token);
+                var patchKernel = new DeploymentKernel(binding, ct => KubernetesClientFactory.CreateFixture(connection, secrets, [patchLoss], ct))
+                {
+                    CapturePatchRejectionShape = true
+                };
+                var lost = await patchKernel.ExecuteAsync(lostPatch, token);
                 using var counter = new CountHandler();
                 var recovered = await Kernel(null, counter).ObserveAsync(Decode(Encode(lostPatch)), token);
                 Console.WriteLine(DeploymentKernelK28Diagnostics.Format(lost.Outcome, lost.Code, recovered.Outcome, recovered.Code,
                     patchLoss.Dispatches, patchLoss.AcceptedResponses, patchLoss.RejectedResponses, lost.WriteDispatches, recovered.WriteDispatches,
                     counter.Writes, patchLoss.AcceptedUid == fixtureUid, recovered.Receipt?.Uid == fixtureUid,
-                    patchLoss.LastRejectedPatchStatus));
+                    patchLoss.LastRejectedPatchStatus, patchKernel.LastPatchRejectionShape));
                 Check(lost is { Outcome: KernelOutcome.Uncertain, WriteDispatches: >= 1 and <= 3 } && patchLoss.Dispatches == lost.WriteDispatches &&
                     patchLoss.AcceptedResponses == 1 && patchLoss.AcceptedUid == fixtureUid &&
                     recovered is { Outcome: KernelOutcome.Confirmed, WriteDispatches: 0 } && counter.Writes == 0 &&

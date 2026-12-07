@@ -25,12 +25,13 @@ public sealed class PostgreSqlDatabaseRecovery(IDurableOperationJournal operatio
         if (!await IsStandaloneAsync(operation, cancellationToken))
             shape = (null, DurableOperationReason.InputUnavailable, false);
         Guid? uncertainAttempt = null;
-        if (shape.Input is not null && operation.State == DurableOperationState.NeedsAttention && operation.AttemptId is { } attemptId)
+        if (shape.Input is not null && operation.State is DurableOperationState.NeedsAttention or DurableOperationState.Dispatching &&
+            operation.AttemptId is { } attemptId)
         {
             var attempts = await operations.FindAttemptsAsync(key, cancellationToken);
             if (attempts.Count(attempt => attempt.AttemptId == attemptId &&
                     attempt.AttemptNumber == operation.AttemptNumber && attempt.DispatchedAt is not null &&
-                    attempt.FinishedAt is not null && attempt.Outcome == DurableAttemptOutcome.Uncertain) == 1)
+                    IsRecoveryAttempt(operation, attempt)) == 1)
                 uncertainAttempt = attemptId;
         }
         var reason = shape.Reason ?? operation.Reason;
@@ -67,15 +68,13 @@ public sealed class PostgreSqlDatabaseRecovery(IDurableOperationJournal operatio
             return new PostgreSqlDatabaseAssignmentResult(PostgreSqlDatabaseAssignmentOutcome.AlreadyAssigned,
                 existing.Receipt);
 
-        if (operation.State != DurableOperationState.NeedsAttention ||
-            operation.Reason != DurableOperationReason.UncertainAfterDispatch ||
-            operation.AttemptId != command.ExpectedAttemptId || operation.DispatchedAt is null ||
-            operation.FinalizedAt is null)
+        if (operation.State is not (DurableOperationState.NeedsAttention or DurableOperationState.Dispatching) ||
+            operation.AttemptId != command.ExpectedAttemptId || operation.DispatchedAt is null)
             return Rejected();
         var attempts = await operations.FindAttemptsAsync(command.Key, cancellationToken);
         if (attempts.Count(attempt => attempt.AttemptId == command.ExpectedAttemptId &&
                 attempt.AttemptNumber == operation.AttemptNumber && attempt.DispatchedAt is not null &&
-                attempt.FinishedAt is not null && attempt.Outcome == DurableAttemptOutcome.Uncertain) != 1)
+                IsRecoveryAttempt(operation, attempt)) != 1)
             return Rejected();
 
         PostgreSqlDatabaseAbsenceOutcome absence;
@@ -89,6 +88,16 @@ public sealed class PostgreSqlDatabaseRecovery(IDurableOperationJournal operatio
 
         return await decisions.TryAssignAsync(command, clock.GetUtcNow(), cancellationToken);
     }
+
+    private static bool IsRecoveryAttempt(DurableOperation operation, DurableOperationAttempt attempt) =>
+        operation.DispatchedAt == attempt.DispatchedAt && (operation.State switch
+        {
+            DurableOperationState.Dispatching => operation.FinalizedAt is null && attempt.FinishedAt is null && attempt.Outcome is null,
+            DurableOperationState.NeedsAttention => operation.Reason == DurableOperationReason.UncertainAfterDispatch &&
+                operation.FinalizedAt is not null && operation.FinalizedAt == attempt.FinishedAt &&
+                attempt.Outcome == DurableAttemptOutcome.Uncertain,
+            _ => false
+        });
 
     private async ValueTask<bool> IsStandaloneAsync(DurableOperation operation, CancellationToken cancellationToken)
     {

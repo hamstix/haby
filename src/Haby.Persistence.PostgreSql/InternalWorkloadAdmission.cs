@@ -19,6 +19,15 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         ManifestCatalogDbContext db, DurablePlanningInputs inputs, string applicationVersion,
         IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token, DurableOperationGraph? graph = null)
     {
+        WorkloadAdoptionIntent? retained = null;
+        if (graph?.Baseline is { } baseline && inputs.Acquisitions.WorkloadAdoption is null)
+        {
+            var id = Guid.Parse(baseline.Deployment.ToString());
+            var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x =>
+                x.DeploymentId == id && x.Generation == baseline.Generation && x.Fingerprint == baseline.Fingerprint, token);
+            retained = source?.Inputs().Acquisitions.WorkloadAdoption;
+            if (retained?.Source != AdoptionConfigurationSource.PreviousSource) retained = null;
+        }
         inputs.Validate();
         var spec = inputs.Providers.Declaration.Spec;
         if (spec.Parameters.Count != 0 || spec.Exports.Count != 0) throw new InvalidDataException("Internal preparation admission refused.");
@@ -59,6 +68,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                     ?? throw new InvalidDataException("Archived adoption proof unavailable.")
                 };
             }
+            if (retained is not null) context = context with { RetainedAdoption = retained.RequireMember(subject).Member };
             var documents = handler.PreparationDocuments(context);
             if (documents.Distinct().Count() != documents.Count || documents.Any(id =>
                 !inputs.Configuration!.Layouts.Single(x => x.Component == subject.Component).Documents.Any(d => d.Definition.Id == id)))

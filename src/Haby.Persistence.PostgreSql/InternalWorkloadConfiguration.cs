@@ -20,11 +20,12 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
         serialization.RunDeploymentAsync(accepted.DeploymentId, () => PrepareCoreAsync(accepted, actor, token), token);
 
     // Submission already owns the same singleton deployment gate.
-    internal async ValueTask<WorkloadConfigurationPreparation> PrepareCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token)
+    internal async ValueTask<WorkloadConfigurationPreparation> PrepareCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token,
+        PublicationFailureTiming? timing = null)
     {
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);
         using var reuse = await new PostgreSqlDurableOperationJournal(contexts, outputs, codecs, reuseVerifiers)
-            .ValidateInternalReuseAsync(accepted.DeploymentId, accepted.Generation, admission, token);
+            .ValidateInternalReuseAsync(accepted.DeploymentId, accepted.Generation, admission, token, timing: timing);
         if (reuse.Status != ResourceReuseValidationStatus.Confirmed) throw new InvalidDataException($"Imported Resource reuse refused: {reuse.Status}.");
         var authority = new Authority(this, accepted, reuse);
         IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> selection;

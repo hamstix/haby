@@ -217,6 +217,8 @@ public static class OperatorHostApplication
             builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalAdoptionTakeoverAction(p.GetRequiredService<ISecretStore>(), role));
         builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalRuntimeIdentityAction(p.GetRequiredService<ISecretStore>(), adoptionAccountOnly: true));
         builder.Services.AddSingleton<IInternalActionHandler, InternalAdoptionHeadlessAction>();
+        builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalRuntimeIdentityAction(
+            p.GetRequiredService<ISecretStore>(), activateAdoptedDelivery: true));
         builder.Services.AddSingleton<InternalWorkloadConfiguration>(p => new(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<PostgreSqlDurableDeploymentPlanner>(), p.GetRequiredService<PostgreSqlConfigurationDocumentStore>(),
@@ -237,7 +239,7 @@ public static class OperatorHostApplication
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<InternalWorkloadConfiguration>(), p.GetRequiredService<InternalDurableActions>(),
             p.GetRequiredService<InternalRuntimeIdentityPreparation>(), p.GetRequiredService<InternalRuntimePublicationPreparation>(),
-            p.GetRequiredService<DurableOperationSerialization>(), submitOptions, InternalDeploymentAction.Create));
+            p.GetRequiredService<DurableOperationSerialization>(), submitOptions, InternalDeploymentAction.Create, p.GetRequiredService<ILogger<PostgreSqlWorkloadSubmission>>()));
         int ObservationSetting(string name, int fallback)
         {
             var key = "Haby:WorkloadObservation:" + name;
@@ -265,7 +267,8 @@ public static class OperatorHostApplication
         builder.Services.AddSingleton<IOperatorRolloutObservation>(p => new PostgreSqlOperatorRolloutObservation(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<InternalWorkloadConfiguration>(), p.GetRequiredService<InternalDurableActions>(), observationLimits,
-            p.GetRequiredService<TimeProvider>(), InternalDeploymentAction.Create, InternalRuntimeIdentityAction.Create, batchLimits));
+            p.GetRequiredService<TimeProvider>(), InternalDeploymentAction.Create, InternalRuntimeIdentityAction.Create, batchLimits,
+            p.GetRequiredService<ILogger<PostgreSqlOperatorRolloutObservation>>()));
         builder.Services.AddSingleton<IProviderAliasResolver, PostgreSqlProviderAliasResolver>();
         builder.Services.AddPostgreSqlDurableDesiredStateCommitter();
         // Explicit pilot storage choice under ADR-006: database rows and backups contain recoverable secrets.

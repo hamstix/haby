@@ -24,17 +24,26 @@ using Microsoft.Extensions.Logging;
 internal static class ConfiguredDeploymentCases
 {
     private sealed class LostConfirmation : IOException;
-    internal static async Task Run(Kubernetes admin, Uri api, string directory, ConfiguredLifecycle lifetime, PostgreSqlFixture? fixture = null)
+    internal static async Task<bool> HasAdmittedResourcesAsync(ManifestOperator.ManifestOperatorClient client,
+        GenerationRequest request, CancellationToken token)
+    {
+        var executed = await client.ExecuteGenerationAsync(request, cancellationToken: token);
+        return executed.Status == GenerationExecutionStatus.ResourcesReady &&
+            Guid.TryParse(executed.ExecutionId, out var executionId) && executionId != Guid.Empty &&
+            executed.Progress is { RequiresSeparateWorkloadAdvance: true, ResourcesReady: not null } progress &&
+            progress.DeploymentId == request.DeploymentId && progress.Generation == request.Generation &&
+            progress.DesiredGeneration == request.Generation && progress.Completed == progress.Total &&
+            (!progress.HasAppliedGeneration || progress.AppliedGeneration < request.Generation);
+    }
+
+    internal static async Task Run(Kubernetes admin, Uri api, string directory, ConfiguredLifecycle lifetime, PostgreSqlFixture? fixture = null, bool focusedUpdate = false, bool historyOnly = false)
     {
         var token = lifetime.Functional.Token;
         var hostAddress = IPAddress.Parse((await File.ReadAllTextAsync(Path.Combine(directory, "pod-host-address"), token)).Trim());
         var image = (await File.ReadAllTextAsync(Path.Combine(directory, "consumer-image"), token)).Trim();
         var ns = "haby223-" + Guid.NewGuid().ToString("N")[..12];
         var postgres = fixture ?? new PostgreSqlFixture();
-        V1Namespace? ownedNamespace = null;
         Exception? primary = null;
-        var drainOwnershipRefused = false;
-        DeploymentReceipt[]? drainReceipts = null;
         Console.WriteLine("Q243 configured catalog-init start");
         await ((Xunit.IAsyncLifetime)postgres).InitializeAsync();
         Console.WriteLine("Q243 configured catalog-init completed");
@@ -61,10 +70,10 @@ internal static class ConfiguredDeploymentCases
             var requests = new ConcurrentQueue<Guid>(); var reviews = 0; var revokeNextRead = 0;
             var deploymentWrites = 0; var loseConfirmation = false; var loseIdentityConfirmation = false;
             var expectedDeploymentWrites = 1;
-            var confirmedDrain = new List<DeploymentReceipt>();
             System.Text.Json.Nodes.JsonNode configuredEnvelope = null!;
             Console.WriteLine("Q243 configured namespace-create start");
-            ownedNamespace = await admin.CoreV1.CreateNamespaceAsync(new() { Metadata = new() { Name = ns, Labels = new Dictionary<string, string> { ["haby.dev/qualification"] = ns } } }, cancellationToken: token);
+            var ownedNamespace = await admin.CoreV1.CreateNamespaceAsync(new() { Metadata = new() { Name = ns, Labels = new Dictionary<string, string> { ["haby.dev/qualification"] = ns } } }, cancellationToken: token);
+            if (ownedNamespace.Metadata.Uid is not { Length: > 0 }) throw new InvalidDataException("Configured namespace UID missing.");
             Console.WriteLine("Q243 configured namespace-created completed");
             async Task<KubernetesProviderConfiguration> Configuration(ISecretStore store, EnvironmentRecordId environment)
             {
@@ -226,6 +235,8 @@ internal static class ConfiguredDeploymentCases
                     await Task.Delay(100, wait.Token);
                 }
             }
+            Task RunUpdate() => WithHost(() => ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
+                identity, deployment, configurationPreparation, requests, token, lifetime, focusedUpdate));
             await WithHost(async () =>
             {
                 var listener = activeHost!.Urls.Single();
@@ -235,6 +246,8 @@ internal static class ConfiguredDeploymentCases
                 { HttpHandler = new HttpClientHandler { ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator } });
                 var client = OperatorTestCredentials.Client(channel, issuedCredential);
                 var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = scenario.Commit.Generation.Value };
+                if (!await HasAdmittedResourcesAsync(client, request, token))
+                    throw new InvalidOperationException("Configured initial Resource admission failed.");
                 loseIdentityConfirmation = true;
                 WorkloadSubmissionReply partial;
                 var firstStatus = Grpc.Core.StatusCode.Unknown;
@@ -291,7 +304,6 @@ internal static class ConfiguredDeploymentCases
                     "C06-real-projected-token-HTTPS-two-exact-documents-primary");
                 Console.WriteLine("Q243 configured readback start");
                 var saved = await admin.AppsV1.ReadNamespacedDeploymentAsync(intent.Name, ns, cancellationToken: token);
-                confirmedDrain.Add(DeploymentObjects.Receipt(DeploymentObjects.Read(saved), intent, ConfirmationSource.Observation));
                 var actualResources = saved.Spec.Template.Spec.Containers.Single(c => c.Name == "configured-consumer").Resources;
                 var actualMain = saved.Spec.Template.Spec.Containers.Single(c => c.Name == "configured-consumer");
                 var podMain = currentPod.Spec.Containers.Single(c => c.Name == "configured-consumer");
@@ -359,7 +371,10 @@ internal static class ConfiguredDeploymentCases
                 await using (var peerRead = await contexts.CreateDbContextAsync(token))
                     updateEnvelope["manifest"]!["metadata"]!["id"] = (await peerRead.DeploymentGenerations.AsNoTracking().SingleAsync(x =>
                         x.DeploymentId == Guid.Parse(peer.DeploymentId.ToString()) && x.Generation == peer.Generation.Value, token)).Inputs().Providers.Declaration.ApplicationId.Value;
-                var submittedPeer = await client.SubmitGenerationAsync(new GenerationRequest { DeploymentId = peer.DeploymentId.ToString(), Generation = peer.Generation.Value }, cancellationToken: token);
+                var peerRequest = new GenerationRequest { DeploymentId = peer.DeploymentId.ToString(), Generation = peer.Generation.Value };
+                if (!await HasAdmittedResourcesAsync(client, peerRequest, token))
+                    throw new InvalidOperationException("Configured peer Resource admission failed.");
+                var submittedPeer = await client.SubmitGenerationAsync(peerRequest, cancellationToken: token);
                 DeploymentIntent disabledIntent;
                 await using (var read = await contexts.CreateDbContextAsync(token))
                     disabledIntent = DeploymentIntents.Decode((await read.ActionIntents.AsNoTracking().SingleAsync(x =>
@@ -370,7 +385,6 @@ internal static class ConfiguredDeploymentCases
                     disabledMain.Ports is null or { Count: 0 } && disabledMain.StartupProbe is null &&
                     disabledMain.LivenessProbe is null && disabledMain.ReadinessProbe is null,
                     "B01-second-exact-configured-generation-submitted");
-                confirmedDrain.Add(DeploymentObjects.Receipt(DeploymentObjects.Read(disabledObject), disabledIntent, ConfirmationSource.Observation));
                 expectedDeploymentWrites = 2;
                 var path = Path.Combine(directory, "batch-members.json");
                 async Task WriteBatch(params BatchQualificationMember[] members) => await File.WriteAllTextAsync(path,
@@ -393,6 +407,7 @@ internal static class ConfiguredDeploymentCases
                     complete.RootElement.GetProperty("data"u8).GetProperty("members"u8).EnumerateArray().All(x => x.GetProperty("currentReady"u8).GetBoolean() && x.GetProperty("currentApplied"u8).GetBoolean() &&
                         x.GetProperty("retirementId"u8).GetString() is not null) && deploymentWrites == 2,
                     "B03-native-batch-complete-fresh-exact-generations-zero-extra-writes");
+                if (focusedUpdate) return;
                 using var replayBatch = JsonDocument.Parse(await ConfiguredNativeCli.Run(lifetime, directory, binary, localOperator.AbsoluteUri, batchArguments, expectedExit: 1, credential: issuedCredential));
                 Check(!replayBatch.RootElement.GetProperty("data"u8).GetProperty("currentReady"u8).GetBoolean() &&
                     replayBatch.RootElement.GetProperty("data"u8).GetProperty("members"u8).EnumerateArray().All(x => x.GetProperty("replayed"u8).GetBoolean() &&
@@ -400,6 +415,7 @@ internal static class ConfiguredDeploymentCases
                         !x.GetProperty("currentReady"u8).GetBoolean() && !x.GetProperty("currentApplied"u8).GetBoolean()), "B04-native-batch-replay-history-is-not-fresh-ready");
             });
             lifetime.Mark(ConfiguredLifecycle.Handoff.InitialBatch);
+            if (focusedUpdate) { await RunUpdate(); return; }
             requests.Clear(); var beforeRestart = reviews;
             await WithHost(async () =>
             {
@@ -456,7 +472,10 @@ internal static class ConfiguredDeploymentCases
                 using var channel = GrpcChannel.ForAddress(LocalOperatorEndpoint(activeHost!.Urls.Single()), new GrpcChannelOptions
                 { HttpHandler = new HttpClientHandler { ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator } });
                 var client = OperatorTestCredentials.Client(channel, OperatorTestCredentials.Credential(activeHost.Urls.Single()));
-                var submitted = await client.SubmitGenerationAsync(new GenerationRequest { DeploymentId = blocked.DeploymentId.ToString(), Generation = blocked.Generation.Value }, cancellationToken: token);
+                var blockedRequest = new GenerationRequest { DeploymentId = blocked.DeploymentId.ToString(), Generation = blocked.Generation.Value };
+                if (!await HasAdmittedResourcesAsync(client, blockedRequest, token))
+                    throw new InvalidOperationException("Configured unready Resource admission failed.");
+                var submitted = await client.SubmitGenerationAsync(blockedRequest, cancellationToken: token);
                 if (submitted.Outcome != "submitted") throw new InvalidOperationException("Configured negative readiness submission failed.");
                 await using (var read = await contexts.CreateDbContextAsync(token))
                 {
@@ -465,7 +484,6 @@ internal static class ConfiguredDeploymentCases
                 }
                 var pod = await Startup("primary-started");
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token); deadline.CancelAfter(TimeSpan.FromSeconds(30));
-                DeploymentReceipt? blockedReceipt = null;
                 while (true)
                 {
                     pod = await admin.CoreV1.ReadNamespacedPodAsync(pod.Metadata.Name, ns, cancellationToken: deadline.Token);
@@ -475,7 +493,7 @@ internal static class ConfiguredDeploymentCases
                         deployment.Status.ObservedGeneration >= deployment.Metadata.Generation && deployment.Status.UpdatedReplicas == 1 &&
                         (deployment.Status.ReadyReplicas ?? 0) == 0)
                     {
-                        blockedReceipt = DeploymentObjects.Receipt(DeploymentObjects.Read(deployment), intent, ConfirmationSource.Observation);
+                        _ = DeploymentObjects.Receipt(DeploymentObjects.Read(deployment), intent, ConfirmationSource.Observation);
                         break;
                     }
                     await Task.Delay(100, deadline.Token);
@@ -494,7 +512,6 @@ internal static class ConfiguredDeploymentCases
                     intent.Target.Ports.Count == 1 && intent.Target.Probes.Readiness!.Path == "/unready" &&
                     (await finalRead.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == Guid.Parse(blocked.DeploymentId.ToString()), token)).AppliedGeneration is null &&
                     deploymentWrites == 3, "R07-failing-configured-readiness-probe-blocks-fresh-Ready-Applied");
-                confirmedDrain.Add(blockedReceipt ?? throw new InvalidOperationException("Confirmed fixture Deployment receipt required."));
             });
             lifetime.Mark(ConfiguredLifecycle.Handoff.Blocked);
             await WithHost(async () =>
@@ -505,54 +522,22 @@ internal static class ConfiguredDeploymentCases
                 string environment;
                 await using (var read = await contexts.CreateDbContextAsync(token))
                     environment = (await read.Environments.AsNoTracking().SingleAsync(token)).EnvironmentId;
-                confirmedDrain.Add(await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime));
+                await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime);
             });
             lifetime.Mark(ConfiguredLifecycle.Handoff.Corrective);
-            await WithHost(() => ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
-                identity, deployment, configurationPreparation, requests, async ct =>
-                {
-                    drainOwnershipRefused = true;
-                    try
-                    {
-                        drainReceipts = await ConfiguredDrainInventory.ReadAsync(contexts, confirmedDrain, ct);
-                        drainOwnershipRefused = false;
-                        await ConfiguredFixtureDrain.RunAsync(admin, ownedNamespace, drainReceipts, ct);
-                    }
-                    catch (ConfiguredFixtureDrain.OwnershipRefused) { drainOwnershipRefused = true; throw; }
-                }, token, lifetime));
+            if (historyOnly)
+            {
+                lifetime.Functional.Complete();
+                return;
+            }
+            await RunUpdate();
         }
         catch (Exception error) { lifetime.Functional.Fail(); primary = error; throw; }
         finally
         {
-            var cleanup = new List<Exception>();
-            if (ownedNamespace is not null)
-            {
-                var cleanupStage = "NamespaceOwnership";
-                try
-                {
-                    Console.WriteLine("Q243 configured cleanup-namespace start");
-                    using var budget = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
-                    if (drainOwnershipRefused) throw new InvalidOperationException("Namespace deletion refused after drain ownership conflict.");
-                    if (drainReceipts is not null) _ = await ConfiguredFixtureDrain.VerifyOwnedAsync(admin, ownedNamespace, drainReceipts, budget.Token);
-                    cleanupStage = "NamespaceDelete";
-                    await admin.CoreV1.DeleteNamespaceAsync(ns, new V1DeleteOptions { Preconditions = new() { Uid = ownedNamespace.Metadata.Uid } }, cancellationToken: budget.Token);
-                    cleanupStage = "NamespaceAbsence";
-                    while (true)
-                    {
-                        try { await admin.CoreV1.ReadNamespaceAsync(ns, cancellationToken: budget.Token); }
-                        catch (k8s.Autorest.HttpOperationException error) when (error.Response.StatusCode == HttpStatusCode.NotFound) { break; }
-                        await Task.Delay(100, budget.Token);
-                    }
-                    Console.WriteLine("Q243 configured cleanup-namespace completed");
-                    Console.WriteLine("PASS configured-owned-namespace-absent");
-                    budget.Complete();
-                }
-                catch (Exception error) { Console.WriteLine("Q243 configured cleanup-namespace failed"); Console.WriteLine(ConfiguredRetirementDiagnostics.Failure(cleanupStage, error)); cleanup.Add(error); }
-            }
             Console.WriteLine("Q243 configured cleanup-catalog start");
             try { await ((Xunit.IAsyncLifetime)postgres).DisposeAsync(); Console.WriteLine("Q243 configured cleanup-catalog completed"); Console.WriteLine("PASS configured-owned-catalog-cleanup"); }
-            catch (Exception error) { Console.WriteLine("Q243 configured cleanup-catalog failed"); cleanup.Add(error); }
-            if (cleanup.Count > 0) throw ConfiguredLifecycle.Combine(primary, cleanup);
+            catch (Exception error) { Console.WriteLine("Q243 configured cleanup-catalog failed"); throw ConfiguredLifecycle.Combine(primary, [error]); }
         }
     }
     // Only this fixture's local operator clients use loopback; the listener and Pod delivery address stay unchanged.

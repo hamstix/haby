@@ -38,6 +38,28 @@ foreach($stage in @('NamespaceOwnership','NamespaceDelete','NamespaceAbsence')){
     $parsed=Read-QualificationWorkloadEvidence configured ($entry+"Q243 configured retirement $stage Canceled") ''
     if($parsed.Status -cne 'valid' -or !$parsed.HasFailure){throw 'Namespace failure site lost.'}
 }
+$focusedHandoff='Q243 configured handoffs 69000 unknown unknown unknown unknown 90000 91300'
+foreach($vector in @($focusedHandoff,
+    'Q243 configured handoffs 69000 unknown unknown unknown unknown 90000 unknown',
+    'Q243 configured handoffs 69000 unknown unknown unknown unknown unknown unknown')){
+    $result=Read-QualificationWorkloadEvidence configured ($entry+$vector) '' -FocusedConfiguredUpdate
+    if($result.Status -cne 'valid' -or ('Diagnostic workload: '+$vector.Substring(5)) -cnotin $result.Records){
+        throw 'Focused UPDATE handoff record lost.'
+    }
+}
+foreach($vector in @('Q243 configured handoffs unknown unknown unknown unknown unknown 90000 91300',
+    'Q243 configured handoffs 69000 70100 unknown unknown unknown 90000 91300',
+    'Q243 configured handoffs 69000 unknown unknown unknown unknown unknown 91300',
+    'Q243 configured handoffs 69000 unknown unknown unknown unknown 67000 91300',
+    'Q243 configured handoffs 69000 unknown unknown unknown unknown 90000 240001',
+    'Q243 configured handoffs 69000 unknown unknown unknown unknown protected-secret 91300',
+    ($focusedHandoff+"`n"+$focusedHandoff))){
+    $result=Read-QualificationWorkloadEvidence configured ($entry+$vector) '' -FocusedConfiguredUpdate
+    if($result.Status -cne 'invalid' -or $result.Records.Count){throw 'Unsafe or repeated focused UPDATE handoff accepted.'}
+}
+if((Read-QualificationWorkloadEvidence configured ($entry+$focusedHandoff) '').Status -cne 'invalid'){
+    throw 'Ordinary configured parser accepted a focused UPDATE handoff gap.'
+}
 'PASS configured fixed monotonic handoffs and namespace failure sites'
 
 $bounded=$entry+("$timing`n")+("Q243 configured cleanup-namespace start`n"*254)

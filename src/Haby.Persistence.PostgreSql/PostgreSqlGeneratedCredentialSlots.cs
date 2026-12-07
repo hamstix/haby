@@ -43,6 +43,17 @@ public sealed class PostgreSqlGeneratedCredentialSlots(IDbContextFactory<Manifes
             if (generationProfile != GeneratedCredentialSlot.RandomPasswordV1)
                 return new(GeneratedCredentialOutcome.ProfileConflict);
 
+            if (DeploymentExecutionScope.Current is null &&
+                await context.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(row =>
+                    row.EnvironmentRecordId == env && row.ApplicationRecordId == app, cancellationToken) is { } owner &&
+                !await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(context, owner.Id, owner.DesiredGeneration, cancellationToken))
+                return new(GeneratedCredentialOutcome.InvalidOwner);
+            if (DeploymentExecutionScope.Current is { } scope &&
+                (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(context, scope.DeploymentId, scope.Generation, cancellationToken) ||
+                 !await context.ApplicationDeployments.AsNoTracking().AnyAsync(row => row.Id == scope.DeploymentId &&
+                     row.DesiredGeneration == scope.Generation && row.EnvironmentRecordId == env && row.ApplicationRecordId == app, cancellationToken)))
+                return new(GeneratedCredentialOutcome.InvalidOwner);
+
             bytes = Generate();
             var secret = SecretRowMapping.Create(new(new SecretOwner.Resource(slot.Owner), SecretPurpose.ApplicationLogin),
                 Guid.Parse(SecretId.New().ToString()));

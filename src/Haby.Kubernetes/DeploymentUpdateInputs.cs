@@ -10,18 +10,19 @@ internal static class WorkloadUpdateInputs
     // Compare all selected inputs, including absence/tokens and exact Profile revisions.
     // Only the source revision and adapter-owned image declaration may differ. Layout
     // origins are derived from these declarations, not independently selected inputs.
-    internal static bool Same(DurablePlanningInputs previous, DurablePlanningInputs target)
+    internal static bool Same(DurablePlanningInputs previous, DurablePlanningInputs target,
+        ProviderInput.Workload? deliveryTransition = null)
     {
         previous.Validate(); target.Validate();
         if (previous.Environment != target.Environment || previous.EnvironmentKey != target.EnvironmentKey ||
             previous.Revision.ApplicationRecordId != target.Revision.ApplicationRecordId ||
             previous.Providers.Entries.Count != target.Providers.Entries.Count ||
             previous.Providers.Entries.Any(x => !target.Providers.Entries.TryGetValue(x.Key, out var value) || x.Value != value)) return false;
-        return Semantic(ConfigurationPlanningSnapshotCodec.Encode(previous.Configuration!)) ==
-            Semantic(ConfigurationPlanningSnapshotCodec.Encode(target.Configuration!));
+        return Semantic(ConfigurationPlanningSnapshotCodec.Encode(previous.Configuration!), deliveryTransition) ==
+            Semantic(ConfigurationPlanningSnapshotCodec.Encode(target.Configuration!), deliveryTransition);
     }
 
-    private static string Semantic(string json)
+    private static string Semantic(string json, ProviderInput.Workload? deliveryTransition)
     {
         // Match ConfigurationPlanningSnapshotCodec: accepted Profile wrappers can exceed the default depth.
         var root = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { MaxDepth = 160 })!.AsObject();
@@ -30,7 +31,13 @@ internal static class WorkloadUpdateInputs
         foreach (var component in manifest["spec"]!["components"]!.AsObject())
             if (component.Value?["workloads"] is JsonObject workloads)
                 foreach (var workload in workloads)
-                    workload.Value!["properties"]!["members"]!.AsObject().Remove("image");
+                {
+                    var properties = workload.Value!["properties"]!["members"]!.AsObject();
+                    properties.Remove("image");
+                    if (deliveryTransition is not null && component.Key == deliveryTransition.Component.Value &&
+                        workload.Key == deliveryTransition.Id.Value)
+                        properties.Remove("configuration");
+                }
         // Preserve renderer/formatter/default pins and expanded layouts: selected
         // implementation or effective configuration changes are meaningful inputs.
         return Canonical(root);

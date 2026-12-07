@@ -25,7 +25,7 @@ public sealed partial class OperatorHostIntegrationTests
         await using var host = await StartAsync(scenario.Connection, scenario.CertificatePath);
         using var channel = Channel(host, scenario.Certificate);
         var client = OperatorTestCredentials.Client(channel);
-        Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(request)).Status);
+        Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(request)).Status);
         var assignment = RecoveryAssignment(await client.InspectOperationRecoveryAsync(request));
         var before = await RecoveryCatalog(scenario);
         await AlterRecoveryLogin(scenario, "NOCREATEDB");
@@ -33,8 +33,8 @@ public sealed partial class OperatorHostIntegrationTests
         await Assert.ThrowsAsync<RpcException>(async () => await client.AssignExistingOperationAsync(assignment));
         Assert.Equal(before, await RecoveryCatalog(scenario));
         Assert.Equal(0L, await ExecutionScalar(scenario.Connection, "SELECT count(*) FROM generation_stage_checkpoints"));
-        Assert.Equal("Uncertain", await ExecutionScalar(scenario.Connection, "SELECT outcome FROM durable_create_operation_attempts"));
-        Assert.Equal("NeedsAttention", await ExecutionScalar(scenario.Connection, "SELECT state FROM durable_create_operations"));
+        Assert.Equal(0L, await ExecutionScalar(scenario.Connection, "SELECT count(*) FROM durable_create_operation_attempts WHERE outcome IS NOT NULL"));
+        Assert.Equal("Dispatching", await ExecutionScalar(scenario.Connection, "SELECT state FROM durable_create_operations"));
         await ExecutionSql(scenario.Connection, "ALTER TABLE generation_stage_checkpoints DROP CONSTRAINT test_reject_checkpoint");
         Assert.Equal(RecoveryStatus.Assigned, (await client.AssignExistingOperationAsync(assignment)).Status);
         await AssertRecoveredCatalog(scenario);
@@ -55,9 +55,12 @@ public sealed partial class OperatorHostIntegrationTests
             var dispatching = await client.InspectOperationRecoveryAsync(request);
             Assert.Equal(RecoveryStatus.Found, dispatching.Status);
             Assert.Equal(OperationState.Dispatching, dispatching.Preview.Operation.State);
-            Assert.False(dispatching.Preview.HasUncertainAttemptId);
+            Assert.True(dispatching.Preview.HasUncertainAttemptId);
             Assert.Equal(before, await RecoveryCatalog(scenario));
-            Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(request)).Status);
+            Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(request)).Status);
+            var journal = host.Services.GetRequiredService<IDurableOperationJournal>();
+            Assert.False(await journal.TryRecoverDispatchingAsync(ExecutionKey(request), DateTimeOffset.UtcNow, default));
+            Assert.Equal(before, await RecoveryCatalog(scenario));
             var preview = await client.InspectOperationRecoveryAsync(request);
             Assert.Equal(scenario.Database, preview.Preview.TargetName);
             Assert.Equal(scenario.Instance.ToString(), preview.Preview.Operation.ProviderInstanceId);
@@ -107,7 +110,7 @@ public sealed partial class OperatorHostIntegrationTests
         await using var host = await StartExecutionLoggedHost(scenario.Connection, scenario.CertificatePath, logs);
         using var channel = Channel(host, scenario.Certificate);
         var client = OperatorTestCredentials.Client(channel);
-        Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(key)).Status);
+        Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
         var assignment = RecoveryAssignment(await client.InspectOperationRecoveryAsync(key));
         var before = await RecoveryCatalog(scenario);
         var cases = new List<(AssignExistingOperationRequest Request, RecoveryStatus Status)>();
@@ -147,7 +150,7 @@ public sealed partial class OperatorHostIntegrationTests
         await using var host = await StartAsync(scenario.Connection, scenario.CertificatePath);
         using var channel = Channel(host, scenario.Certificate);
         var client = OperatorTestCredentials.Client(channel);
-        Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(key)).Status);
+        Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
         var assignment = RecoveryAssignment(await client.InspectOperationRecoveryAsync(key));
         var before = await RecoveryCatalog(scenario);
         Assert.Equal(RecoveryStatus.TargetAbsent, (await client.AssignExistingOperationAsync(assignment)).Status);
@@ -191,7 +194,7 @@ public sealed partial class OperatorHostIntegrationTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = Channel(host, scenario.Certificate);
             var client = OperatorTestCredentials.Client(channel);
-            Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(key)).Status);
+            Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
             var before = await RecoveryCatalog(scenario);
             var preview = await client.InspectOperationRecoveryAsync(key);
             Assert.Equal(RecoveryStatus.UnsupportedRecoveryAction, preview.Status);
@@ -228,7 +231,7 @@ public sealed partial class OperatorHostIntegrationTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = Channel(host, scenario.Certificate);
             var client = OperatorTestCredentials.Client(channel);
-            Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(key)).Status);
+            Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
             var actual = (await client.GetOperationAsync(key)).Operation;
             var preview = (await client.InspectOperationRecoveryAsync(key)).Preview;
             Assert.Equal(actual, preview.Operation);
@@ -273,7 +276,7 @@ public sealed partial class OperatorHostIntegrationTests
         await using var host = await StartAsync(scenario.Connection, scenario.CertificatePath);
         using var channel = Channel(host, scenario.Certificate);
         var client = OperatorTestCredentials.Client(channel);
-        Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(key)).Status);
+        Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
         var assignment = RecoveryAssignment(await client.InspectOperationRecoveryAsync(key));
         // Like the retained-history test, relax only the pilot generation CHECKs in this disposable
         // catalog to model a later accepted generation. The recovery transaction must still reject it.
@@ -307,7 +310,7 @@ public sealed partial class OperatorHostIntegrationTests
         await using var host = await StartExecutionLoggedHost(restricted, scenario.CertificatePath, logs);
         using var channel = Channel(host, scenario.Certificate);
         var client = OperatorTestCredentials.Client(channel);
-        Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(key)).Status);
+        Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
         var assignment = RecoveryAssignment(await client.InspectOperationRecoveryAsync(key));
         var before = await RecoveryCatalog(scenario);
         var error = await Assert.ThrowsAsync<RpcException>(async () => await client.AssignExistingOperationAsync(assignment));
@@ -342,7 +345,7 @@ public sealed partial class OperatorHostIntegrationTests
                 var client = OperatorTestCredentials.Client(channel);
                 if (restart == 0)
                 {
-                    Assert.Equal(OperationStatus.NeedsAttention, (await client.ExecuteOperationAsync(key)).Status);
+                    Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
                     await AlterRecoveryLogin(scenario, "NOCREATEDB");
                 }
                 else await AlterRecoveryLogin(scenario, "NOLOGIN");

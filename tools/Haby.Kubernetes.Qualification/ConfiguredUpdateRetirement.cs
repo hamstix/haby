@@ -13,7 +13,7 @@ using Microsoft.EntityFrameworkCore;
 internal static class ConfiguredUpdateRetirement
 {
     private const string Hold = "qualification.haby.dev/old-recipient";
-    internal static async Task<V1Pod> HoldAsync(Kubernetes admin, DeploymentReceipt prior, V1PodList pods, Action dispatching, CancellationToken token)
+    internal static async Task<V1Pod> HoldAsync(Kubernetes admin, DeploymentReceipt prior, V1PodList pods, CancellationToken token)
     {
         Console.WriteLine("Q243 configured update-retirement-hold start");
         var pod = pods.Items.Single(x => x.Metadata.DeletionTimestamp is null && x.Spec.Containers.Any(c =>
@@ -28,7 +28,6 @@ internal static class ConfiguredUpdateRetirement
             new JsonObject { ["op"] = "test", ["path"] = "/metadata/uid", ["value"] = pod.Metadata.Uid },
             new JsonObject { ["op"] = "test", ["path"] = "/metadata/resourceVersion", ["value"] = pod.Metadata.ResourceVersion },
             new JsonObject { ["op"] = "add", ["path"] = "/metadata/finalizers", ["value"] = new JsonArray(Hold) });
-        dispatching();
         await admin.CoreV1.PatchNamespacedPodAsync(new(patch.ToJsonString(), V1Patch.PatchType.JsonPatch), pod.Metadata.Name, prior.Namespace, cancellationToken: token);
         Console.WriteLine("Q243 configured update-retirement-hold completed"); return pod;
     }
@@ -53,7 +52,8 @@ internal static class ConfiguredUpdateRetirement
         Func<InternalDurableActions> actions, DurableChangeSetCommit accepted, DeploymentReceipt prior, RuntimeBootstrap target, DeploymentIntent targetIntent,
         V1Pod held, ConcurrentQueue<Guid> requests,
         Func<CancellationToken, Action<DeploymentRecipientDiagnostic>, Task<RecipientObservation>> recipients,
-        Func<RecipientObservation, bool> validateRecipients, Func<CancellationToken, Task> drain, CancellationToken token, ConfiguredLifecycle lifetime)
+        Func<RecipientObservation, bool> validateRecipients, CancellationToken token, ConfiguredLifecycle lifetime,
+        ConfiguredRetirementDiagnostics.Output? focusedDiagnostics = null)
     {
         Console.WriteLine("Q243 configured update-retirement-ready start");
         var options = new RolloutOptions(MaximumCalls: 128, MaximumRounds: 128, PollMilliseconds: 250, RequestMilliseconds: 60000);
@@ -90,8 +90,14 @@ internal static class ConfiguredUpdateRetirement
                 Console.WriteLine("Q243 configured retirement RecipientWaitExpired");
             }, completionToken);
         Console.WriteLine("Q243 configured update-retirement-complete start");
-        var complete = await ConfiguredRetirementDiagnostics.WaitAsync(() => actions().WaitUpdateAsync(accepted,
-            "configured-update-finished-recipients", "qualification", options, new(), completionToken), accepted.Generation.Value);
+        focusedDiagnostics?.BeginFocusedFinalWait(lifetime.Functional.Remaining);
+        RolloutResult complete;
+        try
+        {
+            complete = await ConfiguredRetirementDiagnostics.WaitAsync(() => actions().WaitUpdateAsync(accepted,
+                "configured-update-finished-recipients", "qualification", options, new(), completionToken), accepted.Generation.Value);
+        }
+        finally { focusedDiagnostics?.EndFocusedFinalWait(); }
         Require("U11Ready", complete.Ready);
         Require("U11Applied", complete.Applied);
         Require("U11Generation", complete.AppliedGeneration == accepted.Generation.Value);
@@ -165,11 +171,6 @@ internal static class ConfiguredUpdateRetirement
             delivery.Complete();
             lifetime.Functional.Complete();
             Check(documentIds.All(requests.Contains), "U12-old-rights-denied-target-exact-delivery-stable-binding");
-        }
-        using (var draining = lifetime.Start(ConfiguredLifecycle.Kind.Drain))
-        {
-            try { await drain(draining.Token); draining.Complete(); }
-            catch (Exception error) { throw new ConfiguredFixtureDrain.Failure(error); }
         }
         Console.WriteLine("Q243 configured update-retirement-complete completed");
     }

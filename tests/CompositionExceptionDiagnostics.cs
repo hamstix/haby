@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
@@ -6,19 +7,25 @@ using Microsoft.Extensions.Logging;
 namespace Haby.TestDiagnostics;
 
 // Linked only into the verification executable and its tests. Never serializes an Exception.
-internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization }
+internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization, PreviousSourceSuccessorSubmit, PreviousSourceSuccessorWait }
 internal sealed record CompositionDiagnosticIdentity(string Source, string SampleSha256, string PersistenceSha256,
     string ApplicationSha256, string TestSource, string TestSha256);
 internal sealed record CompositionExceptionRecord(CompositionDiagnosticIdentity Identity, CompositionDiagnosticStage Stage, string Type, string[] Frames);
 
 internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdentity identity,
-    Func<CompositionDiagnosticStage> stage, Action<string> write) : ILoggerProvider
+    Func<CompositionDiagnosticStage> stage, Action<string> write, Action<string>? writePublication = null, Action<string>? writeWait = null) : ILoggerProvider
 {
     internal const int MaxRecords = 16;
     internal const int MaxFrames = 24;
     internal const int MaxName = 256;
     private readonly object _gate = new();
+    internal const int PublicationMaximumBytes = 256;
+    internal const string PublicationCategory = "Haby.Persistence.PostgreSql.PostgreSqlWorkloadSubmission";
     private int _records;
+    private int _publicationRecords;
+    internal const int WaitMaximumBytes = 96;
+    internal const string WaitCategory = "Haby.Persistence.PostgreSql.PostgreSqlOperatorRolloutObservation";
+    private int _waitRecords;
     private readonly CompositionDiagnosticIdentity _identity = new(Hex(identity.Source, 40), Hex(identity.SampleSha256, 64),
         Hex(identity.PersistenceSha256, 64), Hex(identity.ApplicationSha256, 64), Hex(identity.TestSource, 40), Hex(identity.TestSha256, 64));
 
@@ -36,7 +43,9 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
             if (new FileInfo(identityPath).Length > 4096) return null;
             var value = JsonSerializer.Deserialize(File.ReadAllText(identityPath), CompositionDiagnosticJson.Default.CompositionDiagnosticIdentity);
             return value is null ? null : new(value, () => new FileInfo(stagePath).Length <= 64 && Enum.TryParse<CompositionDiagnosticStage>(File.ReadAllText(stagePath), out var current) ? current : CompositionDiagnosticStage.Inactive,
-                line => File.AppendAllText(outputPath, line + Environment.NewLine));
+                line => File.AppendAllText(outputPath, line + Environment.NewLine),
+                line => File.AppendAllText(outputPath + ".publication", line + "\n"),
+                line => File.AppendAllText(outputPath + ".wait", line + "\n"));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
@@ -66,17 +75,139 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         }
     }
+    internal static bool IsPublicationTiming(string line)
+    {
+        if (line.Length > PublicationMaximumBytes) return false;
+        var parts = line.Split(' ');
+        if (parts.Length != 31 || parts[0] is not ("Boundary" or "Preflight" or "Recipients" or "Origin" or "RequestLock" or "OwnerLock" or "Write" or "Commit") ||
+            parts[13] is not ("CommitUnknown" or "NoAmbiguousCommit")) return false;
+        for (var index = 1; index <= 12; index++)
+        {
+            var maximum = index switch { 11 => 65535, 12 => 3, _ => 360000 };
+            if (parts[index].Length is 0 or > 6 ||
+                !int.TryParse(parts[index], NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value > maximum)
+                return false;
+        }
+        Span<int> prefix = stackalloc int[7];
+        for (var index = 0; index < prefix.Length; index++)
+        {
+            var field = parts[14 + index];
+            if (field.Length is 0 or > 6 ||
+                !int.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out prefix[index]) || prefix[index] > 360000)
+                return false;
+        }
+        if (prefix[5] > prefix[3] || prefix[6] > prefix[4] ||
+            parts[21] is not ("NotEntered" or "Entered" or "Prepare" or "Accept" or "Execute" or "ProviderAwait" or "ProviderUnwound" or "BindingRead") ||
+            parts[22] is not ("Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment") ||
+            parts[23] is not ("Cancelled" or "Stopped" or "Unavailable" or "UnsupportedShape" or "NotFound") ||
+            (parts[23] == "Cancelled"
+                ? parts[30] is not ("CallerAndLinked" or "LinkedOnly" or "CallerOnly" or "Unknown")
+                : parts[30] != "None")) return false;
+        Span<int> totals = stackalloc int[6];
+        for (var index = 0; index < totals.Length; index++)
+        {
+            var field = parts[24 + index];
+            var maximum = index < 2 ? 511 : index < 4 ? 127 : 360000;
+            if (field.Length is 0 or > 6 ||
+                !int.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out totals[index]) ||
+                totals[index] > maximum) return false;
+        }
+        return (totals[1] & ~totals[0]) == 0 && (totals[3] & ~totals[2]) == 0 && totals[5] <= totals[4];
+    }
+
+    private bool PublicationActive()
+    {
+        try { return writePublication is not null && stage() == CompositionDiagnosticStage.PreviousSourceSuccessorSubmit; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private void RecordPublication(string line)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (_publicationRecords >= 2 || stage() != CompositionDiagnosticStage.PreviousSourceSuccessorSubmit ||
+                    writePublication is null || !IsPublicationTiming(line)) return;
+                writePublication(line);
+                _publicationRecords++;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    internal static bool IsWaitTiming(string line)
+    {
+        if (line.Length > WaitMaximumBytes) return false;
+        var fields = line.Split(' ');
+        return fields.Length is 7 or 10 &&
+            fields[0] is "Inspect" or "Gate" or "Prepare" or "Sample" or "SampleClosure" or "FinishClosure" or "UpdateCompletion" &&
+            fields[1].Length is > 0 and <= 6 && int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out var elapsed) && elapsed <= 360000 &&
+            fields[2] is "0" or "1" && fields[3] is "0" or "1" && fields[4] is "0" or "1" && fields[5] is "0" or "1" &&
+            (fields[4] == "0" || fields[0] is "SampleClosure" or "FinishClosure") &&
+            (fields[5] == "0" || fields[0] == "Inspect" && fields[6] == "Deadline") &&
+            (fields[6] == "Deadline" || fields[6] == "Canceled" && fields[2] == "1") &&
+            (fields.Length == 7 || fields[0] == "SampleClosure" &&
+                fields[8].Length is > 0 and <= 6 && int.TryParse(fields[8], NumberStyles.None, CultureInfo.InvariantCulture, out var phaseElapsed) && phaseElapsed <= elapsed &&
+                ValidSampleClosure(fields[7], fields[9]));
+    }
+
+    private static bool ValidSampleClosure(string phase, string completed) => phase switch
+    {
+        "Promotion" => completed == "0",
+        "Lock" => completed is "0" or "1",
+        "Guards" => completed is "2" or "3",
+        "Capture" => completed is "6" or "7",
+        "Finish" => completed is "14" or "15",
+        "Persist" => completed is "6" or "7" or "30" or "31",
+        "Closed" => completed is "38" or "39" or "62" or "63",
+        _ => false
+    };
+
+
+    private bool WaitActive()
+    {
+        try { return writeWait is not null && stage() == CompositionDiagnosticStage.PreviousSourceSuccessorWait; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private void RecordWait(string line)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (_waitRecords >= 2 || !WaitActive() || !IsWaitTiming(line)) return;
+                writeWait!(line);
+                _waitRecords++;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
     private static string Hex(string? value, int length) => value?.Length == length && value.All(char.IsAsciiHexDigit) ? value.ToLowerInvariant() : "unknown";
     private static string Name(string? value) => new((value ?? "unknown").Take(MaxName)
         .Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '+' or '`' or '<' or '>' ? c : '_').ToArray());
-    public ILogger CreateLogger(string categoryName) => new RecorderLogger(this);
+    public ILogger CreateLogger(string categoryName) => new RecorderLogger(this, categoryName);
     public void Dispose() { }
-    private sealed class RecorderLogger(CompositionExceptionDiagnostics owner) : ILogger
+    private sealed class RecorderLogger(CompositionExceptionDiagnostics owner, string category) : ILogger
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => true;
+        public bool IsEnabled(LogLevel logLevel) =>
+            logLevel != LogLevel.Debug || category switch
+            {
+                PublicationCategory => owner.PublicationActive(),
+                WaitCategory => owner.WaitActive(),
+                _ => true
+            };
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-        { if (exception is not null) owner.Record(exception); }
+        {
+            if (exception is not null) owner.Record(exception);
+            else if (category == PublicationCategory && logLevel == LogLevel.Debug && eventId.Id == 2292 && eventId.Name == "PublicationFailureTiming" && state is string receipt)
+                owner.RecordPublication(receipt);
+            else if (category == WaitCategory && logLevel == LogLevel.Debug && eventId.Id == 2293 && eventId.Name == "WaitFailureTiming" && state is string wait)
+                owner.RecordWait(wait);
+        }
     }
 }
 

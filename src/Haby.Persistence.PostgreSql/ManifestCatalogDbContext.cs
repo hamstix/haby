@@ -9,6 +9,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
 {
     private readonly Haby.Application.IExternalOperationOutputContract[] identityContracts = (identityOutputContracts ?? []).ToArray();
     internal PostgreSqlReuseVerificationScopes? ReuseVerificationScopes { get; } = reuseVerificationScopes;
+    internal ResourceObservationReceiptIntegrity.WaitReadinessCapture? WaitReadinessReceipts { get; set; }
     internal DbSet<ApplicationRow> Applications => Set<ApplicationRow>();
     internal DbSet<ManifestRevisionRow> Revisions => Set<ManifestRevisionRow>();
     internal DbSet<EnvironmentRow> Environments => Set<EnvironmentRow>();
@@ -47,6 +48,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
         ConfigureInternalActions(modelBuilder);
         ConfigureWorkloadConfigurationRecipients(modelBuilder);
         ConfigureGenerationStageCheckpoints(modelBuilder);
+        ConfigureDeploymentExecutions(modelBuilder);
         ConfigureResourceNaming(modelBuilder);
         ConfigureResourceManagement(modelBuilder);
         ConfigureApplicationCredentials(modelBuilder);

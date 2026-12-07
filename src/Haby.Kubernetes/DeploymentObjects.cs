@@ -181,7 +181,7 @@ internal static class DeploymentObjects
             Add("test", path + "/value", JsonValue.Create(runtime.Bootstrap));
             Add("replace", path + "/value", JsonValue.Create(next.Bootstrap));
         }
-        if (i.TakeoverOperation is not null)
+        if (i.TakeoverOperation is not null || i.ActivatesAdoptedDelivery)
         {
             const string podPath = "/spec/template/spec";
             const string specPath = "/spec/template/spec/containers";

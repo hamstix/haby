@@ -28,6 +28,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         ArgumentNullException.ThrowIfNull(change); ArgumentNullException.ThrowIfNull(plan);
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor); token.ThrowIfCancellationRequested();
         Guid? deployment;
+        bool active;
         await using (var db = await contexts.CreateDbContextAsync(token))
         {
             var id = Guid.Parse(change.ToString());
@@ -36,16 +37,21 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                                     equals new { owner.EnvironmentRecordId, owner.ApplicationRecordId }
                                 where candidate.Id == id
                                 select (Guid?)owner.Id).SingleOrDefaultAsync(token);
+            active = deployment is { } known && await PostgreSqlDeploymentExecutionAdmission.HasActiveAsync(db, known, token);
         }
         // Before initial acceptance no deployment ID exists. The existing catalog
         // advisory lock still orders all competing first commits atomically.
-        return deployment is null ? await CommitCoreAsync(change, plan, actor, mode, token, handlers) :
-            await serialization.RunDeploymentAsync(ApplicationDeploymentId.Parse(deployment.Value.ToString()),
-                () => CommitCoreAsync(change, plan, actor, mode, token, handlers), token);
+        if (deployment is null)
+            return (await CommitCoreAsync(change, plan, actor, mode, token, handlers))!;
+        if (active && await CommitCoreAsync(change, plan, actor, mode, token, handlers, conflictOnly: true) is { } result)
+            return result;
+        return await serialization.RunDeploymentAsync(ApplicationDeploymentId.Parse(deployment.Value.ToString()),
+            async () => (await CommitCoreAsync(change, plan, actor, mode, token, handlers))!, token);
     }
 
-    private async ValueTask<DurableCommitResult> CommitCoreAsync(DeploymentChangeSetId changeSetId,
-        DeploymentPlanId planId, string actorId, DeploymentAdmissionMode mode, CancellationToken cancellationToken, IReadOnlyList<IInternalActionHandler>? handlers = null)
+    private async ValueTask<DurableCommitResult?> CommitCoreAsync(DeploymentChangeSetId changeSetId,
+        DeploymentPlanId planId, string actorId, DeploymentAdmissionMode mode, CancellationToken cancellationToken, IReadOnlyList<IInternalActionHandler>? handlers = null,
+        bool conflictOnly = false)
     {
         ArgumentNullException.ThrowIfNull(changeSetId);
         ArgumentNullException.ThrowIfNull(planId);
@@ -111,6 +117,17 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         var actual = await context.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(row =>
             row.EnvironmentRecordId == change.EnvironmentRecordId &&
             row.ApplicationRecordId == change.ApplicationRecordId, cancellationToken);
+        var activeExecution = false;
+        if (actual is not null)
+        {
+            await DurableAggregateCompletion.LockAsync(context, actual.Id, cancellationToken);
+            activeExecution = await PostgreSqlDeploymentExecutionAdmission.HasActiveAsync(context, actual.Id, cancellationToken);
+            actual = await context.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == actual.Id, cancellationToken);
+            if (activeExecution && (internalEffects || correctiveIntent is not null ||
+                !await CouldRecordUnchangedAsync(context, actual, plan, cancellationToken)))
+                return new DurableCommitResult.ExecutionInProgress();
+        }
+        if (conflictOnly) return null;
         if (!PostgreSqlDurableDeploymentPlanner.Matches(change, actual))
             return new DurableCommitResult.ChangeSetStale(actual is null ? null : DeploymentGeneration.Create(actual.DesiredGeneration));
         if (change.ImportIntentJson is null && !await GenericImportIntake.ValidateAsync(context, change, cancellationToken))
@@ -121,8 +138,6 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         if (actual is not null)
         {
             if (correctiveIntent is null && mode == DeploymentAdmissionMode.ResourceOnly && await PostgreSqlDurableDeploymentPlanner.HasWorkloadBaselineAsync(context, actual, cancellationToken)) return new DurableCommitResult.UnsupportedShape();
-            await context.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM application_deployments WHERE id = {actual.Id} FOR UPDATE", cancellationToken);
-            actual = await context.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == actual.Id, cancellationToken);
             if (correction is null && correctiveIntent is null && actual.AppliedGeneration != actual.DesiredGeneration) return new DurableCommitResult.PlanInputUnavailable();
             if (correction is null && correctiveIntent is null && !await PostgreSqlDurableDeploymentPlanner.HasAppliedBaselineProofAsync(context, actual.Id, actual.DesiredGeneration, cancellationToken))
                 return new DurableCommitResult.PlanInputUnavailable();
@@ -295,6 +310,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             if (unchanged) generation = actual.DesiredGeneration;
             else
             {
+                if (activeExecution) return new DurableCommitResult.ExecutionInProgress();
                 var requiredApplied = correctiveIntent is not null ? graph.Correction!.Document.LastApplied : correction is not null ? null : (long?)actual.DesiredGeneration;
                 var changed = await context.ApplicationDeployments.Where(x => x.Id == actual.Id && x.DesiredGeneration == actual.DesiredGeneration &&
                     x.AppliedGeneration == requiredApplied)
@@ -380,6 +396,18 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         return new DurableCommitResult.Committed(ToCommit(commit));
     }
 
+    private static async Task<bool> CouldRecordUnchangedAsync(ManifestCatalogDbContext db, ApplicationDeploymentRow owner,
+        DurablePlanRow plan, CancellationToken token)
+    {
+        if (owner.AppliedGeneration != owner.DesiredGeneration) return false;
+        var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(row =>
+            row.DeploymentId == owner.Id && row.Generation == owner.DesiredGeneration, token);
+        if (source is null || source.InternalEffects || source.RevisionNumber != plan.RevisionNumber ||
+            source.ConfigurationJson != plan.ConfigurationJson) return false;
+        try { return source.Inputs().Providers.Equals(plan.Inputs().Providers); }
+        catch (InvalidDataException) { return false; }
+    }
+
     public async ValueTask<DurableChangeSetCommit?> FindCommitAsync(DeploymentChangeSetId changeSetId,
         CancellationToken cancellationToken)
     {
@@ -453,6 +481,7 @@ public static class DurableDesiredStateCommitterServiceCollectionExtensions
         services.AddPostgreSqlDurableOperationQuery();
         services.TryAddSingleton<DurableOperationSerialization>();
         services.TryAddSingleton<IDurableDesiredStateCommitter, PostgreSqlDurableDesiredStateCommitter>();
+        services.TryAddSingleton<IDeploymentExecutionAdmission, PostgreSqlDeploymentExecutionAdmission>();
         return services;
     }
 }
