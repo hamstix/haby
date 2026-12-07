@@ -22,12 +22,46 @@ internal static class StagedAcquisitionCases
         var builder = new HabyCliBuilder("habyctl", "Configured staged qualification", new OperatorContext(endpoint, credential))
         { Output = output, Error = error };
         var runtime = builder.MountRegistry(builder.Root).Build();
-        if (await runtime.RunAsync([.. arguments, "-o", "json"], token) != 0 || error.GetStringBuilder().Length != 0)
-            throw new CliRefusedException();
+        var exit = await runtime.RunAsync([.. arguments, "-o", "json"], token);
+        if (exit != 0 || error.GetStringBuilder().Length != 0)
+        {
+            var submit = arguments is ["deployment", "generation", "submit", ..];
+            throw new CliRefusedException(submit && exit != 0 && error.GetStringBuilder().Length == 0
+                ? ClassifySubmitRefusal(output.GetStringBuilder())
+                : "CliRefused");
+        }
         return JsonDocument.Parse(output.ToString());
     }
 
-    private sealed class CliRefusedException() : Exception("Staged operator CLI refused; output withheld.");
+    private sealed class CliRefusedException(string category) : Exception("Staged operator CLI refused; output withheld.")
+    {
+        internal string Category { get; } = category;
+    }
+
+    internal static string ClassifySubmitRefusal(System.Text.StringBuilder output)
+    {
+        if (output.Length is 0 or > 1024 * 1024) return "CliRefused";
+        try
+        {
+            using var document = JsonDocument.Parse(output.ToString());
+            var root = document.RootElement;
+            if (root.GetProperty("formatVersion"u8).GetInt32() != 1 ||
+                root.GetProperty("command"u8).GetString() != "deployment generation submit")
+                return "CliRefused";
+            return root.GetProperty("outcome"u8).GetString() switch
+            {
+                "cancelled" => "SubmitCanceled",
+                "unavailable" => "SubmitUnavailable",
+                "stopped" => "SubmitStopped",
+                "unsupportedShape" => "SubmitUnsupported",
+                _ => "CliRefused"
+            };
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
+        {
+            return "CliRefused";
+        }
+    }
 
     private sealed class OperatorContext(Uri endpoint, string credential) : ICliContextResolver, ICliCredentialSource
     {
@@ -120,7 +154,7 @@ internal static class StagedAcquisitionCases
             {
                 var category = error switch
                 {
-                    CliRefusedException => "CliRefused",
+                    CliRefusedException refused => refused.Category,
                     Xunit.Sdk.XunitException => "Assertion",
                     JsonException or KeyNotFoundException => "ReplyShape",
                     Grpc.Core.RpcException => "Rpc",

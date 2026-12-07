@@ -71,7 +71,7 @@ function Assert-StagedEvidence($staged) {
     $failures=@($stagedLines | Where-Object { $_ -clike 'Q320 staged failure*' })
     if($failures.Count -gt 0){
         $phase='Setup|InitialChangeSet|InitialResources|InitialSubmit|InitialWait|InitialDelivery|OrdinaryImport|OrdinaryChangeSet|OrdinaryPlan|OrdinaryCheck|OrdinaryCommit|OrdinaryExecute|OrdinarySubmit|OrdinaryWait|OrdinaryDelivery|Terminal'
-        if($failures.Count -ne 1 -or $failures[0] -cnotmatch ('^Q320 staged failure ('+$phase+') (CliRefused|Assertion|ReplyShape|Rpc|Canceled|Other)$') -or
+        if($failures.Count -ne 1 -or $failures[0] -cnotmatch ('^Q320 staged failure ('+$phase+') (CliRefused|Assertion|ReplyShape|Rpc|Canceled|Other|SubmitCanceled|SubmitUnavailable|SubmitStopped|SubmitUnsupported)$') -or
             $staged.ExitCode -eq 0 -or $expectedStaged[0] -cin $stagedLines){
             throw 'Invalid staged failure evidence.'
         }

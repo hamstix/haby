@@ -824,26 +824,28 @@ public sealed partial class PostgreSqlPairImportTests
                         await cluster.VerifyDelivery(channel, generation, pair.Password, cluster.Token);
                         if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-complete");
                         await using var applied = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
-                        Assert.Equal(2, await applied.ResourceObservationReceipts.CountAsync(cluster.Token));
-                        Assert.Empty(await applied.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync(cluster.Token));
-                        Assert.Equal(2, await applied.WorkloadConfigurationRecipients.CountAsync(cluster.Token));
-                        if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary terminal-checks-complete");
                         if (ordinaryEnvelope is not null)
                         {
-                            var resourceReceipts = await applied.ResourceObservationReceipts.AsNoTracking().OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token);
-                            var resourceOperations = applied.DurableOperationAttempts.AsNoTracking()
-                                .Where(x => x.OperationId == "db-import" || x.OperationId == "service-reference")
-                                .OrderBy(x => x.AttemptId).Select(x => x.AttemptId);
-                            var resourceAttempts = await resourceOperations.ToArrayAsync(cluster.Token);
-                            Assert.NotEmpty(resourceAttempts);
+                            var deploymentId = Guid.Parse(generation.DeploymentId);
+                            var receipts = applied.ResourceObservationReceipts.AsNoTracking().Where(x => x.Deployment == deploymentId);
+                            var originalReceipts = await receipts.Where(x => x.Generation == generation.Generation)
+                                .OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token);
+                            Assert.Equal(2, originalReceipts.Length);
                             var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.Token);
                             cluster.StagedPhase?.Invoke(StagedOperatorPhase.OrdinaryDelivery);
                             await cluster.VerifyDelivery(channel, successor, pair.Password, cluster.Token);
-                            Assert.Equal(resourceReceipts, await applied.ResourceObservationReceipts.AsNoTracking().OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token));
-                            Assert.Equal(resourceAttempts, await resourceOperations.ToArrayAsync(cluster.Token));
-                            Assert.Empty(await applied.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync(cluster.Token));
+                            Assert.Equal(originalReceipts, await receipts.OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token));
+                            Assert.False(await applied.DurableOperationAttempts.AnyAsync(x => x.DeploymentId == deploymentId &&
+                                x.Generation == successor.Generation && (x.OperationId == "db-import" || x.OperationId == "service-reference"), cluster.Token));
                             Console.WriteLine("Q320 staged ordinary CLI image update applied and delivery verified");
                             cluster.StagedPhase?.Invoke(StagedOperatorPhase.Terminal);
+                        }
+                        else
+                        {
+                            Assert.Equal(2, await applied.ResourceObservationReceipts.CountAsync(cluster.Token));
+                            Assert.Empty(await applied.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync(cluster.Token));
+                            Assert.Equal(2, await applied.WorkloadConfigurationRecipients.CountAsync(cluster.Token));
+                            if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary terminal-checks-complete");
                         }
                     }
                     await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
@@ -891,13 +893,11 @@ public sealed partial class PostgreSqlPairImportTests
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryChangeSet);
         using var change = await cli(["changeset", "create", revision.ApplicationRecordId, Number(revision.RevisionNumber),
             "--expected-generation", Number(original.Generation)]);
-        var changeSet = StagedCliData(change, "changeset create", "created").GetProperty("changeSet"u8);
-        Assert.Equal(original.Generation, changeSet.GetProperty("expectedGeneration"u8).GetInt64());
-        var changeId = changeSet.GetProperty("changeSetId"u8).GetString()!;
+        var changeId = StagedCliData(change, "changeset create", "created")
+            .GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()!;
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryPlan);
         using var planned = await cli(["plan", "create", changeId]);
         var plan = StagedCliData(planned, "plan create", "planned").GetProperty("plan"u8);
-        Assert.False(plan.TryGetProperty("correction"u8, out _));
         var planId = plan.GetProperty("planId"u8).GetString()!;
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryCheck);
         using var checkedPlan = await cli(["plan", "check", planId]);

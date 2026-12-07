@@ -61,6 +61,18 @@ internal static class ConfiguredOperatorClientControls
             catch (InvalidOperationException) { continue; }
             throw new InvalidOperationException("Stale, foreign or unavailable Applied evidence was accepted.");
         }
+        foreach (var (json, category) in new (string, string)[]
+        {
+            ("""{"formatVersion":1,"command":"deployment generation submit","outcome":"cancelled","data":{"reason":"private"}}""", "SubmitCanceled"),
+            ("""{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped"}""", "SubmitStopped"),
+            ("""{"formatVersion":1,"command":"deployment generation submit","outcome":"unavailable"}""", "SubmitUnavailable"),
+            ("""{"formatVersion":1,"command":"deployment generation submit","outcome":"unsupportedShape"}""", "SubmitUnsupported"),
+            ("""{"formatVersion":1,"command":"private","outcome":"stopped"}""", "CliRefused"),
+            ("""{"formatVersion":1,"command":"deployment generation submit","outcome":"private"}""", "CliRefused"),
+            ("{invalid", "CliRefused")
+        })
+            if (StagedAcquisitionCases.ClassifySubmitRefusal(new(json)) != category)
+                throw new InvalidOperationException("Staged Submit failure classification differs.");
         Console.WriteLine("PASS configured-operator-client-controls exact-loopback-same-port; explicit-RPC-credential; explicit-CLI-config-credential; no-network");
     }
 }
