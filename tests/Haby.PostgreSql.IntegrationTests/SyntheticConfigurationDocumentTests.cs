@@ -31,10 +31,14 @@ public sealed partial class ExactActionAdmissionTests
         public override bool ValidateOptions(ConfigurationObject options, bool complete) => options.Members.Count == 0;
         public override ConfigurationObject NormalizeOptions(ConfigurationObject options) => options;
     }
-    private sealed record QueueFormatDefinition() : ConfigurationFormatterContract(QueueFormatter)
+    private sealed record QueueFormatDefinition(bool IncludesCapacity = false) : ConfigurationFormatterContract(QueueFormatter)
     {
-        public override bool ValidateArguments(ConfigurationObject arguments) => arguments.Members.Count is 1 or 2 && arguments.Members["receipt"] is ConfigurationString &&
-            (arguments.Members.Count == 1 || arguments.Members.GetValueOrDefault("credential") is ConfigurationSecretReference);
+        public override bool ValidateArguments(ConfigurationObject arguments) =>
+            arguments.Members.GetValueOrDefault("receipt") is ConfigurationString &&
+            (IncludesCapacity
+                ? arguments.Members.Count == 3 && arguments.Members.GetValueOrDefault("capacity") is ConfigurationNumber
+                    && arguments.Members.GetValueOrDefault("credential") is ConfigurationSecretReference
+                : arguments.Members.Count == 1 || arguments.Members.Count == 2 && arguments.Members.GetValueOrDefault("credential") is ConfigurationSecretReference);
     }
     private sealed class QueueDocumentRenderer : IConfigurationRenderer
     {
@@ -153,7 +157,7 @@ public sealed partial class ExactActionAdmissionTests
         if (delivery) await QueueAuthorizedDelivery(connection, renderer);
     }
 
-    private sealed class QueueDeliveryFormatter : IConfigurationFormatter, IConfigurationResolutionBinding
+    private sealed class QueueDeliveryFormatter(bool includesCapacity = false) : IConfigurationFormatter, IConfigurationResolutionBinding
     {
         public ConfigurationFormatterId Contract => QueueFormatter;
         public ConfigurationFormatterId Formatter => QueueFormatter;
@@ -163,9 +167,10 @@ public sealed partial class ExactActionAdmissionTests
         public bool ValidateMaterial(ReadOnlySpan<char> material) => material.Length > 0;
         public SecretResolutionReference? Bind(ConfigurationRenderPin pin, ExternalOperationOutput output, ConfigurationDeferredValue value)
         {
-            if (pin.Renderer != QueueRenderer || pin.RendererImplementation != QueueImplementation || pin.Formatter != QueueFormatter ||
+            if (pin.Renderer != (includesCapacity ? OrdinaryQueueRendererId : QueueRenderer) || pin.RendererImplementation != QueueImplementation || pin.Formatter != QueueFormatter ||
                 pin.Producer != QueueEvidenceProducerId || pin.ProducerAction != Key || pin.Resource != QueueContract ||
-                value.Formatter != QueueFormatter || !new QueueFormatDefinition().ValidateArguments(value.Arguments) ||
+                value.Formatter != QueueFormatter || !new QueueFormatDefinition(includesCapacity).ValidateArguments(value.Arguments) ||
+                includesCapacity && !value.Arguments.Members["capacity"].Equals(pin.Options.Members.GetValueOrDefault("capacity")) ||
                 QueueEvidenceContract.Decode(output) is not { CredentialSecretId: { } secret, CredentialVersionId: { } version } evidence ||
                 value.Arguments.Members["receipt"] is not ConfigurationString receipt || receipt.Value != evidence.Receipt ||
                 value.Arguments.Members.GetValueOrDefault("credential") is not ConfigurationSecretReference reference ||
@@ -175,7 +180,8 @@ public sealed partial class ExactActionAdmissionTests
         public ConfidentialConfigurationValue? Format(ConfigurationObject arguments, ReadOnlySpan<char> material)
         {
             Calls++;
-            return new("queue://" + ((ConfigurationString)arguments.Members["receipt"]).Value + "/" + material.ToString());
+            var capacity = includesCapacity ? ((ConfigurationNumber)arguments.Members["capacity"]).CanonicalText + "/" : "";
+            return new("queue://" + ((ConfigurationString)arguments.Members["receipt"]).Value + "/" + capacity + material.ToString());
         }
     }
     private static async Task QueueAuthorizedDelivery(string connection, QueueDocumentRenderer renderer)

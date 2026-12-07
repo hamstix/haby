@@ -71,7 +71,8 @@ internal sealed record ConfigurationResolutionPlan(
             if (confirmed.TryGetValue(key, out var prior) && (prior.Attempt != output.Attempt || prior.Output != output.Output))
                 throw new InvalidDataException();
             confirmed[key] = (output.Attempt, output.Output);
-            if (pin.Formatter is null)
+            // Every projection of this request copies the same fragment at materialization.
+            if (At(revision.Tree, projections[0].Path) is not ConfigurationDeferredValue)
             {
                 if (!rendering.SupportsOrdinaryDelivery(pin) ||
                     projections.Any(p => At(revision.Tree, p.Path) is not { } value || !ConfigurationRenderingCatalog.IsOrdinary(value)))

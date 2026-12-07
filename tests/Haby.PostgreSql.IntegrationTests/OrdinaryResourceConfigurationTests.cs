@@ -22,8 +22,8 @@ public sealed partial class ExactActionAdmissionTests
 {
     private static readonly ConfigurationRendererId OrdinaryQueueRendererId = ConfigurationRendererId.Create("sample.queue-settings/v1");
 
-    private sealed record OrdinaryQueueDefinition() : ConfigurationRendererContract(OrdinaryQueueRendererId, QueueContract,
-        QueueEvidenceContract.Contract, "receipt", Key, null)
+    private sealed record OrdinaryQueueDefinition(bool CanDefer = false) : ConfigurationRendererContract(OrdinaryQueueRendererId, QueueContract,
+        QueueEvidenceContract.Contract, "receipt", Key, CanDefer ? QueueFormatter : null)
     {
         public override ConfigurationObject Defaults => new(new Dictionary<string, ConfigurationValue>
         { ["capacity"] = ConfigurationNumber.Parse("10") });
@@ -36,7 +36,7 @@ public sealed partial class ExactActionAdmissionTests
         public override ConfigurationObject NormalizeOptions(ConfigurationObject options) => options;
     }
 
-    private sealed class OrdinaryQueueRenderer : IConfigurationRenderer
+    private sealed class OrdinaryQueueRenderer(bool canDefer = false) : IConfigurationRenderer
     {
         public ConfigurationRendererId Contract => OrdinaryQueueRendererId;
         public ManifestLocalId Identity => QueueImplementation;
@@ -47,12 +47,19 @@ public sealed partial class ExactActionAdmissionTests
         {
             Interlocked.Increment(ref Calls);
             if (RefuseRender) throw new InvalidOperationException();
-            return QueueEvidenceContract.Decode(output) is { } evidence ? new(new ConfigurationObject(new Dictionary<string, ConfigurationValue>
+            if (QueueEvidenceContract.Decode(output) is not { } evidence) return null;
+            var arguments = new Dictionary<string, ConfigurationValue>
             {
-                ["queue"] = new ConfigurationString(evidence.QueueName),
                 ["receipt"] = new ConfigurationString(evidence.Receipt),
                 ["capacity"] = settings.Members["capacity"]
-            })) : null;
+            };
+            if (canDefer && evidence.CredentialSecretId is { } secret)
+            {
+                arguments.Add("credential", new ConfigurationSecretReference(new(SecretId.Parse(secret), SecretVersionId.Parse(evidence.CredentialVersionId!))));
+                return new(new ConfigurationDeferredValue(QueueFormatter, new(arguments)));
+            }
+            arguments.Add("queue", new ConfigurationString(evidence.QueueName));
+            return new(new ConfigurationObject(arguments));
         }
     }
 
@@ -68,7 +75,16 @@ public sealed partial class ExactActionAdmissionTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Public_Host_materializes_previews_and_delivers_saved_ordinary_and_mixed_documents(bool mixed)
+    public Task Public_Host_materializes_previews_and_delivers_saved_ordinary_and_mixed_documents(bool mixed) =>
+        VerifyPublicQueueDocuments(mixed, pinnedFormatter: false, hasCredentialOutput: mixed);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Public_Host_one_pinned_renderer_materializes_and_delivers_both_queue_auth_modes(bool authenticated) =>
+        VerifyPublicQueueDocuments(mixed: false, pinnedFormatter: true, hasCredentialOutput: authenticated);
+
+    private async Task VerifyPublicQueueDocuments(bool mixed, bool pinnedFormatter, bool hasCredentialOutput)
     {
         var database = "ordinary_queue_" + Guid.NewGuid().ToString("N");
         await using (var admin = new NpgsqlConnection(fixture.ConnectionString))
@@ -78,12 +94,18 @@ public sealed partial class ExactActionAdmissionTests
         }
         using var pools = new TestCatalogPools();
         var connection = pools.Register(new NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Database = database });
-        var ordinary = new OrdinaryQueueRenderer();
+        var ordinary = new OrdinaryQueueRenderer(pinnedFormatter);
+        var ordinaryDefinition = new OrdinaryQueueDefinition(pinnedFormatter);
         var confidential = new QueueDocumentRenderer();
-        var formatter = new QueueDeliveryFormatter();
+        var formatter = new QueueDeliveryFormatter(pinnedFormatter);
+        var formatterDefinition = new QueueFormatDefinition(pinnedFormatter);
+        var formatterImplementation = new ConfigurationFormatterImplementation(QueueImplementation, QueueFormatter);
+        var hasFormatter = mixed || pinnedFormatter;
+        var deferredQueue = pinnedFormatter && hasCredentialOutput;
         var boundary = new QueueBoundary { ExternalEvidence = true };
-        var rendering = new ConfigurationRenderingCatalog(mixed ? [new OrdinaryQueueDefinition(), new QueueRenderDefinition()] : [new OrdinaryQueueDefinition()],
-            mixed ? [ordinary, confidential] : [ordinary], mixed ? QueueFormatting() : new([], []), mixed ? [formatter] : []);
+        var rendering = new ConfigurationRenderingCatalog(mixed ? [ordinaryDefinition, new QueueRenderDefinition()] : [ordinaryDefinition],
+            mixed ? [ordinary, confidential] : [ordinary],
+            hasFormatter ? new([formatterDefinition], [formatterImplementation]) : new([], []), hasFormatter ? [formatter] : []);
         const string options = """{"type":"object","properties":{"capacity":{"type":"integer"}},"additionalProperties":false}""";
         var definition = new ResourceTypeDefinition(QueueContract, """{"type":"object"}""", options);
         var declaration = JsonNode.Parse("""
@@ -118,13 +140,13 @@ public sealed partial class ExactActionAdmissionTests
                 mixed ? [new(OrdinaryQueueRendererId), new(QueueRenderer)] : [new(OrdinaryQueueRendererId)]);
             var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
                 services.GetRequiredService<IManifestImportStore>(), manifestCatalog, TimeProvider.System).ExecuteAsync(Encoding.UTF8.GetBytes(declaration.ToJsonString()), "tester")).ManifestRevisionRef;
-            if (mixed)
+            if (hasCredentialOutput)
             {
-                var credential = await services.GetRequiredService<IGeneratedCredentialSlots>().GetOrCreateAsync(
+                var generated = await services.GetRequiredService<IGeneratedCredentialSlots>().GetOrCreateAsync(
                     new(new(environment, revision.ApplicationRecordId, ManifestLocalId.Create("jobs")), GeneratedCredentialSlot.ApplicationPassword),
                     GeneratedCredentialSlot.RandomPasswordV1, default);
-                Assert.Equal(GeneratedCredentialOutcome.Created, credential.Outcome);
-                boundary.DeliveryCredential = credential.Reference;
+                Assert.Equal(GeneratedCredentialOutcome.Created, generated.Outcome);
+                boundary.DeliveryCredential = generated.Reference;
             }
             var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
             var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, revision,
@@ -136,7 +158,8 @@ public sealed partial class ExactActionAdmissionTests
             Assert.Equal(2, ordinaryPins.Length);
             Assert.All(ordinaryPins, p =>
             {
-                Assert.Null(p.Formatter); Assert.Null(p.FormatterImplementation);
+                Assert.Equal(pinnedFormatter ? QueueFormatter : null, p.Formatter);
+                Assert.Equal(pinnedFormatter ? QueueImplementation : null, p.FormatterImplementation);
                 Assert.Equal(QueueEvidenceProducerId, p.Producer);
                 Assert.Equal(ProfileOptionScope.Binding, p.OptionOrigins["capacity"]);
             });
@@ -160,13 +183,12 @@ public sealed partial class ExactActionAdmissionTests
                     .AddSingleton<IProviderDeclarationAdapter, SampleDeclarationAdapter>()
                     .AddSingleton<IProviderPreflightHandler, OrdinaryQueuePreflight>();
                 services.AddSingleton(definition).AddSingleton(new OutputContractDefinition(OutputContractId.Create(QueueEvidenceContract.Contract), options))
-                    .AddSingleton<ConfigurationRendererContract>(new OrdinaryQueueDefinition()).AddSingleton<IConfigurationRenderer>(ordinary);
+                    .AddSingleton<ConfigurationRendererContract>(ordinaryDefinition).AddSingleton<IConfigurationRenderer>(ordinary);
                 if (mixed)
-                    services.AddSingleton<ConfigurationRendererContract>(new QueueRenderDefinition())
-                        .AddSingleton<ConfigurationFormatterContract>(new QueueFormatDefinition())
-                        .AddSingleton(new ConfigurationFormatterImplementation(QueueImplementation, QueueFormatter))
-                        .AddSingleton<IConfigurationRenderer>(confidential).AddSingleton<IConfigurationFormatter>(formatter)
-                        .AddSingleton<IConfigurationResolutionBinding>(formatter);
+                    services.AddSingleton<ConfigurationRendererContract>(new QueueRenderDefinition()).AddSingleton<IConfigurationRenderer>(confidential);
+                if (hasFormatter)
+                    services.AddSingleton<ConfigurationFormatterContract>(formatterDefinition).AddSingleton(formatterImplementation)
+                        .AddSingleton<IConfigurationFormatter>(formatter).AddSingleton<IConfigurationResolutionBinding>(formatter);
             });
 
         static ConfigurationDocumentRequest Request(string component) => new()
@@ -187,8 +209,10 @@ public sealed partial class ExactActionAdmissionTests
                 var preview = await client.PreviewConfigurationAsync(Request(component));
                 Assert.Equal(DocumentStatus.Found, preview.Status);
                 using var json = JsonDocument.Parse(preview.PreviewJson.Memory);
-                Assert.Equal(component == "api" ? 20 : 30, json.RootElement.GetProperty("document"u8).GetProperty("Queue"u8).GetProperty("capacity"u8).GetInt32());
-                Assert.Equal(mixed && component == "worker" ? 1 : 0, json.RootElement.GetProperty("redactedPaths"u8).GetArrayLength());
+                if (!deferredQueue)
+                    Assert.Equal(component == "api" ? 20 : 30, json.RootElement.GetProperty("document"u8).GetProperty("Queue"u8).GetProperty("capacity"u8).GetInt32());
+                var redactions = json.RootElement.GetProperty("redactedPaths"u8).EnumerateArray().Select(x => x.GetString());
+                Assert.Equal(deferredQueue ? ["/Queue"] : mixed && component == "worker" ? ["/Credential"] : [], redactions);
             }
             await host.StopAsync();
         }
@@ -213,13 +237,22 @@ public sealed partial class ExactActionAdmissionTests
                 var delivered = await delivery.DeliverAsync(request, headers);
                 using var json = JsonDocument.Parse(delivered.Json.Memory);
                 var queue = json.RootElement.GetProperty("Queue"u8);
-                Assert.Equal("jobs", queue.GetProperty("queue"u8).GetString());
-                Assert.Equal("accepted-1", queue.GetProperty("receipt"u8).GetString());
-                Assert.Equal(component == "api" ? 20 : 30, queue.GetProperty("capacity"u8).GetInt32());
+                var capacity = component == "api" ? 20 : 30;
+                if (deferredQueue)
+                {
+                    var prefixParts = queue.GetString()!.Split('/', 5).Take(4);
+                    Assert.Equal(["queue:", "", "accepted-1", component == "api" ? "2e1" : "3e1"], prefixParts);
+                }
+                else
+                {
+                    Assert.Equal("jobs", queue.GetProperty("queue"u8).GetString());
+                    Assert.Equal("accepted-1", queue.GetProperty("receipt"u8).GetString());
+                    Assert.Equal(capacity, queue.GetProperty("capacity"u8).GetInt32());
+                }
                 var hasCredential = json.RootElement.TryGetProperty("Credential"u8, out var credential);
                 Assert.Equal(mixed && component == "worker", hasCredential);
                 if (hasCredential) Assert.StartsWith("queue://accepted-1/", credential.GetString());
-                Assert.Equal(mixed && component == "worker" ? 1 : 0, formatter.Calls);
+                Assert.Equal(deferredQueue ? component == "api" ? 1 : 2 : mixed && component == "worker" ? 1 : 0, formatter.Calls);
                 await admin.RevokeConfigurationAccessAsync(new() { GrantId = grant.Grant.GrantId });
                 Assert.Equal(StatusCode.PermissionDenied, (await Assert.ThrowsAsync<RpcException>(async () =>
                     await delivery.DeliverAsync(request, headers))).StatusCode);
@@ -231,6 +264,6 @@ public sealed partial class ExactActionAdmissionTests
         await using var verify = OutputContext(connection);
         Assert.Equal(1, await verify.OperationOutputs.AsNoTracking().CountAsync());
         Assert.Equal(2, await verify.ConfigurationDocuments.AsNoTracking().CountAsync());
-        Assert.Equal(mixed ? 1 : 0, await verify.GeneratedCredentialSlots.AsNoTracking().CountAsync());
+        Assert.Equal(hasCredentialOutput ? 1 : 0, await verify.GeneratedCredentialSlots.AsNoTracking().CountAsync());
     }
 }

@@ -123,8 +123,8 @@ public sealed class ConfigurationRenderingCatalog
         try { fragment = _renderers[pin.Renderer].Render(confirmedOutput, pin.Options); }
         catch (Exception) { return null; }
         if (fragment is null) return null;
-        if (pin.Formatter is not null)
-            return fragment.Value is ConfigurationDeferredValue value && value.Formatter == pin.Formatter &&
+        if (fragment.Value is ConfigurationDeferredValue value)
+            return value.Formatter == pin.Formatter &&
                 _contracts.Validate(value) is null ? fragment : null;
 
         ConfigurationDocumentCodec.ValidateTree(fragment.Value);
@@ -156,8 +156,11 @@ public sealed class ConfigurationRenderingCatalog
         _formatters.TryGetValue(formatter, out var implementation) && implementation.Identity == pin.FormatterImplementation;
 
     // Saved-artifact delivery uses registered contract metadata without a renderer instance.
-    internal bool SupportsOrdinaryDelivery(ConfigurationRenderPin pin) => pin.Formatter is null && pin.FormatterImplementation is null &&
-        _definitions.TryGetValue(pin.Renderer, out var definition) && MatchesDefinition(pin, definition);
+    internal bool SupportsOrdinaryDelivery(ConfigurationRenderPin pin) =>
+        _definitions.TryGetValue(pin.Renderer, out var definition) && MatchesDefinition(pin, definition) &&
+        (pin.Formatter is { } formatter
+            ? pin.FormatterImplementation is { } implementation && _contracts.Supports(formatter, implementation)
+            : pin.FormatterImplementation is null);
 
     /// <summary>Delivery requires exact formatter and pure contract metadata, never a renderer instance.</summary>
     public bool SupportsDeliveryFormatter(ConfigurationRenderPin pin) =>
