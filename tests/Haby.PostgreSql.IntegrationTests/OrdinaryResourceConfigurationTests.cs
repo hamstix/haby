@@ -118,6 +118,14 @@ public sealed partial class ExactActionAdmissionTests
               }}}}
             """u8)!;
         var components = declaration["manifest"]!["spec"]!["components"]!.AsObject();
+        if (pinnedFormatter)
+        {
+            var api = components["api"]!.AsObject();
+            api.Remove("documents");
+            var binding = api["bindings"]!["settings"]!.AsObject();
+            binding.Remove("documentProjections");
+            binding["configurationSlot"] = "queue";
+        }
         components["worker"] = components["api"]!.DeepClone();
         components["worker"]!["bindings"]!["settings"]!["options"]!["capacity"] = 30;
         if (mixed) components["worker"]!["bindings"]!["credential"] = JsonNode.Parse("""
@@ -136,6 +144,22 @@ public sealed partial class ExactActionAdmissionTests
             await providers.AddRevisionAsync(environment, instance, ProviderConfigurationRevisionNumber.Create(1), configuration, default);
             await services.GetRequiredService<IProviderAliasStore>().ChangeAsync(environment, ProviderAlias.Create("queues.primary"), null,
                 new(instance, ProviderConfigurationRevisionNumber.Create(1)), "tester", default);
+            if (pinnedFormatter)
+            {
+                var profile = Assert.IsType<ImportConfigurationProfileResult.Succeeded>(await new ImportConfigurationProfile(
+                    services.GetRequiredService<IConfigurationProfileImportStore>(), TimeProvider.System).ExecuteAsync("""
+                    {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfile","metadata":{"id":"queue-layout","revision":1},"spec":{
+                        "documents":{"settings":{"fileName":"settings.json","format":"json","template":{}}},
+                        "bindingRules":{"queue":{"slot":"queue","rendererRef":"sample.queue-settings/v1",
+                            "documentProjections":[{"documentRef":"settings","path":"/Queue"}]}}}}
+                    """u8.ToArray(), "tester"));
+                var scope = await services.GetRequiredService<IEnvironmentCatalog>().GetAsync(EnvironmentId.Create("pilot"), default);
+                Assert.NotNull(scope);
+                var assigned = await services.GetRequiredService<IProfileAssignmentStore>().ApplyAsync(scope,
+                    new(new Haby.Domain.ProfileAssignmentTarget.Environment(), [new ProfileDecision.Use(profile.Revision.Reference)]),
+                    new AssignmentPrecondition.ExpectedAbsence(), new("tester", DateTimeOffset.UtcNow, null), default);
+                Assert.Equal(AssignmentOutcome.Created, assigned.Outcome);
+            }
             var manifestCatalog = new ManifestContractCatalog([definition], [], [],
                 mixed ? [new(OrdinaryQueueRendererId), new(QueueRenderer)] : [new(OrdinaryQueueRendererId)]);
             var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
