@@ -67,12 +67,21 @@ function Assert-StagedEvidence($staged) {
         'Q320 staged ordinary CLI image update applied and delivery verified',
         'PASS staged owned catalog cleanup')
     $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
+    if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
+    $failures=@($stagedLines | Where-Object { $_ -clike 'Q320 staged failure*' })
+    if($failures.Count -gt 0){
+        $phase='Setup|InitialChangeSet|InitialResources|InitialSubmit|InitialWait|InitialDelivery|OrdinaryImport|OrdinaryChangeSet|OrdinaryPlan|OrdinaryCheck|OrdinaryCommit|OrdinaryExecute|OrdinarySubmit|OrdinaryWait|OrdinaryDelivery|Terminal'
+        if($failures.Count -ne 1 -or $failures[0] -cnotmatch ('^Q320 staged failure ('+$phase+') (CliRefused|Assertion|ReplyShape|Rpc|Canceled|Other)$') -or
+            $staged.ExitCode -eq 0 -or $expectedStaged[0] -cin $stagedLines){
+            throw 'Invalid staged failure evidence.'
+        }
+        $record.Add($failures[0])
+    }
     foreach($line in $stagedLines){
         if($line -cin $expectedStaged -or $line -cmatch '^Q243 staged budget (Overall|Functional) (Start|Complete|Failed) [0-9]+ [0-9]+ [0-9]+ (None|Overall|Phase|User)$'){
             $record.Add($line)
         }
     }
-    if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
     $record.Add('Staged harness exit code: '+$staged.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture))
     if($staged.ExitCode -ne 0 -or @($expectedStaged | Where-Object { $expected = $_; @($stagedLines | Where-Object { $_ -ceq $expected }).Count -ne 1 }).Count){
         throw 'Staged configured acquisition failed.'

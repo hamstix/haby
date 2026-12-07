@@ -1348,7 +1348,10 @@ if($IsLinux){
                         $result.Output="PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
                         if($operation -cne 'staged-missing-receipt'){$result.Output+="`nPASS staged owned catalog cleanup"}
                         if($operation -cne 'staged-missing-operator-update'){$result.Output+="`nQ320 staged ordinary CLI image update applied and delivery verified"}
-                        if($operation -ceq 'staged-failure'){$result.ExitCode=21}
+                        if($operation -ceq 'staged-failure'){
+                            $result.Output="Q320 staged failure OrdinaryWait CliRefused`nPASS staged owned catalog cleanup"
+                            $result.ExitCode=21
+                        }
                         $result.Error='protected-staged-sentinel'
                     }elseif($arguments[0] -ceq 'run'){
                         $result.Output=if($operation -cin @('none','staged-failure','staged-missing-receipt','staged-missing-operator-update','migration-child-failure','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order')){"Q243 configured entry start`nQ243 configured completed completed"}else{"Q243 configured entry start`nQ243 configured C07 failed"}
@@ -1430,6 +1433,9 @@ if($IsLinux){
             if($operation -in @('staged-failure','staged-missing-receipt','staged-missing-operator-update') -and
                 ('Stage: staged-acquisition-start' -cnotin $lines -or 'Harness: PASS' -cin $lines -or
                 'Failure: stage=harness; reason=staged-acquisition; category=RuntimeException' -cnotin $lines)){throw 'Staged failure earned configured gate credit'}
+            if($operation -ceq 'staged-failure' -and 'Q320 staged failure OrdinaryWait CliRefused' -cnotin $lines){
+                throw 'Staged failure phase/category was not retained'
+            }
             if($operation -ceq 'none' -and ('Q320 staged ordinary CLI image update applied and delivery verified' -cnotin $lines -or 'Stage: staged-acquisition-completed' -cnotin $lines -or 'Harness: PASS' -cnotin $lines -or
                 'Stage: migration-direct-completed' -cnotin $lines -or 'Stage: migration-previous-completed' -cnotin $lines)){throw 'Staged or migration success not verified'}
             if($operation -cin @('migration-direct-fails-clean','migration-direct-out-of-order') -and (

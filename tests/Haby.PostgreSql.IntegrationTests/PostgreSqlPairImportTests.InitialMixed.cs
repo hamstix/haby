@@ -47,6 +47,7 @@ public sealed partial class PostgreSqlPairImportTests
         internal Action<bool>? PendingMigrationReadiness { get; init; }
         internal Func<Uri, string, string[], CancellationToken, Task<JsonDocument>>? OperatorCli { get; init; }
         internal string? OrdinaryUpdateImage { get; init; }
+        internal Action<StagedOperatorPhase>? StagedPhase { get; init; }
         internal (TimeProvider Clock, Func<TimeSpan> Remaining)? SuccessorTiming { get; init; }
     }
 
@@ -327,6 +328,7 @@ public sealed partial class PostgreSqlPairImportTests
                             }
                             writer.WriteEndArray(); writer.WriteEndObject();
                         }
+                        cluster?.StagedPhase?.Invoke(StagedOperatorPhase.InitialChangeSet);
                         using var stagedIntent = await Cli(["changeset", "create", changeRequest.Reference.ApplicationRecordId,
                             changeRequest.Reference.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
                             "--expected-absence", "--acquisitions", acquisitions]);
@@ -335,6 +337,7 @@ public sealed partial class PostgreSqlPairImportTests
                         Assert.Equal(changeRequest.Reference.ApplicationRecordId, exactRevision.GetProperty("applicationRecordId"u8).GetString());
                         Assert.Equal(changeRequest.Reference.RevisionNumber, exactRevision.GetProperty("revisionNumber"u8).GetInt64());
                         change = new() { Status = PlanningStatus.Created, ChangeSet = new() { ChangeSetId = stagedReview.GetProperty("changeSetId"u8).GetString()! } };
+                        cluster?.StagedPhase?.Invoke(StagedOperatorPhase.InitialResources);
                     }
                     else
                     {
@@ -657,6 +660,7 @@ public sealed partial class PostgreSqlPairImportTests
                                 : await SubmitMigrationAsync(client, generation, "initial", cluster.Token);
                         else
                         {
+                            cluster.StagedPhase?.Invoke(StagedOperatorPhase.InitialSubmit);
                             using var response = await Cli(["deployment", "generation", "submit", generation.DeploymentId, generationArgument]);
                             var progress = StagedCliData(response, "deployment generation submit", "submitted").GetProperty("progress"u8);
                             Assert.Equal(generation.DeploymentId, progress.GetProperty("deploymentId"u8).GetString());
@@ -706,6 +710,7 @@ public sealed partial class PostgreSqlPairImportTests
                                 : await WaitMigrationAsync(client, initialWait, "initial", observedSubmittedId ?? submitted.Progress.SubmittedId, cluster.Token);
                         else
                         {
+                            cluster.StagedPhase?.Invoke(StagedOperatorPhase.InitialWait);
                             using var response = await Cli(["deployment", "generation", "wait", generation.DeploymentId, generationArgument,
                                 "--request-id", Guid.Parse(initialWait.RequestId).ToString("D")]);
                             var proof = StagedCliData(response, "deployment generation wait", "observed");
@@ -815,6 +820,7 @@ public sealed partial class PostgreSqlPairImportTests
                             Assert.True(HasExactMigrationCompletion(migrated, successorSubmit.Progress?.SubmittedId, generation.Generation));
                         }
                         if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-start");
+                        cluster.StagedPhase?.Invoke(StagedOperatorPhase.InitialDelivery);
                         await cluster.VerifyDelivery(channel, generation, pair.Password, cluster.Token);
                         if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-complete");
                         await using var applied = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
@@ -830,12 +836,14 @@ public sealed partial class PostgreSqlPairImportTests
                                 .OrderBy(x => x.AttemptId).Select(x => x.AttemptId);
                             var resourceAttempts = await resourceOperations.ToArrayAsync(cluster.Token);
                             Assert.NotEmpty(resourceAttempts);
-                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.Token);
+                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.Token);
+                            cluster.StagedPhase?.Invoke(StagedOperatorPhase.OrdinaryDelivery);
                             await cluster.VerifyDelivery(channel, successor, pair.Password, cluster.Token);
                             Assert.Equal(resourceReceipts, await applied.ResourceObservationReceipts.AsNoTracking().OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token));
                             Assert.Equal(resourceAttempts, await resourceOperations.ToArrayAsync(cluster.Token));
                             Assert.Empty(await applied.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync(cluster.Token));
                             Console.WriteLine("Q320 staged ordinary CLI image update applied and delivery verified");
+                            cluster.StagedPhase?.Invoke(StagedOperatorPhase.Terminal);
                         }
                     }
                     await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
@@ -873,33 +881,40 @@ public sealed partial class PostgreSqlPairImportTests
         finally { Directory.Delete(root, true); }
     }
     private static async Task<GenerationRequest> RunStagedOrdinaryUpdateAsync(ManifestOperator.ManifestOperatorClient client,
-        Func<string[], Task<JsonDocument>> cli, JsonNode envelope, GenerationRequest original, CancellationToken token)
+        Func<string[], Task<JsonDocument>> cli, JsonNode envelope, GenerationRequest original, Action<StagedOperatorPhase>? notePhase, CancellationToken token)
     {
+        notePhase?.Invoke(StagedOperatorPhase.OrdinaryImport);
         var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) }, cancellationToken: token);
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
         var revision = imported.Created.Revision.Reference;
         static string Number(long value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        notePhase?.Invoke(StagedOperatorPhase.OrdinaryChangeSet);
         using var change = await cli(["changeset", "create", revision.ApplicationRecordId, Number(revision.RevisionNumber),
             "--expected-generation", Number(original.Generation)]);
         var changeSet = StagedCliData(change, "changeset create", "created").GetProperty("changeSet"u8);
         Assert.Equal(original.Generation, changeSet.GetProperty("expectedGeneration"u8).GetInt64());
         var changeId = changeSet.GetProperty("changeSetId"u8).GetString()!;
+        notePhase?.Invoke(StagedOperatorPhase.OrdinaryPlan);
         using var planned = await cli(["plan", "create", changeId]);
         var plan = StagedCliData(planned, "plan create", "planned").GetProperty("plan"u8);
         Assert.False(plan.TryGetProperty("correction"u8, out _));
         var planId = plan.GetProperty("planId"u8).GetString()!;
+        notePhase?.Invoke(StagedOperatorPhase.OrdinaryCheck);
         using var checkedPlan = await cli(["plan", "check", planId]);
         Assert.Equal(planId, StagedCliData(checkedPlan, "plan check", "current").GetProperty("plan"u8).GetProperty("planId"u8).GetString());
+        notePhase?.Invoke(StagedOperatorPhase.OrdinaryCommit);
         using var committed = await cli(["changeset", "commit", changeId, "--plan", planId]);
         var commit = StagedCliData(committed, "changeset commit", "committed").GetProperty("commit"u8);
         Assert.Equal(original.DeploymentId, commit.GetProperty("deploymentId"u8).GetString());
         Assert.Equal(original.Generation + 1, commit.GetProperty("generation"u8).GetInt64());
         var generation = new GenerationRequest { DeploymentId = original.DeploymentId, Generation = original.Generation + 1 };
         var number = Number(generation.Generation);
+        notePhase?.Invoke(StagedOperatorPhase.OrdinaryExecute);
         using var executed = await cli(["deployment", "generation", "execute", generation.DeploymentId, number]);
         var ready = StagedCliData(executed, "deployment generation execute", "resourcesReady").GetProperty("progress"u8);
         Assert.True(ready.GetProperty("requiresSeparateWorkloadAdvance"u8).GetBoolean());
         Assert.Equal(original.Generation, ready.GetProperty("appliedGeneration"u8).GetInt64());
+        notePhase?.Invoke(StagedOperatorPhase.OrdinarySubmit);
         using var submitted = await cli(["deployment", "generation", "submit", generation.DeploymentId, number]);
         var submission = StagedCliData(submitted, "deployment generation submit", "submitted").GetProperty("progress"u8);
         Assert.Equal(generation.DeploymentId, submission.GetProperty("deploymentId"u8).GetString());
@@ -908,6 +923,7 @@ public sealed partial class PostgreSqlPairImportTests
             submission.GetProperty("resourcesReadyId"u8).GetString());
         var submittedId = submission.GetProperty("submittedId"u8).GetString();
         Assert.False(string.IsNullOrEmpty(submittedId));
+        notePhase?.Invoke(StagedOperatorPhase.OrdinaryWait);
         using var waited = await cli(["deployment", "generation", "wait", generation.DeploymentId, number,
             "--request-id", Guid.NewGuid().ToString("D")]);
         var applied = StagedCliData(waited, "deployment generation wait", "observed");
@@ -1180,6 +1196,12 @@ public sealed partial class PostgreSqlPairImportTests
 
 }
 
+
+internal enum StagedOperatorPhase
+{
+    Setup, InitialChangeSet, InitialResources, InitialSubmit, InitialWait, InitialDelivery, OrdinaryImport,
+    OrdinaryChangeSet, OrdinaryPlan, OrdinaryCheck, OrdinaryCommit, OrdinaryExecute, OrdinarySubmit, OrdinaryWait, OrdinaryDelivery, Terminal
+}
 
 internal enum MigrationSuccessorStage { Import, ChangeSet, Plan, Check, Commit, CommitDeployment, CommitGeneration, ExecuteResources, Submit, WaitAdmission }
 internal enum MigrationWaitAdmissionFailure { MissingClock, InsufficientTime, CallerCancelled }

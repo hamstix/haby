@@ -23,9 +23,11 @@ internal static class StagedAcquisitionCases
         { Output = output, Error = error };
         var runtime = builder.MountRegistry(builder.Root).Build();
         if (await runtime.RunAsync([.. arguments, "-o", "json"], token) != 0 || error.GetStringBuilder().Length != 0)
-            throw new InvalidOperationException("Staged operator CLI refused; output withheld.");
+            throw new CliRefusedException();
         return JsonDocument.Parse(output.ToString());
     }
+
+    private sealed class CliRefusedException() : Exception("Staged operator CLI refused; output withheld.");
 
     private sealed class OperatorContext(Uri endpoint, string credential) : ICliContextResolver, ICliCredentialSource
     {
@@ -79,6 +81,7 @@ internal static class StagedAcquisitionCases
         bool? pendingMigrationSuccessor = null;
         var postgres = new PostgreSqlFixture();
         Exception? primary = null;
+        var stagedPhase = StagedOperatorPhase.Setup;
         try
         {
             if (adoption is { } source)
@@ -97,6 +100,7 @@ internal static class StagedAcquisitionCases
                     PendingMigrationReadiness = successor => pendingMigrationSuccessor ??= successor,
                     OperatorCli = adoption is null ? RunOperatorCli : null,
                     OrdinaryUpdateImage = ordinaryUpdateImage,
+                    StagedPhase = adoption is null ? phase => stagedPhase = phase : null,
                     SuccessorTiming = (lifetime.Clock, () => lifetime.Functional.Remaining)
                 });
             }
@@ -112,6 +116,19 @@ internal static class StagedAcquisitionCases
         catch (Exception error)
         {
             primary = error;
+            if (adoption is null)
+            {
+                var category = error switch
+                {
+                    CliRefusedException => "CliRefused",
+                    Xunit.Sdk.XunitException => "Assertion",
+                    JsonException or KeyNotFoundException => "ReplyShape",
+                    Grpc.Core.RpcException => "Rpc",
+                    OperationCanceledException => "Canceled",
+                    _ => "Other"
+                };
+                Console.WriteLine($"Q320 staged failure {stagedPhase} {category}");
+            }
             if (baseline is not null && pendingMigrationSuccessor is { } successor)
             {
                 var previousInitial = adoption == AdoptionSource.PreviousSource && !successor;
