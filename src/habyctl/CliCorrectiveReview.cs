@@ -1,0 +1,98 @@
+using Haby.Operator.Contracts;
+
+namespace Haby.Cli;
+
+internal sealed record CliCorrectionIntent(string DeploymentId, long ExpectedIncompleteDesiredGeneration);
+internal sealed record CliCorrectiveMember(string ComponentId, string WorkloadId, string State,
+    string? ManagedIdentity, long? OriginGeneration, string? OperationId, string? AttemptId,
+    string PreviousImage, string TargetImage, string[] Documents, string? ConfirmedObjectIdentity, string? ConfirmedImage);
+internal sealed record CliCorrectivePublication(string PermissionId, string BindingId, string RevisionId, bool Revoked);
+internal sealed record CliCorrectivePlan(string DeploymentId, long ExpectedIncompleteDesiredGeneration, long? LastAppliedGeneration,
+    string OriginalPlanId, string OriginalChangeSetId, string ResourcesReadyCheckpointId, string ResourcesReadyFingerprint,
+    CliCorrectiveMember[] Members, CliCorrectivePublication[] InheritedPublications, int ConfirmedObjectCount,
+    int PreparationCount, string InventoryFingerprint);
+
+internal static partial class PlanningPresentation
+{
+    private static CliCorrectionIntent? Correction(DurableChangeSetSummary change)
+    {
+        if (change.Correction is not { } intent) return null;
+        if (!Id(intent.DeploymentId) || intent.ExpectedIncompleteDesiredGeneration <= 0 ||
+            change.Precondition != PlanningPrecondition.ExpectedGeneration || !change.HasExpectedGeneration ||
+            change.ExpectedGeneration != intent.ExpectedIncompleteDesiredGeneration)
+            throw InvalidCorrection();
+        return new(intent.DeploymentId, intent.ExpectedIncompleteDesiredGeneration);
+    }
+
+    private static CliCorrectivePlan? Correction(CorrectivePlanReview? correction)
+    {
+        if (correction is null) return null;
+        var generation = correction.ExpectedIncompleteDesiredGeneration;
+        if (!Id(correction.DeploymentId) || generation <= 0 ||
+            correction.HasLastAppliedGeneration && (correction.LastAppliedGeneration <= 0 || correction.LastAppliedGeneration >= generation) ||
+            !Id(correction.OriginalPlanId) || !Id(correction.OriginalChangeSetId) || !Id(correction.ResourcesReadyCheckpointId) ||
+            !Hash(correction.ResourcesReadyFingerprint) || !Hash(correction.InventoryFingerprint) ||
+            correction.ConfirmedObjectCount is < 0 or > 1024 || correction.PreparationCount is < 0 or > 2048 ||
+            correction.Members.Count is < 1 or > 512 || correction.InheritedPublications.Count > 1024 ||
+            correction.Members.Select(x => (x.ComponentId, x.WorkloadId)).Distinct().Count() != correction.Members.Count ||
+            correction.InheritedPublications.Select(x => x.PermissionId).Distinct(StringComparer.Ordinal).Count() != correction.InheritedPublications.Count)
+            throw InvalidCorrection();
+
+        return new(correction.DeploymentId, generation, correction.HasLastAppliedGeneration ? correction.LastAppliedGeneration : null,
+            correction.OriginalPlanId, correction.OriginalChangeSetId, correction.ResourcesReadyCheckpointId, correction.ResourcesReadyFingerprint,
+            correction.Members.Select(Member).ToArray(), correction.InheritedPublications.Select(Publication).ToArray(),
+            correction.ConfirmedObjectCount, correction.PreparationCount, correction.InventoryFingerprint);
+    }
+
+    private static CliCorrectiveMember Member(CorrectiveMemberReview member)
+    {
+        var state = member.State switch
+        {
+            CorrectiveMemberState.ConfirmedOwned when member.HasManagedIdentity && member.HasOriginGeneration &&
+                member.HasOperationId && member.HasAttemptId && member.HasConfirmedObjectIdentity && member.HasConfirmedImage => "confirmedOwned",
+            CorrectiveMemberState.NeverConfirmedInitialCreate when !member.HasAttemptId &&
+                !member.HasConfirmedObjectIdentity && !member.HasConfirmedImage => "neverConfirmedInitialCreate",
+            _ => throw InvalidCorrection()
+        };
+        if (!Text(member.ComponentId, 63) || !Text(member.WorkloadId, 63) ||
+            !Text(member.PreviousImage, 2048) || !Text(member.TargetImage, 2048) ||
+            member.Documents.Count > 256 || member.Documents.Any(x => !Text(x, 63)) ||
+            member.HasManagedIdentity && !Id(member.ManagedIdentity) || member.HasAttemptId && !Id(member.AttemptId) ||
+            member.HasOriginGeneration && member.OriginGeneration <= 0 || member.HasOperationId && !Text(member.OperationId, 256) ||
+            member.HasConfirmedObjectIdentity && !Text(member.ConfirmedObjectIdentity, 256) ||
+            member.HasConfirmedImage && !Text(member.ConfirmedImage, 2048))
+            throw InvalidCorrection();
+        return new(member.ComponentId, member.WorkloadId, state, member.HasManagedIdentity ? member.ManagedIdentity : null,
+            member.HasOriginGeneration ? member.OriginGeneration : null, member.HasOperationId ? member.OperationId : null,
+            member.HasAttemptId ? member.AttemptId : null, member.PreviousImage, member.TargetImage, member.Documents.ToArray(),
+            member.HasConfirmedObjectIdentity ? member.ConfirmedObjectIdentity : null, member.HasConfirmedImage ? member.ConfirmedImage : null);
+    }
+
+    private static CliCorrectivePublication Publication(CorrectivePublicationReview publication) =>
+        Id(publication.PermissionId) && Id(publication.BindingId) && Id(publication.RevisionId)
+            ? new(publication.PermissionId, publication.BindingId, publication.RevisionId, publication.Revoked)
+            : throw InvalidCorrection();
+
+    private static bool Id(string value) => Guid.TryParseExact(value, "D", out var id) && id != Guid.Empty;
+    private static bool Hash(string value) => value.Length == 64 && value.All(char.IsAsciiHexDigit);
+    private static bool Text(string value, int maximum) => value.Length > 0 && value.Length <= maximum && !value.Any(char.IsControl);
+    private static InvalidDataException InvalidCorrection() => new("Invalid corrective review metadata.");
+}
+
+internal sealed partial class CliTextPresenter
+{
+    private void PrintCorrection(CliCorrectivePlan correction)
+    {
+        _output.WriteLine($"Correction: deployment {correction.DeploymentId}; expected incomplete generation {correction.ExpectedIncompleteDesiredGeneration}; last Applied: {correction.LastAppliedGeneration?.ToString() ?? "(none)"}.");
+        _output.WriteLine($"Original ChangeSet: {correction.OriginalChangeSetId}; Plan: {correction.OriginalPlanId}; ResourcesReady: {correction.ResourcesReadyCheckpointId}; proof: {correction.ResourcesReadyFingerprint}.");
+        foreach (var member in correction.Members)
+        {
+            _output.WriteLine($"Workload {member.ComponentId}/{member.WorkloadId}; {member.State}; previous image: {member.PreviousImage}; target image: {member.TargetImage}; documents: {string.Join(", ", member.Documents)}");
+            if (member.ConfirmedObjectIdentity is { } identity)
+                _output.WriteLine($"Confirmed object: {identity}; confirmed image: {member.ConfirmedImage}; origin generation: {member.OriginGeneration}; operation: {member.OperationId}; attempt: {member.AttemptId}.");
+        }
+        foreach (var publication in correction.InheritedPublications)
+            _output.WriteLine($"Inherited permission: {publication.PermissionId}; binding: {publication.BindingId}; revision: {publication.RevisionId}; revoked: {publication.Revoked}.");
+        _output.WriteLine($"Confirmed objects: {correction.ConfirmedObjectCount}; preparations: {correction.PreparationCount}; inventory: {correction.InventoryFingerprint}.");
+    }
+}

@@ -4,6 +4,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Grpc.Core;
 using Grpc.Net.Client;
+using Haby.Cli;
 using Haby.Configuration.Contracts;
 using Haby.Operator.Contracts;
 using Haby.PostgreSql.IntegrationTests;
@@ -13,12 +14,42 @@ using Npgsql;
 
 internal static class StagedAcquisitionCases
 {
+    private static async Task<JsonDocument> RunOperatorCli(Uri endpoint, string credential, string[] arguments, CancellationToken token)
+    {
+        if (endpoint.Scheme != "https" || !endpoint.IsLoopback) throw new InvalidOperationException("Staged CLI endpoint differs.");
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var builder = new HabyCliBuilder("habyctl", "Configured staged qualification", new OperatorContext(endpoint, credential))
+        { Output = output, Error = error };
+        var runtime = builder.MountRegistry(builder.Root).Build();
+        if (await runtime.RunAsync([.. arguments, "-o", "json"], token) != 0 || error.GetStringBuilder().Length != 0)
+            throw new InvalidOperationException("Staged operator CLI refused; output withheld.");
+        return JsonDocument.Parse(output.ToString());
+    }
+
+    private sealed class OperatorContext(Uri endpoint, string credential) : ICliContextResolver, ICliCredentialSource
+    {
+        public ValueTask<CliResolvedContext> ResolveAsync(CliContextSelection selection, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(new CliResolvedContext(endpoint, "pilot", this, skipTlsCertificateValidation: true));
+        }
+
+        public ValueTask<string?> GetCredentialAsync(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return ValueTask.FromResult<string?>(credential);
+        }
+    }
+
     internal static async Task Run(Kubernetes admin, Uri endpoint, string directory, ConfiguredLifecycle lifetime, AdoptionSource? adoption = null)
     {
         var token = lifetime.Functional.Token;
         var hostAddress = IPAddress.Parse((await File.ReadAllTextAsync(Path.Combine(directory, "pod-host-address"), token)).Trim());
         var image = (await File.ReadAllTextAsync(Path.Combine(directory, "consumer-image"), token)).Trim();
         if (image.Length == 0) throw new InvalidDataException("Staged consumer image missing.");
+        var ordinaryUpdateImage = adoption is null ? ConfiguredDeploymentUpdateTarget.ImageReference(image) : null;
+        string? appliedDeploymentUid = null;
         var name = "haby325-" + Guid.NewGuid().ToString("N")[..12];
         using var rootKey = RSA.Create(2048);
         var rootRequest = new CertificateRequest("CN=Haby staged fixture root", rootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -64,6 +95,8 @@ internal static class StagedAcquisitionCases
                     PreviousImage = adoption == AdoptionSource.PreviousSource ? MigrationBaseline.OldImage : null,
                     VerifyPrevious = baseline is null ? null : ct => baseline.RequirePreviousAsync(admin, name, ct),
                     PendingMigrationReadiness = successor => pendingMigrationSuccessor ??= successor,
+                    OperatorCli = adoption is null ? RunOperatorCli : null,
+                    OrdinaryUpdateImage = ordinaryUpdateImage,
                     SuccessorTiming = (lifetime.Clock, () => lifetime.Functional.Remaining)
                 });
             }
@@ -112,7 +145,19 @@ internal static class StagedAcquisitionCases
             var replicaSet = await admin.AppsV1.ReadNamespacedReplicaSetAsync(controller.Name, name, cancellationToken: cancellation);
             if (!ConfiguredFreshDelivery.HasExactParent(replicaSet, controller, name, deployment.Metadata.Name, deployment.Metadata.Uid))
                 throw new InvalidDataException("Staged Pod owner differs from the accepted Deployment.");
-            var container = pod.Spec.Containers.Single(x => x.Image == image);
+            var expectedImage = image;
+            if (ordinaryUpdateImage is not null)
+            {
+                if (appliedDeploymentUid is not null)
+                {
+                    if (deployment.Metadata.Uid != appliedDeploymentUid)
+                        throw new InvalidDataException("Ordinary image update replaced the original Deployment.");
+                    expectedImage = ordinaryUpdateImage;
+                }
+                else
+                    appliedDeploymentUid = deployment.Metadata.Uid ?? throw new InvalidDataException("Staged Deployment UID missing.");
+            }
+            var container = pod.Spec.Containers.Single(x => x.Image == expectedImage);
             var bootstrap = RuntimeBootstrapCodec.Decode(container.Env.Single(x => x.Name == RuntimeBootstrap.Variable).Value);
             var audience = pod.Spec.Volumes.Where(x => x.Projected is not null).SelectMany(x => x.Projected.Sources)
                 .Select(x => x.ServiceAccountToken).Single(x => x?.Path == "token").Audience;

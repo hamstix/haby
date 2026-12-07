@@ -195,6 +195,15 @@ public sealed partial class CliLoopbackTests
         reply.Status = GenerationExecutionStatus.ResourcesReady;
         reply.Progress.RequiresSeparateWorkloadAdvance = true;
         Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
+        reply.Progress.Generation = reply.Progress.DesiredGeneration = 2;
+        Assert.Equal(0, GenerationPresentation.Exit(reply));
+        Assert.Equal(1, GenerationPresentation.Progress(reply.Progress)!.AppliedGeneration);
+        reply.Progress.DesiredGeneration = 3;
+        Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
+        reply.Progress.DesiredGeneration = 2;
+        reply.Progress.AppliedGeneration = 3;
+        Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
+        reply.Progress.Generation = reply.Progress.DesiredGeneration = 1;
         reply.Progress.ClearAppliedGeneration();
         Assert.Equal(0, GenerationPresentation.Exit(reply));
         reply.Progress.Nodes.Clear();

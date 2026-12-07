@@ -41,6 +41,47 @@ existing 240-second process bound and 150-second Functional budget, with separat
 namespace and catalog cleanup receipts. A staged failure prevents configured
 gate success. The existing configured gate inventoried cases are unchanged.
 
+## CLI rehearsal
+
+Use an operator context selected for the target Environment. Keep manifest
+registration, intent, review, Commit, Resource execution, Workload Submit and
+Wait as separate operator actions.
+
+```text
+habyctl changeset import stage <application-record-id> <revision> --input <names.json> --credential-slot <slot> --request-id <uuid> --password-stdin
+habyctl changeset create <application-record-id> <revision> --expected-absence --acquisitions <acquisitions.json>
+habyctl plan create <change-set-id>
+habyctl plan check <plan-id>
+habyctl changeset commit <change-set-id> --plan <plan-id>
+habyctl deployment generation execute <deployment-id> <generation>
+habyctl deployment generation get <deployment-id> <generation>
+habyctl deployment generation submit <deployment-id> <generation>
+habyctl deployment generation wait <deployment-id> <generation> --request-id <uuid>
+```
+
+The acquisitions file has a `resources` array. Use
+`{"resource":"db","mode":"importUseAndRetain","importRequestId":"<uuid>"}`
+for each member of a protected import group and
+`{"resource":"shared","mode":"reference","input":{"format":"<adapter-format>","input":{}}}`
+for a Reference. Fill in the adapter's typed input and any required sharing
+request. The file carries no credential material. Use the same opaque staged
+request ID for every member of its group.
+
+Expect `ResourcesReady` and no Applied generation during an initial admission.
+A subsequent update can retain the earlier Applied generation through the
+Resource stage. Submit the exact desired generation separately and check the
+submitted identity, readiness, retirement and Applied generation in Wait.
+
+For an ordinary image-only update, register the complete new revision and use
+`changeset create` with `--expected-generation <applied-generation>`.
+For explicit correction of a failed initial image deployment, register the
+complete corrected revision and use
+`changeset correct <application-record-id> <revision> --deployment <uuid> --expected-incomplete-generation <generation> --request-id <uuid>`.
+Review the original Resource lineage and workload member classifications in
+the corrective Plan before checking or committing it. A refused update never
+selects corrective admission automatically. After an interrupted operation,
+inspect the exact persisted generation and use the supported recovery action
+for its observed state.
 ## Code-agent task
 
 Start an isolated topic branch from verified main after verified completion and

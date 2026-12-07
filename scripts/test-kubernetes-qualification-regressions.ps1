@@ -1243,7 +1243,7 @@ if($IsLinux){
             'nodes-refused'='node-query'; 'nodes-stalled'='node-query'
             'nodes-malformed'='node-response-decode'; 'node-not-ready'='node-ready-condition'
         }
-        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-previous','migration-successor-refused','migration-successor-wait-admission','migration-successor-wait-admission-invalid','migration-successor-wait-admission-missing-submit','migration-successor-wait-admission-repeated-submit','migration-successor-wait-admission-wait','migration-successor-wait-admission-delivery','migration-successor-cancelled','migration-successor-no-reply','migration-successor-ambiguous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order'))){
+        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','staged-missing-operator-update','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-previous','migration-successor-refused','migration-successor-wait-admission','migration-successor-wait-admission-invalid','migration-successor-wait-admission-missing-submit','migration-successor-wait-admission-repeated-submit','migration-successor-wait-admission-wait','migration-successor-wait-admission-delivery','migration-successor-cancelled','migration-successor-no-reply','migration-successor-ambiguous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order'))){
             $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;HarnessStarted=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
@@ -1347,10 +1347,11 @@ if($IsLinux){
                         if($seconds -ne 240){throw 'Staged child bound changed'}
                         $result.Output="PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
                         if($operation -cne 'staged-missing-receipt'){$result.Output+="`nPASS staged owned catalog cleanup"}
+                        if($operation -cne 'staged-missing-operator-update'){$result.Output+="`nQ320 staged ordinary CLI image update applied and delivery verified"}
                         if($operation -ceq 'staged-failure'){$result.ExitCode=21}
                         $result.Error='protected-staged-sentinel'
                     }elseif($arguments[0] -ceq 'run'){
-                        $result.Output=if($operation -cin @('none','staged-failure','staged-missing-receipt','migration-child-failure','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order')){"Q243 configured entry start`nQ243 configured completed completed"}else{"Q243 configured entry start`nQ243 configured C07 failed"}
+                        $result.Output=if($operation -cin @('none','staged-failure','staged-missing-receipt','staged-missing-operator-update','migration-child-failure','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order')){"Q243 configured entry start`nQ243 configured completed completed"}else{"Q243 configured entry start`nQ243 configured C07 failed"}
                         $result.Error='protected-child-sentinel'
                         if($operation -ceq 'harness-failure'){$result.ExitCode=17}
                         if($operation -ceq 'harness-invalid'){$result.Output+="`nQ243 configured protected-child-sentinel passed"}
@@ -1426,10 +1427,10 @@ if($IsLinux){
                 'Failure: stage=harness; reason=diagnostic-failed; category=RuntimeException' -cnotin $lines)){throw 'Configured zero-exit failure evidence or primary failure lost'}
             if($operation -ceq 'harness-invalid' -and 'Diagnostic workload: invalid' -cnotin $lines){throw 'Configured malformed evidence accepted'}
             if($operation -ceq 'harness-oversized' -and 'Diagnostic workload: oversized' -cnotin $lines){throw 'Configured oversized evidence accepted'}
-            if($operation -in @('staged-failure','staged-missing-receipt') -and
+            if($operation -in @('staged-failure','staged-missing-receipt','staged-missing-operator-update') -and
                 ('Stage: staged-acquisition-start' -cnotin $lines -or 'Harness: PASS' -cin $lines -or
                 'Failure: stage=harness; reason=staged-acquisition; category=RuntimeException' -cnotin $lines)){throw 'Staged failure earned configured gate credit'}
-            if($operation -ceq 'none' -and ('Stage: staged-acquisition-completed' -cnotin $lines -or 'Harness: PASS' -cnotin $lines -or
+            if($operation -ceq 'none' -and ('Q320 staged ordinary CLI image update applied and delivery verified' -cnotin $lines -or 'Stage: staged-acquisition-completed' -cnotin $lines -or 'Harness: PASS' -cnotin $lines -or
                 'Stage: migration-direct-completed' -cnotin $lines -or 'Stage: migration-previous-completed' -cnotin $lines)){throw 'Staged or migration success not verified'}
             if($operation -cin @('migration-direct-fails-clean','migration-direct-out-of-order') -and (
                 'Stage: migration-direct-failed' -cnotin $lines -or 'Stage: migration-previous-completed' -cnotin $lines -or

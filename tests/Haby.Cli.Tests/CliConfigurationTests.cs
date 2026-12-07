@@ -46,6 +46,7 @@ public sealed class CliConfigurationTests
 
     private sealed class Client : IRegistryClient
     {
+        public Task<ResourceImportRequestReply> StageResourceImportAsync(CreateResourceImportChangeSetRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<ResourceImportRequestReply> CreateResourceImportChangeSetAsync(CreateResourceImportChangeSetRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<ResourceImportRequestReply> GetResourceImportRequestAsync(ResourceImportRequestKey request, CancellationToken token) => throw new NotSupportedException();
         public Task<GenerationReadinessReply> WaitGenerationAsync(GenerationWaitRequest request, CancellationToken token) => throw new NotSupportedException();
@@ -101,6 +102,7 @@ public sealed class CliConfigurationTests
             throw new NotImplementedException();
         public Task<PreviewDatabaseReply> PreviewDatabaseAsync(PreviewDatabaseRequest request, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
+        public Task<PlanningReply> CreateCorrectiveChangeSetAsync(CreateCorrectiveChangeSetRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<PlanningReply> CreateChangeSetAsync(CreateChangeSetRequest request, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
         public Task<PlanningReply> GetChangeSetAsync(ChangeSetRequest request, CancellationToken cancellationToken) =>

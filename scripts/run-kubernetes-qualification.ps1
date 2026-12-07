@@ -64,6 +64,7 @@ function Assert-StagedEvidence($staged) {
         throw 'Staged configured acquisition evidence unavailable or oversized.'
     }
     $expectedStaged=@('PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied',
+        'Q320 staged ordinary CLI image update applied and delivery verified',
         'PASS staged owned catalog cleanup')
     $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
     foreach($line in $stagedLines){

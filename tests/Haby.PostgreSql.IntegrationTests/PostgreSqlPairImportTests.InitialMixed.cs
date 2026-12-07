@@ -45,6 +45,8 @@ public sealed partial class PostgreSqlPairImportTests
         internal string? PreviousImage { get; init; }
         internal Func<CancellationToken, Task>? VerifyPrevious { get; init; }
         internal Action<bool>? PendingMigrationReadiness { get; init; }
+        internal Func<Uri, string, string[], CancellationToken, Task<JsonDocument>>? OperatorCli { get; init; }
+        internal string? OrdinaryUpdateImage { get; init; }
         internal (TimeProvider Clock, Func<TimeSpan> Remaining)? SuccessorTiming { get; init; }
     }
 
@@ -75,6 +77,7 @@ public sealed partial class PostgreSqlPairImportTests
             credential = (await File.ReadAllTextAsync(Path.Combine(root, "operator.token"))).TrimEnd();
             DurableCommitSummary? committed = null;
             JsonNode? successorEnvelope = null;
+            JsonNode? ordinaryEnvelope = null;
             ConfigurationAccessReply? grant = null;
             Guid[] completedReceipts = [];
             int completedAttempts = 0;
@@ -99,6 +102,9 @@ public sealed partial class PostgreSqlPairImportTests
                 using var channel = cluster is null ? GrpcChannel.ForAddress("http://127.0.0.1:" + port) :
                     RuntimeBootstrapChannel.Create(new($"https://{cluster.DeliveryHost}:{port}/", new("custom-ca", cluster.DeliveryCa), new()));
                 var client = OperatorTestCredentials.Client(channel, credential);
+                var cli = cluster?.OperatorCli;
+                Task<JsonDocument> Cli(string[] arguments) => cli!(
+                    new Uri($"https://127.0.0.1:{port}"), credential, arguments, cluster!.Token);
                 if (startup == 0)
                 {
                     var checkedPlans = 0;
@@ -148,6 +154,12 @@ public sealed partial class PostgreSqlPairImportTests
                         var workload = successorEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!;
                         workload["image"]!["reference"] = cluster.Image;
                         workload["configuration"] = JsonNode.Parse("""{"documents":["settings","other"]}"""u8);
+                    }
+                    if (cluster?.OrdinaryUpdateImage is { } ordinaryImage)
+                    {
+                        ordinaryEnvelope = envelope.DeepClone();
+                        ordinaryEnvelope["applicationVersion"] = "staged-image-update";
+                        ordinaryEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = ordinaryImage;
                     }
                     var next = await client.ImportAsync(authored);
                     if (stagedWorkload)
@@ -288,6 +300,41 @@ public sealed partial class PostgreSqlPairImportTests
                         Assert.Single(results, x => x.Status == PlanningStatus.InvalidRequest);
                         if (change == results[1]) changeRequest = competitor;
                         capability = changeRequest.Acquisitions.Resources[0].Management.Capability;
+                    }
+                    else if (cli is not null)
+                    {
+                        var acquisitions = Path.Combine(root, "staged-acquisitions.json");
+                        await using (var file = new FileStream(acquisitions, FileMode.CreateNew, FileAccess.Write))
+                        {
+                            using var writer = new Utf8JsonWriter(file);
+                            writer.WriteStartObject(); writer.WriteStartArray("resources"u8);
+                            foreach (var member in changeRequest.Acquisitions.Resources)
+                            {
+                                writer.WriteStartObject(); writer.WriteString("resource"u8, member.Resource);
+                                if (member.Mode == AcquisitionMode.ImportUseAndRetain)
+                                {
+                                    writer.WriteString("mode"u8, "importUseAndRetain"u8);
+                                    writer.WriteString("importRequestId"u8, member.ImportRequestId);
+                                }
+                                else
+                                {
+                                    Assert.Equal(AcquisitionMode.Reference, member.Mode);
+                                    writer.WriteString("mode"u8, "reference"u8);
+                                    writer.WriteStartObject("input"u8); writer.WriteString("format"u8, member.Input.Format);
+                                    writer.WritePropertyName("input"u8); writer.WriteRawValue(member.Input.Json); writer.WriteEndObject();
+                                }
+                                writer.WriteEndObject();
+                            }
+                            writer.WriteEndArray(); writer.WriteEndObject();
+                        }
+                        using var stagedIntent = await Cli(["changeset", "create", changeRequest.Reference.ApplicationRecordId,
+                            changeRequest.Reference.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                            "--expected-absence", "--acquisitions", acquisitions]);
+                        var stagedReview = StagedCliData(stagedIntent, "changeset create", "created").GetProperty("changeSet"u8);
+                        var exactRevision = stagedReview.GetProperty("reference"u8);
+                        Assert.Equal(changeRequest.Reference.ApplicationRecordId, exactRevision.GetProperty("applicationRecordId"u8).GetString());
+                        Assert.Equal(changeRequest.Reference.RevisionNumber, exactRevision.GetProperty("revisionNumber"u8).GetInt64());
+                        change = new() { Status = PlanningStatus.Created, ChangeSet = new() { ChangeSetId = stagedReview.GetProperty("changeSetId"u8).GetString()! } };
                     }
                     else
                     {
@@ -602,9 +649,29 @@ public sealed partial class PostgreSqlPairImportTests
                             await cluster.RequireNoWorkloads(cluster.Token);
                             generation.AdoptionManagerHandoff = true;
                         }
-                        var submitted = cluster.Adoption is null
-                            ? await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token)
-                            : await SubmitMigrationAsync(client, generation, "initial", cluster.Token);
+                        var generationArgument = generation.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        WorkloadSubmissionReply submitted;
+                        if (cli is null)
+                            submitted = cluster.Adoption is null
+                                ? await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token)
+                                : await SubmitMigrationAsync(client, generation, "initial", cluster.Token);
+                        else
+                        {
+                            using var response = await Cli(["deployment", "generation", "submit", generation.DeploymentId, generationArgument]);
+                            var progress = StagedCliData(response, "deployment generation submit", "submitted").GetProperty("progress"u8);
+                            Assert.Equal(generation.DeploymentId, progress.GetProperty("deploymentId"u8).GetString());
+                            Assert.Equal(generation.Generation, progress.GetProperty("generation"u8).GetInt64());
+                            Assert.False(progress.TryGetProperty("appliedGeneration"u8, out _));
+                            submitted = new()
+                            {
+                                Outcome = "submitted",
+                                Progress = new()
+                                {
+                                    ResourcesReadyId = progress.GetProperty("resourcesReadyId"u8).GetString()!,
+                                    SubmittedId = progress.GetProperty("submittedId"u8).GetString()!
+                                }
+                            };
+                        }
                         string? observedSubmittedId = null;
                         if (cluster.Adoption == AdoptionSource.HabyDelivery)
                         {
@@ -632,9 +699,26 @@ public sealed partial class PostgreSqlPairImportTests
                             RequestId = Guid.NewGuid().ToString("N"),
                             Settings = MigrationWaitSettings(cluster.Adoption, successor: false)
                         };
-                        var ready = cluster.Adoption is null
-                            ? await client.WaitGenerationAsync(initialWait, cancellationToken: cluster.Token)
-                            : await WaitMigrationAsync(client, initialWait, "initial", observedSubmittedId ?? submitted.Progress.SubmittedId, cluster.Token);
+                        GenerationReadinessReply ready;
+                        if (cli is null)
+                            ready = cluster.Adoption is null
+                                ? await client.WaitGenerationAsync(initialWait, cancellationToken: cluster.Token)
+                                : await WaitMigrationAsync(client, initialWait, "initial", observedSubmittedId ?? submitted.Progress.SubmittedId, cluster.Token);
+                        else
+                        {
+                            using var response = await Cli(["deployment", "generation", "wait", generation.DeploymentId, generationArgument,
+                                "--request-id", Guid.Parse(initialWait.RequestId).ToString("D")]);
+                            var proof = StagedCliData(response, "deployment generation wait", "observed");
+                            Assert.Equal(submitted.Progress.SubmittedId, proof.GetProperty("submittedId"u8).GetString());
+                            Assert.False(proof.GetProperty("replayed"u8).GetBoolean());
+                            ready = new()
+                            {
+                                CurrentReady = proof.GetProperty("currentReady"u8).GetBoolean(),
+                                CurrentApplied = proof.GetProperty("currentApplied"u8).GetBoolean(),
+                                RetirementCompleted = proof.GetProperty("retirementCompleted"u8).GetBoolean(),
+                                AppliedGeneration = proof.GetProperty("appliedGeneration"u8).GetInt64()
+                            };
+                        }
                         NotePendingMigration(cluster, ready, observedSubmittedId ?? submitted.Progress.SubmittedId, successor: false);
                         if (cluster.Adoption is not null)
                             Assert.True(HasExactMigrationCompletion(ready, observedSubmittedId ?? submitted.Progress.SubmittedId, generation.Generation));
@@ -738,6 +822,21 @@ public sealed partial class PostgreSqlPairImportTests
                         Assert.Empty(await applied.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync(cluster.Token));
                         Assert.Equal(2, await applied.WorkloadConfigurationRecipients.CountAsync(cluster.Token));
                         if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary terminal-checks-complete");
+                        if (ordinaryEnvelope is not null)
+                        {
+                            var resourceReceipts = await applied.ResourceObservationReceipts.AsNoTracking().OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token);
+                            var resourceOperations = applied.DurableOperationAttempts.AsNoTracking()
+                                .Where(x => x.OperationId == "db-import" || x.OperationId == "service-reference")
+                                .OrderBy(x => x.AttemptId).Select(x => x.AttemptId);
+                            var resourceAttempts = await resourceOperations.ToArrayAsync(cluster.Token);
+                            Assert.NotEmpty(resourceAttempts);
+                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.Token);
+                            await cluster.VerifyDelivery(channel, successor, pair.Password, cluster.Token);
+                            Assert.Equal(resourceReceipts, await applied.ResourceObservationReceipts.AsNoTracking().OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token));
+                            Assert.Equal(resourceAttempts, await resourceOperations.ToArrayAsync(cluster.Token));
+                            Assert.Empty(await applied.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync(cluster.Token));
+                            Console.WriteLine("Q320 staged ordinary CLI image update applied and delivery verified");
+                        }
                     }
                     await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
                     if (cluster?.Adoption is not null) Console.WriteLine("Q331 migration boundary composition-stopped");
@@ -773,6 +872,62 @@ public sealed partial class PostgreSqlPairImportTests
         }
         finally { Directory.Delete(root, true); }
     }
+    private static async Task<GenerationRequest> RunStagedOrdinaryUpdateAsync(ManifestOperator.ManifestOperatorClient client,
+        Func<string[], Task<JsonDocument>> cli, JsonNode envelope, GenerationRequest original, CancellationToken token)
+    {
+        var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) }, cancellationToken: token);
+        Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+        var revision = imported.Created.Revision.Reference;
+        static string Number(long value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        using var change = await cli(["changeset", "create", revision.ApplicationRecordId, Number(revision.RevisionNumber),
+            "--expected-generation", Number(original.Generation)]);
+        var changeSet = StagedCliData(change, "changeset create", "created").GetProperty("changeSet"u8);
+        Assert.Equal(original.Generation, changeSet.GetProperty("expectedGeneration"u8).GetInt64());
+        var changeId = changeSet.GetProperty("changeSetId"u8).GetString()!;
+        using var planned = await cli(["plan", "create", changeId]);
+        var plan = StagedCliData(planned, "plan create", "planned").GetProperty("plan"u8);
+        Assert.False(plan.TryGetProperty("correction"u8, out _));
+        var planId = plan.GetProperty("planId"u8).GetString()!;
+        using var checkedPlan = await cli(["plan", "check", planId]);
+        Assert.Equal(planId, StagedCliData(checkedPlan, "plan check", "current").GetProperty("plan"u8).GetProperty("planId"u8).GetString());
+        using var committed = await cli(["changeset", "commit", changeId, "--plan", planId]);
+        var commit = StagedCliData(committed, "changeset commit", "committed").GetProperty("commit"u8);
+        Assert.Equal(original.DeploymentId, commit.GetProperty("deploymentId"u8).GetString());
+        Assert.Equal(original.Generation + 1, commit.GetProperty("generation"u8).GetInt64());
+        var generation = new GenerationRequest { DeploymentId = original.DeploymentId, Generation = original.Generation + 1 };
+        var number = Number(generation.Generation);
+        using var executed = await cli(["deployment", "generation", "execute", generation.DeploymentId, number]);
+        var ready = StagedCliData(executed, "deployment generation execute", "resourcesReady").GetProperty("progress"u8);
+        Assert.True(ready.GetProperty("requiresSeparateWorkloadAdvance"u8).GetBoolean());
+        Assert.Equal(original.Generation, ready.GetProperty("appliedGeneration"u8).GetInt64());
+        using var submitted = await cli(["deployment", "generation", "submit", generation.DeploymentId, number]);
+        var submission = StagedCliData(submitted, "deployment generation submit", "submitted").GetProperty("progress"u8);
+        Assert.Equal(generation.DeploymentId, submission.GetProperty("deploymentId"u8).GetString());
+        Assert.Equal(generation.Generation, submission.GetProperty("generation"u8).GetInt64());
+        Assert.Equal(ready.GetProperty("resourcesReady"u8).GetProperty("checkpointId"u8).GetString(),
+            submission.GetProperty("resourcesReadyId"u8).GetString());
+        var submittedId = submission.GetProperty("submittedId"u8).GetString();
+        Assert.False(string.IsNullOrEmpty(submittedId));
+        using var waited = await cli(["deployment", "generation", "wait", generation.DeploymentId, number,
+            "--request-id", Guid.NewGuid().ToString("D")]);
+        var applied = StagedCliData(waited, "deployment generation wait", "observed");
+        Assert.Equal(submittedId, applied.GetProperty("submittedId"u8).GetString());
+        Assert.True(applied.GetProperty("currentReady"u8).GetBoolean());
+        Assert.True(applied.GetProperty("retirementCompleted"u8).GetBoolean());
+        Assert.True(applied.GetProperty("currentApplied"u8).GetBoolean());
+        Assert.Equal(generation.Generation, applied.GetProperty("appliedGeneration"u8).GetInt64());
+        return generation;
+    }
+
+    private static JsonElement StagedCliData(JsonDocument response, string command, string outcome)
+    {
+        var root = response.RootElement;
+        Assert.Equal(1, root.GetProperty("formatVersion"u8).GetInt32());
+        Assert.Equal(command, root.GetProperty("command"u8).GetString());
+        Assert.Equal(outcome, root.GetProperty("outcome"u8).GetString());
+        return root.GetProperty("data"u8);
+    }
+
     internal static bool HasExactMigrationCompletion(GenerationReadinessReply reply, string? submittedId, long generation) =>
         !string.IsNullOrEmpty(submittedId) && reply.SubmittedId == submittedId && reply.CurrentReady &&
         reply.RetirementCompleted && reply.CurrentApplied && reply.HasAppliedGeneration && reply.AppliedGeneration == generation;

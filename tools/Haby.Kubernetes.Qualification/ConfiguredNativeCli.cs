@@ -1,8 +1,30 @@
 using System.Diagnostics;
+using System.Text.Json;
 using Haby.PostgreSql.IntegrationTests;
 
 internal static class ConfiguredNativeCli
 {
+    internal static async Task<JsonDocument> RunJson(ConfiguredLifecycle lifetime, string privateDirectory, string binary,
+        string endpoint, string[] arguments, string expectedOutcome, string credential, string environment)
+    {
+        var output = await Run(lifetime, privateDirectory, binary, endpoint, arguments, environment: environment, credential: credential);
+        var json = JsonDocument.Parse(output);
+        try
+        {
+            var command = string.Join(" ", arguments.Take(arguments[0] == "deployment" ? 3 : 2));
+            if (json.RootElement.GetProperty("formatVersion"u8).GetInt32() != 1 ||
+                json.RootElement.GetProperty("command"u8).GetString() != command ||
+                json.RootElement.GetProperty("outcome"u8).GetString() != expectedOutcome)
+                throw new InvalidOperationException("Configured CLI outcome differs.");
+            return json;
+        }
+        catch
+        {
+            json.Dispose();
+            throw;
+        }
+    }
+
     internal static async Task<string> Run(ConfiguredLifecycle lifetime, string privateDirectory, string binary, string endpoint, string[] args,
         int expectedExit = 0, string format = "json", string environment = "pilot", string? credential = null)
     {
