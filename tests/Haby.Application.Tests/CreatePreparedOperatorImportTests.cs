@@ -107,8 +107,44 @@ public sealed class CreatePreparedOperatorImportTests
         Assert.Empty(f.Calls);
     }
 
+    [Fact]
+    public async Task Credentialless_staging_binds_without_intake_and_preserves_exact_replay()
+    {
+        var f = await Fixture.Create();
+        f.Adapter.Credentialless = true;
+        f.Alternate.Credentialless = true;
+        var request = f.Request with { Credentialless = true };
+        using var supplied = new SecretMaterial("must-not-stage"u8.ToArray());
+        Assert.Equal(OperatorImportRequestStatus.InvalidInput,
+            (await f.Service.ExecuteAsync(request, null, supplied, "operator", default, stageOnly: true)).Status);
+        Assert.Equal(OperatorImportRequestStatus.ImportNotSupported,
+            (await f.Service.ExecuteAsync(request with { CredentialSlot = "application-password" }, null, null, "operator", default, stageOnly: true)).Status);
+        Assert.Equal(OperatorImportRequestStatus.ImportNotSupported,
+            (await f.Service.ExecuteAsync(request, new(Guid.NewGuid(), null, null, OperatorImportCorrectionReason.InputCorrection),
+                null, "operator", default, stageOnly: true)).Status);
+        Assert.Empty(f.Calls);
+        Assert.Equal(OperatorImportRequestStatus.Pending,
+            (await f.Service.ExecuteAsync(request, null, null, "operator", default, stageOnly: true)).Status);
+        Assert.Equal(new[] { "lookup", "revision", "prepare", "bind" }, f.Calls);
+        Assert.True(f.Store.Saved!.Credentialless);
+        Assert.Null(f.Store.Saved.CredentialResource);
+
+        f.Calls.Clear(); f.Query.Unavailable = true; f.Adapter.Unavailable = true;
+        Assert.Equal(OperatorImportRequestStatus.Pending,
+            (await f.Service.ExecuteAsync(request, null, null, "operator", default, stageOnly: true)).Status);
+        Assert.Equal(new[] { "lookup", "bind" }, f.Calls);
+        f.Calls.Clear();
+        Assert.Equal(OperatorImportRequestStatus.Conflict, (await f.Service.ExecuteAsync(
+            request with { Input = new("fixture.names/v1", "{\"changed\":true}") }, null, null, "operator", default, stageOnly: true)).Status);
+        Assert.Equal(new[] { "lookup" }, f.Calls);
+        f.Calls.Clear();
+        Assert.Equal(OperatorImportRequestStatus.Conflict, (await f.Service.ExecuteAsync(
+            request with { Input = new("fixture.alternate/v1", request.Input.Json) }, null, null, "operator", default, stageOnly: true)).Status);
+        Assert.Equal(new[] { "lookup" }, f.Calls);
+    }
+
     private sealed record Fixture(CreatePreparedOperatorImport Service, ResourceImportPreparationRequest Request,
-        OperatorImportRequestBinding Binding, List<string> Calls, Store Store, Query Query, Adapter Adapter)
+        OperatorImportRequestBinding Binding, List<string> Calls, Store Store, Query Query, Adapter Adapter, Adapter Alternate)
     {
         internal static async Task<Fixture> Create(bool retained = false)
         {
@@ -135,7 +171,8 @@ public sealed class CreatePreparedOperatorImportTests
             var binding = new OperatorImportRequestBinding(request.RequestId, request.Environment, request.Revision, ManifestLocalId.Create("login"),
                 new([new(ManifestLocalId.Create("db"), new("fixture.prepared/v1", "{}")), new(ManifestLocalId.Create("login"), new("fixture.prepared/v1", "{}"))]));
             var store = new Store(calls); var query = new Query(calls, revisions); var adapter = new Adapter(calls, binding);
-            return new(new(new(query, [adapter]), store, new(store, new Intake(calls))), request, binding, calls, store, query, adapter);
+            var alternate = new Adapter(calls, binding, "fixture.alternate/v1");
+            return new(new(new(query, [adapter, alternate]), store, new(store, new Intake(calls))), request, binding, calls, store, query, adapter, alternate);
         }
     }
 
@@ -145,14 +182,19 @@ public sealed class CreatePreparedOperatorImportTests
         public ValueTask<ManifestRevision?> FindAsync(ManifestRevisionRef reference, CancellationToken cancellationToken = default)
         { if (Unavailable) throw new IOException("Revision reads are unavailable."); calls.Add("revision"); return ValueTask.FromResult(revisions.Find(reference)); }
     }
-    private sealed class Adapter(List<string> calls, OperatorImportRequestBinding binding) : IResourceImportPreparer
+    private sealed class Adapter(List<string> calls, OperatorImportRequestBinding binding, string format = "fixture.names/v1") : IResourceImportPreparer
     {
         internal bool Unavailable;
-        public string InputFormat => "fixture.names/v1";
-        public ImportCredentialSlot CredentialSlot => new("application-password", SecretPurpose.ApplicationLogin);
+        public string InputFormat => format;
+        internal bool Credentialless;
+        public bool SupportsCredentialless => Credentialless;
+        public ImportCredentialSlot? CredentialSlot => Credentialless ? null : new("application-password", SecretPurpose.ApplicationLogin);
         public bool MatchesPreparedRequest(ResourceImportPreparationRequest request, OperatorImportRequestBinding saved) => request.Input.Json == "{}" && saved.Input == binding.Input;
         public ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request, NormalizedManifestSpec spec, CancellationToken token)
-        { if (Unavailable) throw new IOException("Provider is unavailable."); calls.Add("prepare"); return ValueTask.FromResult(new ResourceImportPreparationResult(ResourceImportPreparationStatus.Prepared, binding)); }
+        {
+            if (Unavailable) throw new IOException("Provider is unavailable."); calls.Add("prepare"); return ValueTask.FromResult(new ResourceImportPreparationResult(ResourceImportPreparationStatus.Prepared,
+            Credentialless ? binding with { Credentialless = true, CredentialResource = null } : binding));
+        }
     }
     private sealed class Store(List<string> calls) : IOperatorImportRequestStore, IOperatorImportRequestBindings
     {

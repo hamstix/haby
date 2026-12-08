@@ -158,21 +158,33 @@ internal sealed partial class InternalDurableActions(
         serialization.RunAsync(key, () => ExecuteCoreAsync(key, true, token), token);
 
     internal async ValueTask<InternalActionResult> ExecuteCoreAsync(DurableOperationKey key, bool observationOnly, CancellationToken token, string? actor = null,
-        PublicationFailureTiming? identityTiming = null, bool routePendingUpdate = false)
+        PublicationFailureTiming? identityTiming = null, bool routePendingUpdate = false, PublicationFailureTiming? deploymentTiming = null)
     {
+        deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.PendingProbe);
         if (routePendingUpdate && !observationOnly && await RoutePendingUpdateAsync(key, actor, token) is { } pending)
         {
             using var verification = await new PostgreSqlDurableOperationJournal(contexts, resourceOutputs, typedCodecs, reuseVerifiers)
                 .ValidateInternalReuseAsync(key.DeploymentId, key.Generation, resourceAdmission, token, key.OperationId, pendingUpdate: pending);
+            deploymentTiming?.CompleteDeployment();
             if (verification.Status != ResourceReuseValidationStatus.Confirmed) return ReuseRefusal(verification.Status);
+            deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.LockedMarker);
             var admitted = await AdmitExternalActionAsync(key, pending.Intent, actor, verification, token, pending);
-            return await DispatchAsync(key, admitted, actor, verification, token, identityTiming);
+            deploymentTiming?.CompleteDeployment();
+            return await DispatchAsync(key, admitted, actor, verification, token, identityTiming, deploymentTiming);
         }
 
+        deploymentTiming?.CompleteDeployment();
+        deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.ActionRead);
         Loaded loaded;
         await using (var db = await contexts.CreateDbContextAsync(token)) loaded = await LoadAsync(db, key, token);
-        if (loaded.Operation.State == nameof(DurableOperationState.Succeeded)) return await TerminalAsync(key, loaded, token);
+        if (loaded.Operation.State == nameof(DurableOperationState.Succeeded))
+        {
+            var terminal = await TerminalAsync(key, loaded, token);
+            deploymentTiming?.CompleteDeployment();
+            return terminal;
+        }
         using var reuse = await VerifyReuseAsync(key, token, operation: true);
+        deploymentTiming?.CompleteDeployment();
         if (reuse.Status != ResourceReuseValidationStatus.Confirmed)
             return ReuseRefusal(reuse.Status);
         var uncertain = loaded.Operation.State is nameof(DurableOperationState.Dispatching) or nameof(DurableOperationState.NeedsAttention);
@@ -206,6 +218,7 @@ internal sealed partial class InternalDurableActions(
             return await PublishAsync(key, loaded, observed, true, token, actor, reuse);
         }
         if (loaded.Operation.State is not (nameof(DurableOperationState.Pending) or nameof(DurableOperationState.Preparing))) return new(InternalActionOutcome.Refused, "terminal-failure");
+        deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.LockedMarker);
         if (DeploymentExecutionScope.Current is not null)
         {
             loaded = await AdmitExternalActionAsync(key, loaded.Intent, actor, reuse, token);
@@ -235,7 +248,8 @@ internal sealed partial class InternalDurableActions(
                 token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
             }
         }
-        return await DispatchAsync(key, loaded, actor, reuse, token, identityTiming);
+        deploymentTiming?.CompleteDeployment();
+        return await DispatchAsync(key, loaded, actor, reuse, token, identityTiming, deploymentTiming);
     }
 
     private static InternalActionResult ReuseRefusal(ResourceReuseValidationStatus status) =>
@@ -243,14 +257,23 @@ internal sealed partial class InternalDurableActions(
             status switch { ResourceReuseValidationStatus.Conflict => "resource-reuse-conflict", ResourceReuseValidationStatus.Connectivity => "resource-reuse-connectivity", _ => "resource-reuse-unavailable" });
 
     private async Task<InternalActionResult> DispatchAsync(DurableOperationKey key, Loaded loaded, string? actor,
-        ResourceReuseValidationResult reuse, CancellationToken token, PublicationFailureTiming? identityTiming)
+        ResourceReuseValidationResult reuse, CancellationToken token, PublicationFailureTiming? identityTiming,
+        PublicationFailureTiming? deploymentTiming)
     {
         fault?.Invoke(InternalActionFault.AfterMarkerCommit);
         InternalActionResult result;
+        deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.Handler);
         using (identityTiming?.Measure(SubmissionPrefixTimingStage.IdentityProvider))
             result = await loaded.Handler.ExecuteAsync(loaded.Context, loaded.Intent.Payload, token);
+        deploymentTiming?.CompleteDeployment();
         fault?.Invoke(InternalActionFault.AfterExternalResult);
-        if (result.Outcome == InternalActionOutcome.Confirmed) return await PublishAsync(key, loaded, result, false, token, actor, reuse);
+        if (result.Outcome == InternalActionOutcome.Confirmed)
+        {
+            deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
+            var confirmation = await PublishAsync(key, loaded, result, false, token, actor, reuse);
+            deploymentTiming?.CompleteDeployment();
+            return confirmation;
+        }
         // Even a pre-send or positively rejected kernel result cannot reopen this durable barrier.
         // Keeping it uncertain is conservative and permits observation, never another write.
         await using (var db = await contexts.CreateDbContextAsync(token))

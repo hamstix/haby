@@ -37,6 +37,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner : IOperatorImport
         try { binding.Validate(); ValidateActor(actor); }
         catch (Exception error) when (error is ArgumentException or InvalidDataException)
         { return new(OperatorImportRequestStatus.InvalidInput); }
+        if (binding.Credentialless && !importGroup) return new(OperatorImportRequestStatus.InvalidInput);
         var committing = false;
         try
         {
@@ -48,6 +49,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner : IOperatorImport
                 return await ReadBoundRequestAsync(db, previous, binding, token);
             if (previous is null)
             {
+                if (binding.Credentialless && await db.ProtectedApplicationCredentials.AsNoTracking().AnyAsync(x => x.Request == binding.RequestId, token))
+                    return new(OperatorImportRequestStatus.Conflict);
                 var resources = binding.Input.Resources.Select(x => x.Resource.Value).ToArray();
                 if (binding.Correction is null && await db.CurrentResourceManagement.AsNoTracking().AnyAsync(x =>
                     x.Environment == Guid.Parse(binding.Environment.ToString()) && x.Application == Guid.Parse(binding.Revision.ApplicationRecordId.ToString()) && resources.Contains(x.Resource), token))
@@ -70,7 +73,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner : IOperatorImport
                 Application = application,
                 ManifestRevision = revision,
                 Revision = binding.Revision.RevisionNumber.Value,
-                CredentialResource = binding.CredentialResource.Value,
+                CredentialResource = binding.CredentialResource?.Value,
+                Credentialless = binding.Credentialless,
+                CredentiallessInputFormat = binding.CredentiallessInputFormat,
                 Input = ResourceImportIntentCodec.Encode(binding.Input)!,
                 CreatedAt = clock.GetUtcNow(),
                 CreatedBy = actor,
@@ -100,6 +105,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner : IOperatorImport
         try { binding.Validate(); ValidateActor(actor); ArgumentNullException.ThrowIfNull(credential); }
         catch (Exception error) when (error is ArgumentException or InvalidDataException)
         { return new(OperatorImportRequestStatus.InvalidInput); }
+        if (binding.Credentialless) return new(OperatorImportRequestStatus.InvalidInput);
         var committing = false;
         try
         {
@@ -200,24 +206,31 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner : IOperatorImport
         if (!await db.Revisions.AsNoTracking().AnyAsync(x => x.Id == row.ManifestRevision &&
             x.ApplicationRecordId == row.Application && x.LocalRevisionNumber == row.Revision, token))
             throw new InvalidDataException("Import request revision is unavailable.");
+        if (binding.Credentialless && !await GenericImportIntake.WithoutCredentialAsync(db, row, token))
+            throw new InvalidDataException("Credentialless import has incompatible credential evidence.");
         if (row.ChangeSet is null)
         {
             if (row.StagedCredential is not null || row.CompletedAt is not null || row.CompletedBy is not null)
                 throw new InvalidDataException("Import request linkage is incomplete.");
             return await ImportRequestResultAsync(db, row, OperatorImportRequestStatus.Pending, token);
         }
-        if (row.StagedCredential is not { } stagedId || row.CompletedAt is null || row.CompletedBy is null)
+        if (row.CompletedAt is null || row.CompletedBy is null)
             throw new InvalidDataException("Import request linkage is incomplete.");
         ValidateActor(row.CompletedBy);
-        var staged = await ReadRequestCredentialAsync(db, stagedId, token);
-        if (!MatchesRequestCredential(staged, row)) throw new InvalidDataException("Import request credential is unavailable.");
-        var reference = new ProtectedCredentialReference(stagedId, new(SecretId.Parse(staged!.Secret.ToString()), SecretVersionId.Parse(staged.Version.ToString())));
+        ProtectedCredentialReference? reference = null;
+        if (!binding.Credentialless)
+        {
+            if (row.StagedCredential is not { } stagedId) throw new InvalidDataException("Import request linkage is incomplete.");
+            var staged = await ReadRequestCredentialAsync(db, stagedId, token);
+            if (!MatchesRequestCredential(staged, row)) throw new InvalidDataException("Import request credential is unavailable.");
+            reference = new(stagedId, new(SecretId.Parse(staged!.Secret.ToString()), SecretVersionId.Parse(staged.Version.ToString())));
+        }
         if (expectedCredential is not null && expectedCredential != reference) return new(OperatorImportRequestStatus.Conflict);
         var change = await db.DurableChangeSets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == row.ChangeSet, token);
         if (change is null || change.EnvironmentRecordId != row.Environment || change.ApplicationRecordId != row.Application ||
             change.RevisionNumber != row.Revision || change.ImportIntentJson is not null && (change.ExpectedAbsence != (binding.Correction?.Generation is null) || change.ExpectedGeneration != binding.Correction?.Generation?.Value) ||
             change.ActorId != row.CompletedBy || change.CreatedAt != row.CompletedAt ||
-            !(change.ImportIntentJson == ResourceImportIntentCodec.Encode(binding.Attach(reference)) ||
+            !(reference is not null && change.ImportIntentJson == ResourceImportIntentCodec.Encode(binding.Attach(reference)) ||
                 GenericImportIntake.Matches(change, row, reference)))
             throw new InvalidDataException("Import request ChangeSet is unavailable.");
         return await ImportRequestResultAsync(db, row, OperatorImportRequestStatus.Created, token);
@@ -242,8 +255,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner : IOperatorImport
 
     internal static OperatorImportRequestBinding StoredImportBinding(OperatorImportRequestRow row) => new(row.Id,
         EnvironmentRecordId.Parse(row.Environment.ToString()), ManifestRevisionRef.Create(ApplicationRecordId.Parse(row.Application.ToString()),
-            ManifestRevisionNumber.Create(row.Revision)), ManifestLocalId.Create(row.CredentialResource),
-        ResourceImportIntentCodec.Decode(row.Input) ?? throw new InvalidDataException("Import request input is unavailable."), StoredCorrection(row));
+            ManifestRevisionNumber.Create(row.Revision)), row.CredentialResource is { } resource ? ManifestLocalId.Create(resource) : null,
+        ResourceImportIntentCodec.Decode(row.Input) ?? throw new InvalidDataException("Import request input is unavailable."), StoredCorrection(row))
+    { Credentialless = row.Credentialless, CredentiallessInputFormat = row.CredentiallessInputFormat };
 
     internal static OperatorImportCorrectionTarget? StoredCorrection(OperatorImportRequestRow row)
     {
@@ -268,12 +282,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner : IOperatorImport
     internal static bool SameImportRequest(OperatorImportRequestRow row, OperatorImportRequestBinding binding) =>
         row.Id == binding.RequestId && row.Environment == Guid.Parse(binding.Environment.ToString()) &&
         row.Application == Guid.Parse(binding.Revision.ApplicationRecordId.ToString()) && row.Revision == binding.Revision.RevisionNumber.Value &&
-        row.CredentialResource == binding.CredentialResource.Value && row.Input == ResourceImportIntentCodec.Encode(binding.Input) && StoredCorrection(row) == binding.Correction;
+        row.Credentialless == binding.Credentialless && row.CredentiallessInputFormat == binding.CredentiallessInputFormat &&
+        row.CredentialResource == binding.CredentialResource?.Value && row.Input == ResourceImportIntentCodec.Encode(binding.Input) && StoredCorrection(row) == binding.Correction;
 
     private static OperatorImportRequestView ImportRequestView(OperatorImportRequestRow row) => new(row.Id,
         EnvironmentRecordId.Parse(row.Environment.ToString()), ManifestRevisionRef.Create(ApplicationRecordId.Parse(row.Application.ToString()),
-            ManifestRevisionNumber.Create(row.Revision)), ManifestLocalId.Create(row.CredentialResource), row.CreatedAt, row.CreatedBy,
-        row.ChangeSet is { } change ? DeploymentChangeSetId.Parse(change.ToString()) : null, row.CompletedAt, row.CompletedBy, StoredCorrection(row));
+            ManifestRevisionNumber.Create(row.Revision)), row.CredentialResource is { } resource ? ManifestLocalId.Create(resource) : null, row.CreatedAt, row.CreatedBy,
+        row.ChangeSet is { } change ? DeploymentChangeSetId.Parse(change.ToString()) : null, row.CompletedAt, row.CompletedBy, StoredCorrection(row))
+    { Credentialless = row.Credentialless };
 
     private static OperatorImportRequestStatus ImportRequestStatus(DurableChangeSetCreateStatus status) => status switch
     {
@@ -291,7 +307,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner : IOperatorImport
         db.ProtectedApplicationCredentials.AsNoTracking().Where(x => x.Id == id).Select(x => new RequestCredential(x.Id, x.Request,
             x.Environment, x.Application, x.Resource, x.Secret, x.Version, x.ConfirmedReceipt)).SingleOrDefaultAsync(token);
     internal static bool MatchesRequestCredential(RequestCredential? credential, OperatorImportRequestRow row) =>
-        credential is not null && credential.Request == row.Id && credential.Environment == row.Environment &&
+        !row.Credentialless && credential is not null && credential.Request == row.Id && credential.Environment == row.Environment &&
         credential.Application == row.Application && credential.Resource == row.CredentialResource;
 }
 

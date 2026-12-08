@@ -11,7 +11,7 @@ internal static class ImportCorrectionRules
         if (binding.Correction is not { } target) return false;
         var environment = Guid.Parse(binding.Environment.ToString());
         var application = Guid.Parse(binding.Revision.ApplicationRecordId.ToString());
-        var resource = binding.CredentialResource.Value;
+        var resource = binding.CredentialOwner.ResourceLocalId.Value;
         var previous = await db.OperatorImportRequestRecords.AsNoTracking().SingleOrDefaultAsync(x => x.Id == target.PreviousRequestId, token);
         if (previous is null || previous.Environment != environment || previous.Application != application || previous.CredentialResource != resource ||
             previous.Revision != binding.Revision.RevisionNumber.Value &&

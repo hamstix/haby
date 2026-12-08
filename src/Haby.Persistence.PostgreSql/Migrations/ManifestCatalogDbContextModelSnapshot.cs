@@ -1759,10 +1759,18 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasColumnName("created_by");
 
                     b.Property<string>("CredentialResource")
-                        .IsRequired()
                         .HasMaxLength(63)
                         .HasColumnType("character varying(63)")
                         .HasColumnName("credential_resource_local_id");
+
+                    b.Property<bool>("Credentialless")
+                        .HasColumnType("boolean")
+                        .HasColumnName("credentialless");
+
+                    b.Property<string>("CredentiallessInputFormat")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("credentialless_input_format");
 
                     b.Property<Guid>("Environment")
                         .HasColumnType("uuid")
@@ -1816,7 +1824,7 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
                     b.ToTable("operator_resource_import_requests", null, t =>
                         {
-                            t.HasCheckConstraint("CK_operator_import_request_completion", "(change_set_id IS NULL AND staged_credential_id IS NULL AND completed_at IS NULL AND completed_by IS NULL) OR (change_set_id IS NOT NULL AND staged_credential_id IS NOT NULL AND completed_at IS NOT NULL AND completed_by IS NOT NULL)");
+                            t.HasCheckConstraint("CK_operator_import_request_completion", "((change_set_id IS NULL AND staged_credential_id IS NULL AND completed_at IS NULL AND completed_by IS NULL) OR (change_set_id IS NOT NULL AND completed_at IS NOT NULL AND completed_by IS NOT NULL AND ((credentialless AND staged_credential_id IS NULL) OR (NOT credentialless AND staged_credential_id IS NOT NULL)))) AND ((credentialless AND credentialless_input_format IS NOT NULL AND credential_resource_local_id IS NULL AND previous_request_id IS NULL) OR (NOT credentialless AND credentialless_input_format IS NULL AND credential_resource_local_id IS NOT NULL))");
 
                             t.HasCheckConstraint("CK_operator_import_request_correction", "(previous_request_id IS NULL AND expected_deployment_id IS NULL AND expected_generation IS NULL AND correction_reason IS NULL) OR (previous_request_id IS NOT NULL AND previous_request_id <> request_id AND correction_reason IS NOT NULL AND correction_reason IN ('CredentialRejected','InputCorrection','ExplicitRetry') AND ((expected_deployment_id IS NULL AND expected_generation IS NULL) OR (expected_deployment_id IS NOT NULL AND expected_generation IS NOT NULL AND expected_generation > 0)))");
                         });

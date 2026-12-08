@@ -5,9 +5,10 @@ using Haby.Operator.Contracts;
 namespace Haby.Cli;
 
 internal sealed record CliResourceImportCorrection(string PreviousRequestId, string Reason, bool ExpectedUncommitted, string? DeploymentId, long? Generation);
-internal sealed record CliResourceImportRecord(string EnvironmentRecordId, CliReference Reference, string CredentialResourceId,
+internal sealed record CliResourceImportRecord(string EnvironmentRecordId, CliReference Reference, string? CredentialResourceId,
     string CreatedAtUtc, string CreatedBy, string? ChangeSetId, string? CompletedAtUtc, string? CompletedBy,
-    CliResourceImportCorrection? Correction, string? SupersededByRequestId);
+    CliResourceImportCorrection? Correction, string? SupersededByRequestId,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Credentialless);
 internal sealed record CliResourceImportRecovery(string LookupCommand, string ReplayRequestId, string Instruction);
 internal sealed record CliResourceImportData(string RequestId, CliResourceImportRecord? Request, CliResourceImportRecovery? Recovery);
 
@@ -49,7 +50,9 @@ internal static class ResourceImportPresentation
         if (reply.Request is { } view)
         {
             if (view.RequestId != reply.RequestId || !RecordId(view.EnvironmentRecordId) || view.Reference is null ||
-                !RecordId(view.Reference.ApplicationRecordId) || view.Reference.RevisionNumber <= 0 || string.IsNullOrWhiteSpace(view.CredentialResourceId) ||
+                !RecordId(view.Reference.ApplicationRecordId) || view.Reference.RevisionNumber <= 0 ||
+                (view.Credentialless ? view.CredentialResourceId.Length != 0 || view.Correction is not null || view.HasSupersededByRequestId
+                    : string.IsNullOrWhiteSpace(view.CredentialResourceId)) ||
                 view.CredentialResourceId.Length > 63 || !Timestamp(view.CreatedAtUtc) || string.IsNullOrWhiteSpace(view.CreatedBy) || view.CreatedBy.Length > 256 ||
                 view.HasChangeSetId != view.HasCompletedAtUtc || view.HasChangeSetId != view.HasCompletedBy ||
                 view.HasChangeSetId && (!RecordId(view.ChangeSetId) || !Timestamp(view.CompletedAtUtc) || string.IsNullOrWhiteSpace(view.CompletedBy) || view.CompletedBy.Length > 256) ||
@@ -58,11 +61,11 @@ internal static class ResourceImportPresentation
                 view.HasSupersededByRequestId && (!Uuid(view.SupersededByRequestId) || view.SupersededByRequestId == reply.RequestId) ||
                 reply.Status == ResourceImportRequestStatus.Superseded && !view.HasSupersededByRequestId)
                 throw new InvalidDataException("Invalid import request metadata.");
-            record = new(view.EnvironmentRecordId, new(view.Reference.ApplicationRecordId, view.Reference.RevisionNumber), view.CredentialResourceId,
+            record = new(view.EnvironmentRecordId, new(view.Reference.ApplicationRecordId, view.Reference.RevisionNumber), view.Credentialless ? null : view.CredentialResourceId,
                 view.CreatedAtUtc, view.CreatedBy, view.HasChangeSetId ? view.ChangeSetId : null,
                 view.HasCompletedAtUtc ? view.CompletedAtUtc : null, view.HasCompletedBy ? view.CompletedBy : null,
                 view.Correction is { } correction ? Correction(correction, reply.RequestId) : null,
-                view.HasSupersededByRequestId ? view.SupersededByRequestId : null);
+                view.HasSupersededByRequestId ? view.SupersededByRequestId : null, view.Credentialless);
         }
         return new(reply.RequestId, record, reply.Status is ResourceImportRequestStatus.StorageUnavailable or ResourceImportRequestStatus.Connectivity or
             ResourceImportRequestStatus.NotFound ? Recovery(reply.RequestId, prefix) : null);
@@ -119,6 +122,7 @@ internal sealed partial class CliTextPresenter
         if (data.Request is { } view)
         {
             _output.WriteLine($"Environment: {view.EnvironmentRecordId}; Application: {view.Reference.ApplicationRecordId}; revision: {view.Reference.RevisionNumber}");
+            if (view.Credentialless) _output.WriteLine("Credentialless import.");
             _output.WriteLine($"Original actor: {view.CreatedBy}; created: {view.CreatedAtUtc}");
             if (command == "changeset import stage" && reply.Status == ResourceImportRequestStatus.Pending)
                 _output.WriteLine("Protected import input is staged. Create the complete ChangeSet explicitly.");

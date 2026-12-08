@@ -25,17 +25,21 @@ public sealed partial class ManifestOperatorService
         OperatorImportCorrectionTarget? correction;
         try
         {
-            if (request.Reference is null || request.InputJson.Length > 65536 || request.CredentialMaterial.Length is < 1 or > 65536)
+            if (request.Reference is null || request.InputJson.Length > 65536 || (request.Credentialless
+                ? !stageOnly || request.CredentialMaterial.Length != 0 || request.CredentialSlot.Length != 0 || request.Correction is not null
+                : request.CredentialMaterial.Length is < 1 or > 65536))
                 return ImportReply(id, new(OperatorImportRequestStatus.InvalidInput));
             preparation = new(id, EnvironmentRecordId.Parse(request.EnvironmentRecordId),
                 ManifestRevisionRef.Create(ApplicationRecordId.Parse(request.Reference.ApplicationRecordId), ManifestRevisionNumber.Create(request.Reference.RevisionNumber)),
                 new(request.InputFormat, new UTF8Encoding(false, true).GetString(request.InputJson.Span)))
-            { CredentialSlot = stageOnly ? request.CredentialSlot : null };
+            { CredentialSlot = stageOnly && !request.Credentialless ? request.CredentialSlot : null, Credentialless = request.Credentialless };
             correction = ReadCorrection(request.Correction, id);
         }
         catch (Exception error) when (error is ArgumentException or DecoderFallbackException)
         { return ImportReply(id, new(OperatorImportRequestStatus.InvalidInput)); }
         // Authorization is enforced by the shared operator-admin endpoint policy before this handler.
+        if (preparation.Credentialless)
+            return ImportReply(id, await importCreation.ExecuteAsync(preparation, null, null, Actor, context.CancellationToken, stageOnly));
         // Mutable copies are cleared; protobuf/managed immutable copies cannot be promised zeroization.
         var bytes = request.CredentialMaterial.ToByteArray();
         request.CredentialMaterial = Google.Protobuf.ByteString.Empty;
@@ -125,7 +129,8 @@ public sealed partial class ManifestOperatorService
             RequestId = view.RequestId.ToString(),
             EnvironmentRecordId = view.Environment.ToString(),
             Reference = new() { ApplicationRecordId = view.Revision.ApplicationRecordId.ToString(), RevisionNumber = view.Revision.RevisionNumber.Value },
-            CredentialResourceId = view.CredentialResource.Value,
+            CredentialResourceId = view.CredentialResource?.Value ?? "",
+            Credentialless = view.Credentialless,
             CreatedAtUtc = view.CreatedAt.ToString("O", CultureInfo.InvariantCulture),
             CreatedBy = view.CreatedBy
         };

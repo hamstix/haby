@@ -11,8 +11,11 @@ public sealed partial class ManifestCatalogDbContext
         model.Entity<OperatorImportRequestRow>(e =>
         {
             e.ToTable("operator_resource_import_requests", t => t.HasCheckConstraint("CK_operator_import_request_completion",
-                "(change_set_id IS NULL AND staged_credential_id IS NULL AND completed_at IS NULL AND completed_by IS NULL) OR " +
-                "(change_set_id IS NOT NULL AND staged_credential_id IS NOT NULL AND completed_at IS NOT NULL AND completed_by IS NOT NULL)"));
+                "((change_set_id IS NULL AND staged_credential_id IS NULL AND completed_at IS NULL AND completed_by IS NULL) OR " +
+                "(change_set_id IS NOT NULL AND completed_at IS NOT NULL AND completed_by IS NOT NULL AND " +
+                "((credentialless AND staged_credential_id IS NULL) OR (NOT credentialless AND staged_credential_id IS NOT NULL)))) AND " +
+                "((credentialless AND credentialless_input_format IS NOT NULL AND credential_resource_local_id IS NULL AND previous_request_id IS NULL) OR " +
+                "(NOT credentialless AND credentialless_input_format IS NULL AND credential_resource_local_id IS NOT NULL))"));
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasColumnName("request_id");
             e.Property(x => x.Environment).HasColumnName("environment_record_id");
@@ -20,6 +23,8 @@ public sealed partial class ManifestCatalogDbContext
             e.Property(x => x.ManifestRevision).HasColumnName("manifest_revision_id");
             e.Property(x => x.Revision).HasColumnName("revision_number");
             e.Property(x => x.CredentialResource).HasColumnName("credential_resource_local_id").HasMaxLength(63);
+            e.Property(x => x.Credentialless).HasColumnName("credentialless");
+            e.Property(x => x.CredentiallessInputFormat).HasColumnName("credentialless_input_format").HasMaxLength(128);
             e.Property(x => x.Input).HasColumnName("input").HasColumnType("text");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.Property(x => x.CreatedBy).HasColumnName("created_by").HasMaxLength(256);
@@ -55,7 +60,9 @@ internal sealed class OperatorImportRequestRow
     public Guid Application { get; set; }
     public Guid ManifestRevision { get; set; }
     public long Revision { get; set; }
-    public string CredentialResource { get; set; } = "";
+    public string? CredentialResource { get; set; }
+    public bool Credentialless { get; set; }
+    public string? CredentiallessInputFormat { get; set; }
     public string Input { get; set; } = "";
     public DateTimeOffset CreatedAt { get; set; }
     public string CreatedBy { get; set; } = "";

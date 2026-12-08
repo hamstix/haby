@@ -93,6 +93,10 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
             if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == deployment && x.DesiredGeneration == source.Generation, cancellationToken))
                 return new(ResourceObservationAcceptanceStatus.Conflict);
             if (group.Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
+                ImportAdmissionAuthority.HasCredentiallessRequest(inputs.Acquisitions.Resources) &&
+                !await ImportAdmissionAuthority.HasCurrentCredentiallessAuthorityAsync(db, source, inputs, cancellationToken))
+                return new(ResourceObservationAcceptanceStatus.Conflict);
+            if (group.Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
                 !await ImportAdmissionAuthority.OwnsInputsAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId,
                     new(inputs.Acquisitions.Resources.Where(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain).Select(x => new ResourceImportRequest(x.Resource, x.Input!, x.Credential))), cancellationToken))
                 return new(ResourceObservationAcceptanceStatus.Conflict);

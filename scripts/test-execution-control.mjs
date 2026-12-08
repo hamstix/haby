@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, writeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -94,7 +94,8 @@ export function testChildEnvironment(environment = process.env) {
   return child;
 }
 export async function execute({file,args,statePath,evidencePath,repository,candidate,readPeers,limitMs=7200000,
-  clock=()=>Number(process.hrtime.bigint()/1000000n),start=()=>spawn(file,args,{stdio:'inherit',windowsHide:true,env:testChildEnvironment()}),pause,terminate}) {
+  clock=()=>Number(process.hrtime.bigint()/1000000n),start=()=>spawn(file,args,{stdio:'inherit',windowsHide:true,env:testChildEnvironment()}),pause,terminate,reportTerminal}) {
+  const report = category => { try { reportTerminal?.(category); } catch { /* Diagnostics do not change terminal handling. */ } };
   if (!(limitMs > 0 && limitMs <= 7200000)) throw new Error('Invalid test execution limit.');
   mkdirSync(dirname(statePath),{recursive:true}); mkdirSync(dirname(evidencePath),{recursive:true});
   let state = existsSync(statePath) ? JSON.parse(readFileSync(statePath,'utf8')) : null;
@@ -102,8 +103,10 @@ export async function execute({file,args,statePath,evidencePath,repository,candi
   let runs;
   try { runs = readPeers ? await readPeers() : []; }
   catch (error) {
+    const monitorCategory=peerReadCategory(error);
+    report(`monitor-unavailable peer-read ${monitorCategory}`);
     writeFileSync(evidencePath,JSON.stringify({repository,candidate,outcome:'monitor-unavailable',
-      monitorStage:'peer-read',monitorCategory:peerReadCategory(error),cleanup:'not-started'}));
+      monitorStage:'peer-read',monitorCategory,cleanup:'not-started'}));
     return 125;
   }
   const previous = reconcile(state?.cancellation,repository,candidate,runs);
@@ -117,9 +120,9 @@ export async function execute({file,args,statePath,evidencePath,repository,candi
   const began = clock();
   let outcome = remaining <= 0 ? 'SuspectedHang' : null; let primary = null;
   const child = outcome ? null : start();
-  let code = null; let endedAt = null;
-  child?.once('exit',value=>{code=value ?? 125;endedAt=clock();});
-  child?.once('error',()=>{code=125;});
+  let code = null; let endedAt = null; let child125 = null;
+  child?.once('exit',value=>{code=value ?? 125;endedAt=clock();child125=value === null ? 'child-null-exit' : 'child-exit-125';});
+  child?.once('error',()=>{code=125;child125='child-spawn-error';});
   let terminationRequested=false;
   let monitorFailure;
   try {
@@ -149,9 +152,15 @@ export async function execute({file,args,statePath,evidencePath,repository,candi
         });
       }
     }
-    if (!outcome) return code;
+    if (!outcome) {
+      if (code === 125) report(child125);
+      return code;
+    }
     const evidence = {repository,candidate,outcome,primary,elapsedMs:Math.max(0,clock()-began),cleanup:'unconfirmed'};
-    if (outcome === 'monitor-unavailable') Object.assign(evidence,monitorFailure);
+    if (outcome === 'monitor-unavailable') {
+      report(`monitor-unavailable ${monitorFailure.monitorStage} ${monitorFailure.monitorCategory}`);
+      Object.assign(evidence,monitorFailure);
+    }
     // Only bounded identity/status evidence: never copy logs, test names or secrets.
     writeFileSync(evidencePath,JSON.stringify(evidence));
     if (outcome === 'cancelled-peer') { state.cancellation=primary; writeFileSync(statePath,JSON.stringify(state)); }
@@ -178,9 +187,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const job=(process.env.GITHUB_JOB ?? 'local').replace(/[^\w-]/g,'_');
   const root=resolve('.artifacts/test-control',`${process.env.GITHUB_RUN_ID ?? 'local'}-${process.env.GITHUB_RUN_ATTEMPT ?? '1'}-${job}`);
   const token=process.env.GH_TOKEN;
+  let reported=false;
+  const reportTerminal=category=>{
+    if (reported) return;
+    reported=true;
+    try { writeSync(1,`Test control exit 125: ${category}\n`); } catch { /* Best effort only. */ }
+  };
   try {
     if (process.env.HABY_TEST_PEER_CONTROL === 'required' && !token) throw new Error('Required peer monitoring credential unavailable.');
-    process.exitCode = await execute({file,args,repository,candidate,statePath:root+'/state.json',evidencePath:root+'/outcome.json',
+    process.exitCode = await execute({file,args,repository,candidate,statePath:root+'/state.json',evidencePath:root+'/outcome.json',reportTerminal,
       readPeers:token && !['nightly','diagnostic'].includes(process.env.HABY_TEST_PURPOSE) ? ()=>snapshot(repository,token,candidate,process.env.GITHUB_RUN_ID) : null,
       terminate:async child=>{
         const wait = (process, milliseconds) => new Promise(resolve=>{
@@ -205,5 +220,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         return confirmed;
       },
       start:()=>spawn(file,args,{stdio:'inherit',windowsHide:true,detached:process.platform !== 'win32',env:testChildEnvironment()})});
-  } catch { process.stderr.write('Test execution control unavailable; no passing credit.\n'); process.exitCode=125; }
+  } catch {
+    reportTerminal('wrapper-failure');
+    process.stderr.write('Test execution control unavailable; no passing credit.\n');
+    process.exitCode=125;
+  }
 }
