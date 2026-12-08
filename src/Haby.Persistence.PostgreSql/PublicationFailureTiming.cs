@@ -7,6 +7,7 @@ namespace Haby.Persistence.PostgreSql;
 internal enum PublicationTimingStage { Preflight, Recipients, Origin, RequestLock, OwnerLock, Write, Commit, SameRead, Closure }
 internal enum SubmissionPrefixTimingStage { Inspect, Recover, InitialProgress, Documents, Identity, DocumentReuseProbe, IdentityProvider }
 internal enum SubmissionIdentityBoundary { NotEntered, Entered, Prepare, Accept, Execute, ProviderAwait, ProviderUnwound, BindingRead }
+internal enum SubmissionDeploymentBoundary { None, RequireSelect, Accept, PendingProbe, ActionRead, LockedMarker, Handler, Confirmation }
 internal enum SubmissionFailureStage { Inspection, Recovery, Documents, Identity, Publication, Deployment }
 internal enum SubmissionFailureOutcome { Cancelled, Stopped, Unavailable, UnsupportedShape, NotFound }
 internal enum SubmissionCancellationSample { None, CallerAndLinked, LinkedOnly, CallerOnly, Unknown }
@@ -33,6 +34,8 @@ internal sealed class PublicationFailureTiming(TimeProvider clock)
     private int completed;
     private bool commitUnknown;
     private SubmissionIdentityBoundary identity;
+    private SubmissionDeploymentBoundary deploymentLast;
+    private SubmissionDeploymentBoundary deploymentActive;
 
     internal void Enter(PublicationTimingStage stage)
     {
@@ -73,6 +76,15 @@ internal sealed class PublicationFailureTiming(TimeProvider clock)
         (beforeSameRead ?? last) is { } stage && stage <= PublicationTimingStage.Commit ? stage : null;
 
     internal void MarkIdentity(SubmissionIdentityBoundary boundary) => identity = boundary;
+
+    internal void EnterDeployment(SubmissionDeploymentBoundary boundary) => deploymentActive = boundary;
+
+    // A canceled or failed await never advances the completed frontier.
+    internal void CompleteDeployment()
+    {
+        deploymentLast = deploymentActive;
+        deploymentActive = SubmissionDeploymentBoundary.None;
+    }
 
     internal PrefixMeasurement Measure(SubmissionPrefixTimingStage stage)
     {
@@ -143,7 +155,10 @@ internal sealed class PublicationFailureTiming(TimeProvider clock)
         // Entry and exit masks describe timed scope lifetime, including exception unwind.
         var total = Milliseconds(clock.GetElapsedTime(started));
         var unattributed = Math.Max(0, total - elapsed.Sum() - prefix.Take(5).Sum());
-        return FormattableString.Invariant($"{failure?.ToString() ?? "Boundary"} {beforePublication ?? 0} {elapsed[0]} {elapsed[1]} {elapsed[2]} {elapsed[3]} {elapsed[4]} {elapsed[5]} {elapsed[6]} {elapsed[7]} {elapsed[8]} {completed} {reads} {(commitUnknown ? "CommitUnknown" : "NoAmbiguousCommit")} {prefix[0]} {prefix[1]} {prefix[2]} {prefix[3]} {prefix[4]} {prefix[5]} {prefix[6]} {identity} {terminal.Stage} {terminal.Outcome} {publicationEntries} {publicationExits} {prefixEntries} {prefixExits} {total} {unattributed} {cancellation}");
+        var frontier = terminal.Stage == SubmissionFailureStage.Deployment &&
+            (deploymentLast != SubmissionDeploymentBoundary.None || deploymentActive != SubmissionDeploymentBoundary.None)
+            ? $" Frontier {deploymentLast} {deploymentActive}" : "";
+        return FormattableString.Invariant($"{failure?.ToString() ?? "Boundary"} {beforePublication ?? 0} {elapsed[0]} {elapsed[1]} {elapsed[2]} {elapsed[3]} {elapsed[4]} {elapsed[5]} {elapsed[6]} {elapsed[7]} {elapsed[8]} {completed} {reads} {(commitUnknown ? "CommitUnknown" : "NoAmbiguousCommit")} {prefix[0]} {prefix[1]} {prefix[2]} {prefix[3]} {prefix[4]} {prefix[5]} {prefix[6]} {identity} {terminal.Stage} {terminal.Outcome} {publicationEntries} {publicationExits} {prefixEntries} {prefixExits} {total} {unattributed} {cancellation}{frontier}");
     }
 
     internal void Emit(ILogger logger, PublicationTimingStage? failure, SubmissionTimingFailure terminal, SubmissionCancellationSample cancellation)

@@ -223,6 +223,28 @@ internal static class DirectMigrationObservationControls
             PublicationFailureTiming.SampleCancellation(terminal, false, false) != SubmissionCancellationSample.Unknown ||
             PublicationFailureTiming.SampleCancellation(terminal with { Outcome = SubmissionFailureOutcome.Stopped }, false, true) != SubmissionCancellationSample.None)
             throw new InvalidOperationException("Scope exit, time attribution or cancellation sample differed.");
+        var deploymentFailure = terminal with { Stage = SubmissionFailureStage.Deployment };
+        var boundaries = new[]
+        {
+            SubmissionDeploymentBoundary.RequireSelect, SubmissionDeploymentBoundary.Accept,
+            SubmissionDeploymentBoundary.PendingProbe, SubmissionDeploymentBoundary.LockedMarker,
+            SubmissionDeploymentBoundary.Handler, SubmissionDeploymentBoundary.Confirmation
+        };
+        var last = SubmissionDeploymentBoundary.None;
+        foreach (var boundary in boundaries)
+        {
+            timing.EnterDeployment(boundary);
+            var active = timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly);
+            if (!active.EndsWith($" Frontier {last} {boundary}", StringComparison.Ordinal))
+                throw new InvalidOperationException("Cancellation lost the active Deployment frontier.");
+            timing.CompleteDeployment();
+            var completed = timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly);
+            if (!completed.EndsWith($" Frontier {boundary} None", StringComparison.Ordinal))
+                throw new InvalidOperationException("Completed Deployment frontier differed from the returned boundary.");
+            last = boundary;
+        }
+        if (timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Contains("Frontier", StringComparison.Ordinal))
+            throw new InvalidOperationException("Non-Deployment outcome exposed the Deployment frontier.");
         Console.WriteLine("PASS configured bounded typed terminal timing and cancellation controls");
     }
 

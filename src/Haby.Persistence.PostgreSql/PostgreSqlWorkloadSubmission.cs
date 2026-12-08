@@ -189,6 +189,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                             token.ThrowIfCancellationRequested();
                             string request;
                             string action;
+                            timing?.EnterDeployment(SubmissionDeploymentBoundary.RequireSelect);
                             await using (var db = await owner.Contexts.CreateDbContextAsync(token))
                             {
                                 var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
@@ -201,14 +202,18 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                                     if (state.State == "Succeeded")
                                     {
                                         await owner.Actions.RequireConfirmedSubmissionAsync(db, Key(existing.OperationId), token);
+                                        timing?.CompleteDeployment();
                                         continue;
                                     }
                                 }
                                 request = existing?.RequestId ?? "submit-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("v1|" + subject.Component.Value + "|" + subject.Id.Value)));
                             }
+                            timing?.CompleteDeployment();
+                            timing?.EnterDeployment(SubmissionDeploymentBoundary.Accept);
                             var key = await owner.Actions.AcceptCoreAsync(accepted, subject, action, request, actor, token);
+                            timing?.CompleteDeployment();
                             token.ThrowIfCancellationRequested();
-                            var result = await owner.Actions.ExecuteCoreAsync(key, false, token, actor, routePendingUpdate: true);
+                            var result = await owner.Actions.ExecuteCoreAsync(key, false, token, actor, routePendingUpdate: true, deploymentTiming: timing);
                             if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject), true);
                         }
                         deploymentPrepared = true;
