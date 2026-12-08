@@ -81,6 +81,30 @@ internal static class ConfiguredOperatorClientControls
             """));
         if (typedSubmit != ("SubmitCanceled", "Publication") || absentSubmit != ("SubmitCanceled", "Unavailable"))
             throw new InvalidOperationException("Staged Submit stage classification differs.");
+        const string bareWait = """
+            {"formatVersion":1,"command":"deployment generation wait","outcome":"deadline","data":{
+              "requestId":"private-synthetic","currentReady":false,"originalRequestReady":false,"replayed":false,
+              "members":[],"total":0,"currentApplied":false,"originalRequestApplied":false,"completionReason":"not-ready",
+              "nextAction":"private-synthetic","retirementCompleted":false},"diagnostics":[]}
+            """;
+        foreach (var (json, stderr, expected) in new (string, bool, string)[]
+        {
+            (bareWait, false, "WaitBareDeadline"),
+            (bareWait, true, "WaitStderr"),
+            ("", false, "WaitEnvelope"),
+            ("{invalid", false, "WaitEnvelope"),
+            (new string('x', 1024 * 1024 + 1), false, "WaitEnvelope"),
+            (bareWait.Replace("generation wait", "generation submit", StringComparison.Ordinal), false, "WaitEnvelope"),
+            (bareWait.Replace("\"deadline\"", "\"unavailable\"", StringComparison.Ordinal), false, "WaitTypedRefusal"),
+            (bareWait.Replace("\"deadline\"", "\"private-synthetic\"", StringComparison.Ordinal), false, "WaitEnvelope"),
+            (bareWait.Replace("\"currentApplied\":false", "\"currentApplied\":true", StringComparison.Ordinal), false, "WaitEnvelope"),
+            (bareWait.Replace("\"total\":0", "\"total\":0,\"submittedId\":\"private-synthetic\"", StringComparison.Ordinal), false, "WaitTypedRefusal"),
+            (bareWait.Replace("\"members\":[]", "\"members\":[{}]", StringComparison.Ordinal), false, "WaitTypedRefusal"),
+            (bareWait.Replace("\"members\":[]", "\"members\":null", StringComparison.Ordinal), false, "WaitEnvelope")
+        })
+            if (StagedAcquisitionCases.ClassifyWaitRefusal(new(json), stderr) != expected)
+                throw new InvalidOperationException("Staged ordinary Wait failure classification differs.");
+        Console.WriteLine("PASS configured Staged Wait refusal categories and bounded redaction");
         Console.WriteLine("PASS configured-operator-client-controls exact-loopback-same-port; explicit-RPC-credential; explicit-CLI-config-credential; no-network");
     }
 }

@@ -30,9 +30,12 @@ internal static class StagedAcquisitionCases
                 ReadCliOutcome(output.GetStringBuilder(), "deployment generation wait", requireUnapplied: true).Outcome == "observed")
                 return JsonDocument.Parse(output.ToString());
             var submit = arguments is ["deployment", "generation", "submit", ..];
-            throw new CliRefusedException(submit && exit != 0 && error.GetStringBuilder().Length == 0
-                ? ClassifySubmitRefusal(output.GetStringBuilder())
-                : ("CliRefused", "Unavailable"));
+            var stderr = error.GetStringBuilder().Length != 0;
+            var refusal = submit && exit != 0 && !stderr ? ClassifySubmitRefusal(output.GetStringBuilder())
+                : allowObservedWait && arguments is ["deployment", "generation", "wait", ..]
+                    ? (ClassifyWaitRefusal(output.GetStringBuilder(), stderr), "Unavailable")
+                    : ("CliRefused", "Unavailable");
+            throw new CliRefusedException(refusal);
         }
         return JsonDocument.Parse(output.ToString());
     }
@@ -45,7 +48,7 @@ internal static class StagedAcquisitionCases
 
     internal static (string Category, string Stage) ClassifySubmitRefusal(System.Text.StringBuilder output)
     {
-        var (outcome, stage) = ReadCliOutcome(output, "deployment generation submit");
+        var (outcome, stage, _) = ReadCliOutcome(output, "deployment generation submit");
         var category = outcome switch
         {
             "cancelled" => "SubmitCanceled",
@@ -57,26 +60,52 @@ internal static class StagedAcquisitionCases
         return (category, category == "CliRefused" ? "Unavailable" : stage);
     }
 
-    private static (string? Outcome, string Stage) ReadCliOutcome(System.Text.StringBuilder output, string command, bool requireUnapplied = false)
+    internal static string ClassifyWaitRefusal(System.Text.StringBuilder output, bool stderrPresent)
     {
-        if (output.Length is 0 or > 1024 * 1024) return (null, "Unavailable");
+        if (stderrPresent) return "WaitStderr";
+        return ReadCliOutcome(output, "deployment generation wait", requireUnapplied: true, inspectWait: true) switch
+        {
+            { BareDeadline: true } => "WaitBareDeadline",
+            { Outcome: "deadline" or "invalidRequest" or "notFound" or "unsupportedShape" or "unknown" or
+                "conflict" or "refused" or "canceled" or "unavailable" } => "WaitTypedRefusal",
+            _ => "WaitEnvelope"
+        };
+    }
+
+    private static bool IsBareWaitDeadline(JsonElement data) =>
+        data.GetProperty("completionReason"u8).GetString() == "not-ready" &&
+        !data.GetProperty("currentReady"u8).GetBoolean() && !data.GetProperty("originalRequestReady"u8).GetBoolean() &&
+        !data.GetProperty("originalRequestApplied"u8).GetBoolean() && !data.GetProperty("retirementCompleted"u8).GetBoolean() &&
+        !data.GetProperty("replayed"u8).GetBoolean() && data.GetProperty("total"u8).GetInt32() == 0 &&
+        data.GetProperty("members"u8).GetArrayLength() == 0 &&
+        !data.TryGetProperty("stop"u8, out _) && !data.TryGetProperty("submittedId"u8, out _) &&
+        !data.TryGetProperty("savedReadyId"u8, out _) && !data.TryGetProperty("appliedGeneration"u8, out _) &&
+        !data.TryGetProperty("retirementId"u8, out _);
+
+    private static (string? Outcome, string Stage, bool BareDeadline) ReadCliOutcome(System.Text.StringBuilder output,
+        string command, bool requireUnapplied = false, bool inspectWait = false)
+    {
+        if (output.Length is 0 or > 1024 * 1024) return (null, "Unavailable", false);
         try
         {
             using var document = JsonDocument.Parse(output.ToString());
             var root = document.RootElement;
             if (root.GetProperty("formatVersion"u8).GetInt32() != 1 ||
                 root.GetProperty("command"u8).GetString() != command)
-                return (null, "Unavailable");
+                return (null, "Unavailable", false);
             if (requireUnapplied && root.GetProperty("data"u8).GetProperty("currentApplied"u8).GetBoolean())
-                return (null, "Unavailable");
+                return (null, "Unavailable", false);
             var stage = !requireUnapplied && root.TryGetProperty("data"u8, out var data) && data.ValueKind == JsonValueKind.Object &&
                 data.TryGetProperty("stage"u8, out var typed) && typed.ValueKind == JsonValueKind.String ? typed.GetString() : null;
-            return (root.GetProperty("outcome"u8).GetString(),
-                stage is "Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment" ? stage : "Unavailable");
+            var outcome = root.GetProperty("outcome"u8).GetString();
+            var bareDeadline = inspectWait && outcome == "deadline" && IsBareWaitDeadline(root.GetProperty("data"u8));
+            return (outcome,
+                stage is "Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment" ? stage : "Unavailable",
+                bareDeadline);
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
         {
-            return (null, "Unavailable");
+            return (null, "Unavailable", false);
         }
     }
 
