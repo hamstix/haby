@@ -14,6 +14,17 @@ internal static class PreviousSourceSuccessorWaitControls
     {
         await Check("actual Host Deadline DTO then Applied", "deadline", expectedCalls: 2,
             expectedDecision: SuccessorWaitDecision.RepeatStarted);
+        await Check("public noninitial checkpoint has no execution progress", "deadline", expectedCalls: 2,
+            omitProgress: true, expectedDecision: SuccessorWaitDecision.RepeatStarted);
+        await Check("public noninitial checkpoint rejects foreign submitted ID", "deadline", omitProgress: true,
+            changeSaved: x => x.WorkloadSubmission.SubmittedId = "foreign", rejected: true,
+            expectedDecision: SuccessorWaitDecision.CheckpointMismatch);
+        await Check("public noninitial checkpoint rejects stale stage", "deadline", omitProgress: true,
+            changeSaved: x => x.WorkloadStage.AppliedGeneration = 0, rejected: true,
+            expectedDecision: SuccessorWaitDecision.CheckpointMismatch);
+        await Check("public noninitial checkpoint rejects absent stage", "deadline", omitProgress: true,
+            changeSaved: x => x.WorkloadStage = null, rejected: true,
+            expectedDecision: SuccessorWaitDecision.CheckpointMismatch);
         await Check("noncanonical Deadline shape refuses", "deadline", changeReply: x => x.AppliedGeneration = 1,
             expectedDecision: SuccessorWaitDecision.ReplyRejected);
         await Check("checkpoint RPC deadline", "deadline", probeFailure: StatusCode.DeadlineExceeded, rejected: true,
@@ -42,7 +53,7 @@ internal static class PreviousSourceSuccessorWaitControls
         await Check("canceled while inspecting", "deadline", cancelAtProbe: true, rejected: true, expectedDecision: SuccessorWaitDecision.CheckpointCanceled);
         await Check("changed observation attempt retains submission", "pending", expectedCalls: 2, changeAttempt: true);
         await Check("probe cannot spend Wait reserve", "deadline", stallProbe: true, expectedDecision: SuccessorWaitDecision.CheckpointBudget);
-        Console.WriteLine("PASS configured PreviousSource successor Wait: 23 continuity, reserve and terminal controls");
+        Console.WriteLine("PASS configured PreviousSource successor Wait: 27 continuity, reserve and terminal controls");
         await Check("staged pending continues on exact submitted checkpoint", "pending", expectedCalls: 2, staged: true);
         await Check("staged bare deadline does not repeat", "deadline", staged: true);
         await Check("staged foreign operation refuses before repeat", "pending",
@@ -68,7 +79,7 @@ internal static class PreviousSourceSuccessorWaitControls
             Action<GenerationReadinessReply>? changeReply = null, Action<CommitReply>? changeSaved = null,
             double remainingBeforeProbe = 100000, double remainingAtProbe = 100000, int expectedRepeatMilliseconds = 42000,
             bool cancelAtProbe = false, bool changeAttempt = false, bool rejected = false, bool stallProbe = false, bool staged = false,
-            SuccessorWaitDecision? expectedDecision = null, StatusCode? probeFailure = null)
+            SuccessorWaitDecision? expectedDecision = null, StatusCode? probeFailure = null, bool omitProgress = false)
         {
             var generation = new GenerationRequest { DeploymentId = "test-deployment", Generation = 2 };
             var submitted = new WorkloadSubmissionProgress
@@ -109,7 +120,7 @@ internal static class PreviousSourceSuccessorWaitControls
                 WorkloadStage = new() { Submission = "submitted", AppliedGeneration = 1 },
                 WorkloadSubmission = submitted.Clone()
             };
-            if (staged) saved.Progress = null;
+            if (staged || omitProgress) saved.Progress = null;
             using var cancel = new CancellationTokenSource();
             var requests = new HashSet<string>();
             var inspected = 0;

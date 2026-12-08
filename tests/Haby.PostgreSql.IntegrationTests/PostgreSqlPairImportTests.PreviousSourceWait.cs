@@ -160,8 +160,8 @@ public sealed partial class PostgreSqlPairImportTests
                 noteDecision?.Invoke(SuccessorWaitDecision.CheckpointBudget);
                 return reply;
             }
-            if (!(stagedOrdinary ? MatchesStagedWaitCheckpoint(saved, generation, submitted)
-                : MatchesSuccessorWaitCheckpoint(saved, generation, submitted)))
+            if (!MatchesPublicWaitCheckpoint(saved, generation, submitted) ||
+                (!stagedOrdinary && saved.Progress is not null && !MatchesSuccessorWaitProgress(saved, generation, submitted)))
             {
                 noteDecision?.Invoke(SuccessorWaitDecision.CheckpointMismatch);
                 throw new InvalidOperationException("Successor Wait checkpoint is no longer current.");
@@ -199,7 +199,7 @@ public sealed partial class PostgreSqlPairImportTests
         } member] &&
         member.OperationId.Length != 0;
 
-    private static bool MatchesStagedWaitCheckpoint(CommitReply saved, GenerationRequest generation, WorkloadSubmissionProgress expected) =>
+    private static bool MatchesPublicWaitCheckpoint(CommitReply saved, GenerationRequest generation, WorkloadSubmissionProgress expected) =>
         saved is { Status: CommitStatus.Found, DesiredGeneration: { } desired,
             WorkloadStage: { Submission: "submitted", HasAppliedGeneration: true } stage, WorkloadSubmission: { } proof } &&
         desired.DeploymentId == generation.DeploymentId && desired.Generation == generation.Generation &&
@@ -211,21 +211,13 @@ public sealed partial class PostgreSqlPairImportTests
         proof.ResourcesReadyId == expected.ResourcesReadyId && proof.Completed == 1 && proof.Total == 1 &&
         proof.Members.Equals(expected.Members);
 
-    private static bool MatchesSuccessorWaitCheckpoint(CommitReply saved, GenerationRequest generation,
+    // Public GetGeneration omits execution Progress for a noninitial staged generation.
+    // If a projection supplies it, retain the consistency check alongside the public checkpoint.
+    private static bool MatchesSuccessorWaitProgress(CommitReply saved, GenerationRequest generation,
         WorkloadSubmissionProgress submitted) =>
-        saved is
-        {
-            Status: CommitStatus.Found, DesiredGeneration: { } desired, Progress: { } progress,
-            WorkloadSubmission: { } proof
-        } &&
-        desired.DeploymentId == generation.DeploymentId && desired.Generation == generation.Generation &&
+        saved is { Progress: { } progress, WorkloadSubmission: { } proof } &&
         progress.DeploymentId == generation.DeploymentId && progress.Generation == generation.Generation &&
         progress.DesiredGeneration == generation.Generation && progress.HasAppliedGeneration &&
-        (progress.AppliedGeneration == generation.Generation - 1 || progress.AppliedGeneration == generation.Generation) &&
-        progress.ResourcesReady?.CheckpointId == submitted.ResourcesReadyId &&
-        proof.DeploymentId == generation.DeploymentId && proof.Generation == generation.Generation &&
-        proof.DesiredGeneration == generation.Generation && proof.HasAppliedGeneration &&
-        proof.AppliedGeneration == progress.AppliedGeneration && proof.Submission == "submitted" &&
-        proof.SubmittedId == submitted.SubmittedId && proof.ResourcesReadyId == submitted.ResourcesReadyId &&
-        proof.Completed == submitted.Completed && proof.Total == submitted.Total && proof.Members.Equals(submitted.Members);
+        progress.AppliedGeneration == proof.AppliedGeneration &&
+        progress.ResourcesReady?.CheckpointId == submitted.ResourcesReadyId;
 }
