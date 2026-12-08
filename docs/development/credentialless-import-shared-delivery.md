@@ -82,6 +82,28 @@ revocation for both static/runtime delivery, replay/restart and alias/default dr
 Preview redacts the whole confidential node; diagnostics and ordinary persistence
 contain no material. Existing Reference and owned ApplicationLogin paths still pass.
 
+### Registering a shared delivery producer
+
+A downstream Provider can keep one portable Resource and a Component binding.
+Its renderer definition names the exact Resource, output contract/key and typed
+producer action. For each supported Import or Provision action, override
+`SharedApplicationDeliverySlot` to return the exact Provider ApplicationDelivery
+slot. The default capability is absent. Reference keeps its existing behavior.
+
+The renderer projects the confirmed identity and pinned settings/options into a
+deferred node. Its resolution binding verifies the exact node against those
+inputs and supplies the matching scope. Document acceptance records that scope
+against the original attempt and management association. Static and runtime
+delivery independently authorize document access and then revalidate current
+shared use before resolving material. The formatter receives that material only
+after authorization and builds the connection string without external I/O.
+
+The canonical render pin records the optional slot for opted-in producers. Old
+pins omit it and retain their original authority. A later registration cannot
+retarget that slot or give an old pin shared-use authority. The output association
+and shared-use rows retain provenance without a catalog migration, wire change or
+reset.
+
 Reviewer: examine materialization AND every delivery authorization path, current
 revocation versus historical receipts, exact provider-input/output association,
 capability registration ambiguity, formatter purity and complete confidential-node

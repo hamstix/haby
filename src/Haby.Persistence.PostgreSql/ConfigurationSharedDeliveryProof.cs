@@ -7,14 +7,15 @@ namespace Haby.Persistence.PostgreSql;
 public sealed partial class PostgreSqlExternalOperationOutputs
 {
     // Metadata only: deliberately never invokes adapter ValidateAcceptedAsync, Provider I/O or SecretStore.
-    internal async Task<Guid?> ConfirmReferenceDeliveryAsync(ManifestCatalogDbContext db,
+    internal async Task<Guid?> ConfirmSharedDeliveryAsync(ManifestCatalogDbContext db,
         ConfigurationDeliveryArtifact artifact, ConfigurationSharedCredentialUse use, CancellationToken token)
     {
         var target = artifact.Revision.Metadata.Target;
         var pin = use.Pin;
         var scope = use.Scope;
+        var mode = pin.ProducerAction.Admission.Mode;
         if (pin.Component != target.Component || scope.Environment != artifact.Environment || scope.Use != SharedCredentialUse.ApplicationDelivery ||
-            pin.ProducerAction.Admission.Mode != ResourceAcquisitionMode.Reference) return null;
+            mode is not (ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Provision)) return null;
         var deploymentId = Guid.Parse(target.Deployment.ToString());
         var attempt = await db.DurableOperationAttempts.AsNoTracking().SingleOrDefaultAsync(x => x.AttemptId == use.Attempt &&
             x.DeploymentId == deploymentId && x.OperationId == pin.Producer.Value, token);
@@ -34,18 +35,32 @@ public sealed partial class PostgreSqlExternalOperationOutputs
         if (accepted is null || accepted.Inputs.Environment != artifact.Environment ||
             accepted.Inputs.Revision.ApplicationRecordId != artifact.Revision.Metadata.Revision.ApplicationRecordId ||
             accepted.Node.ResourceId != pin.ResourceLocalId || accepted.Node.Action != pin.ProducerAction ||
+            !accepted.Spec.Resources.TryGetValue(pin.ResourceLocalId, out var resource) || resource.Type != pin.Resource ||
             accepted.Provider.Instance != scope.Provider || accepted.Provider.Configuration != scope.Revision ||
             !await ConfirmAsync(db, key, use.Attempt, use.Output, token, validateAccepted: false, associationResource: pin.ResourceLocalId)) return null;
+        var environment = Guid.Parse(artifact.Environment.ToString());
+        var application = Guid.Parse(artifact.Revision.Metadata.Revision.ApplicationRecordId.ToString());
+        var associations = db.ResourceManagement.AsNoTracking().Where(x => x.Environment == environment &&
+            x.Application == application && x.Resource == pin.ResourceLocalId.Value && x.Deployment == deploymentId &&
+            x.SourceGeneration == key.Generation.Value);
+        if (mode == ResourceAcquisitionMode.Provision)
+        {
+            // Provision publishes its output and attempt atomically rather than writing an observation receipt.
+            var provisioned = await associations.Where(x => x.Origin == ResourceOrigin.Provisioned &&
+                x.Authority == ResourceLifecycleAuthority.Provisioned).Select(x => (Guid?)x.Id).SingleOrDefaultAsync(token);
+            return provisioned is { } id && (reuse is null || reuse.ManagementId == id) &&
+                await ResourceObservationReceiptIntegrity.IsActiveAsync(db, id, token) ? id : null;
+        }
         var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(db, key, token);
         if (receipt is null) return null;
         var saved = await db.ResourceObservationReceipts.AsNoTracking().SingleAsync(x => x.Id == receipt.Id, token);
         var association = ResourceObservationReceiptIntegrity.Decode(saved.Document).Associations.SingleOrDefault(x => x.Resource == pin.ResourceLocalId.Value);
         if (association is null || reuse is not null && association.Management != reuse.ManagementId) return null;
-        var environment = Guid.Parse(artifact.Environment.ToString());
-        var application = Guid.Parse(artifact.Revision.Metadata.Revision.ApplicationRecordId.ToString());
-        var deployment = Guid.Parse(key.DeploymentId.ToString());
-        return await db.ResourceManagement.AsNoTracking().AnyAsync(x => x.Id == association.Management && x.Environment == environment &&
-            x.Application == application && x.Resource == pin.ResourceLocalId.Value && x.Deployment == deployment && x.SourceGeneration == key.Generation.Value &&
-            x.Origin == ResourceOrigin.Referenced && x.Authority == ResourceLifecycleAuthority.ConsumptionOnly, token) ? association.Management : null;
+        var origin = ResourceAcquisitionIntent.Origin(mode);
+        var authority = ResourceAcquisitionIntent.Authority(mode);
+        return (mode == ResourceAcquisitionMode.Reference ||
+                await ResourceObservationReceiptIntegrity.IsActiveAsync(db, association.Management, token)) &&
+            await associations.AnyAsync(x => x.Id == association.Management && x.Origin == origin && x.Authority == authority,
+                token) ? association.Management : null;
     }
 }

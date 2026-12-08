@@ -16,8 +16,11 @@ public sealed partial class ConfigurationDeliveryTests
     private static readonly ResourceTypeId Resource = ResourceTypeId.Create("sample.resource/v1");
     private static readonly DurableActionExecutionKey Action = new(new(Resource, ProviderKindId.Create("sample/v1"),
         ProviderConfigurationContractId.Create("sample.configuration/v1"), ProviderImplementationId.Create("sample/v1")), OperationContractId.Create("sample.create/v1"));
-    private sealed record Definition() : ConfigurationRendererContract(Renderer, ConfigurationDeliveryTests.Resource, "sample.output/v1", "value", Action, ConfigurationDeliveryTests.Formatter)
+    private sealed record Definition(DurableActionExecutionKey? Producer = null, string? SharedSlot = null) : ConfigurationRendererContract(Renderer, ConfigurationDeliveryTests.Resource, "sample.output/v1", "value", Producer ?? Action, ConfigurationDeliveryTests.Formatter)
     {
+        public override string? SharedApplicationDeliverySlot(DurableActionExecutionKey producer) =>
+            producer == Producer ? SharedSlot : null;
+
         public override ConfigurationObject Defaults => new([]);
         public override bool ValidateOptions(ConfigurationObject options, bool complete) => options.Members.Count == 0;
         public override ConfigurationObject NormalizeOptions(ConfigurationObject options) => options;
@@ -56,11 +59,12 @@ public sealed partial class ConfigurationDeliveryTests
         public bool Cancel;
         public int? FailureOnCall;
         public SecretPurpose Purpose = SecretPurpose.ApplicationLogin;
+        public SharedCredentialScope? SharedUse;
         public bool ValidateMaterial(ReadOnlySpan<char> material) => !material.IsEmpty;
         public SecretResolutionReference? Bind(ConfigurationRenderPin pin, ExternalOperationOutput output, ConfigurationDeferredValue value) =>
             output.Payload == Reference.SecretId + ":" + Reference.SecretVersionId && value.Formatter == Formatter &&
             new FormatDefinition().ValidateArguments(value.Arguments) && value.Arguments.Members["credential"] is ConfigurationSecretReference r && r.Reference == Reference
-                ? new(Reference, Purpose) : null;
+                ? new(Reference, Purpose, SharedUse) : null;
         public ConfidentialConfigurationValue? Format(ConfigurationObject arguments, ReadOnlySpan<char> material)
         {
             Calls++;
@@ -106,6 +110,10 @@ public sealed partial class ConfigurationDeliveryTests
                 Assert.Equal(new SecretOwner.Environment(Artifact.Environment), definition.Owner);
                 Assert.Equal(ConfigurationReference, reference);
             }
+            else if (definition.Purpose == SecretPurpose.SharedApplicationCredential)
+            {
+                Assert.Equal(new SecretOwner.Environment(Artifact.Environment), definition.Owner);
+            }
             else
             {
                 Assert.Equal(new SecretOwner.Resource(new(Artifact.Environment, Artifact.Revision.Metadata.Revision.ApplicationRecordId, ManifestLocalId.Create("resource"))), definition.Owner);
@@ -132,7 +140,7 @@ public sealed partial class ConfigurationDeliveryTests
         public ValueTask<ConfigurationDeliveryResult> Run() => Service().ExecuteAsync("opaque", Store.Grant.Document.Id, default);
     }
     private static async Task<Harness> Prepare(int projections = 1, bool separateRequests = false, bool configurationSecret = false,
-        int ordinaryPadding = 0, bool ordinaryOutput = false, bool pinnedFormatter = false)
+        int ordinaryPadding = 0, bool ordinaryOutput = false, bool pinnedFormatter = false, ResourceAcquisitionMode? sharedMode = null, bool pinSharedSlot = true)
     {
         var declaration = JsonNode.Parse("""
             {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"sample"},"spec":{
@@ -166,19 +174,28 @@ public sealed partial class ConfigurationDeliveryTests
         var reference = ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1));
         var scopes = ConfigurationPlanningSnapshot.Targets(manifest).Select((t, i) => new ConfigurationPlanningScope(t, i == 0 ? AssignmentToken.New() : null, new(t, i == 0 ? [new ProfileDecision.Use(profile.Reference)] : [])));
         var adapter = new Adapter();
+        var environment = EnvironmentRecordId.New();
+        var provider = ProviderInstanceId.New();
+        var providerRevision = ProviderConfigurationRevisionNumber.Create(1);
+        var action = Action;
+        if (sharedMode is { } mode)
+        {
+            action = Action with { Admission = Action.Admission with { Mode = mode } };
+            adapter.Purpose = SecretPurpose.SharedApplicationCredential;
+            adapter.SharedUse = new(environment, provider, providerRevision, "application", SharedCredentialUse.ApplicationDelivery, adapter.Reference);
+        }
         var hasFormatter = !ordinaryOutput || pinnedFormatter;
         var formatters = hasFormatter ? new ConfigurationFormatterCatalog([new FormatDefinition()], [new(Implementation, Formatter)]) : new([], []);
-        ConfigurationRendererContract definition = hasFormatter ? new Definition() : new OrdinaryDefinition();
+        ConfigurationRendererContract definition = hasFormatter ? new Definition(action, sharedMode is not null && pinSharedSlot ? "application" : null) : new OrdinaryDefinition();
         IConfigurationRenderer renderer = ordinaryOutput ? new OrdinaryRenderer() : new SyntheticRenderer(adapter);
         var catalog = new ConfigurationRenderingCatalog([definition], [renderer], formatters, hasFormatter ? [adapter] : []);
         var configurationReference = new SecretRef(SecretId.New(), SecretVersionId.New());
         var named = configurationSecret ? Assert.Single(Assert.Single(profile.Contributions).SecretProjections).SecretRef : null;
         var frozen = ConfigurationPlanningSnapshot.PrepareCore(reference, manifest, scopes, [profile], catalog, producers:
-            [new(OperationId.Create("create"), ManifestLocalId.Create("resource"), Action,
-                new(EnvironmentRecordId.New(), ProviderInstanceId.New(), ProviderConfigurationRevisionNumber.Create(1), "sample/v1"), new("sample/v1", "{}"), [])],
+            [new(OperationId.Create("create"), ManifestLocalId.Create("resource"), action,
+                new(environment, provider, providerRevision, "sample/v1"), new("sample/v1", "{}"), [])],
             frozenSecrets: configurationSecret ? new Dictionary<ProfileNamedSecretRef, SecretRef> { [named!] = configurationReference } : null).Snapshot!;
         Assert.NotNull(frozen);
-        var environment = EnvironmentRecordId.New();
         var target = new ConfigurationDocumentTarget(ApplicationDeploymentId.New(), DeploymentGeneration.Create(1), ManifestLocalId.Create("api"), ManifestLocalId.Create("settings"));
         var composed = await new ComposeConfigurationDocument(catalog, formatters, new Evidence(adapter)).ExecuteAsync(frozen, target, environment, default);
         Assert.NotNull(composed);
@@ -198,6 +215,92 @@ public sealed partial class ConfigurationDeliveryTests
         };
         // Delivery has no renderer registration at all, proving that it cannot rerender.
         return new(store, adapter, new([definition], [], formatters, ordinaryOutput ? [] : [adapter]));
+    }
+
+    [Theory]
+    [InlineData(ResourceAcquisitionMode.ImportUseAndRetain)]
+    [InlineData(ResourceAcquisitionMode.Provision)]
+    public async Task Confirmed_shared_delivery_requires_exact_document_and_application_authority_before_material(ResourceAcquisitionMode mode)
+    {
+        var h = await Prepare(sharedMode: mode);
+        var authorization = new SharedAuthorization(h, mode);
+        var service = new DeliverConfiguration(h.Store, h.Store, h.Store, h.Catalog, [h.Adapter], authorization);
+        h.Store.Allowed = false;
+        using (var denied = await service.ExecuteAsync("opaque", h.Store.Grant.Document.Id, default))
+            Assert.Equal(ConfigurationDeliveryStatus.Denied, denied.Status);
+        Assert.Equal(0, authorization.Calls);
+        h.Store.Allowed = true;
+        using (var refused = await service.ExecuteAsync("opaque", h.Store.Grant.Document.Id, default))
+            Assert.Equal(ConfigurationDeliveryStatus.Denied, refused.Status);
+        Assert.Equal(0, h.Store.Resolutions);
+        authorization.Allowed = true;
+        using var delivered = await service.ExecuteAsync("opaque", h.Store.Grant.Document.Id, default);
+        Assert.Equal(ConfigurationDeliveryStatus.Delivered, delivered.Status);
+        Assert.Equal(2, authorization.Calls);
+        Assert.Equal(1, h.Store.Resolutions);
+        Assert.Equal(1, h.Adapter.Calls);
+        Assert.Equal(new[] { "/value" }, ConfigurationJson.Preview(h.Store.Artifact.Revision.Tree).RedactedPaths);
+    }
+
+    [Theory]
+    [InlineData(ResourceAcquisitionMode.ImportUseAndRetain)]
+    [InlineData(ResourceAcquisitionMode.Provision)]
+    public async Task Shared_delivery_refuses_undeclared_capability_wrong_slot_and_system_use(ResourceAcquisitionMode mode)
+    {
+        var h = await Prepare(sharedMode: mode);
+        var scope = h.Adapter.SharedUse!;
+        var authorization = new SharedAuthorization(h, mode) { Allowed = true };
+        var service = new DeliverConfiguration(h.Store, h.Store, h.Store, h.Catalog, [h.Adapter], authorization);
+        foreach (var invalid in new[] { scope with { Slot = "wrong" }, scope with { Use = SharedCredentialUse.SystemAccess } })
+        {
+            h.Adapter.SharedUse = invalid;
+            using var refused = await service.ExecuteAsync("opaque", h.Store.Grant.Document.Id, default);
+            Assert.Equal(ConfigurationDeliveryStatus.InputUnavailable, refused.Status);
+        }
+
+        h.Adapter.SharedUse = scope;
+        var action = Action with { Admission = Action.Admission with { Mode = mode } };
+        var unsupported = new ConfigurationRenderingCatalog([new Definition(action)], [],
+            new([new FormatDefinition()], [new(Implementation, Formatter)]), [h.Adapter]);
+        using var missing = await new DeliverConfiguration(h.Store, h.Store, h.Store, unsupported, [h.Adapter], authorization)
+            .ExecuteAsync("opaque", h.Store.Grant.Document.Id, default);
+        Assert.Equal(ConfigurationDeliveryStatus.InputUnavailable, missing.Status);
+        var changed = new ConfigurationRenderingCatalog([new Definition(action, "replacement")], [],
+            new([new FormatDefinition()], [new(Implementation, Formatter)]), [h.Adapter]);
+        h.Adapter.SharedUse = scope with { Slot = "replacement" };
+        using var retargeted = await new DeliverConfiguration(h.Store, h.Store, h.Store, changed, [h.Adapter], authorization)
+            .ExecuteAsync("opaque", h.Store.Grant.Document.Id, default);
+        Assert.Equal(ConfigurationDeliveryStatus.InputUnavailable, retargeted.Status);
+
+        var legacy = await Prepare(sharedMode: mode, pinSharedSlot: false);
+        var added = new ConfigurationRenderingCatalog([new Definition(action, "application")], [],
+            new([new FormatDefinition()], [new(Implementation, Formatter)]), [legacy.Adapter]);
+        using var unsolicited = await new DeliverConfiguration(legacy.Store, legacy.Store, legacy.Store, added, [legacy.Adapter], authorization)
+            .ExecuteAsync("opaque", legacy.Store.Grant.Document.Id, default);
+        Assert.Equal(ConfigurationDeliveryStatus.InputUnavailable, unsolicited.Status);
+        Assert.Equal(0, legacy.Store.Resolutions);
+        Assert.Equal(0, authorization.Calls);
+        Assert.Equal(0, h.Store.Resolutions);
+        Assert.Equal(0, h.Adapter.Calls);
+    }
+
+    private sealed class SharedAuthorization(Harness harness, ResourceAcquisitionMode mode) : IConfigurationApplicationAuthorization
+    {
+        public bool Allowed;
+        public int Calls;
+
+        public ValueTask<bool> AuthorizeAsync(ConfigurationDeliveryArtifact artifact,
+            IReadOnlyList<ConfigurationSharedCredentialUse> uses, CancellationToken token)
+        {
+            Calls++;
+            Assert.Same(harness.Store.Artifact, artifact);
+            Assert.Equal(0, harness.Store.Resolutions);
+            var use = Assert.Single(uses);
+            Assert.Equal(mode, use.Pin.ProducerAction.Admission.Mode);
+            Assert.Equal(harness.Adapter.SharedUse, use.Scope);
+            Assert.Equal("/value", use.Projection);
+            return ValueTask.FromResult(Allowed);
+        }
     }
 
     [Theory]
