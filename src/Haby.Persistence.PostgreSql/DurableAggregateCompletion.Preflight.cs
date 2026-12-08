@@ -19,8 +19,18 @@ internal static partial class DurableAggregateCompletion
     internal sealed record PreparedCredential(long Generation, string Operation, string Fingerprint,
         GeneratedCredentialInput Input, GeneratedCredentialOutput Output);
     internal sealed record ReadinessSource(DeploymentGenerationRow Row, DurablePlanningInputs Inputs, DurableOperationGraph Graph, IReadOnlyList<DurableOperationNode> Nodes);
+    // An invocation-local proof of the continuity check, not a durable authorization.
+    internal sealed record SnapshotContinuity(ManifestCatalogDbContext Catalog, Guid Transaction, Guid Deployment,
+        long Generation, string Fingerprint, string GraphJson)
+    {
+        internal bool Matches(ManifestCatalogDbContext db, DeploymentGenerationRow row) =>
+            ReferenceEquals(Catalog, db) && db.Database.CurrentTransaction?.TransactionId == Transaction &&
+            row.DeploymentId == Deployment && row.Generation == Generation &&
+            row.Fingerprint == Fingerprint && row.GraphJson == GraphJson;
+    }
+
     internal sealed record ReadinessMetadata(Guid Deployment, long Generation, string Fingerprint,
-        IReadOnlyList<ReadinessSource> Sources, IReadOnlyDictionary<string, Guid> Management, IReadOnlyList<PreparedCredential> Credentials, EvidencePurpose Purpose, bool Complete, ValidatedCandidate? Candidate);
+        IReadOnlyList<ReadinessSource> Sources, IReadOnlyDictionary<string, Guid> Management, IReadOnlyList<PreparedCredential> Credentials, EvidencePurpose Purpose, bool Complete, ValidatedCandidate? Candidate, SnapshotContinuity? Continuity = null);
     internal sealed record ReadinessPreparation(Guid Deployment, long Generation, string Fingerprint,
         IReadOnlyDictionary<long, string> Sources, IReadOnlyDictionary<string, Guid> Management, IReadOnlyList<PreparedCredential> Credentials, PreparedCandidate? Candidate);
 
@@ -29,8 +39,8 @@ internal static partial class DurableAggregateCompletion
     internal static Task<ReadinessMetadata?> InspectMetadataAsync(ManifestCatalogDbContext db, Guid deployment,
         long generation, IEnumerable<IExternalOperationOutputContract> registrations,
         IEnumerable<IProviderConfigurationCodec> codecs, CancellationToken token,
-        DurableActionAdmission? admission = null, PendingResult? pending = null, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, ConfirmationProviderInputs? confirmationInputs = null) =>
-        InspectMetadataCoreAsync(db, deployment, generation, registrations, codecs, token, admission, pending, internalResourceStage ? EvidencePurpose.InternalResourceStage : EvidencePurpose.Aggregate, completedRead, referenceHistory, joinFrozen, snapshotProviderInputs, confirmationInputs);
+        DurableActionAdmission? admission = null, PendingResult? pending = null, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, ConfirmationProviderInputs? confirmationInputs = null, bool captureContinuity = false) =>
+        InspectMetadataCoreAsync(db, deployment, generation, registrations, codecs, token, admission, pending, internalResourceStage ? EvidencePurpose.InternalResourceStage : EvidencePurpose.Aggregate, completedRead, referenceHistory, joinFrozen, snapshotProviderInputs, confirmationInputs, captureContinuity);
 
     internal static Task<ReadinessMetadata?> InspectPublicationAsync(ManifestCatalogDbContext db, PendingResult pending,
         IEnumerable<IExternalOperationOutputContract> registrations, IEnumerable<IProviderConfigurationCodec> codecs,
@@ -40,7 +50,7 @@ internal static partial class DurableAggregateCompletion
     private static async Task<ReadinessMetadata?> InspectMetadataCoreAsync(ManifestCatalogDbContext db, Guid deployment,
         long generation, IEnumerable<IExternalOperationOutputContract> registrations,
         IEnumerable<IProviderConfigurationCodec> codecs, CancellationToken token,
-        DurableActionAdmission? admission, PendingResult? pending, EvidencePurpose purpose, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, ConfirmationProviderInputs? confirmationInputs = null)
+        DurableActionAdmission? admission, PendingResult? pending, EvidencePurpose purpose, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, ConfirmationProviderInputs? confirmationInputs = null, bool captureContinuity = false)
     {
         try
         {
@@ -83,7 +93,15 @@ internal static partial class DurableAggregateCompletion
                     identity.SourceGeneration != (reuse?.SourceGeneration ?? generation) || reuse is not null && identity.Id != reuse.ManagementId) return null;
                 identities.Add(resource, identity.Id);
             }
-            if (closure is null && target.Baseline is not null && !InternalResourceStage.IsEmpty(root.Inputs(), target) && !await ResourceContinuity.ValidateAsync(db, deployment, target, token, referenceHistory)) return null;
+            SnapshotContinuity? continuity = null;
+            if (closure is null && target.Baseline is not null && !InternalResourceStage.IsEmpty(root.Inputs(), target))
+            {
+                if (!await ResourceContinuity.ValidateAsync(db, deployment, target, token, referenceHistory)) return null;
+                if (captureContinuity && purpose == EvidencePurpose.InternalResourceStage && completedRead && !referenceHistory &&
+                    target.WorkloadUpdate is not null && target.Correction is null &&
+                    db.Database.CurrentTransaction is { } snapshot && snapshot.GetDbTransaction().IsolationLevel == IsolationLevel.RepeatableRead)
+                    continuity = new(db, snapshot.TransactionId, deployment, generation, root.Fingerprint, root.GraphJson);
+            }
             var generations = closure is null ? target.ReusedResources.Concat(target.RetainedResources).Select(x => x.SourceGeneration).Append(generation).Distinct().ToArray() : [generation];
             if (generations.Any(x => x > generation)) return null;
             var sources = new List<ReadinessSource>();
@@ -236,7 +254,7 @@ internal static partial class DurableAggregateCompletion
                 }
             }
             if (pending is not null && validatedCandidate is null) return null;
-            return new(deployment, generation, root.Fingerprint, sources.AsReadOnly(), new System.Collections.ObjectModel.ReadOnlyDictionary<string, Guid>(identities), credentials.AsReadOnly(), purpose, complete, validatedCandidate);
+            return new(deployment, generation, root.Fingerprint, sources.AsReadOnly(), new System.Collections.ObjectModel.ReadOnlyDictionary<string, Guid>(identities), credentials.AsReadOnly(), purpose, complete, validatedCandidate, continuity);
         }
         catch (Exception error) when (error is InvalidDataException or ArgumentException or System.Text.Json.JsonException) { return null; }
     }

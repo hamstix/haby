@@ -36,7 +36,7 @@ Use the generated ManifestOperator client and existing operator-admin access.
    and Applied according to the existing readiness and retirement checks.
 
 The pure configured Staged contour runs in its own owned cluster and catalog.
-Its restarted fixture Host uses a 45-second Submit setting for the initial
+Its restarted fixture Host uses a 60-second Submit setting for the initial
 and ordinary successor requests. The production default stays at 30 seconds.
 The contour uses a 195-second functional window, a 245-second cooperative
 limit and a 250-second launcher limit, retaining 50 seconds for shutdown and

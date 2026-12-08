@@ -244,6 +244,36 @@ internal static class ResourceContinuity
             graph.Correction is not null && inventory.Count == 0 && graph.Nodes.Count == 0;
     }
 
+    // The caller owns the document's fresh repeatable-read draft transaction.
+    internal static async Task<DurableOperationKey[]?> ResolveDocumentOutputsAsync(ManifestCatalogDbContext db,
+        ConfigurationDocumentTarget target, IReadOnlyList<ConsumedConfigurationOutput> outputs, CancellationToken token)
+    {
+        var deployment = Guid.Parse(target.Deployment.ToString());
+        var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.DeploymentId == deployment && x.Generation == target.Generation.Value, token);
+        if (source is null) return null;
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var inputs = Inputs(source);
+        if (graph.Baseline is not null &&
+            (!outputs.All(x => inputs.Configuration!.Manifest.Spec.Resources.ContainsKey(x.Pin.ResourceLocalId)) ||
+             !await ValidateAsync(db, deployment, graph, token))) return null;
+
+        var resolved = new DurableOperationKey[outputs.Count];
+        for (var index = 0; index < outputs.Count; index++)
+        {
+            var pin = outputs[index].Pin;
+            var generation = target.Generation;
+            if (graph.Baseline is not null)
+            {
+                var reuse = graph.ReusedResources.SingleOrDefault(x => x.Resource == pin.ResourceLocalId);
+                if (reuse is not null) generation = DeploymentGeneration.Create(reuse.SourceGeneration);
+                else if (!graph.Nodes.Any(n => n.ResourceId == pin.ResourceLocalId && n.Id == pin.Producer)) return null;
+            }
+            resolved[index] = new(target.Deployment, generation, pin.Producer);
+        }
+        return resolved;
+    }
+
     internal static async Task<DurableOperationKey?> ResolveAsync(ManifestCatalogDbContext db, DurableOperationKey requested,
         ManifestLocalId resource, CancellationToken token)
     {

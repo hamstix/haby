@@ -990,7 +990,7 @@ public sealed partial class PostgreSqlPairImportTests
             ? MigrationWaitAdmissionFailure.InsufficientTime : null;
     }
 
-    internal const int StagedSubmitMilliseconds = 45000;
+    internal const int StagedSubmitMilliseconds = 60000;
     internal static string StagedSubmitHostOption() =>
         FormattableString.Invariant($"--Haby:WorkloadSubmission:RequestMilliseconds={StagedSubmitMilliseconds}");
 

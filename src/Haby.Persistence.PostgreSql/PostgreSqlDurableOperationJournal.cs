@@ -22,11 +22,13 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         ValidateReuseCoreAsync(deployment, generation, admission, cancellationToken, operation, false);
 
     internal ValueTask<ResourceReuseValidationResult> ValidateInternalReuseAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,
-        DurableActionAdmission admission, CancellationToken cancellationToken, OperationId? operation = null, PublicationFailureTiming? timing = null) =>
-        ValidateReuseCoreAsync(deployment, generation, admission, cancellationToken, operation, true, timing);
+        DurableActionAdmission admission, CancellationToken cancellationToken, OperationId? operation = null, PublicationFailureTiming? timing = null,
+        InternalDurableActions.PendingUpdateRoute? pendingUpdate = null) =>
+        ValidateReuseCoreAsync(deployment, generation, admission, cancellationToken, operation, true, timing, pendingUpdate);
 
     private async ValueTask<ResourceReuseValidationResult> ValidateReuseCoreAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,
-        DurableActionAdmission admission, CancellationToken cancellationToken, OperationId? operation, bool internalResourceStage, PublicationFailureTiming? timing = null)
+        DurableActionAdmission admission, CancellationToken cancellationToken, OperationId? operation, bool internalResourceStage, PublicationFailureTiming? timing = null,
+        InternalDurableActions.PendingUpdateRoute? pendingUpdate = null)
     {
         try
         {
@@ -42,8 +44,12 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             PostgreSqlReuseVerificationScopes.Capture? before;
             await using (var read = await contexts.CreateDbContextAsync(cancellationToken))
             await using (var snapshot = await read.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken))
+            {
+                if (pendingUpdate is not null && !await pendingUpdate.IsCurrentAsync(read, cancellationToken))
+                    return new(ResourceReuseValidationStatus.InputUnavailable);
                 before = await PostgreSqlReuseVerificationScopes.ReadAsync(read, id, generation.Value, operation, admission, registrations,
                     typedCodecs, cancellationToken, validateMaterial: true, internalResourceStage: internalResourceStage);
+            }
             if (before is null) return new(ResourceReuseValidationStatus.InputUnavailable);
             if (before.Originals.Count == 0 && !internalResourceStage) return new(ResourceReuseValidationStatus.Confirmed);
             var verifiers = (reuseVerifiers ?? []).ToArray();

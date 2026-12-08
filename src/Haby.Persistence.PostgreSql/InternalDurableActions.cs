@@ -158,15 +158,23 @@ internal sealed partial class InternalDurableActions(
         serialization.RunAsync(key, () => ExecuteCoreAsync(key, true, token), token);
 
     internal async ValueTask<InternalActionResult> ExecuteCoreAsync(DurableOperationKey key, bool observationOnly, CancellationToken token, string? actor = null,
-        PublicationFailureTiming? identityTiming = null)
+        PublicationFailureTiming? identityTiming = null, bool routePendingUpdate = false)
     {
+        if (routePendingUpdate && !observationOnly && await RoutePendingUpdateAsync(key, actor, token) is { } pending)
+        {
+            using var verification = await new PostgreSqlDurableOperationJournal(contexts, resourceOutputs, typedCodecs, reuseVerifiers)
+                .ValidateInternalReuseAsync(key.DeploymentId, key.Generation, resourceAdmission, token, key.OperationId, pendingUpdate: pending);
+            if (verification.Status != ResourceReuseValidationStatus.Confirmed) return ReuseRefusal(verification.Status);
+            var admitted = await AdmitExternalActionAsync(key, pending.Intent, actor, verification, token, pending);
+            return await DispatchAsync(key, admitted, actor, verification, token, identityTiming);
+        }
+
         Loaded loaded;
         await using (var db = await contexts.CreateDbContextAsync(token)) loaded = await LoadAsync(db, key, token);
         if (loaded.Operation.State == nameof(DurableOperationState.Succeeded)) return await TerminalAsync(key, loaded, token);
         using var reuse = await VerifyReuseAsync(key, token, operation: true);
         if (reuse.Status != ResourceReuseValidationStatus.Confirmed)
-            return new(reuse.Status == ResourceReuseValidationStatus.Connectivity ? InternalActionOutcome.Unavailable : InternalActionOutcome.Refused,
-                reuse.Status switch { ResourceReuseValidationStatus.Conflict => "resource-reuse-conflict", ResourceReuseValidationStatus.Connectivity => "resource-reuse-connectivity", _ => "resource-reuse-unavailable" });
+            return ReuseRefusal(reuse.Status);
         var uncertain = loaded.Operation.State is nameof(DurableOperationState.Dispatching) or nameof(DurableOperationState.NeedsAttention);
         if (!uncertain && observationOnly) return new(InternalActionOutcome.NotConfirmed, "not-dispatched");
         if (uncertain)
@@ -200,7 +208,7 @@ internal sealed partial class InternalDurableActions(
         if (loaded.Operation.State is not (nameof(DurableOperationState.Pending) or nameof(DurableOperationState.Preparing))) return new(InternalActionOutcome.Refused, "terminal-failure");
         if (DeploymentExecutionScope.Current is not null)
         {
-            loaded = await AdmitExternalActionAsync(key, loaded, actor, reuse, token);
+            loaded = await AdmitExternalActionAsync(key, loaded.Intent, actor, reuse, token);
         }
         else
         {
@@ -227,6 +235,16 @@ internal sealed partial class InternalDurableActions(
                 token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
             }
         }
+        return await DispatchAsync(key, loaded, actor, reuse, token, identityTiming);
+    }
+
+    private static InternalActionResult ReuseRefusal(ResourceReuseValidationStatus status) =>
+        new(status == ResourceReuseValidationStatus.Connectivity ? InternalActionOutcome.Unavailable : InternalActionOutcome.Refused,
+            status switch { ResourceReuseValidationStatus.Conflict => "resource-reuse-conflict", ResourceReuseValidationStatus.Connectivity => "resource-reuse-connectivity", _ => "resource-reuse-unavailable" });
+
+    private async Task<InternalActionResult> DispatchAsync(DurableOperationKey key, Loaded loaded, string? actor,
+        ResourceReuseValidationResult reuse, CancellationToken token, PublicationFailureTiming? identityTiming)
+    {
         fault?.Invoke(InternalActionFault.AfterMarkerCommit);
         InternalActionResult result;
         using (identityTiming?.Measure(SubmissionPrefixTimingStage.IdentityProvider))
@@ -246,15 +264,17 @@ internal sealed partial class InternalDurableActions(
         return result with { Receipt = null };
     }
 
-    private async Task<Loaded> AdmitExternalActionAsync(DurableOperationKey key, Loaded loaded, string? actor,
-        ResourceReuseValidationResult reuse, CancellationToken token)
+    private async Task<Loaded> AdmitExternalActionAsync(DurableOperationKey key, DurableActionIntentRow intent, string? actor,
+        ResourceReuseValidationResult reuse, CancellationToken token, PendingUpdateRoute? pending = null)
     {
         await using var db = await contexts.CreateDbContextAsync(token);
         await using var tx = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
-        await DurableAggregateCompletion.LockAsync(db, loaded.Intent.DeploymentId, token);
+        await DurableAggregateCompletion.LockAsync(db, intent.DeploymentId, token);
+        if (pending is not null && !await pending.IsCurrentAsync(db, token))
+            throw new InvalidDataException("Pending update no longer authorizes dispatch admission.");
         var exact = await LoadAsync(db, key, token, adoptionAdmission: true);
         await RequireCurrentRuntimeAsync(db, exact.Context, token);
-        if (exact.Intent.Payload != loaded.Intent.Payload ||
+        if (exact.Intent.Payload != intent.Payload || pending is not null && !pending.Matches(exact.Intent) ||
             await DurableOperationTransitions.AdmitInternalActionAsync(db, key, Now(), token, actor, reuse) is not { } admitted)
             throw new InvalidDataException("Dispatch admission refused.");
         var permit = await PostgreSqlReuseVerificationScopes.ReadUpdatedAsync(db, key, token, begun: true, verification: reuse);

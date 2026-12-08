@@ -119,7 +119,7 @@ internal static partial class DurableAggregateCompletion
         catch (InvalidDataException) { return false; }
     }
 
-    internal static async Task<ResourcesReadyCheckpoint?> ReadAsync(ManifestCatalogDbContext context, DeploymentGenerationRow source, CancellationToken token, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false)
+    internal static async Task<ResourcesReadyCheckpoint?> ReadAsync(ManifestCatalogDbContext context, DeploymentGenerationRow source, CancellationToken token, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false, bool useFrozenReceiptLocator = false)
     {
         if (source.InternalEffects && !internalResourceStage) throw new InvalidDataException("Internal generation is not publicly admitted.");
         var acceptedGraph = DurableOperationGraphCodec.Decode(source.GraphJson);
@@ -169,7 +169,8 @@ internal static partial class DurableAggregateCompletion
         }
 
         // Historical reads do not resolve credentials or require continued secret availability.
-        var expected = await BuildResultsAsync(context, source, graph, null, [], token, checkCredential: false, referenceHistory: referenceHistory);
+        var expected = await BuildResultsAsync(context, source, graph, null, [], token, checkCredential: false,
+            referenceHistory: referenceHistory, useFrozenReceiptLocator: useFrozenReceiptLocator);
         if (expected is null || ResourcesReadyCheckpointCodec.Encode(new ResourcesReadyCheckpoint(proof.Id, proof.DeploymentId, proof.Generation,
                 proof.InputFingerprint, proof.ConfirmedAt, expected)
         { ManagementGrants = Array.AsReadOnly(await BuildManagementGrantsAsync(context, source, inputs, graph, expected, token)) }) != row.EvidenceJson)

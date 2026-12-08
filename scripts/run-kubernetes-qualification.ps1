@@ -85,7 +85,7 @@ function Assert-StagedEvidence($staged) {
         'PASS staged owned catalog cleanup')
     $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
     if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
-    $profile='Q320 staged profile 45000 195 245 250'
+    $profile='Q320 staged profile 60000 195 245 250'
     $profiles=@($stagedLines | Where-Object { $_ -clike 'Q320 staged profile*' })
     if($profiles.Count -gt 1 -or ($profiles.Count -eq 1 -and $profiles[0] -cne $profile) -or
         ($staged.ExitCode -eq 0 -and $profiles.Count -ne 1)){

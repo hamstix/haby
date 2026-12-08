@@ -34,6 +34,22 @@ A revocation committed before the snapshot denies the action. A revocation commi
 
 Use independent PostgreSQL transactions to cover revocation before capture, revocation after capture followed by a second action requiring the same grant, and concurrent duplicate admission. Verify actual dispatch counts and committed attempt state. Measure the complete public Submit against the preceding local candidate (11,730 completed SQL commands); use matching instrumentation and report elapsed time and SQL separately.
 
+## Pristine Pending ordinary UPDATE routing
+
+An authenticated continuation of the same active execution can use its exact accepted
+ordinary UPDATE intent and pristine Pending state to route a first dispatch. The
+read binds the actor and intent and requires no attempt or dispatch marker. A restarted
+Host establishes the same conditions with fresh catalog reads.
+
+Read-only Resource and Provider verification may occur before the full action-context
+check on this route. A Resource failure can now be reported before a context refusal
+that would have surfaced earlier on the ordinary path. Recheck pristine state before
+the probe and retain the independent post-probe capture. Full owner-locked validation,
+current credential and runtime authority, and exact attempt admission and marker
+commit are required before any effect. Marked, uncertain and observation-only actions
+continue through existing confirmation or recovery. A state change during routing
+grants no dispatch and does not trigger an automatic retry.
+
 ## Post-response Deployment confirmation
 
 After Kubernetes responds, capture the complete Resource and Provider validation inputs needed for the exact dispatched Deployment attempt at the start of one pre-persistence check. Use one fresh, internally consistent catalog snapshot. All nested validators in that check use those captured inputs. Preserve exact dependency receipts, typed results and owned UID checks. The snapshot is specific to this check and is obtained after the response. Separate Read Committed statements do not by themselves establish a consistent snapshot.
@@ -49,6 +65,18 @@ Each logical readiness step of Wait takes one fresh, consistent snapshot of the 
 Publishing Ready still requires the current deployment, generation and observation attempt to match at the conditional write. Existing Kubernetes identity, readiness evidence and retirement requirements apply. Ready records a readiness observation and grants no right to fetch configuration. Each delivery request independently checks its exact credential authority and rejects a revoked grant, including when Ready was recorded using an earlier snapshot.
 
 Verify the cutoff using an independent revocation transaction on each side of capture. Cover the case where the current attempt reaches Ready but subsequent delivery is denied, and the case where an obsolete attempt cannot publish Ready.
+
+## Consumed outputs of a workload configuration draft
+
+After rendering an internal workload configuration document, collect its consumed output
+associations in one fresh read-only catalog snapshot. The snapshot binds all outputs to
+their exact frozen producer, successful attempt, and output. It belongs to one document
+draft. Another document, retry, or restart takes its own snapshot.
+
+A draft carries no authority to persist or deliver the document. Acceptance continues to
+take the document and deployment locks and independently checks the current generation,
+admission, consumed output associations, and applicable Reference shared-use authorization
+before writing. Configuration delivery still checks authorization independently on each request.
 
 ## Verification
 
