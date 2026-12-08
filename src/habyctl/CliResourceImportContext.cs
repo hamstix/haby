@@ -37,8 +37,9 @@ internal sealed partial class CliCommandContext
 
     internal async Task<int> CreateResourceImportAsync(string application, long revision, string inputPath,
         string? environment, string? environmentRecord, string? suppliedId, bool stdin, string? previous,
-        string? reason, bool absence, string? deployment, long? generation, CancellationToken token)
+        string? reason, bool absence, string? deployment, long? generation, string? credentialSlot, CancellationToken token)
     {
+        var command = credentialSlot is null ? "changeset import create" : "changeset import stage";
         var id = Guid.NewGuid();
         if (suppliedId is not null && (!Guid.TryParse(suppliedId, out id) || id == Guid.Empty))
         { error.WriteLine("Request ID must be a nonempty UUID."); return CliApplication.UsageError; }
@@ -53,7 +54,7 @@ internal sealed partial class CliCommandContext
                 var found = await client.GetEnvironmentAsync(new() { Name = name }, ct);
                 if (found.Status is EnvironmentStatus.NotFound or EnvironmentStatus.InvalidName)
                 {
-                    var result = PrintResourceImport("changeset import create", new()
+                    var result = PrintResourceImport(command, new()
                     {
                         RequestId = id.ToString(),
                         Status = found.Status == EnvironmentStatus.NotFound ? ResourceImportRequestStatus.EnvironmentNotFound : ResourceImportRequestStatus.InvalidInput
@@ -74,6 +75,7 @@ internal sealed partial class CliCommandContext
                 InputJson = ByteString.CopyFromUtf8(input.Input.GetRawText()),
                 Correction = CreateImportCorrection(previous, reason, absence, deployment, generation)
             };
+            if (credentialSlot is not null) request.CredentialSlot = credentialSlot;
             if (!stdin && secretTerminal.IsInputRedirected) throw new InvalidDataException("Redirected password input requires --password-stdin.");
             var bytes = await SecretInput.ReadAsync(secretTerminal, stdin, error, ct);
             try
@@ -83,13 +85,15 @@ internal sealed partial class CliCommandContext
                 catch (DecoderFallbackException) { throw new InvalidDataException("Password input must be NUL-free strict UTF-8."); }
                 request.CredentialMaterial = ByteString.CopyFrom(bytes);
                 sent = true;
-                var reply = await client.CreateResourceImportChangeSetAsync(request, ct);
+                var reply = await (credentialSlot is null
+                    ? client.CreateResourceImportChangeSetAsync(request, ct)
+                    : client.StageResourceImportAsync(request, ct));
                 if (reply.RequestId != id.ToString()) throw new InvalidDataException("Import request identity mismatch.");
-                var result = PrintResourceImport("changeset import create", reply); received = true; return result;
+                var result = PrintResourceImport(command, reply); received = true; return result;
             }
             finally { Array.Clear(bytes); request.CredentialMaterial = ByteString.Empty; }
         }, requireContext: false, token);
-        return received ? exit : PrintImportTicket("changeset import create", id, sent, exit);
+        return received ? exit : PrintImportTicket(command, id, sent, exit);
     }
 
     private static ResourceImportCorrection? CreateImportCorrection(string? previous, string? reason, bool absence, string? deployment, long? generation)

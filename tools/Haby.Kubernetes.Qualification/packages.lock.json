@@ -328,6 +328,11 @@
           "Microsoft.Extensions.Logging.Abstractions": "8.0.3"
         }
       },
+      "System.CommandLine": {
+        "type": "Transitive",
+        "resolved": "2.0.14",
+        "contentHash": "15fyVO4aG6poR6IKmhM74zf7PUzaU6FZAGm2d3SQSO9yIyGAeo44e6t9qeKjjaqyMEqYdqcb2G1B0gpLoDU2cA=="
+      },
       "Testcontainers": {
         "type": "Transitive",
         "resolved": "4.16.0",
@@ -400,14 +405,23 @@
       },
       "YamlDotNet": {
         "type": "Transitive",
-        "resolved": "16.3.0",
-        "contentHash": "SgMOdxbz8X65z8hraIs6hOEdnkH6hESTAIUa7viEngHOYaH+6q5XJmwr1+yb9vJpNQ19hCQY69xbFsLtXpobQA=="
+        "resolved": "18.1.0",
+        "contentHash": "5K+9KFg2TdTl7VXv88Qzi/0lqK6JFoNP3lRuImPYGRV7K/QYklDyTrj4+A+KAki1JsQi6qKY+hDyY7d6WRqjrw=="
       },
       "haby.application": {
         "type": "Project",
         "dependencies": {
           "Haby.Domain": "[1.0.0, )",
           "Haby.Manifest": "[1.0.0, )"
+        }
+      },
+      "haby.cli": {
+        "type": "Project",
+        "dependencies": {
+          "Grpc.Net.Client": "[2.84.0, )",
+          "Haby.Operator.Contracts": "[1.0.0, )",
+          "System.CommandLine": "[2.0.14, )",
+          "YamlDotNet": "[18.1.0, )"
         }
       },
       "haby.configuration.client": {

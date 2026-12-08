@@ -74,7 +74,9 @@ internal interface IRegistryClient : IDisposable
     Task<GenerationExecutionReply> ExecuteGenerationAsync(GenerationRequest request, CancellationToken cancellationToken);
     Task<CommitReply> GetGenerationAsync(GenerationRequest request, CancellationToken cancellationToken);
     Task<PlanningReply> CreateChangeSetAsync(CreateChangeSetRequest request, CancellationToken cancellationToken);
+    Task<PlanningReply> CreateCorrectiveChangeSetAsync(CreateCorrectiveChangeSetRequest request, CancellationToken token);
     Task<ResourceImportRequestReply> CreateResourceImportChangeSetAsync(CreateResourceImportChangeSetRequest request, CancellationToken token);
+    Task<ResourceImportRequestReply> StageResourceImportAsync(CreateResourceImportChangeSetRequest request, CancellationToken token);
     Task<ResourceImportRequestReply> GetResourceImportRequestAsync(ResourceImportRequestKey request, CancellationToken token);
     Task<PlanningReply> GetChangeSetAsync(ChangeSetRequest request, CancellationToken cancellationToken);
     Task<PlanningReply> CreatePlanAsync(ChangeSetRequest request, CancellationToken cancellationToken);
@@ -112,6 +114,8 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
 {
     public async Task<ResourceImportRequestReply> CreateResourceImportChangeSetAsync(CreateResourceImportChangeSetRequest request, CancellationToken token) =>
         await _client.CreateResourceImportChangeSetAsync(request, headers, cancellationToken: token);
+    public async Task<ResourceImportRequestReply> StageResourceImportAsync(CreateResourceImportChangeSetRequest request, CancellationToken token) =>
+        await _client.StageResourceImportAsync(request, headers, cancellationToken: token);
     public async Task<ResourceImportRequestReply> GetResourceImportRequestAsync(ResourceImportRequestKey request, CancellationToken token) =>
         await _client.GetResourceImportRequestAsync(request, headers, cancellationToken: token);
     public async Task<ListProfilesReply> ListProfilesAsync(ListProfilesRequest request, CancellationToken token) => await _client.ListProfilesAsync(request, headers, cancellationToken: token);
@@ -179,6 +183,8 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
 
     public async Task<PlanningReply> CreateChangeSetAsync(CreateChangeSetRequest request, CancellationToken cancellationToken) =>
         await _client.CreateChangeSetAsync(request, headers, cancellationToken: cancellationToken);
+    public async Task<PlanningReply> CreateCorrectiveChangeSetAsync(CreateCorrectiveChangeSetRequest request, CancellationToken token) =>
+        await _client.CreateCorrectiveChangeSetAsync(request, headers, cancellationToken: token);
 
     public async Task<PlanningReply> GetChangeSetAsync(ChangeSetRequest request, CancellationToken cancellationToken) =>
         await _client.GetChangeSetAsync(request, headers, cancellationToken: cancellationToken);

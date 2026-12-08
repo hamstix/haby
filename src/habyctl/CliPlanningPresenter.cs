@@ -4,12 +4,17 @@ namespace Haby.Cli;
 
 internal sealed record CliChangeSet(string ChangeSetId, string EnvironmentRecordId, CliReference Reference,
     string Precondition, string CreatedAtUtc, string TechnicalActorId)
-{ public long? ExpectedGeneration { get; init; } }
+{
+    public long? ExpectedGeneration { get; init; }
+    public CliCorrectionIntent? Correction { get; init; }
+}
 internal sealed record CliPlan(string PlanId, string ChangeSetId, string EnvironmentRecordId, string EnvironmentId,
     CliReference Reference, CliProviderInput[] ProviderInputs, string Fingerprint, string CreatedAtUtc, string ExpiresAtUtc,
     string TechnicalActorId, string? ClosedAtUtc, string? ClosedByTechnicalActorId, CliPlanDescription IntendedWork, CliPlannedOperation[] Operations)
 {
     public CliWorkloadReview? WorkloadDescription { get; init; }
+    public bool RequiresSeparateWorkloadAdvance { get; init; }
+    public CliCorrectivePlan? Correction { get; init; }
     public CliReusedResource[] ReusedResources { get; init; } = [];
     public CliReusedResource[] RetainedResources { get; init; } = [];
 }
@@ -52,6 +57,7 @@ internal static partial class PlanningPresentation
         PlanningStatus.PlanStale => "planStale",
         PlanningStatus.PlanInputUnavailable => "planInputUnavailable",
         PlanningStatus.ImportNotSupported => "importNotSupported",
+        PlanningStatus.ReferenceNotSupported => "referenceNotSupported",
         _ => throw new InvalidDataException("Unknown server outcome.")
     };
 
@@ -84,14 +90,20 @@ internal static partial class PlanningPresentation
             change.Precondition == PlanningPrecondition.ExpectedAbsence ? "expectedAbsence"
                 : change.Precondition == PlanningPrecondition.ExpectedGeneration && change.HasExpectedGeneration && change.ExpectedGeneration > 0 ? "expectedGeneration"
                 : throw new InvalidDataException("Unsupported server precondition."), change.CreatedAtUtc, change.TechnicalActorId)
-        { ExpectedGeneration = change.HasExpectedGeneration ? change.ExpectedGeneration : null },
+        { ExpectedGeneration = change.HasExpectedGeneration ? change.ExpectedGeneration : null, Correction = Correction(change) },
         reply.Plan is not { } plan ? null : new CliPlan(plan.PlanId, plan.ChangeSetId, plan.EnvironmentRecordId,
             plan.EnvironmentId, new CliReference(plan.Reference.ApplicationRecordId, plan.Reference.RevisionNumber),
             ProviderInputs(plan.ProviderInputs),
             plan.Fingerprint, plan.CreatedAtUtc, plan.ExpiresAtUtc, plan.TechnicalActorId,
             plan.HasClosedAtUtc ? plan.ClosedAtUtc : null,
             plan.HasClosedByTechnicalActorId ? plan.ClosedByTechnicalActorId : null, Description(plan.IntendedWork), Operations(plan.Operations))
-        { WorkloadDescription = WorkloadReview(plan.WorkloadDescription), ReusedResources = Reuse(plan.ReusedResources), RetainedResources = Reuse(plan.RetainedResources) })
+        {
+            WorkloadDescription = WorkloadReview(plan.WorkloadDescription),
+            ReusedResources = Reuse(plan.ReusedResources),
+            RetainedResources = Reuse(plan.RetainedResources),
+            Correction = Correction(plan.Correction),
+            RequiresSeparateWorkloadAdvance = plan.RequiresSeparateWorkloadAdvance
+        })
     { ConfigurationErrorCodes = reply.ConfigurationErrorCodes.ToArray() };
 
     internal static CliReusedResource[] Reuse(IEnumerable<ReusedResourceSummary> reuse) =>
@@ -154,6 +166,8 @@ internal sealed partial class CliTextPresenter
         {
             _output.WriteLine($"ChangeSet: {change.ChangeSetId}; Environment record: {change.EnvironmentRecordId}");
             _output.WriteLine($"Revision: {change.Reference.ApplicationRecordId} {change.Reference.RevisionNumber}; precondition: {change.Precondition}");
+            if (change.Correction is { } intent)
+                _output.WriteLine($"Correction: deployment {intent.DeploymentId}; expected incomplete generation {intent.ExpectedIncompleteDesiredGeneration}.");
             _output.WriteLine($"Created UTC: {change.CreatedAtUtc}; technical actor: {change.TechnicalActorId}");
         }
         if (data.Plan is { } plan)
@@ -168,6 +182,9 @@ internal sealed partial class CliTextPresenter
             foreach (var resource in plan.RetainedResources)
                 _output.WriteLine($"Retain Resource: {resource.ResourceId}; management: {resource.ManagementId}; original generation: {resource.SourceGeneration}; no external deletion or drift check");
             PrintWorkloadReview(plan.WorkloadDescription);
+            if (plan.Correction is { } correction) PrintCorrection(correction);
+            if (plan.RequiresSeparateWorkloadAdvance)
+                _output.WriteLine("Execute proves ResourcesReady. Workload advance requires a separate authorized Submit for this exact generation.");
             foreach (var provider in plan.ProviderInputs) PrintProviderInput(provider);
             _output.WriteLine("Intended work only; no Provider preflight, proof of absence or execution guarantee. Commit validation still applies.");
             if (plan.IntendedWork.Action is { } action)

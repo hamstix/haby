@@ -1,5 +1,6 @@
 using System.Security.Cryptography.X509Certificates;
 using Haby.Kubernetes.Qualification;
+using Haby.PostgreSql.IntegrationTests;
 using k8s;
 
 if (args is ["--postgresql-progress-controls"] or ["--postgresql-progress-verify"])
@@ -61,8 +62,16 @@ try
             "--mixed-adoption-previous" => Haby.Operator.Contracts.AdoptionSource.PreviousSource,
             _ => null
         };
+        var profile = adoption switch
+        {
+            null => ConfiguredLifecycle.Profile.PureStaged,
+            Haby.Operator.Contracts.AdoptionSource.PreviousSource => ConfiguredLifecycle.Profile.PreviousSource,
+            _ => ConfiguredLifecycle.Profile.Standard
+        };
         using var lifetime = new ConfiguredLifecycle(report: line => Console.WriteLine(line.Replace("Q243 configured budget ", "Q243 staged budget ", StringComparison.Ordinal)),
-            previousSource: adoption == Haby.Operator.Contracts.AdoptionSource.PreviousSource);
+            profile: profile);
+        if (profile == ConfiguredLifecycle.Profile.PureStaged)
+            Console.WriteLine(FormattableString.Invariant($"Q320 staged profile {PostgreSqlPairImportTests.StagedSubmitMilliseconds} {ConfiguredLifecycle.PureStagedFunctionalSeconds} {ConfiguredLifecycle.PureStagedCooperativeSeconds} {ConfiguredLifecycle.PureStagedHarnessSeconds}"));
         using var bootstrap = ClientFactory.Create(endpoint, directory);
         await StagedAcquisitionCases.Run(bootstrap, endpoint, directory, lifetime, adoption);
         lifetime.Complete();

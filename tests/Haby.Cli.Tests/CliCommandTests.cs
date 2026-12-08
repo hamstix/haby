@@ -83,6 +83,7 @@ public sealed class CliCommandTests
 
     private sealed class FakeClient : IRegistryClient
     {
+        public Task<ResourceImportRequestReply> StageResourceImportAsync(CreateResourceImportChangeSetRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<ResourceImportRequestReply> CreateResourceImportChangeSetAsync(CreateResourceImportChangeSetRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<ResourceImportRequestReply> GetResourceImportRequestAsync(ResourceImportRequestKey request, CancellationToken token) => throw new NotSupportedException();
         public Task<GenerationReadinessReply> WaitGenerationAsync(GenerationWaitRequest request, CancellationToken token) => throw new NotSupportedException();
@@ -157,6 +158,7 @@ public sealed class CliCommandTests
         public ImportReply? ImportResult { get; set; }
         public GetRevisionReply? GetResult { get; set; }
         public PreviewDatabaseReply? PreviewResult { get; set; }
+        public Task<PlanningReply> CreateCorrectiveChangeSetAsync(CreateCorrectiveChangeSetRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<PlanningReply> CreateChangeSetAsync(CreateChangeSetRequest request, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
         public Task<PlanningReply> GetChangeSetAsync(ChangeSetRequest request, CancellationToken cancellationToken) =>

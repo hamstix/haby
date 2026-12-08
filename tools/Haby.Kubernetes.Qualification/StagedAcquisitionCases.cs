@@ -4,6 +4,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Grpc.Core;
 using Grpc.Net.Client;
+using Haby.Cli;
 using Haby.Configuration.Contracts;
 using Haby.Operator.Contracts;
 using Haby.PostgreSql.IntegrationTests;
@@ -13,12 +14,124 @@ using Npgsql;
 
 internal static class StagedAcquisitionCases
 {
+    private static async Task<JsonDocument> RunOperatorCli(Uri endpoint, string credential, string[] arguments, bool allowObservedWait, CancellationToken token)
+    {
+        if (endpoint.Scheme != "https" || !endpoint.IsLoopback) throw new InvalidOperationException("Staged CLI endpoint differs.");
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var builder = new HabyCliBuilder("habyctl", "Configured staged qualification", new OperatorContext(endpoint, credential))
+        { Output = output, Error = error };
+        var runtime = builder.MountRegistry(builder.Root).Build();
+        var exit = await runtime.RunAsync([.. arguments, "-o", "json"], token);
+        if (exit != 0 || error.GetStringBuilder().Length != 0)
+        {
+            if (allowObservedWait && exit != 0 && error.GetStringBuilder().Length == 0 &&
+                arguments is ["deployment", "generation", "wait", ..] &&
+                ReadCliOutcome(output.GetStringBuilder(), "deployment generation wait", requireUnapplied: true).Outcome == "observed")
+                return JsonDocument.Parse(output.ToString());
+            var submit = arguments is ["deployment", "generation", "submit", ..];
+            var stderr = error.GetStringBuilder().Length != 0;
+            var refusal = submit && exit != 0 && !stderr ? ClassifySubmitRefusal(output.GetStringBuilder())
+                : allowObservedWait && arguments is ["deployment", "generation", "wait", ..]
+                    ? (ClassifyWaitRefusal(output.GetStringBuilder(), stderr), "Unavailable")
+                    : ("CliRefused", "Unavailable");
+            throw new CliRefusedException(refusal);
+        }
+        return JsonDocument.Parse(output.ToString());
+    }
+
+    private sealed class CliRefusedException((string Category, string Stage) refusal) : Exception("Staged operator CLI refused; output withheld.")
+    {
+        internal string Category => refusal.Category;
+        internal string Stage => refusal.Stage;
+    }
+
+    internal static (string Category, string Stage) ClassifySubmitRefusal(System.Text.StringBuilder output)
+    {
+        var (outcome, stage, _) = ReadCliOutcome(output, "deployment generation submit");
+        var category = outcome switch
+        {
+            "cancelled" => "SubmitCanceled",
+            "unavailable" => "SubmitUnavailable",
+            "stopped" => "SubmitStopped",
+            "unsupportedShape" => "SubmitUnsupported",
+            _ => "CliRefused"
+        };
+        return (category, category == "CliRefused" ? "Unavailable" : stage);
+    }
+
+    internal static string ClassifyWaitRefusal(System.Text.StringBuilder output, bool stderrPresent)
+    {
+        if (stderrPresent) return "WaitStderr";
+        return ReadCliOutcome(output, "deployment generation wait", requireUnapplied: true, inspectWait: true) switch
+        {
+            { BareDeadline: true } => "WaitBareDeadline",
+            { Outcome: "deadline" or "invalidRequest" or "notFound" or "unsupportedShape" or "unknown" or
+                "conflict" or "refused" or "canceled" or "unavailable" } => "WaitTypedRefusal",
+            _ => "WaitEnvelope"
+        };
+    }
+
+    private static bool IsBareWaitDeadline(JsonElement data) =>
+        data.GetProperty("completionReason"u8).GetString() == "not-ready" &&
+        !data.GetProperty("currentReady"u8).GetBoolean() && !data.GetProperty("originalRequestReady"u8).GetBoolean() &&
+        !data.GetProperty("originalRequestApplied"u8).GetBoolean() && !data.GetProperty("retirementCompleted"u8).GetBoolean() &&
+        !data.GetProperty("replayed"u8).GetBoolean() && data.GetProperty("total"u8).GetInt32() == 0 &&
+        data.GetProperty("members"u8).GetArrayLength() == 0 &&
+        !data.TryGetProperty("stop"u8, out _) && !data.TryGetProperty("submittedId"u8, out _) &&
+        !data.TryGetProperty("savedReadyId"u8, out _) && !data.TryGetProperty("appliedGeneration"u8, out _) &&
+        !data.TryGetProperty("retirementId"u8, out _);
+
+    private static (string? Outcome, string Stage, bool BareDeadline) ReadCliOutcome(System.Text.StringBuilder output,
+        string command, bool requireUnapplied = false, bool inspectWait = false)
+    {
+        if (output.Length is 0 or > 1024 * 1024) return (null, "Unavailable", false);
+        try
+        {
+            using var document = JsonDocument.Parse(output.ToString());
+            var root = document.RootElement;
+            if (root.GetProperty("formatVersion"u8).GetInt32() != 1 ||
+                root.GetProperty("command"u8).GetString() != command)
+                return (null, "Unavailable", false);
+            if (requireUnapplied && root.GetProperty("data"u8).GetProperty("currentApplied"u8).GetBoolean())
+                return (null, "Unavailable", false);
+            var stage = !requireUnapplied && root.TryGetProperty("data"u8, out var data) && data.ValueKind == JsonValueKind.Object &&
+                data.TryGetProperty("stage"u8, out var typed) && typed.ValueKind == JsonValueKind.String ? typed.GetString() : null;
+            var outcome = root.GetProperty("outcome"u8).GetString();
+            var bareDeadline = inspectWait && outcome == "deadline" && IsBareWaitDeadline(root.GetProperty("data"u8));
+            return (outcome,
+                stage is "Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment" ? stage : "Unavailable",
+                bareDeadline);
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
+        {
+            return (null, "Unavailable", false);
+        }
+    }
+
+    private sealed class OperatorContext(Uri endpoint, string credential) : ICliContextResolver, ICliCredentialSource
+    {
+        public ValueTask<CliResolvedContext> ResolveAsync(CliContextSelection selection, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(new CliResolvedContext(endpoint, "pilot", this, skipTlsCertificateValidation: true));
+        }
+
+        public ValueTask<string?> GetCredentialAsync(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return ValueTask.FromResult<string?>(credential);
+        }
+    }
+
     internal static async Task Run(Kubernetes admin, Uri endpoint, string directory, ConfiguredLifecycle lifetime, AdoptionSource? adoption = null)
     {
         var token = lifetime.Functional.Token;
         var hostAddress = IPAddress.Parse((await File.ReadAllTextAsync(Path.Combine(directory, "pod-host-address"), token)).Trim());
         var image = (await File.ReadAllTextAsync(Path.Combine(directory, "consumer-image"), token)).Trim();
         if (image.Length == 0) throw new InvalidDataException("Staged consumer image missing.");
+        var ordinaryUpdateImage = adoption is null ? ConfiguredDeploymentUpdateTarget.ImageReference(image) : null;
+        string? appliedDeploymentUid = null;
         var name = "haby325-" + Guid.NewGuid().ToString("N")[..12];
         using var rootKey = RSA.Create(2048);
         var rootRequest = new CertificateRequest("CN=Haby staged fixture root", rootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -48,6 +161,7 @@ internal static class StagedAcquisitionCases
         bool? pendingMigrationSuccessor = null;
         var postgres = new PostgreSqlFixture();
         Exception? primary = null;
+        var stagedPhase = StagedOperatorPhase.Setup;
         try
         {
             if (adoption is { } source)
@@ -64,6 +178,9 @@ internal static class StagedAcquisitionCases
                     PreviousImage = adoption == AdoptionSource.PreviousSource ? MigrationBaseline.OldImage : null,
                     VerifyPrevious = baseline is null ? null : ct => baseline.RequirePreviousAsync(admin, name, ct),
                     PendingMigrationReadiness = successor => pendingMigrationSuccessor ??= successor,
+                    OperatorCli = adoption is null ? RunOperatorCli : null,
+                    OrdinaryUpdateImage = ordinaryUpdateImage,
+                    StagedPhase = adoption is null ? phase => stagedPhase = phase : null,
                     SuccessorTiming = (lifetime.Clock, () => lifetime.Functional.Remaining)
                 });
             }
@@ -79,6 +196,21 @@ internal static class StagedAcquisitionCases
         catch (Exception error)
         {
             primary = error;
+            if (adoption is null)
+            {
+                var category = error switch
+                {
+                    CliRefusedException refused => refused.Category,
+                    Xunit.Sdk.XunitException => "Assertion",
+                    JsonException or KeyNotFoundException => "ReplyShape",
+                    Grpc.Core.RpcException => "Rpc",
+                    OperationCanceledException => "Canceled",
+                    _ => "Other"
+                };
+                Console.WriteLine($"Q320 staged failure {stagedPhase} {category}");
+                if (stagedPhase is StagedOperatorPhase.InitialSubmit or StagedOperatorPhase.OrdinarySubmit && error is CliRefusedException refusedSubmit)
+                    Console.WriteLine("Q320 staged submit-stage " + refusedSubmit.Stage);
+            }
             if (baseline is not null && pendingMigrationSuccessor is { } successor)
             {
                 var previousInitial = adoption == AdoptionSource.PreviousSource && !successor;
@@ -112,7 +244,19 @@ internal static class StagedAcquisitionCases
             var replicaSet = await admin.AppsV1.ReadNamespacedReplicaSetAsync(controller.Name, name, cancellationToken: cancellation);
             if (!ConfiguredFreshDelivery.HasExactParent(replicaSet, controller, name, deployment.Metadata.Name, deployment.Metadata.Uid))
                 throw new InvalidDataException("Staged Pod owner differs from the accepted Deployment.");
-            var container = pod.Spec.Containers.Single(x => x.Image == image);
+            var expectedImage = image;
+            if (ordinaryUpdateImage is not null)
+            {
+                if (appliedDeploymentUid is not null)
+                {
+                    if (deployment.Metadata.Uid != appliedDeploymentUid)
+                        throw new InvalidDataException("Ordinary image update replaced the original Deployment.");
+                    expectedImage = ordinaryUpdateImage;
+                }
+                else
+                    appliedDeploymentUid = deployment.Metadata.Uid ?? throw new InvalidDataException("Staged Deployment UID missing.");
+            }
+            var container = pod.Spec.Containers.Single(x => x.Image == expectedImage);
             var bootstrap = RuntimeBootstrapCodec.Decode(container.Env.Single(x => x.Name == RuntimeBootstrap.Variable).Value);
             var audience = pod.Spec.Volumes.Where(x => x.Projected is not null).SelectMany(x => x.Projected.Sources)
                 .Select(x => x.ServiceAccountToken).Single(x => x?.Path == "token").Audience;

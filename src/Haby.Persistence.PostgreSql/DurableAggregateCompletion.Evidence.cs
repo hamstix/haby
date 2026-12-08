@@ -27,7 +27,7 @@ internal static partial class DurableAggregateCompletion
     }
 
     private static async Task<ResourceReadyResult[]?> BuildResultsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow target,
-        DurableOperationGraph graph, IExternalOperationOutputContract[]? contracts, IProviderConfigurationCodec[] codecs, CancellationToken token, bool checkCredential, bool referenceHistory = false)
+        DurableOperationGraph graph, IExternalOperationOutputContract[]? contracts, IProviderConfigurationCodec[] codecs, CancellationToken token, bool checkCredential, bool referenceHistory = false, bool useFrozenReceiptLocator = false)
     {
         var ids = graph.Nodes.Select(x => x.Id.Value).ToArray();
         var current = await db.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == target.DeploymentId && x.Generation == target.Generation && (!target.InternalEffects || ids.Contains(x.OperationId))).ToArrayAsync(token);
@@ -62,7 +62,8 @@ internal static partial class DurableAggregateCompletion
                 if (operation?.State != nameof(DurableOperationState.Succeeded) || operation.ReasonCode is not null || operation.FinalizedAt is null || operation.CurrentAttemptId is not { } attemptId) return null;
                 if (node.Action.Admission.Mode != ResourceAcquisitionMode.Provision &&
                     await ResourceObservationReceiptIntegrity.ReadAsync(db, new(Haby.Domain.ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
-                        Haby.Domain.DeploymentGeneration.Create(generation), node.Id), token) is null) return null;
+                        Haby.Domain.DeploymentGeneration.Create(generation), node.Id), token,
+                        knownSource: useFrozenReceiptLocator ? source : null) is null) return null;
                 var attempt = await db.DurableOperationAttempts.AsNoTracking().SingleOrDefaultAsync(x => x.AttemptId == attemptId && x.DeploymentId == source.DeploymentId && x.Generation == generation && x.OperationId == node.Id.Value && x.AttemptNumber == operation.AttemptNumber, token);
                 if (attempt?.FinishedAt is null || operation.DispatchedAt != attempt.DispatchedAt || operation.FinalizedAt != attempt.FinishedAt ||
                     (GeneratedCredentialContracts.IsProducer(node) ? attempt.DispatchedAt is not null : attempt.DispatchedAt is null)) return null;

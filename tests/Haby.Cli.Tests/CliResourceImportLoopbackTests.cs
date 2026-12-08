@@ -22,6 +22,7 @@ public sealed partial class CliLoopbackTests
     private sealed class ImportRegistry : ManifestOperator.ManifestOperatorBase
     {
         internal int Creates;
+        internal int Stages;
         internal int Environments;
         internal EnvironmentStatus LookupStatus = EnvironmentStatus.Found;
         internal string? LastRequest;
@@ -62,6 +63,33 @@ public sealed partial class CliLoopbackTests
             if (request.Reference.RevisionNumber == 2) throw new RpcException(new Status(StatusCode.Unavailable, "unsafe-detail"));
             return Task.FromResult(LastReply);
         }
+        public override Task<ResourceImportRequestReply> StageResourceImport(CreateResourceImportChangeSetRequest request, ServerCallContext context)
+        {
+            Stages++;
+            Assert.Equal(ImportEnvironment, request.EnvironmentRecordId);
+            Assert.Equal(ImportApplication, request.Reference.ApplicationRecordId);
+            Assert.Equal("login", request.CredentialSlot);
+            Assert.Null(request.Correction);
+            Assert.True(request.CredentialMaterial.Span.SequenceEqual(ImportPassword), "Password bytes changed in transport.");
+            Assert.Equal("haby.postgresql.import-names/v1", request.InputFormat);
+            LastRequest = request.RequestId;
+            LastReply = new()
+            {
+                RequestId = request.RequestId,
+                Status = ResourceImportRequestStatus.Pending,
+                Request = new()
+                {
+                    RequestId = request.RequestId,
+                    EnvironmentRecordId = ImportEnvironment,
+                    Reference = request.Reference.Clone(),
+                    CredentialResourceId = "login",
+                    CreatedAtUtc = "2026-11-22T00:00:00.0000000+00:00",
+                    CreatedBy = "original-actor"
+                }
+            };
+            return Task.FromResult(LastReply);
+        }
+
         public override Task<ResourceImportRequestReply> GetResourceImportRequest(ResourceImportRequestKey request, ServerCallContext context)
         { Assert.Equal(LastRequest, request.RequestId); return Task.FromResult(LastReply!.Clone()); }
     }
@@ -125,6 +153,24 @@ public sealed partial class CliLoopbackTests
                         Assert.Equal(CliApplication.Success, found.Exit); Check(found, request, json, false);
                         Assert.Equal(before + 1, registry.Creates); Assert.Equal(lookups + 1, registry.Environments);
                     }
+                }
+                var stageId = Guid.CreateVersion7().ToString();
+                var createsBeforeStage = registry.Creates;
+                var stageCount = registry.Stages;
+                var staged = await Invoke(["changeset", "import", "stage", ImportApplication, "1", "--input", path,
+                    "--environment-record-id", ImportEnvironment, "--credential-slot", "login", "--password-stdin", "--request-id", stageId,
+                    "-o", "json"], ImportPassword, native);
+                Assert.Equal(CliApplication.Success, staged.Exit);
+                Assert.Equal(createsBeforeStage, registry.Creates);
+                Assert.Equal(stageCount + 1, registry.Stages);
+                Assert.Equal(stageId, registry.LastRequest);
+                Assert.DoesNotContain("protected-input", staged.Output + staged.Error);
+                using (var stagedReply = JsonDocument.Parse(staged.Output))
+                {
+                    Assert.Equal("changeset import stage", stagedReply.RootElement.GetProperty("command"u8).GetString());
+                    Assert.Equal("pending", stagedReply.RootElement.GetProperty("outcome"u8).GetString());
+                    var stagedRequest = stagedReply.RootElement.GetProperty("data"u8).GetProperty("request"u8);
+                    Assert.True(!stagedRequest.TryGetProperty("changeSetId"u8, out var change) || change.ValueKind == JsonValueKind.Null);
                 }
                 // Generation of an optional UUID and an exact Environment selector need no name lookup.
                 var exact = await Invoke(["changeset", "import", "create", ImportApplication, "1", "--input", path,

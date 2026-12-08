@@ -140,7 +140,39 @@ public sealed class PostgreSqlConfigurationDocumentStore(IDbContextFactory<Manif
             // The output boundary has already checked owner/action/contract and the confirmed successful attempt.
             // Capture exact consumed associations and recheck their immutable rows at acceptance.
             var associations = new List<(ConsumedConfigurationOutput Output, Guid Attempt)>();
-            await using (var read = await contexts.CreateDbContextAsync(token))
+            if (authority is not null && composed.Outputs.Count > 0)
+            {
+                await using var read = await contexts.CreateDbContextAsync(token);
+                await using var snapshot = await read.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
+                await read.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY", token);
+                var keys = await ResourceContinuity.ResolveDocumentOutputsAsync(read, target, composed.Outputs, token);
+                if (keys is null) return new(ConfigurationDocumentStatus.InputUnavailable, Target: target);
+                for (var index = 0; index < keys.Length; index++)
+                {
+                    var output = composed.Outputs[index];
+                    var key = keys[index];
+                    var attempt = await (from operation in read.DurableOperations.AsNoTracking()
+                                         join receipt in read.OperationOutputs.AsNoTracking()
+                                             on new { operation.DeploymentId, operation.Generation, operation.OperationId }
+                                             equals new { receipt.DeploymentId, receipt.Generation, receipt.OperationId }
+                                         where operation.DeploymentId == inputs.DeploymentId &&
+                                             operation.Generation == key.Generation.Value && operation.OperationId == key.OperationId.Value &&
+                                             operation.State == nameof(DurableOperationState.Succeeded) &&
+                                             receipt.Contract == output.Output.Contract && receipt.Key == output.Output.Key &&
+                                             receipt.Payload == output.Output.Payload &&
+                                             read.DurableOperationAttempts.Any(attempt =>
+                                                 attempt.DeploymentId == operation.DeploymentId && attempt.Generation == operation.Generation &&
+                                                 attempt.OperationId == operation.OperationId && attempt.AttemptId == operation.CurrentAttemptId &&
+                                                 attempt.AttemptNumber == operation.AttemptNumber && attempt.Outcome == nameof(DurableAttemptOutcome.Succeeded) &&
+                                                 attempt.DispatchedAt != null && attempt.FinishedAt != null)
+                                         select operation.CurrentAttemptId).SingleOrDefaultAsync(token);
+                    if (attempt is null) return new(ConfigurationDocumentStatus.InputUnavailable, Target: target);
+                    associations.Add((output, attempt.Value));
+                }
+            }
+            else if (composed.Outputs.Count > 0)
+            {
+                await using var read = await contexts.CreateDbContextAsync(token);
                 foreach (var output in composed.Outputs)
                 {
                     var key = await ResourceContinuity.ResolveAsync(read, new(target.Deployment, target.Generation, output.Pin.Producer), output.Pin.ResourceLocalId, token);
@@ -151,6 +183,7 @@ public sealed class PostgreSqlConfigurationDocumentStore(IDbContextFactory<Manif
                         return new(ConfigurationDocumentStatus.InputUnavailable, Target: target);
                     associations.Add((output, attempt));
                 }
+            }
             var associationJson = Associations(associations);
             var metadata = new ConfigurationDocumentMetadata(ConfigurationDocumentRevisionId.New(), target, EnvironmentId.Create(inputs.EnvironmentKey), frozen.Manifest.ApplicationId,
                 frozen.Revision, DeploymentPlanId.Parse(inputs.PlanId.ToString()), document.FileName, "json", ConfigurationJson.Profile, "", InputFingerprint(inputs), actor, clock.GetUtcNow().ToUniversalTime());
@@ -170,7 +203,7 @@ public sealed class PostgreSqlConfigurationDocumentStore(IDbContextFactory<Manif
             if (InputFingerprint(current) != metadata.FrozenInputFingerprint) return new(ConfigurationDocumentStatus.IntegrityConflict, Target: target);
             _ = current.Inputs();
             var winner = await Row(db, target, token);
-            if (!await EligibilityAsync(db, current, target, authority, token)) return new(ConfigurationDocumentStatus.NotApplied, Target: target);
+            if (!await EligibilityAsync(db, current, target, authority, token, useFrozenReadShape: true)) return new(ConfigurationDocumentStatus.NotApplied, Target: target);
             if (winner is not null)
             {
                 var saved = Decode(winner, target);
@@ -219,10 +252,10 @@ public sealed class PostgreSqlConfigurationDocumentStore(IDbContextFactory<Manif
     }
 
     private static async Task<bool> EligibilityAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        ConfigurationDocumentTarget target, InternalWorkloadConfiguration.Authority? authority, CancellationToken token)
+        ConfigurationDocumentTarget target, InternalWorkloadConfiguration.Authority? authority, CancellationToken token, bool useFrozenReadShape = false)
     {
         if (authority is null) return await Eligible(db, source, token);
-        _ = await authority.RequireAsync(db, source, target, token);
+        _ = await authority.RequireAsync(db, source, target, token, useFrozenReadShape);
         return true;
     }
 

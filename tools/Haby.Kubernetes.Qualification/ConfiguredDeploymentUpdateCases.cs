@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Haby.Application;
 using Haby.Configuration.Contracts;
@@ -22,7 +24,8 @@ internal static class ConfiguredDeploymentUpdateCases
     private sealed class LostUpdateResponse : IOException;
     internal static async Task Run(Kubernetes admin, ServiceProvider services, DurableChangeSetCommit baseline, JsonNode envelope,
         string image, IInternalActionHandler identity, IInternalActionHandler create, InternalWorkloadConfiguration configuration,
-        ConcurrentQueue<Guid> requests, CancellationToken token, ConfiguredLifecycle lifetime, bool focusedUpdate = false)
+        ConcurrentQueue<Guid> requests, CancellationToken token, ConfiguredLifecycle lifetime,
+        Func<string, string, string[], Task<JsonDocument>> cli, bool focusedUpdate = false)
     {
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var secrets = services.GetRequiredService<ISecretStore>();
@@ -65,22 +68,39 @@ internal static class ConfiguredDeploymentUpdateCases
                 .Select(x => x.ImageID.Split('@')[^1]).Distinct(StringComparer.Ordinal).Single();
             Console.WriteLine("Q243 configured update-image-baseline completed");
             Console.WriteLine("Q243 configured update-plan start");
-            var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-            var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-            EnvironmentRecordId environment;
+            string environment;
             await using (var db = await contexts.CreateDbContextAsync(token))
-                environment = EnvironmentRecordId.Parse((await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == deploymentId, token)).EnvironmentRecordId.ToString());
-            var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, revision,
-                new DeploymentPrecondition.ExpectedGeneration(baseline.Generation), "qualification", token)).ChangeSet!;
+            {
+                var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == deploymentId, token);
+                environment = (await db.Environments.AsNoTracking().SingleAsync(x => x.Id == owner.EnvironmentRecordId, token)).EnvironmentId;
+            }
+
+            using var change = await cli(environment, "created", ["changeset", "create", revision.ApplicationRecordId.ToString(),
+                revision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--expected-generation",
+                baseline.Generation.Value.ToString(CultureInfo.InvariantCulture)]);
+            var changeScope = change.RootElement.GetProperty("data"u8).GetProperty("changeSet"u8);
+            var changeId = changeScope.GetProperty("changeSetId"u8).GetString()!;
             Console.WriteLine("Q243 configured update-plan completed");
-            var planned = await planner.CreateOperatorPlanAsync(change.Id, "qualification", token, handlers);
-            Check(planned.Status == DurablePlanStatus.Planned && planned.Plan is not null &&
-                await planner.CheckOperatorPlanAsync(planned.Plan.Id, handlers, token) == DurablePlanCurrentStatus.Current,
+            using var planned = await cli(environment, "planned", ["plan", "create", changeId]);
+            var plan = planned.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
+            var planId = plan.GetProperty("planId"u8).GetString()!;
+            using var checkedPlan = await cli(environment, "current", ["plan", "check", planId]);
+            Check(changeScope.GetProperty("expectedGeneration"u8).GetInt64() == baseline.Generation.Value &&
+                !plan.TryGetProperty("correction"u8, out _) &&
+                checkedPlan.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString() == planId,
                 "U01-public-image-update-plan-and-current-check");
-            var plan = planned.Plan!;
-            var accepted = (await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
-                .CommitOperatorAsync(change.Id, plan.Id, "qualification", token, handlers) as DurableCommitResult.Committed)?.Commit
-                ?? throw new InvalidOperationException("Public image update acceptance refused.");
+            using var committed = await cli(environment, "committed", ["changeset", "commit", changeId, "--plan", planId]);
+            var acceptedCommit = committed.RootElement.GetProperty("data"u8).GetProperty("commit"u8);
+            var accepted = new DurableChangeSetCommit(
+                DeploymentChangeSetId.Parse(acceptedCommit.GetProperty("changeSetId"u8).GetString()!),
+                DeploymentPlanId.Parse(acceptedCommit.GetProperty("planId"u8).GetString()!),
+                ApplicationDeploymentId.Parse(acceptedCommit.GetProperty("deploymentId"u8).GetString()!),
+                DeploymentGeneration.Create(acceptedCommit.GetProperty("generation"u8).GetInt64()),
+                acceptedCommit.GetProperty("committedAtUtc"u8).GetDateTimeOffset(),
+                acceptedCommit.GetProperty("technicalActorId"u8).GetString()!);
+            if (accepted.DeploymentId != baseline.DeploymentId || accepted.Generation.Value != baseline.Generation.Value + 1 ||
+                accepted.ChangeSetId.ToString() != changeId || accepted.PlanId.ToString() != planId)
+                throw new InvalidOperationException("Public ordinary image update accepted a different generation.");
             // Prevent the injected fixture template from producing an intermediate rollout.
             var beforeForeign = await admin.AppsV1.ReadNamespacedDeploymentAsync(previous.Name, previous.Namespace, cancellationToken: token);
             var foreignPatch = ConfiguredForeignRolloutFixture.Pause(beforeForeign, baselineIntent, previous, image);
@@ -227,6 +247,9 @@ internal static class ConfiguredDeploymentUpdateCases
                 (ct, diagnostic) => (recipientKernel ?? throw new InvalidOperationException("Confirmed recipient kernel unavailable."))
                     .RecipientsAsync(intent, DeploymentIntents.DecodeReceipt(result.Receipt!), new(), ct, diagnostic),
                 sample => update.ValidateRecipients(DeploymentIntents.Encode(intent), result.Receipt!, sample), token, lifetime, focusedUpdate ? diagnostics : null);
+            using var applied = await cli(environment, "found", ["deployment", "generation", "get", accepted.DeploymentId.ToString(),
+                accepted.Generation.Value.ToString(CultureInfo.InvariantCulture)]);
+            RequireAppliedGeneration(applied, accepted.DeploymentId.ToString(), accepted.Generation.Value);
         }
         catch (Exception error)
         {
@@ -346,5 +369,15 @@ internal static class ConfiguredDeploymentUpdateCases
                 evidence.Response = JsonNode.Parse(await response.Content.ReadAsStringAsync(token))!.AsObject();
             return response;
         }
+    }
+    internal static void RequireAppliedGeneration(JsonDocument applied, string deploymentId, long generation)
+    {
+        var data = applied.RootElement.GetProperty("data"u8);
+        var desired = data.GetProperty("desiredGeneration"u8);
+        var stage = data.GetProperty("workloadStage"u8);
+        if (!desired.TryGetProperty("deploymentId"u8, out var actualDeployment) || actualDeployment.GetString() != deploymentId ||
+            !desired.TryGetProperty("generation"u8, out var actualGeneration) || actualGeneration.GetInt64() != generation ||
+            !stage.TryGetProperty("appliedGeneration"u8, out var appliedGeneration) || appliedGeneration.GetInt64() != generation)
+            throw new InvalidOperationException("Operator CLI did not observe the exact Applied update.");
     }
 }

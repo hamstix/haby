@@ -37,7 +37,7 @@ internal static class ResourceImportPresentation
     };
 
     internal static CliResourceImportRecovery Recovery(string request, string prefix = "habyctl") => new($"{prefix} changeset import get {request}", request,
-        "Lookup observes durable metadata, not rollback. To replay create, retain this exact request ID, Environment, Application revision, names/correction target and exact password bytes. Do not generate a new ID as a retry.");
+        "Lookup observes durable metadata, not rollback. To repeat the original stage or create request, retain its exact request ID, Environment, Application revision, names, any credential slot or correction target and exact password bytes. Do not generate a new ID as a retry.");
 
     internal static CliResourceImportData Data(ResourceImportRequestReply reply, string prefix = "habyctl")
     {
@@ -87,7 +87,8 @@ internal static class ResourceImportPresentation
     }
 
     internal static int Exit(string command, ResourceImportRequestStatus status) => status is ResourceImportRequestStatus.Created or ResourceImportRequestStatus.Existing ||
-        command == "changeset import get" && status is ResourceImportRequestStatus.Pending or ResourceImportRequestStatus.Superseded ? CliApplication.Success : CliApplication.Rejected;
+        (command == "changeset import get" && status is ResourceImportRequestStatus.Pending or ResourceImportRequestStatus.Superseded ||
+         command == "changeset import stage" && status == ResourceImportRequestStatus.Pending) ? CliApplication.Success : CliApplication.Rejected;
     private static bool Uuid(string value) => Guid.TryParseExact(value, "D", out var id) && id != Guid.Empty && value == id.ToString();
     internal static bool RecordId(string value) => Uuid(value) && value[14] == '7' && value[19] is ('8' or '9' or 'a' or 'b');
     private static bool Timestamp(string value) => DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _);
@@ -119,6 +120,8 @@ internal sealed partial class CliTextPresenter
         {
             _output.WriteLine($"Environment: {view.EnvironmentRecordId}; Application: {view.Reference.ApplicationRecordId}; revision: {view.Reference.RevisionNumber}");
             _output.WriteLine($"Original actor: {view.CreatedBy}; created: {view.CreatedAtUtc}");
+            if (command == "changeset import stage" && reply.Status == ResourceImportRequestStatus.Pending)
+                _output.WriteLine("Protected import input is staged. Create the complete ChangeSet explicitly.");
             if (view.ChangeSetId is { } change) _output.WriteLine($"ChangeSet: {change}; linked by: {view.CompletedBy}; at: {view.CompletedAtUtc}. Plan, Commit and Execute remain explicit.");
             if (view.SupersededByRequestId is { } successor) _output.WriteLine($"Superseded by request: {successor}");
         }

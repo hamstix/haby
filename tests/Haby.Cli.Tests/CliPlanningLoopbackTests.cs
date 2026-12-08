@@ -17,6 +17,7 @@ public sealed partial class CliLoopbackTests
     {
         internal const string ChangeId = "019a2b70-1234-7123-8123-123456789abc";
         internal const string PlanId = "019a2b70-1234-7123-8123-123456789abd";
+        internal const string CorrectivePlanId = "019a2b70-1234-7123-8123-123456789abe";
         private static DurableChangeSetSummary Change => new()
         {
             ChangeSetId = ChangeId,
@@ -109,9 +110,52 @@ public sealed partial class CliLoopbackTests
         public override Task<PlanningReply> CreateChangeSet(CreateChangeSetRequest request, ServerCallContext context)
         {
             Assert.Equal("pilot", request.EnvironmentId);
-            Assert.Equal(PlanningPrecondition.ExpectedAbsence, request.Precondition);
             Assert.Equal(3, request.Reference.RevisionNumber);
+            if (request.Precondition == PlanningPrecondition.ExpectedGeneration)
+            {
+                Assert.Equal(1, request.ExpectedGeneration);
+                Assert.Null(request.Acquisitions);
+            }
+            else
+            {
+                Assert.Equal(PlanningPrecondition.ExpectedAbsence, request.Precondition);
+                if (request.Acquisitions is { } acquisitions)
+                {
+                    Assert.Null(acquisitions.WorkloadAdoption);
+                    Assert.Collection(acquisitions.Resources,
+                        x =>
+                        {
+                            Assert.Equal("db", x.Resource);
+                            Assert.Equal(AcquisitionMode.ImportUseAndRetain, x.Mode);
+                            Assert.Equal(ChangeId, x.ImportRequestId);
+                            Assert.Null(x.Input);
+                        },
+                        x =>
+                        {
+                            Assert.Equal("shared", x.Resource);
+                            Assert.Equal(AcquisitionMode.Reference, x.Mode);
+                            Assert.Equal("sample.reference/v1", x.Input.Format);
+                            Assert.Equal("""{"name":"shared"}""", x.Input.Json);
+                            Assert.Equal("sample.sharing/v1", x.SharingRequest.Format);
+                        });
+                }
+            }
             return Task.FromResult(new PlanningReply { Status = PlanningStatus.Created, ChangeSet = Change });
+        }
+        public override Task<PlanningReply> CreateCorrectiveChangeSet(CreateCorrectiveChangeSetRequest request, ServerCallContext context)
+        {
+            Assert.Equal("pilot", request.EnvironmentId);
+            Assert.Equal(ChangeId, request.Reference.ApplicationRecordId);
+            Assert.Equal(3, request.Reference.RevisionNumber);
+            Assert.Equal(ChangeId, request.DeploymentId);
+            Assert.Equal(2, request.ExpectedIncompleteDesiredGeneration);
+            Assert.Equal(PlanId, request.RequestId);
+            var change = Change;
+            change.Reference.ApplicationRecordId = ChangeId;
+            change.Precondition = PlanningPrecondition.ExpectedGeneration;
+            change.ExpectedGeneration = 2;
+            change.Correction = new() { DeploymentId = ChangeId, ExpectedIncompleteDesiredGeneration = 2 };
+            return Task.FromResult(new PlanningReply { Status = PlanningStatus.Created, ChangeSet = change });
         }
         public override Task<PlanningReply> GetChangeSet(ChangeSetRequest request, ServerCallContext context)
         {
@@ -131,10 +175,34 @@ public sealed partial class CliLoopbackTests
             Assert.Equal(ChangeId, request.ChangeSetId);
             return Task.FromResult(new PlanningReply { Status = PlanningStatus.Planned, Plan = Plan });
         }
-        public override Task<PlanningReply> GetPlan(PlanRequest request, ServerCallContext context) =>
-            Task.FromResult(request.PlanId == PlanId
+        public override Task<PlanningReply> GetPlan(PlanRequest request, ServerCallContext context)
+        {
+            if (request.PlanId == CorrectivePlanId)
+            {
+                var plan = Plan;
+                plan.PlanId = CorrectivePlanId;
+                plan.Correction = new()
+                {
+                    DeploymentId = ChangeId,
+                    ExpectedIncompleteDesiredGeneration = 2,
+                    OriginalPlanId = PlanId,
+                    OriginalChangeSetId = ChangeId,
+                    ResourcesReadyCheckpointId = ChangeId,
+                    ResourcesReadyFingerprint = new('1', 64),
+                    InventoryFingerprint = new('2', 64),
+                    Members =
+                    {
+                        new CorrectiveMemberReview { ComponentId = "api", WorkloadId = "main",
+                            State = CorrectiveMemberState.NeverConfirmedInitialCreate,
+                            PreviousImage = "registry.example/app:bad", TargetImage = "registry.example/app:v2" }
+                    }
+                };
+                return Task.FromResult(new PlanningReply { Status = PlanningStatus.Current, Plan = plan });
+            }
+            return Task.FromResult(request.PlanId == PlanId
                 ? new PlanningReply { Status = PlanningStatus.Current, Plan = Plan }
                 : new PlanningReply { Status = PlanningStatus.PlanNotFound });
+        }
         public override Task<PlanningReply> CheckPlan(PlanRequest request, ServerCallContext context) =>
             Task.FromResult(new PlanningReply { Status = PlanningStatus.PlanStale, Plan = Plan });
         public override Task<PlanningReply> ClosePlan(PlanRequest request, ServerCallContext context)
@@ -171,12 +239,22 @@ public sealed partial class CliLoopbackTests
                 instance: local
                 environmentId: pilot
             """);
+        var acquisitions = Path.Combine(Path.GetTempPath(), "haby-acquisitions-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
+            await File.WriteAllTextAsync(acquisitions, $$$$"""
+                {"resources":[{"resource":"db","mode":"importUseAndRetain","importRequestId":"{{{{PlanningRegistry.ChangeId}}}}"},
+                {"resource":"shared","mode":"reference","input":{"format":"sample.reference/v1","input":{"name":"shared"}},
+                 "sharingRequest":{"format":"sample.sharing/v1","input":{"name":"shared"}}}]}
+                """);
             var binary = AotBinary();
             var cases = new (string[] Args, string Command, string Outcome, int Exit)[]
             {
                 (["changeset", "create", "application", "3", "--expected-absence"], "changeset create", "created", 0),
+                (["changeset", "create", "application", "3", "--expected-generation", "1"], "changeset create", "created", 0),
+                (["changeset", "create", "application", "3", "--expected-absence", "--acquisitions", acquisitions], "changeset create", "created", 0),
+                (["changeset", "correct", PlanningRegistry.ChangeId, "3", "--deployment", PlanningRegistry.ChangeId,
+                    "--expected-incomplete-generation", "2", "--request-id", PlanningRegistry.PlanId], "changeset correct", "created", 0),
                 (["changeset", "get", PlanningRegistry.ChangeId], "changeset get", "found", 0),
                 (["changeset", "commit", PlanningRegistry.ChangeId, "--plan", PlanningRegistry.PlanId], "changeset commit", "committed", 0),
                 (["changeset", "commit", "get", PlanningRegistry.ChangeId], "changeset commit get", "found", 0),
@@ -185,6 +263,7 @@ public sealed partial class CliLoopbackTests
                 (["plan", "create", "refused"], "plan create", "configurationRefused", 1),
                 (["plan", "create", "unavailable"], "plan create", "planInputUnavailable", 1),
                 (["plan", "get", PlanningRegistry.PlanId], "plan get", "current", 0),
+                (["plan", "get", PlanningRegistry.CorrectivePlanId], "plan get", "current", 0),
                 (["plan", "check", PlanningRegistry.PlanId], "plan check", "planStale", 1),
                 (["plan", "close", PlanningRegistry.PlanId], "plan close", "closed", 0),
                 (["plan", "get", "unknown"], "plan get", "planNotFound", 1)
@@ -223,6 +302,13 @@ public sealed partial class CliLoopbackTests
                             Assert.Contains("postgresql.database/v1alpha1", text);
                             if (format == "text") Assert.Contains("Intended action: Create; Resource: database", text);
                         }
+                        if (args.Contains(PlanningRegistry.CorrectivePlanId))
+                        {
+                            Assert.Contains("neverConfirmedInitialCreate", text);
+                            Assert.Contains("registry.example/app:bad", text);
+                            Assert.Contains("registry.example/app:v2", text);
+                        }
+                        if (command == "changeset correct") Assert.Contains(format == "json" ? "expectedIncompleteDesiredGeneration" : "expected incomplete generation 2", text);
                         if (format != "json") return;
                         using var document = JsonDocument.Parse(text);
                         Assert.Equal(1, document.RootElement.GetProperty("formatVersion"u8).GetInt32());
@@ -246,7 +332,7 @@ public sealed partial class CliLoopbackTests
                     }
                 }
         }
-        finally { File.Delete(config); await host.StopAsync(); }
+        finally { File.Delete(acquisitions); File.Delete(config); await host.StopAsync(); }
     }
 
     [Fact]

@@ -14,6 +14,7 @@ internal sealed record CliGenerationProgress(string DeploymentId, long Generatio
     public int ReintroducedResources { get; init; }
     public CliResourceCheckpoint? ResourcesReady { get; init; }
     public long? SupersededByGeneration { get; init; }
+    public bool RequiresSeparateWorkloadAdvance { get; init; }
 }
 internal sealed record CliGenerationExecutionData(CliGenerationProgress? Progress, string? StoppedOperationId, string? StopOutcome,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ExecutionId);
@@ -65,7 +66,8 @@ internal static class GenerationPresentation
                 reply.HasStopOutcome || reply.HasStoppedOperationId)
                 throw new InvalidDataException("Incomplete generation success snapshot.");
             if (reply.Status == GenerationExecutionStatus.ResourcesReady
-                ? !p.RequiresSeparateWorkloadAdvance || p.HasAppliedGeneration
+                ? !p.RequiresSeparateWorkloadAdvance || p.Generation <= 0 || p.DesiredGeneration != p.Generation ||
+                    p.HasAppliedGeneration && (p.AppliedGeneration <= 0 || p.AppliedGeneration >= p.Generation)
                 : !p.HasAppliedGeneration || p.AppliedGeneration < p.Generation)
                 throw new InvalidDataException("Generation stage disagrees with its Applied state.");
             return CliApplication.Success;
@@ -96,6 +98,7 @@ internal static class GenerationPresentation
             [.. n.BlockingDependencies], n.HasLastAttemptOutcome ? OperationPresentation.AttemptOutcome(n.LastAttemptOutcome) : null))],
         p.HasStoppedOperationId ? p.StoppedOperationId : null)
         {
+            RequiresSeparateWorkloadAdvance = p.RequiresSeparateWorkloadAdvance,
             ReusedResources = p.ReusedResources,
             RetainedResources = p.RetainedResources,
             ReintroducedResources = p.ReintroducedResources,
@@ -132,6 +135,7 @@ internal sealed partial class CliTextPresenter
         if (p.ReusedResources > 0) _output.WriteLine($"Reused Resources: {p.ReusedResources}; external operations: {p.Total}");
         if (p.RetainedResources > 0) _output.WriteLine($"Retained Resources: {p.RetainedResources}; no external deletion or drift check");
         if (p.ReintroducedResources > 0) _output.WriteLine($"Reintroduced Resources: {p.ReintroducedResources}; original evidence reused");
+        if (p.RequiresSeparateWorkloadAdvance) _output.WriteLine("Workload advance requires a separate authorized Submit for this exact generation.");
         if (p.ResourcesReady is { } ready)
             _output.WriteLine($"ResourcesReady: {ready.CheckpointId}; confirmed UTC: {ready.ConfirmedAtUtc}; active Resources: {ready.ActiveResources}; retained: {ready.RetainedResources}; original results: {ready.OriginalResults}. No Workload readiness is asserted.");
         foreach (var n in p.Nodes)

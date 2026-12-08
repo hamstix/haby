@@ -139,9 +139,10 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
     internal sealed class Authority(InternalWorkloadConfiguration owner, DurableChangeSetCommit accepted, ResourceReuseValidationResult? verification = null)
     {
         internal async Task<(ResourcesReadyCheckpoint Proof, ProviderInput.Workload[] Recipients)> RequireAsync(
-            ManifestCatalogDbContext db, DeploymentGenerationRow source, ConfigurationDocumentTarget target, CancellationToken token)
+            ManifestCatalogDbContext db, DeploymentGenerationRow source, ConfigurationDocumentTarget target, CancellationToken token,
+            bool useFrozenReadShape = false)
         {
-            var exact = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
+            var exact = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token, joinFrozen: useFrozenReadShape);
             await InternalGenerationAuthority.RequireCurrentStageAsync(db, exact, token);
             if (db.Database.CurrentTransaction is not null && !await PostgreSqlReuseVerificationScopes.BeforeAsync(db, exact.DeploymentId, exact.Generation,
                 null, PostgreSqlReuseVerificationScopes.Transition.Aggregate, token, verification: verification, workloadAdvance: true)) throw new InvalidDataException("Imported Resource reuse verification changed.");
@@ -151,7 +152,7 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
             var selected = await owner.SelectAsync(db, exact, token);
             var recipients = selected.Where(x => x.Key.Component == target.Component && x.Value.Contains(target.Document)).Select(x => x.Key).ToArray();
             if (recipients.Length == 0) throw new InvalidDataException("Document is not selected by this Component's Workloads.");
-            var proof = await DurableAggregateCompletion.ReadAsync(db, exact, token, true)
+            var proof = await DurableAggregateCompletion.ReadAsync(db, exact, token, true, useFrozenReceiptLocator: useFrozenReadShape)
                 ?? throw new InvalidDataException("Resource-stage proof unavailable.");
             var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, exact.DeploymentId, exact.Generation,
                 owner.Outputs, owner.Codecs, token, owner.Admission, internalResourceStage: true);
@@ -163,7 +164,7 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
         internal async Task AssociateAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
             ConfigurationDocumentRevision revision, CancellationToken token)
         {
-            var (proof, recipients) = await RequireAsync(db, source, revision.Metadata.Target, token);
+            var (proof, recipients) = await RequireAsync(db, source, revision.Metadata.Target, token, useFrozenReadShape: true);
             var target = revision.Metadata.Target;
             if (revision.Metadata.Plan.ToString() != source.PlanId.ToString() ||
                 revision.Metadata.Revision.ApplicationRecordId.ToString() != source.ApplicationRecordId.ToString() ||

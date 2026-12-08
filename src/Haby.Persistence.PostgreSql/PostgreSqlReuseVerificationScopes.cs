@@ -138,7 +138,8 @@ public sealed class PostgreSqlReuseVerificationScopes
             if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != row.Fingerprint ||
                 operation is not null && graph.Nodes.All(x => x.Id != operation) &&
                     !(internalResourceStage && await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation && x.OperationId == operation.Value, token))) return null;
-            var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, deployment, generation, contracts, codecs, token, admission, internalResourceStage: internalResourceStage, completedRead: internalResourceStage);
+            var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, deployment, generation, contracts, codecs, token, admission,
+                internalResourceStage: internalResourceStage, completedRead: internalResourceStage, captureContinuity: validateMaterial);
             var initialAcquisition = internalResourceStage && InternalResourceStage.IsInitialObservedAcquisition(inputs, graph);
             if (metadata is null || !await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token)) return null;
             if (initialAcquisition)
@@ -146,8 +147,14 @@ public sealed class PostgreSqlReuseVerificationScopes
                 if (await DurableAggregateCompletion.ReadAsync(db, row, token, internalResourceStage: true) is null)
                     return null;
             }
-            else if (!await ResourceContinuity.ValidateAsync(db, deployment, graph, token) ||
-                !await ResourceContinuity.ValidateOutputsAsync(db, deployment, graph, contracts, codecs, admission, internalResourceStage ? InternalResourceStage.Project(inputs) : inputs, token, validateMaterial: validateMaterial)) return null;
+            else
+            {
+                token.ThrowIfCancellationRequested();
+                if (metadata.Continuity?.Matches(db, row) != true &&
+                    !await ResourceContinuity.ValidateAsync(db, deployment, graph, token)) return null;
+                if (!await ResourceContinuity.ValidateOutputsAsync(db, deployment, graph, contracts, codecs, admission,
+                    internalResourceStage ? InternalResourceStage.Project(inputs) : inputs, token, validateMaterial: validateMaterial)) return null;
+            }
             var fields = new List<string> { deployment.ToString(), generation.ToString(CultureInfo.InvariantCulture), row.Fingerprint,
                 row.GraphJson, owner.DesiredGeneration.ToString(CultureInfo.InvariantCulture), owner.AppliedGeneration?.ToString(CultureInfo.InvariantCulture) ?? "-" };
             var originals = new List<Original>();

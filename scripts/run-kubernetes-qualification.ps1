@@ -19,6 +19,7 @@ $ErrorActionPreference='Stop'
 $previousMigrationFunctionalSeconds=400
 $previousMigrationCooperativeSeconds=$previousMigrationFunctionalSeconds+50
 $previousMigrationHarnessSeconds=$previousMigrationCooperativeSeconds+5
+$stagedHarnessSeconds=250
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
 if($ConfiguredUpdateDiagnostic -and (!$ConfiguredDeployment -or $AdoptionMigration)){throw 'Focused UPDATE requires the configured contour alone.'}
@@ -59,19 +60,102 @@ function RuntimeCall([string[]]$Arguments,[int]$Seconds=$CommandTimeoutSeconds) 
     }
     return $result.Output
 }
+function Read-SubmitTimingFields([string]$line) {
+    $timingPattern='^(Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7} (NotEntered|Entered|Prepare|Accept|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
+    if($line.Length -gt 256 -or $line -cnotmatch $timingPattern){return}
+    $timingFields=$line -csplit ' '
+    $validTiming=@($timingFields[1..10 + 14..20] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
+        [int]$timingFields[11] -le 65535 -and [int]$timingFields[19] -le [int]$timingFields[17] -and
+        [int]$timingFields[20] -le [int]$timingFields[18] -and
+        [int]$timingFields[24] -le 511 -and [int]$timingFields[25] -le 511 -and
+        [int]$timingFields[26] -le 127 -and [int]$timingFields[27] -le 127 -and
+        ([int]$timingFields[25] -band (-bnot [int]$timingFields[24])) -eq 0 -and
+        ([int]$timingFields[27] -band (-bnot [int]$timingFields[26])) -eq 0 -and
+        [int]$timingFields[28] -le 360000 -and [int]$timingFields[29] -le [int]$timingFields[28] -and
+        (($timingFields[23] -ceq 'Cancelled') -eq ($timingFields[30] -cne 'None'))
+    if($validTiming){return $timingFields}
+}
+
 function Assert-StagedEvidence($staged) {
     if($staged.Output -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($staged.Output) -gt 1048576){
         throw 'Staged configured acquisition evidence unavailable or oversized.'
     }
     $expectedStaged=@('PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied',
+        'Q320 staged ordinary CLI image update applied and delivery verified',
         'PASS staged owned catalog cleanup')
     $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
+    if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
+    $profile='Q320 staged profile 60000 195 245 250'
+    $profiles=@($stagedLines | Where-Object { $_ -clike 'Q320 staged profile*' })
+    if($profiles.Count -gt 1 -or ($profiles.Count -eq 1 -and $profiles[0] -cne $profile) -or
+        ($staged.ExitCode -eq 0 -and $profiles.Count -ne 1)){
+        throw 'Staged configured acquisition profile differs.'
+    }
+    if($profiles.Count -eq 1){$record.Add($profiles[0])}
+    $windows=@($stagedLines | Where-Object { $_ -clike 'Q320 staged submit-window*' })
+    $windowPhases=@()
+    foreach($window in $windows){
+        if($window -cnotmatch '^Q320 staged submit-window (InitialSubmit|OrdinarySubmit) (Returned|Failed) ([0-9]{1,6}) ([0-9]{1,6})$' -or
+            [int]$Matches[3] -gt 250000 -or [int]$Matches[4] -gt 195000 -or $Matches[1] -cin $windowPhases -or
+            ($staged.ExitCode -eq 0 -and $Matches[2] -cne 'Returned')){
+            throw 'Invalid staged Submit window evidence.'
+        }
+        $windowPhases+=@($Matches[1])
+    }
+    if(($windows.Count -gt 0 -and $profiles.Count -ne 1) -or
+        ($staged.ExitCode -eq 0 -and ($windowPhases -join ' ') -cne 'InitialSubmit OrdinarySubmit')){
+        throw 'Staged configured acquisition Submit windows are incomplete.'
+    }
+    foreach($window in $windows){$record.Add($window)}
+    $failures=@($stagedLines | Where-Object { $_ -clike 'Q320 staged failure*' })
+    if($failures.Count -gt 0){
+        $phase='Setup|InitialChangeSet|InitialResources|InitialSubmit|InitialWait|InitialDelivery|OrdinaryImport|OrdinaryChangeSet|OrdinaryPlan|OrdinaryCheck|OrdinaryCommit|OrdinaryExecute|OrdinarySubmit|OrdinaryWait|OrdinaryDelivery|Terminal'
+        $failurePattern='^Q320 staged failure (?:('+$phase+') (?:CliRefused|Assertion|ReplyShape|Rpc|Canceled|Other|SubmitCanceled|SubmitUnavailable|SubmitStopped|SubmitUnsupported)|OrdinaryWait (?:WaitStderr|WaitEnvelope|WaitBareDeadline|WaitTypedRefusal))$'
+        if($failures.Count -ne 1 -or $failures[0] -cnotmatch $failurePattern -or
+            $staged.ExitCode -eq 0 -or $expectedStaged[0] -cin $stagedLines){
+            throw 'Invalid staged failure evidence.'
+        }
+        $record.Add($failures[0])
+    }
+    $stagePrefix='Q320 staged submit-stage '
+    $timingPrefix='Q320 staged submit-timing '
+    $stages=@($stagedLines | Where-Object { $_ -clike 'Q320 staged submit-stage*' })
+    $timings=@($stagedLines | Where-Object { $_ -clike 'Q320 staged submit-timing*' })
+    if($stages.Count -gt 0 -or $timings.Count -gt 0){
+        $stage=$null
+        $submitPhase=$null
+        if($failures.Count -eq 1 -and $stages.Count -eq 1 -and
+            $failures[0] -cmatch '^Q320 staged failure (InitialSubmit|OrdinarySubmit) (CliRefused|SubmitCanceled|SubmitUnavailable|SubmitStopped|SubmitUnsupported)$' -and
+            $stages[0] -cmatch '^Q320 staged submit-stage (Inspection|Recovery|Documents|Identity|Publication|Deployment|Unavailable)$'){
+            $submitPhase=($failures[0] -csplit ' ')[3]
+            $stage=$stages[0].Substring($stagePrefix.Length)
+            $record.Add($stages[0])
+        }
+        $fields=if($timings.Count -eq 1 -and $timings[0].StartsWith($timingPrefix,[StringComparison]::Ordinal)){
+            @(Read-SubmitTimingFields $timings[0].Substring($timingPrefix.Length))
+        }
+        $category=if($fields.Count -eq 31){
+            switch -CaseSensitive ($fields[23]){
+                'Cancelled' {'SubmitCanceled'}
+                'Unavailable' {'SubmitUnavailable'}
+                'Stopped' {'SubmitStopped'}
+                'UnsupportedShape' {'SubmitUnsupported'}
+            }
+        }
+        if($stage -and $category -and $fields[22] -ceq $stage -and
+            $failures[0] -ceq "Q320 staged failure $submitPhase $category"){
+            $record.Add($timings[0])
+        }elseif($timings.Count -gt 0 -or !$stage){
+            $record.Add('Q320 staged submit-timing invalid')
+        }else{
+            $record.Add('Q320 staged submit-timing unavailable')
+        }
+    }
     foreach($line in $stagedLines){
         if($line -cin $expectedStaged -or $line -cmatch '^Q243 staged budget (Overall|Functional) (Start|Complete|Failed) [0-9]+ [0-9]+ [0-9]+ (None|Overall|Phase|User)$'){
             $record.Add($line)
         }
     }
-    if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
     $record.Add('Staged harness exit code: '+$staged.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture))
     if($staged.ExitCode -ne 0 -or @($expectedStaged | Where-Object { $expected = $_; @($stagedLines | Where-Object { $_ -ceq $expected }).Count -ne 1 }).Count){
         throw 'Staged configured acquisition failed.'
@@ -186,6 +270,29 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         }
     }
     if($Mode -ceq 'previous' -and $exit -cne 0){
+        $decisionPrefix='Q331 migration wait-decision '
+        $decisions=@($lines | Where-Object { $_.StartsWith($decisionPrefix, [StringComparison]::Ordinal) })
+        if($decisions.Count -gt 0){
+            $entry='Q331 migration wait successor entry'
+            $entryIndex=[Array]::IndexOf($lines,$entry)
+            $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
+            $result=@($record -cmatch '^Migration previous wait successor (return|no-reply) ')
+            $returned=@($lines -cmatch '^Q331 migration wait successor (return|no-reply) ')
+            $validDecision=$decisions.Count -eq 1 -and $decisions[0] -cmatch '^Q331 migration wait-decision (ReplyRejected|CadenceBudget|CheckpointBudget|CheckpointCanceled|CheckpointDeadline|CheckpointFailed|CheckpointMismatch|RepeatBudget|RepeatStarted) ([01])$'
+            if($validDecision){
+                $decision=$Matches[1]; $repeated=$Matches[2]
+                $validDecision=($successorSubmit -join ' ') -ceq 'submitted none none' -and
+                    $submitIndex -ge 0 -and $submitIndex -lt $entryIndex -and $result.Count -eq 1 -and
+                    $returned.Count -eq 1 -and $entryIndex -lt [Array]::IndexOf($lines,$returned[0]) -and
+                    [Array]::IndexOf($lines,$returned[0]) -lt [Array]::IndexOf($lines,$decisions[0]) -and
+                    ($decision -cne 'RepeatStarted' -or $repeated -ceq '1') -and
+                    ($result[0] -clike 'Migration previous wait successor return *' -or $decision -ceq 'RepeatStarted') -and
+                    !($lines -cmatch '^Q331 migration boundary (delivery-start|delivery-complete|terminal-checks-complete|composition-stopped)(?: |$)')
+            }
+            if($validDecision){$record.Add($decisions[0].Replace($decisionPrefix, 'Migration previous wait-decision ', [StringComparison]::Ordinal))}
+            else{$record.Add('Migration previous wait-decision: invalid')}
+        }
+
         $waitTimingPrefix='Q331 migration wait-timing '
         $waitTimings=@($lines | Where-Object { $_.StartsWith($waitTimingPrefix, [StringComparison]::Ordinal) })
         if($waitTimings.Count -gt 0){
@@ -221,20 +328,10 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $timingPrefix='Q331 migration publication-timing '
         $timings=@($lines | Where-Object { $_.StartsWith($timingPrefix, [StringComparison]::Ordinal) })
         if($timings.Count -gt 0){
-            $timingPattern='^Q331 migration publication-timing (Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7} (NotEntered|Entered|Prepare|Accept|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
-            $validTiming=$timings.Count -eq 1 -and $timings[0] -cmatch $timingPattern
+            $timingFields=if($timings.Count -eq 1){@(Read-SubmitTimingFields $timings[0].Substring($timingPrefix.Length))}
+            $validTiming=$timingFields.Count -eq 31
             $validFailure=$false
             if($validTiming){
-                $timingFields=$timings[0].Substring($timingPrefix.Length) -csplit ' '
-                $validTiming=@($timingFields[1..10 + 14..20] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
-                    [int]$timingFields[11] -le 65535 -and [int]$timingFields[19] -le [int]$timingFields[17] -and
-                    [int]$timingFields[20] -le [int]$timingFields[18] -and
-                    [int]$timingFields[24] -le 511 -and [int]$timingFields[25] -le 511 -and
-                    [int]$timingFields[26] -le 127 -and [int]$timingFields[27] -le 127 -and
-                    ([int]$timingFields[25] -band (-bnot [int]$timingFields[24])) -eq 0 -and
-                    ([int]$timingFields[27] -band (-bnot [int]$timingFields[26])) -eq 0 -and
-                    [int]$timingFields[28] -le 360000 -and [int]$timingFields[29] -le [int]$timingFields[28] -and
-                    (($timingFields[23] -ceq 'Cancelled') -eq ($timingFields[30] -cne 'None'))
                 $wireOutcome=switch -CaseSensitive ($timingFields[23]){
                     'UnsupportedShape' {'unsupportedShape'}
                     'NotFound' {'notFound'}
@@ -360,7 +457,7 @@ try {
     $record.Add('Stage: copy-complete'); $stage='harness'; $record.Add('Stage: harness-start')
     [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($StagedAcquisition){@('--staged-acquisition')}elseif($ConfiguredHistory){@('--configured-history')}elseif($ConfiguredUpdateDiagnostic){@('--configured-update-diagnostic')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
     $record.Add('Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output')
-    $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($ConfiguredDeployment){240}else{180}
+    $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($StagedAcquisition){$stagedHarnessSeconds}elseif($ConfiguredDeployment){240}else{180}
     if($AdoptionMigration -or $StagedAcquisition){
         $reason=if($StagedAcquisition){'staged-composition-build'}else{'migration-composition-build'}
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
@@ -416,7 +513,7 @@ try {
         $record.Add('Stage: staged-acquisition-start')
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
         if($sample.ExitCode -ne 0){$reason='staged-composition-build';throw 'Staged composition sample build failed.'}
-        $staged=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private,'--staged-acquisition') 240
+        $staged=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private,'--staged-acquisition') $stagedHarnessSeconds
         Assert-StagedEvidence $staged
         $record.Add('Stage: staged-acquisition-completed')
     }

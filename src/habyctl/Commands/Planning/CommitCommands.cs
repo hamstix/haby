@@ -45,7 +45,7 @@ internal static class CommitCommands
         generation.Subcommands.Add(execute);
         var submitId = new Argument<string>("deployment-id");
         var submitNumber = new Argument<long>("generation");
-        var submit = new Command("submit", "Submit an exact accepted initial Workload generation without waiting for readiness or advancing AppliedGeneration.") { submitId, submitNumber };
+        var submit = new Command("submit", "Submit one exact admitted Workload generation. Readiness, retirement and Applied remain separate.") { submitId, submitNumber };
         submit.SetAction((parse, token) => context.SubmitGenerationAsync(new GenerationRequest
         { DeploymentId = parse.GetRequiredValue(submitId), Generation = parse.GetRequiredValue(submitNumber) }, token));
         generation.Subcommands.Add(submit);

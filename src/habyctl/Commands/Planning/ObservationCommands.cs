@@ -19,7 +19,7 @@ internal static class ObservationCommands
         var request = Request();
         var calls = new Option<int?>("--maximum-calls"); var rounds = new Option<int?>("--maximum-rounds");
         var read = new Option<int?>("--read-timeout-ms"); var poll = new Option<int?>("--poll-ms"); var budget = new Option<int?>("--request-ms");
-        var command = new Command("wait", "Observe readiness of an exact submitted generation; no submission, retirement or Applied completion.")
+        var command = new Command("wait", "Observe an exact submitted generation through readiness, retirement and Applied completion.")
             { id, generation, request, calls, rounds, read, poll, budget };
         command.SetAction((parse, token) =>
         {
