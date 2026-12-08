@@ -269,6 +269,29 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         }
     }
     if($Mode -ceq 'previous' -and $exit -cne 0){
+        $decisionPrefix='Q331 migration wait-decision '
+        $decisions=@($lines | Where-Object { $_.StartsWith($decisionPrefix, [StringComparison]::Ordinal) })
+        if($decisions.Count -gt 0){
+            $entry='Q331 migration wait successor entry'
+            $entryIndex=[Array]::IndexOf($lines,$entry)
+            $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
+            $result=@($record -cmatch '^Migration previous wait successor (return|no-reply) ')
+            $returned=@($lines -cmatch '^Q331 migration wait successor (return|no-reply) ')
+            $validDecision=$decisions.Count -eq 1 -and $decisions[0] -cmatch '^Q331 migration wait-decision (ReplyRejected|CadenceBudget|CheckpointBudget|CheckpointCanceled|CheckpointDeadline|CheckpointFailed|CheckpointMismatch|RepeatBudget|RepeatStarted) ([01])$'
+            if($validDecision){
+                $decision=$Matches[1]; $repeated=$Matches[2]
+                $validDecision=($successorSubmit -join ' ') -ceq 'submitted none none' -and
+                    $submitIndex -ge 0 -and $submitIndex -lt $entryIndex -and $result.Count -eq 1 -and
+                    $returned.Count -eq 1 -and $entryIndex -lt [Array]::IndexOf($lines,$returned[0]) -and
+                    [Array]::IndexOf($lines,$returned[0]) -lt [Array]::IndexOf($lines,$decisions[0]) -and
+                    ($decision -cne 'RepeatStarted' -or $repeated -ceq '1') -and
+                    ($result[0] -clike 'Migration previous wait successor return *' -or $decision -ceq 'RepeatStarted') -and
+                    !($lines -cmatch '^Q331 migration boundary (delivery-start|delivery-complete|terminal-checks-complete|composition-stopped)(?: |$)')
+            }
+            if($validDecision){$record.Add($decisions[0].Replace($decisionPrefix, 'Migration previous wait-decision ', [StringComparison]::Ordinal))}
+            else{$record.Add('Migration previous wait-decision: invalid')}
+        }
+
         $waitTimingPrefix='Q331 migration wait-timing '
         $waitTimings=@($lines | Where-Object { $_.StartsWith($waitTimingPrefix, [StringComparison]::Ordinal) })
         if($waitTimings.Count -gt 0){

@@ -1,12 +1,25 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
+using Grpc.Core;
 using Haby.Operator.Contracts;
 using Haby.PostgreSql.IntegrationTests;
 
 internal static class PreviousSourceSuccessorWaitControls
 {
+    [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "ObservationReply")]
+    private static extern GenerationReadinessReply MapHostReply(Haby.Operator.Host.ManifestOperatorService? receiver,
+        Haby.Application.GenerationReadinessResult result);
+
     internal static async Task Run()
     {
-        await Check("deadline then Applied", "deadline", expectedCalls: 2);
+        await Check("actual Host Deadline DTO then Applied", "deadline", expectedCalls: 2,
+            expectedDecision: SuccessorWaitDecision.RepeatStarted);
+        await Check("noncanonical Deadline shape refuses", "deadline", changeReply: x => x.AppliedGeneration = 1,
+            expectedDecision: SuccessorWaitDecision.ReplyRejected);
+        await Check("checkpoint RPC deadline", "deadline", probeFailure: StatusCode.DeadlineExceeded, rejected: true,
+            expectedDecision: SuccessorWaitDecision.CheckpointDeadline);
+        await Check("checkpoint RPC unavailable", "deadline", probeFailure: StatusCode.Unavailable, rejected: true,
+            expectedDecision: SuccessorWaitDecision.CheckpointFailed);
         await Check("pending then old recipients then Applied", "pending", expectedCalls: 3);
         await Check("terminal refusal", "refused");
         await Check("unavailable", "unavailable");
@@ -17,18 +30,19 @@ internal static class PreviousSourceSuccessorWaitControls
         await Check("replayed Wait", "pending", changeReply: x => x.Replayed = true, rejected: true);
         await Check("mismatched Wait echo", "pending", changeReply: x => x.RequestId = "foreign", rejected: true);
         await Check("foreign desired generation", "deadline", changeSaved: x => x.Progress.DesiredGeneration++, rejected: true);
-        await Check("missing checkpoint", "deadline", changeSaved: x => x.WorkloadSubmission.ClearSubmittedId(), rejected: true);
+        await Check("missing checkpoint", "deadline", changeSaved: x => x.WorkloadSubmission.ClearSubmittedId(), rejected: true,
+            expectedDecision: SuccessorWaitDecision.CheckpointMismatch);
         await Check("different operation", "deadline", changeSaved: x => x.WorkloadSubmission.Members[0].OperationId = "foreign", rejected: true);
         await Check("hosted remainder narrows the repeat", "deadline", expectedCalls: 2,
             remainingBeforeProbe: 81556, remainingAtProbe: 77321.9, expectedRepeatMilliseconds: 37321);
         await Check("exact repeat floor is admitted", "deadline", expectedCalls: 2,
             remainingAtProbe: 75000, expectedRepeatMilliseconds: 35000);
-        await Check("below repeat floor after inspecting", "deadline", remainingAtProbe: 74999.9);
-        await Check("insufficient before the cadence", "deadline", remainingBeforeProbe: 76000);
-        await Check("canceled while inspecting", "deadline", cancelAtProbe: true, rejected: true);
+        await Check("below repeat floor after inspecting", "deadline", remainingAtProbe: 74999.9, expectedDecision: SuccessorWaitDecision.RepeatBudget);
+        await Check("insufficient before the cadence", "deadline", remainingBeforeProbe: 76000, expectedDecision: SuccessorWaitDecision.CadenceBudget);
+        await Check("canceled while inspecting", "deadline", cancelAtProbe: true, rejected: true, expectedDecision: SuccessorWaitDecision.CheckpointCanceled);
         await Check("changed observation attempt retains submission", "pending", expectedCalls: 2, changeAttempt: true);
-        await Check("probe cannot spend Wait reserve", "deadline", stallProbe: true);
-        Console.WriteLine("PASS configured PreviousSource successor Wait: 20 continuity, reserve and terminal controls");
+        await Check("probe cannot spend Wait reserve", "deadline", stallProbe: true, expectedDecision: SuccessorWaitDecision.CheckpointBudget);
+        Console.WriteLine("PASS configured PreviousSource successor Wait: 23 continuity, reserve and terminal controls");
         await Check("staged pending continues on exact submitted checkpoint", "pending", expectedCalls: 2, staged: true);
         await Check("staged bare deadline does not repeat", "deadline", staged: true);
         await Check("staged foreign operation refuses before repeat", "pending",
@@ -53,7 +67,8 @@ internal static class PreviousSourceSuccessorWaitControls
         static async Task Check(string name, string first, int expectedCalls = 1,
             Action<GenerationReadinessReply>? changeReply = null, Action<CommitReply>? changeSaved = null,
             double remainingBeforeProbe = 100000, double remainingAtProbe = 100000, int expectedRepeatMilliseconds = 42000,
-            bool cancelAtProbe = false, bool changeAttempt = false, bool rejected = false, bool stallProbe = false, bool staged = false)
+            bool cancelAtProbe = false, bool changeAttempt = false, bool rejected = false, bool stallProbe = false, bool staged = false,
+            SuccessorWaitDecision? expectedDecision = null, StatusCode? probeFailure = null)
         {
             var generation = new GenerationRequest { DeploymentId = "test-deployment", Generation = 2 };
             var submitted = new WorkloadSubmissionProgress
@@ -99,6 +114,7 @@ internal static class PreviousSourceSuccessorWaitControls
             var requests = new HashSet<string>();
             var inspected = 0;
             var remaining = stallProbe ? 77000 : remainingBeforeProbe;
+            SuccessorWaitDecision? decision = null;
             var observed = PostgreSqlPairImportTests.WaitForSubmittedSuccessorAsync(generation, submitted,
                 (TimeProvider.System, () => TimeSpan.FromMilliseconds(remaining)), (request, token) =>
                 {
@@ -109,7 +125,9 @@ internal static class PreviousSourceSuccessorWaitControls
                     var result = new GenerationReadinessReply { RequestId = request.RequestId, CompletionReason = "not-ready" };
                     if (requests.Count == 1 && first != "pending")
                     {
-                        result.Outcome = first;
+                        result = first == "deadline" ? MapHostReply(null,
+                            new(Haby.Application.GenerationReadinessOutcome.Deadline, request.RequestId)) : result;
+                        if (first != "deadline") result.Outcome = first;
                     }
                     else
                     {
@@ -146,6 +164,8 @@ internal static class PreviousSourceSuccessorWaitControls
                     if (stallProbe)
                         await Task.Delay(Timeout.InfiniteTimeSpan, token);
                     remaining = remainingAtProbe;
+                    if (probeFailure is { } status)
+                        throw new RpcException(new Status(status, "protected-checkpoint-sentinel"));
                     if (cancelAtProbe)
                     {
                         cancel.Cancel();
@@ -153,22 +173,24 @@ internal static class PreviousSourceSuccessorWaitControls
                     }
                     changeSaved?.Invoke(saved);
                     return saved;
-                }, cancel.Token, stagedOrdinary: staged);
+                }, cancel.Token, stagedOrdinary: staged, noteDecision: staged ? null : value => decision = value);
             try
             {
                 var reply = await observed.WaitAsync(TimeSpan.FromSeconds(8));
                 if (rejected || reply.CurrentApplied != (expectedCalls > 1))
                     throw new Exception("Unexpected successor Wait result: " + name);
             }
-            catch (Exception error) when (error is InvalidOperationException or OperationCanceledException)
+            catch (Exception error) when (error is InvalidOperationException or OperationCanceledException or RpcException)
             {
                 if (!rejected) throw;
             }
             var expectedReads = expectedCalls - 1;
-            if (expectedCalls == 1 && (changeSaved is not null || remainingAtProbe != 100000 || cancelAtProbe || stallProbe))
+            if (expectedCalls == 1 && (changeSaved is not null || remainingAtProbe != 100000 || cancelAtProbe || stallProbe || probeFailure is not null))
                 expectedReads++;
             if (requests.Count != expectedCalls || inspected != expectedReads)
                 throw new InvalidOperationException("Unexpected successor Wait call/read count: " + name);
+            if (expectedDecision is not null && decision != expectedDecision)
+                throw new InvalidOperationException("Unexpected closed successor Wait decision: " + name);
         }
     }
 }

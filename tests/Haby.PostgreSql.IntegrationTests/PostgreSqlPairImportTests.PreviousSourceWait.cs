@@ -3,6 +3,12 @@ using Haby.Operator.Contracts;
 
 namespace Haby.PostgreSql.IntegrationTests;
 
+internal enum SuccessorWaitDecision
+{
+    ReplyRejected, CadenceBudget, CheckpointBudget, CheckpointCanceled, CheckpointDeadline, CheckpointFailed,
+    CheckpointMismatch, RepeatBudget, RepeatStarted
+}
+
 public sealed partial class PostgreSqlPairImportTests
 {
     // Keep a useful request window in the range of measured local Waits, without extending any deadline.
@@ -18,6 +24,7 @@ public sealed partial class PostgreSqlPairImportTests
         Console.WriteLine("Q331 migration wait successor entry");
         var calls = 0;
         GenerationReadinessReply? lastReply = null;
+        SuccessorWaitDecision? decision = null;
         try
         {
             return await WaitForSubmittedSuccessorAsync(generation, submitted, timing,
@@ -28,7 +35,8 @@ public sealed partial class PostgreSqlPairImportTests
                     lastReply = await CallMigrationWaitAsync(() => ++calls == 1 ? diagnoseFirst(Call) : Call(), step);
                     return lastReply;
                 },
-                ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token);
+                ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token,
+                noteDecision: value => decision = value);
         }
         finally
         {
@@ -36,6 +44,8 @@ public sealed partial class PostgreSqlPairImportTests
                 Console.WriteLine($"Q331 migration wait {step} {MigrationWaitEvidence(lastReply, submitted.SubmittedId)}");
             if (calls == 1 && readFirstTiming() is { } firstTiming)
                 Console.WriteLine("Q331 migration wait-timing " + firstTiming);
+            if (decision is { } recorded)
+                Console.WriteLine($"Q331 migration wait-decision {recorded} {(calls > 1 ? 1 : 0)}");
         }
     }
 
@@ -43,7 +53,8 @@ public sealed partial class PostgreSqlPairImportTests
         GenerationRequest generation, WorkloadSubmissionProgress submitted,
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
         Func<GenerationWaitRequest, CancellationToken, Task<GenerationReadinessReply>> wait,
-        Func<CancellationToken, Task<CommitReply>> inspect, CancellationToken token, bool stagedOrdinary = false)
+        Func<CancellationToken, Task<CommitReply>> inspect, CancellationToken token, bool stagedOrdinary = false,
+        Action<SuccessorWaitDecision>? noteDecision = null)
     {
         if (!IsExactSuccessorSubmission(submitted, generation))
             throw new InvalidOperationException("Successor Wait lacks exact submitted proof.");
@@ -62,9 +73,14 @@ public sealed partial class PostgreSqlPairImportTests
             {
                 duringRepeat = timing.Remaining() - TimeSpan.FromMilliseconds(AfterSuccessorWaitReserveMilliseconds);
                 var available = duringRepeat.Ticks / TimeSpan.TicksPerMillisecond;
-                if (available < minimumRepeat) return previous;
+                if (available < minimumRepeat)
+                {
+                    noteDecision?.Invoke(SuccessorWaitDecision.RepeatBudget);
+                    return previous;
+                }
                 requestMilliseconds = (int)Math.Min(requestMilliseconds, available);
                 token.ThrowIfCancellationRequested();
+                noteDecision?.Invoke(SuccessorWaitDecision.RepeatStarted);
             }
             using var repeatCap = stagedOrdinary && previous is not null ? new CancellationTokenSource(duringRepeat, timing.Clock) : null;
             using var repeat = repeatCap is null ? null : CancellationTokenSource.CreateLinkedTokenSource(token, repeatCap.Token);
@@ -92,13 +108,20 @@ public sealed partial class PostgreSqlPairImportTests
 
             if (stagedOrdinary && reply.Outcome != "observed" ||
                 !CanContinueSuccessorWait(reply, boundMember, submitted, generation))
+            {
+                noteDecision?.Invoke(SuccessorWaitDecision.ReplyRejected);
                 return reply;
+            }
 
             // Both the cadence and checkpoint read must leave time for a useful repeat and the delivery reserve.
             var probeBudget = timing.Remaining() - TimeSpan.FromMilliseconds(
                 minimumRepeat + AfterSuccessorWaitReserveMilliseconds);
             var cadence = TimeSpan.FromSeconds(1);
-            if (probeBudget <= cadence) return reply;
+            if (probeBudget <= cadence)
+            {
+                noteDecision?.Invoke(SuccessorWaitDecision.CadenceBudget);
+                return reply;
+            }
             using var reserve = new CancellationTokenSource(probeBudget, timing.Clock);
             using var probe = CancellationTokenSource.CreateLinkedTokenSource(token, reserve.Token);
 
@@ -111,19 +134,38 @@ public sealed partial class PostgreSqlPairImportTests
             }
             catch (OperationCanceledException) when (reserve.IsCancellationRequested && !token.IsCancellationRequested)
             {
+                noteDecision?.Invoke(SuccessorWaitDecision.CheckpointBudget);
                 return reply;
             }
             catch (RpcException error) when (error.StatusCode == StatusCode.Cancelled &&
                 reserve.IsCancellationRequested && !token.IsCancellationRequested)
             {
+                noteDecision?.Invoke(SuccessorWaitDecision.CheckpointBudget);
                 return reply;
+            }
+            catch (Exception error) when (noteDecision is not null)
+            {
+                noteDecision(error switch
+                {
+                    OperationCanceledException or RpcException { StatusCode: StatusCode.Cancelled } => SuccessorWaitDecision.CheckpointCanceled,
+                    RpcException { StatusCode: StatusCode.DeadlineExceeded } => SuccessorWaitDecision.CheckpointDeadline,
+                    _ => SuccessorWaitDecision.CheckpointFailed
+                });
+                throw;
             }
 
             token.ThrowIfCancellationRequested();
-            if (reserve.IsCancellationRequested) return reply;
+            if (reserve.IsCancellationRequested)
+            {
+                noteDecision?.Invoke(SuccessorWaitDecision.CheckpointBudget);
+                return reply;
+            }
             if (!(stagedOrdinary ? MatchesStagedWaitCheckpoint(saved, generation, submitted)
                 : MatchesSuccessorWaitCheckpoint(saved, generation, submitted)))
+            {
+                noteDecision?.Invoke(SuccessorWaitDecision.CheckpointMismatch);
                 throw new InvalidOperationException("Successor Wait checkpoint is no longer current.");
+            }
             previous = reply;
         }
     }
