@@ -286,7 +286,7 @@ public sealed class OperatorImportRequestPersistenceTests(CatalogServerFixture f
                 var row = new ProtectedApplicationCredentialRow
                 {
                     Id = Guid.CreateVersion7(), Request = binding.RequestId, Environment = Guid.Parse(binding.Environment.ToString()),
-                    Application = Guid.Parse(binding.Revision.ApplicationRecordId.ToString()), Resource = binding.CredentialResource.Value,
+                    Application = Guid.Parse(binding.Revision.ApplicationRecordId.ToString()), Resource = binding.CredentialOwner.ResourceLocalId.Value,
                     Secret = Guid.CreateVersion7(), Version = Guid.CreateVersion7(), Material = password.CopyBytes()
                 };
                 try
@@ -326,7 +326,7 @@ public sealed class OperatorImportRequestPersistenceTests(CatalogServerFixture f
                 Assert.Equal(binding.RequestId, savedStage.Request);
                 Assert.Equal(Guid.Parse(binding.Environment.ToString()), savedStage.Environment);
                 Assert.Equal(Guid.Parse(binding.Revision.ApplicationRecordId.ToString()), savedStage.Application);
-                Assert.Equal(binding.CredentialResource.Value, savedStage.Resource);
+                Assert.Equal(binding.CredentialOwner.ResourceLocalId.Value, savedStage.Resource);
                 Assert.Equal(staged.Id, savedStage.Id);
                 Assert.Equal(staged.Reference.SecretId.ToString(), savedStage.Secret.ToString());
                 Assert.Equal(staged.Reference.SecretVersionId.ToString(), savedStage.Version.ToString());

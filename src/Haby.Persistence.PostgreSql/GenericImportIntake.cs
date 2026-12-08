@@ -7,14 +7,21 @@ namespace Haby.Persistence.PostgreSql;
 /// <summary>Exact protected request resolution. Callers own the import gate and transaction.</summary>
 internal static class GenericImportIntake
 {
-    internal static bool Matches(DurableChangeSetRow change, OperatorImportRequestRow row, ProtectedCredentialReference credential)
+    internal static bool Matches(DurableChangeSetRow change, OperatorImportRequestRow row, ProtectedCredentialReference? credential)
     {
         if (change.ImportIntentJson is not null || change.AcquisitionIntentJson is null) return false;
         var acquired = ResourceAcquisitionIntentCodec.Decode(change.AcquisitionIntentJson).Resources.Where(x => x.ImportRequestId == row.Id).ToArray();
-        var bound = PostgreSqlDurableDeploymentPlanner.StoredImportBinding(row).Attach(credential).Resources;
+        var binding = PostgreSqlDurableDeploymentPlanner.StoredImportBinding(row);
+        binding.Validate();
+        if (binding.Credentialless != (credential is null)) return false;
+        var bound = (credential is null ? binding.Input : binding.Attach(credential)).Resources;
         return acquired.Length == bound.Count && bound.All(x => acquired.Any(a => a.Resource == x.Resource &&
             a.Mode == ResourceAcquisitionMode.ImportUseAndRetain && a.Input == x.Input && a.Credential == x.Credential && a.SharingRequest is null));
     }
+
+    internal static async Task<bool> WithoutCredentialAsync(ManifestCatalogDbContext db, OperatorImportRequestRow row, CancellationToken token) =>
+        row is { Credentialless: true, CredentialResource: null, StagedCredential: null, PreviousRequest: null } &&
+        !await db.ProtectedApplicationCredentials.AsNoTracking().AnyAsync(x => x.Request == row.Id, token);
 
     internal static async Task<ResourceAcquisitionIntent?> ResolveAsync(ManifestCatalogDbContext db, EnvironmentRecordId environment,
         ManifestRevisionRef revision, ResourceAcquisitionIntent requested, CancellationToken token)
@@ -27,7 +34,14 @@ internal static class GenericImportIntake
             if (row is null || row.Environment != Guid.Parse(environment.ToString()) || row.Application != Guid.Parse(revision.ApplicationRecordId.ToString()) ||
                 row.Revision != revision.RevisionNumber.Value || await db.ImportSupersessions.AsNoTracking().AnyAsync(x => x.PreviousRequest == request, token)) return null;
             var binding = PostgreSqlDurableDeploymentPlanner.StoredImportBinding(row);
+            binding.Validate();
             if (!binding.Input.Resources.Select(x => x.Resource).ToHashSet().SetEquals(group.Select(x => x.Resource))) return null;
+            if (binding.Credentialless)
+            {
+                if (!await WithoutCredentialAsync(db, row, token)) return null;
+                ReplaceGroup(binding.Input);
+                continue;
+            }
             var staged = await db.ProtectedApplicationCredentials.AsNoTracking().SingleOrDefaultAsync(x => x.Request == request, token);
             if (staged is null || staged.Environment != row.Environment || staged.Application != row.Application || staged.Resource != row.CredentialResource || staged.ConfirmedReceipt is not null) return null;
             if (binding.Correction is not null)
@@ -36,9 +50,14 @@ internal static class GenericImportIntake
             }
             else if (!await db.ProtectedCredentialOwners.AsNoTracking().AnyAsync(x => x.Environment == row.Environment && x.Application == row.Application &&
                 x.Resource == row.CredentialResource && x.Stage == staged.Id && x.Request == row.Id, token)) return null;
-            result.RemoveAll(x => x.ImportRequestId == request);
-            result.AddRange(binding.Attach(PostgreSqlProtectedApplicationCredentialIntake.Reference(staged)).Resources.Select(x =>
-                new ResourceAcquisitionRequest(x.Resource, ResourceAcquisitionMode.ImportUseAndRetain, x.Input, x.Credential) { ImportRequestId = request, ManagementCapability = group.Single(member => member.Resource == x.Resource).ManagementCapability }));
+            ReplaceGroup(binding.Attach(PostgreSqlProtectedApplicationCredentialIntake.Reference(staged)));
+
+            void ReplaceGroup(ResourceImportIntent input)
+            {
+                result.RemoveAll(x => x.ImportRequestId == request);
+                result.AddRange(input.Resources.Select(x => new ResourceAcquisitionRequest(x.Resource, ResourceAcquisitionMode.ImportUseAndRetain, x.Input, x.Credential)
+                { ImportRequestId = request, ManagementCapability = group.Single(member => member.Resource == x.Resource).ManagementCapability }));
+            }
         }
         return new(result, requested.WorkloadAdoption);
     }
@@ -53,8 +72,14 @@ internal static class GenericImportIntake
         {
             var row = await db.OperatorImportRequestRecords.AsNoTracking().SingleOrDefaultAsync(x => x.Id == group.Key, token);
             if (row is null || row.ChangeSet is null || row.Environment != change.EnvironmentRecordId || row.Application != change.ApplicationRecordId ||
-                row.StagedCredential is not { } stageId ||
                 await db.ImportSupersessions.AsNoTracking().AnyAsync(x => x.PreviousRequest == row.Id, token)) return false;
+            if (row.Credentialless)
+            {
+                if (!await WithoutCredentialAsync(db, row, token) || !Matches(change, row, null) ||
+                    row.ChangeSet == change.Id && row.Revision != change.RevisionNumber) return false;
+                continue;
+            }
+            if (row.StagedCredential is not { } stageId) return false;
             var staged = await PostgreSqlDurableDeploymentPlanner.ReadRequestCredentialAsync(db, stageId, token);
             if (!PostgreSqlDurableDeploymentPlanner.MatchesRequestCredential(staged, row)) return false;
             var reference = new ProtectedCredentialReference(staged!.Id, new(SecretId.Parse(staged.Secret.ToString()), SecretVersionId.Parse(staged.Version.ToString())));
@@ -77,7 +102,8 @@ internal static class GenericImportIntake
             var target = binding.Correction!;
             if (target.Deployment is not null || target.Generation is not null || successor.StagedCredential is not { } newStage) return false;
             var previous = await db.OperatorImportRequestRecords.AsNoTracking().SingleAsync(x => x.Id == target.PreviousRequestId, token);
-            if (previous.Environment != successor.Environment || previous.Application != successor.Application || previous.CredentialResource != successor.CredentialResource ||
+            if (successor.CredentialResource is not { } resource || previous.Environment != successor.Environment ||
+                previous.Application != successor.Application || previous.CredentialResource != resource ||
                 previous.ChangeSet is { } oldChange && await db.ChangeSetCommits.AsNoTracking().AnyAsync(x => x.ChangeSetId == oldChange, token) ||
                 await db.ImportSupersessions.AsNoTracking().AnyAsync(x => x.PreviousRequest == previous.Id, token)) return false;
             var oldStage = await db.ProtectedApplicationCredentials.AsNoTracking().SingleOrDefaultAsync(x => x.Request == previous.Id, token);
@@ -87,7 +113,7 @@ internal static class GenericImportIntake
             if (oldStage is null)
             {
                 if (await db.ProtectedCredentialOwners.AsNoTracking().AnyAsync(x => x.Environment == successor.Environment && x.Application == successor.Application && x.Resource == successor.CredentialResource, token)) return false;
-                db.ProtectedCredentialOwners.Add(new() { Environment = successor.Environment, Application = successor.Application, Resource = successor.CredentialResource, Stage = newStage, Request = successor.Id });
+                db.ProtectedCredentialOwners.Add(new() { Environment = successor.Environment, Application = successor.Application, Resource = resource, Stage = newStage, Request = successor.Id });
             }
             else if (await db.ProtectedCredentialOwners.Where(x => x.Environment == successor.Environment && x.Application == successor.Application &&
                 x.Resource == successor.CredentialResource && x.Stage == oldStage.Id && x.Request == previous.Id).ExecuteUpdateAsync(s => s.SetProperty(x => x.Stage, newStage).SetProperty(x => x.Request, successor.Id), token) != 1) return false;
@@ -117,8 +143,16 @@ internal static class GenericImportIntake
         {
             var row = await db.OperatorImportRequestRecords.SingleAsync(x => x.Id == request, token);
             if (row.ChangeSet is not null) continue;
-            var stage = await db.ProtectedApplicationCredentials.AsNoTracking().SingleAsync(x => x.Request == request, token);
-            row.ChangeSet = Guid.Parse(change.Id.ToString()); row.StagedCredential = stage.Id;
+            if (row.Credentialless)
+            {
+                if (!await WithoutCredentialAsync(db, row, token)) return false;
+            }
+            else
+            {
+                var stage = await db.ProtectedApplicationCredentials.AsNoTracking().SingleAsync(x => x.Request == request, token);
+                row.StagedCredential = stage.Id;
+            }
+            row.ChangeSet = Guid.Parse(change.Id.ToString());
             row.CompletedAt = change.CreatedAt; row.CompletedBy = change.ActorId;
         }
         return true;

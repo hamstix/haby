@@ -13,13 +13,16 @@ public sealed class CreatePreparedOperatorImport(PrepareResourceImport preparati
     OperatorImportRequests requests)
 {
     public async ValueTask<OperatorImportRequestResult> ExecuteAsync(ResourceImportPreparationRequest request,
-        OperatorImportCorrectionTarget? correction, SecretMaterial material, string actor, CancellationToken token, bool stageOnly = false)
+        OperatorImportCorrectionTarget? correction, SecretMaterial? material, string actor, CancellationToken token, bool stageOnly = false)
     {
         token.ThrowIfCancellationRequested();
         if (!PrepareResourceImport.Valid(request)) return new(OperatorImportRequestStatus.InvalidInput);
         try { correction?.Validate(request.RequestId); }
         catch (ArgumentException) { return new(OperatorImportRequestStatus.InvalidInput); }
-        if (stageOnly && request.CredentialSlot is null || !preparation.SupportsSlot(request.Input.Format, request.CredentialSlot) || !preparation.Supports(request.Input.Format)) return new(OperatorImportRequestStatus.ImportNotSupported);
+        if (request.Credentialless != (material is null)) return new(OperatorImportRequestStatus.InvalidInput);
+        if (request.Credentialless ? !stageOnly || correction is not null :
+            stageOnly && request.CredentialSlot is null) return new(OperatorImportRequestStatus.ImportNotSupported);
+        if (!preparation.Supports(request)) return new(OperatorImportRequestStatus.ImportNotSupported);
         var saved = await bindings.FindBindingAsync(request.RequestId, token);
         OperatorImportRequestBinding binding;
         if (saved.Status == OperatorImportRequestStatus.NotFound)

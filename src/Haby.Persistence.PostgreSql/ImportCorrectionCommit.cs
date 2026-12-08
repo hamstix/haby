@@ -12,7 +12,7 @@ internal static class ImportCorrectionCommit
         if (db.Database.CurrentTransaction is null || binding.Correction is not { } target) return false;
         var environment = Guid.Parse(binding.Environment.ToString());
         var application = Guid.Parse(binding.Revision.ApplicationRecordId.ToString());
-        var resource = binding.CredentialResource.Value;
+        var resource = binding.CredentialOwner.ResourceLocalId.Value;
         var successor = await db.OperatorImportRequestRecords.AsNoTracking().SingleOrDefaultAsync(x => x.Id == binding.RequestId, token);
         var previous = await db.OperatorImportRequestRecords.AsNoTracking().SingleOrDefaultAsync(x => x.Id == target.PreviousRequestId, token);
         if (successor is null || previous is null || !PostgreSqlDurableDeploymentPlanner.SameImportRequest(successor, binding) ||

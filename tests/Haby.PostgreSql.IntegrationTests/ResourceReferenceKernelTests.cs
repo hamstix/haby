@@ -25,7 +25,8 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
     private static readonly ManifestLocalId Imported = ManifestLocalId.Create("imported");
     private static readonly ManifestLocalId Referenced = ManifestLocalId.Create("referenced");
     private static DurableActionExecutionKey Key(ResourceAcquisitionMode mode) => new(new(Type, Provider) { Mode = mode }, OperationContractId.Create("test.verify/v1"));
-    public sealed record CapabilityInput(string Identity, string? SharingClass = null);
+    public sealed record CapabilityInput(string Identity, string? SharingClass = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PhysicalFingerprint = null);
     private sealed class Boundary
     {
         public int Observations;
@@ -34,9 +35,12 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         public bool ReuseDrift;
         public bool SecondMemberDependsOnImport;
         public CancellationTokenSource? CancelBeforeAcceptance;
+        public Func<DurableOperation, CancellationToken, Task<bool>>? CredentiallessObservation;
+        public DurableActionExecutionKey? CredentiallessAction;
     }
     private sealed record Prepared(DurablePlan Plan, DurableChangeSetCommit Commit, EnvironmentRecordId Environment, ProviderInstanceId Provider);
-    private static DurableActionPayload Payload(string identity, string? sharingClass = null) => new("test.capability-input/v1", JsonSerializer.Serialize(new CapabilityInput(identity, sharingClass), CapabilityJsonContext.Default.CapabilityInput));
+    private static DurableActionPayload Payload(string identity, string? sharingClass = null, string? physicalFingerprint = null) =>
+        new("test.capability-input/v1", JsonSerializer.Serialize(new CapabilityInput(identity, sharingClass, physicalFingerprint), CapabilityJsonContext.Default.CapabilityInput));
     private static CapabilityInput? Decode(DurableActionPayload input)
     {
         if (input.Format != "test.capability-input/v1") return null;
@@ -494,7 +498,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         public bool CanAdd(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
             DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => mode == ResourceAcquisitionMode.Reference &&
             new ResourceDelta(accepted, target).Entries.Any(x => x.Resource == resource && x.Kind == ResourceDeltaKind.Added);
-        public DurableActionExecutionKey Key => ResourceReferenceKernelTests.Key(mode);
+        public DurableActionExecutionKey Key => boundary.CredentiallessAction ?? ResourceReferenceKernelTests.Key(mode);
         public bool RequiresExternalOutput => true;
         public ExternalOperationOutputIdentity OutputIdentity => Output;
         public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => Decode(inputs.Acquisitions.Resource(resourceId).Input!) is not null;
@@ -534,9 +538,16 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
                 }
                 confirmations.Add(new(key, attempt, new(Output.Contract, Output.Key, current.Node.Input.Json)));
             }
-            var pinned = await configurations.FindRevisionAsync<SampleConfiguration>(operation.Environment, operation.ProviderInstance, operation.ConfigurationRevision, token);
-            Assert.Equal("sample.impl/v1", pinned!.Configuration.ImplementationId);
-            Assert.Equal("verified-test-service", pinned.Configuration.Target);
+            if (boundary.CredentiallessObservation is { } observe)
+            {
+                if (!await observe(operation, token)) return new(DurableExecutionOutcome.InputUnavailable, operation);
+            }
+            else
+            {
+                var pinned = await configurations.FindRevisionAsync<SampleConfiguration>(operation.Environment, operation.ProviderInstance, operation.ConfigurationRevision, token);
+                Assert.Equal("sample.impl/v1", pinned!.Configuration.ImplementationId);
+                Assert.Equal("verified-test-service", pinned.Configuration.Target);
+            }
             Interlocked.Increment(ref boundary.Observations);
             boundary.CancelBeforeAcceptance?.Cancel();
             token.ThrowIfCancellationRequested();
@@ -570,7 +581,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         public bool ValidateObservationEvidence(AcceptedOperation accepted, DurableActionPayload payload) => evidence.ValidateObservationEvidence(accepted, payload);
         public bool ValidateReferenceIdentities(AcceptedOperation accepted, IReadOnlyList<ProviderResourceReservation> identities) => evidence.ValidateReferenceIdentities(accepted, identities);
     }
-    private sealed class Evidence(ResourceAcquisitionMode mode, string sharingContract = "test.reference-sharing/v1", bool sharingAvailable = true) : IResourceReferenceSharingContract
+    private sealed class Evidence(ResourceAcquisitionMode mode, string sharingContract = "test.reference-sharing/v1", bool sharingAvailable = true, DurableActionExecutionKey? action = null) : IResourceReferenceSharingContract
     {
         public string SharingContract => sharingContract;
         public DurableActionPayload? AuthorizeSharing(DurableOperationNode operation, DurableActionPayload request)
@@ -594,7 +605,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
                 own.Identity.Namespace == "test.service" && peer.Identity.Namespace == "test.service" &&
                 own.Identity.Value == left.Identity && peer.Identity.Value == right.Identity;
         }
-        public DurableActionExecutionKey Producer => Key(mode);
+        public DurableActionExecutionKey Producer => action ?? Key(mode);
         public ExternalOperationOutputIdentity Identity => Output;
         public bool Validate(DurableOperationNode node, ExternalOperationOutput output) => node.Action == Producer && output.Contract == Output.Contract && output.Key == Output.Key && output.Payload == node.Input.Json && Decode(node.Input) is not null;
         public bool ValidateObservationEvidence(AcceptedOperation accepted, DurableActionPayload evidence) => accepted.Node.Action == Producer && evidence == Observation(accepted);

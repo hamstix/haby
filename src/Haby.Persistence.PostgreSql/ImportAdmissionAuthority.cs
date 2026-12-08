@@ -50,6 +50,23 @@ internal static class ImportAdmissionAuthority
         return true;
     }
 
+    internal static bool HasCredentiallessRequest(IEnumerable<ResourceAcquisitionRequest> imported) =>
+        imported.Where(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain && x.ImportRequestId is not null)
+            .GroupBy(x => x.ImportRequestId).Any(group => group.All(x => x.Credential is null));
+
+    // Callers hold the exact import gate and require the current desired generation.
+    internal static async Task<bool> HasCurrentCredentiallessAuthorityAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, DurablePlanningInputs inputs, CancellationToken token)
+    {
+        if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == source.DeploymentId &&
+            x.DesiredGeneration == source.Generation, token)) return false;
+        var change = await db.DurableChangeSets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == source.ChangeSetId, token);
+        return change is { ImportIntentJson: null, AcquisitionIntentJson: { } json } &&
+            change.EnvironmentRecordId == source.EnvironmentRecordId && change.ApplicationRecordId == source.ApplicationRecordId &&
+            change.RevisionNumber == source.RevisionNumber && ResourceAcquisitionIntentCodec.Decode(json).Equals(inputs.Acquisitions) &&
+            await GenericImportIntake.ValidateAsync(db, change, token);
+    }
+
     internal static async Task<bool> BeforeExecutionAsync(ManifestCatalogDbContext db, Guid deployment, long generation, OperationId operation, CancellationToken token)
     {
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
@@ -89,6 +106,11 @@ internal static class ImportAdmissionAuthority
         if (intent is null)
         {
             var imported = inputs.Acquisitions.Resources.Where(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain).ToArray();
+            if (!source.InternalEffects && HasCredentiallessRequest(imported))
+            {
+                await ImportMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
+                if (!await HasCurrentCredentiallessAuthorityAsync(db, source, inputs, token)) return false;
+            }
             return imported.Length == 0 || await OwnsInputsAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId,
                 new(imported.Select(x => new ResourceImportRequest(x.Resource, x.Input!, x.Credential))), token);
         }

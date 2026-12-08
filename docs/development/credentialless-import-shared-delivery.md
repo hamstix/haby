@@ -37,6 +37,27 @@ request state transition; inspect null/absent versus typed-variant handling, dur
 exact replay, group completeness, authority, correction and output provenance.
 No path may reinterpret credentialless as permission to bypass external checks.
 
+### Public RPC usage
+
+Call `StageResourceImport` with `credentialless: true`, a new `request_id`, the target
+`environment_record_id` and manifest `reference`, and the registered adapter's exact
+`input_format` and nonsecret `input_json`. Omit `credential_material`, `credential_slot`
+and `correction`. The stage returns a durable request. A format without the explicit
+adapter capability refuses this variant.
+
+Create the complete ChangeSet explicitly. For each member of this import group use
+`IMPORT_USE_AND_RETAIN` and the staged `import_request_id`; leave the member's prepared
+payload absent. Use the same Plan, Check, Commit and Execute operations as for the
+credential-bearing flow. Lookup with `GetResourceImportRequest` returns the explicit
+credentialless flag and no credential Resource ID. To replay staged preparation, keep
+the same request ID, exact scope and nonsecret typed input. A credentialless request
+does not participate in credential replacement or correction.
+
+The catalog migration adds a mode discriminator and constrains completion to link a
+credential stage only for credential-bearing requests. Existing requests preserve
+their credential-bearing state. Downgrade refuses once any credentialless request has
+been persisted, preserving request and linkage evidence.
+
 ## B. Shared ApplicationDelivery for Import/Provision outputs (#335)
 
 Goal: one database Resource produces a connection string from confirmed database

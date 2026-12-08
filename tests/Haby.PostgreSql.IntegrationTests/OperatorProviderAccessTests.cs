@@ -90,7 +90,7 @@ public sealed class OperatorProviderAccessTests(PostgreSqlFixture fixture) : ICl
         public Func<Task>? BeforeResolve;
         public Func<SharedCredentialScope, SharedCredentialScope>? ChangeScope;
     }
-    private sealed class SharedSampleCodec : ProviderConfigurationCodec<CredentialSampleConfiguration>
+    internal sealed class SharedSampleCodec : ProviderConfigurationCodec<CredentialSampleConfiguration>
     {
         private readonly CredentialSampleCodec _inner = new();
         public override string ProviderKindId => _inner.ProviderKindId;
@@ -103,7 +103,7 @@ public sealed class OperatorProviderAccessTests(PostgreSqlFixture fixture) : ICl
             return prepared with { SecretReferences = prepared.SecretReferences.Select(x => x with { SharedUse = SharedCredentialUse.SystemAccess }).ToArray() };
         }
     }
-    private sealed class SharedSampleAdapter(SharedSampleCodec codec) : IProviderDeclarationAdapter
+    internal sealed class SharedSampleAdapter(SharedSampleCodec codec) : IProviderDeclarationAdapter
     {
         private readonly CredentialSampleAdapter _inner = new(new CredentialSampleCodec());
         public ProviderAdapterKey Key => _inner.Key;

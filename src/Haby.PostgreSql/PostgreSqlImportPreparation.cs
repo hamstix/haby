@@ -32,7 +32,7 @@ public sealed class PostgreSqlImportPreparer(IProviderAliasResolver aliases, Pos
             binding.Input.Resources.Any(x => x.Credential is not null || Decode(x.Input) != frozen)) return false;
         var pair = frozen.Pair;
         return pair.DatabaseName == names.DatabaseName && pair.LoginName == names.LoginName && pair.Schema == names.Schema &&
-            binding.CredentialResource.Value == pair.LoginResource &&
+            binding.CredentialResource?.Value == pair.LoginResource &&
             binding.Input.Resources.Select(x => x.Resource.Value).ToHashSet(StringComparer.Ordinal)
                 .SetEquals([pair.DatabaseResource, pair.LoginResource]);
     }

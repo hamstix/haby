@@ -77,7 +77,7 @@ public sealed partial class ManifestOperatorService
                     }, Payload(x.Input))
                 {
                     SharingRequest = Payload(x.SharingRequest),
-                    ImportRequestId = x.ImportRequestId.Length == 0 ? null : Guid.TryParse(x.ImportRequestId, out var importId) && importId != Guid.Empty ? importId : throw new ArgumentException("Invalid protected import request."),
+                    ImportRequestId = x.ImportRequestId.Length == 0 ? null : Guid.TryParse(x.ImportRequestId, out var importId) && importId != Guid.Empty ? importId : throw new ArgumentException("Invalid durable import request."),
                     ManagementCapability = x.Management is null ? null : OperationContractId.Create(x.Management.Capability)
                 }), Adoption(request.Acquisitions.WorkloadAdoption));
                 _ = ResourceAcquisitionIntentCodec.Encode(acquisitions);

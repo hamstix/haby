@@ -42,7 +42,8 @@ public sealed class PostgreSqlProtectedApplicationCredentialIntake(IDbContextFac
                 !await db.Applications.AnyAsync(x => x.Id == application, cancellationToken))
                 return new(ProtectedCredentialStageStatus.InvalidInput);
             var binding = await db.OperatorImportRequestRecords.AsNoTracking().SingleOrDefaultAsync(x => x.Id == requestId, cancellationToken);
-            if (await db.ImportSupersessions.AsNoTracking().AnyAsync(x => x.PreviousRequest == requestId, cancellationToken) ||
+            if (binding?.Credentialless == true ||
+                await db.ImportSupersessions.AsNoTracking().AnyAsync(x => x.PreviousRequest == requestId, cancellationToken) ||
                 candidate is not null && (binding is null || !PostgreSqlDurableDeploymentPlanner.SameImportRequest(binding, candidate)))
                 return new(ProtectedCredentialStageStatus.Conflict);
             var previous = await ReadAsync(db, environment, requestId, owner, bytes, candidate, cancellationToken);

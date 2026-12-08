@@ -361,7 +361,7 @@ message ResourceAcquisitionMember {
   AcquisitionMode mode = 2;
   AcquisitionPayload input = 3;
   AcquisitionPayload sharing_request = 4;
-  // Opaque protected intake request; Import accepts no caller-selected prepared payload or SecretRef.
+  // Opaque durable import intake request; Import accepts no caller-selected prepared payload or SecretRef.
   string import_request_id = 5;
   ResourceManagementIntent management = 6;
 }
@@ -521,8 +521,10 @@ message CreateResourceImportChangeSetRequest {
   bytes input_json = 5;
   bytes credential_material = 6;
   ResourceImportCorrection correction = 7;
-  // Required by StageResourceImport; exact adapter-declared application credential slot.
+  // Required by StageResourceImport when credentialless is false.
   string credential_slot = 8;
+  // Explicit StageResourceImport mode. Credential slot, material and correction must be absent.
+  bool credentialless = 9;
 }
 message ResourceImportRequestKey { string request_id = 1; }
 enum ResourceImportRequestStatus {
@@ -554,6 +556,7 @@ message ResourceImportRequestSummary {
   optional string completed_by = 9;
   ResourceImportCorrection correction = 10;
   optional string superseded_by_request_id = 11;
+  bool credentialless = 12;
 }
 // Metadata only: no password, hash, private stage or SecretVersion reference.
 message ResourceImportRequestReply {
