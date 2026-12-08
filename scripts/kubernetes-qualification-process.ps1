@@ -20,7 +20,8 @@ function Wait-QualificationOutput([Threading.Tasks.Task[]]$Tasks,[Diagnostics.St
 function Invoke-QualificationProcess {
     param([string]$File, [string[]]$Arguments, [int]$TimeoutSeconds = 30, [switch]$TestExecution)
     $info = [Diagnostics.ProcessStartInfo]::new()
-    if ($TestExecution -and $env:GITHUB_ACTIONS -eq 'true') {
+    $controlled = $TestExecution -and $env:GITHUB_ACTIONS -eq 'true'
+    if ($controlled) {
         $Arguments = @((Join-Path $PSScriptRoot 'test-execution-control.mjs'), $File) + $Arguments
         $File = Resolve-QualificationExecutable 'node'
     }
@@ -47,6 +48,12 @@ function Invoke-QualificationProcess {
             throw (New-QualificationProcessFailure 'command-deadline' $clock.ElapsedMilliseconds)
         }
         Wait-QualificationOutput @($stdout,$stderr) $clock
-        return [pscustomobject]@{ ExitCode=$process.ExitCode; Output=$stdout.GetAwaiter().GetResult(); Error=$stderr.GetAwaiter().GetResult(); ElapsedMilliseconds=[Math]::Clamp($clock.ElapsedMilliseconds,0L,3600000L) }
+        $output = $stdout.GetAwaiter().GetResult()
+        if ($controlled -and $process.ExitCode -eq 125) {
+            $pattern = '(?m)^Test control exit 125: (?:monitor-unavailable (?:peer-read (?:transport-unavailable|read-deadline|http-unavailable|response-decode|own-run-identity|run-inventory-limit|job-inventory-limit|unclassified)|reconcile reconciliation-failure)|child-exit-125|child-null-exit|child-spawn-error|wrapper-failure)\r?$'
+            $first = [regex]::Match($output,$pattern)
+            if ($first.Success -and !$first.NextMatch().Success) { Write-Host $first.Value.TrimEnd("`r") }
+        }
+        return [pscustomobject]@{ ExitCode=$process.ExitCode; Output=$output; Error=$stderr.GetAwaiter().GetResult(); ElapsedMilliseconds=[Math]::Clamp($clock.ElapsedMilliseconds,0L,3600000L) }
     } finally { $process.Dispose() }
 }

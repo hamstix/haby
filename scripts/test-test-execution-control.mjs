@@ -154,15 +154,50 @@ test('monitor receipts distinguish snapshot and reconciliation failures without 
  async function check(monitorStage,monitorCategory,fetcher){
    await fixture(async options=>{
      let reads=0,stops=0;
+     const reports=[];
      const child=new EventEmitter();
      assert.equal(await execute({...options,clock:()=>0,start:()=>child,
        readPeers:()=>++reads===1?[]:snapshot(repository,privateValue,candidate,88,fetcher),
-       terminate:async()=>{stops++;return true;}}),125);
+       terminate:async()=>{stops++;return true;},reportTerminal:category=>reports.push(category)}),125);
      assert.equal(stops,1);
+     assert.deepEqual(reports,[`monitor-unavailable ${monitorStage} ${monitorCategory}`]);
      const raw=readFileSync(options.evidencePath,'utf8');
      assert(!raw.includes(privateValue));
      assert.deepEqual(JSON.parse(raw),{repository,candidate,outcome:'monitor-unavailable',primary:null,elapsedMs:0,
        cleanup:'unconfirmed',monitorStage,monitorCategory,terminationConfirmed:true});
    });
  }
+});
+
+test('terminal stdout distinguishes controller startup failure with unavailable evidence and a child exit 125',async()=>{
+ const {spawnSync}=await import('node:child_process');
+ const {mkdirSync}=await import('node:fs');
+ const {fileURLToPath,pathToFileURL}=await import('node:url');
+ const root=mkdtempSync(join(tmpdir(),'haby-terminal-output-'));
+ try {
+   const controller=fileURLToPath(new URL('./test-execution-control.mjs',import.meta.url));
+   const hook=join(root,'fetch.mjs'),privateValue='private fixture exception';
+   writeFileSync(hook,`globalThis.fetch=async()=>{throw new Error(${JSON.stringify(privateValue)});};`);
+   mkdirSync(join(root,'.artifacts','test-control','88-1-stdout-test','outcome.json'),{recursive:true});
+   const environment={...process.env,HABY_TEST_PEER_CONTROL:'required',HABY_TEST_PURPOSE:'merge',
+     HABY_TEST_CANDIDATE:candidate,GITHUB_REPOSITORY:repository,GITHUB_RUN_ID:'88',
+     GITHUB_RUN_ATTEMPT:'1',GITHUB_JOB:'stdout-test'};
+   const run=(file,args,env)=>spawnSync(process.execPath,[controller,file,...args],
+     {cwd:root,encoding:'utf8',timeout:20000,env});
+   const monitor=run(process.execPath,['-e','console.log("unexpected child");process.exit(125)'],
+     {...environment,GH_TOKEN:'synthetic',NODE_OPTIONS:'--import '+pathToFileURL(hook).href});
+   assert.equal(monitor.status,125);
+   assert.equal(monitor.stdout,'Test control exit 125: monitor-unavailable peer-read transport-unavailable\n');
+   assert(!monitor.stderr.includes(privateValue));
+   const childEnv={...environment,HABY_TEST_PEER_CONTROL:'',GH_TOKEN:'',NODE_OPTIONS:''};
+   const child=run(process.execPath,['-e','process.exit(125)'],childEnv);
+   assert.equal(child.status,125);
+   assert.equal(child.stdout,'Test control exit 125: child-exit-125\n');
+   const missing=run(join(root,'nonexistent-executable'),[],childEnv);
+   assert.equal(missing.status,125);
+   assert.equal(missing.stdout,'Test control exit 125: child-spawn-error\n');
+   const success=run(process.execPath,['-e','process.exit(0)'],childEnv);
+   assert.equal(success.status,0);
+   assert.equal(success.stdout,'');
+ } finally {rmSync(root,{recursive:true,force:true});}
 });
