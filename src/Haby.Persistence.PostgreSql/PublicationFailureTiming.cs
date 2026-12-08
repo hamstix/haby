@@ -77,6 +77,12 @@ internal sealed class PublicationFailureTiming(TimeProvider clock)
 
     internal void MarkIdentity(SubmissionIdentityBoundary boundary) => identity = boundary;
 
+    internal void BeginDeploymentSubject()
+    {
+        deploymentLast = SubmissionDeploymentBoundary.None;
+        deploymentActive = SubmissionDeploymentBoundary.RequireSelect;
+    }
+
     internal void EnterDeployment(SubmissionDeploymentBoundary boundary) => deploymentActive = boundary;
 
     // A canceled or failed await never advances the completed frontier.

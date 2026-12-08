@@ -189,7 +189,8 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                             token.ThrowIfCancellationRequested();
                             string request;
                             string action;
-                            timing?.EnterDeployment(SubmissionDeploymentBoundary.RequireSelect);
+                            var alreadyConfirmed = false;
+                            timing?.BeginDeploymentSubject();
                             await using (var db = await owner.Contexts.CreateDbContextAsync(token))
                             {
                                 var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
@@ -202,13 +203,13 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                                     if (state.State == "Succeeded")
                                     {
                                         await owner.Actions.RequireConfirmedSubmissionAsync(db, Key(existing.OperationId), token);
-                                        timing?.CompleteDeployment();
-                                        continue;
+                                        alreadyConfirmed = true;
                                     }
                                 }
-                                request = existing?.RequestId ?? "submit-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("v1|" + subject.Component.Value + "|" + subject.Id.Value)));
+                                request = alreadyConfirmed ? "" : existing?.RequestId ?? "submit-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("v1|" + subject.Component.Value + "|" + subject.Id.Value)));
                             }
                             timing?.CompleteDeployment();
+                            if (alreadyConfirmed) continue;
                             timing?.EnterDeployment(SubmissionDeploymentBoundary.Accept);
                             var key = await owner.Actions.AcceptCoreAsync(accepted, subject, action, request, actor, token);
                             timing?.CompleteDeployment();

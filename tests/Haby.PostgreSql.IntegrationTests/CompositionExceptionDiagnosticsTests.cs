@@ -15,6 +15,8 @@ public sealed partial class HostFailureDiagnosticsTests
     {
         const string valid = "OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly";
         var deployment = valid.Replace("Publication Cancelled", "Deployment Cancelled", StringComparison.Ordinal);
+        Assert.True(CompositionExceptionDiagnostics.IsPublicationTiming(deployment + " Frontier None RequireSelect"));
+        Assert.True(CompositionExceptionDiagnostics.IsPublicationTiming(deployment + " Frontier RequireSelect None"));
         Assert.True(CompositionExceptionDiagnostics.IsPublicationTiming(deployment + " Frontier PendingProbe LockedMarker"));
         Assert.True(CompositionExceptionDiagnostics.IsPublicationTiming(deployment + " Frontier LockedMarker Handler"));
         Assert.True(CompositionExceptionDiagnostics.IsPublicationTiming(deployment + " Frontier Handler Confirmation"));

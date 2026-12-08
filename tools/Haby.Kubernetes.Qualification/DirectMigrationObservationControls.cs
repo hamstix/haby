@@ -243,6 +243,15 @@ internal static class DirectMigrationObservationControls
                 throw new InvalidOperationException("Completed Deployment frontier differed from the returned boundary.");
             last = boundary;
         }
+        timing.BeginDeploymentSubject();
+        timing.CompleteDeployment();
+        if (!timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly)
+            .EndsWith(" Frontier RequireSelect None", StringComparison.Ordinal))
+            throw new InvalidOperationException("The terminal gap lost the last subject's completed RequireSelect.");
+        timing.BeginDeploymentSubject();
+        if (!timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly)
+            .EndsWith(" Frontier None RequireSelect", StringComparison.Ordinal))
+            throw new InvalidOperationException("The next subject inherited the previous subject's completed frontier.");
         if (timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Contains("Frontier", StringComparison.Ordinal))
             throw new InvalidOperationException("Non-Deployment outcome exposed the Deployment frontier.");
         Console.WriteLine("PASS configured bounded typed terminal timing and cancellation controls");
