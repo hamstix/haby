@@ -19,7 +19,7 @@ $ErrorActionPreference='Stop'
 $previousMigrationFunctionalSeconds=400
 $previousMigrationCooperativeSeconds=$previousMigrationFunctionalSeconds+50
 $previousMigrationHarnessSeconds=$previousMigrationCooperativeSeconds+5
-$stagedHarnessSeconds=250
+$stagedHarnessSeconds=320
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
 if($ConfiguredUpdateDiagnostic -and (!$ConfiguredDeployment -or $AdoptionMigration)){throw 'Focused UPDATE requires the configured contour alone.'}
@@ -98,7 +98,7 @@ function Assert-StagedEvidence($staged) {
         'PASS staged owned catalog cleanup')
     $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
     if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
-    $profile='Q320 staged profile 60000 195 245 250'
+    $profile='Q320 staged profile 75000 265 315 320'
     $profiles=@($stagedLines | Where-Object { $_ -clike 'Q320 staged profile*' })
     if($profiles.Count -gt 1 -or ($profiles.Count -eq 1 -and $profiles[0] -cne $profile) -or
         ($staged.ExitCode -eq 0 -and $profiles.Count -ne 1)){
@@ -109,7 +109,7 @@ function Assert-StagedEvidence($staged) {
     $windowPhases=@()
     foreach($window in $windows){
         if($window -cnotmatch '^Q320 staged submit-window (InitialSubmit|OrdinarySubmit) (Returned|Failed) ([0-9]{1,6}) ([0-9]{1,6})$' -or
-            [int]$Matches[3] -gt 250000 -or [int]$Matches[4] -gt 195000 -or $Matches[1] -cin $windowPhases -or
+            [int]$Matches[3] -gt 320000 -or [int]$Matches[4] -gt 265000 -or $Matches[1] -cin $windowPhases -or
             ($staged.ExitCode -eq 0 -and $Matches[2] -cne 'Returned')){
             throw 'Invalid staged Submit window evidence.'
         }

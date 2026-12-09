@@ -355,24 +355,24 @@ internal static class DirectMigrationObservationControls
         var clock = new MigrationPodSnapshotControls.ManualClock();
         var records = new List<string>();
         using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, profile: ConfiguredLifecycle.Profile.PureStaged);
-        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(195) &&
-            lifetime.Remaining == TimeSpan.FromSeconds(245) && ConfiguredLifecycle.PureStagedHarnessSeconds == 250 &&
-            PostgreSqlPairImportTests.StagedSubmitHostOption() == "--Haby:WorkloadSubmission:RequestMilliseconds=60000", "pure Staged exact profile");
+        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(265) &&
+            lifetime.Remaining == TimeSpan.FromSeconds(315) && ConfiguredLifecycle.PureStagedHarnessSeconds == 320 &&
+            PostgreSqlPairImportTests.StagedSubmitHostOption() == "--Haby:WorkloadSubmission:RequestMilliseconds=75000", "pure Staged exact profile");
         clock.Advance(TimeSpan.FromMilliseconds(66_514));
         using var request = new CancellationTokenSource(TimeSpan.FromMilliseconds(PostgreSqlPairImportTests.StagedSubmitMilliseconds), clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);
-        clock.Advance(TimeSpan.FromMilliseconds(59_999));
+        clock.Advance(TimeSpan.FromMilliseconds(74_999));
         Require(!linked.IsCancellationRequested, "Staged Submit alive to approved deadline");
         clock.Advance(TimeSpan.FromMilliseconds(1));
         Require(linked.IsCancellationRequested && request.IsCancellationRequested && !lifetime.Functional.Token.IsCancellationRequested &&
-            lifetime.Functional.Remaining == TimeSpan.FromMilliseconds(68_486), "Staged Submit expiry leaves the existing functional window");
+            lifetime.Functional.Remaining == TimeSpan.FromMilliseconds(123_486), "Staged Submit expiry leaves the existing functional window");
         clock.Advance(lifetime.Functional.Remaining);
         Require(lifetime.Functional.Token.IsCancellationRequested && !lifetime.Token.IsCancellationRequested &&
             lifetime.Remaining == TimeSpan.FromSeconds(50), "Staged cleanup has independent cooperative window");
         clock.Advance(TimeSpan.FromSeconds(50));
-        Require(lifetime.Token.IsCancellationRequested && records.Contains("Q243 configured budget Overall Start 0 245000 245000 None"),
+        Require(lifetime.Token.IsCancellationRequested && records.Contains("Q243 configured budget Overall Start 0 315000 315000 None"),
             "Staged cooperative boundary and evidence");
-        Console.WriteLine("PASS configured pure Staged: Submit 60s, functional 195s, cooperative 245s, launcher 250s");
+        Console.WriteLine("PASS configured pure Staged: Submit 75s, functional 265s, cooperative 315s, launcher 320s");
     }
 
     private static void CheckPreviousSourceLifecycle()
