@@ -51,6 +51,7 @@ internal static class DirectMigrationObservationControls
         CheckPublicationTiming();
         CheckSubmissionPrefixTiming();
         CheckSubmissionTerminalTiming();
+        await CheckCaptureBudgetTimingAsync();
     }
 
     private static readonly SubmissionTimingFailure CancelledPublication =
@@ -254,7 +255,99 @@ internal static class DirectMigrationObservationControls
             throw new InvalidOperationException("The next subject inherited the previous subject's completed frontier.");
         if (timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Contains("Frontier", StringComparison.Ordinal))
             throw new InvalidOperationException("Non-Deployment outcome exposed the Deployment frontier.");
+        timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
+        timing.CompleteDeployment();
+        timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
+        var lastConfirmation = SubmissionConfirmationBoundary.None;
+        foreach (var phase in new[] { SubmissionConfirmationBoundary.Setup, SubmissionConfirmationBoundary.Lock,
+                     SubmissionConfirmationBoundary.Load, SubmissionConfirmationBoundary.Write,
+                     SubmissionConfirmationBoundary.Capture, SubmissionConfirmationBoundary.Commit })
+        {
+            timing.EnterConfirmation(phase);
+            var active = timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly);
+            if (!active.EndsWith($" Frontier Handler Confirmation Confirm {lastConfirmation} {phase}", StringComparison.Ordinal))
+                throw new InvalidOperationException("Confirmation interruption lost the active boundary.");
+            timing.CompleteConfirmation();
+            var returned = timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly);
+            if (!returned.EndsWith($" Frontier Handler Confirmation Confirm {phase} None", StringComparison.Ordinal))
+                throw new InvalidOperationException("Confirmation return did not record the completed boundary.");
+            lastConfirmation = phase;
+        }
+        timing.CompleteDeployment();
+        if (timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly).Contains(" Confirm ", StringComparison.Ordinal))
+            throw new InvalidOperationException("A completed confirmation published an active confirmation suffix.");
+        timing.BeginDeploymentSubject();
+        timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
+        timing.CompleteDeployment();
+        timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
+        timing.EnterConfirmation(SubmissionConfirmationBoundary.Setup);
+        if (!timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly)
+            .EndsWith(" Frontier Handler Confirmation Confirm None Setup", StringComparison.Ordinal) ||
+            timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Contains(" Confirm ", StringComparison.Ordinal))
+            throw new InvalidOperationException("Confirmation diagnostics escaped the exact Deployment subject.");
         Console.WriteLine("PASS configured bounded typed terminal timing and cancellation controls");
+    }
+
+    private static async Task CheckCaptureBudgetTimingAsync()
+    {
+        var clock = new MigrationPodSnapshotControls.ManualClock();
+        var deployment = Haby.Domain.ApplicationDeploymentId.New();
+        var serialize = new Haby.Application.DurableOperationSerialization();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = serialize.RunDeploymentAsync(deployment, async () =>
+        {
+            await release.Task;
+            return true;
+        }, default);
+        var armedAt = clock.GetTimestamp();
+        var candidate = serialize.RunDeploymentAsync(deployment, () =>
+        {
+            var timing = new PublicationFailureTiming(clock, armedAt);
+            var failure = new SubmissionTimingFailure(SubmissionFailureStage.Deployment, SubmissionFailureOutcome.Cancelled);
+            timing.BeginDeploymentSubject();
+            timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
+            timing.CompleteDeployment();
+            timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
+            timing.EnterConfirmation(SubmissionConfirmationBoundary.Write);
+            timing.CompleteConfirmation();
+            clock.Advance(TimeSpan.FromSeconds(29));
+            timing.EnterConfirmation(SubmissionConfirmationBoundary.Capture);
+            var incomplete = timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly);
+            if (!incomplete.EndsWith(" Confirm Write Capture", StringComparison.Ordinal))
+                throw new InvalidOperationException("Capture emitted timing before the typed failure.");
+            clock.Advance(TimeSpan.FromSeconds(4));
+            timing.MarkCaptureFailureObserved();
+            timing.Enter(PublicationTimingStage.Closure);
+            clock.Advance(TimeSpan.FromSeconds(9));
+            timing.Pause();
+            var fields = timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly).Split(' ');
+            if (fields.Length != 39 || fields[10] != "9000" || fields[28] != "42000" ||
+                fields[37] != "46000" || fields[38] != "4000")
+                throw new InvalidOperationException("Capture timing mixed serialized admission, unwind, or closure.");
+            timing.CompleteConfirmation();
+            timing.EnterConfirmation(SubmissionConfirmationBoundary.Commit);
+            if (!timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly)
+                .EndsWith(" Confirm Capture Commit", StringComparison.Ordinal))
+                throw new InvalidOperationException("Capture timing escaped its active phase.");
+            timing.BeginDeploymentSubject();
+            timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
+            timing.CompleteDeployment();
+            timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
+            timing.EnterConfirmation(SubmissionConfirmationBoundary.Write);
+            timing.CompleteConfirmation();
+            timing.EnterConfirmation(SubmissionConfirmationBoundary.Capture);
+            if (!timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly)
+                .EndsWith(" Confirm Write Capture", StringComparison.Ordinal))
+                throw new InvalidOperationException("A new subject inherited a previous typed failure sample.");
+            return ValueTask.FromResult(true);
+        }, default);
+        if (candidate.IsCompleted)
+            throw new InvalidOperationException("Capture timing control did not wait for serialized admission.");
+        clock.Advance(TimeSpan.FromSeconds(17));
+        release.SetResult();
+        await held;
+        await candidate;
+        Console.WriteLine("PASS configured Capture timing includes serialized admission and excludes failure closure");
     }
 
     private static void CheckPureStagedLifecycle()
@@ -262,24 +355,24 @@ internal static class DirectMigrationObservationControls
         var clock = new MigrationPodSnapshotControls.ManualClock();
         var records = new List<string>();
         using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, profile: ConfiguredLifecycle.Profile.PureStaged);
-        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(195) &&
-            lifetime.Remaining == TimeSpan.FromSeconds(245) && ConfiguredLifecycle.PureStagedHarnessSeconds == 250 &&
-            PostgreSqlPairImportTests.StagedSubmitHostOption() == "--Haby:WorkloadSubmission:RequestMilliseconds=60000", "pure Staged exact profile");
+        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(265) &&
+            lifetime.Remaining == TimeSpan.FromSeconds(315) && ConfiguredLifecycle.PureStagedHarnessSeconds == 320 &&
+            PostgreSqlPairImportTests.StagedSubmitHostOption() == "--Haby:WorkloadSubmission:RequestMilliseconds=75000", "pure Staged exact profile");
         clock.Advance(TimeSpan.FromMilliseconds(66_514));
         using var request = new CancellationTokenSource(TimeSpan.FromMilliseconds(PostgreSqlPairImportTests.StagedSubmitMilliseconds), clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);
-        clock.Advance(TimeSpan.FromMilliseconds(59_999));
+        clock.Advance(TimeSpan.FromMilliseconds(74_999));
         Require(!linked.IsCancellationRequested, "Staged Submit alive to approved deadline");
         clock.Advance(TimeSpan.FromMilliseconds(1));
         Require(linked.IsCancellationRequested && request.IsCancellationRequested && !lifetime.Functional.Token.IsCancellationRequested &&
-            lifetime.Functional.Remaining == TimeSpan.FromMilliseconds(68_486), "Staged Submit expiry leaves the existing functional window");
+            lifetime.Functional.Remaining == TimeSpan.FromMilliseconds(123_486), "Staged Submit expiry leaves the existing functional window");
         clock.Advance(lifetime.Functional.Remaining);
         Require(lifetime.Functional.Token.IsCancellationRequested && !lifetime.Token.IsCancellationRequested &&
             lifetime.Remaining == TimeSpan.FromSeconds(50), "Staged cleanup has independent cooperative window");
         clock.Advance(TimeSpan.FromSeconds(50));
-        Require(lifetime.Token.IsCancellationRequested && records.Contains("Q243 configured budget Overall Start 0 245000 245000 None"),
+        Require(lifetime.Token.IsCancellationRequested && records.Contains("Q243 configured budget Overall Start 0 315000 315000 None"),
             "Staged cooperative boundary and evidence");
-        Console.WriteLine("PASS configured pure Staged: Submit 60s, functional 195s, cooperative 245s, launcher 250s");
+        Console.WriteLine("PASS configured pure Staged: Submit 75s, functional 265s, cooperative 315s, launcher 320s");
     }
 
     private static void CheckPreviousSourceLifecycle()

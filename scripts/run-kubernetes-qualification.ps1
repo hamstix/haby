@@ -19,7 +19,7 @@ $ErrorActionPreference='Stop'
 $previousMigrationFunctionalSeconds=400
 $previousMigrationCooperativeSeconds=$previousMigrationFunctionalSeconds+50
 $previousMigrationHarnessSeconds=$previousMigrationCooperativeSeconds+5
-$stagedHarnessSeconds=250
+$stagedHarnessSeconds=320
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
 if($ConfiguredUpdateDiagnostic -and (!$ConfiguredDeployment -or $AdoptionMigration)){throw 'Focused UPDATE requires the configured contour alone.'}
@@ -63,10 +63,20 @@ function RuntimeCall([string[]]$Arguments,[int]$Seconds=$CommandTimeoutSeconds) 
 function Read-SubmitTimingFields([string]$line) {
     $timingPattern='^(Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7} (NotEntered|Entered|Prepare|Accept|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
     $boundary='None|RequireSelect|Accept|PendingProbe|ActionRead|LockedMarker|Handler|Confirmation'
-    $timingPattern=$timingPattern.TrimEnd('$')+"(?: Frontier ($boundary) ($boundary))?$"
-    if($line.Length -gt 300 -or $line -cnotmatch $timingPattern){return}
+    $confirmation='None|Setup|Lock|Load|Write|Capture|Commit'
+    $timingPattern=$timingPattern.TrimEnd('$')+"(?: Frontier ($boundary) ($boundary)(?: Confirm ($confirmation) ($confirmation)(?: ([0-9]{1,6}) ([0-9]{1,6}))?)?)?$"
+    if($line.Length -gt 320 -or $line -cnotmatch $timingPattern){return}
     $timingFields=$line -csplit ' '
-    if($timingFields.Count -eq 34 -and ($timingFields[22] -cne 'Deployment' -or $timingFields[32] -ceq $timingFields[33])){return}
+    if($timingFields.Count -ge 34 -and ($timingFields[22] -cne 'Deployment' -or $timingFields[32] -ceq $timingFields[33])){return}
+    if($timingFields.Count -ge 37){
+        $ordered=$confirmation -csplit '\|'
+        $last=[Array]::IndexOf($ordered,$timingFields[35])
+        $active=[Array]::IndexOf($ordered,$timingFields[36])
+        if($timingFields[32] -cne 'Handler' -or $timingFields[33] -cne 'Confirmation' -or
+            ($active -ne ($last+1) -and !($active -eq 0 -and $last -gt 0))){return}
+    }
+    if($timingFields.Count -eq 39 -and ($timingFields[36] -cne 'Capture' -or
+        [int]$timingFields[37] -gt 360000 -or [int]$timingFields[38] -gt [int]$timingFields[28])){return}
     $validTiming=@($timingFields[1..10 + 14..20] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
         [int]$timingFields[11] -le 65535 -and [int]$timingFields[19] -le [int]$timingFields[17] -and
         [int]$timingFields[20] -le [int]$timingFields[18] -and
@@ -88,7 +98,7 @@ function Assert-StagedEvidence($staged) {
         'PASS staged owned catalog cleanup')
     $stagedLines=@(($staged.Output+"`n") -split "`r?`n")
     if($staged.ExitCode -isnot [int]){throw 'Staged configured acquisition result unavailable.'}
-    $profile='Q320 staged profile 60000 195 245 250'
+    $profile='Q320 staged profile 75000 265 315 320'
     $profiles=@($stagedLines | Where-Object { $_ -clike 'Q320 staged profile*' })
     if($profiles.Count -gt 1 -or ($profiles.Count -eq 1 -and $profiles[0] -cne $profile) -or
         ($staged.ExitCode -eq 0 -and $profiles.Count -ne 1)){
@@ -99,7 +109,7 @@ function Assert-StagedEvidence($staged) {
     $windowPhases=@()
     foreach($window in $windows){
         if($window -cnotmatch '^Q320 staged submit-window (InitialSubmit|OrdinarySubmit) (Returned|Failed) ([0-9]{1,6}) ([0-9]{1,6})$' -or
-            [int]$Matches[3] -gt 250000 -or [int]$Matches[4] -gt 195000 -or $Matches[1] -cin $windowPhases -or
+            [int]$Matches[3] -gt 320000 -or [int]$Matches[4] -gt 265000 -or $Matches[1] -cin $windowPhases -or
             ($staged.ExitCode -eq 0 -and $Matches[2] -cne 'Returned')){
             throw 'Invalid staged Submit window evidence.'
         }
@@ -137,7 +147,7 @@ function Assert-StagedEvidence($staged) {
         $fields=if($timings.Count -eq 1 -and $timings[0].StartsWith($timingPrefix,[StringComparison]::Ordinal)){
             @(Read-SubmitTimingFields $timings[0].Substring($timingPrefix.Length))
         }
-        $category=if($fields.Count -in @(31,34)){
+        $category=if($fields.Count -in @(31,34,37,39)){
             switch -CaseSensitive ($fields[23]){
                 'Cancelled' {'SubmitCanceled'}
                 'Unavailable' {'SubmitUnavailable'}
@@ -146,6 +156,7 @@ function Assert-StagedEvidence($staged) {
             }
         }
         if($stage -and $category -and $fields[22] -ceq $stage -and
+            ($fields.Count -lt 37 -or $submitPhase -ceq 'OrdinarySubmit') -and
             $failures[0] -ceq "Q320 staged failure $submitPhase $category"){
             $record.Add($timings[0])
         }elseif($timings.Count -gt 0 -or !$stage){
@@ -332,7 +343,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $timings=@($lines | Where-Object { $_.StartsWith($timingPrefix, [StringComparison]::Ordinal) })
         if($timings.Count -gt 0){
             $timingFields=if($timings.Count -eq 1){@(Read-SubmitTimingFields $timings[0].Substring($timingPrefix.Length))}
-            $validTiming=$timingFields.Count -in @(31,34)
+            $validTiming=$timingFields.Count -in @(31,34,37,39)
             $validFailure=$false
             if($validTiming){
                 $wireOutcome=switch -CaseSensitive ($timingFields[23]){

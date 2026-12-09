@@ -32,20 +32,25 @@ public sealed partial class PostgreSqlPairImportTests
         return proof;
     }
 
-    internal static GenerationReadinessReply ReadStagedWait(JsonElement json)
+    internal static GenerationReadinessReply ReadStagedWait(JsonElement json, bool bareDeadline = false)
     {
         var reply = new GenerationReadinessReply
         {
-            Outcome = "observed", RequestId = RequiredString(json, "requestId"u8),
-            CurrentReady = json.GetProperty("currentReady"u8).GetBoolean(), CurrentApplied = json.GetProperty("currentApplied"u8).GetBoolean(),
-            Replayed = json.GetProperty("replayed"u8).GetBoolean(), RetirementCompleted = json.GetProperty("retirementCompleted"u8).GetBoolean(),
-            CompletionReason = RequiredString(json, "completionReason"u8), Total = json.GetProperty("total"u8).GetInt32()
+            Outcome = bareDeadline ? "deadline" : "observed",
+            RequestId = RequiredString(json, "requestId"u8),
+            CurrentReady = json.GetProperty("currentReady"u8).GetBoolean(),
+            CurrentApplied = json.GetProperty("currentApplied"u8).GetBoolean(),
+            Replayed = json.GetProperty("replayed"u8).GetBoolean(),
+            RetirementCompleted = json.GetProperty("retirementCompleted"u8).GetBoolean(),
+            CompletionReason = RequiredString(json, "completionReason"u8),
+            Total = json.GetProperty("total"u8).GetInt32()
         };
         if (json.TryGetProperty("stop"u8, out var stop)) reply.Stop = stop.GetString()!;
         if (json.TryGetProperty("submittedId"u8, out var submitted)) reply.SubmittedId = submitted.GetString()!;
         if (json.TryGetProperty("appliedGeneration"u8, out var applied)) reply.AppliedGeneration = applied.GetInt64();
         var members = json.GetProperty("members"u8);
-        if (members.GetArrayLength() != 1) throw new InvalidDataException("Staged Wait did not return one exact member.");
+        if (bareDeadline && reply.Total == 0 && members.GetArrayLength() == 0) return reply;
+        if (bareDeadline || members.GetArrayLength() != 1) throw new InvalidDataException("Staged Wait did not return one exact member.");
         var member = members[0];
         var proof = new GenerationReadinessMember
         {

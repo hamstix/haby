@@ -1352,12 +1352,12 @@ if($IsLinux){
                         if($operation -ceq 'migration-oversized'){$result.Output+='x'*1048577}
                         $result.Error='protected-migration-sentinel'
                     }elseif($arguments[0] -ceq 'run' -and '--staged-acquisition' -cin $arguments){
-                        if($seconds -ne 250){throw 'Staged child bound changed'}
-                        $result.Output="Q320 staged profile 60000 195 245 250`nQ320 staged submit-window InitialSubmit Returned 19000 172000`nQ320 staged submit-window OrdinarySubmit Returned 31000 128000`nPASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
+                        if($seconds -ne 320){throw 'Staged child bound changed'}
+                        $result.Output="Q320 staged profile 75000 265 315 320`nQ320 staged submit-window InitialSubmit Returned 19000 242000`nQ320 staged submit-window OrdinarySubmit Returned 31000 198000`nPASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
                         if($operation -cne 'staged-missing-receipt'){$result.Output+="`nPASS staged owned catalog cleanup"}
                         if($operation -cne 'staged-missing-operator-update'){$result.Output+="`nQ320 staged ordinary CLI image update applied and delivery verified"}
                         if($operation -ceq 'staged-failure'){
-                            $result.Output="Q320 staged profile 60000 195 245 250`nQ320 staged submit-window InitialSubmit Returned 19000 172000`nQ320 staged submit-window OrdinarySubmit Failed 60000 128000`nQ320 staged failure OrdinarySubmit SubmitCanceled`nQ320 staged submit-stage Deployment`nQ320 staged submit-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Deployment Cancelled 503 503 127 127 66000 5000 LinkedOnly Frontier Handler Confirmation`nPASS staged owned catalog cleanup"
+                            $result.Output="Q320 staged profile 75000 265 315 320`nQ320 staged submit-window InitialSubmit Returned 19000 242000`nQ320 staged submit-window OrdinarySubmit Failed 75000 198000`nQ320 staged failure OrdinarySubmit SubmitCanceled`nQ320 staged submit-stage Deployment`nQ320 staged submit-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Deployment Cancelled 503 503 127 127 66000 5000 LinkedOnly Frontier Handler Confirmation Confirm Write Capture 59000 980`nPASS staged owned catalog cleanup"
                             $result.ExitCode=21
                         }
                         $result.Error='protected-staged-sentinel'
@@ -1443,7 +1443,7 @@ if($IsLinux){
                 'Failure: stage=harness; reason=staged-acquisition; category=RuntimeException' -cnotin $lines)){throw 'Staged failure earned configured gate credit'}
             if($operation -ceq 'staged-failure' -and ('Q320 staged failure OrdinarySubmit SubmitCanceled' -cnotin $lines -or
                 'Q320 staged submit-stage Deployment' -cnotin $lines -or
-                @($lines -cmatch '^Q320 staged submit-timing OwnerLock .+ Deployment Cancelled .+ LinkedOnly Frontier Handler Confirmation$').Count -ne 1)){
+                @($lines -cmatch '^Q320 staged submit-timing OwnerLock .+ Deployment Cancelled .+ LinkedOnly Frontier Handler Confirmation Confirm Write Capture 59000 980$').Count -ne 1)){
                 throw 'Staged failure phase/category was not retained'
             }
             if($operation -ceq 'none' -and ('Q320 staged ordinary CLI image update applied and delivery verified' -cnotin $lines -or 'Stage: staged-acquisition-completed' -cnotin $lines -or 'Harness: PASS' -cnotin $lines -or

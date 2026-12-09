@@ -270,7 +270,9 @@ internal sealed partial class InternalDurableActions(
         if (result.Outcome == InternalActionOutcome.Confirmed)
         {
             deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
-            var confirmation = await PublishAsync(key, loaded, result, false, token, actor, reuse);
+            var confirmationTiming = loaded.Handler is IInternalReadinessHandler && loaded.Handler.UpdatesObject &&
+                loaded.Context.Update is { Correction: null } ? deploymentTiming : null;
+            var confirmation = await PublishAsync(key, loaded, result, false, token, actor, reuse, confirmationTiming: confirmationTiming);
             deploymentTiming?.CompleteDeployment();
             return confirmation;
         }
@@ -308,8 +310,10 @@ internal sealed partial class InternalDurableActions(
         return exact with { Operation = admitted };
     }
 
-    private async ValueTask<InternalActionResult> PublishAsync(DurableOperationKey key, Loaded dispatched, InternalActionResult result, bool observation, CancellationToken token, string? actor, ResourceReuseValidationResult verification, bool observeMarkedAttempt = false)
+    private async ValueTask<InternalActionResult> PublishAsync(DurableOperationKey key, Loaded dispatched, InternalActionResult result, bool observation, CancellationToken token, string? actor, ResourceReuseValidationResult verification,
+        bool observeMarkedAttempt = false, PublicationFailureTiming? confirmationTiming = null)
     {
+        confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Setup);
         if (result.Code.Length is 0 or > 128 || result.Code.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '.')))
             throw new InvalidDataException("Invalid bounded action outcome.");
         if (observation && result.Outcome is not (InternalActionOutcome.Confirmed or InternalActionOutcome.Unavailable or InternalActionOutcome.NotConfirmed or InternalActionOutcome.Refused))
@@ -321,14 +325,25 @@ internal sealed partial class InternalDurableActions(
             ? await CapturePostResponseConfirmationAsync(key, dispatched, token) : null;
         await using var db = await contexts.CreateDbContextAsync(token);
         await using var tx = await db.Database.BeginTransactionAsync(token);
+        confirmationTiming?.CompleteConfirmation();
+        confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Lock);
         await DurableAggregateCompletion.LockAsync(db, dispatched.Intent.DeploymentId, token);
+        confirmationTiming?.CompleteConfirmation();
+        confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Load);
         var loaded = scoped is { } proof ? await RefreshPostResponseConfirmationAsync(db, key, dispatched, proof, token)
             : await LoadAsync(db, key, token);
-        if (loaded.Operation.State == nameof(DurableOperationState.Succeeded)) return await TerminalAsync(db, loaded, token);
+        if (loaded.Operation.State == nameof(DurableOperationState.Succeeded))
+        {
+            var terminal = await TerminalAsync(db, loaded, token);
+            confirmationTiming?.CompleteConfirmation();
+            return terminal;
+        }
         if (loaded.Operation.CurrentAttemptId != dispatched.Operation.CurrentAttemptId || loaded.Intent.Payload != dispatched.Intent.Payload)
             throw new InvalidDataException("Stale action result.");
         var attempt = loaded.Operation.CurrentAttemptId ?? throw new InvalidDataException("Missing dispatched attempt.");
         var at = Now();
+        confirmationTiming?.CompleteConfirmation();
+        confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Write);
         if (observation)
         {
             if (observeMarkedAttempt && loaded.Operation.State == nameof(DurableOperationState.Dispatching))
@@ -378,14 +393,20 @@ internal sealed partial class InternalDurableActions(
             });
         }
         await db.SaveChangesAsync(token);
+        confirmationTiming?.CompleteConfirmation();
         if (confirmed && loaded.Handler is IInternalReadinessHandler)
         {
+            confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Capture);
             var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == loaded.Intent.DeploymentId && x.Generation == key.Generation.Value, token);
             _ = await CaptureSubmittedAsync(db, source, token);
             await db.SaveChangesAsync(token);
+            confirmationTiming?.CompleteConfirmation();
         }
         fault?.Invoke(InternalActionFault.BeforeCompletionCommit);
-        token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
+        token.ThrowIfCancellationRequested();
+        confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Commit);
+        await tx.CommitAsync(CancellationToken.None);
+        confirmationTiming?.CompleteConfirmation();
         fault?.Invoke(InternalActionFault.AfterCompletionCommit);
         return confirmed ? new(InternalActionOutcome.Confirmed, "confirmed", result.Receipt) : result with { Receipt = null };
     }

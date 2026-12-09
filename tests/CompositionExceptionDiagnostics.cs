@@ -19,7 +19,7 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     internal const int MaxFrames = 24;
     internal const int MaxName = 256;
     private readonly object _gate = new();
-    internal const int PublicationMaximumBytes = 300;
+    internal const int PublicationMaximumBytes = 320;
     internal const string PublicationCategory = "Haby.Persistence.PostgreSql.PostgreSqlWorkloadSubmission";
     private int _records;
     private int _publicationRecords;
@@ -79,7 +79,7 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     {
         if (line.Length > PublicationMaximumBytes) return false;
         var parts = line.Split(' ');
-        if (parts.Length is not (31 or 34) || parts[0] is not ("Boundary" or "Preflight" or "Recipients" or "Origin" or "RequestLock" or "OwnerLock" or "Write" or "Commit") ||
+        if (parts.Length is not (31 or 34 or 37 or 39) || parts[0] is not ("Boundary" or "Preflight" or "Recipients" or "Origin" or "RequestLock" or "OwnerLock" or "Write" or "Commit") ||
             parts[13] is not ("CommitUnknown" or "NoAmbiguousCommit")) return false;
         for (var index = 1; index <= 12; index++)
         {
@@ -103,8 +103,10 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
             (parts[23] == "Cancelled"
                 ? parts[30] is not ("CallerAndLinked" or "LinkedOnly" or "CallerOnly" or "Unknown")
                 : parts[30] != "None")) return false;
-        if (parts.Length == 34 && (parts[22] != "Deployment" || parts[31] != "Frontier" ||
+        if (parts.Length >= 34 && (parts[22] != "Deployment" || parts[31] != "Frontier" ||
             !IsDeploymentBoundary(parts[32]) || !IsDeploymentBoundary(parts[33]) || parts[32] == parts[33])) return false;
+        if (parts.Length >= 37 && (parts[32] != "Handler" || parts[33] != "Confirmation" || parts[34] != "Confirm" ||
+            !IsConfirmationFrontier(parts[35], parts[36]))) return false;
         Span<int> totals = stackalloc int[6];
         for (var index = 0; index < totals.Length; index++)
         {
@@ -114,11 +116,25 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
                 !int.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out totals[index]) ||
                 totals[index] > maximum) return false;
         }
+        if (parts.Length == 39 && (parts[36] != "Capture" ||
+            !IsCaptureMilliseconds(parts[37], 360000) || !IsCaptureMilliseconds(parts[38], totals[4]))) return false;
         return (totals[1] & ~totals[0]) == 0 && (totals[3] & ~totals[2]) == 0 && totals[5] <= totals[4];
     }
 
+    private static bool IsCaptureMilliseconds(string value, int maximum) =>
+        value.Length is > 0 and <= 6 &&
+        int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var milliseconds) && milliseconds <= maximum;
+
     private static bool IsDeploymentBoundary(string value) =>
         value is "None" or "RequireSelect" or "Accept" or "PendingProbe" or "ActionRead" or "LockedMarker" or "Handler" or "Confirmation";
+
+    private static bool IsConfirmationFrontier(string last, string active) => (last, active) switch
+    {
+        ("None", "Setup") or ("Setup", "Lock") or ("Lock", "Load") or ("Load", "Write") or
+        ("Write", "Capture") or ("Capture", "Commit") => true,
+        ("Setup" or "Lock" or "Load" or "Write" or "Capture" or "Commit", "None") => true,
+        _ => false
+    };
 
     private bool PublicationActive()
     {

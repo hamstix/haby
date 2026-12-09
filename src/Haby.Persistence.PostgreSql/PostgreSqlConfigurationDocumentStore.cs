@@ -192,7 +192,7 @@ public sealed class PostgreSqlConfigurationDocumentStore(IDbContextFactory<Manif
             var fingerprint = ConfigurationDocumentCodec.Fingerprint(payload);
             candidate = candidate with { Metadata = metadata with { Fingerprint = fingerprint } };
             _ = ConfigurationJson.Preview(candidate.Tree); // Both complete byte budgets precede any write.
-            var referenceResolution = composed.Outputs.Any(x => x.Pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference)
+            var sharedResolution = composed.Outputs.Any(x => composer.RequiresSharedUseValidation(x.Pin))
                 ? composer.ResolutionPlan(new(candidate, EnvironmentRecordId.Parse(inputs.EnvironmentRecordId.ToString())), token) : null;
 
             await using var db = await contexts.CreateDbContextAsync(token);
@@ -227,8 +227,8 @@ public sealed class PostgreSqlConfigurationDocumentStore(IDbContextFactory<Manif
                     x.OperationId == output.Pin.Producer.Value && x.State == nameof(DurableOperationState.Succeeded) && x.CurrentAttemptId == attempt, token))
                     return new(ConfigurationDocumentStatus.InputUnavailable, Target: target);
             }
-            if (referenceResolution is { SharedUses.Length: > 0 } && (sharedUses is null ||
-                !await sharedUses.CaptureAsync(db, new(candidate, EnvironmentRecordId.Parse(inputs.EnvironmentRecordId.ToString())), referenceResolution.SharedUses, token)))
+            if (sharedResolution is { SharedUses.Length: > 0 } && (sharedUses is null ||
+                !await sharedUses.CaptureAsync(db, new(candidate, EnvironmentRecordId.Parse(inputs.EnvironmentRecordId.ToString())), sharedResolution.SharedUses, token)))
                 return new(ConfigurationDocumentStatus.InputUnavailable, Target: target);
             db.ConfigurationDocuments.Add(new()
             {

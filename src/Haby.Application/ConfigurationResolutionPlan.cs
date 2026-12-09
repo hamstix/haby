@@ -92,7 +92,7 @@ internal sealed record ConfigurationResolutionPlan(
                     definition = new(new SecretOwner.Resource(new(artifact.Environment,
                         revision.Metadata.Revision.ApplicationRecordId, pin.ResourceLocalId)), bound.Purpose);
                 else if (bound.Purpose == SecretPurpose.SharedApplicationCredential && bound.SharedUse is { Use: SharedCredentialUse.ApplicationDelivery } scope &&
-                    pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference && scope.Environment == artifact.Environment && scope.Reference == bound.Reference)
+                    rendering.SupportsSharedApplicationDelivery(pin, scope.Slot) && scope.Environment == artifact.Environment && scope.Reference == bound.Reference)
                 {
                     definition = new(new SecretOwner.Environment(artifact.Environment), bound.Purpose);
                     shared.Add(new(pin, output.Attempt, output.Output, projection.Path, scope));

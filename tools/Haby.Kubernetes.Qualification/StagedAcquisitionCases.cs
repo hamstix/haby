@@ -27,7 +27,7 @@ internal static class StagedAcquisitionCases
         {
             if (allowObservedWait && exit != 0 && error.GetStringBuilder().Length == 0 &&
                 arguments is ["deployment", "generation", "wait", ..] &&
-                ReadCliOutcome(output.GetStringBuilder(), "deployment generation wait", requireUnapplied: true).Outcome == "observed")
+                CanReadUnappliedWaitReply(output.GetStringBuilder(), exit))
                 return JsonDocument.Parse(output.ToString());
             var submit = arguments is ["deployment", "generation", "submit", ..];
             var stderr = error.GetStringBuilder().Length != 0;
@@ -37,7 +37,20 @@ internal static class StagedAcquisitionCases
                     : ("CliRefused", "Unavailable");
             throw new CliRefusedException(refusal);
         }
-        return JsonDocument.Parse(output.ToString());
+        var document = JsonDocument.Parse(output.ToString());
+        if (allowObservedWait && arguments is ["deployment", "generation", "wait", ..] &&
+            document.RootElement.TryGetProperty("outcome"u8, out var outcome) && outcome.ValueEquals("deadline"u8))
+        {
+            document.Dispose();
+            throw new CliRefusedException(("WaitTypedRefusal", "Unavailable"));
+        }
+        return document;
+    }
+
+    internal static bool CanReadUnappliedWaitReply(System.Text.StringBuilder output, int exit)
+    {
+        var reply = ReadCliOutcome(output, "deployment generation wait", requireUnapplied: true, inspectWait: true);
+        return reply.Outcome == "observed" || exit == 3 && reply.BareDeadline;
     }
 
     private sealed class CliRefusedException((string Category, string Stage) refusal) : Exception("Staged operator CLI refused; output withheld.")
@@ -66,8 +79,10 @@ internal static class StagedAcquisitionCases
         return ReadCliOutcome(output, "deployment generation wait", requireUnapplied: true, inspectWait: true) switch
         {
             { BareDeadline: true } => "WaitBareDeadline",
-            { Outcome: "deadline" or "invalidRequest" or "notFound" or "unsupportedShape" or "unknown" or
-                "conflict" or "refused" or "canceled" or "unavailable" } => "WaitTypedRefusal",
+            {
+                Outcome: "deadline" or "invalidRequest" or "notFound" or "unsupportedShape" or "unknown" or
+                "conflict" or "refused" or "canceled" or "unavailable"
+            } => "WaitTypedRefusal",
             _ => "WaitEnvelope"
         };
     }
