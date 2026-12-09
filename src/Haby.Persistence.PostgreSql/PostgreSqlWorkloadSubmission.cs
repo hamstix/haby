@@ -87,15 +87,21 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
     public async ValueTask<WorkloadSubmissionProgress?> ReadAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token)
     {
         await using var db = await contexts.CreateDbContextAsync(token);
+        var probe = System.Diagnostics.Activity.Current is { OperationName: "Haby.Fixture.CheckpointProbe" } active ? active : null;
+        probe?.AddEvent(new("read", tags: new System.Diagnostics.ActivityTagsCollection
+        {
+            { "stamp", System.Diagnostics.Stopwatch.GetTimestamp() }
+        }));
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == Guid.Parse(deployment.ToString()) && x.Generation == generation.Value, token);
         if (source is null || !source.InternalEffects) return null;
-        var probe = System.Diagnostics.Activity.Current is { OperationName: "Haby.Fixture.CheckpointProbe" } active ? active : null;
-        probe?.AddEvent(new("read"));
         try
         {
             var result = await actions.ReadSubmissionAsync(db, source, configuration, token);
-            probe?.AddEvent(new("complete"));
+            probe?.AddEvent(new("complete", tags: new System.Diagnostics.ActivityTagsCollection
+            {
+                { "stamp", System.Diagnostics.Stopwatch.GetTimestamp() }
+            }));
             return result;
         }
         catch (InvalidDataException)

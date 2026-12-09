@@ -13,7 +13,7 @@ internal sealed record CompositionDiagnosticIdentity(string Source, string Sampl
 internal sealed record CompositionExceptionRecord(CompositionDiagnosticIdentity Identity, CompositionDiagnosticStage Stage, string Type, string[] Frames);
 
 internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdentity identity,
-    Func<CompositionDiagnosticStage> stage, Action<string> write, Action<string>? writePublication = null, Action<string>? writeWait = null, Action<string>? writeCheckpoint = null) : ILoggerProvider
+    Func<CompositionDiagnosticStage> stage, Action<string> write, Action<string>? writePublication = null, Action<string>? writeWait = null, Action<string>? writeCheckpoint = null, Action<string, string>? writeCheckpointWitness = null) : ILoggerProvider
 {
     internal const int MaxRecords = 16;
     internal const int MaxFrames = 24;
@@ -28,6 +28,53 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     private int _waitRecords;
     private int _checkpointRecords;
     internal const int CheckpointMaximumBytes = 96;
+    private string? _witnessNonce;
+
+    internal bool EnterCheckpointWitness(string nonce)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (_witnessNonce is not null || !IsCheckpointNonce(nonce) || writeCheckpointWitness is null)
+                    return false;
+                _witnessNonce = nonce;
+                writeCheckpointWitness("entry", nonce + " Entered");
+                return true;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+        }
+    }
+
+    internal void FinishCheckpointWitness(string nonce, IEnumerable<ActivityEvent> events, TimeSpan handlerElapsed)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (!string.Equals(nonce, _witnessNonce, StringComparison.Ordinal) || writeCheckpointWitness is null) return;
+                _witnessNonce = "";
+                var observed = events.Take(7).ToArray();
+                if (CheckpointEvidence(observed) is not { } receipt) return;
+                var reads = observed.Where(e => e.Name == "read").ToArray();
+                var completed = observed.Where(e => e.Name == "complete").ToArray();
+                long Duration(int index)
+                {
+                    if (index >= completed.Length) return -1;
+                    if (reads[index].Tags.SingleOrDefault(x => x.Key == "stamp").Value is not long start ||
+                        completed[index].Tags.SingleOrDefault(x => x.Key == "stamp").Value is not long finish || finish < start)
+                        return -2;
+                    return (long)Stopwatch.GetElapsedTime(start, finish).TotalMilliseconds;
+                }
+                var handler = (long)handlerElapsed.TotalMilliseconds;
+                var first = Duration(0);
+                var second = Duration(1);
+                if (handler is < 0 or > 360000 || first < -1 || second < -1 || first > handler || second > handler) return;
+                writeCheckpointWitness("done", FormattableString.Invariant($"{nonce} {receipt} {handler} {first} {second}"));
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
     internal static bool IsCheckpointNonce(string? nonce) => nonce is { Length: 32 } && nonce.All(char.IsAsciiHexDigit);
 
     internal static string? CheckpointEvidence(IEnumerable<ActivityEvent> events)
@@ -83,7 +130,8 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
                 line => File.AppendAllText(outputPath, line + Environment.NewLine),
                 line => File.AppendAllText(outputPath + ".publication", line + "\n"),
                 line => File.AppendAllText(outputPath + ".wait", line + "\n"),
-                line => File.AppendAllText(outputPath + ".checkpoint", line + "\n"));
+                line => File.AppendAllText(outputPath + ".checkpoint", line + "\n"),
+                (stage, line) => File.WriteAllText(outputPath + ".checkpoint-" + stage, line + "\n"));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }

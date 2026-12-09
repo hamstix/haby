@@ -218,6 +218,18 @@ public sealed partial class OperatorHostIntegrationTests
             CompositionExceptionDiagnostics.CheckpointMaximumBytes,
             line => CompositionExceptionDiagnostics.IsCheckpointEvidenceFor(line, nonce))?[33..];
 
+        internal string ReadCheckpointWitness(string nonce)
+        {
+            var entry = ReadDiagnostic(_checkpointPath + "-entry", CompositionExceptionDiagnostics.CheckpointMaximumBytes,
+                line => line == nonce + " Entered");
+            if (entry is null) return "Absent";
+            var terminal = ReadDiagnostic(_checkpointPath + "-done", CompositionExceptionDiagnostics.CheckpointMaximumBytes,
+                line => line.StartsWith(nonce + " ", StringComparison.Ordinal) &&
+                    System.Text.RegularExpressions.Regex.IsMatch(line[33..],
+                        @"\A(?:Complete|Incomplete) [012] [0-9]{1,6} (?:-1|[0-9]{1,6}) (?:-1|[0-9]{1,6})\z"));
+            return terminal is null ? "Entered" : "Entered " + terminal[33..];
+        }
+
         private static string? ReadDiagnostic(string? path, int maximumBytes, Func<string, bool> validate)
         {
             if (path is null) return null;

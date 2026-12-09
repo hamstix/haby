@@ -844,7 +844,15 @@ public sealed partial class PostgreSqlPairImportTests
                                 cluster.SuccessorTiming!.Value, call => child.AtDiagnosticStageAsync(
                                     CompositionDiagnosticStage.PreviousSourceSuccessorWait, call), child.ReadWaitTiming, child.ReadCheckpoint, cluster.Token);
                             NotePendingMigration(cluster, migrated, successorSubmit.Progress?.SubmittedId ?? "", successor: true);
-                            Assert.True(HasExactMigrationCompletion(migrated, successorSubmit.Progress?.SubmittedId, generation.Generation));
+                            var completion = HasExactMigrationCompletion(migrated, successorSubmit.Progress?.SubmittedId, generation.Generation);
+                            try
+                            {
+                                if (!completion && successorSubmit.Progress is { } submittedProof &&
+                                    Environment.GetEnvironmentVariable("HABY_TEST_PREVIOUS_CHECKPOINT") == "1")
+                                    await ReadFailedSuccessorCheckpointAsync(client, generation, submittedProof,
+                                        cluster.SuccessorTiming!.Value, child.ReadCheckpointWitness, cluster.Token);
+                            }
+                            finally { Assert.True(completion); }
                         }
                         if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-start");
                         cluster.StagedPhase?.Invoke(StagedOperatorPhase.InitialDelivery);

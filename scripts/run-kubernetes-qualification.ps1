@@ -376,6 +376,26 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             }else{$record.Add('Migration previous checkpoint-probe: invalid')}
         }
     }
+    if($Mode -ceq 'previous' -and $exit -cne 0){
+        $witnessPrefix='Q331 migration checkpoint-witness '
+        $witness=@($lines | Where-Object { $_.StartsWith($witnessPrefix, [StringComparison]::Ordinal) })
+        if($witness.Count -gt 0){
+            $pattern='^Q331 migration checkpoint-witness 25000 ([0-9]{1,6}) (Exact|Mismatch|Cancelled|Failed) (Absent|Entered(?: (Complete|Incomplete) ([012]) ([0-9]{1,6}) (-1|[0-9]{1,6}) (-1|[0-9]{1,6}))?)$'
+            $waitReturn=@($lines -cmatch '^Q331 migration wait successor return ')
+            $validWitness=$witness.Count -eq 1 -and $witness[0] -cmatch $pattern -and [int]$Matches[1] -le 360000
+            if($validWitness -and $Matches.ContainsKey(4)){
+                $handlerMs=[int]$Matches[6]; $firstMs=[int]$Matches[7]; $secondMs=[int]$Matches[8]
+                $validWitness=$handlerMs -le 360000 -and $firstMs -le $handlerMs -and $secondMs -le $handlerMs -and
+                    ($secondMs -eq -1 -or $firstMs -ge 0) -and
+                    ($Matches[4] -cne 'Complete' -or ($firstMs -ge 0 -and $secondMs -ge 0))
+            }
+            if($validWitness -and ($successorSubmit -join ' ') -ceq 'submitted none none' -and $waitReturn.Count -eq 1 -and
+                [Array]::IndexOf($lines,$waitReturn[0]) -lt [Array]::IndexOf($lines,$witness[0]) -and
+                !($lines -cmatch '^Q331 migration boundary (delivery-start|delivery-complete|terminal-checks-complete|composition-stopped)(?: |$)')){
+                $record.Add($witness[0].Replace($witnessPrefix, 'Migration previous checkpoint-witness ', [StringComparison]::Ordinal))
+            }else{$record.Add('Migration previous checkpoint-witness: invalid')}
+        }
+    }
     $boundaries=@('delivery-start','delivery-complete','terminal-checks-complete','composition-stopped')
     if($Mode -ceq 'previous'){$boundaries=@('previous-proven')+$boundaries}
     $expectedBoundaries=@($boundaries | ForEach-Object { "Q331 migration boundary $_" })

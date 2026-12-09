@@ -66,13 +66,21 @@ internal sealed class CheckpointProbeInterceptor(CompositionExceptionDiagnostics
         ServerCallContext context, UnaryServerMethod<TRequest, TResponse> continuation)
     {
         if (context.Method is not "/haby.operator.v1alpha1.ManifestOperator/GetGeneration" ||
-            context.RequestHeaders.Where(h => h.Key == "haby-fixture-checkpoint").Take(2).ToArray() is not [var header] ||
+            context.RequestHeaders.Where(h => h.Key is "haby-fixture-checkpoint" or "haby-fixture-checkpoint-witness").Take(2).ToArray() is not [var header] ||
             !CompositionExceptionDiagnostics.IsCheckpointNonce(header.Value))
             return await continuation(request, context);
 
+        var started = Stopwatch.GetTimestamp();
+        var witness = header.Key == "haby-fixture-checkpoint-witness";
+        if (witness && !diagnostics.EnterCheckpointWitness(header.Value))
+            return await continuation(request, context);
         using var probe = new Activity("Haby.Fixture.CheckpointProbe").Start();
         try { return await continuation(request, context); }
-        finally { diagnostics.RecordCheckpoint(header.Value, probe.Events); }
+        finally
+        {
+            if (witness) diagnostics.FinishCheckpointWitness(header.Value, probe.Events, Stopwatch.GetElapsedTime(started));
+            else diagnostics.RecordCheckpoint(header.Value, probe.Events);
+        }
     }
 }
 

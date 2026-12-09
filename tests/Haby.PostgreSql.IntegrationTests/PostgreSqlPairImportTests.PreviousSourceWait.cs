@@ -87,6 +87,35 @@ public sealed partial class PostgreSqlPairImportTests
         }
     }
 
+    private static async Task ReadFailedSuccessorCheckpointAsync(ManifestOperator.ManifestOperatorClient client,
+        GenerationRequest generation, WorkloadSubmissionProgress submitted,
+        (TimeProvider Clock, Func<TimeSpan> Remaining) timing, Func<string, string> witness, CancellationToken token)
+    {
+        const int cap = 25000;
+        if (token.IsCancellationRequested || !IsExactSuccessorSubmission(submitted, generation) ||
+            timing.Remaining() < TimeSpan.FromMilliseconds(cap + AfterSuccessorWaitReserveMilliseconds)) return;
+        var nonce = Guid.NewGuid().ToString("N");
+        using var limit = new CancellationTokenSource(TimeSpan.FromMilliseconds(cap), timing.Clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, limit.Token);
+        var started = timing.Clock.GetTimestamp();
+        var result = "Failed";
+        try
+        {
+            var saved = await client.GetGenerationAsync(generation,
+                new Metadata { { "haby-fixture-checkpoint-witness", nonce } }, cancellationToken: linked.Token);
+            result = MatchesPublicWaitCheckpoint(saved, generation, submitted) &&
+                (saved.Progress is null || MatchesSuccessorWaitProgress(saved, generation, submitted)) ? "Exact" : "Mismatch";
+        }
+        catch (Exception error) when (error is OperationCanceledException or RpcException { StatusCode: StatusCode.Cancelled })
+        {
+            result = "Cancelled";
+        }
+        catch (RpcException) { }
+        var elapsed = timing.Clock.GetElapsedTime(started);
+        Console.WriteLine("Q331 migration checkpoint-witness " + CheckpointProbeTiming(TimeSpan.FromMilliseconds(cap), elapsed, result) +
+            " " + witness(nonce));
+    }
+
     internal static async Task<GenerationReadinessReply> WaitForSubmittedSuccessorAsync(
         GenerationRequest generation, WorkloadSubmissionProgress submitted,
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
