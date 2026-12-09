@@ -254,6 +254,36 @@ internal static class DirectMigrationObservationControls
             throw new InvalidOperationException("The next subject inherited the previous subject's completed frontier.");
         if (timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Contains("Frontier", StringComparison.Ordinal))
             throw new InvalidOperationException("Non-Deployment outcome exposed the Deployment frontier.");
+        timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
+        timing.CompleteDeployment();
+        timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
+        var lastConfirmation = SubmissionConfirmationBoundary.None;
+        foreach (var phase in new[] { SubmissionConfirmationBoundary.Setup, SubmissionConfirmationBoundary.Lock,
+                     SubmissionConfirmationBoundary.Load, SubmissionConfirmationBoundary.Write,
+                     SubmissionConfirmationBoundary.Capture, SubmissionConfirmationBoundary.Commit })
+        {
+            timing.EnterConfirmation(phase);
+            var active = timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly);
+            if (!active.EndsWith($" Frontier Handler Confirmation Confirm {lastConfirmation} {phase}", StringComparison.Ordinal))
+                throw new InvalidOperationException("Confirmation interruption lost the active boundary.");
+            timing.CompleteConfirmation();
+            var returned = timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly);
+            if (!returned.EndsWith($" Frontier Handler Confirmation Confirm {phase} None", StringComparison.Ordinal))
+                throw new InvalidOperationException("Confirmation return did not record the completed boundary.");
+            lastConfirmation = phase;
+        }
+        timing.CompleteDeployment();
+        if (timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly).Contains(" Confirm ", StringComparison.Ordinal))
+            throw new InvalidOperationException("A completed confirmation published an active confirmation suffix.");
+        timing.BeginDeploymentSubject();
+        timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
+        timing.CompleteDeployment();
+        timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
+        timing.EnterConfirmation(SubmissionConfirmationBoundary.Setup);
+        if (!timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly)
+            .EndsWith(" Frontier Handler Confirmation Confirm None Setup", StringComparison.Ordinal) ||
+            timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Contains(" Confirm ", StringComparison.Ordinal))
+            throw new InvalidOperationException("Confirmation diagnostics escaped the exact Deployment subject.");
         Console.WriteLine("PASS configured bounded typed terminal timing and cancellation controls");
     }
 

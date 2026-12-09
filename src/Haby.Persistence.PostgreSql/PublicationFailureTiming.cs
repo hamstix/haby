@@ -8,6 +8,7 @@ internal enum PublicationTimingStage { Preflight, Recipients, Origin, RequestLoc
 internal enum SubmissionPrefixTimingStage { Inspect, Recover, InitialProgress, Documents, Identity, DocumentReuseProbe, IdentityProvider }
 internal enum SubmissionIdentityBoundary { NotEntered, Entered, Prepare, Accept, Execute, ProviderAwait, ProviderUnwound, BindingRead }
 internal enum SubmissionDeploymentBoundary { None, RequireSelect, Accept, PendingProbe, ActionRead, LockedMarker, Handler, Confirmation }
+internal enum SubmissionConfirmationBoundary { None, Setup, Lock, Load, Write, Capture, Commit }
 internal enum SubmissionFailureStage { Inspection, Recovery, Documents, Identity, Publication, Deployment }
 internal enum SubmissionFailureOutcome { Cancelled, Stopped, Unavailable, UnsupportedShape, NotFound }
 internal enum SubmissionCancellationSample { None, CallerAndLinked, LinkedOnly, CallerOnly, Unknown }
@@ -36,6 +37,8 @@ internal sealed class PublicationFailureTiming(TimeProvider clock)
     private SubmissionIdentityBoundary identity;
     private SubmissionDeploymentBoundary deploymentLast;
     private SubmissionDeploymentBoundary deploymentActive;
+    private SubmissionConfirmationBoundary confirmationLast;
+    private SubmissionConfirmationBoundary confirmationActive;
 
     internal void Enter(PublicationTimingStage stage)
     {
@@ -81,6 +84,7 @@ internal sealed class PublicationFailureTiming(TimeProvider clock)
     {
         deploymentLast = SubmissionDeploymentBoundary.None;
         deploymentActive = SubmissionDeploymentBoundary.RequireSelect;
+        confirmationLast = confirmationActive = SubmissionConfirmationBoundary.None;
     }
 
     internal void EnterDeployment(SubmissionDeploymentBoundary boundary) => deploymentActive = boundary;
@@ -90,6 +94,14 @@ internal sealed class PublicationFailureTiming(TimeProvider clock)
     {
         deploymentLast = deploymentActive;
         deploymentActive = SubmissionDeploymentBoundary.None;
+    }
+
+    internal void EnterConfirmation(SubmissionConfirmationBoundary boundary) => confirmationActive = boundary;
+
+    internal void CompleteConfirmation()
+    {
+        confirmationLast = confirmationActive;
+        confirmationActive = SubmissionConfirmationBoundary.None;
     }
 
     internal PrefixMeasurement Measure(SubmissionPrefixTimingStage stage)
@@ -164,7 +176,11 @@ internal sealed class PublicationFailureTiming(TimeProvider clock)
         var frontier = terminal.Stage == SubmissionFailureStage.Deployment &&
             (deploymentLast != SubmissionDeploymentBoundary.None || deploymentActive != SubmissionDeploymentBoundary.None)
             ? $" Frontier {deploymentLast} {deploymentActive}" : "";
-        return FormattableString.Invariant($"{failure?.ToString() ?? "Boundary"} {beforePublication ?? 0} {elapsed[0]} {elapsed[1]} {elapsed[2]} {elapsed[3]} {elapsed[4]} {elapsed[5]} {elapsed[6]} {elapsed[7]} {elapsed[8]} {completed} {reads} {(commitUnknown ? "CommitUnknown" : "NoAmbiguousCommit")} {prefix[0]} {prefix[1]} {prefix[2]} {prefix[3]} {prefix[4]} {prefix[5]} {prefix[6]} {identity} {terminal.Stage} {terminal.Outcome} {publicationEntries} {publicationExits} {prefixEntries} {prefixExits} {total} {unattributed} {cancellation}{frontier}");
+        var confirmation = terminal.Stage == SubmissionFailureStage.Deployment &&
+            deploymentLast == SubmissionDeploymentBoundary.Handler && deploymentActive == SubmissionDeploymentBoundary.Confirmation &&
+            (confirmationLast != SubmissionConfirmationBoundary.None || confirmationActive != SubmissionConfirmationBoundary.None)
+            ? $" Confirm {confirmationLast} {confirmationActive}" : "";
+        return FormattableString.Invariant($"{failure?.ToString() ?? "Boundary"} {beforePublication ?? 0} {elapsed[0]} {elapsed[1]} {elapsed[2]} {elapsed[3]} {elapsed[4]} {elapsed[5]} {elapsed[6]} {elapsed[7]} {elapsed[8]} {completed} {reads} {(commitUnknown ? "CommitUnknown" : "NoAmbiguousCommit")} {prefix[0]} {prefix[1]} {prefix[2]} {prefix[3]} {prefix[4]} {prefix[5]} {prefix[6]} {identity} {terminal.Stage} {terminal.Outcome} {publicationEntries} {publicationExits} {prefixEntries} {prefixExits} {total} {unattributed} {cancellation}{frontier}{confirmation}");
     }
 
     internal void Emit(ILogger logger, PublicationTimingStage? failure, SubmissionTimingFailure terminal, SubmissionCancellationSample cancellation)
