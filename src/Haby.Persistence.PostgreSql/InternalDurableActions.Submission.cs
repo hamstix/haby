@@ -1,6 +1,8 @@
+using System.Data;
 using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Haby.Persistence.PostgreSql;
 
@@ -100,7 +102,14 @@ internal sealed partial class InternalDurableActions
     internal async Task<WorkloadSubmissionProgress> ReadSubmissionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         InternalWorkloadConfiguration preparation, CancellationToken token)
     {
+        var transaction = db.Database.CurrentTransaction;
         var set = await InspectSubmittedAsync(db, source, false, token, completedRead: true);
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var verified = transaction?.GetDbTransaction().IsolationLevel == IsolationLevel.RepeatableRead &&
+            graph.WorkloadUpdate is not null && graph.Correction is null && graph.Acquisitions.WorkloadAdoption is null &&
+            set.Checkpoint is not null && set.Source.DeploymentId == source.DeploymentId && set.Source.Generation == source.Generation &&
+            set.Source.Fingerprint == source.Fingerprint && set.Source.GraphJson == source.GraphJson &&
+            set.Targets.Length == 1 && set.Members is [var currentMember] && currentMember.Loaded.Context.Runtime is not null ? currentMember : null;
         var selection = await preparation.SelectAsync(db, source, token);
         var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == source.DeploymentId, token);
         var resources = await DurableAggregateCompletion.ReadAsync(db, source, token, true, completedRead: true);
@@ -128,7 +137,18 @@ internal sealed partial class InternalDurableActions
             if (pair.Value.Count == 0) identity = publication = "notApplicable";
             else if (binding is not null)
             {
-                await RequireIdentityOriginCoreAsync(db, binding, OriginPurpose.HistoricalRead, token);
+                token.ThrowIfCancellationRequested();
+                // LoadReadAsync populated the direct target runtime only after verifying the same identity origin.
+                // Binding IDs are unique in this unchanged read snapshot. Retain the current permission reads below.
+                if (verified?.Loaded is not { } loaded || !ReferenceEquals(transaction, db.Database.CurrentTransaction) ||
+                    loaded.Intent.DeploymentId != source.DeploymentId || loaded.Intent.Generation != source.Generation ||
+                    loaded.Intent.InputFingerprint != source.Fingerprint || loaded.Context.Subject != subject ||
+                    loaded.Context.ManagedIdentity != binding.ManagedWorkloadId ||
+                    loaded.Context.Runtime is not { } runtime || runtime.Binding != binding.Id || runtime.Audience != binding.Audience ||
+                    binding.EnvironmentId != source.EnvironmentRecordId || binding.InstallationId != loaded.Context.InstallationId ||
+                    binding.ProviderId.ToString() != loaded.Context.Provider.Instance.ToString() ||
+                    binding.ConfigurationRevision != loaded.Context.Provider.Configuration.Value)
+                    await RequireIdentityOriginCoreAsync(db, binding, OriginPurpose.HistoricalRead, token);
                 identity = "confirmed"; authority = InternalRuntimePublication.BindingState(binding).Status == "Prepared" ? "available" : "revoked";
                 var permissions = await db.RuntimeConfigurationPermissions.AsNoTracking().Where(x => x.BindingId == binding.Id).ToArrayAsync(token);
                 var exact = documents.Select(x => x.RevisionId).ToArray();
