@@ -114,7 +114,16 @@ internal static class DeploymentKernelCases
                     Ports = i.Target.Ports.Remove("dns").SetItem("web", new(8081, "TCP")),
                     Probes = new(new("web", null, null, 0, 10, 1, 1, 3), null, i.Target.Probes.Readiness) }
             };
-            var updated = await Kernel().ExecuteAsync(update, token); ResultEvidence(updated); var live = await Read(i);
+            using var k04Status = new DeploymentKernelAcceptedLoss(patch: true, observeOnly: true);
+            var k04 = new DeploymentKernel(binding, ct => KubernetesClientFactory.CreateFixture(connection, secrets, [k04Status], ct))
+            {
+                CapturePatchRejectionShape = true
+            };
+            var updated = await k04.ExecuteAsync(update, token);
+            ResultEvidence(updated);
+            if (updated is { Outcome: KernelOutcome.Conflict, Code: "api-conflict" } && k04Status.RejectedResponses > 0)
+                Console.WriteLine(DeploymentKernelK28Diagnostics.K04Rejection(k04Status.LastRejectedPatchStatus, k04.LastPatchRejectionShape));
+            var live = await Read(i);
             Console.WriteLine($"Kernel K04 result: outcome={updated.Outcome}; code={updated.Code}; dispatches={updated.WriteDispatches}; uid-preserved={live.Metadata.Uid == created.Receipt.Uid}; paused-preserved={live.Spec.Paused == true}; containers={live.Spec.Template.Spec.Containers.Count}; nodes={live.Spec.Template.Spec.NodeSelector?.Count ?? 0}; pulls={live.Spec.Template.Spec.ImagePullSecrets?.Count ?? 0}");
             Check(updated is { Outcome: KernelOutcome.Confirmed, WriteDispatches: 1 } && updated.Receipt!.Uid == created.Receipt.Uid &&
                 live.Spec.Template.Spec.Containers.Single(c => c.Name == "app").Image == update.Target.Image &&

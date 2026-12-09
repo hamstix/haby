@@ -172,15 +172,15 @@ public sealed class KernelAcceptedLossTests
         var api = new KernelTests.FakeApi((_, call) =>
         {
             body = new MemoryStream("private-sentinel"u8.ToArray());
-            original = new HttpResponseMessage(call switch { 1 => (HttpStatusCode)422, 2 => HttpStatusCode.Conflict, _ => HttpStatusCode.InternalServerError })
+            original = new HttpResponseMessage(call switch { 1 => (HttpStatusCode)422, 2 => HttpStatusCode.Conflict, 3 => HttpStatusCode.InternalServerError, _ => HttpStatusCode.OK })
             {
                 Content = new StreamContent(body)
             };
             return original;
         });
-        using var loss = new DeploymentKernelAcceptedLoss(patch: true) { InnerHandler = api };
+        using var loss = new DeploymentKernelAcceptedLoss(patch: true, observeOnly: true) { InnerHandler = api };
         using var invoker = new HttpMessageInvoker(loss, disposeHandler: false);
-        foreach (var expected in new[] { RejectedPatchStatus.S422, RejectedPatchStatus.S409, RejectedPatchStatus.S409 })
+        foreach (var expected in new[] { RejectedPatchStatus.S422, RejectedPatchStatus.S409, RejectedPatchStatus.S409, RejectedPatchStatus.S409 })
         {
             using var request = new HttpRequestMessage(HttpMethod.Patch, "https://fixture.invalid/");
             using var actual = await invoker.SendAsync(request, CancellationToken.None);
@@ -189,6 +189,7 @@ public sealed class KernelAcceptedLossTests
             Assert.Equal(expected, loss.LastRejectedPatchStatus);
         }
         Assert.Equal(2, loss.RejectedResponses);
-        Assert.Equal(0, loss.AcceptedResponses);
+        Assert.Equal(1, loss.AcceptedResponses);
+        Assert.Null(loss.AcceptedUid);
     }
 }

@@ -17,6 +17,9 @@ internal static class DeploymentKernelK28Diagnostics
         $"{Count(physical)} {Count(accepted)} {Count(rejected)} {Count(lostWrites)} {Count(recoveredWrites)} {Count(observedWrites)} " +
         $"{(acceptedUidMatches ? "true" : "false")} {(recoveredUidMatches ? "true" : "false")} Reject {Status(rejected, lastRejectedStatus)} {Shape(rejected, lastRejectedStatus, shape)}";
 
+    internal static string K04Rejection(RejectedPatchStatus status, DeploymentKernel.PatchRejectionShape shape) =>
+        $"Q243 kernel k04 Reject {Status(1, status)} {Shape(1, status, shape)}";
+
     private static string Status(int rejected, RejectedPatchStatus value) =>
         rejected is >= 1 and <= 3 && value is not RejectedPatchStatus.Unknown && Enum.IsDefined(value) ? value.ToString() : "unknown";
 

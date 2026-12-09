@@ -423,7 +423,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
         'runtime-mount-drift','runtime-mount-collision','runtime-token-injection','ports-shape','port-shape','port-identity',
         'port-drift','probe-drift','removed-resource-present','removed-port-present','removed-probe-present',
         'removed-node-selector-present','removed-pull-secret-present','operation-marker','unknown')
-    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k28Snapshot=$false;$handoffs=$false
+    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k04Rejection=-1;$k28Snapshot=$false;$handoffs=$false
     foreach($line in (($Output+"`n"+$ErrorOutput) -split "`r?`n")){
         if($line -cin $passes){$records.Add($line)}
         elseif($line.StartsWith('Q243 ',[StringComparison]::Ordinal)){
@@ -577,6 +577,14 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 if(!$shape){return $invalid}
                 if($state -cin @('failure','Failed')){$hasFailure=$true}
                 $records.Add('Diagnostic workload: '+$line.Substring(5))
+            }elseif($parts[2] -ceq 'k04'){
+                if($Mode -cne 'kernel' -or $parts.Count -ne 6 -or $k04Rejection -ne -1 -or $parts[3] -cne 'Reject' -or
+                    $parts[4] -cnotin @('S400','S404','S409','S422') -or
+                    $parts[5] -cnotin @('unknown','invalid-patch','invalid-other','other-422') -or
+                    ($parts[5] -cne 'unknown' -and $parts[4] -cne 'S422') -or $records.Count -eq 0 -or
+                    $records[$records.Count-1] -cnotmatch '^Diagnostic workload: kernel result Conflict api-conflict [1-3]$'){return $invalid}
+                $k04Rejection=$records.Count
+                $records.Add('Diagnostic workload: '+$line.Substring(5))
             }elseif($parts[2] -ceq 'k28'){
                 if($Mode -cne 'kernel' -or $parts.Count -notin @(15,18) -or $k28Snapshot -or
                     $parts[3] -cnotin $outcomes -or $parts[4] -cnotin $codes -or
@@ -630,6 +638,8 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
         }
         if($records.Count -gt 256){return $oversized}
     }
+    if($k04Rejection -ge 0 -and ($records.Count -le $k04Rejection+1 -or
+        $records[$k04Rejection+1] -cne 'Diagnostic workload: kernel K04 failed')){return $invalid}
     if(!$entry){return [pscustomobject]@{Status='missing';Records=@()}}
     return [pscustomobject]@{Status='valid';Records=@($records.ToArray());HasFailure=$hasFailure}
 }
