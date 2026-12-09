@@ -120,7 +120,7 @@ internal sealed partial class InternalDurableActions
         var member = document.Members.Single(x => x.Component == subject.Component.Value && x.Workload == subject.Id.Value);
         if (member.State != "ConfirmedOwned" || member.OriginGeneration is not { } generation || member.Operation is not { } operation ||
             document.Deployment != source.DeploymentId || document.ExpectedDesired + 1 != source.Generation ||
-            handler is not IInternalWorkloadUpdatePlanner update || handler is not IInternalWorkloadCorrectionPlanner correction)
+            handler is not IInternalWorkloadUpdatePlanner || handler is not IInternalWorkloadCorrectionPlanner correction)
             throw new InvalidDataException("Exact corrective UPDATE origin required.");
         context = context with { ManagedIdentity = member.ManagedIdentity!.Value };
         var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == generation, token);
@@ -149,7 +149,7 @@ internal sealed partial class InternalDurableActions
         if (original.ActionContract == handler.Contract.Action) prior = await UpdateContextAsync(db, baseline, prior, handler, token, remaining - 1);
         var confirmed = correction.CaptureConfirmedObject(prior, original.Payload, output.Payload);
         if (confirmed != member.Confirmation) throw new InvalidDataException("Corrective confirmed object changed.");
-        var delta = update.CaptureUpdate(prior, context.Inputs, context.ApplicationVersion, original.Payload, output.Payload);
+        var delta = correction.CaptureCorrectiveUpdate(prior, context.Inputs, context.ApplicationVersion, original.Payload, output.Payload);
         return context with
         {
             Update = new(prior, delta, original.Payload, output.Payload,

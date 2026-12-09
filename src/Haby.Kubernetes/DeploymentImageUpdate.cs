@@ -6,13 +6,15 @@ using Haby.Kubernetes.Contracts;
 namespace Haby.Kubernetes;
 
 internal sealed record DeploymentImageUpdateDocument(int Version, string Classification, string PreviousImage,
-    string TargetImage, string Uid, string PreviousIntent, string PreviousReceipt);
+    string TargetImage, string Uid, string PreviousIntent, string PreviousReceipt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveReplicaDelta? Replicas = null);
 
 internal static class DeploymentImageUpdate
 {
     internal const string Format = "haby.kubernetes.deployment-image-update/v1";
     internal static DeploymentImageUpdateDocument Capture(InternalActionContext previous,
-        DurablePlanningInputs target, string targetVersion, string intentJson, string receiptJson, int remaining = 256)
+        DurablePlanningInputs target, string targetVersion, string intentJson, string receiptJson, int remaining = 256,
+        bool correctiveReplicas = false)
     {
         try
         {
@@ -25,7 +27,7 @@ internal static class DeploymentImageUpdate
             var receipt = DeploymentIntents.DecodeReceipt(receiptJson);
             if (previous.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource)
                 return CaptureDeliveryTransition(previous, target, workload, old, next, intent, receipt, intentJson, receiptJson);
-            if (!WorkloadUpdateInputs.Same(previous.Inputs, target))
+            if (!WorkloadUpdateInputs.Same(previous.Inputs, target, correctiveReplicas: correctiveReplicas))
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             DeploymentIntents.ValidatePreparation(next);
             // Reconstruct the accepted old managed projection with its original bootstrap.
@@ -40,13 +42,22 @@ internal static class DeploymentImageUpdate
                 receipt.ManagedWorkload != intent.ManagedWorkload || receipt.TargetGeneration != intent.TargetGeneration ||
                 receipt.Operation != intent.Operation || DeploymentIntents.Encode(intent with { Target = receipt.Projection }) != intentJson)
                 throw new InvalidDataException("Original Deployment proof mismatch.");
-            // Exact input comparison above also preserves all nonimage authored/default
-            // fields and exact Placement identity, including unchanged effective images.
-            return new(1, old.ImageReference == next.ImageReference ? "UnchangedImage" : "ImageChanged",
-                old.ImageReference, next.ImageReference, receipt.Uid, intentJson, receiptJson);
+            var replicas = correctiveReplicas ? CaptureReplicas(old, next) : null;
+            var classification = old.ImageReference != next.ImageReference ? "ImageChanged" :
+                replicas is not null ? "ReplicaChanged" : "UnchangedImage";
+            return new(1, classification, old.ImageReference, next.ImageReference, receipt.Uid, intentJson, receiptJson, replicas);
         }
         catch (Exception exception) when (exception is WorkloadContractException or JsonException) { throw new InvalidDataException("Deployment update shape or proof refused."); }
     }
+    internal static CorrectiveReplicaDelta? CaptureReplicas(EffectiveWorkload before, EffectiveWorkload after)
+    {
+        var previous = before.Settings.Replicas ?? 1;
+        var target = after.Settings.Replicas ?? 1;
+        if (previous == target) return null;
+        if (!CorrectiveReplicaDelta.IsValid(previous, target)) throw new InvalidDataException("Invalid corrective replica delta.");
+        return new(previous, target);
+    }
+
     private static DeploymentImageUpdateDocument CaptureDeliveryTransition(InternalActionContext previous,
         DurablePlanningInputs target, ProviderInput.Workload subject, EffectiveWorkload before, EffectiveWorkload after,
         DeploymentIntent intent, DeploymentReceipt receipt, string intentJson, string receiptJson)

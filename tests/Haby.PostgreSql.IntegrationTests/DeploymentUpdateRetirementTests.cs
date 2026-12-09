@@ -13,6 +13,7 @@ public sealed partial class DurableDeploymentPlanningTests
     {
         internal bool OldRecipients, PendingReadiness;
         internal int ReadinessReads, RecipientReads;
+        internal int ObservedReplicas = 1;
         internal int? RemainingOldRecipients;
         public int MaximumObservationCalls => 5;
         internal Func<CancellationToken, Task>? BeforeRecipients;
@@ -24,7 +25,14 @@ public sealed partial class DurableDeploymentPlanningTests
             var intent = DeploymentIntents.Decode(payload); var saved = DeploymentIntents.DecodeReceipt(receipt);
             var obj = DeploymentObjects.Read(DeploymentObjects.Create(intent));
             obj["metadata"]!["uid"] = saved.Uid; obj["metadata"]!["resourceVersion"] = "22"; obj["metadata"]!["generation"] = saved.KubernetesGeneration;
-            obj["status"] = System.Text.Json.Nodes.JsonNode.Parse("""{"observedGeneration":2,"replicas":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}"""u8);
+            obj["status"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["observedGeneration"] = saved.KubernetesGeneration,
+                ["replicas"] = ObservedReplicas,
+                ["updatedReplicas"] = ObservedReplicas,
+                ["readyReplicas"] = ObservedReplicas,
+                ["availableReplicas"] = ObservedReplicas
+            };
             if (PendingReadiness) obj["status"]!["observedGeneration"] = 1;
             return ValueTask.FromResult(DeploymentReadiness.Evaluate(obj, intent, saved));
         }

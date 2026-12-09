@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Haby.Operator.Contracts;
 
 namespace Haby.Cli;
@@ -5,7 +6,9 @@ namespace Haby.Cli;
 internal sealed record CliCorrectionIntent(string DeploymentId, long ExpectedIncompleteDesiredGeneration);
 internal sealed record CliCorrectiveMember(string ComponentId, string WorkloadId, string State,
     string? ManagedIdentity, long? OriginGeneration, string? OperationId, string? AttemptId,
-    string PreviousImage, string TargetImage, string[] Documents, string? ConfirmedObjectIdentity, string? ConfirmedImage);
+    string PreviousImage, string TargetImage, string[] Documents, string? ConfirmedObjectIdentity, string? ConfirmedImage,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PreviousReplicas,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetReplicas);
 internal sealed record CliCorrectivePublication(string PermissionId, string BindingId, string RevisionId, bool Revoked);
 internal sealed record CliCorrectivePlan(string DeploymentId, long ExpectedIncompleteDesiredGeneration, long? LastAppliedGeneration,
     string OriginalPlanId, string OriginalChangeSetId, string ResourcesReadyCheckpointId, string ResourcesReadyFingerprint,
@@ -60,12 +63,16 @@ internal static partial class PlanningPresentation
             member.HasManagedIdentity && !Id(member.ManagedIdentity) || member.HasAttemptId && !Id(member.AttemptId) ||
             member.HasOriginGeneration && member.OriginGeneration <= 0 || member.HasOperationId && !Text(member.OperationId, 256) ||
             member.HasConfirmedObjectIdentity && !Text(member.ConfirmedObjectIdentity, 256) ||
-            member.HasConfirmedImage && !Text(member.ConfirmedImage, 2048))
+            member.HasConfirmedImage && !Text(member.ConfirmedImage, 2048) ||
+            member.HasPreviousReplicas != member.HasTargetReplicas ||
+            member.HasPreviousReplicas && (member.PreviousReplicas is < 1 or > 10000 ||
+                member.TargetReplicas is < 1 or > 10000 || member.PreviousReplicas == member.TargetReplicas))
             throw InvalidCorrection();
         return new(member.ComponentId, member.WorkloadId, state, member.HasManagedIdentity ? member.ManagedIdentity : null,
             member.HasOriginGeneration ? member.OriginGeneration : null, member.HasOperationId ? member.OperationId : null,
             member.HasAttemptId ? member.AttemptId : null, member.PreviousImage, member.TargetImage, member.Documents.ToArray(),
-            member.HasConfirmedObjectIdentity ? member.ConfirmedObjectIdentity : null, member.HasConfirmedImage ? member.ConfirmedImage : null);
+            member.HasConfirmedObjectIdentity ? member.ConfirmedObjectIdentity : null, member.HasConfirmedImage ? member.ConfirmedImage : null,
+            member.HasPreviousReplicas ? member.PreviousReplicas : null, member.HasTargetReplicas ? member.TargetReplicas : null);
     }
 
     private static CliCorrectivePublication Publication(CorrectivePublicationReview publication) =>
@@ -88,6 +95,8 @@ internal sealed partial class CliTextPresenter
         foreach (var member in correction.Members)
         {
             _output.WriteLine($"Workload {member.ComponentId}/{member.WorkloadId}; {member.State}; previous image: {member.PreviousImage}; target image: {member.TargetImage}; documents: {string.Join(", ", member.Documents)}");
+            if (member.PreviousReplicas is { } previousReplicas)
+                _output.WriteLine($"Replicas: {previousReplicas} -> {member.TargetReplicas}.");
             if (member.ConfirmedObjectIdentity is { } identity)
                 _output.WriteLine($"Confirmed object: {identity}; confirmed image: {member.ConfirmedImage}; origin generation: {member.OriginGeneration}; operation: {member.OperationId}; attempt: {member.AttemptId}.");
         }
