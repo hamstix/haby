@@ -10,6 +10,9 @@ public abstract record ConfigurationRendererContract(ConfigurationRendererId Id,
 {
     /// <summary>Explicit equivalent producers share the ordinary consumer shape. Default remains exact.</summary>
     public virtual bool SupportsProducer(DurableActionExecutionKey producer) => producer == ProducerAction;
+    /// <summary>Exact producer capability for deferred shared ApplicationDelivery on confirmed Import or Provision.</summary>
+    public virtual string? SharedApplicationDeliverySlot(DurableActionExecutionKey producer) => null;
+
     public abstract ConfigurationObject Defaults { get; }
     public abstract bool ValidateOptions(ConfigurationObject options, bool complete);
     public abstract ConfigurationObject NormalizeOptions(ConfigurationObject options);
@@ -44,7 +47,10 @@ public sealed record ConfigurationRenderPin(ManifestLocalId Component, int Reque
     ConfigurationFormatterId? Formatter, ManifestLocalId? FormatterImplementation,
     ResourceTypeId Resource, ManifestLocalId ResourceLocalId, string OutputContract, string OutputKey, OperationId Producer, DurableActionExecutionKey ProducerAction,
     ConfigurationObject Defaults, ConfigurationObject Options,
-    ImmutableDictionary<string, ProfileOptionScope> OptionOrigins);
+    ImmutableDictionary<string, ProfileOptionScope> OptionOrigins)
+{
+    public string? SharedApplicationDeliverySlot { get; init; }
+}
 
 /// <summary>Explicit trusted build composition. No discovery, output access or material resolution.</summary>
 public sealed class ConfigurationRenderingCatalog
@@ -101,9 +107,14 @@ public sealed class ConfigurationRenderingCatalog
         if (!definition.ValidateOptions(complete, true)) return (null, "render.options.invalid");
         var matches = producers.Where(n => n.ResourceId == local.ResourceRef && definition.SupportsProducer(n.Action)).ToArray();
         if (matches.Length != 1) return (null, "render.producer.unavailable");
-        return (new(component, index, request.Renderer, renderer.Identity, definition.Formatter, formatter?.Identity,
-            definition.Resource, local.ResourceRef, definition.OutputContract, definition.OutputKey, matches[0].Id, matches[0].Action,
-            definition.NormalizeOptions(definition.Defaults), definition.NormalizeOptions(complete), origins.ToImmutableDictionary(StringComparer.Ordinal)), null);
+        var producer = matches[0];
+        var slot = SharedDeliverySlot(definition, producer.Action);
+        if (!ConfigurationRenderPinCodec.ValidSharedSlot(slot, producer.Action.Admission.Mode, definition.Formatter))
+            return (null, "render.formatter.unavailable");
+        return (new ConfigurationRenderPin(component, index, request.Renderer, renderer.Identity, definition.Formatter, formatter?.Identity,
+            definition.Resource, local.ResourceRef, definition.OutputContract, definition.OutputKey, producer.Id, producer.Action,
+            definition.NormalizeOptions(definition.Defaults), definition.NormalizeOptions(complete), origins.ToImmutableDictionary(StringComparer.Ordinal))
+        { SharedApplicationDeliverySlot = slot }, null);
     }
 
     public bool Supports(ConfigurationRenderPin pin)
@@ -150,7 +161,8 @@ public sealed class ConfigurationRenderingCatalog
     private static bool MatchesDefinition(ConfigurationRenderPin pin, ConfigurationRendererContract definition) =>
         definition.Formatter == pin.Formatter && definition.Resource == pin.Resource &&
         definition.OutputContract == pin.OutputContract && definition.OutputKey == pin.OutputKey &&
-        definition.SupportsProducer(pin.ProducerAction) && definition.ValidateOptions(pin.Options, true);
+        definition.SupportsProducer(pin.ProducerAction) && definition.ValidateOptions(pin.Options, true) &&
+        (pin.SharedApplicationDeliverySlot is null || SharedDeliverySlot(definition, pin.ProducerAction) == pin.SharedApplicationDeliverySlot);
 
     private bool HasExactFormatter(ConfigurationRenderPin pin) => pin.Formatter is { } formatter &&
         _formatters.TryGetValue(formatter, out var implementation) && implementation.Identity == pin.FormatterImplementation;
@@ -161,6 +173,14 @@ public sealed class ConfigurationRenderingCatalog
         (pin.Formatter is { } formatter
             ? pin.FormatterImplementation is { } implementation && _contracts.Supports(formatter, implementation)
             : pin.FormatterImplementation is null);
+
+    internal bool SupportsSharedApplicationDelivery(ConfigurationRenderPin pin, string slot) =>
+        pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference ||
+        pin.SharedApplicationDeliverySlot is { } exact && exact == slot;
+
+    private static string? SharedDeliverySlot(ConfigurationRendererContract definition, DurableActionExecutionKey producer) =>
+        producer.Admission.Mode is ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Provision
+            ? definition.SharedApplicationDeliverySlot(producer) : null;
 
     /// <summary>Delivery requires exact formatter and pure contract metadata, never a renderer instance.</summary>
     public bool SupportsDeliveryFormatter(ConfigurationRenderPin pin) =>

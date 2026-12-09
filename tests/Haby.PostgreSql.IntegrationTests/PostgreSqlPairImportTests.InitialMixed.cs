@@ -112,7 +112,7 @@ public sealed partial class PostgreSqlPairImportTests
                 {
                     var (clock, remaining) = cluster!.SuccessorTiming!.Value;
                     var entry = clock.GetTimestamp();
-                    var available = (int)Math.Clamp(remaining().TotalMilliseconds, 0, 195000);
+                    var available = (int)Math.Clamp(remaining().TotalMilliseconds, 0, 265000);
                     var success = false;
                     try
                     {
@@ -128,7 +128,7 @@ public sealed partial class PostgreSqlPairImportTests
                     }
                     finally
                     {
-                        var elapsed = (int)Math.Clamp(clock.GetElapsedTime(entry).TotalMilliseconds, 0, 250000);
+                        var elapsed = (int)Math.Clamp(clock.GetElapsedTime(entry).TotalMilliseconds, 0, 320000);
                         Console.WriteLine(FormattableString.Invariant($"Q320 staged submit-window {phase} {(success ? "Returned" : "Failed")} {elapsed} {available}"));
                     }
                 }
@@ -957,7 +957,8 @@ public sealed partial class PostgreSqlPairImportTests
             ct.ThrowIfCancellationRequested();
             using var waited = await invoke(["deployment", "generation", "wait", generation.DeploymentId, number,
                 "--request-id", request.RequestId, "--request-ms", Number(request.Settings.RequestMilliseconds)], true, ct);
-            return ReadStagedWait(StagedCliData(waited, "deployment generation wait", "observed"));
+            var bareDeadline = waited.RootElement.GetProperty("outcome"u8).ValueEquals("deadline"u8);
+            return ReadStagedWait(StagedCliData(waited, "deployment generation wait", bareDeadline ? "deadline" : "observed"), bareDeadline);
         }, ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token, stagedOrdinary: true);
         Assert.True(HasExactMigrationCompletion(applied, submittedProof.SubmittedId, generation.Generation));
         return generation;
@@ -990,7 +991,7 @@ public sealed partial class PostgreSqlPairImportTests
             ? MigrationWaitAdmissionFailure.InsufficientTime : null;
     }
 
-    internal const int StagedSubmitMilliseconds = 60000;
+    internal const int StagedSubmitMilliseconds = 75000;
     internal static string StagedSubmitHostOption() =>
         FormattableString.Invariant($"--Haby:WorkloadSubmission:RequestMilliseconds={StagedSubmitMilliseconds}");
 

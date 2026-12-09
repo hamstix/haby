@@ -17,6 +17,8 @@ internal static class ConfigurationRenderPinCodec
             w.WriteString("renderer"u8, p.Renderer.Value); w.WriteString("rendererImplementation"u8, p.RendererImplementation.Value);
             if ((p.Formatter is null) != (p.FormatterImplementation is null)) throw new InvalidDataException("Invalid formatter pair.");
             w.WriteString("formatter"u8, p.Formatter?.Value); w.WriteString("formatterImplementation"u8, p.FormatterImplementation?.Value);
+            if (!ValidSharedSlot(p.SharedApplicationDeliverySlot, p.ProducerAction.Admission.Mode, p.Formatter)) throw new InvalidDataException("Invalid shared slot.");
+            if (p.SharedApplicationDeliverySlot is { } slot) w.WriteString("sharedApplicationDeliverySlot"u8, slot);
             w.WriteString("resource"u8, p.Resource.Value); w.WriteString("resourceLocalId"u8, p.ResourceLocalId.Value); w.WriteString("outputContract"u8, p.OutputContract); w.WriteString("outputKey"u8, p.OutputKey);
             w.WriteString("producer"u8, p.Producer.Value);
             w.WriteStartObject("producerAction"u8);
@@ -40,6 +42,8 @@ internal static class ConfigurationRenderPinCodec
         var formatter = p.GetProperty("formatter"u8).GetString();
         var implementation = p.GetProperty("formatterImplementation"u8).GetString();
         if ((formatter is null) != (implementation is null)) throw new InvalidDataException("Invalid formatter pair.");
+        var slot = p.TryGetProperty("sharedApplicationDeliverySlot"u8, out var selected)
+            ? selected.GetString() ?? throw new InvalidDataException("Invalid shared slot.") : null;
         return new ConfigurationRenderPin(ManifestLocalId.Create(p.GetProperty("component"u8).GetString()!), p.GetProperty("request"u8).GetInt32(),
             ConfigurationRendererId.Create(p.GetProperty("renderer"u8).GetString()!), ManifestLocalId.Create(p.GetProperty("rendererImplementation"u8).GetString()!),
             formatter is null ? null : ConfigurationFormatterId.Create(formatter),
@@ -53,7 +57,8 @@ internal static class ConfigurationRenderPinCodec
                     "Profile" => ProfileOptionScope.Profile,
                     "Binding" => ProfileOptionScope.Binding,
                     _ => throw new InvalidDataException()
-                }, StringComparer.Ordinal));
+                }, StringComparer.Ordinal))
+        { SharedApplicationDeliverySlot = slot };
     }).ToImmutableArray();
     private static DurableActionExecutionKey Action(JsonElement a)
     {
@@ -71,9 +76,14 @@ internal static class ConfigurationRenderPinCodec
     private static ConfigurationObject Object(JsonElement p, string key) =>
         ConfigurationValueMapper.FromValidatedJson(p.GetProperty(key)) as ConfigurationObject ?? throw new InvalidDataException();
 
+    internal static bool ValidSharedSlot(string? slot, ResourceAcquisitionMode mode, ConfigurationFormatterId? formatter) =>
+        slot is null || (formatter is not null && mode is ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Provision &&
+            slot.Length <= 128 && !string.IsNullOrWhiteSpace(slot) && !slot.Any(char.IsControl));
+
     internal static void ValidateFrozen(ConfigurationRenderPin p, ProfileBindingRenderRequest r, NormalizedManifestSpec spec)
     {
         if ((p.Formatter is null) != (p.FormatterImplementation is null) ||
+            !ValidSharedSlot(p.SharedApplicationDeliverySlot, p.ProducerAction.Admission.Mode, p.Formatter) ||
             p.Renderer != r.Renderer || r.Binding.Target is not NormalizedLocalResourceTarget local ||
             !spec.Resources.TryGetValue(local.ResourceRef, out var resource) || resource.Type != p.Resource || p.ProducerAction.Admission.ResourceContract != p.Resource || local.ResourceRef != p.ResourceLocalId ||
             string.IsNullOrWhiteSpace(p.OutputContract) || string.IsNullOrWhiteSpace(p.OutputKey)) throw new InvalidDataException();

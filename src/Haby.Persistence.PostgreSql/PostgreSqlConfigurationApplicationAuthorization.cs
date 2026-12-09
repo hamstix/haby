@@ -24,7 +24,7 @@ public sealed class PostgreSqlConfigurationApplicationAuthorization(IDbContextFa
             foreach (var use in uses)
             {
                 token.ThrowIfCancellationRequested();
-                var association = await outputs.ConfirmReferenceDeliveryAsync(db, artifact, use, token);
+                var association = await outputs.ConfirmSharedDeliveryAsync(db, artifact, use, token);
                 if (association is null || !await HasUseAsync(db, use.Scope, token)) return false;
                 var expected = Row(artifact, use, association.Value);
                 var exact = saved.SingleOrDefault(x => x.ProjectionHash == expected.ProjectionHash);
@@ -48,7 +48,7 @@ public sealed class PostgreSqlConfigurationApplicationAuthorization(IDbContextFa
         var rows = new List<ConfigurationSharedUseRow>();
         foreach (var use in uses)
         {
-            var association = await outputs.ConfirmReferenceDeliveryAsync(db, artifact, use, token);
+            var association = await outputs.ConfirmSharedDeliveryAsync(db, artifact, use, token);
             if (association is null || !await HasUseAsync(db, use.Scope, token)) return false;
             rows.Add(Row(artifact, use, association.Value));
         }

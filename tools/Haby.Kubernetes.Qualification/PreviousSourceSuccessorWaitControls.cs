@@ -62,7 +62,24 @@ internal static class PreviousSourceSuccessorWaitControls
             expectedDecision: SuccessorWaitDecision.CheckpointBudgetInspectReturned);
         Console.WriteLine("PASS configured PreviousSource successor Wait: 29 continuity, reserve and terminal controls");
         await Check("staged pending continues on exact submitted checkpoint", "pending", expectedCalls: 2, staged: true);
-        await Check("staged bare deadline does not repeat", "deadline", staged: true);
+        await Check("staged first bare deadline continues on exact submitted checkpoint", "deadline", expectedCalls: 2, staged: true);
+        await Check("staged bare deadline followed by pending never makes a third call", "deadline",
+            expectedCalls: 2, staged: true, repeatIncomplete: true);
+        await Check("staged bare deadline followed by another deadline never makes a third call", "deadline",
+            expectedCalls: 2, staged: true, repeatIncomplete: true, repeatDeadline: true);
+        await Check("staged bare deadline with terminal member evidence refuses", "deadline",
+            changeReply: x => x.AppliedGeneration = 1, staged: true);
+        await Check("staged bare deadline refuses foreign desired generation", "deadline",
+            changeSaved: x => x.DesiredGeneration.Generation++, staged: true, rejected: true);
+        await Check("staged bare deadline refuses changed operation", "deadline",
+            changeSaved: x => x.WorkloadSubmission.Members[0].OperationId = "foreign", staged: true, rejected: true);
+        await Check("staged bare deadline refuses unavailable checkpoint", "deadline",
+            probeFailure: StatusCode.Unavailable, staged: true, rejected: true);
+        await Check("staged bare deadline refuses without full Wait and delivery time", "deadline",
+            remainingBeforeProbe: 71000, staged: true);
+        await Check("staged bare deadline rechecks the full reserve after reading", "deadline",
+            remainingAtProbe: 69999, staged: true);
+        await Check("staged bare deadline probe cannot spend Wait reserve", "deadline", stallProbe: true, staged: true);
         await Check("staged foreign operation refuses before repeat", "pending",
             changeSaved: x => x.WorkloadSubmission.Members[0].OperationId = "foreign", rejected: true, staged: true);
         await Check("staged cadence cannot spend cleanup reserve", "pending", remainingAtProbe: 69999, staged: true);
@@ -87,7 +104,7 @@ internal static class PreviousSourceSuccessorWaitControls
             double remainingBeforeProbe = 100000, double remainingAtProbe = 100000, int expectedRepeatMilliseconds = 42000,
             bool cancelAtProbe = false, bool changeAttempt = false, bool rejected = false, bool stallProbe = false, bool staged = false,
             SuccessorWaitDecision? expectedDecision = null, StatusCode? probeFailure = null, bool omitProgress = false,
-            ProbeClockMode? probeClockMode = null)
+            ProbeClockMode? probeClockMode = null, bool repeatIncomplete = false, bool repeatDeadline = false)
         {
             var generation = new GenerationRequest { DeploymentId = "test-deployment", Generation = 2 };
             var submitted = new WorkloadSubmissionProgress
@@ -149,9 +166,13 @@ internal static class PreviousSourceSuccessorWaitControls
                             new(Haby.Application.GenerationReadinessOutcome.Deadline, request.RequestId)) : result;
                         if (first != "deadline") result.Outcome = first;
                     }
+                    else if (repeatDeadline && requests.Count == 2)
+                    {
+                        result = MapHostReply(null, new(Haby.Application.GenerationReadinessOutcome.Deadline, request.RequestId));
+                    }
                     else
                     {
-                        var applied = requests.Count == expectedCalls && requests.Count > 1;
+                        var applied = requests.Count == expectedCalls && requests.Count > 1 && !repeatIncomplete;
                         var recipientsPending = requests.Count == 2 && !applied;
                         result.Outcome = "observed";
                         result.Stop = applied || recipientsPending ? "Complete" : "CallLimit";
@@ -200,7 +221,7 @@ internal static class PreviousSourceSuccessorWaitControls
             try
             {
                 var reply = await observed.WaitAsync(TimeSpan.FromSeconds(8));
-                if (rejected || reply.CurrentApplied != (expectedCalls > 1))
+                if (rejected || reply.CurrentApplied != (expectedCalls > 1 && !repeatIncomplete))
                     throw new Exception("Unexpected successor Wait result: " + name);
             }
             catch (Exception error) when (error is InvalidOperationException or OperationCanceledException or RpcException)

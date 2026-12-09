@@ -104,7 +104,17 @@ internal static class ConfiguredOperatorClientControls
         })
             if (StagedAcquisitionCases.ClassifyWaitRefusal(new(json), stderr) != expected)
                 throw new InvalidOperationException("Staged ordinary Wait failure classification differs.");
-        Console.WriteLine("PASS configured Staged Wait refusal categories and bounded redaction");
+        using var bareWaitJson = JsonDocument.Parse(bareWait);
+        if (!StagedAcquisitionCases.CanReadUnappliedWaitReply(new(bareWait), 3) ||
+            StagedAcquisitionCases.CanReadUnappliedWaitReply(new(bareWait), 1) ||
+            StagedAcquisitionCases.CanReadUnappliedWaitReply(new(bareWait.Replace("\"deadline\"", "\"unavailable\"", StringComparison.Ordinal)), 3) ||
+            StagedAcquisitionCases.CanReadUnappliedWaitReply(new(bareWait.Replace("\"total\":0", "\"total\":1", StringComparison.Ordinal)), 3))
+            throw new InvalidOperationException("Staged CLI deadline acceptance differs.");
+        var bareReply = PostgreSqlPairImportTests.ReadStagedWait(bareWaitJson.RootElement.GetProperty("data"u8), bareDeadline: true);
+        if (bareReply.Outcome != "deadline" || bareReply.RequestId != "private-synthetic" || bareReply.Total != 0 ||
+            bareReply.Members.Count != 0 || bareReply.HasSubmittedId || bareReply.CurrentReady || bareReply.CurrentApplied)
+            throw new InvalidOperationException("Staged CLI deadline cast changed request identity or invented proof.");
+        Console.WriteLine("PASS configured Staged Wait refusal categories, canonical deadline parsing and bounded redaction");
         Console.WriteLine("PASS configured-operator-client-controls exact-loopback-same-port; explicit-RPC-credential; explicit-CLI-config-credential; no-network");
     }
 }

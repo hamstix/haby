@@ -10,6 +10,9 @@ public sealed class ComposeConfigurationDocument(ConfigurationRenderingCatalog r
     ConfigurationFormatterCatalog formatters, IConfigurationOutputEvidence evidence,
     IEnumerable<IConfigurationResolutionBinding>? resolutionBindings = null)
 {
+    internal bool RequiresSharedUseValidation(ConfigurationRenderPin pin) =>
+        pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference || pin.SharedApplicationDeliverySlot is not null;
+
     internal ConfigurationResolutionPlan ResolutionPlan(ConfigurationDeliveryArtifact artifact, CancellationToken token) =>
         ConfigurationResolutionPlan.Build(artifact, rendering, resolutionBindings ?? [], token);
 
