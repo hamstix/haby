@@ -63,6 +63,7 @@ public sealed partial class PostgreSqlPairImportTests
         var maximumWait = stagedOrdinary ? 30000 : PreviousSourceSuccessorWaitMilliseconds;
         var minimumRepeat = stagedOrdinary ? maximumWait : PreviousSourceMinimumRepeatWaitMilliseconds;
         GenerationReadinessReply? previous = null;
+        var stagedBareFirst = false;
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -106,12 +107,14 @@ public sealed partial class PostgreSqlPairImportTests
                 return reply;
             }
 
-            if (stagedOrdinary && reply.Outcome != "observed" ||
+            if (stagedOrdinary && (stagedBareFirst || previous is not null && reply.Outcome != "observed") ||
                 !CanContinueSuccessorWait(reply, boundMember, submitted, generation))
             {
                 noteDecision?.Invoke(SuccessorWaitDecision.ReplyRejected);
                 return reply;
             }
+
+            stagedBareFirst = stagedOrdinary && reply.Outcome == "deadline";
 
             // Both the cadence and checkpoint read must leave time for a useful repeat and the delivery reserve.
             var probeBudget = timing.Remaining() - TimeSpan.FromMilliseconds(
@@ -161,7 +164,7 @@ public sealed partial class PostgreSqlPairImportTests
                 return reply;
             }
             if (!MatchesPublicWaitCheckpoint(saved, generation, submitted) ||
-                (!stagedOrdinary && saved.Progress is not null && !MatchesSuccessorWaitProgress(saved, generation, submitted)))
+                ((!stagedOrdinary || stagedBareFirst) && saved.Progress is not null && !MatchesSuccessorWaitProgress(saved, generation, submitted)))
             {
                 noteDecision?.Invoke(SuccessorWaitDecision.CheckpointMismatch);
                 throw new InvalidOperationException("Successor Wait checkpoint is no longer current.");

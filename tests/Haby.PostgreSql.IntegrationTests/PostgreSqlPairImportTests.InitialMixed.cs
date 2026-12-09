@@ -957,7 +957,8 @@ public sealed partial class PostgreSqlPairImportTests
             ct.ThrowIfCancellationRequested();
             using var waited = await invoke(["deployment", "generation", "wait", generation.DeploymentId, number,
                 "--request-id", request.RequestId, "--request-ms", Number(request.Settings.RequestMilliseconds)], true, ct);
-            return ReadStagedWait(StagedCliData(waited, "deployment generation wait", "observed"));
+            var bareDeadline = waited.RootElement.GetProperty("outcome"u8).ValueEquals("deadline"u8);
+            return ReadStagedWait(StagedCliData(waited, "deployment generation wait", bareDeadline ? "deadline" : "observed"), bareDeadline);
         }, ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token, stagedOrdinary: true);
         Assert.True(HasExactMigrationCompletion(applied, submittedProof.SubmittedId, generation.Generation));
         return generation;
