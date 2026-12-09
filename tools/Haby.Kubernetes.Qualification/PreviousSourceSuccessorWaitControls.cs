@@ -6,6 +6,8 @@ using Haby.PostgreSql.IntegrationTests;
 
 internal static class PreviousSourceSuccessorWaitControls
 {
+    private enum ProbeClockMode { CadenceOverrun, LateReturn }
+
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "ObservationReply")]
     private static extern GenerationReadinessReply MapHostReply(Haby.Operator.Host.ManifestOperatorService? receiver,
         Haby.Application.GenerationReadinessResult result);
@@ -52,8 +54,13 @@ internal static class PreviousSourceSuccessorWaitControls
         await Check("insufficient before the cadence", "deadline", remainingBeforeProbe: 76000, expectedDecision: SuccessorWaitDecision.CadenceBudget);
         await Check("canceled while inspecting", "deadline", cancelAtProbe: true, rejected: true, expectedDecision: SuccessorWaitDecision.CheckpointCanceled);
         await Check("changed observation attempt retains submission", "pending", expectedCalls: 2, changeAttempt: true);
-        await Check("probe cannot spend Wait reserve", "deadline", stallProbe: true, expectedDecision: SuccessorWaitDecision.CheckpointBudget);
-        Console.WriteLine("PASS configured PreviousSource successor Wait: 27 continuity, reserve and terminal controls");
+        await Check("cadence overrun never invokes the checkpoint", "deadline", probeClockMode: ProbeClockMode.CadenceOverrun,
+            expectedDecision: SuccessorWaitDecision.CheckpointBudgetBeforeInspect);
+        await Check("probe cannot spend Wait reserve", "deadline", stallProbe: true,
+            expectedDecision: SuccessorWaitDecision.CheckpointBudgetInspectInvoked);
+        await Check("checkpoint returns after the probe budget", "deadline", probeClockMode: ProbeClockMode.LateReturn,
+            expectedDecision: SuccessorWaitDecision.CheckpointBudgetInspectReturned);
+        Console.WriteLine("PASS configured PreviousSource successor Wait: 29 continuity, reserve and terminal controls");
         await Check("staged pending continues on exact submitted checkpoint", "pending", expectedCalls: 2, staged: true);
         await Check("staged bare deadline does not repeat", "deadline", staged: true);
         await Check("staged foreign operation refuses before repeat", "pending",
@@ -79,7 +86,8 @@ internal static class PreviousSourceSuccessorWaitControls
             Action<GenerationReadinessReply>? changeReply = null, Action<CommitReply>? changeSaved = null,
             double remainingBeforeProbe = 100000, double remainingAtProbe = 100000, int expectedRepeatMilliseconds = 42000,
             bool cancelAtProbe = false, bool changeAttempt = false, bool rejected = false, bool stallProbe = false, bool staged = false,
-            SuccessorWaitDecision? expectedDecision = null, StatusCode? probeFailure = null, bool omitProgress = false)
+            SuccessorWaitDecision? expectedDecision = null, StatusCode? probeFailure = null, bool omitProgress = false,
+            ProbeClockMode? probeClockMode = null)
         {
             var generation = new GenerationRequest { DeploymentId = "test-deployment", Generation = 2 };
             var submitted = new WorkloadSubmissionProgress
@@ -124,10 +132,11 @@ internal static class PreviousSourceSuccessorWaitControls
             using var cancel = new CancellationTokenSource();
             var requests = new HashSet<string>();
             var inspected = 0;
-            var remaining = stallProbe ? 77000 : remainingBeforeProbe;
+            var remaining = stallProbe || probeClockMode is not null ? 77000 : remainingBeforeProbe;
+            var clock = probeClockMode is null ? null : new MigrationPodSnapshotControls.ManualClock();
             SuccessorWaitDecision? decision = null;
             var observed = PostgreSqlPairImportTests.WaitForSubmittedSuccessorAsync(generation, submitted,
-                (TimeProvider.System, () => TimeSpan.FromMilliseconds(remaining)), (request, token) =>
+                ((TimeProvider?)clock ?? TimeProvider.System, () => TimeSpan.FromMilliseconds(remaining)), (request, token) =>
                 {
                     if (request.DeploymentId != generation.DeploymentId || request.Generation != 2 ||
                         request.Settings.RequestMilliseconds != (staged ? 30000 : requests.Count == 0 ? 42000 : expectedRepeatMilliseconds) ||
@@ -174,6 +183,7 @@ internal static class PreviousSourceSuccessorWaitControls
                         throw new Exception("Successor checkpoint probe lacks a bounded linked cancellation token.");
                     if (stallProbe)
                         await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    if (probeClockMode == ProbeClockMode.LateReturn) clock!.Advance(TimeSpan.FromSeconds(2));
                     remaining = remainingAtProbe;
                     if (probeFailure is { } status)
                         throw new RpcException(new Status(status, "protected-checkpoint-sentinel"));
@@ -185,6 +195,8 @@ internal static class PreviousSourceSuccessorWaitControls
                     changeSaved?.Invoke(saved);
                     return saved;
                 }, cancel.Token, stagedOrdinary: staged, noteDecision: staged ? null : value => decision = value);
+            if (clock is not null)
+                clock.Advance(TimeSpan.FromSeconds(probeClockMode == ProbeClockMode.CadenceOverrun ? 3 : 1));
             try
             {
                 var reply = await observed.WaitAsync(TimeSpan.FromSeconds(8));
@@ -196,7 +208,7 @@ internal static class PreviousSourceSuccessorWaitControls
                 if (!rejected) throw;
             }
             var expectedReads = expectedCalls - 1;
-            if (expectedCalls == 1 && (changeSaved is not null || remainingAtProbe != 100000 || cancelAtProbe || stallProbe || probeFailure is not null))
+            if (expectedCalls == 1 && (changeSaved is not null || remainingAtProbe != 100000 || cancelAtProbe || stallProbe || probeFailure is not null || probeClockMode == ProbeClockMode.LateReturn))
                 expectedReads++;
             if (requests.Count != expectedCalls || inspected != expectedReads)
                 throw new InvalidOperationException("Unexpected successor Wait call/read count: " + name);

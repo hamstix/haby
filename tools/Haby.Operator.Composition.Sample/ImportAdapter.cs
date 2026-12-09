@@ -79,7 +79,9 @@ internal static class ImportAdapter
             try
             {
                 var names = JsonSerializer.Deserialize(request.Input.Json, ImportJson.Default.Names);
-                return names is { Identity: "sample-service" } && binding.CredentialResource.Value == names.Resource &&
+                return names is { Identity: "sample-service" } &&
+                    binding is { Credentialless: false, CredentialResource: { } credentialResource } &&
+                    credentialResource.Value == names.Resource &&
                     binding.Input.Resources.Select(x => x.Resource.Value).ToHashSet(StringComparer.Ordinal).SetEquals(names.Companion is null ? [names.Resource] : [names.Resource, names.Companion]) &&
                     binding.Input.Resources.All(member => Read(member.Input) is { } input && input.Resource == member.Resource.Value &&
                         input.CredentialResource == names.Resource && input.Environment == binding.Environment.ToString());
