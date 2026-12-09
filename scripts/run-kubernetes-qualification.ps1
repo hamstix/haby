@@ -292,7 +292,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
             $result=@($record -cmatch '^Migration previous wait successor (return|no-reply) ')
             $returned=@($lines -cmatch '^Q331 migration wait successor (return|no-reply) ')
-            $validDecision=$decisions.Count -eq 1 -and $decisions[0] -cmatch '^Q331 migration wait-decision (ReplyRejected|CadenceBudget|CheckpointBudget|CheckpointCanceled|CheckpointDeadline|CheckpointFailed|CheckpointMismatch|RepeatBudget|RepeatStarted) ([01])$'
+            $validDecision=$decisions.Count -eq 1 -and $decisions[0] -cmatch '^Q331 migration wait-decision (ReplyRejected|CadenceBudget|CheckpointBudget(?:BeforeInspect|InspectInvoked|InspectReturned)|CheckpointCanceled|CheckpointDeadline|CheckpointFailed|CheckpointMismatch|RepeatBudget|RepeatStarted) ([01])$'
             if($validDecision){
                 $decision=$Matches[1]; $repeated=$Matches[2]
                 $validDecision=($successorSubmit -join ' ') -ceq 'submitted none none' -and

@@ -5,7 +5,8 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 internal enum SuccessorWaitDecision
 {
-    ReplyRejected, CadenceBudget, CheckpointBudget, CheckpointCanceled, CheckpointDeadline, CheckpointFailed,
+    ReplyRejected, CadenceBudget, CheckpointBudgetBeforeInspect, CheckpointBudgetInspectInvoked, CheckpointBudgetInspectReturned,
+    CheckpointCanceled, CheckpointDeadline, CheckpointFailed,
     CheckpointMismatch, RepeatBudget, RepeatStarted
 }
 
@@ -129,21 +130,27 @@ public sealed partial class PostgreSqlPairImportTests
             using var probe = CancellationTokenSource.CreateLinkedTokenSource(token, reserve.Token);
 
             CommitReply saved;
+            var inspectInvoked = false;
             try
             {
                 await Task.Delay(cadence, timing.Clock, probe.Token);
                 probe.Token.ThrowIfCancellationRequested();
+                inspectInvoked = true;
                 saved = await inspect(probe.Token);
             }
             catch (OperationCanceledException) when (reserve.IsCancellationRequested && !token.IsCancellationRequested)
             {
-                noteDecision?.Invoke(SuccessorWaitDecision.CheckpointBudget);
+                noteDecision?.Invoke(inspectInvoked
+                    ? SuccessorWaitDecision.CheckpointBudgetInspectInvoked
+                    : SuccessorWaitDecision.CheckpointBudgetBeforeInspect);
                 return reply;
             }
             catch (RpcException error) when (error.StatusCode == StatusCode.Cancelled &&
                 reserve.IsCancellationRequested && !token.IsCancellationRequested)
             {
-                noteDecision?.Invoke(SuccessorWaitDecision.CheckpointBudget);
+                noteDecision?.Invoke(inspectInvoked
+                    ? SuccessorWaitDecision.CheckpointBudgetInspectInvoked
+                    : SuccessorWaitDecision.CheckpointBudgetBeforeInspect);
                 return reply;
             }
             catch (Exception error) when (noteDecision is not null)
@@ -160,7 +167,7 @@ public sealed partial class PostgreSqlPairImportTests
             token.ThrowIfCancellationRequested();
             if (reserve.IsCancellationRequested)
             {
-                noteDecision?.Invoke(SuccessorWaitDecision.CheckpointBudget);
+                noteDecision?.Invoke(SuccessorWaitDecision.CheckpointBudgetInspectReturned);
                 return reply;
             }
             if (!MatchesPublicWaitCheckpoint(saved, generation, submitted) ||
@@ -203,8 +210,11 @@ public sealed partial class PostgreSqlPairImportTests
         member.OperationId.Length != 0;
 
     private static bool MatchesPublicWaitCheckpoint(CommitReply saved, GenerationRequest generation, WorkloadSubmissionProgress expected) =>
-        saved is { Status: CommitStatus.Found, DesiredGeneration: { } desired,
-            WorkloadStage: { Submission: "submitted", HasAppliedGeneration: true } stage, WorkloadSubmission: { } proof } &&
+        saved is
+        {
+            Status: CommitStatus.Found, DesiredGeneration: { } desired,
+            WorkloadStage: { Submission: "submitted", HasAppliedGeneration: true } stage, WorkloadSubmission: { } proof
+        } &&
         desired.DeploymentId == generation.DeploymentId && desired.Generation == generation.Generation &&
         proof.DeploymentId == generation.DeploymentId && proof.Generation == generation.Generation &&
         proof.DesiredGeneration == generation.Generation && proof.HasAppliedGeneration &&

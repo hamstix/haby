@@ -1331,8 +1331,8 @@ if($IsLinux){
                             $result.ExitCode=23
                             $result.Output+="`nQ331 migration boundary previous-proven"
                             $result.Output+="`nQ331 migration wait successor entry`nQ331 migration wait successor return deadline none 0 0 0 missing none none"
-                            if($operation -ceq 'migration-decision-hostile'){$result.Output+="`nQ331 migration wait-decision protected-decision-sentinel 0"}
-                            else{$result.Output+="`nQ331 migration wait-decision CheckpointDeadline 0"}
+                            if($operation -ceq 'migration-decision-hostile'){$result.Output+="`nQ331 migration wait-decision CheckpointBudgetInspectReturned-protected-decision-sentinel 0"}
+                            else{$result.Output+="`nQ331 migration wait-decision CheckpointBudgetInspectReturned 0"}
                             if($operation -ceq 'migration-decision-duplicate'){$result.Output+="`nQ331 migration wait-decision CheckpointMismatch 0"}
                         }
                         if($operation -ceq 'migration-previous'){
@@ -1506,7 +1506,7 @@ if($IsLinux){
             }
             $decisionLines=@($lines -cmatch '^Migration previous wait-decision')
             if($operation -cin @('migration-decision-valid','migration-decision-hostile','migration-decision-duplicate','migration-decision-unbound')){
-                $expectedDecision=if($operation -ceq 'migration-decision-valid'){'Migration previous wait-decision CheckpointDeadline 0'}
+                $expectedDecision=if($operation -ceq 'migration-decision-valid'){'Migration previous wait-decision CheckpointBudgetInspectReturned 0'}
                     else{'Migration previous wait-decision: invalid'}
                 if($decisionLines.Count -ne 1 -or $decisionLines[0] -cne $expectedDecision){
                     throw 'Closed PreviousSource Wait continuation receipt differed'
