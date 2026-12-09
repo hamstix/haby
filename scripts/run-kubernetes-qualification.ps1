@@ -130,6 +130,22 @@ function Assert-StagedEvidence($staged) {
         }
         $record.Add($failures[0])
     }
+    $incomplete=@($stagedLines | Where-Object { $_ -clike 'Q320 staged wait-incomplete*' })
+    if($incomplete.Count -gt 0){
+        $shapes='BareDeadline|ObservedPending|ObservedReadyRetirement|ObservedOther|Other'
+        $decisions='ReplyRejected|CadenceBudget|CheckpointBudgetBeforeInspect|CheckpointBudgetInspectInvoked|CheckpointBudgetInspectReturned|RepeatBudget|Unknown'
+        if($incomplete.Count -ne 1 -or $staged.ExitCode -eq 0 -or
+            $failures.Count -ne 1 -or $failures[0] -cne 'Q320 staged failure OrdinaryWait Assertion' -or
+            ($windowPhases -join ' ') -cne 'InitialSubmit OrdinarySubmit' -or
+            @($windows -cmatch '^Q320 staged submit-window (InitialSubmit|OrdinarySubmit) Returned ').Count -ne 2 -or
+            $incomplete[0] -cnotmatch ('^Q320 staged wait-incomplete ('+$shapes+') ('+$decisions+') [01] ([01] [01] [01] [01])$') -or
+            $Matches[3] -ceq '1 1 1 1' -or ($Matches[1] -ceq 'BareDeadline' -and $Matches[3] -cne '0 0 0 0') -or
+            ($Matches[1] -ceq 'ObservedPending' -and $Matches[3] -cnotlike '1 0 *') -or
+            ($Matches[1] -ceq 'ObservedReadyRetirement' -and $Matches[3] -cnotlike '1 1 0 *')){
+            throw 'Invalid staged Wait completion evidence.'
+        }
+        $record.Add($incomplete[0])
+    }
     $stagePrefix='Q320 staged submit-stage '
     $timingPrefix='Q320 staged submit-timing '
     $stages=@($stagedLines | Where-Object { $_ -clike 'Q320 staged submit-stage*' })
