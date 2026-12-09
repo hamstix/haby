@@ -51,13 +51,15 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor); options.Validate();
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(options.RequestMilliseconds);
+        var armedAt = TimeProvider.System.GetTimestamp();
         try
         {
             return await serialization.RunAsync(new(deployment, generation, OperationId.Create("submission")), async () =>
             {
-                var timing = PublicationFailureTiming.TryStart(logger);
+                var timing = PublicationFailureTiming.TryStart(logger, armedAt);
                 var steps = new Steps(this, deployment, generation, actor, handoff, timing);
                 var result = await new SubmitWorkloadGeneration(steps).ExecuteAsync(budget.Token);
+                timing?.MarkCaptureFailureObserved();
                 var failure = timing is null ? null : PublicationFailureTiming.Classify(result);
                 var failedAt = failure?.Stage == SubmissionFailureStage.Publication ? timing?.FailureStage : null;
                 var cancellation = failure is { } classified

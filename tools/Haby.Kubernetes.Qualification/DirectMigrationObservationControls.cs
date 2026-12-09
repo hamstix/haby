@@ -51,6 +51,7 @@ internal static class DirectMigrationObservationControls
         CheckPublicationTiming();
         CheckSubmissionPrefixTiming();
         CheckSubmissionTerminalTiming();
+        await CheckCaptureBudgetTimingAsync();
     }
 
     private static readonly SubmissionTimingFailure CancelledPublication =
@@ -285,6 +286,68 @@ internal static class DirectMigrationObservationControls
             timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Contains(" Confirm ", StringComparison.Ordinal))
             throw new InvalidOperationException("Confirmation diagnostics escaped the exact Deployment subject.");
         Console.WriteLine("PASS configured bounded typed terminal timing and cancellation controls");
+    }
+
+    private static async Task CheckCaptureBudgetTimingAsync()
+    {
+        var clock = new MigrationPodSnapshotControls.ManualClock();
+        var deployment = Haby.Domain.ApplicationDeploymentId.New();
+        var serialize = new Haby.Application.DurableOperationSerialization();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = serialize.RunDeploymentAsync(deployment, async () =>
+        {
+            await release.Task;
+            return true;
+        }, default);
+        var armedAt = clock.GetTimestamp();
+        var candidate = serialize.RunDeploymentAsync(deployment, () =>
+        {
+            var timing = new PublicationFailureTiming(clock, armedAt);
+            var failure = new SubmissionTimingFailure(SubmissionFailureStage.Deployment, SubmissionFailureOutcome.Cancelled);
+            timing.BeginDeploymentSubject();
+            timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
+            timing.CompleteDeployment();
+            timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
+            timing.EnterConfirmation(SubmissionConfirmationBoundary.Write);
+            timing.CompleteConfirmation();
+            clock.Advance(TimeSpan.FromSeconds(29));
+            timing.EnterConfirmation(SubmissionConfirmationBoundary.Capture);
+            var incomplete = timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly);
+            if (!incomplete.EndsWith(" Confirm Write Capture", StringComparison.Ordinal))
+                throw new InvalidOperationException("Capture emitted timing before the typed failure.");
+            clock.Advance(TimeSpan.FromSeconds(4));
+            timing.MarkCaptureFailureObserved();
+            timing.Enter(PublicationTimingStage.Closure);
+            clock.Advance(TimeSpan.FromSeconds(9));
+            timing.Pause();
+            var fields = timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly).Split(' ');
+            if (fields.Length != 39 || fields[10] != "9000" || fields[28] != "42000" ||
+                fields[37] != "46000" || fields[38] != "4000")
+                throw new InvalidOperationException("Capture timing mixed serialized admission, unwind, or closure.");
+            timing.CompleteConfirmation();
+            timing.EnterConfirmation(SubmissionConfirmationBoundary.Commit);
+            if (!timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly)
+                .EndsWith(" Confirm Capture Commit", StringComparison.Ordinal))
+                throw new InvalidOperationException("Capture timing escaped its active phase.");
+            timing.BeginDeploymentSubject();
+            timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
+            timing.CompleteDeployment();
+            timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
+            timing.EnterConfirmation(SubmissionConfirmationBoundary.Write);
+            timing.CompleteConfirmation();
+            timing.EnterConfirmation(SubmissionConfirmationBoundary.Capture);
+            if (!timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly)
+                .EndsWith(" Confirm Write Capture", StringComparison.Ordinal))
+                throw new InvalidOperationException("A new subject inherited a previous typed failure sample.");
+            return ValueTask.FromResult(true);
+        }, default);
+        if (candidate.IsCompleted)
+            throw new InvalidOperationException("Capture timing control did not wait for serialized admission.");
+        clock.Advance(TimeSpan.FromSeconds(17));
+        release.SetResult();
+        await held;
+        await candidate;
+        Console.WriteLine("PASS configured Capture timing includes serialized admission and excludes failure closure");
     }
 
     private static void CheckPureStagedLifecycle()

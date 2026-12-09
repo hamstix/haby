@@ -35,6 +35,13 @@ public sealed partial class HostFailureDiagnosticsTests
         Assert.False(CompositionExceptionDiagnostics.IsPublicationTiming(confirmation + "Write " + secret));
         Assert.False(CompositionExceptionDiagnostics.IsPublicationTiming(deployment + " Frontier LockedMarker Handler Confirm None Setup"));
         Assert.False(CompositionExceptionDiagnostics.IsPublicationTiming(valid + " Frontier Handler Confirmation Confirm None Setup"));
+        var capture = confirmation + "Write Capture ";
+        Assert.True(CompositionExceptionDiagnostics.IsPublicationTiming(capture + "59000 980"));
+        Assert.False(CompositionExceptionDiagnostics.IsPublicationTiming(capture + "59000 -1"));
+        Assert.False(CompositionExceptionDiagnostics.IsPublicationTiming(capture + "59000 66001"));
+        Assert.False(CompositionExceptionDiagnostics.IsPublicationTiming(capture + "360001 980"));
+        Assert.False(CompositionExceptionDiagnostics.IsPublicationTiming(capture + "59000 " + secret));
+        Assert.False(CompositionExceptionDiagnostics.IsPublicationTiming(confirmation + "Capture Commit 59000 980"));
         var stage = CompositionDiagnosticStage.DiagnosticSentinel;
         var observed = new List<string>();
         using var provider = new CompositionExceptionDiagnostics(identity, () => stage,
