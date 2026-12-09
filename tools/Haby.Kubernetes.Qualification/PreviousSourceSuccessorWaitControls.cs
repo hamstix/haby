@@ -97,6 +97,28 @@ internal static class PreviousSourceSuccessorWaitControls
             read.AppliedGeneration != 1 || read.Stop != "RequestDeadline" || read.Members is not
                 [{ Subject: "Workload/worker/main", Budget: "Active", Outcome: "Pending", AttemptId: "current-attempt" }])
             throw new InvalidOperationException("Staged CLI Wait omitted required live proof.");
+        foreach (var cut in new[] { SuccessorWaitDecision.CadenceBudget, SuccessorWaitDecision.CheckpointBudgetBeforeInspect,
+            SuccessorWaitDecision.CheckpointBudgetInspectInvoked, SuccessorWaitDecision.CheckpointBudgetInspectReturned,
+            SuccessorWaitDecision.RepeatBudget })
+        {
+            var deadline = MapHostReply(null, new(Haby.Application.GenerationReadinessOutcome.Deadline, "private-request"));
+            if (PostgreSqlPairImportTests.StagedWaitIncompleteEvidence(deadline, "private-submitted", 2, cut, false) !=
+                $"Q320 staged wait-incomplete BareDeadline {cut} 0 0 0 0 0")
+                throw new InvalidOperationException("Staged deadline cutoff receipt differs.");
+        }
+        if (PostgreSqlPairImportTests.StagedWaitIncompleteEvidence(read, "exact-submitted", 2, SuccessorWaitDecision.ReplyRejected, true) !=
+            "Q320 staged wait-incomplete ObservedPending ReplyRejected 1 1 0 0 0")
+            throw new InvalidOperationException("Staged repeated Pending receipt differs.");
+        read.CurrentReady = true;
+        read.Stop = "Complete";
+        read.CompletionReason = "old-recipients-present";
+        read.Members[0].Outcome = "Ready";
+        read.Members[0].Code = "ready";
+        if (PostgreSqlPairImportTests.StagedWaitIncompleteEvidence(read, "exact-submitted", 2, SuccessorWaitDecision.ReplyRejected, true) !=
+            "Q320 staged wait-incomplete ObservedReadyRetirement ReplyRejected 1 1 1 0 0" ||
+            PostgreSqlPairImportTests.StagedWaitIncompleteEvidence(read, "private-submitted", 2, (SuccessorWaitDecision)100, false) !=
+            "Q320 staged wait-incomplete ObservedOther Unknown 0 0 1 0 0")
+            throw new InvalidOperationException("Staged retirement or mismatch receipt differs.");
         Console.WriteLine("PASS configured staged ordinary Wait: exact checkpoint, fresh request, deadline and terminal controls");
 
         static async Task Check(string name, string first, int expectedCalls = 1,
