@@ -13,7 +13,7 @@ internal sealed record CompositionDiagnosticIdentity(string Source, string Sampl
 internal sealed record CompositionExceptionRecord(CompositionDiagnosticIdentity Identity, CompositionDiagnosticStage Stage, string Type, string[] Frames);
 
 internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdentity identity,
-    Func<CompositionDiagnosticStage> stage, Action<string> write, Action<string>? writePublication = null, Action<string>? writeWait = null) : ILoggerProvider
+    Func<CompositionDiagnosticStage> stage, Action<string> write, Action<string>? writePublication = null, Action<string>? writeWait = null, Action<string>? writeCheckpoint = null) : ILoggerProvider
 {
     internal const int MaxRecords = 16;
     internal const int MaxFrames = 24;
@@ -26,6 +26,43 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     internal const int WaitMaximumBytes = 96;
     internal const string WaitCategory = "Haby.Persistence.PostgreSql.PostgreSqlOperatorRolloutObservation";
     private int _waitRecords;
+    private int _checkpointRecords;
+    internal const int CheckpointMaximumBytes = 96;
+    internal static bool IsCheckpointNonce(string? nonce) => nonce is { Length: 32 } && nonce.All(char.IsAsciiHexDigit);
+
+    internal static string? CheckpointEvidence(IEnumerable<ActivityEvent> events)
+    {
+        var shape = string.Join(' ', events.Take(7).Select(e => e.Name));
+        return shape switch
+        {
+            "" or "read" or "read complete" or "read complete read" => "Incomplete 0",
+            "read reuse" or "read reuse complete" or "read reuse complete read" or "read complete read reuse" => "Incomplete 1",
+            "read reuse complete read reuse" => "Incomplete 2",
+            "read complete read complete" => "Complete 0",
+            "read reuse complete read complete" or "read complete read reuse complete" => "Complete 1",
+            "read reuse complete read reuse complete" => "Complete 2",
+            _ => null
+        };
+    }
+
+    internal void RecordCheckpoint(string nonce, IEnumerable<ActivityEvent> events)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (_checkpointRecords != 0 || !IsCheckpointNonce(nonce) || writeCheckpoint is null ||
+                    CheckpointEvidence(events) is not { } receipt) return;
+                _checkpointRecords++;
+                writeCheckpoint(nonce + " " + receipt);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    internal static bool IsCheckpointEvidenceFor(string line, string nonce) =>
+        IsCheckpointNonce(nonce) && line.StartsWith(nonce + " ", StringComparison.Ordinal) &&
+        line[33..] is "Incomplete 0" or "Incomplete 1" or "Incomplete 2" or "Complete 0" or "Complete 1" or "Complete 2";
     private readonly CompositionDiagnosticIdentity _identity = new(Hex(identity.Source, 40), Hex(identity.SampleSha256, 64),
         Hex(identity.PersistenceSha256, 64), Hex(identity.ApplicationSha256, 64), Hex(identity.TestSource, 40), Hex(identity.TestSha256, 64));
 
@@ -45,7 +82,8 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
             return value is null ? null : new(value, () => new FileInfo(stagePath).Length <= 64 && Enum.TryParse<CompositionDiagnosticStage>(File.ReadAllText(stagePath), out var current) ? current : CompositionDiagnosticStage.Inactive,
                 line => File.AppendAllText(outputPath, line + Environment.NewLine),
                 line => File.AppendAllText(outputPath + ".publication", line + "\n"),
-                line => File.AppendAllText(outputPath + ".wait", line + "\n"));
+                line => File.AppendAllText(outputPath + ".wait", line + "\n"),
+                line => File.AppendAllText(outputPath + ".checkpoint", line + "\n"));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }

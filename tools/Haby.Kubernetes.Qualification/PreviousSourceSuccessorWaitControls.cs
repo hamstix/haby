@@ -149,6 +149,7 @@ internal static class PreviousSourceSuccessorWaitControls
             using var cancel = new CancellationTokenSource();
             var requests = new HashSet<string>();
             var inspected = 0;
+            var measuredPreInvoke = new List<TimeSpan>();
             var remaining = stallProbe || probeClockMode is not null ? 77000 : remainingBeforeProbe;
             var clock = probeClockMode is null ? null : new MigrationPodSnapshotControls.ManualClock();
             SuccessorWaitDecision? decision = null;
@@ -215,7 +216,8 @@ internal static class PreviousSourceSuccessorWaitControls
                     }
                     changeSaved?.Invoke(saved);
                     return saved;
-                }, cancel.Token, stagedOrdinary: staged, noteDecision: staged ? null : value => decision = value);
+                }, cancel.Token, stagedOrdinary: staged, noteDecision: staged ? null : value => decision = value,
+                    beforeInspect: measuredPreInvoke.Add);
             if (clock is not null)
                 clock.Advance(TimeSpan.FromSeconds(probeClockMode == ProbeClockMode.CadenceOverrun ? 3 : 1));
             try
@@ -233,6 +235,9 @@ internal static class PreviousSourceSuccessorWaitControls
                 expectedReads++;
             if (requests.Count != expectedCalls || inspected != expectedReads)
                 throw new InvalidOperationException("Unexpected successor Wait call/read count: " + name);
+            if (measuredPreInvoke.Count != inspected ||
+                probeClockMode == ProbeClockMode.LateReturn && measuredPreInvoke.Single() != TimeSpan.FromSeconds(1))
+                throw new InvalidOperationException("Checkpoint probe invocation or remaining budget differs: " + name);
             if (expectedDecision is not null && decision != expectedDecision)
                 throw new InvalidOperationException("Unexpected closed successor Wait decision: " + name);
         }

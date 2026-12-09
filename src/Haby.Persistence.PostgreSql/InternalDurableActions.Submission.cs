@@ -149,6 +149,8 @@ internal sealed partial class InternalDurableActions
                     binding.ProviderId.ToString() != loaded.Context.Provider.Instance.ToString() ||
                     binding.ConfigurationRevision != loaded.Context.Provider.Configuration.Value)
                     await RequireIdentityOriginCoreAsync(db, binding, OriginPurpose.HistoricalRead, token);
+                else if (System.Diagnostics.Activity.Current is { OperationName: "Haby.Fixture.CheckpointProbe" } probe)
+                    probe.AddEvent(new("reuse"));
                 identity = "confirmed"; authority = InternalRuntimePublication.BindingState(binding).Status == "Prepared" ? "available" : "revoked";
                 var permissions = await db.RuntimeConfigurationPermissions.AsNoTracking().Where(x => x.BindingId == binding.Id).ToArrayAsync(token);
                 var exact = documents.Select(x => x.RevisionId).ToArray();

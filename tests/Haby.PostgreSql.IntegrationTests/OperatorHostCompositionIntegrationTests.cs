@@ -150,6 +150,7 @@ public sealed partial class OperatorHostIntegrationTests
         private readonly string? _stagePath;
         private readonly string? _publicationPath;
         private readonly string? _waitPath;
+        private readonly string? _checkpointPath;
         internal CompositionProcess(string binary, string connection, string working, string[] args, bool retainDiagnostics = false)
         {
             var start = new ProcessStartInfo("dotnet")
@@ -191,6 +192,7 @@ public sealed partial class OperatorHostIntegrationTests
                 start.Environment["HABY_TEST_COMPOSITION_RECORDS"] = recordsPath;
                 _publicationPath = recordsPath + ".publication";
                 _waitPath = recordsPath + ".wait";
+                _checkpointPath = recordsPath + ".checkpoint";
             }
             _process = Process.Start(start)!;
             _error = _process.StandardError.ReadToEndAsync();
@@ -211,6 +213,10 @@ public sealed partial class OperatorHostIntegrationTests
             CompositionExceptionDiagnostics.PublicationMaximumBytes, CompositionExceptionDiagnostics.IsPublicationTiming);
         internal string? ReadWaitTiming() => ReadDiagnostic(_waitPath,
             CompositionExceptionDiagnostics.WaitMaximumBytes, CompositionExceptionDiagnostics.IsWaitTiming);
+
+        internal string? ReadCheckpoint(string nonce) => ReadDiagnostic(_checkpointPath,
+            CompositionExceptionDiagnostics.CheckpointMaximumBytes,
+            line => CompositionExceptionDiagnostics.IsCheckpointEvidenceFor(line, nonce))?[33..];
 
         private static string? ReadDiagnostic(string? path, int maximumBytes, Func<string, bool> validate)
         {

@@ -359,6 +359,23 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             }else{$record.Add('Migration previous publication-timing: invalid')}
         }
     }
+    if($Mode -ceq 'previous'){
+        $checkpointPrefix='Q331 migration checkpoint-probe '
+        $checkpoint=@($lines | Where-Object { $_.StartsWith($checkpointPrefix, [StringComparison]::Ordinal) })
+        if($checkpoint.Count -gt 0){
+            $checkpointPattern='^Q331 migration checkpoint-probe ([0-9]{1,6}) ([0-9]{1,6}) (Returned|Cancelled|Failed) (Absent 0|(?:Complete|Incomplete) [012])$'
+            $checkpointSubmit=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
+            $checkpointWait=[Array]::IndexOf($lines,'Q331 migration wait successor entry')
+            if($checkpoint.Count -eq 1 -and $checkpoint[0] -cmatch $checkpointPattern -and
+                [int]$Matches[1] -le 360000 -and [int]$Matches[2] -le 360000 -and
+                ($successorSubmit -join ' ') -ceq 'submitted none none' -and
+                @($lines -ceq 'Q331 migration wait successor entry').Count -eq 1 -and
+                $checkpointSubmit -ge 0 -and $checkpointSubmit -lt $checkpointWait -and
+                $checkpointWait -lt [Array]::IndexOf($lines,$checkpoint[0])){
+                $record.Add($checkpoint[0].Replace($checkpointPrefix, 'Migration previous checkpoint-probe ', [StringComparison]::Ordinal))
+            }else{$record.Add('Migration previous checkpoint-probe: invalid')}
+        }
+    }
     $boundaries=@('delivery-start','delivery-complete','terminal-checks-complete','composition-stopped')
     if($Mode -ceq 'previous'){$boundaries=@('previous-proven')+$boundaries}
     $expectedBoundaries=@($boundaries | ForEach-Object { "Q331 migration boundary $_" })

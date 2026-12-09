@@ -19,13 +19,18 @@ public sealed partial class PostgreSqlPairImportTests
         ManifestOperator.ManifestOperatorClient client, GenerationRequest generation, WorkloadSubmissionProgress submitted,
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
         Func<Func<Task<GenerationReadinessReply>>, Task<GenerationReadinessReply>> diagnoseFirst,
-        Func<string?> readFirstTiming, CancellationToken token)
+        Func<string?> readFirstTiming, Func<string, string?> readCheckpoint, CancellationToken token)
     {
         const string step = "successor";
         Console.WriteLine("Q331 migration wait successor entry");
         var calls = 0;
         GenerationReadinessReply? lastReply = null;
         SuccessorWaitDecision? decision = null;
+        string? nonce = null;
+        string? probeTiming = null;
+        var probeRemaining = TimeSpan.Zero;
+        long budgetSampledAt = 0;
+        var probeEnabled = Environment.GetEnvironmentVariable("HABY_TEST_PREVIOUS_CHECKPOINT") == "1";
         try
         {
             return await WaitForSubmittedSuccessorAsync(generation, submitted, timing,
@@ -36,8 +41,38 @@ public sealed partial class PostgreSqlPairImportTests
                     lastReply = await CallMigrationWaitAsync(() => ++calls == 1 ? diagnoseFirst(Call) : Call(), step);
                     return lastReply;
                 },
-                ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token,
-                noteDecision: value => decision = value);
+                async ct =>
+                {
+                    if (!probeEnabled || nonce is not null)
+                        return await client.GetGenerationAsync(generation, cancellationToken: ct);
+                    nonce = Guid.NewGuid().ToString("N");
+                    var headers = new Metadata { { "haby-fixture-checkpoint", nonce } };
+                    var start = timing.Clock.GetTimestamp();
+                    var available = probeRemaining - timing.Clock.GetElapsedTime(budgetSampledAt, start);
+                    var outcome = "Failed";
+                    try
+                    {
+                        var reply = await client.GetGenerationAsync(generation,
+                            headers, cancellationToken: ct);
+                        outcome = "Returned";
+                        return reply;
+                    }
+                    catch (Exception error) when (error is OperationCanceledException or RpcException { StatusCode: StatusCode.Cancelled })
+                    {
+                        outcome = "Cancelled";
+                        throw;
+                    }
+                    finally
+                    {
+                        var elapsed = timing.Clock.GetElapsedTime(start);
+                        probeTiming = CheckpointProbeTiming(available, elapsed, outcome);
+                    }
+                }, token, noteDecision: value => decision = value,
+                beforeInspect: probeEnabled ? value =>
+                {
+                    probeRemaining = value;
+                    budgetSampledAt = timing.Clock.GetTimestamp();
+                } : null);
         }
         finally
         {
@@ -45,6 +80,8 @@ public sealed partial class PostgreSqlPairImportTests
                 Console.WriteLine($"Q331 migration wait {step} {MigrationWaitEvidence(lastReply, submitted.SubmittedId)}");
             if (calls == 1 && readFirstTiming() is { } firstTiming)
                 Console.WriteLine("Q331 migration wait-timing " + firstTiming);
+            if (nonce is not null && probeTiming is not null)
+                Console.WriteLine("Q331 migration checkpoint-probe " + probeTiming + " " + (readCheckpoint(nonce) ?? "Absent 0"));
             if (decision is { } recorded)
                 Console.WriteLine($"Q331 migration wait-decision {recorded} {(calls > 1 ? 1 : 0)}");
         }
@@ -55,7 +92,7 @@ public sealed partial class PostgreSqlPairImportTests
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
         Func<GenerationWaitRequest, CancellationToken, Task<GenerationReadinessReply>> wait,
         Func<CancellationToken, Task<CommitReply>> inspect, CancellationToken token, bool stagedOrdinary = false,
-        Action<SuccessorWaitDecision>? noteDecision = null)
+        Action<SuccessorWaitDecision>? noteDecision = null, Action<TimeSpan>? beforeInspect = null)
     {
         if (!IsExactSuccessorSubmission(submitted, generation))
             throw new InvalidOperationException("Successor Wait lacks exact submitted proof.");
@@ -126,6 +163,7 @@ public sealed partial class PostgreSqlPairImportTests
                 noteDecision?.Invoke(SuccessorWaitDecision.CadenceBudget);
                 return reply;
             }
+            var probeStarted = beforeInspect is null ? 0 : timing.Clock.GetTimestamp();
             using var reserve = new CancellationTokenSource(probeBudget, timing.Clock);
             using var probe = CancellationTokenSource.CreateLinkedTokenSource(token, reserve.Token);
 
@@ -136,6 +174,7 @@ public sealed partial class PostgreSqlPairImportTests
                 await Task.Delay(cadence, timing.Clock, probe.Token);
                 probe.Token.ThrowIfCancellationRequested();
                 inspectInvoked = true;
+                beforeInspect?.Invoke(probeBudget - timing.Clock.GetElapsedTime(probeStarted));
                 saved = await inspect(probe.Token);
             }
             catch (OperationCanceledException) when (reserve.IsCancellationRequested && !token.IsCancellationRequested)
@@ -179,6 +218,9 @@ public sealed partial class PostgreSqlPairImportTests
             previous = reply;
         }
     }
+
+    internal static string CheckpointProbeTiming(TimeSpan remaining, TimeSpan elapsed, string outcome) =>
+        FormattableString.Invariant($"{Math.Clamp((long)remaining.TotalMilliseconds, 0, 360000)} {Math.Clamp((long)elapsed.TotalMilliseconds, 0, 360000)} {outcome}");
 
     private static bool CanContinueSuccessorWait(GenerationReadinessReply reply, GenerationReadinessMember? member,
         WorkloadSubmissionProgress submitted, GenerationRequest generation)

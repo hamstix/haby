@@ -170,9 +170,33 @@ public sealed partial class HostFailureDiagnosticsTests
         public override string Message => throw new InvalidOperationException("SECRET-MESSAGE-MUST-NOT-BE-READ");
         public override string ToString() => throw new InvalidOperationException("SECRET-EXCEPTION-MUST-NOT-BE-FORMATTED");
     }
+    private static void CheckCheckpointEvidence()
+    {
+        const string nonce = "1324354657687980a1b2c3d4e5f61728";
+        var records = new List<string>();
+        var recorder = new CompositionExceptionDiagnostics(new(new string('a', 40), new string('b', 64),
+            new string('c', 64), new string('d', 64), new string('e', 40), new string('f', 64)),
+            () => CompositionDiagnosticStage.Inactive, _ => { }, writeCheckpoint: records.Add);
+        static System.Diagnostics.ActivityEvent[] Events(params string[] values) =>
+            values.Select(value => new System.Diagnostics.ActivityEvent(value)).ToArray();
+        Assert.Equal("Complete 0", CompositionExceptionDiagnostics.CheckpointEvidence(Events("read", "complete", "read", "complete")));
+        Assert.Equal("Incomplete 0", CompositionExceptionDiagnostics.CheckpointEvidence(Events()));
+        Assert.Equal("Incomplete 2", CompositionExceptionDiagnostics.CheckpointEvidence(Events("read", "reuse", "complete", "read", "reuse")));
+        Assert.Null(CompositionExceptionDiagnostics.CheckpointEvidence(Events("read", "private-sentinel")));
+        recorder.RecordCheckpoint("private-sentinel", Events("read"));
+        recorder.RecordCheckpoint(nonce, Events("read", "reuse", "complete", "read", "complete"));
+        recorder.RecordCheckpoint(nonce, Events("read"));
+        var entry = Assert.Single(records);
+        Assert.True(CompositionExceptionDiagnostics.IsCheckpointEvidenceFor(entry, nonce));
+        Assert.False(CompositionExceptionDiagnostics.IsCheckpointEvidenceFor(entry, new string('0', 32)));
+        Assert.False(CompositionExceptionDiagnostics.IsCheckpointEvidenceFor(entry + " private-sentinel", nonce));
+        Assert.EndsWith("Complete 1", entry);
+    }
+
     [Fact]
     public async Task Composition_exception_sentinel_captures_only_bounded_stage_type_frames_and_preserves_primary_failure()
     {
+        CheckCheckpointEvidence();
         const string secret = "SECRET-MATERIAL /private/credential C:\\private\\subject";
         var retainedDirectory = Environment.GetEnvironmentVariable("HABY_TEST_TIMING_DIRECTORY");
         var retainedName = "composition-" + Guid.NewGuid().ToString("N");

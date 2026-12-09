@@ -124,6 +124,7 @@ jobs:
         shell: pwsh
         env:
           CONFIGURED_MEMBER: ${{ matrix.contour }}
+          HABY_TEST_PREVIOUS_CHECKPOINT: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate == '' && inputs.contour == 'configured-deployment' && matrix.contour == 'previous' && '1' || '0' }}
         run: |
           $options = switch -CaseSensitive ($env:CONFIGURED_MEMBER) {
             'history' { @{ ConfiguredHistory = $true } }

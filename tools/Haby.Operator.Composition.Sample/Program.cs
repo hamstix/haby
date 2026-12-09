@@ -3,6 +3,8 @@ using Haby.Domain;
 using Haby.TestDiagnostics;
 using System.Security.Claims;
 using Grpc.Core;
+using Grpc.Core.Interceptors;
+using System.Diagnostics;
 using Haby.Operator.Composition.Sample.Wire;
 using Haby.Operator.Host;
 using Haby.PostgreSql;
@@ -23,7 +25,14 @@ await using var app = await OperatorHostApplication.BuildComposedMigratedAsync(a
     if (configuration.GetValue<bool>("Sample:InterruptStagedImport"))
         services.AddSingleton<IPostgreSqlImportFaultHooks, StagedImportInterruptions>();
     if (CompositionExceptionDiagnostics.FromEnvironment() is { } diagnostics)
+    {
         services.AddLogging(logging => logging.AddProvider(diagnostics).AddFilter<CompositionExceptionDiagnostics>((category, level) => true));
+        if (Environment.GetEnvironmentVariable("HABY_TEST_PREVIOUS_CHECKPOINT") == "1")
+        {
+            services.AddSingleton(diagnostics);
+            services.AddGrpc(options => options.Interceptors.Add<CheckpointProbeInterceptor>());
+        }
+    }
     services.AddSingleton(provider => new SampleValue(
         configuration["Sample:Value"] ?? throw new InvalidOperationException("Sample:Value is required."),
         provider.GetRequiredService<TimeProvider>()));
@@ -49,6 +58,22 @@ internal sealed class ProbeService(SampleValue value) : CompositionProbe.Composi
             throw new InvalidOperationException("Authenticated operator actor is required."),
         UtcYear = value.Clock.GetUtcNow().Year
     });
+}
+
+internal sealed class CheckpointProbeInterceptor(CompositionExceptionDiagnostics diagnostics) : Interceptor
+{
+    public override async Task<TResponse> UnaryServerHandler<TRequest, TResponse>(TRequest request,
+        ServerCallContext context, UnaryServerMethod<TRequest, TResponse> continuation)
+    {
+        if (context.Method is not "/haby.operator.v1alpha1.ManifestOperator/GetGeneration" ||
+            context.RequestHeaders.Where(h => h.Key == "haby-fixture-checkpoint").Take(2).ToArray() is not [var header] ||
+            !CompositionExceptionDiagnostics.IsCheckpointNonce(header.Value))
+            return await continuation(request, context);
+
+        using var probe = new Activity("Haby.Fixture.CheckpointProbe").Start();
+        try { return await continuation(request, context); }
+        finally { diagnostics.RecordCheckpoint(header.Value, probe.Events); }
+    }
 }
 
 internal sealed class StagedImportInterruptions : IPostgreSqlImportFaultHooks
