@@ -22,6 +22,14 @@ public interface IOperatorWorkloadSubmission
     ValueTask<WorkloadSubmissionProgress?> ReadAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token);
 }
 
+public sealed record OperatorGenerationSnapshot(DurableDesiredGeneration Desired, WorkloadSubmissionProgress? Submission);
+
+/// <summary>Reads exact generation and submission evidence from one catalog snapshot.</summary>
+public interface IOperatorGenerationQuery
+{
+    ValueTask<OperatorGenerationSnapshot?> ReadGenerationAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token);
+}
+
 internal interface IAdoptionWorkloadSubmission
 {
     ValueTask<WorkloadSubmissionResult> SubmitWithHandoffAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,
