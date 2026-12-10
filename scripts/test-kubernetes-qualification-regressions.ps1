@@ -5,6 +5,25 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-evidence.ps1')
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-diagnostics.ps1')
 & (Join-Path $PSScriptRoot 'test-k28-diagnostics.ps1')
+$probeRefusals=[ordered]@{
+    'Error response from daemon: container 0123456789ab is not running'='container-unavailable'
+    'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'='runtime-unavailable'
+    'error: stat /etc/rancher/k3s/k3s.yaml: no such file or directory'='kubeconfig-missing'
+    'The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?'='local-connect-refused'
+    'Unable to connect to the server: tls: private TLS details'='local-tls-failed'
+    'Error from server (ServiceUnavailable): private API details'='api-unavailable'
+    'private-sentinel'='unknown'
+    "Error from server (ServiceUnavailable): privateAPI`nsecond-line"='unknown'
+}
+foreach($entry in $probeRefusals.GetEnumerator()){
+    if((Get-QualificationApiReadyFailure ([pscustomobject]@{ExitCode=1;Output='';Error=$entry.Key}) 'unknown') -cne $entry.Value){
+        throw 'Closed API readiness classifier differs'
+    }
+}
+if((Get-QualificationApiReadyFailure $null 'command-deadline') -cne 'command-deadline' -or
+    (Get-QualificationApiReadyFailure ([pscustomobject]@{ExitCode=1;Output='ambiguous';Error=($probeRefusals.Keys|Select-Object -First 1)}) 'unknown') -cne 'unknown'){
+    throw 'API readiness process or ambiguous classification differs'
+}
 # Frozen rev2 wire transcripts are synthetic controls, never runtime case evidence.
 function Test-QualificationCallerJournalControls([string]$PrivateDirectory) {
     $journal=Join-Path $PrivateDirectory 'diagnostic-progress.txt'
@@ -1239,7 +1258,7 @@ if($IsLinux){
         New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($binding))|Out-Null
         [ordered]@{format=1;package=$HabyConsumerPackage;inputKey=$inputModel.key;digest=('sha256:'+('a'*64));builtSource=('b'*40);publisherSource=('c'*40);publisherRunId=1;proofArtifactSha256=('d'*64)}|ConvertTo-Json|Set-Content -LiteralPath $binding -Encoding utf8
         $readinessFailures=[ordered]@{
-            'readyz-refused'='api-ready-command'; 'readyz-stalled'='api-ready-command'
+            'readyz-refused'='api-ready-command'; 'readyz-stalled'='api-ready-command'; 'readyz-api-unavailable'='api-ready-command'
             'nodes-refused'='node-query'; 'nodes-stalled'='node-query'
             'nodes-malformed'='node-response-decode'; 'node-not-ready'='node-ready-condition'
         }
@@ -1385,6 +1404,7 @@ if($IsLinux){
                         }elseif('--request-timeout=3s' -cin $arguments){
                             if($operation -ceq 'readyz-stalled'){throw [TimeoutException]::new('protected-api-timeout-sentinel')}
                             if($operation -ceq 'readyz-refused'){$result.ExitCode=1; $result.Output='protected-api-sentinel'}
+                            elseif($operation -ceq 'readyz-api-unavailable'){$result.ExitCode=1; $result.Error='Error from server (ServiceUnavailable): protected-api-sentinel'}
                             else{$result.Output='ok'}
                         }else{throw 'Forbidden consumer archive/import call'}
                     }
@@ -1415,6 +1435,11 @@ if($IsLinux){
             try{& (Join-Path $fixture 'scripts/run-kubernetes-qualification.ps1') -Runtime docker -ConfiguredDeployment -CommandRunner $runner -EvidencePath $evidence @migration|Out-Null}catch{$caught=$true}
             $lines=@(Get-Content -LiteralPath $evidence)
             $readiness=@($lines -cmatch '^Readiness failure: predicate=')
+            $apiClass=@($lines -cmatch '^Readiness API probe:')
+            if($readinessFailures[$operation] -ceq 'api-ready-command'){
+                $expectedApi=if($operation -ceq 'readyz-api-unavailable'){'api-unavailable'}else{'unknown'}
+                if($apiClass.Count -ne 1 -or $apiClass[0] -cne ('Readiness API probe: '+$expectedApi)){throw 'API readiness category differs'}
+            }elseif($apiClass.Count){throw 'Unrelated launcher outcome emitted API readiness category'}
             if($readinessFailures.Contains($operation)){
                 $expectedReason=if($operation -clike '*-stalled'){'child-deadline'}elseif($operation -ceq 'nodes-malformed'){'command'}else{'deadline'}
                 if($readiness.Count -ne 1 -or $readiness[0] -cne ('Readiness failure: predicate='+$readinessFailures[$operation]) -or

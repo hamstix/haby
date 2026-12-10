@@ -14,6 +14,22 @@ function Get-QualificationProcessDiagnostic([Exception]$Failure) {
         $elapsed -is [long] -and $elapsed -ge 0 -and $elapsed -le 3600000){return [pscustomobject]@{Kind=$kind;ElapsedMilliseconds=$elapsed}}
     return [pscustomobject]@{Kind='unknown';ElapsedMilliseconds=$null}
 }
+function Get-QualificationApiReadyFailure($Probe, [string]$ProcessDiagnostic) {
+    if($ProcessDiagnostic -cin @('command-deadline','output-drain-deadline','owned-termination-failure')){return $ProcessDiagnostic}
+    if($null -eq $Probe -or $Probe.ExitCode -isnot [int] -or $Probe.ExitCode -eq 0 -or
+        $Probe.Output -cne '' -or $Probe.Error -isnot [string] -or $Probe.Error.Length -gt 512){return 'unknown'}
+    $line=$Probe.Error.TrimEnd("`r","`n")
+    if($line -cmatch '[\r\n]'){return 'unknown'}
+    switch -CaseSensitive -Regex ($line){
+        '^Error response from daemon: (?:container [a-f0-9]{12,64} is not running|No such container: [a-z0-9-]+)$' {return 'container-unavailable'}
+        '^Cannot connect to the Docker daemon at unix:///var/run/docker\.sock\. Is the docker daemon running\?$' {return 'runtime-unavailable'}
+        '^(?:error: )?stat /etc/rancher/k3s/k3s.yaml: no such file or directory$' {return 'kubeconfig-missing'}
+        '^The connection to the server 127\.0\.0\.1:6443 was refused - did you specify the right host or port\?$' {return 'local-connect-refused'}
+        '^Unable to connect to the server: (?:tls:|x509:|Get "https://127\.0\.0\.1:6443/readyz": tls:) .+$' {return 'local-tls-failed'}
+        '^Error from server \(ServiceUnavailable\): .+$' {return 'api-unavailable'}
+        default {return 'unknown'}
+    }
+}
 function Wait-QualificationOutput([Threading.Tasks.Task[]]$Tasks,[Diagnostics.Stopwatch]$Clock) {
     if(![Threading.Tasks.Task]::WaitAll($Tasks,5000)){throw (New-QualificationProcessFailure 'output-drain-deadline' $Clock.ElapsedMilliseconds)}
 }
