@@ -53,7 +53,11 @@ public sealed partial class DurableDeploymentPlanningTests
         var publication = Publications(services, identity);
         var request = (await publication.PreparationRequestsAsync(scenario.Commit, "tester", default))[0];
         var before = (await publication.ReadAsync(request.Key, default))!;
-        deployment.BeforeRead = async _ => await publication.ApplyAsync(Revoke(request, before.CurrentPermission!.Token), default);
+        // Model a separate Host so revocation does not reenter the observer's process-local gate.
+        await using var revoker = InternalServices(scenario.Connection, scenario.Time);
+        var revocation = Publications(revoker, identity);
+        deployment.BeforeRead = async token =>
+            await revocation.ApplyAsync(Revoke(request, before.CurrentPermission!.Token), token);
         var result = await BatchFacade(services, scenario, actions, deployment, identity).WaitAsync(scenario.Commit.DeploymentId,
             scenario.Commit.Generation, "revoke-before-finalization", "operator", new(MaximumRounds: 1), null, default);
         Assert.True(result.CurrentReady); Assert.False(result.CurrentApplied); Assert.Null(result.Retirement);

@@ -146,6 +146,19 @@ function Assert-StagedEvidence($staged) {
         }
         $record.Add($incomplete[0])
     }
+    $repeatTiming=@($stagedLines | Where-Object { $_ -clike 'Q320 staged repeat-wait-timing*' })
+    if($repeatTiming.Count -gt 0){
+        $bound='Q320 staged wait-incomplete BareDeadline ReplyRejected 1 0 0 0 0'
+        $pattern='^Q320 staged repeat-wait-timing (Inspect|Gate|Prepare|Sample|SampleClosure|FinishClosure|UpdateCompletion) ([0-9]{1,6}) ([01]) ([01]) ([01]) ([01]) Deadline$'
+        if($repeatTiming.Count -ne 1 -or $incomplete.Count -ne 1 -or $incomplete[0] -cne $bound -or
+            [Array]::IndexOf($stagedLines,$bound) -ge [Array]::IndexOf($stagedLines,$repeatTiming[0]) -or
+            $repeatTiming[0] -cnotmatch $pattern -or [int]$Matches[2] -gt 360000 -or
+            ($Matches[5] -ceq '1' -and $Matches[1] -cnotin @('SampleClosure','FinishClosure')) -or
+            ($Matches[6] -ceq '1' -and $Matches[1] -cne 'Inspect')){
+            throw 'Invalid staged repeat Wait timing evidence.'
+        }
+        $record.Add($repeatTiming[0])
+    }
     $stagePrefix='Q320 staged submit-stage '
     $timingPrefix='Q320 staged submit-timing '
     $stages=@($stagedLines | Where-Object { $_ -clike 'Q320 staged submit-stage*' })

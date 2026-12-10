@@ -7,13 +7,13 @@ using Microsoft.Extensions.Logging;
 namespace Haby.TestDiagnostics;
 
 // Linked only into the verification executable and its tests. Never serializes an Exception.
-internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization, PreviousSourceSuccessorSubmit, PreviousSourceSuccessorWait, StagedSubmit }
+internal enum CompositionDiagnosticStage { Inactive, InitialProtectedImportBaselineCheckPlan, AdditiveCheckPlan, DiagnosticSentinel, InitialMixedMaterialization, PreviousSourceSuccessorSubmit, PreviousSourceSuccessorWait, StagedSubmit, StagedRepeatWait }
 internal sealed record CompositionDiagnosticIdentity(string Source, string SampleSha256, string PersistenceSha256,
     string ApplicationSha256, string TestSource, string TestSha256);
 internal sealed record CompositionExceptionRecord(CompositionDiagnosticIdentity Identity, CompositionDiagnosticStage Stage, string Type, string[] Frames);
 
 internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdentity identity,
-    Func<CompositionDiagnosticStage> stage, Action<string> write, Action<string>? writePublication = null, Action<string>? writeWait = null) : ILoggerProvider
+    Func<CompositionDiagnosticStage> stage, Action<string> write, Action<string>? writePublication = null, Action<string>? writeWait = null, Action<string>? writeStagedRepeatWait = null) : ILoggerProvider
 {
     internal const int MaxRecords = 16;
     internal const int MaxFrames = 24;
@@ -26,6 +26,7 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     internal const int WaitMaximumBytes = 96;
     internal const string WaitCategory = "Haby.Persistence.PostgreSql.PostgreSqlOperatorRolloutObservation";
     private int _waitRecords;
+    private int _stagedRepeatRecords;
     private readonly CompositionDiagnosticIdentity _identity = new(Hex(identity.Source, 40), Hex(identity.SampleSha256, 64),
         Hex(identity.PersistenceSha256, 64), Hex(identity.ApplicationSha256, 64), Hex(identity.TestSource, 40), Hex(identity.TestSha256, 64));
 
@@ -45,7 +46,8 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
             return value is null ? null : new(value, () => new FileInfo(stagePath).Length <= 64 && Enum.TryParse<CompositionDiagnosticStage>(File.ReadAllText(stagePath), out var current) ? current : CompositionDiagnosticStage.Inactive,
                 line => File.AppendAllText(outputPath, line + Environment.NewLine),
                 line => File.AppendAllText(outputPath + ".publication", line + "\n"),
-                line => File.AppendAllText(outputPath + ".wait", line + "\n"));
+                line => File.AppendAllText(outputPath + ".wait", line + "\n"),
+                line => File.AppendAllText(outputPath + ".staged-repeat-wait", line + "\n"));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
@@ -191,7 +193,15 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
 
     private bool WaitActive()
     {
-        try { return writeWait is not null && stage() == CompositionDiagnosticStage.PreviousSourceSuccessorWait; }
+        try
+        {
+            return stage() switch
+            {
+                CompositionDiagnosticStage.PreviousSourceSuccessorWait => writeWait is not null,
+                CompositionDiagnosticStage.StagedRepeatWait => writeStagedRepeatWait is not null,
+                _ => false
+            };
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
 
@@ -201,7 +211,16 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
         {
             try
             {
-                if (_waitRecords >= 2 || !WaitActive() || !IsWaitTiming(line)) return;
+                if (!IsWaitTiming(line)) return;
+                var current = stage();
+                if (current == CompositionDiagnosticStage.StagedRepeatWait)
+                {
+                    if (_stagedRepeatRecords != 0 || writeStagedRepeatWait is null || line.Split(' ')[6] != "Deadline") return;
+                    writeStagedRepeatWait(line);
+                    _stagedRepeatRecords++;
+                    return;
+                }
+                if (_waitRecords >= 2 || current != CompositionDiagnosticStage.PreviousSourceSuccessorWait || writeWait is null) return;
                 writeWait!(line);
                 _waitRecords++;
             }

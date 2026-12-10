@@ -197,6 +197,28 @@ public sealed partial class HostFailureDiagnosticsTests
         Assert.DoesNotContain("SECRET-", lines.Single());
         CheckPublicationReceipt(identity, secret);
         CheckWaitReceipt(identity, secret);
+        var waitStage = CompositionDiagnosticStage.Inactive;
+        var repeatTiming = new List<string>();
+        var previousTiming = new List<string>();
+        using var repeatRecorder = new CompositionExceptionDiagnostics(identity, () => waitStage, _ => { },
+            writeWait: previousTiming.Add, writeStagedRepeatWait: repeatTiming.Add);
+        var waitLogger = repeatRecorder.CreateLogger(CompositionExceptionDiagnostics.WaitCategory);
+        void WaitEvent(string receipt) => waitLogger.Log(LogLevel.Debug, new EventId(2293, "WaitFailureTiming"), receipt,
+            null, static (value, _) => value);
+        Assert.False(waitLogger.IsEnabled(LogLevel.Debug));
+        WaitEvent("Inspect 44 0 1 0 0 Deadline");
+        waitStage = CompositionDiagnosticStage.PreviousSourceSuccessorWait;
+        WaitEvent("Inspect 44 0 1 0 0 Deadline");
+        Assert.Empty(repeatTiming);
+        waitStage = CompositionDiagnosticStage.StagedRepeatWait;
+        Assert.True(waitLogger.IsEnabled(LogLevel.Debug));
+        WaitEvent("Inspect 45 1 0 0 0 Canceled");
+        WaitEvent("Inspect 45 0 1 0 0 " + secret);
+        Assert.Empty(repeatTiming);
+        WaitEvent("UpdateCompletion 30001 0 1 0 0 Deadline");
+        WaitEvent("Gate 10 0 1 0 0 Deadline");
+        Assert.Equal("UpdateCompletion 30001 0 1 0 0 Deadline", Assert.Single(repeatTiming));
+        Assert.Equal("Inspect 44 0 1 0 0 Deadline", Assert.Single(previousTiming));
         var root = Path.Combine(Path.GetTempPath(), "haby-composition-sentinel-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
