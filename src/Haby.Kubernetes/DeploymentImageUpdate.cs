@@ -7,14 +7,15 @@ namespace Haby.Kubernetes;
 
 internal sealed record DeploymentImageUpdateDocument(int Version, string Classification, string PreviousImage,
     string TargetImage, string Uid, string PreviousIntent, string PreviousReceipt,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveReplicaDelta? Replicas = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveReplicaDelta? Replicas = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveMinReadySecondsDelta? MinReadySeconds = null);
 
 internal static class DeploymentImageUpdate
 {
     internal const string Format = "haby.kubernetes.deployment-image-update/v1";
     internal static DeploymentImageUpdateDocument Capture(InternalActionContext previous,
         DurablePlanningInputs target, string targetVersion, string intentJson, string receiptJson, int remaining = 256,
-        bool correctiveReplicas = false)
+        bool correctiveSettings = false)
     {
         try
         {
@@ -27,7 +28,7 @@ internal static class DeploymentImageUpdate
             var receipt = DeploymentIntents.DecodeReceipt(receiptJson);
             if (previous.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource)
                 return CaptureDeliveryTransition(previous, target, workload, old, next, intent, receipt, intentJson, receiptJson);
-            if (!WorkloadUpdateInputs.Same(previous.Inputs, target, correctiveReplicas: correctiveReplicas))
+            if (!WorkloadUpdateInputs.Same(previous.Inputs, target, correctiveSettings: correctiveSettings))
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             DeploymentIntents.ValidatePreparation(next);
             // Reconstruct the accepted old managed projection with its original bootstrap.
@@ -42,10 +43,11 @@ internal static class DeploymentImageUpdate
                 receipt.ManagedWorkload != intent.ManagedWorkload || receipt.TargetGeneration != intent.TargetGeneration ||
                 receipt.Operation != intent.Operation || DeploymentIntents.Encode(intent with { Target = receipt.Projection }) != intentJson)
                 throw new InvalidDataException("Original Deployment proof mismatch.");
-            var replicas = correctiveReplicas ? CaptureReplicas(old, next) : null;
+            var replicas = correctiveSettings ? CaptureReplicas(old, next) : null;
+            var minReady = correctiveSettings ? CaptureMinReadySeconds(old, next) : null;
             var classification = old.ImageReference != next.ImageReference ? "ImageChanged" :
-                replicas is not null ? "ReplicaChanged" : "UnchangedImage";
-            return new(1, classification, old.ImageReference, next.ImageReference, receipt.Uid, intentJson, receiptJson, replicas);
+                replicas is not null ? "ReplicaChanged" : minReady is not null ? "MinReadySecondsChanged" : "UnchangedImage";
+            return new(1, classification, old.ImageReference, next.ImageReference, receipt.Uid, intentJson, receiptJson, replicas, minReady);
         }
         catch (Exception exception) when (exception is WorkloadContractException or JsonException) { throw new InvalidDataException("Deployment update shape or proof refused."); }
     }
@@ -55,6 +57,15 @@ internal static class DeploymentImageUpdate
         var target = after.Settings.Replicas ?? 1;
         if (previous == target) return null;
         if (!CorrectiveReplicaDelta.IsValid(previous, target)) throw new InvalidDataException("Invalid corrective replica delta.");
+        return new(previous, target);
+    }
+
+    internal static CorrectiveMinReadySecondsDelta? CaptureMinReadySeconds(EffectiveWorkload before, EffectiveWorkload after)
+    {
+        var previous = before.Settings.MinReadySeconds ?? 0;
+        var target = after.Settings.MinReadySeconds ?? 0;
+        if (previous == target) return null;
+        if (!CorrectiveMinReadySecondsDelta.IsValid(previous, target)) throw new InvalidDataException("Invalid corrective minimum ready time delta.");
         return new(previous, target);
     }
 

@@ -14,6 +14,7 @@ public sealed partial class DurableDeploymentPlanningTests
         internal bool OldRecipients, PendingReadiness;
         internal int ReadinessReads, RecipientReads;
         internal int ObservedReplicas = 1;
+        internal int? ObservedAvailableReplicas;
         internal int? RemainingOldRecipients;
         public int MaximumObservationCalls => 5;
         internal Func<CancellationToken, Task>? BeforeRecipients;
@@ -31,7 +32,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 ["replicas"] = ObservedReplicas,
                 ["updatedReplicas"] = ObservedReplicas,
                 ["readyReplicas"] = ObservedReplicas,
-                ["availableReplicas"] = ObservedReplicas
+                ["availableReplicas"] = ObservedAvailableReplicas ?? ObservedReplicas
             };
             if (PendingReadiness) obj["status"]!["observedGeneration"] = 1;
             return ValueTask.FromResult(DeploymentReadiness.Evaluate(obj, intent, saved));

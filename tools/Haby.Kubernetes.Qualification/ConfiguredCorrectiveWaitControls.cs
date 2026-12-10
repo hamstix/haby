@@ -13,7 +13,7 @@ internal static class ConfiguredCorrectiveWaitControls
 {
     internal static void Run()
     {
-        CheckReplicaProof();
+        CheckRolloutProof();
         var original = Console.Out;
         void Scenario(string name, Action action, int expected, bool failed)
         {
@@ -132,25 +132,25 @@ internal static class ConfiguredCorrectiveWaitControls
         finally { Console.SetOut(original); }
         if (!ReferenceEquals(primaryIO, observedIO)) throw new InvalidOperationException("Diagnostic IO replaced primary.");
     }
-    private static void CheckReplicaProof()
+    private static void CheckRolloutProof()
     {
         const string image = "registry.example/app:corrected";
         var prior = new DeploymentReceipt(4, null!, "namespace", "workload", Guid.Empty, Guid.Empty, 1, Guid.Empty, "same-uid", 1,
             new("app", "registry.invalid/haby/absent:never", 1, "RollingUpdate", "25%", "25%", 0, 60,
                 ImmutableSortedDictionary<string, string>.Empty, [], ImmutableSortedDictionary<string, Haby.Kubernetes.Contracts.ContainerPort>.Empty, new(null, null, null)),
             ConfirmationSource.Response);
-        var target = prior with { KubernetesGeneration = 2, Projection = prior.Projection with { Replicas = 2, Image = image } };
+        var target = prior with { KubernetesGeneration = 2, Projection = prior.Projection with { Replicas = 2, Image = image, MinReadySeconds = 1 } };
         using var plan = JsonDocument.Parse("""
             {"componentId":"api","workloadId":"main","confirmedObjectIdentity":"same-uid",
              "previousImage":"registry.invalid/haby/absent:never","targetImage":"registry.example/app:corrected",
-             "previousReplicas":1,"targetReplicas":2}
+             "previousReplicas":1,"targetReplicas":2,"previousMinReadySeconds":0,"targetMinReadySeconds":1}
             """);
-        if (!ConfiguredCorrectiveCases.MatchesReplicaPlan(plan.RootElement, prior, image) ||
-            ConfiguredCorrectiveCases.MatchesReplicaPlan(plan.RootElement, prior with { Uid = "foreign" }, image) ||
-            ConfiguredCorrectiveCases.MatchesReplicaPlan(plan.RootElement, prior, "wrong-image"))
+        if (!ConfiguredCorrectiveCases.MatchesRolloutPlan(plan.RootElement, prior, image) ||
+            ConfiguredCorrectiveCases.MatchesRolloutPlan(plan.RootElement, prior with { Uid = "foreign" }, image) ||
+            ConfiguredCorrectiveCases.MatchesRolloutPlan(plan.RootElement, prior, "wrong-image"))
             throw new InvalidOperationException("Configured corrective replica Plan proof differs.");
         using var changedPlan = JsonDocument.Parse(plan.RootElement.GetRawText().Replace("\"targetReplicas\":2", "\"targetReplicas\":1", StringComparison.Ordinal));
-        if (ConfiguredCorrectiveCases.MatchesReplicaPlan(changedPlan.RootElement, prior, image))
+        if (ConfiguredCorrectiveCases.MatchesRolloutPlan(changedPlan.RootElement, prior, image))
             throw new InvalidOperationException("Configured corrective stale replica Plan accepted.");
 
         var live = new V1Deployment
@@ -159,24 +159,37 @@ internal static class ConfiguredCorrectiveWaitControls
             Spec = new() { Replicas = 1 },
             Status = new()
         };
-        if (!ConfiguredCorrectiveCases.MatchesReplicaProjection(live, prior, 1, requireReady: false) ||
-            ConfiguredCorrectiveCases.MatchesReplicaProjection(live, prior, 1, requireReady: true))
+        if (!ConfiguredCorrectiveCases.MatchesRolloutProjection(live, prior, 1, 0, requireReady: false) ||
+            ConfiguredCorrectiveCases.MatchesRolloutProjection(live, prior, 1, 0, requireReady: true))
             throw new InvalidOperationException("Configured corrective initial projection control differs.");
         live.Metadata.Generation = 2;
         live.Spec.Replicas = 2;
+        live.Spec.MinReadySeconds = 1;
         live.Status.ObservedGeneration = 2;
         live.Status.ReadyReplicas = 2;
         live.Status.AvailableReplicas = 2;
-        if (!ConfiguredCorrectiveCases.MatchesReplicaProjection(live, target, 2, requireReady: true) ||
-            ConfiguredCorrectiveCases.MatchesReplicaProjection(live, target with { Uid = "foreign" }, 2, requireReady: true) ||
-            ConfiguredCorrectiveCases.MatchesReplicaProjection(live, target with { Projection = prior.Projection }, 2, requireReady: true))
+        if (!ConfiguredCorrectiveCases.MatchesRolloutProjection(live, target, 2, 1, requireReady: true) ||
+            ConfiguredCorrectiveCases.MatchesRolloutProjection(live, target with { Uid = "foreign" }, 2, 1, requireReady: true) ||
+            ConfiguredCorrectiveCases.MatchesRolloutProjection(live, target with { Projection = prior.Projection }, 2, 1, requireReady: true))
             throw new InvalidOperationException("Configured corrective final replica projection control differs.");
+        using var missingMinReady = JsonDocument.Parse(plan.RootElement.GetRawText().Replace(",\"previousMinReadySeconds\":0", "", StringComparison.Ordinal));
+        using var staleMinReady = JsonDocument.Parse(plan.RootElement.GetRawText().Replace("\"targetMinReadySeconds\":1", "\"targetMinReadySeconds\":0", StringComparison.Ordinal));
+        if (ConfiguredCorrectiveCases.MatchesRolloutPlan(missingMinReady.RootElement, prior, image) ||
+            ConfiguredCorrectiveCases.MatchesRolloutPlan(staleMinReady.RootElement, prior, image))
+            throw new InvalidOperationException("Configured corrective missing or stale minimum ready time accepted.");
+        live.Spec.MinReadySeconds = 0;
+        if (ConfiguredCorrectiveCases.MatchesRolloutProjection(live, target, 2, 1, requireReady: true))
+            throw new InvalidOperationException("Configured corrective stale live minimum ready time accepted.");
+        live.Spec.MinReadySeconds = 1;
+        if (ConfiguredCorrectiveCases.MatchesRolloutProjection(live,
+            target with { Projection = target.Projection with { MinReadySeconds = 0 } }, 2, 1, requireReady: true))
+            throw new InvalidOperationException("Configured corrective stale receipt minimum ready time accepted.");
         live.Status.ObservedGeneration = 1;
-        if (ConfiguredCorrectiveCases.MatchesReplicaProjection(live, target, 2, requireReady: true))
+        if (ConfiguredCorrectiveCases.MatchesRolloutProjection(live, target, 2, 1, requireReady: true))
             throw new InvalidOperationException("Configured corrective stale controller accepted.");
         live.Status.ObservedGeneration = 2;
         live.Status.AvailableReplicas = 1;
-        if (ConfiguredCorrectiveCases.MatchesReplicaProjection(live, target, 2, requireReady: true))
+        if (ConfiguredCorrectiveCases.MatchesRolloutProjection(live, target, 2, 1, requireReady: true))
             throw new InvalidOperationException("Configured corrective unavailable replica accepted.");
     }
 

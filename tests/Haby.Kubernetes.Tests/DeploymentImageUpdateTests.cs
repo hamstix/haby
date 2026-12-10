@@ -238,6 +238,51 @@ public sealed class DeploymentImageUpdateTests
             adapter.CaptureUpdate(current, successor, current.ApplicationVersion, intentJson, receiptJson));
     }
 
+    [Fact]
+    public void Corrective_capture_accepts_min_ready_seconds_only()
+    {
+        var current = InternalDeploymentPlacementTests.Contexts(false)[0];
+        DurablePlanningInputs Setting(string seconds, bool changeContainer = false) => Target(current, root =>
+        {
+            var properties = Properties(root);
+            properties["overrides"] = new JsonObject
+            {
+                ["kind"] = "object",
+                ["members"] = new JsonObject { ["minReadySeconds"] = new JsonObject { ["kind"] = "number", ["value"] = seconds } }
+            };
+            if (changeContainer) properties["containerName"] = Value("different");
+        });
+        var target = Setting("1");
+        var subject = (ProviderInput.Workload)current.Subject;
+        var before = InternalDeploymentAction.Resolve(current);
+        var after = InternalDeploymentAction.Resolve(target, current.ApplicationVersion, subject);
+        Assert.Equal(0, before.Settings.MinReadySeconds ?? 0);
+        Assert.Equal(1, after.Settings.MinReadySeconds);
+        IInternalWorkloadCorrectionPlanner planner = new InternalDeploymentAction(null!);
+        var captured = planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, target, current.ApplicationVersion, subject);
+        Assert.Equal(captured.PreviousImage, captured.TargetImage);
+        Assert.Null(captured.Replicas);
+        Assert.Equal(new CorrectiveMinReadySecondsDelta(0, 1), captured.MinReadySeconds);
+        var intent = DeploymentIntents.Prepare(before, Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker);
+        var intentJson = DeploymentIntents.Encode(intent);
+        var receiptJson = DeploymentIntents.Encode(Receipt(intent));
+        var adapter = new InternalDeploymentAction(null!);
+        var delta = adapter.CaptureCorrectiveUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson);
+        var update = JsonSerializer.Deserialize(delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
+        Assert.Equal(captured.MinReadySeconds, update.MinReadySeconds);
+        Assert.Equal("original-uid", update.Uid);
+        Assert.Throws<WorkloadUpdateRefusedException>(() =>
+            adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
+        Assert.Null(planner.CaptureCorrection(target, current.ApplicationVersion, target, current.ApplicationVersion, subject).MinReadySeconds);
+        Assert.Throws<InvalidDataException>(() =>
+            planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, Setting("1", changeContainer: true), current.ApplicationVersion, subject));
+        Assert.False(CorrectiveMinReadySecondsDelta.IsValid(-1, 0));
+        Assert.False(CorrectiveMinReadySecondsDelta.IsValid(0, 3601));
+        Assert.False(CorrectiveMinReadySecondsDelta.IsValid(1, 1));
+        Assert.False(WorkloadUpdateInputs.Same(current.Inputs, target));
+    }
+
     private static JsonObject Value(string text) => new() { ["kind"] = "string", ["value"] = text };
     private static JsonObject Properties(JsonNode root) => root["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["members"]!.AsObject();
     private static DurablePlanningInputs Target(InternalActionContext context, Action<JsonNode> change, bool rebuildProviders = false)

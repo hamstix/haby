@@ -23,7 +23,11 @@ public sealed partial class DurableDeploymentPlanningTests
     public Task Authenticated_corrective_RPC_reviews_and_Applies_replica_only_change_to_the_same_UID() =>
         VerifyCorrectiveRpcAsync(replicasOnly: true);
 
-    private async Task VerifyCorrectiveRpcAsync(bool replicasOnly)
+    [Fact]
+    public Task Authenticated_corrective_RPC_reviews_and_Applies_min_ready_seconds_only_change_to_the_same_UID() =>
+        VerifyCorrectiveRpcAsync(replicasOnly: false, minReadyOnly: true);
+
+    private async Task VerifyCorrectiveRpcAsync(bool replicasOnly, bool minReadyOnly = false)
     {
         JsonNode? envelope = null;
         var scenario = await InternalScenarioAsync(combinedInitial: true, configureManifest: e =>
@@ -69,6 +73,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.False(failed.Ready); Assert.Equal("progress-deadline", Assert.Single(failed.Members).Observation.Code);
         var properties = envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
         if (replicasOnly) properties["overrides"] = new JsonObject { ["replicas"] = 2 };
+        else if (minReadyOnly) properties["overrides"] = new JsonObject { ["minReadySeconds"] = 1 };
         else properties["image"]!["reference"] = "registry.example/app:rpc-corrected";
         var revision = await ImportUpdate(services, envelope, "rpc-correction");
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -107,6 +112,14 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal(2, member.TargetReplicas);
                 Assert.Equal(member.PreviousImage, member.TargetImage);
             }
+            Assert.Equal(minReadyOnly, member.HasPreviousMinReadySeconds);
+            Assert.Equal(minReadyOnly, member.HasTargetMinReadySeconds);
+            if (minReadyOnly)
+            {
+                Assert.Equal(0, member.PreviousMinReadySeconds);
+                Assert.Equal(1, member.TargetMinReadySeconds);
+                Assert.Equal(member.PreviousImage, member.TargetImage);
+            }
             Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
             var commit = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId });
             Assert.Equal(CommitStatus.Committed, commit.Status);
@@ -131,6 +144,15 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.False(oldCount.CurrentApplied);
                 update.ObservedReplicas = 2;
             }
+            if (minReadyOnly)
+            {
+                update.ObservedAvailableReplicas = 0;
+                var unavailable = await resumed.WaitGenerationAsync(new() { DeploymentId = accepted.DeploymentId,
+                    Generation = accepted.Generation, RequestId = "rpc-corrected-unavailable", Settings = new() { MaximumRounds = 1 } });
+                Assert.False(unavailable.CurrentReady);
+                Assert.False(unavailable.CurrentApplied);
+                update.ObservedAvailableReplicas = 1;
+            }
             var ready = await resumed.WaitGenerationAsync(new() { DeploymentId = accepted.DeploymentId, Generation = accepted.Generation,
                 RequestId = "rpc-corrected-wait", Settings = new() { MaximumRounds = 1 } });
             Assert.Equal("observed", ready.Outcome); Assert.True(ready.CurrentReady); Assert.True(ready.CurrentApplied); Assert.True(ready.RetirementCompleted);
@@ -143,13 +165,14 @@ public sealed partial class DurableDeploymentPlanningTests
             var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == accepted.Generation);
             Assert.Equal(originalResource, DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof);
             Assert.Equal(commit.Commit.TechnicalActorId, source.ActorId);
-            if (replicasOnly)
+            if (replicasOnly || minReadyOnly)
             {
                 var operations = await verify.OperationOutputs.AsNoTracking().Where(x => x.Generation == accepted.Generation &&
                     x.Contract == "haby.kubernetes.deployment-receipt/v4").ToArrayAsync();
                 var receipt = DeploymentIntents.DecodeReceipt(Assert.Single(operations).Payload);
                 Assert.Equal(member.ConfirmedObjectIdentity, receipt.Uid);
-                Assert.Equal(2, receipt.Projection.Replicas);
+                Assert.Equal(replicasOnly ? 2 : 1, receipt.Projection.Replicas);
+                if (minReadyOnly) Assert.Equal(1, receipt.Projection.MinReadySeconds);
             }
         }, () => HostFailurePhase.Catalog, () => null);
     }

@@ -26,8 +26,15 @@ internal sealed record CorrectiveReplicaDelta(int Previous, int Target)
     internal static bool IsValid(int previous, int target) => previous is >= 1 and <= 10000 &&
         target is >= 1 and <= 10000 && previous != target;
 }
+internal sealed record CorrectiveMinReadySecondsDelta(int Previous, int Target)
+{
+    internal static bool IsValid(int previous, int target) =>
+        previous is >= 0 and <= 3600 && target is >= 0 and <= 3600 && previous != target;
+}
+
 internal sealed record CorrectiveImageDelta(string PreviousImage, string TargetImage,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveReplicaDelta? Replicas = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveReplicaDelta? Replicas = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveMinReadySecondsDelta? MinReadySeconds = null);
 internal sealed record CorrectiveMember(string Component, string Workload, string State, Guid? ManagedIdentity,
     long? OriginGeneration, string? Operation, Guid? Attempt, string? IntentHash, string? ReceiptHash, CorrectiveConfirmedObject? Confirmation,
     CorrectiveImageDelta Image, string[] Documents);
@@ -58,6 +65,7 @@ internal sealed class CorrectiveInventory
             value.Members.Any(x => x.State is not ("ConfirmedOwned" or "NeverConfirmedInitialCreate") || x.Documents is not { Length: <= 256 } ||
                 x.Image.PreviousImage is not { Length: > 0 and <= 2048 } || x.Image.TargetImage is not { Length: > 0 and <= 2048 } ||
                 x.Image.Replicas is { } replicas && !CorrectiveReplicaDelta.IsValid(replicas.Previous, replicas.Target) ||
+                x.Image.MinReadySeconds is { } minReady && !CorrectiveMinReadySecondsDelta.IsValid(minReady.Previous, minReady.Target) ||
                 x.State == "ConfirmedOwned" && (x.ManagedIdentity is null || x.ManagedIdentity == Guid.Empty || x.OriginGeneration is not > 0 || x.Operation is null ||
                     x.Attempt is null || x.Attempt == Guid.Empty || !Hash(x.IntentHash) || !Hash(x.ReceiptHash) || x.Confirmation is null || x.Confirmation.Identity is not { Length: > 0 and <= 256 } || x.Confirmation.Image is not { Length: > 0 and <= 2048 }) ||
                 x.State == "NeverConfirmedInitialCreate" && (x.Attempt is not null || x.ReceiptHash is not null || x.Confirmation is not null)))

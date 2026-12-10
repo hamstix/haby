@@ -332,6 +332,7 @@ message CorrectiveMemberReview {
   optional string operation_id = 6; optional string attempt_id = 7;
   string previous_image = 8; string target_image = 9; repeated string documents = 10; optional string confirmed_object_identity = 11; optional string confirmed_image = 12;
   optional int32 previous_replicas = 13; optional int32 target_replicas = 14;
+  optional int32 previous_min_ready_seconds = 15; optional int32 target_min_ready_seconds = 16;
 }
 message CorrectivePublicationReview { string permission_id = 1; string binding_id = 2; string revision_id = 3; bool revoked = 4; }
 message CorrectivePlanReview {

@@ -8,7 +8,9 @@ internal sealed record CliCorrectiveMember(string ComponentId, string WorkloadId
     string? ManagedIdentity, long? OriginGeneration, string? OperationId, string? AttemptId,
     string PreviousImage, string TargetImage, string[] Documents, string? ConfirmedObjectIdentity, string? ConfirmedImage,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PreviousReplicas,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetReplicas);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetReplicas,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PreviousMinReadySeconds,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetMinReadySeconds);
 internal sealed record CliCorrectivePublication(string PermissionId, string BindingId, string RevisionId, bool Revoked);
 internal sealed record CliCorrectivePlan(string DeploymentId, long ExpectedIncompleteDesiredGeneration, long? LastAppliedGeneration,
     string OriginalPlanId, string OriginalChangeSetId, string ResourcesReadyCheckpointId, string ResourcesReadyFingerprint,
@@ -66,13 +68,18 @@ internal static partial class PlanningPresentation
             member.HasConfirmedImage && !Text(member.ConfirmedImage, 2048) ||
             member.HasPreviousReplicas != member.HasTargetReplicas ||
             member.HasPreviousReplicas && (member.PreviousReplicas is < 1 or > 10000 ||
-                member.TargetReplicas is < 1 or > 10000 || member.PreviousReplicas == member.TargetReplicas))
+                member.TargetReplicas is < 1 or > 10000 || member.PreviousReplicas == member.TargetReplicas) ||
+            member.HasPreviousMinReadySeconds != member.HasTargetMinReadySeconds ||
+            member.HasPreviousMinReadySeconds && (member.PreviousMinReadySeconds is < 0 or > 3600 ||
+                member.TargetMinReadySeconds is < 0 or > 3600 || member.PreviousMinReadySeconds == member.TargetMinReadySeconds))
             throw InvalidCorrection();
         return new(member.ComponentId, member.WorkloadId, state, member.HasManagedIdentity ? member.ManagedIdentity : null,
             member.HasOriginGeneration ? member.OriginGeneration : null, member.HasOperationId ? member.OperationId : null,
             member.HasAttemptId ? member.AttemptId : null, member.PreviousImage, member.TargetImage, member.Documents.ToArray(),
             member.HasConfirmedObjectIdentity ? member.ConfirmedObjectIdentity : null, member.HasConfirmedImage ? member.ConfirmedImage : null,
-            member.HasPreviousReplicas ? member.PreviousReplicas : null, member.HasTargetReplicas ? member.TargetReplicas : null);
+            member.HasPreviousReplicas ? member.PreviousReplicas : null, member.HasTargetReplicas ? member.TargetReplicas : null,
+            member.HasPreviousMinReadySeconds ? member.PreviousMinReadySeconds : null,
+            member.HasTargetMinReadySeconds ? member.TargetMinReadySeconds : null);
     }
 
     private static CliCorrectivePublication Publication(CorrectivePublicationReview publication) =>
@@ -97,6 +104,8 @@ internal sealed partial class CliTextPresenter
             _output.WriteLine($"Workload {member.ComponentId}/{member.WorkloadId}; {member.State}; previous image: {member.PreviousImage}; target image: {member.TargetImage}; documents: {string.Join(", ", member.Documents)}");
             if (member.PreviousReplicas is { } previousReplicas)
                 _output.WriteLine($"Replicas: {previousReplicas} -> {member.TargetReplicas}.");
+            if (member.PreviousMinReadySeconds is { } previousMinReady)
+                _output.WriteLine($"Minimum ready seconds: {previousMinReady} -> {member.TargetMinReadySeconds}.");
             if (member.ConfirmedObjectIdentity is { } identity)
                 _output.WriteLine($"Confirmed object: {identity}; confirmed image: {member.ConfirmedImage}; origin generation: {member.OriginGeneration}; operation: {member.OperationId}; attempt: {member.AttemptId}.");
         }
