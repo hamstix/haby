@@ -235,11 +235,13 @@ public static class OperatorHostApplication
             p.GetRequiredService<InternalWorkloadConfiguration>(), p.GetRequiredService<InternalDurableActions>(), InternalRuntimeIdentityAction.Create));
         builder.Services.AddSingleton<InternalRuntimePublication>();
         builder.Services.AddSingleton<InternalRuntimePublicationPreparation>();
-        builder.Services.AddSingleton<IOperatorWorkloadSubmission>(p => new PostgreSqlWorkloadSubmission(
+        builder.Services.AddSingleton(p => new PostgreSqlWorkloadSubmission(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<InternalWorkloadConfiguration>(), p.GetRequiredService<InternalDurableActions>(),
             p.GetRequiredService<InternalRuntimeIdentityPreparation>(), p.GetRequiredService<InternalRuntimePublicationPreparation>(),
             p.GetRequiredService<DurableOperationSerialization>(), submitOptions, InternalDeploymentAction.Create, p.GetRequiredService<ILogger<PostgreSqlWorkloadSubmission>>()));
+        builder.Services.AddSingleton<IOperatorWorkloadSubmission>(p => p.GetRequiredService<PostgreSqlWorkloadSubmission>());
+        builder.Services.AddSingleton<IOperatorGenerationQuery>(p => p.GetRequiredService<PostgreSqlWorkloadSubmission>());
         int ObservationSetting(string name, int fallback)
         {
             var key = "Haby:WorkloadObservation:" + name;
