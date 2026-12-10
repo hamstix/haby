@@ -250,10 +250,11 @@ internal static class MigrationPodSnapshotControls
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => ticks;
 
-        internal void Advance(TimeSpan interval)
+        internal void Advance(TimeSpan interval, bool dispatchTimers = true)
         {
             ticks += interval.Ticks;
-            foreach (var timer in timers.ToArray()) timer.Fire(ticks);
+            if (dispatchTimers)
+                foreach (var timer in timers.ToArray()) timer.Fire(ticks);
         }
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
