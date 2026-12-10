@@ -19,7 +19,7 @@ internal sealed record WorkloadSubmissionOptions(int RequestMilliseconds = 30000
 internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCatalogDbContext> contexts,
     InternalWorkloadConfiguration configuration, InternalDurableActions actions, InternalRuntimeIdentityPreparation identity,
     InternalRuntimePublicationPreparation publication, DurableOperationSerialization serialization, WorkloadSubmissionOptions options,
-    string deploymentAction, ILogger<PostgreSqlWorkloadSubmission>? logger = null) : IOperatorWorkloadSubmission, IAdoptionWorkloadSubmission
+    string deploymentAction, ILogger<PostgreSqlWorkloadSubmission>? logger = null) : IOperatorWorkloadSubmission, IAdoptionWorkloadSubmission, IOperatorGenerationQuery
 {
     private static readonly AsyncLocal<DeploymentExecutionScope?> deploymentLoads = new();
 
@@ -89,7 +89,26 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         await using var db = await contexts.CreateDbContextAsync(token);
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == Guid.Parse(deployment.ToString()) && x.Generation == generation.Value, token);
-        if (source is null || !source.InternalEffects) return null;
+        return source is { InternalEffects: true } ? await ReadProgressAsync(db, source, deployment, generation, token) : null;
+    }
+
+    public async ValueTask<OperatorGenerationSnapshot?> ReadGenerationAsync(ApplicationDeploymentId deployment,
+        DeploymentGeneration generation, CancellationToken token)
+    {
+        await using var db = await contexts.CreateDbContextAsync(token);
+        await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
+        var id = Guid.Parse(deployment.ToString());
+        var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(
+            x => x.DeploymentId == id && x.Generation == generation.Value, token);
+        if (source is null) return null;
+        var desired = PostgreSqlDurableDesiredStateCommitter.ToDesiredGeneration(source, deployment, generation);
+        var submission = source.InternalEffects ? await ReadProgressAsync(db, source, deployment, generation, token) : null;
+        return new(desired, submission);
+    }
+
+    private async ValueTask<WorkloadSubmissionProgress> ReadProgressAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token)
+    {
         try { return await actions.ReadSubmissionAsync(db, source, configuration, token); }
         catch (InvalidDataException)
         {

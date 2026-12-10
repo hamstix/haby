@@ -429,7 +429,12 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         var row = await context.DeploymentGenerations.AsNoTracking()
             .SingleOrDefaultAsync(item => item.DeploymentId == id && item.Generation == generation.Value,
                 cancellationToken);
-        if (row is null) return null;
+        return row is null ? null : ToDesiredGeneration(row, deploymentId, generation);
+    }
+
+    internal static DurableDesiredGeneration ToDesiredGeneration(DeploymentGenerationRow row,
+        ApplicationDeploymentId deploymentId, DeploymentGeneration generation)
+    {
         if (row.Presence != nameof(DesiredPresence.Present))
             throw new InvalidDataException("Generation presence is unsupported.");
         var inputs = row.Inputs();

@@ -63,6 +63,27 @@ public sealed partial class PostgreSqlPairImportTests
         return reply;
     }
 
+    internal static string StagedWaitIncompleteEvidence(GenerationReadinessReply reply, string submittedId, long generation,
+        SuccessorWaitDecision? decision, bool repeatEntered)
+    {
+        var match = reply.HasSubmittedId && reply.SubmittedId == submittedId;
+        var shape = reply switch
+        {
+            { Outcome: "deadline" } => "BareDeadline",
+            { Outcome: "observed", CurrentReady: false, CompletionReason: "not-ready", Stop: "CallLimit" or "RequestDeadline",
+                Members: [{ Subject: "Workload/worker/main", Outcome: "Pending", Code: "rollout-pending" }] } when match => "ObservedPending",
+            { Outcome: "observed", CurrentReady: true, RetirementCompleted: false, CompletionReason: "old-recipients-present", Stop: "Complete",
+                Members: [{ Subject: "Workload/worker/main", Outcome: "Ready", Code: "ready" }] } when match => "ObservedReadyRetirement",
+            { Outcome: "observed" } => "ObservedOther",
+            _ => "Other"
+        };
+        var cut = decision is SuccessorWaitDecision.ReplyRejected or SuccessorWaitDecision.CadenceBudget or
+            SuccessorWaitDecision.CheckpointBudgetBeforeInspect or SuccessorWaitDecision.CheckpointBudgetInspectInvoked or
+            SuccessorWaitDecision.CheckpointBudgetInspectReturned or SuccessorWaitDecision.RepeatBudget ? decision.ToString() : "Unknown";
+        var exactApplied = reply.CurrentApplied && reply.HasAppliedGeneration && reply.AppliedGeneration == generation;
+        return FormattableString.Invariant($"Q320 staged wait-incomplete {shape} {cut} {(repeatEntered ? 1 : 0)} {(match ? 1 : 0)} {(reply.CurrentReady ? 1 : 0)} {(reply.RetirementCompleted ? 1 : 0)} {(exactApplied ? 1 : 0)}");
+    }
+
     private static string RequiredString(JsonElement json, ReadOnlySpan<byte> name) =>
         json.GetProperty(name).GetString() ?? throw new InvalidDataException("Staged operator reply lacks required evidence.");
 }

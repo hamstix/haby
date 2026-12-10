@@ -952,15 +952,22 @@ public sealed partial class PostgreSqlPairImportTests
             submission.GetProperty("resourcesReadyId"u8).GetString());
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryWait);
         var submittedProof = ReadStagedSubmission(submission);
+        var waitCalls = 0;
+        SuccessorWaitDecision? decision = null;
         var applied = await WaitForSubmittedSuccessorAsync(generation, submittedProof, timing, async (request, ct) =>
         {
             ct.ThrowIfCancellationRequested();
+            waitCalls++;
             using var waited = await invoke(["deployment", "generation", "wait", generation.DeploymentId, number,
                 "--request-id", request.RequestId, "--request-ms", Number(request.Settings.RequestMilliseconds)], true, ct);
             var bareDeadline = waited.RootElement.GetProperty("outcome"u8).ValueEquals("deadline"u8);
             return ReadStagedWait(StagedCliData(waited, "deployment generation wait", bareDeadline ? "deadline" : "observed"), bareDeadline);
-        }, ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token, stagedOrdinary: true);
-        Assert.True(HasExactMigrationCompletion(applied, submittedProof.SubmittedId, generation.Generation));
+        }, ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token, stagedOrdinary: true,
+            noteDecision: value => decision = value);
+        var complete = HasExactMigrationCompletion(applied, submittedProof.SubmittedId, generation.Generation);
+        if (!complete)
+            Console.WriteLine(StagedWaitIncompleteEvidence(applied, submittedProof.SubmittedId, generation.Generation, decision, waitCalls > 1));
+        Assert.True(complete);
         return generation;
     }
 
