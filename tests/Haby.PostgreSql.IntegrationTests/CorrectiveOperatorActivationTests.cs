@@ -16,7 +16,14 @@ namespace Haby.PostgreSql.IntegrationTests;
 public sealed partial class DurableDeploymentPlanningTests
 {
     [Fact]
-    public async Task Authenticated_corrective_RPC_plans_commits_submits_and_Applies_failed_initial_generation()
+    public Task Authenticated_corrective_RPC_plans_commits_submits_and_Applies_failed_initial_generation() =>
+        VerifyCorrectiveRpcAsync(replicasOnly: false);
+
+    [Fact]
+    public Task Authenticated_corrective_RPC_reviews_and_Applies_replica_only_change_to_the_same_UID() =>
+        VerifyCorrectiveRpcAsync(replicasOnly: true);
+
+    private async Task VerifyCorrectiveRpcAsync(bool replicasOnly)
     {
         JsonNode? envelope = null;
         var scenario = await InternalScenarioAsync(combinedInitial: true, configureManifest: e =>
@@ -60,7 +67,9 @@ public sealed partial class DurableDeploymentPlanningTests
         await SubmitRollout(initial, scenario, deployment);
         var failed = await initial.ObserveRolloutAsync(scenario.Commit, "rpc-failed-initial", OneRound, default);
         Assert.False(failed.Ready); Assert.Equal("progress-deadline", Assert.Single(failed.Members).Observation.Code);
-        envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:rpc-corrected";
+        var properties = envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
+        if (replicasOnly) properties["overrides"] = new JsonObject { ["replicas"] = 2 };
+        else properties["image"]!["reference"] = "registry.example/app:rpc-corrected";
         var revision = await ImportUpdate(services, envelope, "rpc-correction");
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         string environmentKey;
@@ -90,6 +99,14 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.NotNull(change);
             var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSetId });
             Assert.Equal(PlanningStatus.Planned, plan.Status);
+            var member = Assert.Single(plan.Plan.Correction.Members);
+            Assert.Equal(replicasOnly, member.HasPreviousReplicas && member.HasTargetReplicas);
+            if (replicasOnly)
+            {
+                Assert.Equal(1, member.PreviousReplicas);
+                Assert.Equal(2, member.TargetReplicas);
+                Assert.Equal(member.PreviousImage, member.TargetImage);
+            }
             Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
             var commit = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId });
             Assert.Equal(CommitStatus.Committed, commit.Status);
@@ -106,6 +123,14 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
             Assert.True(Guid.TryParse(execution.ExecutionId, out _));
             Assert.Equal("submitted", (await resumed.SubmitGenerationAsync(accepted)).Outcome);
+            if (replicasOnly)
+            {
+                var oldCount = await resumed.WaitGenerationAsync(new() { DeploymentId = accepted.DeploymentId, Generation = accepted.Generation,
+                    RequestId = "rpc-corrected-old-replica-count", Settings = new() { MaximumRounds = 1 } });
+                Assert.False(oldCount.CurrentReady);
+                Assert.False(oldCount.CurrentApplied);
+                update.ObservedReplicas = 2;
+            }
             var ready = await resumed.WaitGenerationAsync(new() { DeploymentId = accepted.DeploymentId, Generation = accepted.Generation,
                 RequestId = "rpc-corrected-wait", Settings = new() { MaximumRounds = 1 } });
             Assert.Equal("observed", ready.Outcome); Assert.True(ready.CurrentReady); Assert.True(ready.CurrentApplied); Assert.True(ready.RetirementCompleted);
@@ -118,6 +143,14 @@ public sealed partial class DurableDeploymentPlanningTests
             var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == accepted.Generation);
             Assert.Equal(originalResource, DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof);
             Assert.Equal(commit.Commit.TechnicalActorId, source.ActorId);
+            if (replicasOnly)
+            {
+                var operations = await verify.OperationOutputs.AsNoTracking().Where(x => x.Generation == accepted.Generation &&
+                    x.Contract == "haby.kubernetes.deployment-receipt/v4").ToArrayAsync();
+                var receipt = DeploymentIntents.DecodeReceipt(Assert.Single(operations).Payload);
+                Assert.Equal(member.ConfirmedObjectIdentity, receipt.Uid);
+                Assert.Equal(2, receipt.Projection.Replicas);
+            }
         }, () => HostFailurePhase.Catalog, () => null);
     }
 }

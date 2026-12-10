@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Text.Json;
+using k8s.Models;
 using Grpc.Core;
 using Haby.Application;
 using Haby.Domain;
@@ -11,6 +13,7 @@ internal static class ConfiguredCorrectiveWaitControls
 {
     internal static void Run()
     {
+        CheckReplicaProof();
         var original = Console.Out;
         void Scenario(string name, Action action, int expected, bool failed)
         {
@@ -129,6 +132,54 @@ internal static class ConfiguredCorrectiveWaitControls
         finally { Console.SetOut(original); }
         if (!ReferenceEquals(primaryIO, observedIO)) throw new InvalidOperationException("Diagnostic IO replaced primary.");
     }
+    private static void CheckReplicaProof()
+    {
+        const string image = "registry.example/app:corrected";
+        var prior = new DeploymentReceipt(4, null!, "namespace", "workload", Guid.Empty, Guid.Empty, 1, Guid.Empty, "same-uid", 1,
+            new("app", "registry.invalid/haby/absent:never", 1, "RollingUpdate", "25%", "25%", 0, 60,
+                ImmutableSortedDictionary<string, string>.Empty, [], ImmutableSortedDictionary<string, Haby.Kubernetes.Contracts.ContainerPort>.Empty, new(null, null, null)),
+            ConfirmationSource.Response);
+        var target = prior with { KubernetesGeneration = 2, Projection = prior.Projection with { Replicas = 2, Image = image } };
+        using var plan = JsonDocument.Parse("""
+            {"componentId":"api","workloadId":"main","confirmedObjectIdentity":"same-uid",
+             "previousImage":"registry.invalid/haby/absent:never","targetImage":"registry.example/app:corrected",
+             "previousReplicas":1,"targetReplicas":2}
+            """);
+        if (!ConfiguredCorrectiveCases.MatchesReplicaPlan(plan.RootElement, prior, image) ||
+            ConfiguredCorrectiveCases.MatchesReplicaPlan(plan.RootElement, prior with { Uid = "foreign" }, image) ||
+            ConfiguredCorrectiveCases.MatchesReplicaPlan(plan.RootElement, prior, "wrong-image"))
+            throw new InvalidOperationException("Configured corrective replica Plan proof differs.");
+        using var changedPlan = JsonDocument.Parse(plan.RootElement.GetRawText().Replace("\"targetReplicas\":2", "\"targetReplicas\":1", StringComparison.Ordinal));
+        if (ConfiguredCorrectiveCases.MatchesReplicaPlan(changedPlan.RootElement, prior, image))
+            throw new InvalidOperationException("Configured corrective stale replica Plan accepted.");
+
+        var live = new V1Deployment
+        {
+            Metadata = new() { Uid = prior.Uid, Generation = 1 },
+            Spec = new() { Replicas = 1 },
+            Status = new()
+        };
+        if (!ConfiguredCorrectiveCases.MatchesReplicaProjection(live, prior, 1, requireReady: false) ||
+            ConfiguredCorrectiveCases.MatchesReplicaProjection(live, prior, 1, requireReady: true))
+            throw new InvalidOperationException("Configured corrective initial projection control differs.");
+        live.Metadata.Generation = 2;
+        live.Spec.Replicas = 2;
+        live.Status.ObservedGeneration = 2;
+        live.Status.ReadyReplicas = 2;
+        live.Status.AvailableReplicas = 2;
+        if (!ConfiguredCorrectiveCases.MatchesReplicaProjection(live, target, 2, requireReady: true) ||
+            ConfiguredCorrectiveCases.MatchesReplicaProjection(live, target with { Uid = "foreign" }, 2, requireReady: true) ||
+            ConfiguredCorrectiveCases.MatchesReplicaProjection(live, target with { Projection = prior.Projection }, 2, requireReady: true))
+            throw new InvalidOperationException("Configured corrective final replica projection control differs.");
+        live.Status.ObservedGeneration = 1;
+        if (ConfiguredCorrectiveCases.MatchesReplicaProjection(live, target, 2, requireReady: true))
+            throw new InvalidOperationException("Configured corrective stale controller accepted.");
+        live.Status.ObservedGeneration = 2;
+        live.Status.AvailableReplicas = 1;
+        if (ConfiguredCorrectiveCases.MatchesReplicaProjection(live, target, 2, requireReady: true))
+            throw new InvalidOperationException("Configured corrective unavailable replica accepted.");
+    }
+
     private sealed class FailedWriter : TextWriter
     {
         public override System.Text.Encoding Encoding => System.Text.Encoding.UTF8;

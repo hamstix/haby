@@ -463,6 +463,7 @@ try {
         $remaining=[Math]::Max(1,[int][Math]::Ceiling($ReadinessTimeoutSeconds-$timer.Elapsed.TotalSeconds))
         $record.Add('Stage: readiness-probe')
         $readinessPredicate='api-ready-command'
+        $probe=$null
         $probe=Call $Runtime @('exec',$run,'/bin/kubectl','--kubeconfig','/etc/rancher/k3s/k3s.yaml','--request-timeout=3s','get','--raw=/readyz') ([Math]::Min($CommandTimeoutSeconds,$remaining))
         if($probe.ExitCode -eq 0){
             if(!$ConfiguredDeployment){$ready=$true;break}
@@ -607,6 +608,9 @@ try {
     if($stage -eq 'readiness'){
         $record.Add('Readiness elapsed milliseconds: '+$timer.ElapsedMilliseconds)
         $record.Add('Readiness failure: predicate='+$readinessPredicate)
+        if($readinessPredicate -ceq 'api-ready-command'){
+            $record.Add('Readiness API probe: '+(Get-QualificationApiReadyFailure $probe $diagnostic.Kind))
+        }
         if($_.Exception -is [TimeoutException]){$reason=if($timer.Elapsed.TotalSeconds -ge $ReadinessTimeoutSeconds){'deadline'}else{'child-deadline'}}
     }
     $record.Add('Failure: stage='+$stage+'; reason='+$reason+'; category='+$_.Exception.GetType().Name)

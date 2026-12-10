@@ -13,9 +13,21 @@ internal interface IInternalWorkloadCorrectionPlanner
     CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt);
     CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion,
         DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject);
+
+    DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
+        string targetVersion, string intent, string receipt) =>
+        this is IInternalWorkloadUpdatePlanner update
+            ? update.CaptureUpdate(previous, target, targetVersion, intent, receipt)
+            : throw new InvalidDataException("Corrective update adapter unavailable.");
 }
 internal sealed record CorrectiveConfirmedObject(string Identity, string Image);
-internal sealed record CorrectiveImageDelta(string PreviousImage, string TargetImage);
+internal sealed record CorrectiveReplicaDelta(int Previous, int Target)
+{
+    internal static bool IsValid(int previous, int target) => previous is >= 1 and <= 10000 &&
+        target is >= 1 and <= 10000 && previous != target;
+}
+internal sealed record CorrectiveImageDelta(string PreviousImage, string TargetImage,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveReplicaDelta? Replicas = null);
 internal sealed record CorrectiveMember(string Component, string Workload, string State, Guid? ManagedIdentity,
     long? OriginGeneration, string? Operation, Guid? Attempt, string? IntentHash, string? ReceiptHash, CorrectiveConfirmedObject? Confirmation,
     CorrectiveImageDelta Image, string[] Documents);
@@ -45,6 +57,7 @@ internal sealed class CorrectiveInventory
             value.Members.Select(x => (x.Component, x.Workload)).Distinct().Count() != value.Members.Length ||
             value.Members.Any(x => x.State is not ("ConfirmedOwned" or "NeverConfirmedInitialCreate") || x.Documents is not { Length: <= 256 } ||
                 x.Image.PreviousImage is not { Length: > 0 and <= 2048 } || x.Image.TargetImage is not { Length: > 0 and <= 2048 } ||
+                x.Image.Replicas is { } replicas && !CorrectiveReplicaDelta.IsValid(replicas.Previous, replicas.Target) ||
                 x.State == "ConfirmedOwned" && (x.ManagedIdentity is null || x.ManagedIdentity == Guid.Empty || x.OriginGeneration is not > 0 || x.Operation is null ||
                     x.Attempt is null || x.Attempt == Guid.Empty || !Hash(x.IntentHash) || !Hash(x.ReceiptHash) || x.Confirmation is null || x.Confirmation.Identity is not { Length: > 0 and <= 256 } || x.Confirmation.Image is not { Length: > 0 and <= 2048 }) ||
                 x.State == "NeverConfirmedInitialCreate" && (x.Attempt is not null || x.ReceiptHash is not null || x.Confirmation is not null)))

@@ -194,7 +194,7 @@ public sealed partial class CliLoopbackTests
                     {
                         new CorrectiveMemberReview { ComponentId = "api", WorkloadId = "main",
                             State = CorrectiveMemberState.NeverConfirmedInitialCreate,
-                            PreviousImage = "registry.example/app:bad", TargetImage = "registry.example/app:v2" }
+                            PreviousImage = "registry.example/app:bad", TargetImage = "registry.example/app:v2", PreviousReplicas = 1, TargetReplicas = 2 }
                     }
                 };
                 return Task.FromResult(new PlanningReply { Status = PlanningStatus.Current, Plan = plan });
@@ -307,6 +307,8 @@ public sealed partial class CliLoopbackTests
                             Assert.Contains("neverConfirmedInitialCreate", text);
                             Assert.Contains("registry.example/app:bad", text);
                             Assert.Contains("registry.example/app:v2", text);
+                            Assert.Contains(format == "json" ? "previousReplicas" : "Replicas: 1 -> 2", text);
+                            if (format == "json") Assert.Contains("targetReplicas", text);
                         }
                         if (command == "changeset correct") Assert.Contains(format == "json" ? "expectedIncompleteDesiredGeneration" : "expected incomplete generation 2", text);
                         if (format != "json") return;

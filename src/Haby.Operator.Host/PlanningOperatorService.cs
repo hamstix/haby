@@ -308,6 +308,11 @@ public sealed partial class ManifestOperatorService
                     PreviousImage = member.Image.PreviousImage,
                     TargetImage = member.Image.TargetImage
                 };
+                if (member.Image.Replicas is { } replicas)
+                {
+                    item.PreviousReplicas = replicas.Previous;
+                    item.TargetReplicas = replicas.Target;
+                }
                 if (member.ManagedIdentity is { } managed) item.ManagedIdentity = managed.ToString();
                 if (member.OriginGeneration is { } origin) item.OriginGeneration = origin;
                 if (member.Operation is { } operation) item.OperationId = operation;

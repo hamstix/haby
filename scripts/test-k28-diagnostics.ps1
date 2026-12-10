@@ -44,3 +44,28 @@ if ((Read-QualificationWorkloadEvidence kernel $full '').Status -cne 'valid' -or
     throw 'K28 snapshot record cap changed.'
 }
 'PASS fixed K28 snapshot: sanitized failure retention, closed last rejected status and response shape, privacy, duplicate/mode/count/length rejection and unchanged record cap.'
+
+$k04Head = "Q243 kernel entry start`nQ243 kernel result Conflict api-conflict 1`n"
+$k04Tail = "`nQ243 kernel K04 failed"
+$k04 = 'Q243 kernel k04 Reject S409 unknown'
+foreach ($valid in @($k04, $k04.Replace('S409 unknown', 'S422 invalid-patch'))) {
+    $observed = Read-QualificationWorkloadEvidence kernel ($k04Head + $valid + $k04Tail) ''
+    if ($observed.Status -cne 'valid' -or !$observed.HasFailure -or
+        $observed.Records -cnotcontains $valid.Replace('Q243', 'Diagnostic workload:')) {
+        throw 'Expected K04 rejection was not retained.'
+    }
+}
+foreach ($invalid in @(
+    ($k04Head + $k04.Replace('unknown', 'rv-test') + $k04Tail),
+    ($k04Head + $k04.Replace('unknown', 'invalid-patch') + $k04Tail),
+    ($k04Head + $k04.Replace('S409', 'S500') + $k04Tail),
+    ($k04Head + $k04.Replace('unknown', 'private-sentinel') + $k04Tail),
+    ($k04Head + $k04 + $k04Tail.Replace('K04', 'K05')),
+    ($k04Head + $k04 + "`n" + $k04 + $k04Tail),
+    ("Q243 kernel entry start`n" + $k04 + $k04Tail))) {
+    $observed = Read-QualificationWorkloadEvidence kernel $invalid ''
+    if ($observed.Status -cne 'invalid' -or @($observed.Records).Count) {
+        throw 'Unbound or invalid K04 rejection was retained.'
+    }
+}
+'PASS fixed K04 rejection status and failure binding.'

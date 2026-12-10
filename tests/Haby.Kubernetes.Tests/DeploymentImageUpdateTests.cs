@@ -192,6 +192,52 @@ public sealed class DeploymentImageUpdateTests
         Assert.Throws<InvalidDataException>(() => planner.CaptureCorrection(context.Inputs, context.ApplicationVersion, changed, "corrected", (ProviderInput.Workload)context.Subject));
     }
 
+    [Fact]
+    public void Corrective_capture_accepts_supported_replica_change_with_same_image_and_identity()
+    {
+        var current = InternalDeploymentPlacementTests.Contexts(false)[0];
+        var subject = (ProviderInput.Workload)current.Subject;
+        var target = Target(current, root => Properties(root)["overrides"] = new JsonObject
+        {
+            ["kind"] = "object",
+            ["members"] = new JsonObject { ["replicas"] = new JsonObject { ["kind"] = "number", ["value"] = "2" } }
+        });
+        var before = InternalDeploymentAction.Resolve(current);
+        var after = InternalDeploymentAction.Resolve(target, current.ApplicationVersion, subject);
+        Assert.Equal(1, before.Settings.Replicas);
+        Assert.Equal(2, after.Settings.Replicas);
+        Assert.Equal(before.ImageReference, after.ImageReference);
+        Assert.Equal(before.Input, after.Input);
+        Assert.Equal(before.Objects.ToArray(), after.Objects.ToArray());
+
+        IInternalWorkloadCorrectionPlanner planner = new InternalDeploymentAction(null!);
+        var captured = planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, target, current.ApplicationVersion, subject);
+        Assert.Equal(before.ImageReference, captured.PreviousImage);
+        Assert.Equal(after.ImageReference, captured.TargetImage);
+        Assert.Equal(new CorrectiveReplicaDelta(1, 2), captured.Replicas);
+        Assert.False(WorkloadUpdateInputs.Same(current.Inputs, target));
+
+        var successor = Target(current, root => Properties(root)["overrides"] = new JsonObject
+        {
+            ["kind"] = "object",
+            ["members"] = new JsonObject { ["replicas"] = new JsonObject { ["kind"] = "number", ["value"] = "3" } }
+        });
+        var next = planner.CaptureCorrection(target, current.ApplicationVersion, successor, current.ApplicationVersion, subject);
+        Assert.Equal(new CorrectiveReplicaDelta(2, 3), next.Replicas);
+
+        var intent = DeploymentIntents.Prepare(before, Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker);
+        var intentJson = DeploymentIntents.Encode(intent);
+        var receiptJson = DeploymentIntents.Encode(Receipt(intent));
+        var adapter = new InternalDeploymentAction(null!);
+        var delta = adapter.CaptureCorrectiveUpdate(current, successor, current.ApplicationVersion, intentJson, receiptJson);
+        var update = JsonSerializer.Deserialize(delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
+        Assert.Equal(new CorrectiveReplicaDelta(1, 3), update.Replicas);
+        Assert.Equal("original-uid", update.Uid);
+        Assert.Throws<WorkloadUpdateRefusedException>(() =>
+            adapter.CaptureUpdate(current, successor, current.ApplicationVersion, intentJson, receiptJson));
+    }
+
     private static JsonObject Value(string text) => new() { ["kind"] = "string", ["value"] = text };
     private static JsonObject Properties(JsonNode root) => root["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["members"]!.AsObject();
     private static DurablePlanningInputs Target(InternalActionContext context, Action<JsonNode> change, bool rebuildProviders = false)
