@@ -234,6 +234,9 @@ public sealed partial class DurableDeploymentPlanningTests
                         var expectedProgress = replay.Progress.Clone();
                         if (!lost) expectedProgress.AppliedGeneration = request.Generation;
                         Assert.Equal(expectedProgress, get.WorkloadSubmission);
+                        Assert.Equal(get.WorkloadSubmission.Submission, get.WorkloadStage.Submission);
+                        Assert.Equal(get.WorkloadSubmission.HasAppliedGeneration, get.WorkloadStage.HasAppliedGeneration);
+                        Assert.Equal(get.WorkloadSubmission.AppliedGeneration, get.WorkloadStage.AppliedGeneration);
                         diagnostic.At(SubmissionCheckpoint.AppliedGeneration);
                         Assert.Equal(lost ? initial ? null : (long?)1 : request.Generation, get.WorkloadSubmission.HasAppliedGeneration ? get.WorkloadSubmission.AppliedGeneration : null);
                         await HostFailureDiagnostics.RunAsync(async release =>

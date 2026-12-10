@@ -79,20 +79,23 @@ public sealed partial class ManifestOperatorService
             generation = DeploymentGeneration.Create(request.Generation);
         }
         catch (ArgumentException) { return CommitResult(CommitStatus.InvalidRequest); }
-        var saved = await committer.FindGenerationAsync(id, generation, context.CancellationToken);
-        return saved is null ? CommitResult(CommitStatus.GenerationNotFound)
-            : new CommitReply
+        var snapshot = await generationQuery.ReadGenerationAsync(id, generation, context.CancellationToken);
+        if (snapshot is null) return CommitResult(CommitStatus.GenerationNotFound);
+        var saved = snapshot.Desired;
+        var submission = snapshot.Submission;
+        return new CommitReply
+        {
+            Status = CommitStatus.Found,
+            WorkloadSubmission = submission is null ? null : SubmissionSummary(submission),
+            DesiredGeneration = await GenerationSummaryAsync(saved, context.CancellationToken),
+            WorkloadStage = submission is not null && saved.Inputs.Providers.Entries.Keys.Any(x => x is ProviderInput.Workload)
+                ? StageSummary(submission.Submission, submission.AppliedGeneration) : null,
+            Progress = await OperationCall(async () =>
             {
-                Status = CommitStatus.Found,
-                WorkloadSubmission = await workloadSubmission.ReadAsync(id, generation, context.CancellationToken) is { } submission ? SubmissionSummary(submission) : null,
-                DesiredGeneration = await GenerationSummaryAsync(saved, context.CancellationToken),
-                WorkloadStage = await StageSummaryAsync(saved, context.CancellationToken),
-                Progress = await OperationCall(async () =>
-                {
-                    var progress = await generationRunner.ProgressAsync(id, generation, context.CancellationToken);
-                    return progress is null ? null : Summary(progress);
-                }, context)
-            };
+                var progress = await generationRunner.ProgressAsync(id, generation, context.CancellationToken);
+                return progress is null ? null : Summary(progress);
+            }, context)
+        };
     }
 
     private static CommitReply CommitResult(CommitStatus status) => new() { Status = status };
@@ -113,16 +116,18 @@ public sealed partial class ManifestOperatorService
             ? await deploymentAdmission.ReadStageAsync(value.DeploymentId, value.Generation, token) : null;
         if (stage is null) return null;
         var submission = await workloadSubmission.ReadAsync(value.DeploymentId, value.Generation, token);
-        var result = new WorkloadAcceptanceStage
+        return StageSummary(submission?.Submission ?? (stage.Submission switch
         {
-            Submission = submission?.Submission ?? (stage.Submission switch
-            {
-                OperatorWorkloadSubmission.NotSubmitted => "notSubmitted",
-                OperatorWorkloadSubmission.Unknown => "unknown",
-                _ => throw new InvalidDataException("Unsupported submission summary.")
-            })
-        };
-        if (stage.AppliedGeneration is { } applied) result.AppliedGeneration = applied;
+            OperatorWorkloadSubmission.NotSubmitted => "notSubmitted",
+            OperatorWorkloadSubmission.Unknown => "unknown",
+            _ => throw new InvalidDataException("Unsupported submission summary.")
+        }), stage.AppliedGeneration);
+    }
+
+    private static WorkloadAcceptanceStage StageSummary(string submission, long? appliedGeneration)
+    {
+        var result = new WorkloadAcceptanceStage { Submission = submission };
+        if (appliedGeneration is { } applied) result.AppliedGeneration = applied;
         return result;
     }
 
