@@ -128,7 +128,14 @@ public sealed partial class DurableDeploymentPlanningTests
         var before = (await publication.ReadAsync(request.Key, default))!;
         var ready = await Wait("ready", new(MaximumRounds: 1)); Assert.True(ready.CurrentReady); Assert.True(ready.CurrentApplied);
         deployment.Pending = true;
-        deployment.BeforeRead = async _ => { await publication.ApplyAsync(Revoke(request, before.CurrentPermission!.Token), default); };
+        // Model another Host so revocation can commit while the observer holds its process-local gate.
+        await using var revoker = InternalServices(scenario.Connection, scenario.Time);
+        var revocation = Publications(revoker, identity);
+        deployment.BeforeRead = async token =>
+        {
+            var revoked = await revocation.ApplyAsync(Revoke(request, before.CurrentPermission!.Token), token);
+            Assert.Equal(RuntimePublicationOutcome.Revoked, revoked.Receipt.Outcome);
+        };
         var refused = await Wait("revoke-during-read", new(MaximumRounds: 3));
         Assert.Equal(2, deployment.ReadinessReads); // One earlier Ready read plus the already-dispatched Pending read.
         Assert.False(refused.CurrentReady); Assert.Equal(ready.SavedReady, refused.SavedReady);
