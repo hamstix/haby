@@ -318,6 +318,11 @@ public sealed partial class ManifestOperatorService
                     item.PreviousMinReadySeconds = minReady.Previous;
                     item.TargetMinReadySeconds = minReady.Target;
                 }
+                if (member.Image.RolloutSeconds is { } rollout)
+                {
+                    item.PreviousRolloutSeconds = rollout.Previous;
+                    item.TargetRolloutSeconds = rollout.Target;
+                }
                 if (member.ManagedIdentity is { } managed) item.ManagedIdentity = managed.ToString();
                 if (member.OriginGeneration is { } origin) item.OriginGeneration = origin;
                 if (member.Operation is { } operation) item.OperationId = operation;

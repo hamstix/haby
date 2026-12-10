@@ -38,6 +38,7 @@ internal static class WorkloadUpdateInputs
                     {
                         overrides.Remove("replicas");
                         overrides.Remove("minReadySeconds");
+                        overrides.Remove("rolloutSeconds");
                         if (overrides.Count == 0) properties.Remove("overrides");
                     }
                     if (deliveryTransition is not null && component.Key == deliveryTransition.Component.Value &&

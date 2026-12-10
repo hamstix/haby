@@ -27,7 +27,11 @@ public sealed partial class DurableDeploymentPlanningTests
     public Task Authenticated_corrective_RPC_reviews_and_Applies_min_ready_seconds_only_change_to_the_same_UID() =>
         VerifyCorrectiveRpcAsync(replicasOnly: false, minReadyOnly: true);
 
-    private async Task VerifyCorrectiveRpcAsync(bool replicasOnly, bool minReadyOnly = false)
+    [Fact]
+    public Task Authenticated_corrective_RPC_reviews_and_Applies_rollout_seconds_only_change_to_the_same_UID() =>
+        VerifyCorrectiveRpcAsync(replicasOnly: false, rolloutOnly: true);
+
+    private async Task VerifyCorrectiveRpcAsync(bool replicasOnly, bool minReadyOnly = false, bool rolloutOnly = false)
     {
         JsonNode? envelope = null;
         var scenario = await InternalScenarioAsync(combinedInitial: true, configureManifest: e =>
@@ -74,6 +78,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var properties = envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
         if (replicasOnly) properties["overrides"] = new JsonObject { ["replicas"] = 2 };
         else if (minReadyOnly) properties["overrides"] = new JsonObject { ["minReadySeconds"] = 1 };
+        else if (rolloutOnly) properties["overrides"] = new JsonObject { ["rolloutSeconds"] = 599 };
         else properties["image"]!["reference"] = "registry.example/app:rpc-corrected";
         var revision = await ImportUpdate(services, envelope, "rpc-correction");
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -120,7 +125,19 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal(1, member.TargetMinReadySeconds);
                 Assert.Equal(member.PreviousImage, member.TargetImage);
             }
-            Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
+            var checkedPlan = await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId });
+            Assert.Equal(PlanningStatus.Current, checkedPlan.Status);
+            foreach (var review in new[] { member, Assert.Single(checkedPlan.Plan.Correction.Members) })
+            {
+                Assert.Equal(rolloutOnly, review.HasPreviousRolloutSeconds);
+                Assert.Equal(rolloutOnly, review.HasTargetRolloutSeconds);
+                if (rolloutOnly)
+                {
+                    Assert.Equal(600, review.PreviousRolloutSeconds);
+                    Assert.Equal(599, review.TargetRolloutSeconds);
+                    Assert.Equal(review.PreviousImage, review.TargetImage);
+                }
+            }
             var commit = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId });
             Assert.Equal(CommitStatus.Committed, commit.Status);
             var accepted = new GenerationRequest { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation };
@@ -165,7 +182,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == accepted.Generation);
             Assert.Equal(originalResource, DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof);
             Assert.Equal(commit.Commit.TechnicalActorId, source.ActorId);
-            if (replicasOnly || minReadyOnly)
+            if (replicasOnly || minReadyOnly || rolloutOnly)
             {
                 var operations = await verify.OperationOutputs.AsNoTracking().Where(x => x.Generation == accepted.Generation &&
                     x.Contract == "haby.kubernetes.deployment-receipt/v4").ToArrayAsync();
@@ -173,6 +190,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal(member.ConfirmedObjectIdentity, receipt.Uid);
                 Assert.Equal(replicasOnly ? 2 : 1, receipt.Projection.Replicas);
                 if (minReadyOnly) Assert.Equal(1, receipt.Projection.MinReadySeconds);
+                if (rolloutOnly) Assert.Equal(599, receipt.Projection.ProgressDeadlineSeconds);
             }
         }, () => HostFailurePhase.Catalog, () => null);
     }

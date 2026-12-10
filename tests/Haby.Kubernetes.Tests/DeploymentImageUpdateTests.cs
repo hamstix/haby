@@ -283,6 +283,47 @@ public sealed class DeploymentImageUpdateTests
         Assert.False(WorkloadUpdateInputs.Same(current.Inputs, target));
     }
 
+    [Fact]
+    public void Corrective_capture_accepts_rollout_seconds_only()
+    {
+        var current = InternalDeploymentPlacementTests.Contexts(false)[0];
+        DurablePlanningInputs Setting(string seconds, string? minReady = null) => Target(current, root =>
+        {
+            var members = new JsonObject { ["rolloutSeconds"] = new JsonObject { ["kind"] = "number", ["value"] = seconds } };
+            if (minReady is not null) members["minReadySeconds"] = new JsonObject { ["kind"] = "number", ["value"] = minReady };
+            Properties(root)["overrides"] = new JsonObject { ["kind"] = "object", ["members"] = members };
+        });
+        var target = Setting("599");
+        var subject = (ProviderInput.Workload)current.Subject;
+        var before = InternalDeploymentAction.Resolve(current);
+        var after = InternalDeploymentAction.Resolve(target, current.ApplicationVersion, subject);
+        Assert.Equal(600, before.Settings.RolloutSeconds ?? 600);
+        Assert.Equal(599, after.Settings.RolloutSeconds);
+        IInternalWorkloadCorrectionPlanner planner = new InternalDeploymentAction(null!);
+        var captured = planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, target, current.ApplicationVersion, subject);
+        Assert.Equal(captured.PreviousImage, captured.TargetImage);
+        Assert.Null(captured.Replicas);
+        Assert.Null(captured.MinReadySeconds);
+        Assert.Equal(new CorrectiveRolloutSecondsDelta(600, 599), captured.RolloutSeconds);
+        var intent = DeploymentIntents.Prepare(before, Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker);
+        var intentJson = DeploymentIntents.Encode(intent);
+        var receiptJson = DeploymentIntents.Encode(Receipt(intent));
+        var adapter = new InternalDeploymentAction(null!);
+        var delta = adapter.CaptureCorrectiveUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson);
+        var update = JsonSerializer.Deserialize(delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
+        Assert.Equal(captured.RolloutSeconds, update.RolloutSeconds);
+        Assert.Equal("original-uid", update.Uid);
+        Assert.Throws<WorkloadUpdateRefusedException>(() =>
+            adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
+        Assert.Null(planner.CaptureCorrection(target, current.ApplicationVersion, target, current.ApplicationVersion, subject).RolloutSeconds);
+        Assert.Throws<Haby.Kubernetes.Contracts.WorkloadContractException>(() => planner.CaptureCorrection(current.Inputs, current.ApplicationVersion,
+            Setting("10", minReady: "10"), current.ApplicationVersion, subject));
+        Assert.Throws<Haby.Kubernetes.Contracts.WorkloadContractException>(() => planner.CaptureCorrection(current.Inputs, current.ApplicationVersion,
+            Setting("86401"), current.ApplicationVersion, subject));
+        Assert.False(WorkloadUpdateInputs.Same(current.Inputs, target));
+    }
+
     private static JsonObject Value(string text) => new() { ["kind"] = "string", ["value"] = text };
     private static JsonObject Properties(JsonNode root) => root["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["members"]!.AsObject();
     private static DurablePlanningInputs Target(InternalActionContext context, Action<JsonNode> change, bool rebuildProviders = false)
