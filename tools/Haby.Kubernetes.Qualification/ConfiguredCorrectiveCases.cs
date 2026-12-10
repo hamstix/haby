@@ -21,23 +21,29 @@ internal static class ConfiguredCorrectiveCases
 {
     private const int InitialReplicas = 1;
     private const int CorrectedReplicas = 2;
+    private const int InitialMinReadySeconds = 0;
+    private const int CorrectedMinReadySeconds = 1;
     private const string BadImage = "registry.invalid/haby/absent:never";
 
-    internal static bool MatchesReplicaProjection(V1Deployment live, DeploymentReceipt receipt, int replicas, bool requireReady) =>
+    internal static bool MatchesRolloutProjection(V1Deployment live, DeploymentReceipt receipt, int replicas, int minReadySeconds, bool requireReady) =>
         live.Metadata.Uid == receipt.Uid && live.Metadata.DeletionTimestamp is null &&
         live.Spec.Replicas == replicas && receipt.Projection.Replicas == replicas &&
+        (live.Spec.MinReadySeconds ?? 0) == minReadySeconds && receipt.Projection.MinReadySeconds == minReadySeconds &&
         (!requireReady || live.Metadata.Generation is > 0 && live.Metadata.Generation >= receipt.KubernetesGeneration &&
             live.Status is { } status && status.ObservedGeneration == live.Metadata.Generation && status.ReadyReplicas == replicas &&
             status.AvailableReplicas == replicas);
 
-    internal static bool MatchesReplicaPlan(JsonElement member, DeploymentReceipt previous, string image) =>
+    internal static bool MatchesRolloutPlan(JsonElement member, DeploymentReceipt previous, string image) =>
         member.GetProperty("componentId"u8).GetString() == "api" &&
         member.GetProperty("workloadId"u8).GetString() == "main" &&
         member.GetProperty("confirmedObjectIdentity"u8).GetString() == previous.Uid &&
         previous.Projection.Image == BadImage && member.GetProperty("previousImage"u8).GetString() == previous.Projection.Image &&
         member.GetProperty("targetImage"u8).GetString() == image &&
         member.GetProperty("previousReplicas"u8).GetInt32() == InitialReplicas &&
-        member.GetProperty("targetReplicas"u8).GetInt32() == CorrectedReplicas;
+        member.GetProperty("targetReplicas"u8).GetInt32() == CorrectedReplicas &&
+        previous.Projection.MinReadySeconds == InitialMinReadySeconds &&
+        member.TryGetProperty("previousMinReadySeconds"u8, out var previousMinReady) && previousMinReady.GetInt32() == InitialMinReadySeconds &&
+        member.TryGetProperty("targetMinReadySeconds"u8, out var targetMinReady) && targetMinReady.GetInt32() == CorrectedMinReadySeconds;
 
     internal static async Task<DeploymentReceipt> Run(ServiceProvider services, ManifestOperator.ManifestOperatorClient client,
         string environment, JsonNode template, string image, PostgreSqlFixture fixture,
@@ -101,6 +107,7 @@ internal static class ConfiguredCorrectiveCases
         var workload = envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
         workload["image"]!["reference"] = BadImage;
         workload["overrides"]!["replicas"] = InitialReplicas;
+        workload["overrides"]!["minReadySeconds"] = InitialMinReadySeconds;
         var importer = new ImportApplicationManifest(services.GetRequiredService<IManifestImportStore>(),
             new ManifestContractCatalog([PostgreSqlDatabaseContract.Definition], [KubernetesContract.Definition], [], []),
             services.GetRequiredService<TimeProvider>());
@@ -161,13 +168,14 @@ internal static class ConfiguredCorrectiveCases
                 x.Generation == original.Generation && x.Stage == ResourcesReadyCheckpoint.Stage, token)).EvidenceJson;
         }
         var before = await admin.AppsV1.ReadNamespacedDeploymentAsync(previous.Name, previous.Namespace, cancellationToken: token);
-        if (!MatchesReplicaProjection(before, previous, InitialReplicas, requireReady: false))
-        { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadWait); throw new InvalidOperationException("Configured corrective initial replica projection differs."); }
+        if (!MatchesRolloutProjection(before, previous, InitialReplicas, InitialMinReadySeconds, requireReady: false))
+        { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadWait); throw new InvalidOperationException("Configured corrective initial rollout projection differs."); }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.CorrectivePlanCommit);
         envelope["applicationVersion"] = "configured-corrected-image";
         workload["image"]!["reference"] = image;
         workload["overrides"]!["replicas"] = CorrectedReplicas;
+        workload["overrides"]!["minReadySeconds"] = CorrectedMinReadySeconds;
         var fixedRevision = await Import();
         using var correction = await cli("created", ["changeset", "correct", fixedRevision.ApplicationRecordId.ToString(),
             fixedRevision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--deployment", original.DeploymentId,
@@ -181,13 +189,13 @@ internal static class ConfiguredCorrectiveCases
         if (proof.GetProperty("deploymentId"u8).GetString() != original.DeploymentId ||
             proof.GetProperty("expectedIncompleteDesiredGeneration"u8).GetInt64() != original.Generation ||
             proof.TryGetProperty("lastAppliedGeneration"u8, out _) || members.GetArrayLength() != 1 ||
-            !MatchesReplicaPlan(members[0], previous, image))
+            !MatchesRolloutPlan(members[0], previous, image))
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectivePlan); throw new InvalidOperationException("Configured corrective plan scope differs."); }
         using var checkedCorrection = await cli("current", ["plan", "check", planId]);
         var checkedPlan = checkedCorrection.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
         var checkedMembers = checkedPlan.GetProperty("correction"u8).GetProperty("members"u8);
         if (checkedPlan.GetProperty("planId"u8).GetString() != planId || checkedMembers.GetArrayLength() != 1 ||
-            !MatchesReplicaPlan(checkedMembers[0], previous, image))
+            !MatchesRolloutPlan(checkedMembers[0], previous, image))
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectivePlan); throw new InvalidOperationException("Configured corrective checked Plan differs."); }
         using var accepted = await cli("committed", ["changeset", "commit", changeId, "--plan", planId]);
         var acceptedCommit = accepted.RootElement.GetProperty("data"u8).GetProperty("commit"u8);
@@ -269,7 +277,7 @@ internal static class ConfiguredCorrectiveCases
         var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == id && x.Generation == acceptedGeneration, token);
         var after = await admin.AppsV1.ReadNamespacedDeploymentAsync(receipt.Name, receipt.Namespace, cancellationToken: token);
         if (receipt.Uid != previous.Uid || receipt.Projection.Image != image ||
-            !MatchesReplicaProjection(after, receipt, CorrectedReplicas, requireReady: true) ||
+            !MatchesRolloutProjection(after, receipt, CorrectedReplicas, CorrectedMinReadySeconds, requireReady: true) ||
             DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof != resourceProof ||
             await verify.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == id && x.Generation == original.Generation && x.Stage == "RetirementCompleted", token) ||
             await verify.ResourceManagement.CountAsync(x => x.Deployment == id && x.Resource == "db" && x.SourceGeneration == original.Generation, token) != 1 ||
