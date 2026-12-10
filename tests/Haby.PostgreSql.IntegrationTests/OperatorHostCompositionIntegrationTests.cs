@@ -150,6 +150,7 @@ public sealed partial class OperatorHostIntegrationTests
         private readonly string? _stagePath;
         private readonly string? _publicationPath;
         private readonly string? _waitPath;
+        private readonly string? _stagedRepeatWaitPath;
         internal CompositionProcess(string binary, string connection, string working, string[] args, bool retainDiagnostics = false)
         {
             var start = new ProcessStartInfo("dotnet")
@@ -191,6 +192,7 @@ public sealed partial class OperatorHostIntegrationTests
                 start.Environment["HABY_TEST_COMPOSITION_RECORDS"] = recordsPath;
                 _publicationPath = recordsPath + ".publication";
                 _waitPath = recordsPath + ".wait";
+                _stagedRepeatWaitPath = recordsPath + ".staged-repeat-wait";
             }
             _process = Process.Start(start)!;
             _error = _process.StandardError.ReadToEndAsync();
@@ -211,6 +213,16 @@ public sealed partial class OperatorHostIntegrationTests
             CompositionExceptionDiagnostics.PublicationMaximumBytes, CompositionExceptionDiagnostics.IsPublicationTiming);
         internal string? ReadWaitTiming() => ReadDiagnostic(_waitPath,
             CompositionExceptionDiagnostics.WaitMaximumBytes, CompositionExceptionDiagnostics.IsWaitTiming);
+
+        internal async Task<(T Reply, string? Timing)> ObserveStagedRepeatWaitAsync<T>(Func<Task<T>> call)
+        {
+            if (_stagedRepeatWaitPath is null || File.Exists(_stagedRepeatWaitPath))
+                return (await call(), null);
+            var reply = await AtDiagnosticStageAsync(CompositionDiagnosticStage.StagedRepeatWait, call);
+            var timing = ReadDiagnostic(_stagedRepeatWaitPath, CompositionExceptionDiagnostics.WaitMaximumBytes,
+                CompositionExceptionDiagnostics.IsWaitTiming);
+            return (reply, timing is null ? null : string.Join(' ', timing.Split(' ').Take(7)));
+        }
 
         private static string? ReadDiagnostic(string? path, int maximumBytes, Func<string, bool> validate)
         {

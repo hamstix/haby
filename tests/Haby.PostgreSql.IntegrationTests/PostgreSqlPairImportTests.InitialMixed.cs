@@ -858,7 +858,7 @@ public sealed partial class PostgreSqlPairImportTests
                             var originalReceipts = await receipts.Where(x => x.Generation == generation.Generation)
                                 .OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token);
                             Assert.Equal(2, originalReceipts.Length);
-                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.SuccessorTiming!.Value, call => ObserveStagedSubmit(StagedOperatorPhase.OrdinarySubmit, call), cluster.Token);
+                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.SuccessorTiming!.Value, call => ObserveStagedSubmit(StagedOperatorPhase.OrdinarySubmit, call), child, cluster.Token);
                             cluster.StagedPhase?.Invoke(StagedOperatorPhase.OrdinaryDelivery);
                             await cluster.VerifyDelivery(channel, successor, pair.Password, cluster.Token);
                             Assert.Equal(originalReceipts, await receipts.OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token));
@@ -911,7 +911,7 @@ public sealed partial class PostgreSqlPairImportTests
     }
     private static async Task<GenerationRequest> RunStagedOrdinaryUpdateAsync(ManifestOperator.ManifestOperatorClient client,
         Func<string[], bool, CancellationToken, Task<JsonDocument>> invoke, JsonNode envelope, GenerationRequest original, Action<StagedOperatorPhase>? notePhase,
-        (TimeProvider Clock, Func<TimeSpan> Remaining) timing, Func<Func<Task<JsonDocument>>, Task<JsonDocument>> observeSubmit, CancellationToken token)
+        (TimeProvider Clock, Func<TimeSpan> Remaining) timing, Func<Func<Task<JsonDocument>>, Task<JsonDocument>> observeSubmit, OperatorHostIntegrationTests.CompositionProcess child, CancellationToken token)
     {
         Task<JsonDocument> Cli(string[] args) => invoke(args, false, token);
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryImport);
@@ -953,20 +953,38 @@ public sealed partial class PostgreSqlPairImportTests
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryWait);
         var submittedProof = ReadStagedSubmission(submission);
         var waitCalls = 0;
+        var firstBareDeadline = false;
+        string? repeatTiming = null;
+        string? repeatRequest = null;
         SuccessorWaitDecision? decision = null;
         var applied = await WaitForSubmittedSuccessorAsync(generation, submittedProof, timing, async (request, ct) =>
         {
             ct.ThrowIfCancellationRequested();
             waitCalls++;
-            using var waited = await invoke(["deployment", "generation", "wait", generation.DeploymentId, number,
+            Task<JsonDocument> InvokeWait() => invoke(["deployment", "generation", "wait", generation.DeploymentId, number,
                 "--request-id", request.RequestId, "--request-ms", Number(request.Settings.RequestMilliseconds)], true, ct);
+            JsonDocument result;
+            if (waitCalls == 2 && firstBareDeadline)
+            {
+                (result, repeatTiming) = await child.ObserveStagedRepeatWaitAsync(InvokeWait);
+                repeatRequest = request.RequestId;
+            }
+            else result = await InvokeWait();
+            using var waited = result;
             var bareDeadline = waited.RootElement.GetProperty("outcome"u8).ValueEquals("deadline"u8);
+            if (waitCalls == 1) firstBareDeadline = bareDeadline;
             return ReadStagedWait(StagedCliData(waited, "deployment generation wait", bareDeadline ? "deadline" : "observed"), bareDeadline);
         }, ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token, stagedOrdinary: true,
             noteDecision: value => decision = value);
         var complete = HasExactMigrationCompletion(applied, submittedProof.SubmittedId, generation.Generation);
         if (!complete)
-            Console.WriteLine(StagedWaitIncompleteEvidence(applied, submittedProof.SubmittedId, generation.Generation, decision, waitCalls > 1));
+        {
+            var evidence = StagedWaitIncompleteEvidence(applied, submittedProof.SubmittedId, generation.Generation, decision, waitCalls > 1);
+            Console.WriteLine(evidence);
+            if (repeatTiming is not null && applied.RequestId == repeatRequest &&
+                evidence == "Q320 staged wait-incomplete BareDeadline ReplyRejected 1 0 0 0 0")
+                Console.WriteLine("Q320 staged repeat-wait-timing " + repeatTiming);
+        }
         Assert.True(complete);
         return generation;
     }
