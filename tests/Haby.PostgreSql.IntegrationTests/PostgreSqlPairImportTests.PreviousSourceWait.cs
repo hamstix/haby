@@ -33,6 +33,7 @@ public sealed partial class PostgreSqlPairImportTests
         var calls = 0;
         GenerationReadinessReply? lastReply = null;
         SuccessorWaitDecision? decision = null;
+        (bool Inspect, int Milliseconds)? checkpointBudget = null;
         try
         {
             return await WaitForSubmittedSuccessorAsync(generation, submitted, timing,
@@ -44,7 +45,9 @@ public sealed partial class PostgreSqlPairImportTests
                     return lastReply;
                 },
                 ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token,
-                noteDecision: value => decision = value);
+                noteDecision: value => decision = value,
+                noteCheckpointBudget: sample => checkpointBudget = sample is { } current
+                    ? (current.Inspect, (int)Math.Clamp(current.Remaining.TotalMilliseconds, 0, 445000)) : null);
         }
         finally
         {
@@ -53,7 +56,15 @@ public sealed partial class PostgreSqlPairImportTests
             if (calls == 1 && readFirstTiming() is { } firstTiming)
                 Console.WriteLine("Q331 migration wait-timing " + firstTiming);
             if (decision is { } recorded)
-                Console.WriteLine($"Q331 migration wait-decision {recorded} {(calls > 1 ? 1 : 0)}");
+            {
+                var budget = (recorded, checkpointBudget) switch
+                {
+                    (SuccessorWaitDecision.CadenceBudget, (false, <= 1000 and var milliseconds)) => $" Budget Cadence {milliseconds}",
+                    (SuccessorWaitDecision.CheckpointBudgetInspectInvoked, (true, var milliseconds)) => $" Budget Inspect {milliseconds}",
+                    _ => ""
+                };
+                Console.WriteLine($"Q331 migration wait-decision {recorded} {(calls > 1 ? 1 : 0)}{budget}");
+            }
         }
     }
 
@@ -62,7 +73,7 @@ public sealed partial class PostgreSqlPairImportTests
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
         Func<GenerationWaitRequest, CancellationToken, Action, Task<GenerationReadinessReply>> wait,
         Func<CancellationToken, Task<CommitReply>> inspect, CancellationToken token, bool stagedOrdinary = false,
-        Action<SuccessorWaitDecision>? noteDecision = null)
+        Action<SuccessorWaitDecision>? noteDecision = null, Action<(bool Inspect, TimeSpan Remaining)?>? noteCheckpointBudget = null)
     {
         if (!IsExactSuccessorSubmission(submitted, generation))
             throw new InvalidOperationException("Successor Wait lacks exact submitted proof.");
@@ -83,6 +94,7 @@ public sealed partial class PostgreSqlPairImportTests
         var stagedBareFirst = false;
         while (true)
         {
+            noteCheckpointBudget?.Invoke(null);
             token.ThrowIfCancellationRequested();
             var id = Guid.NewGuid().ToString(stagedOrdinary ? "D" : "N");
             var requestMilliseconds = maximumWait;
@@ -169,11 +181,13 @@ public sealed partial class PostgreSqlPairImportTests
             var probeBudget = (stagedOrdinary ? StagedWallRemaining() - transport : timing.Remaining() - deliveryReserve) -
                 TimeSpan.FromMilliseconds(minimumRepeat);
             var cadence = TimeSpan.FromSeconds(1);
+            noteCheckpointBudget?.Invoke((false, probeBudget));
             if (probeBudget <= cadence)
             {
                 noteDecision?.Invoke(SuccessorWaitDecision.CadenceBudget);
                 return reply;
             }
+            var probeStarted = noteCheckpointBudget is null ? 0 : timing.Clock.GetTimestamp();
             using var reserve = new CancellationTokenSource(probeBudget, timing.Clock);
             using var probe = CancellationTokenSource.CreateLinkedTokenSource(token, reserve.Token);
 
@@ -184,6 +198,7 @@ public sealed partial class PostgreSqlPairImportTests
                 await Task.Delay(cadence, timing.Clock, probe.Token);
                 probe.Token.ThrowIfCancellationRequested();
                 inspectInvoked = true;
+                noteCheckpointBudget?.Invoke((true, probeBudget - timing.Clock.GetElapsedTime(probeStarted)));
                 saved = await inspect(probe.Token);
             }
             catch (OperationCanceledException) when (reserve.IsCancellationRequested && !token.IsCancellationRequested)

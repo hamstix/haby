@@ -384,8 +384,8 @@ internal static class DirectMigrationObservationControls
             var clock = new MigrationPodSnapshotControls.ManualClock();
             var records = new List<string>();
             using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, profile: previous ? ConfiguredLifecycle.Profile.PreviousSource : ConfiguredLifecycle.Profile.Standard);
-            var functional = previous ? 400 : 150;
-            var overall = previous ? 450 : 240;
+            var functional = previous ? 445 : 150;
+            var overall = previous ? 495 : 240;
             Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(functional) &&
                 lifetime.Remaining == TimeSpan.FromSeconds(overall), "initial limits");
 
@@ -427,10 +427,10 @@ internal static class DirectMigrationObservationControls
         using var admissionLifetime = new ConfiguredLifecycle(clock: admissionClock, report: _ => { }, profile: ConfiguredLifecycle.Profile.PreviousSource);
         TimeSpan Remaining() => admissionLifetime.Functional.Remaining;
         admissionClock.Advance(TimeSpan.FromMilliseconds(112_846 + 180_000 + 5_000));
-        Require(Remaining() == TimeSpan.FromMilliseconds(102_154) &&
+        Require(Remaining() == TimeSpan.FromMilliseconds(147_154) &&
             PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
-            "observed successor entry plus full Submit and 5-second transport retains 20.154 seconds beyond the admission floor");
-        admissionClock.Advance(TimeSpan.FromMilliseconds(20_153));
+            "observed successor entry plus full Submit and 5-second transport retains 65.154 seconds beyond the admission floor");
+        admissionClock.Advance(TimeSpan.FromMilliseconds(65_153));
         Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
             "successor Wait above reserve threshold");
         admissionClock.Advance(TimeSpan.FromMilliseconds(1));

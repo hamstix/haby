@@ -16,7 +16,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 # One continuous PreviousSource child with 50s for shutdown and catalog disposal, then 5s launcher grace.
-$previousMigrationFunctionalSeconds=400
+$previousMigrationFunctionalSeconds=445
 $previousMigrationCooperativeSeconds=$previousMigrationFunctionalSeconds+50
 $previousMigrationHarnessSeconds=$previousMigrationCooperativeSeconds+5
 $stagedHarnessSeconds=320
@@ -321,10 +321,13 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
             $result=@($record -cmatch '^Migration previous wait successor (return|no-reply) ')
             $returned=@($lines -cmatch '^Q331 migration wait successor (return|no-reply) ')
-            $validDecision=$decisions.Count -eq 1 -and $decisions[0] -cmatch '^Q331 migration wait-decision (ReplyRejected|CadenceBudget|CheckpointBudget(?:BeforeInspect|InspectInvoked|InspectReturned)|CheckpointCanceled|CheckpointDeadline|CheckpointFailed|CheckpointMismatch|RepeatBudget|RepeatStarted) ([01])$'
+            $validDecision=$decisions.Count -eq 1 -and $decisions[0] -cmatch '^Q331 migration wait-decision (ReplyRejected|CadenceBudget|CheckpointBudget(?:BeforeInspect|InspectInvoked|InspectReturned)|CheckpointCanceled|CheckpointDeadline|CheckpointFailed|CheckpointMismatch|RepeatBudget|RepeatStarted) ([01])(?: Budget (Cadence|Inspect) ([0-9]{1,6}))?$'
             if($validDecision){
                 $decision=$Matches[1]; $repeated=$Matches[2]
-                $validDecision=($successorSubmit -join ' ') -ceq 'submitted none none' -and
+                $budgetValid=!$Matches.ContainsKey(3) -or ([int]$Matches[4] -le ($previousMigrationFunctionalSeconds*1000) -and
+                    (($decision -ceq 'CadenceBudget' -and $Matches[3] -ceq 'Cadence' -and [int]$Matches[4] -le 1000) -or
+                    ($decision -ceq 'CheckpointBudgetInspectInvoked' -and $Matches[3] -ceq 'Inspect')))
+                $validDecision=$budgetValid -and ($successorSubmit -join ' ') -ceq 'submitted none none' -and
                     $submitIndex -ge 0 -and $submitIndex -lt $entryIndex -and $result.Count -eq 1 -and
                     $returned.Count -eq 1 -and $entryIndex -lt [Array]::IndexOf($lines,$returned[0]) -and
                     [Array]::IndexOf($lines,$returned[0]) -lt [Array]::IndexOf($lines,$decisions[0]) -and

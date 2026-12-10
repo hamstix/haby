@@ -51,16 +51,19 @@ internal static class PreviousSourceSuccessorWaitControls
         await Check("exact repeat floor is admitted", "deadline", expectedCalls: 2,
             remainingAtProbe: 75000, expectedRepeatMilliseconds: 35000);
         await Check("below repeat floor after inspecting", "deadline", remainingAtProbe: 74999.9, expectedDecision: SuccessorWaitDecision.RepeatBudget);
-        await Check("insufficient before the cadence", "deadline", remainingBeforeProbe: 76000, expectedDecision: SuccessorWaitDecision.CadenceBudget);
+        await Check("insufficient before the cadence", "deadline", remainingBeforeProbe: 76000, expectedDecision: SuccessorWaitDecision.CadenceBudget, expectedBudget: (false, 1000));
         await Check("canceled while inspecting", "deadline", cancelAtProbe: true, rejected: true, expectedDecision: SuccessorWaitDecision.CheckpointCanceled);
         await Check("changed observation attempt retains submission", "pending", expectedCalls: 2, changeAttempt: true);
         await Check("cadence overrun never invokes the checkpoint", "deadline", probeClockMode: ProbeClockMode.CadenceOverrun,
-            expectedDecision: SuccessorWaitDecision.CheckpointBudgetBeforeInspect);
+            expectedDecision: SuccessorWaitDecision.CheckpointBudgetBeforeInspect, expectedBudget: (false, 2000));
         await Check("probe cannot spend Wait reserve", "deadline", stallProbe: true,
             expectedDecision: SuccessorWaitDecision.CheckpointBudgetInspectInvoked);
         await Check("checkpoint returns after the probe budget", "deadline", probeClockMode: ProbeClockMode.LateReturn,
-            expectedDecision: SuccessorWaitDecision.CheckpointBudgetInspectReturned);
-        Console.WriteLine("PASS configured PreviousSource successor Wait: 29 continuity, reserve and terminal controls");
+            expectedDecision: SuccessorWaitDecision.CheckpointBudgetInspectReturned, expectedBudget: (true, 1000));
+        await Check("prior Inspect budget is cleared for an unrelated terminal refusal", "deadline",
+            expectedCalls: 2, repeatIncomplete: true, repeatRefused: true, requireClearedInspect: true,
+            expectedDecision: SuccessorWaitDecision.ReplyRejected);
+        Console.WriteLine("PASS configured PreviousSource successor Wait: 30 continuity, reserve and terminal controls");
         await Check("staged pending continues on exact submitted checkpoint", "pending", expectedCalls: 2, staged: true);
         await Check("staged two observed pending replies never make a third call", "pending", expectedCalls: 2,
             staged: true, repeatIncomplete: true, expectedDecision: SuccessorWaitDecision.ReplyRejected);
@@ -161,7 +164,8 @@ internal static class PreviousSourceSuccessorWaitControls
             ProbeClockMode? probeClockMode = null, bool repeatIncomplete = false, bool repeatDeadline = false,
             double stagedEntryRemaining = 100000, int expectedFirstMilliseconds = 55000, int stagedFirstElapsed = 0,
             int stagedProbeElapsed = 0, int? expectedReadsOverride = null, bool stagedSetupOverrun = false,
-            bool stagedRepeatSetupOverrun = false, bool stagedLateReady = false, bool stagedRepeatReadyReserve = false)
+            bool stagedRepeatSetupOverrun = false, bool stagedLateReady = false, bool stagedRepeatReadyReserve = false,
+            (bool Inspect, int Milliseconds)? expectedBudget = null, bool repeatRefused = false, bool requireClearedInspect = false)
         {
             var generation = new GenerationRequest { DeploymentId = "test-deployment", Generation = 2 };
             var submitted = new WorkloadSubmissionProgress
@@ -211,6 +215,8 @@ internal static class PreviousSourceSuccessorWaitControls
             var clock = probeClockMode is null && stagedFirstElapsed == 0 ? null : new MigrationPodSnapshotControls.ManualClock();
             SuccessorWaitDecision? decision = null;
             var remainingReads = 0;
+            (bool Inspect, int Milliseconds)? budget = null;
+            var sawInspect = false;
             var observed = PostgreSqlPairImportTests.WaitForSubmittedSuccessorAsync(generation, submitted,
                 ((TimeProvider?)clock ?? TimeProvider.System, () =>
                 {
@@ -230,6 +236,10 @@ internal static class PreviousSourceSuccessorWaitControls
                         result = first == "deadline" ? MapHostReply(null,
                             new(Haby.Application.GenerationReadinessOutcome.Deadline, request.RequestId)) : result;
                         if (first != "deadline") result.Outcome = first;
+                    }
+                    else if (repeatRefused && requests.Count == 2)
+                    {
+                        result.Outcome = "refused";
                     }
                     else if (repeatDeadline && requests.Count == 2)
                     {
@@ -290,7 +300,12 @@ internal static class PreviousSourceSuccessorWaitControls
                     }
                     changeSaved?.Invoke(saved);
                     return saved;
-                }, cancel.Token, stagedOrdinary: staged, noteDecision: value => decision = value);
+                }, cancel.Token, stagedOrdinary: staged, noteDecision: value => decision = value,
+                noteCheckpointBudget: expectedBudget is null && !requireClearedInspect ? null : sample =>
+                {
+                    budget = sample is { } current ? (current.Inspect, (int)current.Remaining.TotalMilliseconds) : null;
+                    sawInspect |= sample is { Inspect: true };
+                });
             if (clock is not null)
                 clock.Advance(TimeSpan.FromSeconds(probeClockMode == ProbeClockMode.CadenceOverrun ? 3 : 1));
             try
@@ -310,6 +325,8 @@ internal static class PreviousSourceSuccessorWaitControls
                 throw new InvalidOperationException("Unexpected successor Wait call/read count: " + name);
             if (expectedDecision is not null && decision != expectedDecision)
                 throw new InvalidOperationException("Unexpected closed successor Wait decision: " + name);
+            if (budget != expectedBudget || requireClearedInspect && !sawInspect)
+                throw new InvalidOperationException("Unexpected observed successor checkpoint budget: " + name);
         }
     }
 }

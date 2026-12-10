@@ -36,7 +36,7 @@ internal sealed class ConfiguredLifecycle : IDisposable
         var (functionalSeconds, overallSeconds) = profile switch
         {
             Profile.PureStaged => (PureStagedFunctionalSeconds, PureStagedCooperativeSeconds),
-            Profile.PreviousSource => (400, 450),
+            Profile.PreviousSource => (445, 495),
             _ => (150, 240)
         };
         overallLimit = TimeSpan.FromSeconds(overallSeconds);

@@ -301,19 +301,18 @@ checkpoint read can spend only the time above the fixed 40-second reserve plus
 a 35-second minimum Wait. Immediately before a repeat, the fixture rounds down
 the remaining time above the reserve to whole milliseconds and caps the request
 at 42 seconds. It stops if less than 35 seconds remain for the request. The
-minimum reflects local Wait measurements of roughly 31–37 seconds and does not
+minimum reflects local Wait measurements of roughly 31вЂ“37 seconds and does not
 predict hosted completion. The scenario requires readiness, retirement and
 Applied before verifying authorized delivery. Direct and the production Host
 default use the existing 30-second Wait limit.
-PreviousSource shares one 400-second functional window across
+PreviousSource shares one 445-second functional window across
 initial adoption, successor activation and readiness observation in the same
-namespace and catalog. Its cooperative lifetime is 450 seconds and its launcher
-cap is 455 seconds. At the observed 112.846-second successor Submit entry,
-a full 180-second Submit window, an estimated five seconds for return transport
-and the 82-second admission reserve leave 20.154 seconds of functional margin.
-The allocation retains 50 seconds for shutdown and catalog disposal, followed
-by five seconds of launcher grace. The observed Submit was cancelled, so these
-allocations do not establish a successful Submit duration or completion bound.
+namespace and catalog. Its cooperative lifetime is 495 seconds and its launcher
+cap is 500 seconds. The extra functional time allows the unchanged 35-second
+repeat and 40-second delivery reserves to remain in place while the checkpoint
+read runs. The estimate is based on observed installed failures and does not
+establish a completion bound. The allocation retains 50 seconds for shutdown
+and catalog disposal, followed by five seconds of launcher grace.
 
 Ordinary checks and installed Merge and Final qualification require the historical
 configured, UPDATE, staged acquisition, Direct and PreviousSource proofs. Each runs
