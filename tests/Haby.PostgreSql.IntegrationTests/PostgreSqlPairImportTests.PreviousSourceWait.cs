@@ -26,12 +26,14 @@ public sealed partial class PostgreSqlPairImportTests
         ManifestOperator.ManifestOperatorClient client, GenerationRequest generation, WorkloadSubmissionProgress submitted,
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
         Func<Func<Task<GenerationReadinessReply>>, Task<GenerationReadinessReply>> diagnoseFirst,
-        Func<string?> readFirstTiming, CancellationToken token)
+        Func<string?> readFirstTiming, Func<Func<Task<GenerationReadinessReply>>, Task<GenerationReadinessReply>> diagnoseRepeat,
+        Func<string, string?> readRepeatTiming, CancellationToken token)
     {
         const string step = "successor";
         Console.WriteLine("Q331 migration wait successor entry");
         var calls = 0;
         GenerationReadinessReply? lastReply = null;
+        string? lastRequest = null;
         SuccessorWaitDecision? decision = null;
         (bool Inspect, int Milliseconds)? checkpointBudget = null;
         try
@@ -40,8 +42,9 @@ public sealed partial class PostgreSqlPairImportTests
                 async (request, ct, _) =>
                 {
                     lastReply = null;
+                    lastRequest = request.RequestId;
                     Task<GenerationReadinessReply> Call() => client.WaitGenerationAsync(request, cancellationToken: ct).ResponseAsync;
-                    lastReply = await CallMigrationWaitAsync(() => ++calls == 1 ? diagnoseFirst(Call) : Call(), step);
+                    lastReply = await CallMigrationWaitAsync(() => ++calls == 1 ? diagnoseFirst(Call) : diagnoseRepeat(Call), step);
                     return lastReply;
                 },
                 ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token,
@@ -55,6 +58,9 @@ public sealed partial class PostgreSqlPairImportTests
                 Console.WriteLine($"Q331 migration wait {step} {MigrationWaitEvidence(lastReply, submitted.SubmittedId)}");
             if (calls == 1 && readFirstTiming() is { } firstTiming)
                 Console.WriteLine("Q331 migration wait-timing " + firstTiming);
+            if (calls is >= 2 and <= 445 && lastRequest is not null && lastReply is { Outcome: "deadline", Replayed: false } &&
+                lastReply.RequestId == lastRequest && readRepeatTiming(lastRequest) is { } repeatTiming)
+                Console.WriteLine($"Q331 migration wait-timing Repeat {calls} {repeatTiming}");
             if (decision is { } recorded)
             {
                 var budget = (recorded, checkpointBudget) switch

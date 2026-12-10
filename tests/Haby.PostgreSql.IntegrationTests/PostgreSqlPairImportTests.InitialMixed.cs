@@ -843,7 +843,9 @@ public sealed partial class PostgreSqlPairImportTests
                             }
                             var migrated = await WaitPreviousSourceSuccessorAsync(client, generation, successorSubmit.Progress,
                                 cluster.SuccessorTiming!.Value, call => child.AtDiagnosticStageAsync(
-                                    CompositionDiagnosticStage.PreviousSourceSuccessorWait, call), child.ReadWaitTiming, cluster.Token);
+                                    CompositionDiagnosticStage.PreviousSourceSuccessorWait, call), child.ReadWaitTiming,
+                                call => child.AtDiagnosticStageAsync(CompositionDiagnosticStage.PreviousSourceRepeatWait, call),
+                                child.ReadPreviousRepeatWaitTiming, cluster.Token);
                             NotePendingMigration(cluster, migrated, successorSubmit.Progress?.SubmittedId ?? "", successor: true);
                             Assert.True(HasExactMigrationCompletion(migrated, successorSubmit.Progress?.SubmittedId, generation.Generation));
                         }

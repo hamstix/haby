@@ -343,7 +343,15 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $waitTimings=@($lines | Where-Object { $_.StartsWith($waitTimingPrefix, [StringComparison]::Ordinal) })
         if($waitTimings.Count -gt 0){
             $waitPattern='^Q331 migration wait-timing (Inspect|Gate|Prepare|Sample|SampleClosure|FinishClosure|UpdateCompletion) ([0-9]{1,6}) ([01]) ([01]) ([01]) ([01]) (Deadline|Canceled)(?: (Promotion|Lock|Guards|Capture|Finish|Persist|Closed) ([0-9]{1,6}) ([0-9]{1,2}))?$'
-            $validWaitTiming=$waitTimings.Count -eq 1 -and $waitTimings[0] -cmatch $waitPattern
+            $parsedWait=if($waitTimings.Count -eq 1){$waitTimings[0]}else{''}
+            $repeatPair=$true
+            if($parsedWait -cmatch '^Q331 migration wait-timing Repeat ([1-9][0-9]{0,2}) '){
+                $count=[int]$Matches[1]
+                $parsedWait=$waitTimingPrefix+$parsedWait.Substring($Matches[0].Length)
+                $repeatPair=$count -ge 2 -and $count -le $previousMigrationFunctionalSeconds -and $validDecision -and $repeated -ceq '1' -and
+                    [Array]::IndexOf($lines,$waitTimings[0]) -lt [Array]::IndexOf($lines,$decisions[0])
+            }
+            $validWaitTiming=$repeatPair -and $parsedWait -cmatch $waitPattern
             if($validWaitTiming){
                 $stage, $elapsed, $caller, $inner, $window, $outcome=$Matches[1], [int]$Matches[2], $Matches[3], $Matches[5], $Matches[6], $Matches[7]
                 $validPhase=$true
@@ -357,7 +365,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
                 $waitResults=@($lines | Where-Object { $_ -clike 'Q331 migration wait successor *' -and $_ -cne $waitEntry })
                 $expectedReply=if($outcome -ceq 'Deadline'){'^Q331 migration wait successor return deadline none 0 0 0 missing none none$'}
                     else{'^Q331 migration wait successor (return canceled none 0 0 0 missing none none|no-reply (rpc-cancelled|caller-cancelled))$'}
-                $validWaitTiming=$validPhase -and $elapsed -le 360000 -and ($inner -ceq '0' -or $stage -cin @('SampleClosure','FinishClosure')) -and
+                $validWaitTiming=$validPhase -and ($parsedWait -ceq $waitTimings[0] -or $outcome -ceq 'Deadline') -and $elapsed -le 360000 -and ($inner -ceq '0' -or $stage -cin @('SampleClosure','FinishClosure')) -and
                     ($window -ceq '0' -or ($stage -ceq 'Inspect' -and $outcome -ceq 'Deadline')) -and
                     ($outcome -ceq 'Deadline' -or $caller -ceq '1') -and
                     ($successorSubmit -join ' ') -ceq 'submitted none none' -and
