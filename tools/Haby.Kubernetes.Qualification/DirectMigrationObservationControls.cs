@@ -357,7 +357,9 @@ internal static class DirectMigrationObservationControls
         using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, profile: ConfiguredLifecycle.Profile.PureStaged);
         Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(265) &&
             lifetime.Remaining == TimeSpan.FromSeconds(315) && ConfiguredLifecycle.PureStagedHarnessSeconds == 320 &&
-            PostgreSqlPairImportTests.StagedSubmitHostOption() == "--Haby:WorkloadSubmission:RequestMilliseconds=75000", "pure Staged exact profile");
+            PostgreSqlPairImportTests.StagedSubmitHostOption() == "--Haby:WorkloadSubmission:RequestMilliseconds=75000" &&
+            PostgreSqlPairImportTests.StagedObservationHostOption() == "--Haby:WorkloadObservation:RequestMilliseconds=55000" &&
+            PostgreSqlPairImportTests.StagedInitialWaitMilliseconds == 30000, "pure Staged exact profile");
         clock.Advance(TimeSpan.FromMilliseconds(66_514));
         using var request = new CancellationTokenSource(TimeSpan.FromMilliseconds(PostgreSqlPairImportTests.StagedSubmitMilliseconds), clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);

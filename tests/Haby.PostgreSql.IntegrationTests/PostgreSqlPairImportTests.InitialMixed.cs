@@ -94,7 +94,7 @@ public sealed partial class PostgreSqlPairImportTests
                 if (cluster?.Adoption is { } migrationMode)
                     hostArguments = [.. hostArguments, .. MigrationHostOptions(migrationMode)];
                 else if (startup == 1 && cluster?.OrdinaryUpdateImage is not null)
-                    hostArguments = [.. hostArguments, StagedSubmitHostOption()];
+                    hostArguments = [.. hostArguments, StagedSubmitHostOption(), StagedObservationHostOption()];
                 var interruptImport = stagedWorkload && startup == 0 && cluster is null;
                 if (interruptImport)
                     hostArguments = [.. hostArguments, "--Sample:InterruptStagedImport=true"];
@@ -739,7 +739,8 @@ public sealed partial class PostgreSqlPairImportTests
                         {
                             cluster.StagedPhase?.Invoke(StagedOperatorPhase.InitialWait);
                             using var response = await Cli(["deployment", "generation", "wait", generation.DeploymentId, generationArgument,
-                                "--request-id", Guid.Parse(initialWait.RequestId).ToString("D")]);
+                                "--request-id", Guid.Parse(initialWait.RequestId).ToString("D"),
+                                "--request-ms", StagedInitialWaitMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
                             var proof = StagedCliData(response, "deployment generation wait", "observed");
                             Assert.Equal(submitted.Progress.SubmittedId, proof.GetProperty("submittedId"u8).GetString());
                             Assert.False(proof.GetProperty("replayed"u8).GetBoolean());
@@ -957,14 +958,18 @@ public sealed partial class PostgreSqlPairImportTests
         string? repeatTiming = null;
         string? repeatRequest = null;
         SuccessorWaitDecision? decision = null;
-        var applied = await WaitForSubmittedSuccessorAsync(generation, submittedProof, timing, async (request, ct) =>
+        var applied = await WaitForSubmittedSuccessorAsync(generation, submittedProof, timing, async (request, ct, checkDispatch) =>
         {
-            ct.ThrowIfCancellationRequested();
-            waitCalls++;
-            Task<JsonDocument> InvokeWait() => invoke(["deployment", "generation", "wait", generation.DeploymentId, number,
-                "--request-id", request.RequestId, "--request-ms", Number(request.Settings.RequestMilliseconds)], true, ct);
+            string[] arguments = ["deployment", "generation", "wait", generation.DeploymentId, number,
+                "--request-id", request.RequestId, "--request-ms", Number(request.Settings.RequestMilliseconds)];
+            Task<JsonDocument> InvokeWait()
+            {
+                checkDispatch();
+                waitCalls++;
+                return invoke(arguments, true, ct);
+            }
             JsonDocument result;
-            if (waitCalls == 2 && firstBareDeadline)
+            if (waitCalls == 1 && firstBareDeadline)
             {
                 (result, repeatTiming) = await child.ObserveStagedRepeatWaitAsync(InvokeWait);
                 repeatRequest = request.RequestId;
@@ -1019,6 +1024,9 @@ public sealed partial class PostgreSqlPairImportTests
     internal const int StagedSubmitMilliseconds = 75000;
     internal static string StagedSubmitHostOption() =>
         FormattableString.Invariant($"--Haby:WorkloadSubmission:RequestMilliseconds={StagedSubmitMilliseconds}");
+
+    internal static string StagedObservationHostOption() =>
+        FormattableString.Invariant($"--Haby:WorkloadObservation:RequestMilliseconds={StagedSuccessorWaitMilliseconds}");
 
     internal static string[] MigrationHostOptions(AdoptionSource source) => source switch
     {

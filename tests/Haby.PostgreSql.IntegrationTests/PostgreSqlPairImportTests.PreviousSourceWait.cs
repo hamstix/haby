@@ -14,6 +14,13 @@ public sealed partial class PostgreSqlPairImportTests
 {
     // Keep a useful request window in the range of measured local Waits, without extending any deadline.
     private const int PreviousSourceMinimumRepeatWaitMilliseconds = 35000;
+    internal const int StagedInitialWaitMilliseconds = 30000;
+    internal const int StagedSuccessorWaitMilliseconds = 55000;
+    private const int StagedObservationMilliseconds = 60000;
+    private const int StagedWaitTransportMilliseconds = 2000;
+
+    private sealed class StagedWaitDispatchBudgetException()
+        : InvalidOperationException("Staged successor Wait lacks its request and delivery reserve.");
 
     private static async Task<GenerationReadinessReply> WaitPreviousSourceSuccessorAsync(
         ManifestOperator.ManifestOperatorClient client, GenerationRequest generation, WorkloadSubmissionProgress submitted,
@@ -29,7 +36,7 @@ public sealed partial class PostgreSqlPairImportTests
         try
         {
             return await WaitForSubmittedSuccessorAsync(generation, submitted, timing,
-                async (request, ct) =>
+                async (request, ct, _) =>
                 {
                     lastReply = null;
                     Task<GenerationReadinessReply> Call() => client.WaitGenerationAsync(request, cancellationToken: ct).ResponseAsync;
@@ -53,16 +60,25 @@ public sealed partial class PostgreSqlPairImportTests
     internal static async Task<GenerationReadinessReply> WaitForSubmittedSuccessorAsync(
         GenerationRequest generation, WorkloadSubmissionProgress submitted,
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
-        Func<GenerationWaitRequest, CancellationToken, Task<GenerationReadinessReply>> wait,
+        Func<GenerationWaitRequest, CancellationToken, Action, Task<GenerationReadinessReply>> wait,
         Func<CancellationToken, Task<CommitReply>> inspect, CancellationToken token, bool stagedOrdinary = false,
         Action<SuccessorWaitDecision>? noteDecision = null)
     {
         if (!IsExactSuccessorSubmission(submitted, generation))
             throw new InvalidOperationException("Successor Wait lacks exact submitted proof.");
 
-        // The staged contour retains its existing default 30s request and only repeats when one full request fits.
-        var maximumWait = stagedOrdinary ? 30000 : PreviousSourceSuccessorWaitMilliseconds;
-        var minimumRepeat = stagedOrdinary ? maximumWait : PreviousSourceMinimumRepeatWaitMilliseconds;
+        var stagedStarted = stagedOrdinary ? timing.Clock.GetTimestamp() : 0;
+        var maximumWait = stagedOrdinary ? StagedSuccessorWaitMilliseconds : PreviousSourceSuccessorWaitMilliseconds;
+        var minimumRepeat = stagedOrdinary ? StagedInitialWaitMilliseconds : PreviousSourceMinimumRepeatWaitMilliseconds;
+        var deliveryReserve = TimeSpan.FromMilliseconds(AfterSuccessorWaitReserveMilliseconds);
+        var transport = TimeSpan.FromMilliseconds(StagedWaitTransportMilliseconds);
+
+        TimeSpan StagedWallRemaining()
+        {
+            var observation = TimeSpan.FromMilliseconds(StagedObservationMilliseconds) - timing.Clock.GetElapsedTime(stagedStarted);
+            var functional = timing.Remaining() - deliveryReserve;
+            return observation < functional ? observation : functional;
+        }
         GenerationReadinessReply? previous = null;
         var stagedBareFirst = false;
         while (true)
@@ -70,11 +86,22 @@ public sealed partial class PostgreSqlPairImportTests
             token.ThrowIfCancellationRequested();
             var id = Guid.NewGuid().ToString(stagedOrdinary ? "D" : "N");
             var requestMilliseconds = maximumWait;
-            var duringRepeat = TimeSpan.Zero;
-            if (previous is not null)
+            var duringWait = stagedOrdinary ? StagedWallRemaining() : TimeSpan.Zero;
+            if (stagedOrdinary)
             {
-                duringRepeat = timing.Remaining() - TimeSpan.FromMilliseconds(AfterSuccessorWaitReserveMilliseconds);
-                var available = duringRepeat.Ticks / TimeSpan.TicksPerMillisecond;
+                var available = (duringWait - transport).Ticks / TimeSpan.TicksPerMillisecond;
+                if (available < minimumRepeat)
+                {
+                    if (previous is null) throw new InvalidOperationException("Staged successor Wait lacks its request and delivery reserve.");
+                    noteDecision?.Invoke(SuccessorWaitDecision.RepeatBudget);
+                    return previous;
+                }
+                requestMilliseconds = previous is null ? (int)Math.Min(maximumWait, available) : minimumRepeat;
+                if (previous is not null) noteDecision?.Invoke(SuccessorWaitDecision.RepeatStarted);
+            }
+            else if (previous is not null)
+            {
+                var available = (timing.Remaining() - deliveryReserve).Ticks / TimeSpan.TicksPerMillisecond;
                 if (available < minimumRepeat)
                 {
                     noteDecision?.Invoke(SuccessorWaitDecision.RepeatBudget);
@@ -84,16 +111,37 @@ public sealed partial class PostgreSqlPairImportTests
                 token.ThrowIfCancellationRequested();
                 noteDecision?.Invoke(SuccessorWaitDecision.RepeatStarted);
             }
-            using var repeatCap = stagedOrdinary && previous is not null ? new CancellationTokenSource(duringRepeat, timing.Clock) : null;
-            using var repeat = repeatCap is null ? null : CancellationTokenSource.CreateLinkedTokenSource(token, repeatCap.Token);
-            var reply = await wait(new()
+            var request = new GenerationWaitRequest
             {
                 DeploymentId = generation.DeploymentId,
                 Generation = generation.Generation,
                 RequestId = id,
                 Settings = new() { RequestMilliseconds = requestMilliseconds }
-            }, repeat?.Token ?? token);
-            (repeat?.Token ?? token).ThrowIfCancellationRequested();
+            };
+            var required = TimeSpan.FromMilliseconds(requestMilliseconds) + transport;
+            using var waitCap = stagedOrdinary ? new CancellationTokenSource(required, timing.Clock) : null;
+            using var bounded = waitCap is null ? null : CancellationTokenSource.CreateLinkedTokenSource(token, waitCap.Token);
+            var waitToken = bounded?.Token ?? token;
+            void CheckDispatch()
+            {
+                waitToken.ThrowIfCancellationRequested();
+                if (stagedOrdinary && StagedWallRemaining() < required)
+                    throw new StagedWaitDispatchBudgetException();
+            }
+            GenerationReadinessReply reply;
+            try
+            {
+                CheckDispatch();
+                reply = await wait(request, waitToken, CheckDispatch);
+            }
+            catch (StagedWaitDispatchBudgetException) when (previous is not null)
+            {
+                noteDecision?.Invoke(SuccessorWaitDecision.RepeatBudget);
+                return previous;
+            }
+            waitToken.ThrowIfCancellationRequested();
+            if (stagedOrdinary && StagedWallRemaining() <= TimeSpan.Zero)
+                throw new InvalidOperationException("Staged successor Wait exceeded its observation or delivery reserve.");
             if (reply.RequestId != id || reply.Replayed)
                 throw new InvalidOperationException("Successor Wait did not answer the current request.");
 
@@ -108,7 +156,7 @@ public sealed partial class PostgreSqlPairImportTests
                 return reply;
             }
 
-            if (stagedOrdinary && (stagedBareFirst || previous is not null && reply.Outcome != "observed") ||
+            if (stagedOrdinary && previous is not null ||
                 !CanContinueSuccessorWait(reply, boundMember, submitted, generation))
             {
                 noteDecision?.Invoke(SuccessorWaitDecision.ReplyRejected);
@@ -118,8 +166,8 @@ public sealed partial class PostgreSqlPairImportTests
             stagedBareFirst = stagedOrdinary && reply.Outcome == "deadline";
 
             // Both the cadence and checkpoint read must leave time for a useful repeat and the delivery reserve.
-            var probeBudget = timing.Remaining() - TimeSpan.FromMilliseconds(
-                minimumRepeat + AfterSuccessorWaitReserveMilliseconds);
+            var probeBudget = (stagedOrdinary ? StagedWallRemaining() - transport : timing.Remaining() - deliveryReserve) -
+                TimeSpan.FromMilliseconds(minimumRepeat);
             var cadence = TimeSpan.FromSeconds(1);
             if (probeBudget <= cadence)
             {
