@@ -195,7 +195,7 @@ public sealed partial class CliLoopbackTests
                         new CorrectiveMemberReview { ComponentId = "api", WorkloadId = "main",
                             State = CorrectiveMemberState.NeverConfirmedInitialCreate,
                             PreviousImage = "registry.example/app:bad", TargetImage = "registry.example/app:v2", PreviousReplicas = 1, TargetReplicas = 2,
-                            PreviousMinReadySeconds = 0, TargetMinReadySeconds = 1 }
+                            PreviousMinReadySeconds = 0, TargetMinReadySeconds = 1, PreviousRolloutSeconds = 600, TargetRolloutSeconds = 599 }
                     }
                 };
                 return Task.FromResult(new PlanningReply { Status = PlanningStatus.Current, Plan = plan });
@@ -311,6 +311,7 @@ public sealed partial class CliLoopbackTests
                             Assert.Contains(format == "json" ? "previousReplicas" : "Replicas: 1 -> 2", text);
                             if (format == "json") Assert.Contains("targetReplicas", text);
                             Assert.Contains(format == "json" ? "previousMinReadySeconds" : "Minimum ready seconds: 0 -> 1", text);
+                            Assert.Contains(format == "json" ? "previousRolloutSeconds" : "Rollout seconds: 600 -> 599", text);
                         }
                         if (command == "changeset correct") Assert.Contains(format == "json" ? "expectedIncompleteDesiredGeneration" : "expected incomplete generation 2", text);
                         if (format != "json") return;

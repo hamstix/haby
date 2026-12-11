@@ -181,7 +181,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (handler is not IInternalReadinessHandler || handler is not IInternalRecipientObserver)
                 throw new InvalidDataException("Complete corrective CREATE continuation unavailable.");
             var image = ((IInternalWorkloadCorrectionPlanner)handler).CaptureCorrection(previous, oldVersion, inputs, target.ApplicationVersion.Value, subject);
-            significantInput |= image.PreviousImage != image.TargetImage || image.Replicas is not null || image.MinReadySeconds is not null;
+            significantInput |= image.PreviousImage != image.TargetImage || image.Replicas is not null || image.MinReadySeconds is not null || image.RolloutSeconds is not null;
             var managed = stable.SingleOrDefault(x => x.Component == subject.Component.Value && x.Workload == subject.Id.Value);
             var history = await db.ActionIntents.AsNoTracking().Where(x => x.DeploymentId == owner.Id && x.SubjectKind == "Workload" && x.Component == subject.Component.Value && x.LocalId == subject.Id.Value && x.OutputContract == handler.Contract.OutputContract)
                 .OrderBy(x => x.Generation).ThenBy(x => x.OperationId).Take(257).ToArrayAsync(token);

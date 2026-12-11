@@ -43,7 +43,7 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         var next = Resolve(target, targetVersion, subject);
         DeploymentIntents.ValidatePreparation(next);
         return new(old.ImageReference, next.ImageReference, DeploymentImageUpdate.CaptureReplicas(old, next),
-            DeploymentImageUpdate.CaptureMinReadySeconds(old, next));
+            DeploymentImageUpdate.CaptureMinReadySeconds(old, next), DeploymentImageUpdate.CaptureRolloutSeconds(old, next));
     }
     internal const string Create = "haby.kubernetes.deployment-create/v1";
     internal const string Update = "haby.kubernetes.deployment-update/v1";

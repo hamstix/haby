@@ -8,7 +8,8 @@ namespace Haby.Kubernetes;
 internal sealed record DeploymentImageUpdateDocument(int Version, string Classification, string PreviousImage,
     string TargetImage, string Uid, string PreviousIntent, string PreviousReceipt,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveReplicaDelta? Replicas = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveMinReadySecondsDelta? MinReadySeconds = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveMinReadySecondsDelta? MinReadySeconds = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveRolloutSecondsDelta? RolloutSeconds = null);
 
 internal static class DeploymentImageUpdate
 {
@@ -45,9 +46,11 @@ internal static class DeploymentImageUpdate
                 throw new InvalidDataException("Original Deployment proof mismatch.");
             var replicas = correctiveSettings ? CaptureReplicas(old, next) : null;
             var minReady = correctiveSettings ? CaptureMinReadySeconds(old, next) : null;
+            var rollout = correctiveSettings ? CaptureRolloutSeconds(old, next) : null;
             var classification = old.ImageReference != next.ImageReference ? "ImageChanged" :
-                replicas is not null ? "ReplicaChanged" : minReady is not null ? "MinReadySecondsChanged" : "UnchangedImage";
-            return new(1, classification, old.ImageReference, next.ImageReference, receipt.Uid, intentJson, receiptJson, replicas, minReady);
+                replicas is not null ? "ReplicaChanged" : minReady is not null ? "MinReadySecondsChanged" :
+                rollout is not null ? "RolloutSecondsChanged" : "UnchangedImage";
+            return new(1, classification, old.ImageReference, next.ImageReference, receipt.Uid, intentJson, receiptJson, replicas, minReady, rollout);
         }
         catch (Exception exception) when (exception is WorkloadContractException or JsonException) { throw new InvalidDataException("Deployment update shape or proof refused."); }
     }
@@ -66,6 +69,17 @@ internal static class DeploymentImageUpdate
         var target = after.Settings.MinReadySeconds ?? 0;
         if (previous == target) return null;
         if (!CorrectiveMinReadySecondsDelta.IsValid(previous, target)) throw new InvalidDataException("Invalid corrective minimum ready time delta.");
+        return new(previous, target);
+    }
+
+    internal static CorrectiveRolloutSecondsDelta? CaptureRolloutSeconds(EffectiveWorkload before, EffectiveWorkload after)
+    {
+        var previous = before.Settings.RolloutSeconds ?? 600;
+        var target = after.Settings.RolloutSeconds ?? 600;
+        if (previous == target) return null;
+        if (!CorrectiveRolloutSecondsDelta.IsValid(previous, target) ||
+            previous <= (before.Settings.MinReadySeconds ?? 0) || target <= (after.Settings.MinReadySeconds ?? 0))
+            throw new InvalidDataException("Invalid corrective rollout deadline delta.");
         return new(previous, target);
     }
 

@@ -10,7 +10,9 @@ internal sealed record CliCorrectiveMember(string ComponentId, string WorkloadId
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PreviousReplicas,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetReplicas,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PreviousMinReadySeconds,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetMinReadySeconds);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetMinReadySeconds,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PreviousRolloutSeconds,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetRolloutSeconds);
 internal sealed record CliCorrectivePublication(string PermissionId, string BindingId, string RevisionId, bool Revoked);
 internal sealed record CliCorrectivePlan(string DeploymentId, long ExpectedIncompleteDesiredGeneration, long? LastAppliedGeneration,
     string OriginalPlanId, string OriginalChangeSetId, string ResourcesReadyCheckpointId, string ResourcesReadyFingerprint,
@@ -71,7 +73,12 @@ internal static partial class PlanningPresentation
                 member.TargetReplicas is < 1 or > 10000 || member.PreviousReplicas == member.TargetReplicas) ||
             member.HasPreviousMinReadySeconds != member.HasTargetMinReadySeconds ||
             member.HasPreviousMinReadySeconds && (member.PreviousMinReadySeconds is < 0 or > 3600 ||
-                member.TargetMinReadySeconds is < 0 or > 3600 || member.PreviousMinReadySeconds == member.TargetMinReadySeconds))
+                member.TargetMinReadySeconds is < 0 or > 3600 || member.PreviousMinReadySeconds == member.TargetMinReadySeconds) ||
+            member.HasPreviousRolloutSeconds != member.HasTargetRolloutSeconds ||
+            member.HasPreviousRolloutSeconds && (member.PreviousRolloutSeconds is < 1 or > 86400 ||
+                member.TargetRolloutSeconds is < 1 or > 86400 || member.PreviousRolloutSeconds == member.TargetRolloutSeconds ||
+                member.HasPreviousMinReadySeconds && (member.PreviousRolloutSeconds <= member.PreviousMinReadySeconds ||
+                    member.TargetRolloutSeconds <= member.TargetMinReadySeconds)))
             throw InvalidCorrection();
         return new(member.ComponentId, member.WorkloadId, state, member.HasManagedIdentity ? member.ManagedIdentity : null,
             member.HasOriginGeneration ? member.OriginGeneration : null, member.HasOperationId ? member.OperationId : null,
@@ -79,7 +86,9 @@ internal static partial class PlanningPresentation
             member.HasConfirmedObjectIdentity ? member.ConfirmedObjectIdentity : null, member.HasConfirmedImage ? member.ConfirmedImage : null,
             member.HasPreviousReplicas ? member.PreviousReplicas : null, member.HasTargetReplicas ? member.TargetReplicas : null,
             member.HasPreviousMinReadySeconds ? member.PreviousMinReadySeconds : null,
-            member.HasTargetMinReadySeconds ? member.TargetMinReadySeconds : null);
+            member.HasTargetMinReadySeconds ? member.TargetMinReadySeconds : null,
+            member.HasPreviousRolloutSeconds ? member.PreviousRolloutSeconds : null,
+            member.HasTargetRolloutSeconds ? member.TargetRolloutSeconds : null);
     }
 
     private static CliCorrectivePublication Publication(CorrectivePublicationReview publication) =>
@@ -106,6 +115,8 @@ internal sealed partial class CliTextPresenter
                 _output.WriteLine($"Replicas: {previousReplicas} -> {member.TargetReplicas}.");
             if (member.PreviousMinReadySeconds is { } previousMinReady)
                 _output.WriteLine($"Minimum ready seconds: {previousMinReady} -> {member.TargetMinReadySeconds}.");
+            if (member.PreviousRolloutSeconds is { } previousRollout)
+                _output.WriteLine($"Rollout seconds: {previousRollout} -> {member.TargetRolloutSeconds}.");
             if (member.ConfirmedObjectIdentity is { } identity)
                 _output.WriteLine($"Confirmed object: {identity}; confirmed image: {member.ConfirmedImage}; origin generation: {member.OriginGeneration}; operation: {member.OperationId}; attempt: {member.AttemptId}.");
         }
