@@ -466,6 +466,11 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                     if($parts[4] -cne 'Complete'){$hasFailure=$true}
                 }
                 $records.Add('Diagnostic workload: configured corrective '+($parts[3..($parts.Count-1)] -join ' '))
+            }elseif($parts[2] -ceq 'corrective-cli'){
+                if($Mode -cne 'configured' -or $parts.Count -ne 5 -or $parts[3] -cnotin @('Execute','Submit') -or
+                    $parts[4] -cnotin @('ExitCode','StandardError','ProtectedOutput','Output','Termination','OperatingSystem','Canceled','InvalidJson','Unknown')){return $invalid}
+                $hasFailure=$true
+                $records.Add('Diagnostic workload: configured corrective-cli '+($parts[3..4] -join ' '))
             }elseif($parts[2] -ceq 'cli-tail'){
                 if($Mode -cne 'configured' -or $parts.Count -ne 4 -or $parts[3] -cnotin @('Output','Termination')){return $invalid}
                 $hasFailure=$true

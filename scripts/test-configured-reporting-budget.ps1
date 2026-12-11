@@ -16,6 +16,12 @@ foreach($name in @('full','negative')){
     $bytes=[Text.Encoding]::UTF8.GetByteCount($text)
     Write-Output "Configured envelope $name`: producer-records=$count utf8-bytes=$bytes characters=$($text.Length) parser=$($parsed.Status)"
     if($parsed.Status -cne 'valid' -or $parsed.HasFailure -ne ($name -ceq 'negative')){throw 'Whole configured caller envelope exceeds diagnostic budget or loses failure.'}
+    if($name -ceq 'negative'){
+        $native=@($parsed.Records | Where-Object {$_ -cmatch '^Diagnostic workload: configured corrective-cli '})
+        if($native.Count -ne 2 -or 'Diagnostic workload: configured corrective-cli Execute ExitCode' -cnotin $native -or
+            'Diagnostic workload: configured corrective-cli Submit StandardError' -cnotin $native -or
+            $text -cmatch 'protected-output|protected-error'){throw 'Corrective CLI failure attribution differs or leaks process text.'}
+    }
     if($parsed.Records.Count -gt 256 -or $bytes -gt 1048576){throw 'Configured envelope budget widened.'}
     foreach($proof in @('Diagnostic workload: configured corrective Submitted','Diagnostic workload: configured corrective Wait true true true applied Ready ready LastAdapter unknown')){
         if($proof -cnotin $parsed.Records){throw 'Whole envelope lost submitted/latest wait record.'}

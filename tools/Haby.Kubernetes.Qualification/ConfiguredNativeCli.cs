@@ -4,6 +4,36 @@ using Haby.PostgreSql.IntegrationTests;
 
 internal static class ConfiguredNativeCli
 {
+    internal enum CorrectiveInvocation { Execute, Submit }
+
+    private enum ProcessFailureKind { ExitCode, StandardError, ProtectedOutput }
+    private sealed class ProcessFailure(ProcessFailureKind kind)
+        : InvalidOperationException("Configured CLI result invalid; output withheld.")
+    {
+        internal ProcessFailureKind Kind => kind;
+    }
+
+    internal static async Task<JsonDocument> RunCorrective(CorrectiveInvocation invocation,
+        Func<Task<JsonDocument>> run)
+    {
+        try { return await run(); }
+        catch (Exception error)
+        {
+            var category = error switch
+            {
+                ProcessFailure failure => failure.Kind.ToString(),
+                ConfiguredCliProcess.Incomplete { Reason: "Output" } => "Output",
+                ConfiguredCliProcess.Incomplete { Reason: "Termination" } => "Termination",
+                System.ComponentModel.Win32Exception => "OperatingSystem",
+                OperationCanceledException => "Canceled",
+                JsonException => "InvalidJson",
+                _ => "Unknown"
+            };
+            Console.WriteLine($"Q243 configured corrective-cli {invocation} {category}");
+            throw;
+        }
+    }
+
     internal static async Task<JsonDocument> RunJson(ConfiguredLifecycle lifetime, string privateDirectory, string binary,
         string endpoint, string[] arguments, string expectedOutcome, string credential, string environment)
     {
@@ -45,8 +75,7 @@ internal static class ConfiguredNativeCli
                 var output = process.StandardOutput.ReadToEndAsync(); var error = process.StandardError.ReadToEndAsync();
                 var result = await ConfiguredCliProcess.CollectAsync(process.WaitForExitAsync(), output, error,
                     () => { if (!process.HasExited) process.Kill(entireProcessTree: true); }, phase.Token, lifetime.Clock);
-                if (process.ExitCode != expectedExit || result.Error.Length != 0 || result.Output.Contains("commit-secret-sentinel", StringComparison.Ordinal) ||
-                    result.Output.Contains("never-connect", StringComparison.Ordinal)) throw new InvalidOperationException("Configured CLI result invalid; output withheld.");
+                RequireProcessResult(process.ExitCode, expectedExit, result.Output, result.Error);
                 return result.Output;
             }
             catch (ConfiguredCliProcess.Incomplete error)
@@ -56,5 +85,14 @@ internal static class ConfiguredNativeCli
                 throw;
             }
         }, () => { if (File.Exists(config)) File.Delete(config); }, phase.Complete);
+    }
+
+    internal static void RequireProcessResult(int exit, int expectedExit, string output, string error)
+    {
+        if (exit != expectedExit) throw new ProcessFailure(ProcessFailureKind.ExitCode);
+        if (error.Length != 0) throw new ProcessFailure(ProcessFailureKind.StandardError);
+        if (output.Contains("commit-secret-sentinel", StringComparison.Ordinal) ||
+            output.Contains("never-connect", StringComparison.Ordinal))
+            throw new ProcessFailure(ProcessFailureKind.ProtectedOutput);
     }
 }

@@ -264,7 +264,8 @@ internal static class ConfiguredCorrectiveCases
             var awaitSite = ConfiguredCorrectiveWaitDiagnostics.AwaitSite.Unknown;
             try
             {
-                using var executed = await cli("resourcesReady", ["deployment", "generation", "execute", original.DeploymentId, generationArgument]);
+                using var executed = await ConfiguredNativeCli.RunCorrective(ConfiguredNativeCli.CorrectiveInvocation.Execute,
+                    () => cli("resourcesReady", ["deployment", "generation", "execute", original.DeploymentId, generationArgument]));
                 var progress = executed.RootElement.GetProperty("data"u8).GetProperty("progress"u8);
                 if (progress.GetProperty("deploymentId"u8).GetString() != original.DeploymentId ||
                     progress.GetProperty("generation"u8).GetInt64() != acceptedGeneration ||
@@ -273,7 +274,8 @@ internal static class ConfiguredCorrectiveCases
                     progress.GetProperty("resourcesReady"u8).GetProperty("checkpointId"u8).GetString() !=
                         ResourcesReadyCheckpointCodec.Decode(resourceProof).Id.ToString("D"))
                 { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectiveSubmit); throw new InvalidOperationException("Configured corrective admission scope differs."); }
-                using var submission = await cli("submitted", ["deployment", "generation", "submit", original.DeploymentId, generationArgument]);
+                using var submission = await ConfiguredNativeCli.RunCorrective(ConfiguredNativeCli.CorrectiveInvocation.Submit,
+                    () => cli("submitted", ["deployment", "generation", "submit", original.DeploymentId, generationArgument]));
                 var submitted = submission.RootElement.GetProperty("data"u8).GetProperty("progress"u8);
                 var submittedId = submitted.GetProperty("submittedId"u8).GetString();
                 if (submitted.GetProperty("deploymentId"u8).GetString() != original.DeploymentId ||

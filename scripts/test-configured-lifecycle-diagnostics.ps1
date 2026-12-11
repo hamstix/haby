@@ -66,3 +66,9 @@ $bounded=$entry+("$timing`n")+("Q243 configured cleanup-namespace start`n"*254)
 $exact=Read-QualificationWorkloadEvidence configured $bounded ''
 if($exact.Status -cne 'valid' -or $exact.Records.Count -ne 256){throw 'Fixed handoffs changed the record cap.'}
 if((Read-QualificationWorkloadEvidence configured ($bounded+"Q243 configured retirement NamespaceAbsence Canceled") '').Status -cne 'oversized'){throw 'New failure site bypassed the record cap.'}
+
+foreach($suffix in @('Execute OpenCategory','Other ExitCode','Submit StandardError protected-value')){
+    if((Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`nQ243 configured corrective-cli "+$suffix) '').Status -cne 'invalid'){
+        throw 'Open corrective CLI evidence accepted.'
+    }
+}

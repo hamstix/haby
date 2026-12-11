@@ -378,11 +378,14 @@ public sealed class DeploymentImageUpdateTests
         Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
         Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureCorrectiveUpdate(current, target,
             current.ApplicationVersion, intentJson, receiptJson, document with { PropertyFingerprint = ResourcesReadyCheckpointCodec.Hash("other") }));
-        var drifted = current with { Inputs = Target(current, root =>
+        var drifted = current with
         {
-            var template = root["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!;
-            template["members"]!["other"] = new JsonObject { ["kind"] = "boolean", ["value"] = false };
-        }) };
+            Inputs = Target(current, root =>
+            {
+                var template = root["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!;
+                template["members"]!["other"] = new JsonObject { ["kind"] = "boolean", ["value"] = false };
+            })
+        };
         Assert.Throws<InvalidDataException>(() =>
             adapter.CaptureCorrectiveUpdate(drifted, target, current.ApplicationVersion, intentJson, receiptJson, document));
     }

@@ -148,6 +148,28 @@ internal static class ConfiguredReportingControls
         }
         try { ConfiguredDeploymentCases.Check(false, "C07-complete-saved-projection-and-Pod-identity"); }
         catch (InvalidOperationException) { }
+        foreach (var (invocation, exit) in new[]
+        {
+            (ConfiguredNativeCli.CorrectiveInvocation.Execute, 1),
+            (ConfiguredNativeCli.CorrectiveInvocation.Submit, 0)
+        })
+        {
+            try
+            {
+                ConfiguredNativeCli.RunCorrective(invocation, () =>
+                {
+                    ConfiguredNativeCli.RequireProcessResult(exit, 0, "protected-output", "protected-error");
+                    throw new InvalidOperationException("Unexpected valid process result.");
+                }).GetAwaiter().GetResult();
+            }
+            catch (InvalidOperationException failure) when (failure.Message == "Configured CLI result invalid; output withheld.") { }
+        }
+        using (var response = ConfiguredNativeCli.RunCorrective(ConfiguredNativeCli.CorrectiveInvocation.Submit,
+            () => Task.FromResult(System.Text.Json.JsonDocument.Parse("{}"))).GetAwaiter().GetResult())
+        {
+            if (response.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+                throw new InvalidOperationException("Corrective CLI success result differs.");
+        }
         Console.WriteLine("Q243 configured cli-tail Output");
         Console.WriteLine("Q243 configured cli-tail Termination");
         // Full bounded supplemental rejection/read-only diagnosis, rather than
