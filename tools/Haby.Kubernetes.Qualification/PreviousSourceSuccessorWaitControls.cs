@@ -47,21 +47,73 @@ internal static class PreviousSourceSuccessorWaitControls
             expectedDecision: SuccessorWaitDecision.CheckpointMismatch);
         await Check("different operation", "deadline", changeSaved: x => x.WorkloadSubmission.Members[0].OperationId = "foreign", rejected: true);
         await Check("hosted remainder narrows the repeat", "deadline", expectedCalls: 2,
-            remainingBeforeProbe: 81556, remainingAtProbe: 77321.9, expectedRepeatMilliseconds: 37321);
+            remainingBeforeProbe: 81556, remainingAtProbe: 77321.9, expectedRepeatMilliseconds: 35321);
         await Check("exact repeat floor is admitted", "deadline", expectedCalls: 2,
-            remainingAtProbe: 75000, expectedRepeatMilliseconds: 35000);
-        await Check("below repeat floor after inspecting", "deadline", remainingAtProbe: 74999.9, expectedDecision: SuccessorWaitDecision.RepeatBudget);
-        await Check("insufficient before the cadence", "deadline", remainingBeforeProbe: 76000, expectedDecision: SuccessorWaitDecision.CadenceBudget);
+            remainingAtProbe: 77000, expectedRepeatMilliseconds: 35000);
+        await Check("below repeat floor after inspecting", "deadline", remainingAtProbe: 76999.9, expectedDecision: SuccessorWaitDecision.RepeatBudget);
+        await Check("insufficient before the cadence", "deadline", remainingBeforeProbe: 78000, expectedDecision: SuccessorWaitDecision.CadenceBudget, expectedBudget: (false, 1000));
         await Check("canceled while inspecting", "deadline", cancelAtProbe: true, rejected: true, expectedDecision: SuccessorWaitDecision.CheckpointCanceled);
         await Check("changed observation attempt retains submission", "pending", expectedCalls: 2, changeAttempt: true);
         await Check("cadence overrun never invokes the checkpoint", "deadline", probeClockMode: ProbeClockMode.CadenceOverrun,
-            expectedDecision: SuccessorWaitDecision.CheckpointBudgetBeforeInspect);
+            expectedDecision: SuccessorWaitDecision.CheckpointBudgetBeforeInspect, expectedBudget: (false, 2000));
         await Check("probe cannot spend Wait reserve", "deadline", stallProbe: true,
             expectedDecision: SuccessorWaitDecision.CheckpointBudgetInspectInvoked);
         await Check("checkpoint returns after the probe budget", "deadline", probeClockMode: ProbeClockMode.LateReturn,
-            expectedDecision: SuccessorWaitDecision.CheckpointBudgetInspectReturned);
-        Console.WriteLine("PASS configured PreviousSource successor Wait: 29 continuity, reserve and terminal controls");
+            expectedDecision: SuccessorWaitDecision.CheckpointBudgetInspectReturned, expectedBudget: (true, 1000));
+        await Check("prior Inspect budget is cleared for an unrelated terminal refusal", "deadline",
+            expectedCalls: 2, repeatIncomplete: true, repeatRefused: true, requireClearedInspect: true,
+            expectedDecision: SuccessorWaitDecision.ReplyRejected);
+        await Check("PreviousSource first dispatch narrows below 55 and keeps reserves", "refused",
+            stagedEntryRemaining: 86500.9, expectedFirstMilliseconds: 44500);
+        await Check("PreviousSource first dispatch keeps 42-second floor", "refused",
+            stagedEntryRemaining: 84000, expectedFirstMilliseconds: 42000);
+        await Check("PreviousSource first dispatch stops when setup spends reserve", "refused",
+            stagedEntryRemaining: 84000, previousSetupRemaining: 83999, expectedCalls: 0, rejected: true);
+        await Check("PreviousSource repeat stops when setup spends reserve", "deadline",
+            remainingAtProbe: 77000, stagedRepeatSetupOverrun: true, expectedReadsOverride: 1,
+            expectedDecision: SuccessorWaitDecision.RepeatBudget);
+        await Check("PreviousSource Ready cannot cross the delivery reserve", "deadline",
+            expectedCalls: 2, stagedRepeatReadyReserve: true, rejected: true);
+        await Check("PreviousSource setup narrows request and linked timer", "ready",
+            previousSetupRemaining: 86500.9, expectedFirstMilliseconds: 44500,
+            previousReadyElapsed: 46500, observeSelectedCancellation: true, rejected: true);
+        await Check("PreviousSource rejects late Ready with ample broader room and no timer dispatch", "ready",
+            previousSetupRemaining: 86500.9, expectedFirstMilliseconds: 44500,
+            previousReadyElapsed: 46501, rejected: true);
+        Console.WriteLine("PASS configured PreviousSource successor Wait continuity, reserves and terminal controls");
         await Check("staged pending continues on exact submitted checkpoint", "pending", expectedCalls: 2, staged: true);
+        await Check("staged two observed pending replies never make a third call", "pending", expectedCalls: 2,
+            staged: true, repeatIncomplete: true, expectedDecision: SuccessorWaitDecision.ReplyRejected);
+        await Check("staged first Wait narrows from live remaining time", "refused",
+            staged: true, stagedEntryRemaining: 86500.9, expectedFirstMilliseconds: 44500);
+        await Check("staged first Wait admits exact minimum", "refused",
+            staged: true, stagedEntryRemaining: 72000, expectedFirstMilliseconds: 30000);
+        await Check("staged first Wait fails before dispatch below minimum", "refused",
+            staged: true, stagedEntryRemaining: 71999.9, expectedCalls: 0, rejected: true);
+        await Check("staged first Wait refuses if setup spends the exact reserve", "refused",
+            staged: true, stagedEntryRemaining: 72000, stagedSetupOverrun: true, expectedCalls: 0, rejected: true);
+        await Check("staged repeat rechecks after setup", "deadline",
+            staged: true, remainingAtProbe: 72000, stagedRepeatSetupOverrun: true, expectedReadsOverride: 1,
+            expectedDecision: SuccessorWaitDecision.RepeatBudget);
+        await Check("staged Ready fails after the observation end even with delayed timer dispatch", "ready",
+            staged: true, stagedFirstElapsed: 60001, stagedLateReady: true, rejected: true);
+        await Check("staged repeat Ready fails after the delivery reserve is crossed", "deadline",
+            staged: true, expectedCalls: 2, stagedRepeatReadyReserve: true, rejected: true);
+        await Check("staged full first Wait leaves no repeat despite functional headroom", "deadline",
+            staged: true, stagedFirstElapsed: 55000, expectedDecision: SuccessorWaitDecision.CadenceBudget);
+        await Check("staged early Wait and cadence share one window", "pending", expectedCalls: 2,
+            staged: true, stagedFirstElapsed: 26000, expectedDecision: SuccessorWaitDecision.RepeatStarted);
+        await Check("staged checkpoint cannot consume the combined repeat reserve", "pending",
+            staged: true, stagedFirstElapsed: 26000, stagedProbeElapsed: 1100, expectedReadsOverride: 1,
+            expectedDecision: SuccessorWaitDecision.CheckpointBudgetInspectReturned);
+        await Check("staged near-boundary cadence cannot start a probe when only a repeat fits", "pending",
+            staged: true, stagedFirstElapsed: 27000, expectedDecision: SuccessorWaitDecision.CadenceBudget);
+        await Check("staged repeat admits exact functional remainder after probe", "deadline", expectedCalls: 2,
+            staged: true, remainingAtProbe: 72000, expectedDecision: SuccessorWaitDecision.RepeatStarted);
+        await Check("staged repeat rejects just below functional remainder after probe", "deadline",
+            staged: true, remainingAtProbe: 71999.9, expectedDecision: SuccessorWaitDecision.RepeatBudget);
+        await Check("staged linked cap cancels noncooperative first reply", "deadline",
+            staged: true, stagedFirstElapsed: 60000, rejected: true);
         await Check("staged first bare deadline continues on exact submitted checkpoint", "deadline", expectedCalls: 2, staged: true);
         await Check("staged bare deadline followed by pending never makes a third call", "deadline",
             expectedCalls: 2, staged: true, repeatIncomplete: true);
@@ -123,10 +175,15 @@ internal static class PreviousSourceSuccessorWaitControls
 
         static async Task Check(string name, string first, int expectedCalls = 1,
             Action<GenerationReadinessReply>? changeReply = null, Action<CommitReply>? changeSaved = null,
-            double remainingBeforeProbe = 100000, double remainingAtProbe = 100000, int expectedRepeatMilliseconds = 42000,
+            double remainingBeforeProbe = 100000, double remainingAtProbe = 100000, int expectedRepeatMilliseconds = 55000,
             bool cancelAtProbe = false, bool changeAttempt = false, bool rejected = false, bool stallProbe = false, bool staged = false,
             SuccessorWaitDecision? expectedDecision = null, StatusCode? probeFailure = null, bool omitProgress = false,
-            ProbeClockMode? probeClockMode = null, bool repeatIncomplete = false, bool repeatDeadline = false)
+            ProbeClockMode? probeClockMode = null, bool repeatIncomplete = false, bool repeatDeadline = false,
+            double stagedEntryRemaining = 100000, int expectedFirstMilliseconds = 55000, int stagedFirstElapsed = 0,
+            int stagedProbeElapsed = 0, int? expectedReadsOverride = null, bool stagedSetupOverrun = false,
+            bool stagedRepeatSetupOverrun = false, bool stagedLateReady = false, bool stagedRepeatReadyReserve = false,
+            (bool Inspect, int Milliseconds)? expectedBudget = null, bool repeatRefused = false, bool requireClearedInspect = false, double? previousSetupRemaining = null,
+            int previousReadyElapsed = 0, bool observeSelectedCancellation = false)
         {
             var generation = new GenerationRequest { DeploymentId = "test-deployment", Generation = 2 };
             var submitted = new WorkloadSubmissionProgress
@@ -171,22 +228,37 @@ internal static class PreviousSourceSuccessorWaitControls
             using var cancel = new CancellationTokenSource();
             var requests = new HashSet<string>();
             var inspected = 0;
-            var remaining = stallProbe || probeClockMode is not null ? 77000 : remainingBeforeProbe;
-            var clock = probeClockMode is null ? null : new MigrationPodSnapshotControls.ManualClock();
+            var probeRemaining = stallProbe || probeClockMode is not null ? 79000 : remainingBeforeProbe;
+            var remaining = stagedEntryRemaining;
+            var clock = probeClockMode is null && stagedFirstElapsed == 0 && previousSetupRemaining is null ? null : new MigrationPodSnapshotControls.ManualClock();
             SuccessorWaitDecision? decision = null;
+            var remainingReads = 0;
+            (bool Inspect, int Milliseconds)? budget = null;
+            var sawInspect = false;
             var observed = PostgreSqlPairImportTests.WaitForSubmittedSuccessorAsync(generation, submitted,
-                ((TimeProvider?)clock ?? TimeProvider.System, () => TimeSpan.FromMilliseconds(remaining)), (request, token) =>
+                ((TimeProvider?)clock ?? TimeProvider.System, () =>
                 {
+                    if (stagedSetupOverrun && ++remainingReads == 2) remaining -= 1;
+                    return TimeSpan.FromMilliseconds(remaining);
+                }), (request, token, checkDispatch) =>
+                {
+                    if (requests.Count == 0 && previousSetupRemaining is { } afterSetup) remaining = afterSetup;
+                    if (requests.Count == 1 && stagedRepeatSetupOverrun) remaining -= 1;
+                    checkDispatch();
                     if (request.DeploymentId != generation.DeploymentId || request.Generation != 2 ||
-                        request.Settings.RequestMilliseconds != (staged ? 30000 : requests.Count == 0 ? 42000 : expectedRepeatMilliseconds) ||
-                        (staged && requests.Count > 0 ? !token.CanBeCanceled || token == cancel.Token : token != cancel.Token) || !requests.Add(request.RequestId))
+                        request.Settings.RequestMilliseconds != (requests.Count == 0 ? expectedFirstMilliseconds : staged ? 30000 : expectedRepeatMilliseconds) ||
+                        (!token.CanBeCanceled || token == cancel.Token) || !requests.Add(request.RequestId))
                         throw new Exception("Wait changed frozen scope, settings, token or request ID policy.");
                     var result = new GenerationReadinessReply { RequestId = request.RequestId, CompletionReason = "not-ready" };
-                    if (requests.Count == 1 && first != "pending")
+                    if (requests.Count == 1 && first is not ("pending" or "ready"))
                     {
                         result = first == "deadline" ? MapHostReply(null,
                             new(Haby.Application.GenerationReadinessOutcome.Deadline, request.RequestId)) : result;
                         if (first != "deadline") result.Outcome = first;
+                    }
+                    else if (repeatRefused && requests.Count == 2)
+                    {
+                        result.Outcome = "refused";
                     }
                     else if (repeatDeadline && requests.Count == 2)
                     {
@@ -194,7 +266,7 @@ internal static class PreviousSourceSuccessorWaitControls
                     }
                     else
                     {
-                        var applied = requests.Count == expectedCalls && requests.Count > 1 && !repeatIncomplete;
+                        var applied = first == "ready" || requests.Count == expectedCalls && requests.Count > 1 && !repeatIncomplete;
                         var recipientsPending = requests.Count == 2 && !applied;
                         result.Outcome = "observed";
                         result.Stop = applied || recipientsPending ? "Complete" : "CallLimit";
@@ -218,7 +290,22 @@ internal static class PreviousSourceSuccessorWaitControls
                             result.AppliedGeneration = 2;
                         }
                     }
-                    if (requests.Count == 1) changeReply?.Invoke(result);
+                    if (requests.Count == 1)
+                    {
+                        changeReply?.Invoke(result);
+                        remaining = probeRemaining;
+                        if (previousReadyElapsed > 0)
+                        {
+                            clock!.Advance(TimeSpan.FromMilliseconds(previousReadyElapsed), dispatchTimers: observeSelectedCancellation);
+                            if (token.IsCancellationRequested != observeSelectedCancellation)
+                                throw new Exception("PreviousSource client cancellation differs at the selected request deadline.");
+                        }
+                        if (staged)
+                        {
+                            if (stagedFirstElapsed > 0) clock!.Advance(TimeSpan.FromMilliseconds(stagedFirstElapsed), dispatchTimers: !stagedLateReady);
+                        }
+                    }
+                    if (requests.Count == 2 && stagedRepeatReadyReserve) remaining = 39999;
                     return Task.FromResult(result);
                 }, async token =>
                 {
@@ -227,6 +314,7 @@ internal static class PreviousSourceSuccessorWaitControls
                     if (stallProbe)
                         await Task.Delay(Timeout.InfiniteTimeSpan, token);
                     if (probeClockMode == ProbeClockMode.LateReturn) clock!.Advance(TimeSpan.FromSeconds(2));
+                    if (stagedProbeElapsed > 0) clock!.Advance(TimeSpan.FromMilliseconds(stagedProbeElapsed));
                     remaining = remainingAtProbe;
                     if (probeFailure is { } status)
                         throw new RpcException(new Status(status, "protected-checkpoint-sentinel"));
@@ -237,26 +325,33 @@ internal static class PreviousSourceSuccessorWaitControls
                     }
                     changeSaved?.Invoke(saved);
                     return saved;
-                }, cancel.Token, stagedOrdinary: staged, noteDecision: staged ? null : value => decision = value);
+                }, cancel.Token, stagedOrdinary: staged, noteDecision: value => decision = value,
+                noteCheckpointBudget: expectedBudget is null && !requireClearedInspect ? null : sample =>
+                {
+                    budget = sample is { } current ? (current.Inspect, (int)current.Remaining.TotalMilliseconds) : null;
+                    sawInspect |= sample is { Inspect: true };
+                });
             if (clock is not null)
                 clock.Advance(TimeSpan.FromSeconds(probeClockMode == ProbeClockMode.CadenceOverrun ? 3 : 1));
             try
             {
                 var reply = await observed.WaitAsync(TimeSpan.FromSeconds(8));
-                if (rejected || reply.CurrentApplied != (expectedCalls > 1 && !repeatIncomplete))
+                if (rejected || reply.CurrentApplied != ((first == "ready" || expectedCalls > 1) && !repeatIncomplete))
                     throw new Exception("Unexpected successor Wait result: " + name);
             }
             catch (Exception error) when (error is InvalidOperationException or OperationCanceledException or RpcException)
             {
                 if (!rejected) throw;
             }
-            var expectedReads = expectedCalls - 1;
+            var expectedReads = Math.Max(0, expectedCalls - 1);
             if (expectedCalls == 1 && (changeSaved is not null || remainingAtProbe != 100000 || cancelAtProbe || stallProbe || probeFailure is not null || probeClockMode == ProbeClockMode.LateReturn))
                 expectedReads++;
-            if (requests.Count != expectedCalls || inspected != expectedReads)
+            if (requests.Count != expectedCalls || inspected != (expectedReadsOverride ?? expectedReads))
                 throw new InvalidOperationException("Unexpected successor Wait call/read count: " + name);
             if (expectedDecision is not null && decision != expectedDecision)
                 throw new InvalidOperationException("Unexpected closed successor Wait decision: " + name);
+            if (budget != expectedBudget || requireClearedInspect && !sawInspect)
+                throw new InvalidOperationException("Unexpected observed successor checkpoint budget: " + name);
         }
     }
 }

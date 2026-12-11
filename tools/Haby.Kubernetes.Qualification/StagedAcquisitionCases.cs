@@ -273,6 +273,8 @@ internal static class StagedAcquisitionCases
             }
             var container = pod.Spec.Containers.Single(x => x.Image == expectedImage);
             var bootstrap = RuntimeBootstrapCodec.Decode(container.Env.Single(x => x.Name == RuntimeBootstrap.Variable).Value);
+            if (adoption == AdoptionSource.PreviousSource && (bootstrap.Documents.Count != 1 || !bootstrap.Documents.ContainsKey("settings")))
+                throw new InvalidDataException("Previous-source successor startup documents differ from the selected settings.");
             var audience = pod.Spec.Volumes.Where(x => x.Projected is not null).SelectMany(x => x.Projected.Sources)
                 .Select(x => x.ServiceAccountToken).Single(x => x?.Path == "token").Audience;
             var bound = await admin.CoreV1.CreateNamespacedServiceAccountTokenAsync(new Authenticationv1TokenRequest

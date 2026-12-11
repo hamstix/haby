@@ -16,7 +16,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 # One continuous PreviousSource child with 50s for shutdown and catalog disposal, then 5s launcher grace.
-$previousMigrationFunctionalSeconds=400
+$previousMigrationFunctionalSeconds=445
 $previousMigrationCooperativeSeconds=$previousMigrationFunctionalSeconds+50
 $previousMigrationHarnessSeconds=$previousMigrationCooperativeSeconds+5
 $stagedHarnessSeconds=320
@@ -321,10 +321,13 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
             $result=@($record -cmatch '^Migration previous wait successor (return|no-reply) ')
             $returned=@($lines -cmatch '^Q331 migration wait successor (return|no-reply) ')
-            $validDecision=$decisions.Count -eq 1 -and $decisions[0] -cmatch '^Q331 migration wait-decision (ReplyRejected|CadenceBudget|CheckpointBudget(?:BeforeInspect|InspectInvoked|InspectReturned)|CheckpointCanceled|CheckpointDeadline|CheckpointFailed|CheckpointMismatch|RepeatBudget|RepeatStarted) ([01])$'
+            $validDecision=$decisions.Count -eq 1 -and $decisions[0] -cmatch '^Q331 migration wait-decision (ReplyRejected|CadenceBudget|CheckpointBudget(?:BeforeInspect|InspectInvoked|InspectReturned)|CheckpointCanceled|CheckpointDeadline|CheckpointFailed|CheckpointMismatch|RepeatBudget|RepeatStarted) ([01])(?: Budget (Cadence|Inspect) ([0-9]{1,6}))?$'
             if($validDecision){
                 $decision=$Matches[1]; $repeated=$Matches[2]
-                $validDecision=($successorSubmit -join ' ') -ceq 'submitted none none' -and
+                $budgetValid=!$Matches.ContainsKey(3) -or ([int]$Matches[4] -le ($previousMigrationFunctionalSeconds*1000) -and
+                    (($decision -ceq 'CadenceBudget' -and $Matches[3] -ceq 'Cadence' -and [int]$Matches[4] -le 1000) -or
+                    ($decision -ceq 'CheckpointBudgetInspectInvoked' -and $Matches[3] -ceq 'Inspect')))
+                $validDecision=$budgetValid -and ($successorSubmit -join ' ') -ceq 'submitted none none' -and
                     $submitIndex -ge 0 -and $submitIndex -lt $entryIndex -and $result.Count -eq 1 -and
                     $returned.Count -eq 1 -and $entryIndex -lt [Array]::IndexOf($lines,$returned[0]) -and
                     [Array]::IndexOf($lines,$returned[0]) -lt [Array]::IndexOf($lines,$decisions[0]) -and
@@ -340,7 +343,15 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $waitTimings=@($lines | Where-Object { $_.StartsWith($waitTimingPrefix, [StringComparison]::Ordinal) })
         if($waitTimings.Count -gt 0){
             $waitPattern='^Q331 migration wait-timing (Inspect|Gate|Prepare|Sample|SampleClosure|FinishClosure|UpdateCompletion) ([0-9]{1,6}) ([01]) ([01]) ([01]) ([01]) (Deadline|Canceled)(?: (Promotion|Lock|Guards|Capture|Finish|Persist|Closed) ([0-9]{1,6}) ([0-9]{1,2}))?$'
-            $validWaitTiming=$waitTimings.Count -eq 1 -and $waitTimings[0] -cmatch $waitPattern
+            $parsedWait=if($waitTimings.Count -eq 1){$waitTimings[0]}else{''}
+            $repeatPair=$true
+            if($parsedWait -cmatch '^Q331 migration wait-timing Repeat ([1-9][0-9]{0,2}) '){
+                $count=[int]$Matches[1]
+                $parsedWait=$waitTimingPrefix+$parsedWait.Substring($Matches[0].Length)
+                $repeatPair=$count -ge 2 -and $count -le $previousMigrationFunctionalSeconds -and $validDecision -and $repeated -ceq '1' -and
+                    [Array]::IndexOf($lines,$waitTimings[0]) -lt [Array]::IndexOf($lines,$decisions[0])
+            }
+            $validWaitTiming=$repeatPair -and $parsedWait -cmatch $waitPattern
             if($validWaitTiming){
                 $stage, $elapsed, $caller, $inner, $window, $outcome=$Matches[1], [int]$Matches[2], $Matches[3], $Matches[5], $Matches[6], $Matches[7]
                 $validPhase=$true
@@ -354,7 +365,7 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
                 $waitResults=@($lines | Where-Object { $_ -clike 'Q331 migration wait successor *' -and $_ -cne $waitEntry })
                 $expectedReply=if($outcome -ceq 'Deadline'){'^Q331 migration wait successor return deadline none 0 0 0 missing none none$'}
                     else{'^Q331 migration wait successor (return canceled none 0 0 0 missing none none|no-reply (rpc-cancelled|caller-cancelled))$'}
-                $validWaitTiming=$validPhase -and $elapsed -le 360000 -and ($inner -ceq '0' -or $stage -cin @('SampleClosure','FinishClosure')) -and
+                $validWaitTiming=$validPhase -and ($parsedWait -ceq $waitTimings[0] -or $outcome -ceq 'Deadline') -and $elapsed -le 360000 -and ($inner -ceq '0' -or $stage -cin @('SampleClosure','FinishClosure')) -and
                     ($window -ceq '0' -or ($stage -ceq 'Inspect' -and $outcome -ceq 'Deadline')) -and
                     ($outcome -ceq 'Deadline' -or $caller -ceq '1') -and
                     ($successorSubmit -join ' ') -ceq 'submitted none none' -and

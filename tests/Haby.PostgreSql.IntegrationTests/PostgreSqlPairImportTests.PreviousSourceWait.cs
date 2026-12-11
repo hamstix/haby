@@ -14,30 +14,48 @@ public sealed partial class PostgreSqlPairImportTests
 {
     // Keep a useful request window in the range of measured local Waits, without extending any deadline.
     private const int PreviousSourceMinimumRepeatWaitMilliseconds = 35000;
+    internal const int StagedInitialWaitMilliseconds = 30000;
+    internal const int StagedSuccessorWaitMilliseconds = 55000;
+    private const int StagedObservationMilliseconds = 60000;
+    private const int SuccessorWaitTransportMilliseconds = 2000;
+
+    private sealed class SuccessorWaitDispatchBudgetException()
+        : InvalidOperationException("Successor Wait lacks its request and delivery reserve.");
 
     private static async Task<GenerationReadinessReply> WaitPreviousSourceSuccessorAsync(
         ManifestOperator.ManifestOperatorClient client, GenerationRequest generation, WorkloadSubmissionProgress submitted,
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
         Func<Func<Task<GenerationReadinessReply>>, Task<GenerationReadinessReply>> diagnoseFirst,
-        Func<string?> readFirstTiming, CancellationToken token)
+        Func<string?> readFirstTiming, Func<Func<Task<GenerationReadinessReply>>, Task<GenerationReadinessReply>> diagnoseRepeat,
+        Func<string, string?> readRepeatTiming, CancellationToken token)
     {
         const string step = "successor";
         Console.WriteLine("Q331 migration wait successor entry");
         var calls = 0;
         GenerationReadinessReply? lastReply = null;
+        string? lastRequest = null;
         SuccessorWaitDecision? decision = null;
+        (bool Inspect, int Milliseconds)? checkpointBudget = null;
         try
         {
             return await WaitForSubmittedSuccessorAsync(generation, submitted, timing,
-                async (request, ct) =>
+                async (request, ct, checkDispatch) =>
                 {
-                    lastReply = null;
-                    Task<GenerationReadinessReply> Call() => client.WaitGenerationAsync(request, cancellationToken: ct).ResponseAsync;
-                    lastReply = await CallMigrationWaitAsync(() => ++calls == 1 ? diagnoseFirst(Call) : Call(), step);
+                    Task<GenerationReadinessReply> Call()
+                    {
+                        checkDispatch();
+                        lastReply = null;
+                        lastRequest = request.RequestId;
+                        calls++;
+                        return client.WaitGenerationAsync(request, cancellationToken: ct).ResponseAsync;
+                    }
+                    lastReply = await CallMigrationWaitAsync(() => calls == 0 ? diagnoseFirst(Call) : diagnoseRepeat(Call), step);
                     return lastReply;
                 },
                 ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token,
-                noteDecision: value => decision = value);
+                noteDecision: value => decision = value,
+                noteCheckpointBudget: sample => checkpointBudget = sample is { } current
+                    ? (current.Inspect, (int)Math.Clamp(current.Remaining.TotalMilliseconds, 0, 445000)) : null);
         }
         finally
         {
@@ -45,55 +63,112 @@ public sealed partial class PostgreSqlPairImportTests
                 Console.WriteLine($"Q331 migration wait {step} {MigrationWaitEvidence(lastReply, submitted.SubmittedId)}");
             if (calls == 1 && readFirstTiming() is { } firstTiming)
                 Console.WriteLine("Q331 migration wait-timing " + firstTiming);
+            if (calls is >= 2 and <= 445 && lastRequest is not null && lastReply is { Outcome: "deadline", Replayed: false } &&
+                lastReply.RequestId == lastRequest && readRepeatTiming(lastRequest) is { } repeatTiming)
+                Console.WriteLine($"Q331 migration wait-timing Repeat {calls} {repeatTiming}");
             if (decision is { } recorded)
-                Console.WriteLine($"Q331 migration wait-decision {recorded} {(calls > 1 ? 1 : 0)}");
+            {
+                var budget = (recorded, checkpointBudget) switch
+                {
+                    (SuccessorWaitDecision.CadenceBudget, (false, <= 1000 and var milliseconds)) => $" Budget Cadence {milliseconds}",
+                    (SuccessorWaitDecision.CheckpointBudgetInspectInvoked, (true, var milliseconds)) => $" Budget Inspect {milliseconds}",
+                    _ => ""
+                };
+                Console.WriteLine($"Q331 migration wait-decision {recorded} {(calls > 1 ? 1 : 0)}{budget}");
+            }
         }
     }
 
     internal static async Task<GenerationReadinessReply> WaitForSubmittedSuccessorAsync(
         GenerationRequest generation, WorkloadSubmissionProgress submitted,
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing,
-        Func<GenerationWaitRequest, CancellationToken, Task<GenerationReadinessReply>> wait,
+        Func<GenerationWaitRequest, CancellationToken, Action, Task<GenerationReadinessReply>> wait,
         Func<CancellationToken, Task<CommitReply>> inspect, CancellationToken token, bool stagedOrdinary = false,
-        Action<SuccessorWaitDecision>? noteDecision = null)
+        Action<SuccessorWaitDecision>? noteDecision = null, Action<(bool Inspect, TimeSpan Remaining)?>? noteCheckpointBudget = null)
     {
         if (!IsExactSuccessorSubmission(submitted, generation))
             throw new InvalidOperationException("Successor Wait lacks exact submitted proof.");
 
-        // The staged contour retains its existing default 30s request and only repeats when one full request fits.
-        var maximumWait = stagedOrdinary ? 30000 : PreviousSourceSuccessorWaitMilliseconds;
-        var minimumRepeat = stagedOrdinary ? maximumWait : PreviousSourceMinimumRepeatWaitMilliseconds;
+        var stagedStarted = stagedOrdinary ? timing.Clock.GetTimestamp() : 0;
+        var maximumWait = stagedOrdinary ? StagedSuccessorWaitMilliseconds : PreviousSourceSuccessorWaitMilliseconds;
+        var minimumRepeat = stagedOrdinary ? StagedInitialWaitMilliseconds : PreviousSourceMinimumRepeatWaitMilliseconds;
+        var deliveryReserve = TimeSpan.FromMilliseconds(AfterSuccessorWaitReserveMilliseconds);
+        var transport = TimeSpan.FromMilliseconds(SuccessorWaitTransportMilliseconds);
+
+        TimeSpan StagedWallRemaining()
+        {
+            var observation = TimeSpan.FromMilliseconds(StagedObservationMilliseconds) - timing.Clock.GetElapsedTime(stagedStarted);
+            var functional = timing.Remaining() - deliveryReserve;
+            return observation < functional ? observation : functional;
+        }
         GenerationReadinessReply? previous = null;
         var stagedBareFirst = false;
         while (true)
         {
+            noteCheckpointBudget?.Invoke(null);
             token.ThrowIfCancellationRequested();
             var id = Guid.NewGuid().ToString(stagedOrdinary ? "D" : "N");
-            var requestMilliseconds = maximumWait;
-            var duringRepeat = TimeSpan.Zero;
-            if (previous is not null)
+            TimeSpan WallRemaining() => stagedOrdinary ? StagedWallRemaining() : timing.Remaining() - deliveryReserve;
+            var minimum = !stagedOrdinary && previous is null ? PreviousSourceMinimumFirstWaitMilliseconds : minimumRepeat;
+            var available = (WallRemaining() - transport).Ticks / TimeSpan.TicksPerMillisecond;
+            if (available < minimum)
             {
-                duringRepeat = timing.Remaining() - TimeSpan.FromMilliseconds(AfterSuccessorWaitReserveMilliseconds);
-                var available = duringRepeat.Ticks / TimeSpan.TicksPerMillisecond;
-                if (available < minimumRepeat)
-                {
-                    noteDecision?.Invoke(SuccessorWaitDecision.RepeatBudget);
-                    return previous;
-                }
-                requestMilliseconds = (int)Math.Min(requestMilliseconds, available);
-                token.ThrowIfCancellationRequested();
-                noteDecision?.Invoke(SuccessorWaitDecision.RepeatStarted);
+                if (previous is null) throw new SuccessorWaitDispatchBudgetException();
+                noteDecision?.Invoke(SuccessorWaitDecision.RepeatBudget);
+                return previous;
             }
-            using var repeatCap = stagedOrdinary && previous is not null ? new CancellationTokenSource(duringRepeat, timing.Clock) : null;
-            using var repeat = repeatCap is null ? null : CancellationTokenSource.CreateLinkedTokenSource(token, repeatCap.Token);
-            var reply = await wait(new()
+            var requestMilliseconds = stagedOrdinary && previous is not null ? minimumRepeat : (int)Math.Min(maximumWait, available);
+            var request = new GenerationWaitRequest
             {
                 DeploymentId = generation.DeploymentId,
                 Generation = generation.Generation,
                 RequestId = id,
                 Settings = new() { RequestMilliseconds = requestMilliseconds }
-            }, repeat?.Token ?? token);
-            (repeat?.Token ?? token).ThrowIfCancellationRequested();
+            };
+            var required = TimeSpan.FromMilliseconds(requestMilliseconds) + transport;
+            var armedAt = timing.Clock.GetTimestamp();
+            var clientDeadline = required;
+            using var waitCap = new CancellationTokenSource(required, timing.Clock);
+            using var bounded = CancellationTokenSource.CreateLinkedTokenSource(token, waitCap.Token);
+            var waitToken = bounded.Token;
+            void CheckDispatch()
+            {
+                waitToken.ThrowIfCancellationRequested();
+                var remaining = WallRemaining();
+                var dispatchAvailable = (remaining - transport).Ticks / TimeSpan.TicksPerMillisecond;
+                if (dispatchAvailable < (stagedOrdinary ? requestMilliseconds : minimum))
+                    throw new SuccessorWaitDispatchBudgetException();
+                if (!stagedOrdinary)
+                {
+                    var elapsed = timing.Clock.GetElapsedTime(armedAt);
+                    var prearmedRemaining = clientDeadline - elapsed;
+                    var actual = Math.Min(dispatchAvailable, prearmedRemaining.Ticks / TimeSpan.TicksPerMillisecond);
+                    if (actual < minimum) throw new SuccessorWaitDispatchBudgetException();
+                    request.Settings.RequestMilliseconds = (int)Math.Min(requestMilliseconds, actual);
+                    var selected = TimeSpan.FromMilliseconds(request.Settings.RequestMilliseconds) + transport;
+                    clientDeadline = elapsed + TimeSpan.FromTicks(Math.Min(selected.Ticks, prearmedRemaining.Ticks));
+                    var timerRemaining = clientDeadline - timing.Clock.GetElapsedTime(armedAt);
+                    if (timerRemaining <= TimeSpan.Zero) throw new SuccessorWaitDispatchBudgetException();
+                    waitCap.CancelAfter(timerRemaining);
+                }
+                if (previous is not null) noteDecision?.Invoke(SuccessorWaitDecision.RepeatStarted);
+            }
+            GenerationReadinessReply reply;
+            try
+            {
+                if (stagedOrdinary) CheckDispatch();
+                reply = await wait(request, waitToken, CheckDispatch);
+            }
+            catch (SuccessorWaitDispatchBudgetException) when (previous is not null)
+            {
+                noteDecision?.Invoke(SuccessorWaitDecision.RepeatBudget);
+                return previous;
+            }
+            waitToken.ThrowIfCancellationRequested();
+            if (!stagedOrdinary && timing.Clock.GetElapsedTime(armedAt) >= clientDeadline)
+                throw new InvalidOperationException("Successor Wait exceeded its selected client deadline.");
+            if (WallRemaining() <= TimeSpan.Zero)
+                throw new InvalidOperationException("Successor Wait exceeded its observation or delivery reserve.");
             if (reply.RequestId != id || reply.Replayed)
                 throw new InvalidOperationException("Successor Wait did not answer the current request.");
 
@@ -108,7 +183,7 @@ public sealed partial class PostgreSqlPairImportTests
                 return reply;
             }
 
-            if (stagedOrdinary && (stagedBareFirst || previous is not null && reply.Outcome != "observed") ||
+            if (stagedOrdinary && previous is not null ||
                 !CanContinueSuccessorWait(reply, boundMember, submitted, generation))
             {
                 noteDecision?.Invoke(SuccessorWaitDecision.ReplyRejected);
@@ -118,14 +193,16 @@ public sealed partial class PostgreSqlPairImportTests
             stagedBareFirst = stagedOrdinary && reply.Outcome == "deadline";
 
             // Both the cadence and checkpoint read must leave time for a useful repeat and the delivery reserve.
-            var probeBudget = timing.Remaining() - TimeSpan.FromMilliseconds(
-                minimumRepeat + AfterSuccessorWaitReserveMilliseconds);
+            var probeBudget = (WallRemaining() - transport) -
+                TimeSpan.FromMilliseconds(minimumRepeat);
             var cadence = TimeSpan.FromSeconds(1);
+            noteCheckpointBudget?.Invoke((false, probeBudget));
             if (probeBudget <= cadence)
             {
                 noteDecision?.Invoke(SuccessorWaitDecision.CadenceBudget);
                 return reply;
             }
+            var probeStarted = noteCheckpointBudget is null ? 0 : timing.Clock.GetTimestamp();
             using var reserve = new CancellationTokenSource(probeBudget, timing.Clock);
             using var probe = CancellationTokenSource.CreateLinkedTokenSource(token, reserve.Token);
 
@@ -136,6 +213,7 @@ public sealed partial class PostgreSqlPairImportTests
                 await Task.Delay(cadence, timing.Clock, probe.Token);
                 probe.Token.ThrowIfCancellationRequested();
                 inspectInvoked = true;
+                noteCheckpointBudget?.Invoke((true, probeBudget - timing.Clock.GetElapsedTime(probeStarted)));
                 saved = await inspect(probe.Token);
             }
             catch (OperationCanceledException) when (reserve.IsCancellationRequested && !token.IsCancellationRequested)

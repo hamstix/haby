@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Grpc.Core;
 using Haby.Operator.Contracts;
 using Haby.Persistence.PostgreSql;
@@ -47,11 +48,30 @@ internal static class DirectMigrationObservationControls
         CheckSuccessorFailureEvidence();
         CheckSuccessorSubmissionSample();
         CheckPreviousSourceLifecycle();
+        CheckPreviousSourceStartupProfile();
         CheckPureStagedLifecycle();
         CheckPublicationTiming();
         CheckSubmissionPrefixTiming();
         CheckSubmissionTerminalTiming();
         await CheckCaptureBudgetTimingAsync();
+    }
+
+    private static void CheckPreviousSourceStartupProfile()
+    {
+        var baseline = JsonNode.Parse("""
+            {"manifest":{"spec":{"components":{"worker":{"documents":{"settings":{"template":{"Existing":true}},"other":{"template":{}}}}}}}}
+            """u8)!;
+        var expected = baseline.DeepClone();
+        expected["manifest"]!["spec"]!["components"]!["worker"]!["documents"]!["settings"]!["template"]!
+            ["HabyExampleStartupProfile"] = "previous-source-settings";
+        foreach (var adoption in new AdoptionSource?[] { null, AdoptionSource.HabyDelivery, AdoptionSource.PreviousSource })
+        {
+            var envelope = baseline.DeepClone();
+            PostgreSqlPairImportTests.ConfigurePreviousSourceStartupProfile(envelope, adoption);
+            Require(JsonNode.DeepEquals(envelope, adoption == AdoptionSource.PreviousSource ? expected : baseline),
+                "startup profile is authored only for PreviousSource, preserving other declarations");
+        }
+        Console.WriteLine("PASS configured PreviousSource settings marker, with Direct and Staged defaults unchanged");
     }
 
     private static readonly SubmissionTimingFailure CancelledPublication =
@@ -357,7 +377,9 @@ internal static class DirectMigrationObservationControls
         using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, profile: ConfiguredLifecycle.Profile.PureStaged);
         Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(265) &&
             lifetime.Remaining == TimeSpan.FromSeconds(315) && ConfiguredLifecycle.PureStagedHarnessSeconds == 320 &&
-            PostgreSqlPairImportTests.StagedSubmitHostOption() == "--Haby:WorkloadSubmission:RequestMilliseconds=75000", "pure Staged exact profile");
+            PostgreSqlPairImportTests.StagedSubmitHostOption() == "--Haby:WorkloadSubmission:RequestMilliseconds=75000" &&
+            PostgreSqlPairImportTests.StagedObservationHostOption() == "--Haby:WorkloadObservation:RequestMilliseconds=55000" &&
+            PostgreSqlPairImportTests.StagedInitialWaitMilliseconds == 30000, "pure Staged exact profile");
         clock.Advance(TimeSpan.FromMilliseconds(66_514));
         using var request = new CancellationTokenSource(TimeSpan.FromMilliseconds(PostgreSqlPairImportTests.StagedSubmitMilliseconds), clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);
@@ -382,8 +404,8 @@ internal static class DirectMigrationObservationControls
             var clock = new MigrationPodSnapshotControls.ManualClock();
             var records = new List<string>();
             using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, profile: previous ? ConfiguredLifecycle.Profile.PreviousSource : ConfiguredLifecycle.Profile.Standard);
-            var functional = previous ? 400 : 150;
-            var overall = previous ? 450 : 240;
+            var functional = previous ? 445 : 150;
+            var overall = previous ? 495 : 240;
             Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(functional) &&
                 lifetime.Remaining == TimeSpan.FromSeconds(overall), "initial limits");
 
@@ -425,10 +447,10 @@ internal static class DirectMigrationObservationControls
         using var admissionLifetime = new ConfiguredLifecycle(clock: admissionClock, report: _ => { }, profile: ConfiguredLifecycle.Profile.PreviousSource);
         TimeSpan Remaining() => admissionLifetime.Functional.Remaining;
         admissionClock.Advance(TimeSpan.FromMilliseconds(112_846 + 180_000 + 5_000));
-        Require(Remaining() == TimeSpan.FromMilliseconds(102_154) &&
+        Require(Remaining() == TimeSpan.FromMilliseconds(147_154) &&
             PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
-            "observed successor entry plus full Submit and 5-second transport retains 20.154 seconds beyond the admission floor");
-        admissionClock.Advance(TimeSpan.FromMilliseconds(20_153));
+            "observed successor entry plus full Submit and 5-second transport retains 63.154 seconds beyond the admission floor");
+        admissionClock.Advance(TimeSpan.FromMilliseconds(63_153));
         Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
             "successor Wait above reserve threshold");
         admissionClock.Advance(TimeSpan.FromMilliseconds(1));
@@ -446,7 +468,7 @@ internal static class DirectMigrationObservationControls
             MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller already cancelled");
         using var cancelsDuringSample = new CancellationTokenSource();
         Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(() =>
-            { cancelsDuringSample.Cancel(); return TimeSpan.FromSeconds(82); }, cancelsDuringSample.Token) ==
+            { cancelsDuringSample.Cancel(); return TimeSpan.FromSeconds(84); }, cancelsDuringSample.Token) ==
             MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller cancelled during budget sample");
         Console.WriteLine("PASS configured PreviousSource lifecycle, successor Wait reserve and unchanged direct limits");
 

@@ -36,15 +36,20 @@ Use the generated ManifestOperator client and existing operator-admin access.
    and Applied according to the existing readiness and retirement checks.
 
 The pure configured Staged contour runs in its own owned cluster and catalog.
-Its restarted fixture Host uses a 60-second Submit setting for the initial
-and ordinary successor requests. The production default stays at 30 seconds.
-The contour uses a 195-second functional window, a 245-second cooperative
-limit and a 250-second launcher limit, retaining 50 seconds for shutdown and
-catalog disposal and five seconds for launcher grace. Wait still requests
-30 seconds and any repeat preserves the established 40-second delivery and
-terminal reserve. Both staged submissions emit bounded elapsed time and
-remaining functional time at entry. These limits are an allocation to verify
-under hosted execution. A staged failure prevents configured gate success.
+Its restarted fixture Host allows 75 seconds for each Submit. The initial
+Wait still requests 30 seconds. The ordinary successor uses a single
+60-second observation allocation, including any cadence and checkpoint read.
+Its first Wait requests up to 55 seconds. One repeat is allowed only after
+a fresh authenticated checkpoint confirms the same Submitted generation and
+a full 30-second request fits. Admission reserves 40 seconds for delivery
+and terminal checks, plus two seconds of transport headroom per Wait.
+The production defaults stay at 30 seconds.
+
+The contour uses 265 functional seconds, a 315-second cooperative limit
+and a 320-second launcher limit, retaining 50 seconds for shutdown and
+catalog disposal and five seconds for launcher grace. Both staged submissions
+emit bounded elapsed and remaining functional time. These limits allocate
+time for hosted verification. A staged failure prevents configured gate success.
 
 ## CLI rehearsal
 

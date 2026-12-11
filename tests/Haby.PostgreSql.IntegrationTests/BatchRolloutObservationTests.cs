@@ -251,6 +251,9 @@ public sealed partial class DurableDeploymentPlanningTests
         var member = BatchMember(scenario.Commit, "revoked-in-queue");
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         using var bounded = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        // Model another Host so revocation can commit while this observation holds its process-local gate.
+        await using var revoker = InternalServices(scenario.Connection, scenario.Time);
+        var revocation = Publications(revoker, identity);
         var revoke = RevokeQueued();
         var result = await facade.WaitBatchAsync("revoked-in-queue", "operator", [member], new(Concurrency: 1, StartsPerSecond: 1), new(MaximumRounds: 1), null, bounded.Token);
         await revoke;
@@ -269,7 +272,8 @@ public sealed partial class DurableDeploymentPlanningTests
                 while (!await verify.ObservationRecords.AsNoTracking().AnyAsync(x => x.Request == member.RequestId && x.Kind == "Read" &&
                     x.Subject == "Workload/api/main" && x.FinishedAt == null, bounded.Token)) await Task.Delay(10, bounded.Token);
             }
-            await publication.ApplyAsync(Revoke(permission, before.CurrentPermission!.Token), bounded.Token);
+            var revoked = await revocation.ApplyAsync(Revoke(permission, before.CurrentPermission!.Token), bounded.Token);
+            Assert.Equal(RuntimePublicationOutcome.Revoked, revoked.Receipt.Outcome);
         }
     }
 }
