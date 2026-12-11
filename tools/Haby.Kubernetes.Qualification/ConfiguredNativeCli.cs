@@ -15,7 +15,7 @@ internal static class ConfiguredNativeCli
     }
 
     internal static async Task<JsonDocument> RunCorrective(CorrectiveInvocation invocation,
-        Func<Task<JsonDocument>> run)
+        Func<Task<JsonDocument>> run, Func<Task<ConfiguredCorrectiveSubmitProof.Result>>? inspectFailure = null)
     {
         try { return await run(); }
         catch (Exception error)
@@ -33,9 +33,20 @@ internal static class ConfiguredNativeCli
             var command = invocation == CorrectiveInvocation.LegacySubmit ? CorrectiveInvocation.Submit : invocation;
             var suffix = invocation == CorrectiveInvocation.LegacySubmit && error is ProcessFailure { SubmitExit: { } exit }
                 ? " " + exit : "";
-            Console.WriteLine($"Q243 configured corrective-cli {command} {category}{suffix}");
+            ReportFailure($"Q243 configured corrective-cli {command} {category}{suffix}");
+            if (invocation == CorrectiveInvocation.LegacySubmit && inspectFailure is not null)
+            {
+                try { ReportFailure((await inspectFailure()).Record); }
+                catch (Exception) { ReportFailure("Q243 configured corrective-submit-proof Unavailable Unknown Unknown"); }
+            }
             throw;
         }
+    }
+
+    private static void ReportFailure(string record)
+    {
+        try { Console.WriteLine(record); }
+        catch (Exception) { } // Diagnostic output cannot replace the original result.
     }
 
     internal static async Task<JsonDocument> RunJson(ConfiguredLifecycle lifetime, string privateDirectory, string binary,
@@ -105,8 +116,28 @@ internal static class ConfiguredNativeCli
     }
 
     private static string ClassifySubmitExit(int exit, string output, string error) =>
-        ContainsProtectedOutput(output) ? "OtherEnvelope Unavailable None" :
-            StagedAcquisitionCases.ClassifyCorrectiveSubmitExit(exit, output, error);
+        ContainsProtectedOutput(output) || ContainsProtectedOutput(error)
+            ? "OtherEnvelope Unavailable None"
+            : StagedAcquisitionCases.ClassifyCorrectiveSubmitExit(exit, output, error) + " " + ClassifySubmitProcess(exit, error);
+
+    private static string ClassifySubmitProcess(int exit, string error)
+    {
+        var family = exit switch { 1 => "Rejected", 2 => "Usage", 3 => "Transport", _ => "OtherExit" };
+        if (error.Length == 0) return family + " NoStderr";
+        if (error.Length > 4096) return family + " OtherStderr";
+        var firstLine = error.Split(['\r', '\n'], 5, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        var reason = firstLine switch
+        {
+            "Operation canceled." => "Canceled",
+            "Invalid CLI configuration." => "Configuration",
+            "Invalid command syntax." => "Syntax",
+            "Operation failed; check local file, TLS trust and server availability." => "GenericOperation",
+            _ => "OtherStderr"
+        };
+        foreach (var status in Enum.GetValues<Grpc.Core.StatusCode>())
+            if (firstLine == $"RPC failed: {status}") return family + " Rpc" + status;
+        return family + " " + reason;
+    }
 
     private static bool ContainsProtectedOutput(string output) =>
         output.Contains("commit-secret-sentinel", StringComparison.Ordinal) ||

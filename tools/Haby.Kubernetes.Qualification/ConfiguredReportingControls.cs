@@ -170,6 +170,7 @@ internal static class ConfiguredReportingControls
             if (response.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
                 throw new InvalidOperationException("Corrective CLI success result differs.");
         }
+        var proofCalls = 0;
         foreach (var output in new[] { "", """
             {"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"stage":"Deployment","reason":"api-conflict","subject":"protected-subject","requiresInspection":true}}
             """, """
@@ -184,10 +185,24 @@ internal static class ConfiguredReportingControls
                 {
                     ConfiguredNativeCli.RequireProcessResult(1, 0, output, "", submit: true);
                     throw new InvalidOperationException("Unexpected valid process result.");
-                }).GetAwaiter().GetResult();
+                }, output.Length == 0 ? () =>
+                {
+                    proofCalls++;
+                    throw new IOException("protected-unavailable");
+                } : null).GetAwaiter().GetResult();
             }
             catch (InvalidOperationException failure) when (failure.Message == "Configured CLI result invalid; output withheld.") { }
         }
+        if (proofCalls != 1) throw new InvalidOperationException("Corrective failure observation count differs.");
+        try
+        {
+            ConfiguredNativeCli.RunCorrective(ConfiguredNativeCli.CorrectiveInvocation.LegacySubmit, () =>
+            {
+                ConfiguredNativeCli.RequireProcessResult(3, 0, "", "RPC failed: Internal\nSubmission response unavailable; protected-id", submit: true);
+                throw new InvalidOperationException("Unexpected valid process result.");
+            }).GetAwaiter().GetResult();
+        }
+        catch (InvalidOperationException failure) when (failure.Message == "Configured CLI result invalid; output withheld.") { }
         foreach (var (exit, output, error, expected) in new[]
         {
             (1, "wrong-shape", "", "OtherEnvelope Unavailable None"),

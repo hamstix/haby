@@ -75,3 +75,19 @@ foreach($suffix in @('Execute OpenCategory','Other ExitCode','Submit StandardErr
         throw 'Open corrective CLI evidence accepted.'
     }
 }
+
+$submitFailure="Q243 configured entry start`nQ243 configured corrective-cli Submit ExitCode Stderr Unavailable None Transport RpcInternal`n"
+foreach($suffix in @('Complete Confirmed Confirmed','Complete Missing Missing','Complete Unconfirmed Missing',
+    'Complete Ambiguous Ambiguous','Canceled Unknown Unknown','Unavailable Unknown Unknown','Insufficient Unknown Unknown')){
+    if((Read-QualificationWorkloadEvidence configured ($submitFailure+'Q243 configured corrective-submit-proof '+$suffix) '').Status -cne 'valid'){
+        throw 'Closed corrective Submit proof was refused.'
+    }
+}
+foreach($suffix in @('Complete Missing Confirmed','Complete private Missing','Canceled Missing Missing','Unavailable Unknown Confirmed')){
+    if((Read-QualificationWorkloadEvidence configured ($submitFailure+'Q243 configured corrective-submit-proof '+$suffix) '').Status -cne 'invalid'){
+        throw 'Ambiguous or open corrective Submit proof accepted.'
+    }
+}
+if((Read-QualificationWorkloadEvidence configured "Q243 configured entry start`nQ243 configured corrective-submit-proof Complete Missing Missing" '').Status -cne 'invalid'){
+    throw 'Corrective Submit proof missing prior failure binding.'
+}

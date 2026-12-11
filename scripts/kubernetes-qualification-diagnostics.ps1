@@ -467,10 +467,10 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 }
                 $records.Add('Diagnostic workload: configured corrective '+($parts[3..($parts.Count-1)] -join ' '))
             }elseif($parts[2] -ceq 'corrective-cli'){
-                if($Mode -cne 'configured' -or $parts.Count -notin @(5,8) -or $parts[3] -cnotin @('Execute','Submit') -or
+                if($Mode -cne 'configured' -or $parts.Count -notin @(5,8,10) -or $parts[3] -cnotin @('Execute','Submit') -or
                     $parts[4] -cnotin @('ExitCode','StandardError','ProtectedOutput','Output','Termination','OperatingSystem','Canceled','InvalidJson','Unknown')){return $invalid}
                 $hasFailure=$true
-                if($parts.Count -eq 8){
+                if($parts.Count -ge 8){
                     if($parts[3] -cne 'Submit' -or $parts[4] -cne 'ExitCode'){return $invalid}
                     if($parts[5] -cin @('NoBody','Stderr','OtherEnvelope')){
                         if($parts[6] -cne 'Unavailable' -or $parts[7] -cne 'None'){return $invalid}
@@ -478,7 +478,21 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                         $parts[6] -cnotin @('Unavailable','Inspection','Recovery','Documents','Identity','Publication','Deployment') -or
                         $parts[7] -cnotin @('None','Other','Canceled','StorageUnavailable','InputUnavailable','ExecutionNotAdmitted','ExecutionReleased','SubmissionProofUnavailable','ConfigurationIncomplete','DispatchUncertain','ApiConflict','ApiAccessDenied','OwnedStateConflict','ResponseUnconfirmed')){return $invalid}
                 }
+                if($parts.Count -eq 10 -and ($parts[8] -cnotin @('Rejected','Usage','Transport','OtherExit') -or
+                    $parts[9] -cnotin @('NoStderr','Canceled','Configuration','Syntax','GenericOperation','OtherStderr','RpcOK','RpcCancelled','RpcUnknown',
+                        'RpcInvalidArgument','RpcDeadlineExceeded','RpcNotFound','RpcAlreadyExists','RpcPermissionDenied','RpcResourceExhausted',
+                        'RpcFailedPrecondition','RpcAborted','RpcOutOfRange','RpcUnimplemented','RpcInternal','RpcUnavailable','RpcDataLoss','RpcUnauthenticated') -or
+                    (($parts[5] -ceq 'Stderr') -eq ($parts[9] -ceq 'NoStderr')))){return $invalid}
                 $records.Add('Diagnostic workload: configured corrective-cli '+($parts[3..($parts.Count-1)] -join ' '))
+            }elseif($parts[2] -ceq 'corrective-submit-proof'){
+                if($Mode -cne 'configured' -or $parts.Count -ne 6 -or $records.Count -eq 0 -or
+                    $records[$records.Count-1] -cnotmatch '^Diagnostic workload: configured corrective-cli Submit '){return $invalid}
+                if($parts[3] -ceq 'Complete'){
+                    if($parts[4] -cnotin @('Confirmed','Missing','Unconfirmed','Ambiguous') -or $parts[5] -cnotin @('Confirmed','Missing','Ambiguous') -or
+                        ($parts[5] -ceq 'Confirmed' -and $parts[4] -cne 'Confirmed')){return $invalid}
+                }elseif($parts[3] -cnotin @('Insufficient','Canceled','Unavailable') -or $parts[4] -cne 'Unknown' -or $parts[5] -cne 'Unknown'){return $invalid}
+                $hasFailure=$true
+                $records.Add('Diagnostic workload: configured corrective-submit-proof '+($parts[3..5] -join ' '))
             }elseif($parts[2] -ceq 'cli-tail'){
                 if($Mode -cne 'configured' -or $parts.Count -ne 4 -or $parts[3] -cnotin @('Output','Termination')){return $invalid}
                 $hasFailure=$true

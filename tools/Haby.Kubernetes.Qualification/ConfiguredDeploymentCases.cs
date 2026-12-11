@@ -534,7 +534,8 @@ internal static class ConfiguredDeploymentCases
                 await using (var read = await contexts.CreateDbContextAsync(token))
                     environment = (await read.Environments.AsNoTracking().SingleAsync(token)).EnvironmentId;
                 await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime,
-                    (outcome, arguments, diagnoseSubmit) => RunCliCore(environment, outcome, arguments, diagnoseSubmit));
+                    (outcome, arguments, diagnoseSubmit) => RunCliCore(environment, outcome, arguments, diagnoseSubmit),
+                    inspectFailedSubmit: historyOnly);
                 if (historyOnly)
                     await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime,
                         (outcome, arguments, diagnoseSubmit) => RunCliCore(environment, outcome, arguments, diagnoseSubmit),

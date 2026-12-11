@@ -5,15 +5,63 @@ using Grpc.Core;
 using Haby.Application;
 using Haby.Domain;
 using Haby.Kubernetes;
+using Haby.Persistence.PostgreSql;
 using GenerationReadinessMember = Haby.Operator.Contracts.GenerationReadinessMember;
 using static ConfiguredCorrectiveWaitDiagnostics.AwaitSite;
 
 // Data-only producer controls. Never connect to Host, PostgreSQL or Kubernetes.
 internal static class ConfiguredCorrectiveWaitControls
 {
+    private static async Task CheckFailedSubmitProof()
+    {
+        const string input = "fixture-fingerprint";
+        var id = Guid.CreateVersion7();
+        var origin = new RolloutOrigin("Workload/api/main", id, "fixture-operation", id, null, "fixture-receipt", "fixture-hash");
+        var checkpoint = new GenerationStageCheckpointRow
+        {
+            Id = id, DeploymentId = id, Generation = 2, FormatVersion = 1, InputFingerprint = input,
+            EvidenceJson = RolloutJson.Encode(new SubmittedProof(1, "WorkloadsSubmitted", id, 2, input, [origin]))
+        };
+        checkpoint.EvidenceFingerprint = ResourcesReadyCheckpointCodec.Hash(checkpoint.EvidenceJson);
+        using var lifetime = new ConfiguredLifecycle(report: _ => { });
+        var completed = ConfiguredCorrectiveSubmitProof.Evaluate(input, ConfiguredCorrectiveSubmitProof.Evidence.Confirmed, origin, [checkpoint]);
+        var read = await ConfiguredCorrectiveSubmitProof.CaptureAsync(lifetime, _ => Task.FromResult(completed));
+        var absent = ConfiguredCorrectiveSubmitProof.Evaluate(input, ConfiguredCorrectiveSubmitProof.Evidence.Missing, null, []);
+        var independent = ConfiguredCorrectiveSubmitProof.Evaluate(input, ConfiguredCorrectiveSubmitProof.Evidence.Confirmed, origin, []);
+        var ambiguous = ConfiguredCorrectiveSubmitProof.Evaluate(input, ConfiguredCorrectiveSubmitProof.Evidence.Confirmed, origin, [checkpoint, checkpoint]);
+        var foreign = ConfiguredCorrectiveSubmitProof.Evaluate(input, ConfiguredCorrectiveSubmitProof.Evidence.Confirmed,
+            origin with { DispatchAttempt = Guid.CreateVersion7() }, [checkpoint]);
+        var canceled = await ConfiguredCorrectiveSubmitProof.CaptureAsync(lifetime, _ => throw new OperationCanceledException());
+        var failed = await ConfiguredCorrectiveSubmitProof.CaptureAsync(lifetime, _ => throw new IOException("protected-unavailable"));
+        var clock = new MigrationPodSnapshotControls.ManualClock();
+        using var bounded = new ConfiguredLifecycle(clock: clock, report: _ => { });
+        var late = await ConfiguredCorrectiveSubmitProof.CaptureAsync(bounded, _ =>
+        {
+            clock.Advance(TimeSpan.FromSeconds(2), dispatchTimers: false);
+            return Task.FromResult(completed);
+        });
+        clock.Advance(TimeSpan.FromSeconds(145), dispatchTimers: false);
+        var invokedWithoutRoom = false;
+        var insufficient = await ConfiguredCorrectiveSubmitProof.CaptureAsync(bounded, _ =>
+        {
+            invokedWithoutRoom = true;
+            return Task.FromResult(completed);
+        });
+        if (read.Record != "Q243 configured corrective-submit-proof Complete Confirmed Confirmed" ||
+            absent.Record != "Q243 configured corrective-submit-proof Complete Missing Missing" ||
+            independent.Record != "Q243 configured corrective-submit-proof Complete Confirmed Missing" ||
+            ambiguous.Record != "Q243 configured corrective-submit-proof Complete Confirmed Ambiguous" || foreign != ambiguous ||
+            canceled.Record != "Q243 configured corrective-submit-proof Canceled Unknown Unknown" ||
+            failed.Record != "Q243 configured corrective-submit-proof Unavailable Unknown Unknown" ||
+            late != canceled || insufficient.Record != "Q243 configured corrective-submit-proof Insufficient Unknown Unknown" ||
+            invokedWithoutRoom)
+            throw new InvalidOperationException("Failed corrective Submit evidence differs.");
+    }
+
     internal static void Run()
     {
         CheckRolloutProof();
+        CheckFailedSubmitProof().GetAwaiter().GetResult();
         var original = Console.Out;
         void Scenario(string name, Action action, int expected, bool failed)
         {
@@ -140,6 +188,29 @@ internal static class ConfiguredCorrectiveWaitControls
                 ImmutableSortedDictionary<string, string>.Empty, [], ImmutableSortedDictionary<string, Haby.Kubernetes.Contracts.ContainerPort>.Empty, new(null, null, null)),
             ConfirmationSource.Response);
         var target = prior with { KubernetesGeneration = 2, Projection = prior.Projection with { Replicas = 2, Image = image, MinReadySeconds = 1, ProgressDeadlineSeconds = 599 } };
+        var accepted = Guid.CreateVersion7();
+        var marker = Guid.CreateVersion7();
+        var managed = Guid.CreateVersion7();
+        var binding = new KubernetesBinding(EnvironmentRecordId.New().ToString(), ProviderInstanceId.New().ToString(), 1, "haby.kubernetes/v1");
+        var intent = new DeploymentIntent(4, binding, "api", "main", "fixture", 1, prior.Namespace, prior.Name,
+            accepted, managed, 2, marker, target.Projection, prior.Uid, prior.Projection);
+        var receipt = target with { Binding = binding, Owner = accepted, TargetGeneration = 2, Operation = marker, ManagedWorkload = managed };
+        var row = new DurableActionIntentRow { DeploymentId = accepted, Generation = 2, Marker = marker,
+            ManagedIdentity = managed, Component = "api", LocalId = "main", Payload = DeploymentIntents.Encode(intent) };
+        if (!ConfiguredCorrectiveSubmitProof.MatchesReceipt(row, intent, receipt, prior.Uid, false))
+            throw new InvalidOperationException("Exact corrective receipt refused.");
+        foreach (var (foreignIntent, foreignReceipt) in new[]
+        {
+            (intent with { Owner = managed }, receipt with { Owner = managed }),
+            (intent with { TargetGeneration = 3 }, receipt with { TargetGeneration = 3 }),
+            (intent with { Operation = accepted }, receipt with { Operation = accepted }),
+            (intent with { ManagedWorkload = marker }, receipt with { ManagedWorkload = marker })
+        })
+        {
+            row.Payload = DeploymentIntents.Encode(foreignIntent);
+            if (ConfiguredCorrectiveSubmitProof.MatchesReceipt(row, foreignIntent, foreignReceipt, prior.Uid, false))
+                throw new InvalidOperationException("Foreign corrective receipt accepted.");
+        }
         using var plan = JsonDocument.Parse("""
             {"componentId":"api","workloadId":"main","confirmedObjectIdentity":"same-uid",
              "previousImage":"registry.invalid/haby/absent:never","targetImage":"registry.example/app:corrected",
