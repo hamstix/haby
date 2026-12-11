@@ -170,6 +170,40 @@ internal static class ConfiguredReportingControls
             if (response.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
                 throw new InvalidOperationException("Corrective CLI success result differs.");
         }
+        foreach (var output in new[] { "", """
+            {"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"stage":"Deployment","reason":"api-conflict","subject":"protected-subject","requiresInspection":true}}
+            """, """
+            {"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"stage":"Deployment","reason":"api-conflict","subject":"commit-secret-sentinel","requiresInspection":true}}
+            """, """
+            {"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"stage":"Deployment","reason":"api-conflict","subject":"never-connect","requiresInspection":false}}
+            """ })
+        {
+            try
+            {
+                ConfiguredNativeCli.RunCorrective(ConfiguredNativeCli.CorrectiveInvocation.LegacySubmit, () =>
+                {
+                    ConfiguredNativeCli.RequireProcessResult(1, 0, output, "", submit: true);
+                    throw new InvalidOperationException("Unexpected valid process result.");
+                }).GetAwaiter().GetResult();
+            }
+            catch (InvalidOperationException failure) when (failure.Message == "Configured CLI result invalid; output withheld.") { }
+        }
+        foreach (var (exit, output, error, expected) in new[]
+        {
+            (1, "wrong-shape", "", "OtherEnvelope Unavailable None"),
+            (3, "", "protected-error", "Stderr Unavailable None"),
+            (3, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped"}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped"}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":[]}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"stage":"Deployment"}}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"requiresInspection":"true"}}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"requiresInspection":true,"stage":7}}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"requiresInspection":true,"reason":null}}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"requiresInspection":false,"stage":"protected-stage","reason":"protected-reason"}}""", "", "SubmitStopped Unavailable Other"),
+            (3, """{"formatVersion":1,"command":"deployment generation submit","outcome":"unavailable","data":{"requiresInspection":true,"reason":"storage-unavailable"}}""", "", "SubmitUnavailable Unavailable StorageUnavailable")
+        })
+            if (StagedAcquisitionCases.ClassifyCorrectiveSubmitExit(exit, output, error) != expected)
+                throw new InvalidOperationException("Corrective Submit exit classification differs.");
         Console.WriteLine("Q243 configured cli-tail Output");
         Console.WriteLine("Q243 configured cli-tail Termination");
         // Full bounded supplemental rejection/read-only diagnosis, rather than

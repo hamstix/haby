@@ -235,13 +235,16 @@ internal static class ConfiguredDeploymentCases
                     await Task.Delay(100, wait.Token);
                 }
             }
-            async Task<JsonDocument> RunCli(string environment, string outcome, string[] arguments)
+            Task<JsonDocument> RunCli(string environment, string outcome, string[] arguments) =>
+                RunCliCore(environment, outcome, arguments, false);
+
+            async Task<JsonDocument> RunCliCore(string environment, string outcome, string[] arguments, bool diagnoseSubmit)
             {
                 var listener = activeHost!.Urls.Single();
                 var binary = Environment.GetEnvironmentVariable("HABY_AOT_CLI_PATH");
                 if (string.IsNullOrWhiteSpace(binary) || !File.Exists(binary)) throw new InvalidOperationException("Published qualification CLI is required.");
                 return await ConfiguredNativeCli.RunJson(lifetime, directory, binary, LocalOperatorEndpoint(listener).AbsoluteUri,
-                    arguments, outcome, OperatorTestCredentials.Credential(listener), environment);
+                    arguments, outcome, OperatorTestCredentials.Credential(listener), environment, diagnoseSubmit);
             }
             Task RunUpdate() => WithHost(() => ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
                 identity, deployment, configurationPreparation, requests, token, lifetime, RunCli, focusedUpdate));
@@ -531,10 +534,11 @@ internal static class ConfiguredDeploymentCases
                 await using (var read = await contexts.CreateDbContextAsync(token))
                     environment = (await read.Environments.AsNoTracking().SingleAsync(token)).EnvironmentId;
                 await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime,
-                    (outcome, arguments) => RunCli(environment, outcome, arguments));
+                    (outcome, arguments, diagnoseSubmit) => RunCliCore(environment, outcome, arguments, diagnoseSubmit));
                 if (historyOnly)
                     await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime,
-                        (outcome, arguments) => RunCli(environment, outcome, arguments), new Haby.Configuration.Contracts.ConfigurationDelivery.ConfigurationDeliveryClient(channel));
+                        (outcome, arguments, diagnoseSubmit) => RunCliCore(environment, outcome, arguments, diagnoseSubmit),
+                        new Haby.Configuration.Contracts.ConfigurationDelivery.ConfigurationDeliveryClient(channel));
             });
             lifetime.Mark(ConfiguredLifecycle.Handoff.Corrective);
             if (historyOnly)

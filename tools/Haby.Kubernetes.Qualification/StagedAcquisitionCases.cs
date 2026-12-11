@@ -61,7 +61,7 @@ internal static class StagedAcquisitionCases
 
     internal static (string Category, string Stage) ClassifySubmitRefusal(System.Text.StringBuilder output)
     {
-        var (outcome, stage, _) = ReadCliOutcome(output, "deployment generation submit");
+        var (outcome, stage, _, _) = ReadCliOutcome(output, "deployment generation submit");
         var category = outcome switch
         {
             "cancelled" => "SubmitCanceled",
@@ -71,6 +71,25 @@ internal static class StagedAcquisitionCases
             _ => "CliRefused"
         };
         return (category, category == "CliRefused" ? "Unavailable" : stage);
+    }
+
+    internal static string ClassifyCorrectiveSubmitExit(int exit, string output, string error)
+    {
+        if (error.Length != 0) return "Stderr Unavailable None";
+        if (output.Length == 0) return "NoBody Unavailable None";
+        if (output.Length > 1024 * 1024) return "OtherEnvelope Unavailable None";
+        var (outcome, stage, _, reason) = ReadCliOutcome(new(output), "deployment generation submit", requireSubmissionData: true);
+        var category = (exit, outcome) switch
+        {
+            (1, "stopped") => "SubmitStopped",
+            (1, "notFound") => "SubmitNotFound",
+            (1, "unsupportedShape") => "SubmitUnsupported",
+            (2, "invalidRequest") => "SubmitInvalidRequest",
+            (3, "cancelled") => "SubmitCanceled",
+            (3, "unavailable") => "SubmitUnavailable",
+            _ => "OtherEnvelope"
+        };
+        return category == "OtherEnvelope" ? "OtherEnvelope Unavailable None" : $"{category} {stage} {reason}";
     }
 
     internal static string ClassifyWaitRefusal(System.Text.StringBuilder output, bool stderrPresent)
@@ -97,30 +116,56 @@ internal static class StagedAcquisitionCases
         !data.TryGetProperty("savedReadyId"u8, out _) && !data.TryGetProperty("appliedGeneration"u8, out _) &&
         !data.TryGetProperty("retirementId"u8, out _);
 
-    private static (string? Outcome, string Stage, bool BareDeadline) ReadCliOutcome(System.Text.StringBuilder output,
-        string command, bool requireUnapplied = false, bool inspectWait = false)
+    private static (string? Outcome, string Stage, bool BareDeadline, string Reason) ReadCliOutcome(System.Text.StringBuilder output,
+        string command, bool requireUnapplied = false, bool inspectWait = false, bool requireSubmissionData = false)
     {
-        if (output.Length is 0 or > 1024 * 1024) return (null, "Unavailable", false);
+        if (output.Length is 0 or > 1024 * 1024) return (null, "Unavailable", false, "None");
         try
         {
             using var document = JsonDocument.Parse(output.ToString());
             var root = document.RootElement;
             if (root.GetProperty("formatVersion"u8).GetInt32() != 1 ||
                 root.GetProperty("command"u8).GetString() != command)
-                return (null, "Unavailable", false);
+                return (null, "Unavailable", false, "None");
             if (requireUnapplied && root.GetProperty("data"u8).GetProperty("currentApplied"u8).GetBoolean())
-                return (null, "Unavailable", false);
+                return (null, "Unavailable", false, "None");
+            if (requireSubmissionData &&
+                (!root.TryGetProperty("data"u8, out var submission) || submission.ValueKind != JsonValueKind.Object ||
+                 !submission.TryGetProperty("requiresInspection"u8, out var inspection) ||
+                 inspection.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
+                 (submission.TryGetProperty("stage"u8, out var submissionStage) && submissionStage.ValueKind != JsonValueKind.String) ||
+                 (submission.TryGetProperty("reason"u8, out var submissionReason) && submissionReason.ValueKind != JsonValueKind.String)))
+                return (null, "Unavailable", false, "None");
             var stage = !requireUnapplied && root.TryGetProperty("data"u8, out var data) && data.ValueKind == JsonValueKind.Object &&
                 data.TryGetProperty("stage"u8, out var typed) && typed.ValueKind == JsonValueKind.String ? typed.GetString() : null;
             var outcome = root.GetProperty("outcome"u8).GetString();
+            var reason = command == "deployment generation submit" && root.TryGetProperty("data"u8, out var submitData) &&
+                submitData.ValueKind == JsonValueKind.Object && submitData.TryGetProperty("reason"u8, out var typedReason) &&
+                typedReason.ValueKind == JsonValueKind.String ? typedReason.GetString() : null;
             var bareDeadline = inspectWait && outcome == "deadline" && IsBareWaitDeadline(root.GetProperty("data"u8));
             return (outcome,
                 stage is "Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment" ? stage : "Unavailable",
-                bareDeadline);
+                bareDeadline, reason switch
+                {
+                    "cancelled" => "Canceled",
+                    "storage-unavailable" => "StorageUnavailable",
+                    "input-unavailable" => "InputUnavailable",
+                    "execution-not-admitted" => "ExecutionNotAdmitted",
+                    "execution-already-released" => "ExecutionReleased",
+                    "submission-proof-unavailable" => "SubmissionProofUnavailable",
+                    "configuration-incomplete" => "ConfigurationIncomplete",
+                    "dispatch-uncertain" => "DispatchUncertain",
+                    "api-conflict" => "ApiConflict",
+                    "api-access-denied" => "ApiAccessDenied",
+                    "owned-state-conflict" => "OwnedStateConflict",
+                    "response-unconfirmed" => "ResponseUnconfirmed",
+                    null => "None",
+                    _ => "Other"
+                });
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
         {
-            return (null, "Unavailable", false);
+            return (null, "Unavailable", false, "None");
         }
     }
 

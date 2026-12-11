@@ -76,8 +76,9 @@ internal static class ConfiguredCorrectiveCases
     internal static async Task<DeploymentReceipt> Run(ServiceProvider services, ManifestOperator.ManifestOperatorClient client,
         string environment, JsonNode template, string image, PostgreSqlFixture fixture,
         ConfiguredCorrectiveAdapterObservation correctiveObservation, Kubernetes admin, ConfiguredLifecycle lifetime,
-        Func<string, string[], Task<JsonDocument>> cli, ConfigurationDelivery.ConfigurationDeliveryClient? runtime = null)
+        Func<string, string[], bool, Task<JsonDocument>> runCli, ConfigurationDelivery.ConfigurationDeliveryClient? runtime = null)
     {
+        Task<JsonDocument> cli(string outcome, string[] arguments) => runCli(outcome, arguments, false);
         var token = lifetime.Functional.Token;
         var documentOnly = runtime is not null;
         using var diagnostics = new ConfiguredCorrectiveDiagnostics();
@@ -274,8 +275,9 @@ internal static class ConfiguredCorrectiveCases
                     progress.GetProperty("resourcesReady"u8).GetProperty("checkpointId"u8).GetString() !=
                         ResourcesReadyCheckpointCodec.Decode(resourceProof).Id.ToString("D"))
                 { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectiveSubmit); throw new InvalidOperationException("Configured corrective admission scope differs."); }
-                using var submission = await ConfiguredNativeCli.RunCorrective(ConfiguredNativeCli.CorrectiveInvocation.Submit,
-                    () => cli("submitted", ["deployment", "generation", "submit", original.DeploymentId, generationArgument]));
+                using var submission = await ConfiguredNativeCli.RunCorrective(
+                    documentOnly ? ConfiguredNativeCli.CorrectiveInvocation.Submit : ConfiguredNativeCli.CorrectiveInvocation.LegacySubmit,
+                    () => runCli("submitted", ["deployment", "generation", "submit", original.DeploymentId, generationArgument], !documentOnly));
                 var submitted = submission.RootElement.GetProperty("data"u8).GetProperty("progress"u8);
                 var submittedId = submitted.GetProperty("submittedId"u8).GetString();
                 if (submitted.GetProperty("deploymentId"u8).GetString() != original.DeploymentId ||

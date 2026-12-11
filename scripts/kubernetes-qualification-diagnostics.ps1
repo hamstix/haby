@@ -467,10 +467,18 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 }
                 $records.Add('Diagnostic workload: configured corrective '+($parts[3..($parts.Count-1)] -join ' '))
             }elseif($parts[2] -ceq 'corrective-cli'){
-                if($Mode -cne 'configured' -or $parts.Count -ne 5 -or $parts[3] -cnotin @('Execute','Submit') -or
+                if($Mode -cne 'configured' -or $parts.Count -notin @(5,8) -or $parts[3] -cnotin @('Execute','Submit') -or
                     $parts[4] -cnotin @('ExitCode','StandardError','ProtectedOutput','Output','Termination','OperatingSystem','Canceled','InvalidJson','Unknown')){return $invalid}
                 $hasFailure=$true
-                $records.Add('Diagnostic workload: configured corrective-cli '+($parts[3..4] -join ' '))
+                if($parts.Count -eq 8){
+                    if($parts[3] -cne 'Submit' -or $parts[4] -cne 'ExitCode'){return $invalid}
+                    if($parts[5] -cin @('NoBody','Stderr','OtherEnvelope')){
+                        if($parts[6] -cne 'Unavailable' -or $parts[7] -cne 'None'){return $invalid}
+                    }elseif($parts[5] -cnotin @('SubmitStopped','SubmitNotFound','SubmitUnsupported','SubmitInvalidRequest','SubmitCanceled','SubmitUnavailable') -or
+                        $parts[6] -cnotin @('Unavailable','Inspection','Recovery','Documents','Identity','Publication','Deployment') -or
+                        $parts[7] -cnotin @('None','Other','Canceled','StorageUnavailable','InputUnavailable','ExecutionNotAdmitted','ExecutionReleased','SubmissionProofUnavailable','ConfigurationIncomplete','DispatchUncertain','ApiConflict','ApiAccessDenied','OwnedStateConflict','ResponseUnconfirmed')){return $invalid}
+                }
+                $records.Add('Diagnostic workload: configured corrective-cli '+($parts[3..($parts.Count-1)] -join ' '))
             }elseif($parts[2] -ceq 'cli-tail'){
                 if($Mode -cne 'configured' -or $parts.Count -ne 4 -or $parts[3] -cnotin @('Output','Termination')){return $invalid}
                 $hasFailure=$true
