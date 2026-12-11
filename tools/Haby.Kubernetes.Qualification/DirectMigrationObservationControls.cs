@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Grpc.Core;
 using Haby.Operator.Contracts;
 using Haby.Persistence.PostgreSql;
@@ -47,11 +48,30 @@ internal static class DirectMigrationObservationControls
         CheckSuccessorFailureEvidence();
         CheckSuccessorSubmissionSample();
         CheckPreviousSourceLifecycle();
+        CheckPreviousSourceStartupProfile();
         CheckPureStagedLifecycle();
         CheckPublicationTiming();
         CheckSubmissionPrefixTiming();
         CheckSubmissionTerminalTiming();
         await CheckCaptureBudgetTimingAsync();
+    }
+
+    private static void CheckPreviousSourceStartupProfile()
+    {
+        var baseline = JsonNode.Parse("""
+            {"manifest":{"spec":{"components":{"worker":{"documents":{"settings":{"template":{"Existing":true}},"other":{"template":{}}}}}}}}
+            """u8)!;
+        var expected = baseline.DeepClone();
+        expected["manifest"]!["spec"]!["components"]!["worker"]!["documents"]!["settings"]!["template"]!
+            ["HabyExampleStartupProfile"] = "previous-source-settings";
+        foreach (var adoption in new AdoptionSource?[] { null, AdoptionSource.HabyDelivery, AdoptionSource.PreviousSource })
+        {
+            var envelope = baseline.DeepClone();
+            PostgreSqlPairImportTests.ConfigurePreviousSourceStartupProfile(envelope, adoption);
+            Require(JsonNode.DeepEquals(envelope, adoption == AdoptionSource.PreviousSource ? expected : baseline),
+                "startup profile is authored only for PreviousSource, preserving other declarations");
+        }
+        Console.WriteLine("PASS configured PreviousSource settings marker, with Direct and Staged defaults unchanged");
     }
 
     private static readonly SubmissionTimingFailure CancelledPublication =

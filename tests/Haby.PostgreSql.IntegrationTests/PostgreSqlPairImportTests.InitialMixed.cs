@@ -173,6 +173,7 @@ public sealed partial class PostgreSqlPairImportTests
                         }
                         await ConfigureDeferredWorkloadAsync(client, envelope, catalog, environment.Environment.RecordId, deliveryPort, cluster);
                     }
+                    ConfigurePreviousSourceStartupProfile(envelope, cluster?.Adoption);
                     var authored = new EnvelopeRequest { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) };
                     if (cluster?.Adoption == AdoptionSource.PreviousSource)
                     {
@@ -1009,6 +1010,13 @@ public sealed partial class PostgreSqlPairImportTests
         }
         Assert.True(complete);
         return generation;
+    }
+
+    internal static void ConfigurePreviousSourceStartupProfile(JsonNode envelope, AdoptionSource? adoption)
+    {
+        if (adoption == AdoptionSource.PreviousSource)
+            envelope["manifest"]!["spec"]!["components"]!["worker"]!["documents"]!["settings"]!["template"]!
+                ["HabyExampleStartupProfile"] = "previous-source-settings";
     }
 
     private static JsonElement StagedCliData(JsonDocument response, string command, string outcome)

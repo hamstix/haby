@@ -42,6 +42,17 @@ public sealed class ConsumerHealthEndpointTests
         {
             startup.SetResult(); await using var endpoint = await pending;
             Assert.Equal(port, endpoint.Port);
+
+            var settings = "{}"u8.ToArray();
+            var optedIn = """{"HabyExampleStartupProfile":"previous-source-settings"}"""u8.ToArray();
+            Assert.True(ConsumerStartupProfile.Accepts(2, true, settings));
+            Assert.True(ConsumerStartupProfile.Accepts(1, false, optedIn));
+            Assert.False(ConsumerStartupProfile.Accepts(1, false, settings));
+            Assert.False(ConsumerStartupProfile.Accepts(2, false, optedIn));
+            Assert.False(ConsumerStartupProfile.Accepts(3, true, optedIn));
+            Assert.False(ConsumerStartupProfile.Accepts(1, false, """{"HabyExampleStartupProfile":"other"}"""u8.ToArray()));
+            Assert.False(ConsumerStartupProfile.Accepts(1, false,
+                """{"HabyExampleStartupProfile":"previous-source-settings","HabyExampleStartupProfile":"previous-source-settings"}"""u8.ToArray()));
         }
     }
 
