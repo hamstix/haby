@@ -532,6 +532,9 @@ internal static class ConfiguredDeploymentCases
                     environment = (await read.Environments.AsNoTracking().SingleAsync(token)).EnvironmentId;
                 await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime,
                     (outcome, arguments) => RunCli(environment, outcome, arguments));
+                if (historyOnly)
+                    await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime,
+                        (outcome, arguments) => RunCli(environment, outcome, arguments), new Haby.Configuration.Contracts.ConfigurationDelivery.ConfigurationDeliveryClient(channel));
             });
             lifetime.Mark(ConfiguredLifecycle.Handoff.Corrective);
             if (historyOnly)

@@ -323,6 +323,12 @@ public sealed partial class ManifestOperatorService
                     item.PreviousRolloutSeconds = rollout.Previous;
                     item.TargetRolloutSeconds = rollout.Target;
                 }
+                if (member.Image.Document is { } delta)
+                    item.DocumentDelta = new CorrectiveDocumentDeltaReview
+                    {
+                        DocumentId = delta.Document, PropertyFingerprint = delta.PropertyFingerprint,
+                        PreviousFingerprint = delta.PreviousFingerprint, TargetFingerprint = delta.TargetFingerprint
+                    };
                 if (member.ManagedIdentity is { } managed) item.ManagedIdentity = managed.ToString();
                 if (member.OriginGeneration is { } origin) item.OriginGeneration = origin;
                 if (member.Operation is { } operation) item.OperationId = operation;

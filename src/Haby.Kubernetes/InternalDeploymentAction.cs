@@ -28,8 +28,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt) =>
         DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt));
     public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-        string targetVersion, string intent, string receipt) =>
-        DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt, correctiveSettings: true));
+        string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null) =>
+        DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt, correctiveSettings: true, document: document));
     public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt)
     {
         var captured = DeploymentImageUpdate.Capture(previous, previous.Inputs, previous.ApplicationVersion, intent, receipt);
@@ -38,12 +38,17 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion,
         DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject)
     {
-        if (!WorkloadUpdateInputs.Same(previous, target, correctiveSettings: true)) throw new InvalidDataException("Unsupported corrective delta refused.");
+        CorrectiveDocumentDelta? document = null;
+        if (!WorkloadUpdateInputs.Same(previous, target, correctiveSettings: true))
+            document = WorkloadUpdateInputs.CaptureDocumentDelta(previous, target) ??
+                throw new InvalidDataException("Unsupported corrective delta refused.");
         var old = Resolve(previous, previousVersion, subject);
         var next = Resolve(target, targetVersion, subject);
+        if (document is not null && old.ImageReference != next.ImageReference)
+            throw new InvalidDataException("Unsupported corrective delta refused.");
         DeploymentIntents.ValidatePreparation(next);
         return new(old.ImageReference, next.ImageReference, DeploymentImageUpdate.CaptureReplicas(old, next),
-            DeploymentImageUpdate.CaptureMinReadySeconds(old, next), DeploymentImageUpdate.CaptureRolloutSeconds(old, next));
+            DeploymentImageUpdate.CaptureMinReadySeconds(old, next), DeploymentImageUpdate.CaptureRolloutSeconds(old, next), document);
     }
     internal const string Create = "haby.kubernetes.deployment-create/v1";
     internal const string Update = "haby.kubernetes.deployment-update/v1";
@@ -166,7 +171,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         if (remaining < 1) throw new InvalidDataException("Update origin history exceeds bound.");
         var authority = context.Update ?? throw new InvalidDataException("Verified update preparation required.");
         var captured = DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(authority.Original, context.Inputs,
-            context.ApplicationVersion, authority.Intent, authority.Receipt, remaining, correctiveSettings: authority.Correction is not null));
+            context.ApplicationVersion, authority.Intent, authority.Receipt, remaining, correctiveSettings: authority.Correction is not null,
+            document: authority.Correction?.Document));
         var previous = DeploymentIntents.DecodeReceipt(authority.Receipt);
         var generationMatches = authority.Correction is null
             ? authority.Original.Key.Generation.Value + 1 == context.Key.Generation.Value

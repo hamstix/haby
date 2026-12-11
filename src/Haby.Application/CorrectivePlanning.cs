@@ -15,8 +15,8 @@ internal interface IInternalWorkloadCorrectionPlanner
         DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject);
 
     DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-        string targetVersion, string intent, string receipt) =>
-        this is IInternalWorkloadUpdatePlanner update
+        string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null) =>
+        document is null && this is IInternalWorkloadUpdatePlanner update
             ? update.CaptureUpdate(previous, target, targetVersion, intent, receipt)
             : throw new InvalidDataException("Corrective update adapter unavailable.");
 }
@@ -38,10 +38,27 @@ internal sealed record CorrectiveRolloutSecondsDelta(int Previous, int Target)
         previous is >= 1 and <= 86400 && target is >= 1 and <= 86400 && previous != target;
 }
 
+internal sealed record CorrectiveDocumentDelta(string Component, string Workload, string Document, string PropertyFingerprint,
+    string PreviousFingerprint, string TargetFingerprint)
+{
+    internal static bool IsValid(CorrectiveDocumentDelta value) =>
+        LocalId(value.Component) && LocalId(value.Workload) && LocalId(value.Document) && Hash(value.PropertyFingerprint) &&
+        Hash(value.PreviousFingerprint) && Hash(value.TargetFingerprint) && value.PreviousFingerprint != value.TargetFingerprint;
+
+    private static bool LocalId(string value)
+    {
+        try { _ = ManifestLocalId.Create(value); return true; }
+        catch (ArgumentException) { return false; }
+    }
+
+    private static bool Hash(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigit);
+}
+
 internal sealed record CorrectiveImageDelta(string PreviousImage, string TargetImage,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveReplicaDelta? Replicas = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveMinReadySecondsDelta? MinReadySeconds = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveRolloutSecondsDelta? RolloutSeconds = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveRolloutSecondsDelta? RolloutSeconds = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveDocumentDelta? Document = null);
 internal sealed record CorrectiveMember(string Component, string Workload, string State, Guid? ManagedIdentity,
     long? OriginGeneration, string? Operation, Guid? Attempt, string? IntentHash, string? ReceiptHash, CorrectiveConfirmedObject? Confirmation,
     CorrectiveImageDelta Image, string[] Documents);
@@ -69,12 +86,19 @@ internal sealed class CorrectiveInventory
             value.Publications.Any(x => x.Permission == Guid.Empty || x.Binding == Guid.Empty || x.Revision == Guid.Empty || x.Token == Guid.Empty ||
                 x.Status is not ("Published" or "Revoked") || !Hash(x.OriginHash) || !Hash(x.ReceiptHash)) ||
             value.Members.Select(x => (x.Component, x.Workload)).Distinct().Count() != value.Members.Length ||
+            value.Members.Count(x => x.Image.Document is not null) > 1 ||
+            value.Members.Any(x => x.Image.Document is not null) && value.Members.Any(x =>
+                x.Image.PreviousImage != x.Image.TargetImage || x.Image.Replicas is not null ||
+                x.Image.MinReadySeconds is not null || x.Image.RolloutSeconds is not null) ||
             value.Members.Any(x => x.State is not ("ConfirmedOwned" or "NeverConfirmedInitialCreate") || x.Documents is not { Length: <= 256 } ||
                 x.Image.PreviousImage is not { Length: > 0 and <= 2048 } || x.Image.TargetImage is not { Length: > 0 and <= 2048 } ||
                 x.Image.Replicas is { } replicas && !CorrectiveReplicaDelta.IsValid(replicas.Previous, replicas.Target) ||
                 x.Image.MinReadySeconds is { } minReady && !CorrectiveMinReadySecondsDelta.IsValid(minReady.Previous, minReady.Target) ||
                 x.Image.RolloutSeconds is { } rollout && (!CorrectiveRolloutSecondsDelta.IsValid(rollout.Previous, rollout.Target) ||
                     x.Image.MinReadySeconds is { } ready && (rollout.Previous <= ready.Previous || rollout.Target <= ready.Target)) ||
+                x.Image.Document is { } document && (!CorrectiveDocumentDelta.IsValid(document) || x.State != "ConfirmedOwned" ||
+                    document.Component != x.Component || document.Workload != x.Workload ||
+                    !x.Documents.Contains(document.Document, StringComparer.Ordinal)) ||
                 x.State == "ConfirmedOwned" && (x.ManagedIdentity is null || x.ManagedIdentity == Guid.Empty || x.OriginGeneration is not > 0 || x.Operation is null ||
                     x.Attempt is null || x.Attempt == Guid.Empty || !Hash(x.IntentHash) || !Hash(x.ReceiptHash) || x.Confirmation is null || x.Confirmation.Identity is not { Length: > 0 and <= 256 } || x.Confirmation.Image is not { Length: > 0 and <= 2048 }) ||
                 x.State == "NeverConfirmedInitialCreate" && (x.Attempt is not null || x.ReceiptHash is not null || x.Confirmation is not null)))

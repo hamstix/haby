@@ -153,6 +153,25 @@ internal static class ConfiguredCorrectiveWaitControls
         if (ConfiguredCorrectiveCases.MatchesRolloutPlan(changedPlan.RootElement, prior, image))
             throw new InvalidOperationException("Configured corrective stale replica Plan accepted.");
 
+        var sameImage = prior with { Projection = prior.Projection with { Image = image } };
+        const string previousTemplate = "exact-before";
+        const string targetTemplate = "exact-target";
+        var property = Haby.Application.ResourcesReadyCheckpointCodec.Hash("CorrectiveLiteral");
+        using var document = JsonDocument.Parse($$"""
+            {
+              "componentId":"api","workloadId":"main","confirmedObjectIdentity":"same-uid",
+              "previousImage":"{{image}}","targetImage":"{{image}}",
+              "documentDelta":{"documentId":"settings","propertyFingerprint":"{{property}}",
+                "previousFingerprint":"{{previousTemplate}}","targetFingerprint":"{{targetTemplate}}"}
+            }
+            """);
+        if (!ConfiguredCorrectiveCases.MatchesDocumentPlan(document.RootElement, sameImage, image, previousTemplate, targetTemplate) ||
+            ConfiguredCorrectiveCases.MatchesDocumentPlan(document.RootElement, sameImage, "foreign-image", previousTemplate, targetTemplate) ||
+            ConfiguredCorrectiveCases.MatchesDocumentPlan(document.RootElement, sameImage with { Uid = "foreign" }, image, previousTemplate, targetTemplate) ||
+            ConfiguredCorrectiveCases.MatchesDocumentPlan(document.RootElement, sameImage, image, previousTemplate, "foreign-template") ||
+            ConfiguredCorrectiveCases.MatchesDocumentPlan(plan.RootElement, sameImage, image, previousTemplate, targetTemplate))
+            throw new InvalidOperationException("Configured corrective document Plan proof differs.");
+
         var live = new V1Deployment
         {
             Metadata = new() { Uid = prior.Uid, Generation = 1 },

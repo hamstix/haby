@@ -423,7 +423,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
         'runtime-mount-drift','runtime-mount-collision','runtime-token-injection','ports-shape','port-shape','port-identity',
         'port-drift','probe-drift','removed-resource-present','removed-port-present','removed-probe-present',
         'removed-node-selector-present','removed-pull-secret-present','operation-marker','unknown')
-    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k04Rejection=-1;$k28Snapshot=$false;$handoffs=$false
+    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k04Rejection=-1;$k28Snapshot=$false;$handoffs=$false;$correctiveDocument=$false
     foreach($line in (($Output+"`n"+$ErrorOutput) -split "`r?`n")){
         if($line -cin $passes){$records.Add($line)}
         elseif($line.StartsWith('Q243 ',[StringComparison]::Ordinal)){
@@ -432,7 +432,11 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
             if($parts.Count -lt 4 -or $parts[1] -cne $Mode){return $invalid}
             if($parts[2] -ceq 'corrective'){
                 if($Mode -cne 'configured'){return $invalid}
-                if($parts[3] -ceq 'Submitted'){
+                if($parts[3] -ceq 'document'){
+                    if($parts.Count -ne 5 -or $parts[4] -cne 'verified' -or $correctiveDocument -or $FocusedConfiguredUpdate -or
+                        'PASS configured-R08-real-Resources-first-install-correction-exact-UID-no-replay-retirement-Applied' -cnotin $records){return $invalid}
+                    $correctiveDocument=$true
+                }elseif($parts[3] -ceq 'Submitted'){
                     if($parts.Count -ne 4){return $invalid}
                 }elseif($parts[3] -ceq 'Wait'){
                     if($parts.Count -ne 12 -or @($parts[4..6] | Where-Object {$_ -cnotin @('true','false','unknown')}).Count -or

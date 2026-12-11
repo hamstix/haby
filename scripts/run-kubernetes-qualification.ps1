@@ -552,6 +552,9 @@ try {
     }else{
         foreach($line in (($result.Output+"`n"+$result.Error) -split "`r?`n")){if($line){$record.Add($line)}}
     }
+    if($ConfiguredHistory -and @($workloadEvidence.Records | Where-Object {$_ -ceq 'Diagnostic workload: configured corrective document verified'}).Count -ne 1){
+        $reason='configured-history-document-evidence';throw 'Configured History document correction proof is incomplete.'
+    }
     if($ConfiguredUpdateDiagnostic){
         $reason='focused-update-evidence'
         $updates=@($workloadEvidence.Records | Where-Object {$_ -cmatch '^PASS configured-U[0-9]{2}-'})

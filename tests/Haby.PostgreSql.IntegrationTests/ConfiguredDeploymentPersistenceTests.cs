@@ -54,8 +54,8 @@ public sealed partial class DurableDeploymentPlanningTests
         public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string version, string intent, string receipt) =>
             adapter.CaptureUpdate(previous, target, version, intent, receipt);
         public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-            string targetVersion, string intent, string receipt) =>
-            adapter.CaptureCorrectiveUpdate(previous, target, targetVersion, intent, receipt);
+            string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null) =>
+            adapter.CaptureCorrectiveUpdate(previous, target, targetVersion, intent, receipt, document);
         public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) => adapter.CaptureConfirmedObject(previous, intent, receipt);
         public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string version, ProviderInput.Workload subject) =>
             adapter.CaptureCorrection(previous, previousVersion, target, version, subject);

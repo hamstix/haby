@@ -149,11 +149,12 @@ internal sealed partial class InternalDurableActions
         if (original.ActionContract == handler.Contract.Action) prior = await UpdateContextAsync(db, baseline, prior, handler, token, remaining - 1);
         var confirmed = correction.CaptureConfirmedObject(prior, original.Payload, output.Payload);
         if (confirmed != member.Confirmation) throw new InvalidDataException("Corrective confirmed object changed.");
-        var delta = correction.CaptureCorrectiveUpdate(prior, context.Inputs, context.ApplicationVersion, original.Payload, output.Payload);
+        var documentDelta = document.Members.SingleOrDefault(x => x.Image.Document is not null)?.Image.Document;
+        var delta = correction.CaptureCorrectiveUpdate(prior, context.Inputs, context.ApplicationVersion, original.Payload, output.Payload, documentDelta);
         return context with
         {
             Update = new(prior, delta, original.Payload, output.Payload,
-            new(document.ExpectedDesired, inventory.Fingerprint, confirmed.Identity))
+            new(document.ExpectedDesired, inventory.Fingerprint, confirmed.Identity, documentDelta))
         };
     }
 }

@@ -13,7 +13,8 @@ internal sealed record InternalUpdatePreparation(InternalActionContext Original,
     InternalCorrectiveUpdateOrigin? Correction = null);
 // Catalog-derived origin for a confirmed member of an explicitly superseded incomplete
 // generation. This is never accepted from an RPC or substituted for the original receipt.
-internal sealed record InternalCorrectiveUpdateOrigin(long ExpectedDesired, string InventoryFingerprint, string ConfirmedIdentity);
+internal sealed record InternalCorrectiveUpdateOrigin(long ExpectedDesired, string InventoryFingerprint, string ConfirmedIdentity,
+    CorrectiveDocumentDelta? Document = null);
 internal enum InternalActionOutcome { Confirmed, Uncertain, Refused, Unavailable, NotConfirmed }
 internal sealed record InternalActionResult(InternalActionOutcome Outcome, string Code, string? Receipt = null);
 
