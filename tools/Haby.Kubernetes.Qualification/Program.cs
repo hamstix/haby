@@ -85,7 +85,7 @@ try
         Console.CancelKeyPress += cancel;
         try
         {
-            using var lifetime = new ConfiguredLifecycle(canceled.Token);
+            using var lifetime = new ConfiguredLifecycle(canceled.Token, profile: ConfiguredLifecycle.ForConfiguredMode(args[2]));
             using var bootstrap = ClientFactory.Create(endpoint, directory);
             await ConfiguredDeploymentCases.Run(bootstrap, endpoint, directory, lifetime,
                 focusedUpdate: args[2] == "--configured-update-diagnostic", historyOnly: args[2] == "--configured-history");

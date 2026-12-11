@@ -117,8 +117,49 @@ internal static class ConfiguredCorrectiveWaitControls
         if (inner.Calls != 2) throw new InvalidOperationException("Corrective wrapper capture count differs.");
     }
 
+    private static void CheckHistoryBudget()
+    {
+        static void Require(bool valid)
+        {
+            if (!valid) throw new InvalidOperationException("Configured History lifecycle or routing differs.");
+        }
+
+        var history = ConfiguredLifecycle.ForConfiguredMode("--configured-history");
+        Require(history == ConfiguredLifecycle.Profile.History);
+        foreach (var mode in new[] { "--configured-deployment", "--configured-update-diagnostic" })
+        {
+            var profile = ConfiguredLifecycle.ForConfiguredMode(mode);
+            using var standard = new ConfiguredLifecycle(clock: new MigrationPodSnapshotControls.ManualClock(), report: _ => { }, profile: profile);
+            Require(profile == ConfiguredLifecycle.Profile.Standard && standard.Functional.Remaining == TimeSpan.FromSeconds(150) &&
+                standard.Remaining == TimeSpan.FromSeconds(240));
+        }
+
+        var clock = new MigrationPodSnapshotControls.ManualClock();
+        using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, profile: history);
+        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(180) && lifetime.Remaining == TimeSpan.FromSeconds(230));
+        using (var normal = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli))
+        {
+            Require(normal.Remaining == TimeSpan.FromSeconds(30));
+            normal.Complete();
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(179));
+        using var final = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli);
+        Require(final.Remaining == TimeSpan.FromSeconds(1) && lifetime.Remaining == TimeSpan.FromSeconds(51));
+        clock.Advance(TimeSpan.FromSeconds(1), dispatchTimers: false);
+        Require(final.Remaining == TimeSpan.Zero && lifetime.Functional.Remaining == TimeSpan.Zero &&
+            lifetime.Remaining == TimeSpan.FromSeconds(50) && !lifetime.Token.IsCancellationRequested);
+        try { final.Complete(); throw new InvalidOperationException("Late History child completion accepted."); }
+        catch (OperationCanceledException) { }
+        try { lifetime.Functional.Complete(); throw new InvalidOperationException("Late History functional completion accepted."); }
+        catch (OperationCanceledException) { }
+        clock.Advance(TimeSpan.FromSeconds(50));
+        Require(lifetime.Token.IsCancellationRequested && lifetime.Remaining == TimeSpan.Zero);
+    }
+
     internal static void Run()
     {
+        CheckHistoryBudget();
         CheckCorrectiveWrapperCapture();
         CheckRolloutProof();
         CheckFailedSubmitProof().GetAwaiter().GetResult();

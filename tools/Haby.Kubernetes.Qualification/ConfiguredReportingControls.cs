@@ -16,6 +16,10 @@ internal static class ConfiguredReportingControls
         if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root)) throw new InvalidOperationException("Explicit source root required.");
         string Source(string file) => File.ReadAllText(Path.Combine(root, "tools/Haby.Kubernetes.Qualification", file + ".cs"));
         var configured = Source("ConfiguredDeploymentCases");
+        if (!Source("Program").Contains("profile: ConfiguredLifecycle.ForConfiguredMode(args[2])", StringComparison.Ordinal) ||
+            !File.ReadAllText(Path.Combine(root, "scripts/run-kubernetes-qualification.ps1"))
+                .Contains("elseif($ConfiguredDeployment){240}else{180}", StringComparison.Ordinal))
+            throw new InvalidOperationException("Configured History profile lost its real mode or hard-launcher binding.");
         if (Regex.Matches(configured, "await WithHost\\(").Count != 5 ||
             Regex.Matches(configured, "Task RunUpdate\\(\\) => WithHost\\(").Count != 1 ||
             Regex.Matches(configured, "await RunUpdate\\(\\);").Count != 2 ||

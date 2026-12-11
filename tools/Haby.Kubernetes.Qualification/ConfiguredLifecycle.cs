@@ -20,10 +20,14 @@ internal sealed class ConfiguredLifecycle : IDisposable
     internal TimeProvider Clock => clock;
     internal TimeSpan Remaining => Positive(overallLimit - clock.GetElapsedTime(origin));
 
-    internal enum Profile { Standard, PureStaged, PreviousSource }
+    internal enum Profile { Standard, History, PureStaged, PreviousSource }
+    internal const int HistoryFunctionalSeconds = 180;
+    internal const int HistoryCooperativeSeconds = 230;
     internal const int PureStagedFunctionalSeconds = 265;
     internal const int PureStagedCooperativeSeconds = 315;
     internal const int PureStagedHarnessSeconds = 320;
+
+    internal static Profile ForConfiguredMode(string mode) => mode == "--configured-history" ? Profile.History : Profile.Standard;
 
     internal ConfiguredLifecycle(CancellationToken user = default, TimeProvider? clock = null, Action<string>? report = null, Profile profile = Profile.Standard)
     {
@@ -35,6 +39,7 @@ internal sealed class ConfiguredLifecycle : IDisposable
         // inside its independent launcher cap for the owned teardown.
         var (functionalSeconds, overallSeconds) = profile switch
         {
+            Profile.History => (HistoryFunctionalSeconds, HistoryCooperativeSeconds),
             Profile.PureStaged => (PureStagedFunctionalSeconds, PureStagedCooperativeSeconds),
             Profile.PreviousSource => (445, 495),
             _ => (150, 240)
