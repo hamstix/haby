@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, lstatSync, realpathSync, writeFileSync } from 'node:fs';
 import { resolve, relative, isAbsolute, join } from 'node:path';
 import { git, immutableRoute } from './ci-change-routing.mjs';
-import { configuredContourContract, verifyConfiguredContours } from './configured-contours.mjs';
+import { verifyConfiguredContours } from './configured-contours.mjs';
 
 const sha = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value) && !/^0+$/.test(value);
 class QualificationFailure extends Error {
@@ -253,11 +253,11 @@ export function validateEvidence(identity, plan, artifacts, attempt, selection =
     const splitConfigured = key === 'configured' && ('configuredContourContract' in plan || content.has('contours.json'));
     cleanup(content.get('evidence.txt') ?? '', identity, splitConfigured ? ['PASS configured-owned-catalog-cleanup'] : markers, name);
     if (splitConfigured) {
-      requireThat(plan.configuredContourContract === configuredContourContract && content.has('contours.json'),
+      requireThat(content.has('contours.json'),
         'Configured contour contract mismatch.', { code: 'configured-contour-mismatch', gate: name });
       try {
         const { receipt } = verifyConfiguredContours(content, plan, identity.merge, runId, attempt);
-        requireThat(receipt.contours.length === 5 && JSON.stringify(receipt) === JSON.stringify(json(content, 'contours.json')) &&
+        requireThat(JSON.stringify(receipt) === JSON.stringify(json(content, 'contours.json')) &&
           Buffer.compare(content.get('evidence.txt'), content.get('contours/history.txt')) === 0,
           'Configured contour receipt mismatch.', { code: 'configured-contour-mismatch', gate: name });
       } catch {

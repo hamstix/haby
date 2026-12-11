@@ -80,16 +80,28 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       split: ${{ steps.policy.outputs.split }}
+      members: ${{ steps.policy.outputs.members }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .configured-control
+          persist-credentials: false
       - name: Read exact configured contour contract
         id: policy
         shell: bash
         run: |
-          node -e 'const fs = require("node:fs"); const value = JSON.parse(fs.readFileSync("tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json")).configuredContourContract; if (value !== undefined && value !== "isolated-configured-v1") process.exit(1); fs.appendFileSync(process.env.GITHUB_OUTPUT, `split=${value === "isolated-configured-v1"}\n`)'
+          node --input-type=module <<'JS'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          import { configuredModes } from './.configured-control/scripts/configured-contours.mjs';
+          const plan = JSON.parse(readFileSync('tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json', 'utf8'));
+          const members = configuredModes(plan.configuredContourContract);
+          appendFileSync(process.env.GITHUB_OUTPUT, `split=${members.length > 0}\nmembers=${JSON.stringify(members)}\n`);
+          JS
 
   configured-members:
     needs: configured-policy
@@ -97,7 +109,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        contour: [history, update, staged, direct, previous]
+        contour: ${{ fromJSON(needs.configured-policy.outputs.members || '[]') }}
     name: configured-${{ matrix.contour }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -114,7 +126,7 @@ jobs:
       - name: Restore existing pinned contour
         run: dotnet restore tools/Haby.Kubernetes.Qualification --locked-mode
       - name: Publish the operator CLI used by production submission qualification
-        if: matrix.contour == 'history' || matrix.contour == 'update'
+        if: matrix.contour == 'history' || matrix.contour == 'update' || matrix.contour == 'document'
         shell: bash
         run: |
           bash ./scripts/ensure-native-aot-prerequisites.sh
@@ -127,6 +139,7 @@ jobs:
         run: |
           $options = switch -CaseSensitive ($env:CONFIGURED_MEMBER) {
             'history' { @{ ConfiguredHistory = $true } }
+            'document' { @{ ConfiguredDocument = $true } }
             'update' { @{ ConfiguredUpdateDiagnostic = $true } }
             'staged' { @{ StagedAcquisition = $true } }
             'direct' { @{ AdoptionMigration = 'direct' } }

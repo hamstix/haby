@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 const workflows = new Set(['build.yml','merge-qualification.yml','final-qualification.yml','kubernetes-qualification.yml','kubernetes-deployment-kernel.yml','block-postgresql.yml','infrastructure-qualification.yml']);
 const mandatory = new Set(['validate','Native AOT (win-x64)','Native AOT (linux-x64)','postgresql-integration',
   'owned-infrastructure','qualification','configured-deployment','configured-history','configured-update',
-  'configured-staged','configured-direct','configured-previous','durable-actions','deployment-kernel']);
+  'configured-staged','configured-direct','configured-previous','configured-document','durable-actions','deployment-kernel']);
 const title = /^Haby tests ([0-9a-f]{40}) (merge|release|block|nightly|infrastructure)$/;
 export function peerFailure(repository, candidate, runs) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^[0-9a-f]{40}$/.test(candidate)) throw new Error('Invalid coordination identity.');
