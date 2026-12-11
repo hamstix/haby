@@ -58,8 +58,68 @@ internal static class ConfiguredCorrectiveWaitControls
             throw new InvalidOperationException("Failed corrective Submit evidence differs.");
     }
 
+    private sealed class CorrectiveCaptureSpy : IInternalActionHandler, IInternalWorkloadUpdatePlanner, IInternalWorkloadCorrectionPlanner
+    {
+        internal readonly DurableActionPayload Expected = new("fixture", "{}");
+        internal CorrectiveDocumentDelta? Document { get; set; }
+        internal int Calls { get; private set; }
+
+        public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
+            string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null)
+        {
+            if (targetVersion != "target" || intent != "intent" || receipt != "receipt" || !ReferenceEquals(document, Document))
+                throw new InvalidOperationException("Corrective capture arguments differ.");
+            Calls++;
+            return Expected;
+        }
+
+        public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target,
+            string targetVersion, string intent, string receipt) =>
+            throw new InvalidOperationException("Corrective wrapper used ordinary UPDATE capture.");
+
+        public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) =>
+            throw new NotSupportedException();
+        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion,
+            DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject) => throw new NotSupportedException();
+        public InternalActionContract Contract => throw new NotSupportedException();
+        public bool ObservationRecovery => false;
+        public string Prepare(InternalActionContext context) => throw new NotSupportedException();
+        public bool Validate(InternalActionContext context, string payload) => throw new NotSupportedException();
+        public bool ValidateReceipt(InternalActionContext context, string payload, string receipt, bool observation) =>
+            throw new NotSupportedException();
+        public ValueTask<InternalActionResult> ExecuteAsync(InternalActionContext context, string payload, CancellationToken token) =>
+            throw new NotSupportedException();
+        public ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token) =>
+            throw new NotSupportedException();
+    }
+
+    private static void CheckCorrectiveWrapperCapture()
+    {
+        var inner = new CorrectiveCaptureSpy();
+        IInternalWorkloadCorrectionPlanner wrapper = new ConfiguredCorrectiveReadinessHandler(inner, new());
+        var failures = new List<Exception>();
+        foreach (var document in new CorrectiveDocumentDelta?[]
+        {
+            null,
+            new("api", "main", "settings", ResourcesReadyCheckpointCodec.Hash("property"),
+                ResourcesReadyCheckpointCodec.Hash("before"), ResourcesReadyCheckpointCodec.Hash("after"))
+        })
+        {
+            inner.Document = document;
+            try
+            {
+                if (!ReferenceEquals(inner.Expected, wrapper.CaptureCorrectiveUpdate(null!, null!, "target", "intent", "receipt", document)))
+                    throw new InvalidOperationException("Corrective wrapper replaced the captured delta.");
+            }
+            catch (Exception failure) { failures.Add(failure); }
+        }
+        if (failures.Count != 0) throw new AggregateException("Corrective wrapper capture failed.", failures);
+        if (inner.Calls != 2) throw new InvalidOperationException("Corrective wrapper capture count differs.");
+    }
+
     internal static void Run()
     {
+        CheckCorrectiveWrapperCapture();
         CheckRolloutProof();
         CheckFailedSubmitProof().GetAwaiter().GetResult();
         var original = Console.Out;
