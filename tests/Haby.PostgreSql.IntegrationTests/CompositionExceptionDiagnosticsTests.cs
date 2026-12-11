@@ -199,9 +199,10 @@ public sealed partial class HostFailureDiagnosticsTests
         CheckWaitReceipt(identity, secret);
         var waitStage = CompositionDiagnosticStage.Inactive;
         var repeatTiming = new List<string>();
+        var previousRepeatTiming = new List<string>();
         var previousTiming = new List<string>();
         using var repeatRecorder = new CompositionExceptionDiagnostics(identity, () => waitStage, _ => { },
-            writeWait: previousTiming.Add, writeStagedRepeatWait: repeatTiming.Add);
+            writeWait: previousTiming.Add, writeStagedRepeatWait: repeatTiming.Add, writePreviousRepeatWait: previousRepeatTiming.Add);
         var waitLogger = repeatRecorder.CreateLogger(CompositionExceptionDiagnostics.WaitCategory);
         void WaitEvent(string receipt) => waitLogger.Log(LogLevel.Debug, new EventId(2293, "WaitFailureTiming"), receipt,
             null, static (value, _) => value);
@@ -219,6 +220,31 @@ public sealed partial class HostFailureDiagnosticsTests
         WaitEvent("Gate 10 0 1 0 0 Deadline");
         Assert.Equal("UpdateCompletion 30001 0 1 0 0 Deadline", Assert.Single(repeatTiming));
         Assert.Equal("Inspect 44 0 1 0 0 Deadline", Assert.Single(previousTiming));
+        waitStage = CompositionDiagnosticStage.PreviousSourceRepeatWait;
+        var earlierRequest = Guid.NewGuid().ToString("N");
+        var terminalRequest = Guid.NewGuid().ToString("N");
+        WaitEvent("Gate 10 0 1 0 0 Deadline");
+        Assert.Empty(previousRepeatTiming);
+        await CompositionExceptionDiagnostics.ForPreviousRepeatRequestAsync(earlierRequest, () =>
+        {
+            WaitEvent("Inspect 44 0 1 0 0 Deadline");
+            return Task.FromResult(true);
+        });
+        var earlierRecord = Assert.Single(previousRepeatTiming);
+        Assert.Null(CompositionExceptionDiagnostics.PreviousRepeatTiming(earlierRecord, terminalRequest));
+        Assert.DoesNotContain(earlierRequest, earlierRecord);
+        await CompositionExceptionDiagnostics.ForPreviousRepeatRequestAsync(terminalRequest, () =>
+        {
+            WaitEvent("Gate 42 1 0 0 0 Canceled");
+            WaitEvent("UpdateCompletion 42005 0 1 0 0 Deadline");
+            return Task.FromResult(true);
+        });
+        WaitEvent("Gate 10 0 1 0 0 Deadline");
+        Assert.Equal(2, previousRepeatTiming.Count);
+        Assert.Equal("UpdateCompletion 42005 0 1 0 0 Deadline",
+            CompositionExceptionDiagnostics.PreviousRepeatTiming(previousRepeatTiming[1], terminalRequest));
+        Assert.Null(CompositionExceptionDiagnostics.PreviousRepeatTiming(previousRepeatTiming[1] + "\n", terminalRequest));
+        Assert.Single(previousTiming);
         var root = Path.Combine(Path.GetTempPath(), "haby-composition-sentinel-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try

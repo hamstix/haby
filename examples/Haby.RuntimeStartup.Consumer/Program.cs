@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Grpc.Net.Client;
 using Haby.Configuration.Client;
 using Haby.Configuration.Contracts;
@@ -23,7 +24,9 @@ try
                 using var documents = await new RuntimeStartupClient(new ConfigurationDelivery.ConfigurationDeliveryClient(configuredChannel))
                     .FetchAsync(bootstrap.BindingId, bootstrap.Documents.Values.ToArray(), bootstrap.ProjectedTokenPath, RuntimeBootstrapChannel.Options(bootstrap.Delivery.Client), lifetime.Token);
                 var named = RuntimeBootstrapChannel.Map(bootstrap, documents);
-                if (named.Count != 2 || !named.ContainsKey("settings") || !named.ContainsKey("other")) throw new InvalidOperationException();
+                if (!named.TryGetValue("settings", out var settings) ||
+                    !ConsumerStartupProfile.Accepts(named.Count, named.ContainsKey("other"), settings.Json))
+                    throw new InvalidOperationException();
                 stage = "primary";
             }, 8080, lifetime.Token);
             Console.WriteLine("primary-started");
@@ -82,4 +85,22 @@ catch
         _ => "runtime-startup-refused:unknown"
     });
     return 1;
+}
+
+
+internal static class ConsumerStartupProfile
+{
+    internal static bool Accepts(int documentCount, bool hasOther, ReadOnlyMemory<byte> settings)
+    {
+        if (documentCount == 2 && hasOther) return true;
+        if (documentCount != 1 || hasOther) return false;
+
+        // Only the PreviousSource fixture explicitly opts in through its delivered settings.
+        using var document = JsonDocument.Parse(settings);
+        if (document.RootElement.ValueKind != JsonValueKind.Object) return false;
+        var markers = document.RootElement.EnumerateObject().Where(property => property.NameEquals("HabyExampleStartupProfile"u8));
+        using var matching = markers.GetEnumerator();
+        return matching.MoveNext() && matching.Current.Value.ValueKind == JsonValueKind.String &&
+            matching.Current.Value.ValueEquals("previous-source-settings"u8) && !matching.MoveNext();
+    }
 }

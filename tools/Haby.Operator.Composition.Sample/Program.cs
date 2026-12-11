@@ -3,6 +3,7 @@ using Haby.Domain;
 using Haby.TestDiagnostics;
 using System.Security.Claims;
 using Grpc.Core;
+using Grpc.Core.Interceptors;
 using Haby.Operator.Composition.Sample.Wire;
 using Haby.Operator.Host;
 using Haby.PostgreSql;
@@ -23,7 +24,10 @@ await using var app = await OperatorHostApplication.BuildComposedMigratedAsync(a
     if (configuration.GetValue<bool>("Sample:InterruptStagedImport"))
         services.AddSingleton<IPostgreSqlImportFaultHooks, StagedImportInterruptions>();
     if (CompositionExceptionDiagnostics.FromEnvironment() is { } diagnostics)
+    {
         services.AddLogging(logging => logging.AddProvider(diagnostics).AddFilter<CompositionExceptionDiagnostics>((category, level) => true));
+        services.AddGrpc(options => options.Interceptors.Add<PreviousRepeatWaitInterceptor>());
+    }
     services.AddSingleton(provider => new SampleValue(
         configuration["Sample:Value"] ?? throw new InvalidOperationException("Sample:Value is required."),
         provider.GetRequiredService<TimeProvider>()));
@@ -38,6 +42,15 @@ if (await Console.In.ReadLineAsync() != "stop") return 2;
 await app.StopAsync();
 Console.WriteLine("composition-stopped");
 return 0;
+
+internal sealed class PreviousRepeatWaitInterceptor : Interceptor
+{
+    public override Task<TResponse> UnaryServerHandler<TRequest, TResponse>(TRequest request, ServerCallContext context,
+        UnaryServerMethod<TRequest, TResponse> continuation) =>
+        request is Haby.Operator.Contracts.GenerationWaitRequest wait
+            ? CompositionExceptionDiagnostics.ForPreviousRepeatRequestAsync(wait.RequestId, () => continuation(request, context))
+            : continuation(request, context);
+}
 
 internal sealed record SampleValue(string Value, TimeProvider Clock);
 internal sealed class ProbeService(SampleValue value) : CompositionProbe.CompositionProbeBase
