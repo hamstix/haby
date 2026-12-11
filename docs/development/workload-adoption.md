@@ -287,22 +287,23 @@ modes use an isolated catalog and namespace and produce bounded evidence.
 The isolated fixture Host uses `Haby:WorkloadSubmission:RequestMilliseconds`
 at `75000` for Direct and `180000` for PreviousSource. The production Host
 default is `30000`. Direct has a 150-second functional window and a 240-second
-child cap. The PreviousSource fixture Host enables a 42-second Wait request
-limit. Its initial Wait explicitly requests 30 seconds. The first successor Wait
-requests 42 seconds. Every successor Wait uses a fresh request ID for the same
-deployment, generation, and persisted submission. After a typed Deadline, pending rollout, or an observed
-ready target still waiting on old recipients, the fixture reads the exact current
+child cap. The PreviousSource fixture Host allows up to 55 seconds for a Wait
+request. The initial Wait explicitly requests 30 seconds. Each successor Wait
+uses a fresh request ID for the same deployment, generation and persisted
+submission. After a typed Deadline, pending rollout, or an observed ready
+target still waiting on old recipients, the fixture reads the exact current
 submitted checkpoint and confirmed member before waiting again. A refusal,
 unavailable result, mismatched proof or caller cancellation stops the scenario.
-The fixture admits the first successor Wait with at least 82 seconds remaining in
-its monotonic functional window, leaving 35 seconds for delivery and five for
-terminal verification and shutdown. For an eligible repeat, the pause and
-checkpoint read can spend only the time above the fixed 40-second reserve plus
-a 35-second minimum Wait. Immediately before a repeat, the fixture rounds down
-the remaining time above the reserve to whole milliseconds and caps the request
-at 42 seconds. It stops if less than 35 seconds remain for the request. The
-minimum reflects local Wait measurements of roughly 31вЂ“37 seconds and does not
-predict hosted completion. The scenario requires readiness, retirement and
+The first successor Wait requires at least 84 seconds remaining in the
+monotonic functional window. The fixture reserves 35 seconds for delivery,
+five for terminal verification and shutdown, and two for Wait transport. At
+dispatch it rounds down the remaining request time and caps it at 55 seconds,
+with a 42-second minimum for the first successor Wait and a 35-second minimum
+for repeats. The cadence and checkpoint read may spend only the time above the
+repeat minimum and both reserves. A useful repeat needs at least 77 seconds
+after checking the checkpoint, while a full 55-second request needs 97 seconds.
+The repeat minimum reflects local Wait measurements of roughly 31–37 seconds
+and does not predict hosted completion. The scenario requires readiness, retirement and
 Applied before verifying authorized delivery. Direct and the production Host
 default use the existing 30-second Wait limit.
 PreviousSource shares one 445-second functional window across

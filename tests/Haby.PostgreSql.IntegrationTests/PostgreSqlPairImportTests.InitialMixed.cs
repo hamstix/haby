@@ -1032,7 +1032,8 @@ public sealed partial class PostgreSqlPairImportTests
         !string.IsNullOrEmpty(submittedId) && reply.SubmittedId == submittedId && reply.CurrentReady &&
         reply.RetirementCompleted && reply.CurrentApplied && reply.HasAppliedGeneration && reply.AppliedGeneration == generation;
 
-    private const int PreviousSourceSuccessorWaitMilliseconds = 42000;
+    private const int PreviousSourceSuccessorWaitMilliseconds = 55000;
+    private const int PreviousSourceMinimumFirstWaitMilliseconds = 42000;
     // Leave the existing 35s delivery allowance plus 5s for terminal verification and shutdown.
     private const int AfterSuccessorWaitReserveMilliseconds = 40000;
 
@@ -1042,7 +1043,7 @@ public sealed partial class PostgreSqlPairImportTests
         if (remaining is null) return MigrationWaitAdmissionFailure.MissingClock;
         var available = remaining();
         if (token.IsCancellationRequested) return MigrationWaitAdmissionFailure.CallerCancelled;
-        return available < TimeSpan.FromMilliseconds(PreviousSourceSuccessorWaitMilliseconds + AfterSuccessorWaitReserveMilliseconds)
+        return available < TimeSpan.FromMilliseconds(PreviousSourceMinimumFirstWaitMilliseconds + AfterSuccessorWaitReserveMilliseconds + SuccessorWaitTransportMilliseconds)
             ? MigrationWaitAdmissionFailure.InsufficientTime : null;
     }
 

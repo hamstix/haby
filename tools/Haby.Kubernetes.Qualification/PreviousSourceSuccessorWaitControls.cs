@@ -47,11 +47,11 @@ internal static class PreviousSourceSuccessorWaitControls
             expectedDecision: SuccessorWaitDecision.CheckpointMismatch);
         await Check("different operation", "deadline", changeSaved: x => x.WorkloadSubmission.Members[0].OperationId = "foreign", rejected: true);
         await Check("hosted remainder narrows the repeat", "deadline", expectedCalls: 2,
-            remainingBeforeProbe: 81556, remainingAtProbe: 77321.9, expectedRepeatMilliseconds: 37321);
+            remainingBeforeProbe: 81556, remainingAtProbe: 77321.9, expectedRepeatMilliseconds: 35321);
         await Check("exact repeat floor is admitted", "deadline", expectedCalls: 2,
-            remainingAtProbe: 75000, expectedRepeatMilliseconds: 35000);
-        await Check("below repeat floor after inspecting", "deadline", remainingAtProbe: 74999.9, expectedDecision: SuccessorWaitDecision.RepeatBudget);
-        await Check("insufficient before the cadence", "deadline", remainingBeforeProbe: 76000, expectedDecision: SuccessorWaitDecision.CadenceBudget, expectedBudget: (false, 1000));
+            remainingAtProbe: 77000, expectedRepeatMilliseconds: 35000);
+        await Check("below repeat floor after inspecting", "deadline", remainingAtProbe: 76999.9, expectedDecision: SuccessorWaitDecision.RepeatBudget);
+        await Check("insufficient before the cadence", "deadline", remainingBeforeProbe: 78000, expectedDecision: SuccessorWaitDecision.CadenceBudget, expectedBudget: (false, 1000));
         await Check("canceled while inspecting", "deadline", cancelAtProbe: true, rejected: true, expectedDecision: SuccessorWaitDecision.CheckpointCanceled);
         await Check("changed observation attempt retains submission", "pending", expectedCalls: 2, changeAttempt: true);
         await Check("cadence overrun never invokes the checkpoint", "deadline", probeClockMode: ProbeClockMode.CadenceOverrun,
@@ -63,7 +63,24 @@ internal static class PreviousSourceSuccessorWaitControls
         await Check("prior Inspect budget is cleared for an unrelated terminal refusal", "deadline",
             expectedCalls: 2, repeatIncomplete: true, repeatRefused: true, requireClearedInspect: true,
             expectedDecision: SuccessorWaitDecision.ReplyRejected);
-        Console.WriteLine("PASS configured PreviousSource successor Wait: 30 continuity, reserve and terminal controls");
+        await Check("PreviousSource first dispatch narrows below 55 and keeps reserves", "refused",
+            stagedEntryRemaining: 86500.9, expectedFirstMilliseconds: 44500);
+        await Check("PreviousSource first dispatch keeps 42-second floor", "refused",
+            stagedEntryRemaining: 84000, expectedFirstMilliseconds: 42000);
+        await Check("PreviousSource first dispatch stops when setup spends reserve", "refused",
+            stagedEntryRemaining: 84000, previousSetupRemaining: 83999, expectedCalls: 0, rejected: true);
+        await Check("PreviousSource repeat stops when setup spends reserve", "deadline",
+            remainingAtProbe: 77000, stagedRepeatSetupOverrun: true, expectedReadsOverride: 1,
+            expectedDecision: SuccessorWaitDecision.RepeatBudget);
+        await Check("PreviousSource Ready cannot cross the delivery reserve", "deadline",
+            expectedCalls: 2, stagedRepeatReadyReserve: true, rejected: true);
+        await Check("PreviousSource setup narrows request and linked timer", "ready",
+            previousSetupRemaining: 86500.9, expectedFirstMilliseconds: 44500,
+            previousReadyElapsed: 46500, observeSelectedCancellation: true, rejected: true);
+        await Check("PreviousSource rejects late Ready with ample broader room and no timer dispatch", "ready",
+            previousSetupRemaining: 86500.9, expectedFirstMilliseconds: 44500,
+            previousReadyElapsed: 46501, rejected: true);
+        Console.WriteLine("PASS configured PreviousSource successor Wait continuity, reserves and terminal controls");
         await Check("staged pending continues on exact submitted checkpoint", "pending", expectedCalls: 2, staged: true);
         await Check("staged two observed pending replies never make a third call", "pending", expectedCalls: 2,
             staged: true, repeatIncomplete: true, expectedDecision: SuccessorWaitDecision.ReplyRejected);
@@ -158,14 +175,15 @@ internal static class PreviousSourceSuccessorWaitControls
 
         static async Task Check(string name, string first, int expectedCalls = 1,
             Action<GenerationReadinessReply>? changeReply = null, Action<CommitReply>? changeSaved = null,
-            double remainingBeforeProbe = 100000, double remainingAtProbe = 100000, int expectedRepeatMilliseconds = 42000,
+            double remainingBeforeProbe = 100000, double remainingAtProbe = 100000, int expectedRepeatMilliseconds = 55000,
             bool cancelAtProbe = false, bool changeAttempt = false, bool rejected = false, bool stallProbe = false, bool staged = false,
             SuccessorWaitDecision? expectedDecision = null, StatusCode? probeFailure = null, bool omitProgress = false,
             ProbeClockMode? probeClockMode = null, bool repeatIncomplete = false, bool repeatDeadline = false,
             double stagedEntryRemaining = 100000, int expectedFirstMilliseconds = 55000, int stagedFirstElapsed = 0,
             int stagedProbeElapsed = 0, int? expectedReadsOverride = null, bool stagedSetupOverrun = false,
             bool stagedRepeatSetupOverrun = false, bool stagedLateReady = false, bool stagedRepeatReadyReserve = false,
-            (bool Inspect, int Milliseconds)? expectedBudget = null, bool repeatRefused = false, bool requireClearedInspect = false)
+            (bool Inspect, int Milliseconds)? expectedBudget = null, bool repeatRefused = false, bool requireClearedInspect = false, double? previousSetupRemaining = null,
+            int previousReadyElapsed = 0, bool observeSelectedCancellation = false)
         {
             var generation = new GenerationRequest { DeploymentId = "test-deployment", Generation = 2 };
             var submitted = new WorkloadSubmissionProgress
@@ -210,9 +228,9 @@ internal static class PreviousSourceSuccessorWaitControls
             using var cancel = new CancellationTokenSource();
             var requests = new HashSet<string>();
             var inspected = 0;
-            var probeRemaining = stallProbe || probeClockMode is not null ? 77000 : remainingBeforeProbe;
-            var remaining = staged ? stagedEntryRemaining : probeRemaining;
-            var clock = probeClockMode is null && stagedFirstElapsed == 0 ? null : new MigrationPodSnapshotControls.ManualClock();
+            var probeRemaining = stallProbe || probeClockMode is not null ? 79000 : remainingBeforeProbe;
+            var remaining = stagedEntryRemaining;
+            var clock = probeClockMode is null && stagedFirstElapsed == 0 && previousSetupRemaining is null ? null : new MigrationPodSnapshotControls.ManualClock();
             SuccessorWaitDecision? decision = null;
             var remainingReads = 0;
             (bool Inspect, int Milliseconds)? budget = null;
@@ -224,11 +242,12 @@ internal static class PreviousSourceSuccessorWaitControls
                     return TimeSpan.FromMilliseconds(remaining);
                 }), (request, token, checkDispatch) =>
                 {
+                    if (requests.Count == 0 && previousSetupRemaining is { } afterSetup) remaining = afterSetup;
                     if (requests.Count == 1 && stagedRepeatSetupOverrun) remaining -= 1;
                     checkDispatch();
                     if (request.DeploymentId != generation.DeploymentId || request.Generation != 2 ||
-                        request.Settings.RequestMilliseconds != (requests.Count == 0 ? staged ? expectedFirstMilliseconds : 42000 : staged ? 30000 : expectedRepeatMilliseconds) ||
-                        (staged ? !token.CanBeCanceled || token == cancel.Token : token != cancel.Token) || !requests.Add(request.RequestId))
+                        request.Settings.RequestMilliseconds != (requests.Count == 0 ? expectedFirstMilliseconds : staged ? 30000 : expectedRepeatMilliseconds) ||
+                        (!token.CanBeCanceled || token == cancel.Token) || !requests.Add(request.RequestId))
                         throw new Exception("Wait changed frozen scope, settings, token or request ID policy.");
                     var result = new GenerationReadinessReply { RequestId = request.RequestId, CompletionReason = "not-ready" };
                     if (requests.Count == 1 && first is not ("pending" or "ready"))
@@ -274,9 +293,15 @@ internal static class PreviousSourceSuccessorWaitControls
                     if (requests.Count == 1)
                     {
                         changeReply?.Invoke(result);
+                        remaining = probeRemaining;
+                        if (previousReadyElapsed > 0)
+                        {
+                            clock!.Advance(TimeSpan.FromMilliseconds(previousReadyElapsed), dispatchTimers: observeSelectedCancellation);
+                            if (token.IsCancellationRequested != observeSelectedCancellation)
+                                throw new Exception("PreviousSource client cancellation differs at the selected request deadline.");
+                        }
                         if (staged)
                         {
-                            remaining = probeRemaining;
                             if (stagedFirstElapsed > 0) clock!.Advance(TimeSpan.FromMilliseconds(stagedFirstElapsed), dispatchTimers: !stagedLateReady);
                         }
                     }
@@ -311,7 +336,7 @@ internal static class PreviousSourceSuccessorWaitControls
             try
             {
                 var reply = await observed.WaitAsync(TimeSpan.FromSeconds(8));
-                if (rejected || reply.CurrentApplied != (expectedCalls > 1 && !repeatIncomplete))
+                if (rejected || reply.CurrentApplied != ((first == "ready" || expectedCalls > 1) && !repeatIncomplete))
                     throw new Exception("Unexpected successor Wait result: " + name);
             }
             catch (Exception error) when (error is InvalidOperationException or OperationCanceledException or RpcException)

@@ -449,8 +449,8 @@ internal static class DirectMigrationObservationControls
         admissionClock.Advance(TimeSpan.FromMilliseconds(112_846 + 180_000 + 5_000));
         Require(Remaining() == TimeSpan.FromMilliseconds(147_154) &&
             PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
-            "observed successor entry plus full Submit and 5-second transport retains 65.154 seconds beyond the admission floor");
-        admissionClock.Advance(TimeSpan.FromMilliseconds(65_153));
+            "observed successor entry plus full Submit and 5-second transport retains 63.154 seconds beyond the admission floor");
+        admissionClock.Advance(TimeSpan.FromMilliseconds(63_153));
         Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
             "successor Wait above reserve threshold");
         admissionClock.Advance(TimeSpan.FromMilliseconds(1));
@@ -468,7 +468,7 @@ internal static class DirectMigrationObservationControls
             MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller already cancelled");
         using var cancelsDuringSample = new CancellationTokenSource();
         Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(() =>
-            { cancelsDuringSample.Cancel(); return TimeSpan.FromSeconds(82); }, cancelsDuringSample.Token) ==
+            { cancelsDuringSample.Cancel(); return TimeSpan.FromSeconds(84); }, cancelsDuringSample.Token) ==
             MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller cancelled during budget sample");
         Console.WriteLine("PASS configured PreviousSource lifecycle, successor Wait reserve and unchanged direct limits");
 
