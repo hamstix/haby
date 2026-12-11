@@ -180,7 +180,7 @@ public sealed partial class PostgreSqlPairImportTests
                         successorEnvelope["applicationVersion"] = "migration-successor";
                         var workload = successorEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!;
                         workload["image"]!["reference"] = cluster.Image;
-                        workload["configuration"] = JsonNode.Parse("""{"documents":["settings","other"]}"""u8);
+                        workload["configuration"] = JsonNode.Parse("""{"documents":["settings"]}"""u8);
                     }
                     if (cluster?.OrdinaryUpdateImage is { } ordinaryImage)
                     {
@@ -874,7 +874,22 @@ public sealed partial class PostgreSqlPairImportTests
                         {
                             Assert.Equal(2, await applied.ResourceObservationReceipts.CountAsync(cluster.Token));
                             Assert.Empty(await applied.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync(cluster.Token));
-                            Assert.Equal(2, await applied.WorkloadConfigurationRecipients.CountAsync(cluster.Token));
+                            if (successorEnvelope is not null)
+                            {
+                                var recipient = Assert.Single(await applied.WorkloadConfigurationRecipients.AsNoTracking().ToArrayAsync(cluster.Token));
+                                Assert.Equal((Guid.Parse(generation.DeploymentId), generation.Generation, "worker", "main", "settings"),
+                                    (recipient.DeploymentId, recipient.Generation, recipient.Component, recipient.Workload, recipient.Document));
+                                var permission = Assert.Single(await applied.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync(cluster.Token));
+                                var origin = RuntimePublicationCodec.Origin(permission.OriginPayload);
+                                Assert.Equal(recipient.RevisionId, permission.RevisionId);
+                                Assert.Equal("Published", permission.Status);
+                                Assert.Equal((recipient.DeploymentId, recipient.Generation, recipient.Component, recipient.Workload,
+                                        recipient.Document, recipient.CheckpointId, recipient.InputFingerprint),
+                                    (origin.Deployment, origin.Generation, origin.Component, origin.Workload,
+                                        origin.Document, origin.Checkpoint, origin.Fingerprint));
+                            }
+                            else
+                                Assert.Equal(2, await applied.WorkloadConfigurationRecipients.CountAsync(cluster.Token));
                             if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary terminal-checks-complete");
                         }
                     }
