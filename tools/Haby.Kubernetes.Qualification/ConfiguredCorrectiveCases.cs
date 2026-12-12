@@ -2,7 +2,9 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Grpc.Core;
 using Haby.Application;
+using Haby.Configuration.Contracts;
 using Haby.Domain;
 using Haby.Kubernetes;
 using Haby.Kubernetes.Contracts;
@@ -51,12 +53,35 @@ internal static class ConfiguredCorrectiveCases
         member.TryGetProperty("previousRolloutSeconds"u8, out var previousRollout) && previousRollout.GetInt32() == InitialRolloutSeconds &&
         member.TryGetProperty("targetRolloutSeconds"u8, out var targetRollout) && targetRollout.GetInt32() == CorrectedRolloutSeconds;
 
+    private const string DocumentProperty = "CorrectiveLiteral";
+    private const string PreviousLiteral = "original";
+    private const string TargetLiteral = "corrected";
+
+    internal static bool MatchesDocumentPlan(JsonElement member, DeploymentReceipt previous, string image,
+        string beforeTemplate, string afterTemplate) =>
+        member.GetProperty("componentId"u8).GetString() == "api" &&
+        member.GetProperty("workloadId"u8).GetString() == "main" &&
+        member.GetProperty("confirmedObjectIdentity"u8).GetString() == previous.Uid &&
+        previous.Projection.Image == image && member.GetProperty("previousImage"u8).GetString() == image &&
+        member.GetProperty("targetImage"u8).GetString() == image &&
+        !member.TryGetProperty("previousReplicas"u8, out _) &&
+        !member.TryGetProperty("previousMinReadySeconds"u8, out _) &&
+        !member.TryGetProperty("previousRolloutSeconds"u8, out _) &&
+        member.TryGetProperty("documentDelta"u8, out var delta) &&
+        delta.GetProperty("documentId"u8).GetString() == "settings" &&
+        delta.GetProperty("propertyFingerprint"u8).GetString() == ResourcesReadyCheckpointCodec.Hash(DocumentProperty) &&
+        delta.GetProperty("previousFingerprint"u8).GetString() == beforeTemplate &&
+        delta.GetProperty("targetFingerprint"u8).GetString() == afterTemplate && beforeTemplate != afterTemplate;
+
     internal static async Task<DeploymentReceipt> Run(ServiceProvider services, ManifestOperator.ManifestOperatorClient client,
         string environment, JsonNode template, string image, PostgreSqlFixture fixture,
         ConfiguredCorrectiveAdapterObservation correctiveObservation, Kubernetes admin, ConfiguredLifecycle lifetime,
-        Func<string, string[], Task<JsonDocument>> cli)
+        Func<string, string[], bool, Task<JsonDocument>> runCli, ConfigurationDelivery.ConfigurationDeliveryClient? runtime = null,
+        bool inspectFailedSubmit = false)
     {
+        Task<JsonDocument> cli(string outcome, string[] arguments) => runCli(outcome, arguments, false);
         var token = lifetime.Functional.Token;
+        var documentOnly = runtime is not null;
         using var diagnostics = new ConfiguredCorrectiveDiagnostics();
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         EnvironmentRecordId environmentRecord;
@@ -92,7 +117,7 @@ internal static class ConfiguredCorrectiveCases
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.Preflight);
         var binding = new ProviderAliasBinding(provider, providerRevision);
         if ((await services.GetRequiredService<IProviderAliasStore>().ChangeAsync(environmentRecord,
-            ProviderAlias.Create("postgresql.corrective"), null, binding, "qualification", token)).Outcome != ProviderAliasChangeOutcome.Changed ||
+            ProviderAlias.Create(documentOnly ? "postgresql.corrective-document" : "postgresql.corrective"), null, binding, "qualification", token)).Outcome != ProviderAliasChangeOutcome.Changed ||
             (await services.GetRequiredService<IProviderRevisionPreflight>().CheckAsync(environmentRecord, binding, token)).Outcome != ProviderPreflightOutcome.Ready)
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.Preflight); throw new InvalidOperationException("Configured standard Provision fixture unavailable."); }
         diagnostics.Complete();
@@ -106,12 +131,16 @@ internal static class ConfiguredCorrectiveCases
             ["db"] = new JsonObject
             {
                 ["type"] = "postgresql.database/v1alpha1",
-                ["providerRef"] = "postgresql.corrective",
+                ["providerRef"] = documentOnly ? "postgresql.corrective-document" : "postgresql.corrective",
                 ["properties"] = new JsonObject { ["name"] = databaseName }
             }
         };
         var workload = envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
-        workload["image"]!["reference"] = BadImage;
+        workload["image"]!["reference"] = documentOnly ? image : BadImage;
+        JsonNode Settings() => envelope["manifest"]!["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!;
+        if (documentOnly) Settings()[DocumentProperty] = PreviousLiteral;
+        string TemplateFingerprint() => ResourcesReadyCheckpointCodec.Hash(WorkloadUpdateInputs.Canonical(Settings()));
+        var beforeTemplate = documentOnly ? TemplateFingerprint() : "";
         workload["overrides"]!["replicas"] = InitialReplicas;
         workload["overrides"]!["minReadySeconds"] = InitialMinReadySeconds;
         workload["overrides"]!["rolloutSeconds"] = InitialRolloutSeconds;
@@ -152,7 +181,8 @@ internal static class ConfiguredCorrectiveCases
         var originalDatabaseOid = await ReadDatabaseOid();
         if ((await client.SubmitGenerationAsync(originalRequest, cancellationToken: token)).Outcome != "submitted")
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadSubmit); throw new InvalidOperationException("Configured bad-image submission refused."); }
-        var failed = await client.WaitGenerationAsync(new()
+        // Observe the successful old Pod directly. No operator Wait enters retirement or sets Applied.
+        var failed = documentOnly ? null : await client.WaitGenerationAsync(new()
         {
             DeploymentId = original.DeploymentId,
             Generation = original.Generation,
@@ -164,7 +194,7 @@ internal static class ConfiguredCorrectiveCases
         string resourceProof;
         await using (var db = await contexts.CreateDbContextAsync(token))
         {
-            if (failed.CurrentReady || failed.CurrentApplied ||
+            if (failed is { CurrentReady: true } or { CurrentApplied: true } ||
                 (await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == id, token)).AppliedGeneration is not null)
             { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadWait); throw new InvalidOperationException("Bad-image first installation unexpectedly completed."); }
             var action = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == id && x.Generation == original.Generation &&
@@ -177,13 +207,27 @@ internal static class ConfiguredCorrectiveCases
         var before = await admin.AppsV1.ReadNamespacedDeploymentAsync(previous.Name, previous.Namespace, cancellationToken: token);
         if (!MatchesRolloutProjection(before, previous, InitialReplicas, InitialMinReadySeconds, InitialRolloutSeconds, requireReady: false))
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadWait); throw new InvalidOperationException("Configured corrective initial rollout projection differs."); }
+        string? originalRevision = null;
+        if (documentOnly)
+        {
+            var priorDelivery = await RuntimeDelivery(previous);
+            originalRevision = priorDelivery.Request.RevisionId;
+            await RequireLiteral(priorDelivery.Request, priorDelivery.Headers, PreviousLiteral);
+        }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.CorrectivePlanCommit);
-        envelope["applicationVersion"] = "configured-corrected-image";
-        workload["image"]!["reference"] = image;
-        workload["overrides"]!["replicas"] = CorrectedReplicas;
-        workload["overrides"]!["minReadySeconds"] = CorrectedMinReadySeconds;
-        workload["overrides"]!["rolloutSeconds"] = CorrectedRolloutSeconds;
+        envelope["applicationVersion"] = documentOnly ? "configured-corrected-document" : "configured-corrected-image";
+        if (documentOnly) Settings()[DocumentProperty] = TargetLiteral;
+        else
+        {
+            workload["image"]!["reference"] = image;
+            workload["overrides"]!["replicas"] = CorrectedReplicas;
+            workload["overrides"]!["minReadySeconds"] = CorrectedMinReadySeconds;
+            workload["overrides"]!["rolloutSeconds"] = CorrectedRolloutSeconds;
+        }
+        var afterTemplate = documentOnly ? TemplateFingerprint() : "";
+        bool MatchesPlan(JsonElement member) => documentOnly ? MatchesDocumentPlan(member, previous, image, beforeTemplate, afterTemplate) :
+            MatchesRolloutPlan(member, previous, image);
         var fixedRevision = await Import();
         using var correction = await cli("created", ["changeset", "correct", fixedRevision.ApplicationRecordId.ToString(),
             fixedRevision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--deployment", original.DeploymentId,
@@ -197,13 +241,13 @@ internal static class ConfiguredCorrectiveCases
         if (proof.GetProperty("deploymentId"u8).GetString() != original.DeploymentId ||
             proof.GetProperty("expectedIncompleteDesiredGeneration"u8).GetInt64() != original.Generation ||
             proof.TryGetProperty("lastAppliedGeneration"u8, out _) || members.GetArrayLength() != 1 ||
-            !MatchesRolloutPlan(members[0], previous, image))
+            !MatchesPlan(members[0]))
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectivePlan); throw new InvalidOperationException("Configured corrective plan scope differs."); }
         using var checkedCorrection = await cli("current", ["plan", "check", planId]);
         var checkedPlan = checkedCorrection.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
         var checkedMembers = checkedPlan.GetProperty("correction"u8).GetProperty("members"u8);
         if (checkedPlan.GetProperty("planId"u8).GetString() != planId || checkedMembers.GetArrayLength() != 1 ||
-            !MatchesRolloutPlan(checkedMembers[0], previous, image))
+            !MatchesPlan(checkedMembers[0]))
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectivePlan); throw new InvalidOperationException("Configured corrective checked Plan differs."); }
         using var accepted = await cli("committed", ["changeset", "commit", changeId, "--plan", planId]);
         var acceptedCommit = accepted.RootElement.GetProperty("data"u8).GetProperty("commit"u8);
@@ -222,7 +266,8 @@ internal static class ConfiguredCorrectiveCases
             var awaitSite = ConfiguredCorrectiveWaitDiagnostics.AwaitSite.Unknown;
             try
             {
-                using var executed = await cli("resourcesReady", ["deployment", "generation", "execute", original.DeploymentId, generationArgument]);
+                using var executed = await ConfiguredNativeCli.RunCorrective(ConfiguredNativeCli.CorrectiveInvocation.Execute,
+                    () => cli("resourcesReady", ["deployment", "generation", "execute", original.DeploymentId, generationArgument]));
                 var progress = executed.RootElement.GetProperty("data"u8).GetProperty("progress"u8);
                 if (progress.GetProperty("deploymentId"u8).GetString() != original.DeploymentId ||
                     progress.GetProperty("generation"u8).GetInt64() != acceptedGeneration ||
@@ -231,7 +276,12 @@ internal static class ConfiguredCorrectiveCases
                     progress.GetProperty("resourcesReady"u8).GetProperty("checkpointId"u8).GetString() !=
                         ResourcesReadyCheckpointCodec.Decode(resourceProof).Id.ToString("D"))
                 { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectiveSubmit); throw new InvalidOperationException("Configured corrective admission scope differs."); }
-                using var submission = await cli("submitted", ["deployment", "generation", "submit", original.DeploymentId, generationArgument]);
+                using var submission = await ConfiguredNativeCli.RunCorrective(
+                    documentOnly ? ConfiguredNativeCli.CorrectiveInvocation.Submit : ConfiguredNativeCli.CorrectiveInvocation.LegacySubmit,
+                    () => runCli("submitted", ["deployment", "generation", "submit", original.DeploymentId, generationArgument], !documentOnly),
+                    documentOnly || !inspectFailedSubmit ? null : () => ConfiguredCorrectiveSubmitProof.CaptureAsync(lifetime, inspection =>
+                        ConfiguredCorrectiveSubmitProof.ReadAsync(contexts, id, acceptedGeneration, Guid.Parse(changeId),
+                            Guid.Parse(planId), ResourcesReadyCheckpointCodec.Decode(resourceProof).Id, previous.Uid, inspection)));
                 var submitted = submission.RootElement.GetProperty("data"u8).GetProperty("progress"u8);
                 var submittedId = submitted.GetProperty("submittedId"u8).GetString();
                 if (submitted.GetProperty("deploymentId"u8).GetString() != original.DeploymentId ||
@@ -285,7 +335,9 @@ internal static class ConfiguredCorrectiveCases
         var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == id && x.Generation == acceptedGeneration, token);
         var after = await admin.AppsV1.ReadNamespacedDeploymentAsync(receipt.Name, receipt.Namespace, cancellationToken: token);
         if (receipt.Uid != previous.Uid || receipt.Projection.Image != image ||
-            !MatchesRolloutProjection(after, receipt, CorrectedReplicas, CorrectedMinReadySeconds, CorrectedRolloutSeconds, requireReady: true) ||
+            !MatchesRolloutProjection(after, receipt, documentOnly ? InitialReplicas : CorrectedReplicas,
+                documentOnly ? InitialMinReadySeconds : CorrectedMinReadySeconds,
+                documentOnly ? InitialRolloutSeconds : CorrectedRolloutSeconds, requireReady: true) ||
             DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof != resourceProof ||
             await verify.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == id && x.Generation == original.Generation && x.Stage == "RetirementCompleted", token) ||
             await verify.ResourceManagement.CountAsync(x => x.Deployment == id && x.Resource == "db" && x.SourceGeneration == original.Generation, token) != 1 ||
@@ -308,8 +360,74 @@ internal static class ConfiguredCorrectiveCases
             await verify.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == id && x.Generation == acceptedGeneration && x.Stage == ResourcesReadyCheckpoint.Stage, token))
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CopiedProof); throw new InvalidOperationException("Correction copied Resource outputs or checkpoint instead of direct original proof."); }
         diagnostics.Complete();
-        Console.WriteLine("PASS configured-R08-real-Resources-first-install-correction-exact-UID-no-replay-retirement-Applied");
+        if (!documentOnly)
+        {
+            Console.WriteLine("PASS configured-R08-real-Resources-first-install-correction-exact-UID-no-replay-retirement-Applied");
+            return receipt;
+        }
+        var delivery = await RuntimeDelivery(receipt);
+        var prior = RuntimeBootstrapCodec.Decode(previous.Projection.Runtime!.Bootstrap);
+        if (delivery.Request.BindingId != prior.BindingId || delivery.Request.RevisionId == originalRevision ||
+            receipt.Projection.Runtime!.ServiceAccountUid != previous.Projection.Runtime.ServiceAccountUid ||
+            (await verify.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == id, token)).AppliedGeneration != acceptedGeneration)
+            throw new InvalidOperationException("Configured document correction authority or Applied differs.");
+        await RequireLiteral(delivery.Request, delivery.Headers, TargetLiteral);
+        try
+        {
+            await runtime!.DeliverRuntimeAsync(new() { BindingId = delivery.Request.BindingId, RevisionId = originalRevision },
+                delivery.Headers, cancellationToken: token);
+            throw new InvalidOperationException("Configured document correction retained obsolete delivery authority.");
+        }
+        catch (RpcException error) when (error.StatusCode == StatusCode.PermissionDenied) { }
+        Console.WriteLine("Q243 configured corrective document verified");
         return receipt;
+
+        async Task<(DeliverRuntimeConfigurationRequest Request, Metadata Headers)> RuntimeDelivery(DeploymentReceipt deployment)
+        {
+            var prepared = deployment.Projection.Runtime ?? throw new InvalidOperationException("Configured document runtime missing.");
+            var bootstrap = RuntimeBootstrapCodec.Decode(prepared.Bootstrap);
+            var selector = $"{DeploymentIntents.OwnerKey}={deployment.Owner:N},{DeploymentIntents.ManagedKey}={deployment.ManagedWorkload:N}";
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(token);
+            wait.CancelAfter(TimeSpan.FromSeconds(30));
+            while (true)
+            {
+                var sets = await admin.AppsV1.ListNamespacedReplicaSetAsync(deployment.Namespace, labelSelector: selector, limit: 32, cancellationToken: wait.Token);
+                var pods = await admin.CoreV1.ListNamespacedPodAsync(deployment.Namespace, labelSelector: selector, limit: 32, cancellationToken: wait.Token);
+                if (!string.IsNullOrEmpty(sets.Metadata.ContinueProperty) || !string.IsNullOrEmpty(pods.Metadata.ContinueProperty))
+                    throw new InvalidOperationException("Configured document recipient listing exceeds bound.");
+                var owned = sets.Items.Where(x => x.Metadata.OwnerReferences?.Any(y =>
+                    y.Controller == true && y.Kind == "Deployment" && y.Uid == deployment.Uid) == true &&
+                    x.Spec.Template.Spec.Containers.Any(c => c.Name == deployment.Projection.Container &&
+                        c.Env?.Any(e => e.Name == RuntimeBootstrap.Variable && e.Value == prepared.Bootstrap) == true))
+                    .Select(x => x.Metadata.Uid).ToHashSet(StringComparer.Ordinal);
+                var pod = pods.Items.FirstOrDefault(x => x.Metadata.DeletionTimestamp is null &&
+                    x.Metadata.OwnerReferences?.Any(y => y.Controller == true && y.Kind == "ReplicaSet" && owned.Contains(y.Uid)) == true &&
+                    x.Spec.ServiceAccountName == prepared.ServiceAccount &&
+                    x.Status?.Conditions?.Any(y => y.Type == "Ready" && y.Status == "True") == true);
+                if (pod is not null)
+                {
+                    var issued = await admin.CoreV1.CreateNamespacedServiceAccountTokenAsync(new Authenticationv1TokenRequest
+                    {
+                        Spec = new()
+                        {
+                            Audiences = [prepared.Audience], ExpirationSeconds = 600,
+                            BoundObjectRef = new() { ApiVersion = "v1", Kind = "Pod", Name = pod.Metadata.Name, Uid = pod.Metadata.Uid }
+                        }
+                    }, prepared.ServiceAccount, deployment.Namespace, cancellationToken: wait.Token);
+                    return (new() { BindingId = bootstrap.BindingId, RevisionId = bootstrap.Documents["settings"] },
+                        new() { { "authorization", "Bearer " + issued.Status.Token } });
+                }
+                await Task.Delay(100, wait.Token);
+            }
+        }
+
+        async Task RequireLiteral(DeliverRuntimeConfigurationRequest request, Metadata headers, string expected)
+        {
+            var reply = await runtime!.DeliverRuntimeAsync(request, headers, cancellationToken: token);
+            using var json = JsonDocument.Parse(reply.Json.Memory);
+            if (reply.RevisionId != request.RevisionId || json.RootElement.GetProperty("CorrectiveLiteral"u8).GetString() != expected)
+                throw new InvalidOperationException("Configured document delivery differs.");
+        }
 
         async Task<uint> ReadDatabaseOid()
         {

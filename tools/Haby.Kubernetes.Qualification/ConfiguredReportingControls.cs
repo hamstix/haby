@@ -16,7 +16,13 @@ internal static class ConfiguredReportingControls
         if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root)) throw new InvalidOperationException("Explicit source root required.");
         string Source(string file) => File.ReadAllText(Path.Combine(root, "tools/Haby.Kubernetes.Qualification", file + ".cs"));
         var configured = Source("ConfiguredDeploymentCases");
-        if (Regex.Matches(configured, "await WithHost\\(").Count != 5 ||
+        if (!Source("Program").Contains("profile: ConfiguredLifecycle.ForConfiguredMode(args[2])", StringComparison.Ordinal) ||
+            !File.ReadAllText(Path.Combine(root, "scripts/run-kubernetes-qualification.ps1"))
+                .Contains("elseif($ConfiguredDeployment){240}else{180}", StringComparison.Ordinal))
+            throw new InvalidOperationException("Configured document profile lost its real mode or hard-launcher binding.");
+        if (Regex.Matches(configured, "await WithHost\\(").Count != 4 ||
+            Regex.Matches(configured, "Task RunCorrection\\(bool withDocument\\) => WithHost\\(").Count != 1 ||
+            Regex.Matches(configured, "await RunCorrection\\(withDocument: (?:true|false)\\);").Count != 2 ||
             Regex.Matches(configured, "Task RunUpdate\\(\\) => WithHost\\(").Count != 1 ||
             Regex.Matches(configured, "await RunUpdate\\(\\);").Count != 2 ||
             Regex.Matches(configured, "await Startup\\(").Count != 4 ||
@@ -41,7 +47,8 @@ internal static class ConfiguredReportingControls
                 foreach (Match match in Regex.Matches(source, "Console\\.WriteLine\\(\"((?:Q243 configured|PASS configured-)[^\"]+)\"\\)"))
                 {
                     var line = match.Groups[1].Value;
-                    if (line.EndsWith(" failed", StringComparison.Ordinal) || line.Contains("Expired", StringComparison.Ordinal) ||
+                    if (line == "Q243 configured corrective document verified" || // Only the separate document contour emits this proof.
+                        line.EndsWith(" failed", StringComparison.Ordinal) || line.Contains("Expired", StringComparison.Ordinal) ||
                         line.Contains("DrainExhausted", StringComparison.Ordinal) || line.Contains("DrainOwnershipRefused", StringComparison.Ordinal)) continue;
                     var count = line.StartsWith("Q243 configured host-", StringComparison.Ordinal) ? 6 :
                         line.StartsWith("Q243 configured pod-startup", StringComparison.Ordinal) ? 4 : 1;
@@ -148,6 +155,77 @@ internal static class ConfiguredReportingControls
         }
         try { ConfiguredDeploymentCases.Check(false, "C07-complete-saved-projection-and-Pod-identity"); }
         catch (InvalidOperationException) { }
+        foreach (var (invocation, exit) in new[]
+        {
+            (ConfiguredNativeCli.CorrectiveInvocation.Execute, 1),
+            (ConfiguredNativeCli.CorrectiveInvocation.Submit, 0)
+        })
+        {
+            try
+            {
+                ConfiguredNativeCli.RunCorrective(invocation, () =>
+                {
+                    ConfiguredNativeCli.RequireProcessResult(exit, 0, "protected-output", "protected-error");
+                    throw new InvalidOperationException("Unexpected valid process result.");
+                }).GetAwaiter().GetResult();
+            }
+            catch (InvalidOperationException failure) when (failure.Message == "Configured CLI result invalid; output withheld.") { }
+        }
+        using (var response = ConfiguredNativeCli.RunCorrective(ConfiguredNativeCli.CorrectiveInvocation.Submit,
+            () => Task.FromResult(System.Text.Json.JsonDocument.Parse("{}"))).GetAwaiter().GetResult())
+        {
+            if (response.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+                throw new InvalidOperationException("Corrective CLI success result differs.");
+        }
+        var proofCalls = 0;
+        foreach (var output in new[] { "", """
+            {"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"stage":"Deployment","reason":"api-conflict","subject":"protected-subject","requiresInspection":true}}
+            """, """
+            {"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"stage":"Deployment","reason":"api-conflict","subject":"commit-secret-sentinel","requiresInspection":true}}
+            """, """
+            {"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"stage":"Deployment","reason":"api-conflict","subject":"never-connect","requiresInspection":false}}
+            """ })
+        {
+            try
+            {
+                ConfiguredNativeCli.RunCorrective(ConfiguredNativeCli.CorrectiveInvocation.LegacySubmit, () =>
+                {
+                    ConfiguredNativeCli.RequireProcessResult(1, 0, output, "", submit: true);
+                    throw new InvalidOperationException("Unexpected valid process result.");
+                }, output.Length == 0 ? () =>
+                {
+                    proofCalls++;
+                    throw new IOException("protected-unavailable");
+                } : null).GetAwaiter().GetResult();
+            }
+            catch (InvalidOperationException failure) when (failure.Message == "Configured CLI result invalid; output withheld.") { }
+        }
+        if (proofCalls != 1) throw new InvalidOperationException("Corrective failure observation count differs.");
+        try
+        {
+            ConfiguredNativeCli.RunCorrective(ConfiguredNativeCli.CorrectiveInvocation.LegacySubmit, () =>
+            {
+                ConfiguredNativeCli.RequireProcessResult(3, 0, "", "RPC failed: Internal\nSubmission response unavailable; protected-id", submit: true);
+                throw new InvalidOperationException("Unexpected valid process result.");
+            }).GetAwaiter().GetResult();
+        }
+        catch (InvalidOperationException failure) when (failure.Message == "Configured CLI result invalid; output withheld.") { }
+        foreach (var (exit, output, error, expected) in new[]
+        {
+            (1, "wrong-shape", "", "OtherEnvelope Unavailable None"),
+            (3, "", "protected-error", "Stderr Unavailable None"),
+            (3, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped"}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped"}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":[]}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"stage":"Deployment"}}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"requiresInspection":"true"}}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"requiresInspection":true,"stage":7}}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"requiresInspection":true,"reason":null}}""", "", "OtherEnvelope Unavailable None"),
+            (1, """{"formatVersion":1,"command":"deployment generation submit","outcome":"stopped","data":{"requiresInspection":false,"stage":"protected-stage","reason":"protected-reason"}}""", "", "SubmitStopped Unavailable Other"),
+            (3, """{"formatVersion":1,"command":"deployment generation submit","outcome":"unavailable","data":{"requiresInspection":true,"reason":"storage-unavailable"}}""", "", "SubmitUnavailable Unavailable StorageUnavailable")
+        })
+            if (StagedAcquisitionCases.ClassifyCorrectiveSubmitExit(exit, output, error) != expected)
+                throw new InvalidOperationException("Corrective Submit exit classification differs.");
         Console.WriteLine("Q243 configured cli-tail Output");
         Console.WriteLine("Q243 configured cli-tail Termination");
         // Full bounded supplemental rejection/read-only diagnosis, rather than

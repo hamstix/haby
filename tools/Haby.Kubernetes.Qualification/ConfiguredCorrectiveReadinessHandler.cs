@@ -18,8 +18,8 @@ internal sealed class ConfiguredCorrectiveReadinessHandler : ConfiguredDeploymen
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt) =>
         ((IInternalWorkloadUpdatePlanner)inner).CaptureUpdate(previous, target, targetVersion, intent, receipt);
     public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-        string targetVersion, string intent, string receipt) =>
-        ((IInternalWorkloadCorrectionPlanner)inner).CaptureCorrectiveUpdate(previous, target, targetVersion, intent, receipt);
+        string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null) =>
+        ((IInternalWorkloadCorrectionPlanner)inner).CaptureCorrectiveUpdate(previous, target, targetVersion, intent, receipt, document);
     public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) =>
         ((IInternalWorkloadCorrectionPlanner)inner).CaptureConfirmedObject(previous, intent, receipt);
     public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion,

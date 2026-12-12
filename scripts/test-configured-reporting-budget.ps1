@@ -16,6 +16,17 @@ foreach($name in @('full','negative')){
     $bytes=[Text.Encoding]::UTF8.GetByteCount($text)
     Write-Output "Configured envelope $name`: producer-records=$count utf8-bytes=$bytes characters=$($text.Length) parser=$($parsed.Status)"
     if($parsed.Status -cne 'valid' -or $parsed.HasFailure -ne ($name -ceq 'negative')){throw 'Whole configured caller envelope exceeds diagnostic budget or loses failure.'}
+    if($name -ceq 'negative'){
+        $native=@($parsed.Records | Where-Object {$_ -cmatch '^Diagnostic workload: configured corrective-cli '})
+        if($native.Count -ne 7 -or 'Diagnostic workload: configured corrective-cli Execute ExitCode' -cnotin $native -or
+            'Diagnostic workload: configured corrective-cli Submit StandardError' -cnotin $native -or
+            'Diagnostic workload: configured corrective-cli Submit ExitCode NoBody Unavailable None Rejected NoStderr' -cnotin $native -or
+            'Diagnostic workload: configured corrective-cli Submit ExitCode SubmitStopped Deployment ApiConflict Rejected NoStderr' -cnotin $native -or
+            @($native | Where-Object {$_ -ceq 'Diagnostic workload: configured corrective-cli Submit ExitCode OtherEnvelope Unavailable None'}).Count -ne 2 -or
+            'Diagnostic workload: configured corrective-cli Submit ExitCode Stderr Unavailable None Transport RpcInternal' -cnotin $native -or
+            'Diagnostic workload: configured corrective-submit-proof Unavailable Unknown Unknown' -cnotin $parsed.Records -or
+            $text -cmatch 'protected-id|protected-unavailable|protected-output|protected-error|protected-subject|protected-stage|protected-reason|commit-secret-sentinel|never-connect'){throw 'Corrective CLI failure attribution differs or leaks process text.'}
+    }
     if($parsed.Records.Count -gt 256 -or $bytes -gt 1048576){throw 'Configured envelope budget widened.'}
     foreach($proof in @('Diagnostic workload: configured corrective Submitted','Diagnostic workload: configured corrective Wait true true true applied Ready ready LastAdapter unknown')){
         if($proof -cnotin $parsed.Records){throw 'Whole envelope lost submitted/latest wait record.'}
@@ -68,6 +79,19 @@ $legacy=@($full | Where-Object {$_ -cnotmatch '^PASS configured-[RU][0-9]{2}-'})
 $legacy+=@($full | Where-Object {$_ -cmatch '^PASS configured-R[0-9]{2}-' -and $_ -cnotmatch '^PASS configured-R08-'})
 $r08='R08-real-Resources-first-install-correction-exact-UID-no-replay-retirement-Applied'
 $r08Pass='PASS configured-'+$r08
+$documentLine='Q243 configured corrective document verified'
+$withDocument="$prefix$documentLine"
+$document=Read-QualificationWorkloadEvidence configured $withDocument '' -ConfiguredDocument
+if($document.Status -cne 'valid' -or
+    @($document.Records | Where-Object {$_ -ceq 'Diagnostic workload: configured corrective document verified'}).Count -ne 1 -or
+    (Read-QualificationWorkloadEvidence configured $withDocument '').Status -cne 'invalid' -or
+    (Read-QualificationWorkloadEvidence configured "$withDocument`n$documentLine" '' -ConfiguredDocument).Status -cne 'invalid' -or
+    (Read-QualificationWorkloadEvidence configured "$withDocument private-value" '' -ConfiguredDocument).Status -cne 'invalid' -or
+    (Read-QualificationWorkloadEvidence configured $withDocument '' -FocusedConfiguredUpdate -ConfiguredDocument).Status -cne 'invalid'){
+    throw 'Configured document evidence accepted an unsupported shape.'
+}
+'PASS configured document has its own closed proof without History R08'
+
 $legacyU01='U01-public-update-remains-closed'
 $currentU01='U01-public-image-update-plan-and-current-check'
 $legacy+=@($full | Where-Object {$_ -cmatch '^PASS configured-U[0-9]{2}-'} | Sort-Object -CaseSensitive |

@@ -66,3 +66,28 @@ $bounded=$entry+("$timing`n")+("Q243 configured cleanup-namespace start`n"*254)
 $exact=Read-QualificationWorkloadEvidence configured $bounded ''
 if($exact.Status -cne 'valid' -or $exact.Records.Count -ne 256){throw 'Fixed handoffs changed the record cap.'}
 if((Read-QualificationWorkloadEvidence configured ($bounded+"Q243 configured retirement NamespaceAbsence Canceled") '').Status -cne 'oversized'){throw 'New failure site bypassed the record cap.'}
+
+foreach($suffix in @('Execute OpenCategory','Other ExitCode','Submit StandardError protected-value',
+    'Execute ExitCode SubmitStopped Deployment ApiConflict','Submit StandardError SubmitStopped Deployment ApiConflict',
+    'Submit ExitCode NoBody Deployment None','Submit ExitCode OtherEnvelope Unavailable Other',
+    'Submit ExitCode SubmitStopped Deployment protected-value')){
+    if((Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`nQ243 configured corrective-cli "+$suffix) '').Status -cne 'invalid'){
+        throw 'Open corrective CLI evidence accepted.'
+    }
+}
+
+$submitFailure="Q243 configured entry start`nQ243 configured corrective-cli Submit ExitCode Stderr Unavailable None Transport RpcInternal`n"
+foreach($suffix in @('Complete Confirmed Confirmed','Complete Missing Missing','Complete Unconfirmed Missing',
+    'Complete Ambiguous Ambiguous','Canceled Unknown Unknown','Unavailable Unknown Unknown','Insufficient Unknown Unknown')){
+    if((Read-QualificationWorkloadEvidence configured ($submitFailure+'Q243 configured corrective-submit-proof '+$suffix) '').Status -cne 'valid'){
+        throw 'Closed corrective Submit proof was refused.'
+    }
+}
+foreach($suffix in @('Complete Missing Confirmed','Complete private Missing','Canceled Missing Missing','Unavailable Unknown Confirmed')){
+    if((Read-QualificationWorkloadEvidence configured ($submitFailure+'Q243 configured corrective-submit-proof '+$suffix) '').Status -cne 'invalid'){
+        throw 'Ambiguous or open corrective Submit proof accepted.'
+    }
+}
+if((Read-QualificationWorkloadEvidence configured "Q243 configured entry start`nQ243 configured corrective-submit-proof Complete Missing Missing" '').Status -cne 'invalid'){
+    throw 'Corrective Submit proof missing prior failure binding.'
+}

@@ -181,7 +181,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (handler is not IInternalReadinessHandler || handler is not IInternalRecipientObserver)
                 throw new InvalidDataException("Complete corrective CREATE continuation unavailable.");
             var image = ((IInternalWorkloadCorrectionPlanner)handler).CaptureCorrection(previous, oldVersion, inputs, target.ApplicationVersion.Value, subject);
-            significantInput |= image.PreviousImage != image.TargetImage || image.Replicas is not null || image.MinReadySeconds is not null || image.RolloutSeconds is not null;
+            significantInput |= image.PreviousImage != image.TargetImage || image.Replicas is not null || image.MinReadySeconds is not null || image.RolloutSeconds is not null || image.Document is not null;
+            var document = image.Document;
+            if (document is not null && (document.Component != subject.Component.Value || document.Workload != subject.Id.Value))
+                image = image with { Document = null };
             var managed = stable.SingleOrDefault(x => x.Component == subject.Component.Value && x.Workload == subject.Id.Value);
             var history = await db.ActionIntents.AsNoTracking().Where(x => x.DeploymentId == owner.Id && x.SubjectKind == "Workload" && x.Component == subject.Component.Value && x.LocalId == subject.Id.Value && x.OutputContract == handler.Contract.OutputContract)
                 .OrderBy(x => x.Generation).ThenBy(x => x.OperationId).Take(257).ToArrayAsync(token);
@@ -221,7 +224,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                     originalInputs, subject, originalProvider, PreparedConfiguration(last.Intent.ProviderKind, providerRevision), originalVersion, last.Intent.Marker,
                     managed.Id, InternalPlacementInput.Decode(originalProvider.Placement!).Declaration);
                 context = await InternalDurableActions.UpdateContextAsync(db, origin, context, (IInternalActionHandler)originalHandler, token);
-                _ = originalHandler.CaptureCorrectiveUpdate(context, inputs, target.ApplicationVersion.Value, last.Intent.Payload, last.Output.Payload);
+                _ = originalHandler.CaptureCorrectiveUpdate(context, inputs, target.ApplicationVersion.Value, last.Intent.Payload, last.Output.Payload, document);
                 var attempt = await db.DurableOperationAttempts.AsNoTracking().SingleOrDefaultAsync(x => x.AttemptId == last.Operation.CurrentAttemptId && x.DeploymentId == owner.Id &&
                     x.Generation == last.Intent.Generation && x.OperationId == last.Intent.OperationId && x.AttemptNumber == last.Operation.AttemptNumber, token);
                 if (attempt?.FinishedAt is null || attempt.DispatchedAt is null || attempt.DispatchedAt != last.Operation.DispatchedAt ||

@@ -5,15 +5,164 @@ using Grpc.Core;
 using Haby.Application;
 using Haby.Domain;
 using Haby.Kubernetes;
+using Haby.Persistence.PostgreSql;
 using GenerationReadinessMember = Haby.Operator.Contracts.GenerationReadinessMember;
 using static ConfiguredCorrectiveWaitDiagnostics.AwaitSite;
 
 // Data-only producer controls. Never connect to Host, PostgreSQL or Kubernetes.
 internal static class ConfiguredCorrectiveWaitControls
 {
+    private static async Task CheckFailedSubmitProof()
+    {
+        const string input = "fixture-fingerprint";
+        var id = Guid.CreateVersion7();
+        var origin = new RolloutOrigin("Workload/api/main", id, "fixture-operation", id, null, "fixture-receipt", "fixture-hash");
+        var checkpoint = new GenerationStageCheckpointRow
+        {
+            Id = id, DeploymentId = id, Generation = 2, FormatVersion = 1, InputFingerprint = input,
+            EvidenceJson = RolloutJson.Encode(new SubmittedProof(1, "WorkloadsSubmitted", id, 2, input, [origin]))
+        };
+        checkpoint.EvidenceFingerprint = ResourcesReadyCheckpointCodec.Hash(checkpoint.EvidenceJson);
+        using var lifetime = new ConfiguredLifecycle(report: _ => { });
+        var completed = ConfiguredCorrectiveSubmitProof.Evaluate(input, ConfiguredCorrectiveSubmitProof.Evidence.Confirmed, origin, [checkpoint]);
+        var read = await ConfiguredCorrectiveSubmitProof.CaptureAsync(lifetime, _ => Task.FromResult(completed));
+        var absent = ConfiguredCorrectiveSubmitProof.Evaluate(input, ConfiguredCorrectiveSubmitProof.Evidence.Missing, null, []);
+        var independent = ConfiguredCorrectiveSubmitProof.Evaluate(input, ConfiguredCorrectiveSubmitProof.Evidence.Confirmed, origin, []);
+        var ambiguous = ConfiguredCorrectiveSubmitProof.Evaluate(input, ConfiguredCorrectiveSubmitProof.Evidence.Confirmed, origin, [checkpoint, checkpoint]);
+        var foreign = ConfiguredCorrectiveSubmitProof.Evaluate(input, ConfiguredCorrectiveSubmitProof.Evidence.Confirmed,
+            origin with { DispatchAttempt = Guid.CreateVersion7() }, [checkpoint]);
+        var canceled = await ConfiguredCorrectiveSubmitProof.CaptureAsync(lifetime, _ => throw new OperationCanceledException());
+        var failed = await ConfiguredCorrectiveSubmitProof.CaptureAsync(lifetime, _ => throw new IOException("protected-unavailable"));
+        var clock = new MigrationPodSnapshotControls.ManualClock();
+        using var bounded = new ConfiguredLifecycle(clock: clock, report: _ => { });
+        var late = await ConfiguredCorrectiveSubmitProof.CaptureAsync(bounded, _ =>
+        {
+            clock.Advance(TimeSpan.FromSeconds(2), dispatchTimers: false);
+            return Task.FromResult(completed);
+        });
+        clock.Advance(TimeSpan.FromSeconds(145), dispatchTimers: false);
+        var invokedWithoutRoom = false;
+        var insufficient = await ConfiguredCorrectiveSubmitProof.CaptureAsync(bounded, _ =>
+        {
+            invokedWithoutRoom = true;
+            return Task.FromResult(completed);
+        });
+        if (read.Record != "Q243 configured corrective-submit-proof Complete Confirmed Confirmed" ||
+            absent.Record != "Q243 configured corrective-submit-proof Complete Missing Missing" ||
+            independent.Record != "Q243 configured corrective-submit-proof Complete Confirmed Missing" ||
+            ambiguous.Record != "Q243 configured corrective-submit-proof Complete Confirmed Ambiguous" || foreign != ambiguous ||
+            canceled.Record != "Q243 configured corrective-submit-proof Canceled Unknown Unknown" ||
+            failed.Record != "Q243 configured corrective-submit-proof Unavailable Unknown Unknown" ||
+            late != canceled || insufficient.Record != "Q243 configured corrective-submit-proof Insufficient Unknown Unknown" ||
+            invokedWithoutRoom)
+            throw new InvalidOperationException("Failed corrective Submit evidence differs.");
+    }
+
+    private sealed class CorrectiveCaptureSpy : IInternalActionHandler, IInternalWorkloadUpdatePlanner, IInternalWorkloadCorrectionPlanner
+    {
+        internal readonly DurableActionPayload Expected = new("fixture", "{}");
+        internal CorrectiveDocumentDelta? Document { get; set; }
+        internal int Calls { get; private set; }
+
+        public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
+            string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null)
+        {
+            if (targetVersion != "target" || intent != "intent" || receipt != "receipt" || !ReferenceEquals(document, Document))
+                throw new InvalidOperationException("Corrective capture arguments differ.");
+            Calls++;
+            return Expected;
+        }
+
+        public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target,
+            string targetVersion, string intent, string receipt) =>
+            throw new InvalidOperationException("Corrective wrapper used ordinary UPDATE capture.");
+
+        public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) =>
+            throw new NotSupportedException();
+        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion,
+            DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject) => throw new NotSupportedException();
+        public InternalActionContract Contract => throw new NotSupportedException();
+        public bool ObservationRecovery => false;
+        public string Prepare(InternalActionContext context) => throw new NotSupportedException();
+        public bool Validate(InternalActionContext context, string payload) => throw new NotSupportedException();
+        public bool ValidateReceipt(InternalActionContext context, string payload, string receipt, bool observation) =>
+            throw new NotSupportedException();
+        public ValueTask<InternalActionResult> ExecuteAsync(InternalActionContext context, string payload, CancellationToken token) =>
+            throw new NotSupportedException();
+        public ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token) =>
+            throw new NotSupportedException();
+    }
+
+    private static void CheckCorrectiveWrapperCapture()
+    {
+        var inner = new CorrectiveCaptureSpy();
+        IInternalWorkloadCorrectionPlanner wrapper = new ConfiguredCorrectiveReadinessHandler(inner, new());
+        var failures = new List<Exception>();
+        foreach (var document in new CorrectiveDocumentDelta?[]
+        {
+            null,
+            new("api", "main", "settings", ResourcesReadyCheckpointCodec.Hash("property"),
+                ResourcesReadyCheckpointCodec.Hash("before"), ResourcesReadyCheckpointCodec.Hash("after"))
+        })
+        {
+            inner.Document = document;
+            try
+            {
+                if (!ReferenceEquals(inner.Expected, wrapper.CaptureCorrectiveUpdate(null!, null!, "target", "intent", "receipt", document)))
+                    throw new InvalidOperationException("Corrective wrapper replaced the captured delta.");
+            }
+            catch (Exception failure) { failures.Add(failure); }
+        }
+        if (failures.Count != 0) throw new AggregateException("Corrective wrapper capture failed.", failures);
+        if (inner.Calls != 2) throw new InvalidOperationException("Corrective wrapper capture count differs.");
+    }
+
+    private static void CheckDocumentBudget()
+    {
+        static void Require(bool valid)
+        {
+            if (!valid) throw new InvalidOperationException("Configured document lifecycle or routing differs.");
+        }
+
+        var document = ConfiguredLifecycle.ForConfiguredMode("--configured-document");
+        Require(document == ConfiguredLifecycle.Profile.Document);
+        foreach (var mode in new[] { "--configured-deployment", "--configured-history", "--configured-update-diagnostic" })
+        {
+            var profile = ConfiguredLifecycle.ForConfiguredMode(mode);
+            using var standard = new ConfiguredLifecycle(clock: new MigrationPodSnapshotControls.ManualClock(), report: _ => { }, profile: profile);
+            Require(profile == ConfiguredLifecycle.Profile.Standard && standard.Functional.Remaining == TimeSpan.FromSeconds(150) &&
+                standard.Remaining == TimeSpan.FromSeconds(240));
+        }
+
+        var clock = new MigrationPodSnapshotControls.ManualClock();
+        using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, profile: document);
+        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(180) && lifetime.Remaining == TimeSpan.FromSeconds(230));
+        using (var normal = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli))
+        {
+            Require(normal.Remaining == TimeSpan.FromSeconds(30));
+            normal.Complete();
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(179));
+        using var final = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli);
+        Require(final.Remaining == TimeSpan.FromSeconds(1) && lifetime.Remaining == TimeSpan.FromSeconds(51));
+        clock.Advance(TimeSpan.FromSeconds(1), dispatchTimers: false);
+        Require(final.Remaining == TimeSpan.Zero && lifetime.Functional.Remaining == TimeSpan.Zero &&
+            lifetime.Remaining == TimeSpan.FromSeconds(50) && !lifetime.Token.IsCancellationRequested);
+        try { final.Complete(); throw new InvalidOperationException("Late document child completion accepted."); }
+        catch (OperationCanceledException) { }
+        try { lifetime.Functional.Complete(); throw new InvalidOperationException("Late History functional completion accepted."); }
+        catch (OperationCanceledException) { }
+        clock.Advance(TimeSpan.FromSeconds(50));
+        Require(lifetime.Token.IsCancellationRequested && lifetime.Remaining == TimeSpan.Zero);
+    }
+
     internal static void Run()
     {
+        CheckDocumentBudget();
+        CheckCorrectiveWrapperCapture();
         CheckRolloutProof();
+        CheckFailedSubmitProof().GetAwaiter().GetResult();
         var original = Console.Out;
         void Scenario(string name, Action action, int expected, bool failed)
         {
@@ -140,6 +289,29 @@ internal static class ConfiguredCorrectiveWaitControls
                 ImmutableSortedDictionary<string, string>.Empty, [], ImmutableSortedDictionary<string, Haby.Kubernetes.Contracts.ContainerPort>.Empty, new(null, null, null)),
             ConfirmationSource.Response);
         var target = prior with { KubernetesGeneration = 2, Projection = prior.Projection with { Replicas = 2, Image = image, MinReadySeconds = 1, ProgressDeadlineSeconds = 599 } };
+        var accepted = Guid.CreateVersion7();
+        var marker = Guid.CreateVersion7();
+        var managed = Guid.CreateVersion7();
+        var binding = new KubernetesBinding(EnvironmentRecordId.New().ToString(), ProviderInstanceId.New().ToString(), 1, "haby.kubernetes/v1");
+        var intent = new DeploymentIntent(4, binding, "api", "main", "fixture", 1, prior.Namespace, prior.Name,
+            accepted, managed, 2, marker, target.Projection, prior.Uid, prior.Projection);
+        var receipt = target with { Binding = binding, Owner = accepted, TargetGeneration = 2, Operation = marker, ManagedWorkload = managed };
+        var row = new DurableActionIntentRow { DeploymentId = accepted, Generation = 2, Marker = marker,
+            ManagedIdentity = managed, Component = "api", LocalId = "main", Payload = DeploymentIntents.Encode(intent) };
+        if (!ConfiguredCorrectiveSubmitProof.MatchesReceipt(row, intent, receipt, prior.Uid, false))
+            throw new InvalidOperationException("Exact corrective receipt refused.");
+        foreach (var (foreignIntent, foreignReceipt) in new[]
+        {
+            (intent with { Owner = managed }, receipt with { Owner = managed }),
+            (intent with { TargetGeneration = 3 }, receipt with { TargetGeneration = 3 }),
+            (intent with { Operation = accepted }, receipt with { Operation = accepted }),
+            (intent with { ManagedWorkload = marker }, receipt with { ManagedWorkload = marker })
+        })
+        {
+            row.Payload = DeploymentIntents.Encode(foreignIntent);
+            if (ConfiguredCorrectiveSubmitProof.MatchesReceipt(row, foreignIntent, foreignReceipt, prior.Uid, false))
+                throw new InvalidOperationException("Foreign corrective receipt accepted.");
+        }
         using var plan = JsonDocument.Parse("""
             {"componentId":"api","workloadId":"main","confirmedObjectIdentity":"same-uid",
              "previousImage":"registry.invalid/haby/absent:never","targetImage":"registry.example/app:corrected",
@@ -152,6 +324,25 @@ internal static class ConfiguredCorrectiveWaitControls
         using var changedPlan = JsonDocument.Parse(plan.RootElement.GetRawText().Replace("\"targetReplicas\":2", "\"targetReplicas\":1", StringComparison.Ordinal));
         if (ConfiguredCorrectiveCases.MatchesRolloutPlan(changedPlan.RootElement, prior, image))
             throw new InvalidOperationException("Configured corrective stale replica Plan accepted.");
+
+        var sameImage = prior with { Projection = prior.Projection with { Image = image } };
+        const string previousTemplate = "exact-before";
+        const string targetTemplate = "exact-target";
+        var property = Haby.Application.ResourcesReadyCheckpointCodec.Hash("CorrectiveLiteral");
+        using var document = JsonDocument.Parse($$"""
+            {
+              "componentId":"api","workloadId":"main","confirmedObjectIdentity":"same-uid",
+              "previousImage":"{{image}}","targetImage":"{{image}}",
+              "documentDelta":{"documentId":"settings","propertyFingerprint":"{{property}}",
+                "previousFingerprint":"{{previousTemplate}}","targetFingerprint":"{{targetTemplate}}"}
+            }
+            """);
+        if (!ConfiguredCorrectiveCases.MatchesDocumentPlan(document.RootElement, sameImage, image, previousTemplate, targetTemplate) ||
+            ConfiguredCorrectiveCases.MatchesDocumentPlan(document.RootElement, sameImage, "foreign-image", previousTemplate, targetTemplate) ||
+            ConfiguredCorrectiveCases.MatchesDocumentPlan(document.RootElement, sameImage with { Uid = "foreign" }, image, previousTemplate, targetTemplate) ||
+            ConfiguredCorrectiveCases.MatchesDocumentPlan(document.RootElement, sameImage, image, previousTemplate, "foreign-template") ||
+            ConfiguredCorrectiveCases.MatchesDocumentPlan(plan.RootElement, sameImage, image, previousTemplate, targetTemplate))
+            throw new InvalidOperationException("Configured corrective document Plan proof differs.");
 
         var live = new V1Deployment
         {

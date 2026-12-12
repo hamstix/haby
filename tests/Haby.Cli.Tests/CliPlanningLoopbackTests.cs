@@ -195,7 +195,14 @@ public sealed partial class CliLoopbackTests
                         new CorrectiveMemberReview { ComponentId = "api", WorkloadId = "main",
                             State = CorrectiveMemberState.NeverConfirmedInitialCreate,
                             PreviousImage = "registry.example/app:bad", TargetImage = "registry.example/app:v2", PreviousReplicas = 1, TargetReplicas = 2,
-                            PreviousMinReadySeconds = 0, TargetMinReadySeconds = 1, PreviousRolloutSeconds = 600, TargetRolloutSeconds = 599 }
+                            PreviousMinReadySeconds = 0, TargetMinReadySeconds = 1, PreviousRolloutSeconds = 600, TargetRolloutSeconds = 599 },
+                        new CorrectiveMemberReview { ComponentId = "worker", WorkloadId = "main",
+                            State = CorrectiveMemberState.ConfirmedOwned, ManagedIdentity = ChangeId, OriginGeneration = 2,
+                            OperationId = "confirmed-worker", AttemptId = PlanId, ConfirmedObjectIdentity = "deployment-uid",
+                            ConfirmedImage = "registry.example/worker:v1", PreviousImage = "registry.example/worker:v1",
+                            TargetImage = "registry.example/worker:v1", Documents = { "settings" },
+                            DocumentDelta = new() { DocumentId = "settings", PropertyFingerprint = new('3', 64),
+                                PreviousFingerprint = new('4', 64), TargetFingerprint = new('5', 64) } }
                     }
                 };
                 return Task.FromResult(new PlanningReply { Status = PlanningStatus.Current, Plan = plan });
@@ -312,6 +319,10 @@ public sealed partial class CliLoopbackTests
                             if (format == "json") Assert.Contains("targetReplicas", text);
                             Assert.Contains(format == "json" ? "previousMinReadySeconds" : "Minimum ready seconds: 0 -> 1", text);
                             Assert.Contains(format == "json" ? "previousRolloutSeconds" : "Rollout seconds: 600 -> 599", text);
+                            Assert.Contains(format == "json" ? "documentDelta" : "Document settings", text);
+                            Assert.Contains(new string('3', 64), text);
+                            Assert.Contains(new string('4', 64), text);
+                            Assert.Contains(new string('5', 64), text);
                         }
                         if (command == "changeset correct") Assert.Contains(format == "json" ? "expectedIncompleteDesiredGeneration" : "expected incomplete generation 2", text);
                         if (format != "json") return;

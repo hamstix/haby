@@ -12,7 +12,10 @@ internal sealed record CliCorrectiveMember(string ComponentId, string WorkloadId
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PreviousMinReadySeconds,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetMinReadySeconds,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PreviousRolloutSeconds,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetRolloutSeconds);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetRolloutSeconds,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CliCorrectiveDocumentDelta? DocumentDelta);
+internal sealed record CliCorrectiveDocumentDelta(string DocumentId, string PropertyFingerprint, string PreviousFingerprint,
+    string TargetFingerprint);
 internal sealed record CliCorrectivePublication(string PermissionId, string BindingId, string RevisionId, bool Revoked);
 internal sealed record CliCorrectivePlan(string DeploymentId, long ExpectedIncompleteDesiredGeneration, long? LastAppliedGeneration,
     string OriginalPlanId, string OriginalChangeSetId, string ResourcesReadyCheckpointId, string ResourcesReadyFingerprint,
@@ -42,6 +45,7 @@ internal static partial class PlanningPresentation
             correction.ConfirmedObjectCount is < 0 or > 1024 || correction.PreparationCount is < 0 or > 2048 ||
             correction.Members.Count is < 1 or > 512 || correction.InheritedPublications.Count > 1024 ||
             correction.Members.Select(x => (x.ComponentId, x.WorkloadId)).Distinct().Count() != correction.Members.Count ||
+            correction.Members.Count(x => x.DocumentDelta is not null) > 1 ||
             correction.InheritedPublications.Select(x => x.PermissionId).Distinct(StringComparer.Ordinal).Count() != correction.InheritedPublications.Count)
             throw InvalidCorrection();
 
@@ -80,6 +84,12 @@ internal static partial class PlanningPresentation
                 member.HasPreviousMinReadySeconds && (member.PreviousRolloutSeconds <= member.PreviousMinReadySeconds ||
                     member.TargetRolloutSeconds <= member.TargetMinReadySeconds)))
             throw InvalidCorrection();
+        var delta = member.DocumentDelta;
+        if (delta is not null && (state != "confirmedOwned" || !member.Documents.Contains(delta.DocumentId) ||
+            !Hash(delta.PropertyFingerprint) || !Hash(delta.PreviousFingerprint) || !Hash(delta.TargetFingerprint) ||
+            delta.PreviousFingerprint == delta.TargetFingerprint || member.PreviousImage != member.TargetImage ||
+            member.HasPreviousReplicas || member.HasPreviousMinReadySeconds || member.HasPreviousRolloutSeconds))
+            throw InvalidCorrection();
         return new(member.ComponentId, member.WorkloadId, state, member.HasManagedIdentity ? member.ManagedIdentity : null,
             member.HasOriginGeneration ? member.OriginGeneration : null, member.HasOperationId ? member.OperationId : null,
             member.HasAttemptId ? member.AttemptId : null, member.PreviousImage, member.TargetImage, member.Documents.ToArray(),
@@ -88,7 +98,8 @@ internal static partial class PlanningPresentation
             member.HasPreviousMinReadySeconds ? member.PreviousMinReadySeconds : null,
             member.HasTargetMinReadySeconds ? member.TargetMinReadySeconds : null,
             member.HasPreviousRolloutSeconds ? member.PreviousRolloutSeconds : null,
-            member.HasTargetRolloutSeconds ? member.TargetRolloutSeconds : null);
+            member.HasTargetRolloutSeconds ? member.TargetRolloutSeconds : null,
+            delta is null ? null : new(delta.DocumentId, delta.PropertyFingerprint, delta.PreviousFingerprint, delta.TargetFingerprint));
     }
 
     private static CliCorrectivePublication Publication(CorrectivePublicationReview publication) =>
@@ -117,6 +128,8 @@ internal sealed partial class CliTextPresenter
                 _output.WriteLine($"Minimum ready seconds: {previousMinReady} -> {member.TargetMinReadySeconds}.");
             if (member.PreviousRolloutSeconds is { } previousRollout)
                 _output.WriteLine($"Rollout seconds: {previousRollout} -> {member.TargetRolloutSeconds}.");
+            if (member.DocumentDelta is { } document)
+                _output.WriteLine($"Document {document.DocumentId}; property fingerprint: {document.PropertyFingerprint}; template: {document.PreviousFingerprint} -> {document.TargetFingerprint}.");
             if (member.ConfirmedObjectIdentity is { } identity)
                 _output.WriteLine($"Confirmed object: {identity}; confirmed image: {member.ConfirmedImage}; origin generation: {member.OriginGeneration}; operation: {member.OperationId}; attempt: {member.AttemptId}.");
         }

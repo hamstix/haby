@@ -2,6 +2,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Haby.Application;
+using Haby.Domain;
+using Haby.Kubernetes.Contracts;
 
 namespace Haby.Kubernetes;
 
@@ -13,20 +15,107 @@ internal static class WorkloadUpdateInputs
     internal static bool Same(DurablePlanningInputs previous, DurablePlanningInputs target,
         ProviderInput.Workload? deliveryTransition = null, bool correctiveSettings = false)
     {
-        previous.Validate(); target.Validate();
-        if (previous.Environment != target.Environment || previous.EnvironmentKey != target.EnvironmentKey ||
-            previous.Revision.ApplicationRecordId != target.Revision.ApplicationRecordId ||
-            previous.Providers.Entries.Count != target.Providers.Entries.Count ||
-            previous.Providers.Entries.Any(x => !target.Providers.Entries.TryGetValue(x.Key, out var value) || x.Value != value)) return false;
-        return Semantic(ConfigurationPlanningSnapshotCodec.Encode(previous.Configuration!), deliveryTransition, correctiveSettings) ==
-            Semantic(ConfigurationPlanningSnapshotCodec.Encode(target.Configuration!), deliveryTransition, correctiveSettings);
+        if (!SameProviders(previous, target)) return false;
+        return Semantic(Snapshot(previous), deliveryTransition, correctiveSettings) ==
+            Semantic(Snapshot(target), deliveryTransition, correctiveSettings);
     }
 
-    private static string Semantic(string json, ProviderInput.Workload? deliveryTransition, bool correctiveSettings)
+    private static bool SameProviders(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
-        // Match ConfigurationPlanningSnapshotCodec: accepted Profile wrappers can exceed the default depth.
-        var root = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { MaxDepth = 160 })!.AsObject();
+        previous.Validate(); target.Validate();
+        return previous.Environment == target.Environment && previous.EnvironmentKey == target.EnvironmentKey &&
+            previous.Revision.ApplicationRecordId == target.Revision.ApplicationRecordId &&
+            previous.Providers.Entries.Count == target.Providers.Entries.Count &&
+            previous.Providers.Entries.All(x => target.Providers.Entries.TryGetValue(x.Key, out var value) && x.Value == value);
+    }
+
+    private static JsonObject Snapshot(DurablePlanningInputs inputs)
+    {
+        // Match the accepted configuration snapshot depth, including Profile wrappers.
+        var root = JsonNode.Parse(ConfigurationPlanningSnapshotCodec.Encode(inputs.Configuration!),
+            documentOptions: new JsonDocumentOptions { MaxDepth = 160 })!.AsObject();
         root.Remove("revision");
+        return root;
+    }
+
+    internal static CorrectiveDocumentDelta? CaptureDocumentDelta(DurablePlanningInputs previous, DurablePlanningInputs target)
+    {
+        if (!SameProviders(previous, target) || !previous.Acquisitions.Equals(target.Acquisitions) ||
+            previous.Acquisitions.WorkloadAdoption is not null)
+            throw InvalidDocumentDelta();
+
+        var before = Snapshot(previous);
+        var after = Snapshot(target);
+        var manifest = previous.Providers.Declaration.Spec.Components;
+        var targetManifest = target.Providers.Declaration.Spec.Components;
+        CorrectiveDocumentDelta? result = null;
+        foreach (var (componentId, component) in manifest)
+        {
+            if (!targetManifest.TryGetValue(componentId, out var targetComponent)) throw InvalidDocumentDelta();
+            foreach (var (documentId, document) in component.Documents)
+            {
+                if (!targetComponent.Documents.TryGetValue(documentId, out var targetDocument)) throw InvalidDocumentDelta();
+                if (document is not NormalizedStructuredDocument { Format: StructuredDocumentFormat.Json, Template: ConfigurationObject oldTemplate } ||
+                    targetDocument is not NormalizedStructuredDocument { Format: StructuredDocumentFormat.Json, Template: ConfigurationObject newTemplate } ||
+                    oldTemplate.Equals(newTemplate)) continue;
+                if (result is not null) throw InvalidDocumentDelta();
+
+                var changed = oldTemplate.Members.Keys.Union(newTemplate.Members.Keys, StringComparer.Ordinal).Where(key =>
+                    !oldTemplate.Members.TryGetValue(key, out var value) || !newTemplate.Members.TryGetValue(key, out var next) || !value.Equals(next)).ToArray();
+                if (changed is not [var property] || !newTemplate.Members.TryGetValue(property, out var scalar) || !OrdinaryScalar(scalar) ||
+                    oldTemplate.Members.TryGetValue(property, out var previousScalar) && !OrdinaryScalar(previousScalar))
+                    throw InvalidDocumentDelta();
+
+                var consumers = component.Workloads.Where(x => KubernetesContract.Decode(x.Value).Documents.Contains(documentId)).ToArray();
+                if (consumers is not [var consumer]) throw InvalidDocumentDelta();
+                var oldLayout = previous.Configuration!.Layouts.Single(x => x.Component == componentId);
+                var newLayout = target.Configuration!.Layouts.Single(x => x.Component == componentId);
+                if (oldLayout.Contributions.Any(x => x.Contribution.Document == documentId) ||
+                    oldLayout.BindingRequests.Any(x => x.Projections.Any(p => p.Document == documentId)) ||
+                    !oldLayout.Documents.Single(x => x.Definition.Id == documentId).Definition.Template.Equals(oldTemplate) ||
+                    !newLayout.Documents.Single(x => x.Definition.Id == documentId).Definition.Template.Equals(newTemplate))
+                    throw InvalidDocumentDelta();
+
+                var componentKey = componentId.Value;
+                var documentKey = documentId.Value;
+                var from = ConfigurationJson.SerializeCanonical(oldTemplate).Json ?? throw InvalidDocumentDelta();
+                var to = ConfigurationJson.SerializeCanonical(newTemplate).Json ?? throw InvalidDocumentDelta();
+                if (from == to) throw InvalidDocumentDelta();
+                result = new(componentKey, consumer.Key.Value, documentKey, ResourcesReadyCheckpointCodec.Hash(property),
+                    ResourcesReadyCheckpointCodec.Hash(from), ResourcesReadyCheckpointCodec.Hash(to));
+                var oldManifestDoc = ManifestDocument(before, componentKey, documentKey);
+                oldManifestDoc["template"] = ManifestDocument(after, componentKey, documentKey)["template"]!.DeepClone();
+                var oldLayoutDoc = LayoutDocument(before, componentKey, documentKey);
+                oldLayoutDoc["template"] = LayoutDocument(after, componentKey, documentKey)["template"]!.DeepClone();
+            }
+        }
+        if (Canonical(before) != Canonical(after)) throw InvalidDocumentDelta();
+        return result;
+    }
+
+    internal static bool MatchesDocumentTarget(DurablePlanningInputs inputs, CorrectiveDocumentDelta delta) =>
+        CorrectiveDocumentDelta.IsValid(delta) &&
+        inputs.Providers.Declaration.Spec.Components.TryGetValue(ManifestLocalId.Create(delta.Component), out var component) &&
+        component.Documents.TryGetValue(ManifestLocalId.Create(delta.Document), out var document) &&
+        document is NormalizedStructuredDocument { Format: StructuredDocumentFormat.Json, Template: ConfigurationObject template } &&
+        template.Members.Any(x => ResourcesReadyCheckpointCodec.Hash(x.Key) == delta.PropertyFingerprint && OrdinaryScalar(x.Value)) &&
+        ConfigurationJson.SerializeCanonical(template).Json is { } json &&
+        ResourcesReadyCheckpointCodec.Hash(json) == delta.TargetFingerprint;
+
+    private static bool OrdinaryScalar(ConfigurationValue value) =>
+        value is ConfigurationBoolean or ConfigurationString or ConfigurationNumber or ConfigurationNull;
+
+    private static JsonNode ManifestDocument(JsonObject snapshot, string component, string document) =>
+        snapshot["manifest"]!["spec"]!["components"]![component]!["documents"]![document]!;
+
+    private static JsonNode LayoutDocument(JsonObject snapshot, string component, string document) =>
+        snapshot["layouts"]!.AsArray().Single(x => (string?)x!["component"] == component)!["documents"]!.AsArray()
+            .Single(x => (string?)x!["id"] == document)!;
+
+    private static InvalidDataException InvalidDocumentDelta() => new("Unsupported corrective delta refused.");
+
+    private static string Semantic(JsonObject root, ProviderInput.Workload? deliveryTransition, bool correctiveSettings)
+    {
         var manifest = root["manifest"]!;
         foreach (var component in manifest["spec"]!["components"]!.AsObject())
             if (component.Value?["workloads"] is JsonObject workloads)

@@ -1,5 +1,7 @@
 using System.Text.Json.Nodes;
 using Grpc.Core;
+using Haby.Configuration.Contracts;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Grpc.Net.Client;
 using Haby.Application;
 using Haby.Domain;
@@ -31,7 +33,11 @@ public sealed partial class DurableDeploymentPlanningTests
     public Task Authenticated_corrective_RPC_reviews_and_Applies_rollout_seconds_only_change_to_the_same_UID() =>
         VerifyCorrectiveRpcAsync(replicasOnly: false, rolloutOnly: true);
 
-    private async Task VerifyCorrectiveRpcAsync(bool replicasOnly, bool minReadyOnly = false, bool rolloutOnly = false)
+    [Fact]
+    public Task Authenticated_corrective_RPC_delivers_selected_document_literal_and_retires_the_old_permission() =>
+        VerifyCorrectiveRpcAsync(replicasOnly: false, documentOnly: true);
+
+    private async Task VerifyCorrectiveRpcAsync(bool replicasOnly, bool minReadyOnly = false, bool rolloutOnly = false, bool documentOnly = false)
     {
         JsonNode? envelope = null;
         var scenario = await InternalScenarioAsync(combinedInitial: true, configureManifest: e =>
@@ -79,6 +85,7 @@ public sealed partial class DurableDeploymentPlanningTests
         if (replicasOnly) properties["overrides"] = new JsonObject { ["replicas"] = 2 };
         else if (minReadyOnly) properties["overrides"] = new JsonObject { ["minReadySeconds"] = 1 };
         else if (rolloutOnly) properties["overrides"] = new JsonObject { ["rolloutSeconds"] = 599 };
+        else if (documentOnly) envelope["manifest"]!["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!["Mode"] = "corrected";
         else properties["image"]!["reference"] = "registry.example/app:rpc-corrected";
         var revision = await ImportUpdate(services, envelope, "rpc-correction");
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -87,11 +94,19 @@ public sealed partial class DurableDeploymentPlanningTests
             environmentKey = (await read.Environments.AsNoTracking().SingleAsync()).EnvironmentId;
         await HostFailureDiagnostics.RunAsync(async defer =>
         {
-            void Compose(IServiceCollection collection) => collection.AddSingleton<InternalDurableActions>(p => new(
-                p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), [deployment, identity, update],
-                p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(), p.GetRequiredService<DurableActionAdmission>(),
-                p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
-                configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>()));
+            void Compose(IServiceCollection collection)
+            {
+                if (documentOnly)
+                {
+                    collection.RemoveAll<IRuntimeAuthenticator>();
+                    collection.AddSingleton<IRuntimeAuthenticator, RuntimeRpcIdentity>();
+                }
+                collection.AddSingleton<InternalDurableActions>(p => new(
+                    p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), [deployment, identity, update],
+                    p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(), p.GetRequiredService<DurableActionAdmission>(),
+                    p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
+                    configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>()));
+            }
             var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"], Compose);
             defer(host.DisposeAsync);
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
@@ -129,6 +144,16 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(PlanningStatus.Current, checkedPlan.Status);
             foreach (var review in new[] { member, Assert.Single(checkedPlan.Plan.Correction.Members) })
             {
+                Assert.Equal(documentOnly, review.DocumentDelta is not null);
+                if (documentOnly)
+                {
+                    Assert.Equal(review.PreviousImage, review.TargetImage);
+                    Assert.NotNull(review.DocumentDelta);
+                    Assert.Equal("settings", review.DocumentDelta.DocumentId);
+                    Assert.Equal(ResourcesReadyCheckpointCodec.Hash("Mode"), review.DocumentDelta.PropertyFingerprint);
+                    Assert.Equal(ResourcesReadyCheckpointCodec.Hash("""{"Mode":"frozen"}"""), review.DocumentDelta.PreviousFingerprint);
+                    Assert.Equal(ResourcesReadyCheckpointCodec.Hash("""{"Mode":"corrected"}"""), review.DocumentDelta.TargetFingerprint);
+                }
                 Assert.Equal(rolloutOnly, review.HasPreviousRolloutSeconds);
                 Assert.Equal(rolloutOnly, review.HasTargetRolloutSeconds);
                 if (rolloutOnly)
@@ -170,9 +195,49 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.False(unavailable.CurrentApplied);
                 update.ObservedAvailableReplicas = 1;
             }
+            DeliverRuntimeConfigurationRequest? previousDocument = null, targetDocument = null;
+            var runtime = new ConfigurationDelivery.ConfigurationDeliveryClient(resumedChannel);
+            var headers = new Metadata { { "authorization", "Bearer runtime-test" } };
+            async Task AssertDelivery(DeliverRuntimeConfigurationRequest request, string expected)
+            {
+                var reply = await runtime.DeliverRuntimeAsync(request, headers);
+                Assert.Equal(request.RevisionId, reply.RevisionId);
+                using var json = System.Text.Json.JsonDocument.Parse(reply.Json.Memory);
+                Assert.Equal(expected, json.RootElement.GetProperty("Mode"u8).GetString());
+            }
+            if (documentOnly)
+            {
+                await using var catalog = await contexts.CreateDbContextAsync();
+                var permissions = await catalog.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync();
+                Assert.Equal(2, permissions.Length);
+                DeliverRuntimeConfigurationRequest Request(long generation)
+                {
+                    var item = Assert.Single(permissions, x => RuntimePublicationCodec.Origin(x.OriginPayload).Generation == generation);
+                    Assert.Equal("Published", item.Status);
+                    return new() { BindingId = item.BindingId.ToString(), RevisionId = item.RevisionId.ToString() };
+                }
+                previousDocument = Request(scenario.Commit.Generation.Value);
+                targetDocument = Request(accepted.Generation);
+                Assert.Equal(previousDocument.BindingId, targetDocument.BindingId);
+                Assert.NotEqual(previousDocument.RevisionId, targetDocument.RevisionId);
+                update.OldRecipients = true;
+                var coexist = await resumed.WaitGenerationAsync(new() { DeploymentId = accepted.DeploymentId, Generation = accepted.Generation,
+                    RequestId = "rpc-document-old-recipient", Settings = new() { MaximumRounds = 1 } });
+                Assert.True(coexist.CurrentReady); Assert.False(coexist.CurrentApplied);
+                Assert.Equal("old-recipients-present", coexist.CompletionReason);
+                await AssertDelivery(previousDocument, "frozen");
+                await AssertDelivery(targetDocument, "corrected");
+                update.OldRecipients = false;
+            }
             var ready = await resumed.WaitGenerationAsync(new() { DeploymentId = accepted.DeploymentId, Generation = accepted.Generation,
                 RequestId = "rpc-corrected-wait", Settings = new() { MaximumRounds = 1 } });
             Assert.Equal("observed", ready.Outcome); Assert.True(ready.CurrentReady); Assert.True(ready.CurrentApplied); Assert.True(ready.RetirementCompleted);
+            if (documentOnly)
+            {
+                await AssertDelivery(targetDocument!, "corrected");
+                var retired = await Assert.ThrowsAsync<RpcException>(async () => await runtime.DeliverRuntimeAsync(previousDocument, headers));
+                Assert.Equal(StatusCode.PermissionDenied, retired.StatusCode);
+            }
             Assert.Equal(1, update.Writes); Assert.Equal(1, deployment.Writes);
             await using var verify = await contexts.CreateDbContextAsync();
             Assert.Equal(accepted.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
@@ -182,7 +247,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == accepted.Generation);
             Assert.Equal(originalResource, DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof);
             Assert.Equal(commit.Commit.TechnicalActorId, source.ActorId);
-            if (replicasOnly || minReadyOnly || rolloutOnly)
+            if (replicasOnly || minReadyOnly || rolloutOnly || documentOnly)
             {
                 var operations = await verify.OperationOutputs.AsNoTracking().Where(x => x.Generation == accepted.Generation &&
                     x.Contract == "haby.kubernetes.deployment-receipt/v4").ToArrayAsync();
@@ -191,6 +256,13 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal(replicasOnly ? 2 : 1, receipt.Projection.Replicas);
                 if (minReadyOnly) Assert.Equal(1, receipt.Projection.MinReadySeconds);
                 if (rolloutOnly) Assert.Equal(599, receipt.Projection.ProgressDeadlineSeconds);
+                if (documentOnly)
+                {
+                    Assert.Equal(member.ConfirmedImage, receipt.Projection.Image);
+                    var saved = Assert.Single(DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.Members).Image.Document;
+                    Assert.NotNull(saved);
+                    Assert.Equal(member.DocumentDelta.TargetFingerprint, saved.TargetFingerprint);
+                }
             }
         }, () => HostFailurePhase.Catalog, () => null);
     }

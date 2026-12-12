@@ -317,7 +317,7 @@ function Format-QualificationJournal($Journal) {
 }
 
 # Only this finite workload channel is retained from child output, including on nonzero exit.
-function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[string]$ErrorOutput,[switch]$FocusedConfiguredUpdate) {
+function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[string]$ErrorOutput,[switch]$FocusedConfiguredUpdate,[switch]$ConfiguredDocument) {
     $invalid=[pscustomobject]@{Status='invalid';Records=@()}
     $oversized=[pscustomobject]@{Status='oversized';Records=@()}
     if($Mode -cnotin @('kernel','configured') -or ($FocusedConfiguredUpdate -and $Mode -cne 'configured')){return $invalid}
@@ -423,7 +423,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
         'runtime-mount-drift','runtime-mount-collision','runtime-token-injection','ports-shape','port-shape','port-identity',
         'port-drift','probe-drift','removed-resource-present','removed-port-present','removed-probe-present',
         'removed-node-selector-present','removed-pull-secret-present','operation-marker','unknown')
-    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k04Rejection=-1;$k28Snapshot=$false;$handoffs=$false
+    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k04Rejection=-1;$k28Snapshot=$false;$handoffs=$false;$correctiveDocument=$false
     foreach($line in (($Output+"`n"+$ErrorOutput) -split "`r?`n")){
         if($line -cin $passes){$records.Add($line)}
         elseif($line.StartsWith('Q243 ',[StringComparison]::Ordinal)){
@@ -432,7 +432,10 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
             if($parts.Count -lt 4 -or $parts[1] -cne $Mode){return $invalid}
             if($parts[2] -ceq 'corrective'){
                 if($Mode -cne 'configured'){return $invalid}
-                if($parts[3] -ceq 'Submitted'){
+                if($parts[3] -ceq 'document'){
+                    if($parts.Count -ne 5 -or $parts[4] -cne 'verified' -or $correctiveDocument -or !$ConfiguredDocument -or $FocusedConfiguredUpdate){return $invalid}
+                    $correctiveDocument=$true
+                }elseif($parts[3] -ceq 'Submitted'){
                     if($parts.Count -ne 4){return $invalid}
                 }elseif($parts[3] -ceq 'Wait'){
                     if($parts.Count -ne 12 -or @($parts[4..6] | Where-Object {$_ -cnotin @('true','false','unknown')}).Count -or
@@ -462,6 +465,33 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                     if($parts[4] -cne 'Complete'){$hasFailure=$true}
                 }
                 $records.Add('Diagnostic workload: configured corrective '+($parts[3..($parts.Count-1)] -join ' '))
+            }elseif($parts[2] -ceq 'corrective-cli'){
+                if($Mode -cne 'configured' -or $parts.Count -notin @(5,8,10) -or $parts[3] -cnotin @('Execute','Submit') -or
+                    $parts[4] -cnotin @('ExitCode','StandardError','ProtectedOutput','Output','Termination','OperatingSystem','Canceled','InvalidJson','Unknown')){return $invalid}
+                $hasFailure=$true
+                if($parts.Count -ge 8){
+                    if($parts[3] -cne 'Submit' -or $parts[4] -cne 'ExitCode'){return $invalid}
+                    if($parts[5] -cin @('NoBody','Stderr','OtherEnvelope')){
+                        if($parts[6] -cne 'Unavailable' -or $parts[7] -cne 'None'){return $invalid}
+                    }elseif($parts[5] -cnotin @('SubmitStopped','SubmitNotFound','SubmitUnsupported','SubmitInvalidRequest','SubmitCanceled','SubmitUnavailable') -or
+                        $parts[6] -cnotin @('Unavailable','Inspection','Recovery','Documents','Identity','Publication','Deployment') -or
+                        $parts[7] -cnotin @('None','Other','Canceled','StorageUnavailable','InputUnavailable','ExecutionNotAdmitted','ExecutionReleased','SubmissionProofUnavailable','ConfigurationIncomplete','DispatchUncertain','ApiConflict','ApiAccessDenied','OwnedStateConflict','ResponseUnconfirmed')){return $invalid}
+                }
+                if($parts.Count -eq 10 -and ($parts[8] -cnotin @('Rejected','Usage','Transport','OtherExit') -or
+                    $parts[9] -cnotin @('NoStderr','Canceled','Configuration','Syntax','GenericOperation','OtherStderr','RpcOK','RpcCancelled','RpcUnknown',
+                        'RpcInvalidArgument','RpcDeadlineExceeded','RpcNotFound','RpcAlreadyExists','RpcPermissionDenied','RpcResourceExhausted',
+                        'RpcFailedPrecondition','RpcAborted','RpcOutOfRange','RpcUnimplemented','RpcInternal','RpcUnavailable','RpcDataLoss','RpcUnauthenticated') -or
+                    (($parts[5] -ceq 'Stderr') -eq ($parts[9] -ceq 'NoStderr')))){return $invalid}
+                $records.Add('Diagnostic workload: configured corrective-cli '+($parts[3..($parts.Count-1)] -join ' '))
+            }elseif($parts[2] -ceq 'corrective-submit-proof'){
+                if($Mode -cne 'configured' -or $parts.Count -ne 6 -or $records.Count -eq 0 -or
+                    $records[$records.Count-1] -cnotmatch '^Diagnostic workload: configured corrective-cli Submit '){return $invalid}
+                if($parts[3] -ceq 'Complete'){
+                    if($parts[4] -cnotin @('Confirmed','Missing','Unconfirmed','Ambiguous') -or $parts[5] -cnotin @('Confirmed','Missing','Ambiguous') -or
+                        ($parts[5] -ceq 'Confirmed' -and $parts[4] -cne 'Confirmed')){return $invalid}
+                }elseif($parts[3] -cnotin @('Insufficient','Canceled','Unavailable') -or $parts[4] -cne 'Unknown' -or $parts[5] -cne 'Unknown'){return $invalid}
+                $hasFailure=$true
+                $records.Add('Diagnostic workload: configured corrective-submit-proof '+($parts[3..5] -join ' '))
             }elseif($parts[2] -ceq 'cli-tail'){
                 if($Mode -cne 'configured' -or $parts.Count -ne 4 -or $parts[3] -cnotin @('Output','Termination')){return $invalid}
                 $hasFailure=$true

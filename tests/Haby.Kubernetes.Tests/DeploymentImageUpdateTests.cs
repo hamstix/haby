@@ -1,4 +1,6 @@
 using Haby.Application;
+using Haby.Configuration.Contracts;
+using System.Collections.Immutable;
 using Haby.Kubernetes;
 using Haby.Domain;
 using System.Text.Json.Nodes;
@@ -322,6 +324,70 @@ public sealed class DeploymentImageUpdateTests
         Assert.Throws<Haby.Kubernetes.Contracts.WorkloadContractException>(() => planner.CaptureCorrection(current.Inputs, current.ApplicationVersion,
             Setting("86401"), current.ApplicationVersion, subject));
         Assert.False(WorkloadUpdateInputs.Same(current.Inputs, target));
+    }
+
+    [Fact]
+    public void Corrective_capture_accepts_an_exact_selected_document_template_literal_change()
+    {
+        var current = InternalDeploymentPlacementTests.Contexts(false, configured: true)[0];
+        var target = Target(current, root =>
+        {
+            var template = root["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!;
+            template["members"]!["enabled"] = new JsonObject { ["kind"] = "boolean", ["value"] = true };
+        });
+        var subject = (ProviderInput.Workload)current.Subject;
+        var before = InternalDeploymentAction.Resolve(current);
+        var after = InternalDeploymentAction.Resolve(target, current.ApplicationVersion, subject);
+        Assert.Equal(before.ImageReference, after.ImageReference);
+        Assert.Equal(new[] { "settings" }, after.Declaration.Documents.Select(x => x.Value));
+        Assert.False(WorkloadUpdateInputs.Same(current.Inputs, target));
+
+        IInternalWorkloadCorrectionPlanner planner = new InternalDeploymentAction(null!);
+        var captured = planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, target, current.ApplicationVersion, subject);
+        Assert.Equal(captured.PreviousImage, captured.TargetImage);
+        Assert.Null(captured.Replicas);
+        Assert.Null(captured.MinReadySeconds);
+        Assert.Null(captured.RolloutSeconds);
+        var document = Assert.IsType<CorrectiveDocumentDelta>(captured.Document);
+        Assert.Equal(("api", "main", "settings"), (document.Component, document.Workload, document.Document));
+        Assert.Equal(ResourcesReadyCheckpointCodec.Hash("enabled"), document.PropertyFingerprint);
+        Assert.Equal(ResourcesReadyCheckpointCodec.Hash("{}"), document.PreviousFingerprint);
+        Assert.Equal(ResourcesReadyCheckpointCodec.Hash("""{"enabled":true}"""), document.TargetFingerprint);
+
+        var unrelatedProviderInput = Target(current, root =>
+        {
+            var template = root["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!;
+            template["members"]!["enabled"] = new JsonObject { ["kind"] = "boolean", ["value"] = true };
+            Properties(root)["image"]!["members"]!["reference"]!["value"] = "registry.example/app:foreign";
+        });
+        Assert.Throws<InvalidDataException>(() =>
+            planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, unrelatedProviderInput, current.ApplicationVersion, subject));
+
+        var bootstrap = new RuntimeBootstrap(1, Guid.CreateVersion7().ToString("D"),
+            ImmutableSortedDictionary<string, string>.Empty.Add("settings", Guid.CreateVersion7().ToString("D")),
+            RuntimeBootstrap.TokenPath, before.Placement.Declaration.RuntimeConfiguration!);
+        var runtime = new DeploymentRuntime(before.Objects.Single(x => x.Kind == "ServiceAccount").Name, "account-uid",
+            $"urn:haby:{Guid.CreateVersion7():D}:{before.Provider.Instance}", RuntimeBootstrapCodec.Encode(bootstrap));
+        var priorIntent = DeploymentIntents.Prepare(before, Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker, runtime: runtime);
+        var intentJson = DeploymentIntents.Encode(priorIntent);
+        var receiptJson = DeploymentIntents.Encode(Receipt(priorIntent));
+        var adapter = new InternalDeploymentAction(null!);
+        var frozen = adapter.CaptureCorrectiveUpdate(current, target, "new-revision-same-image", intentJson, receiptJson, document);
+        Assert.Equal("original-uid", JsonSerializer.Deserialize(frozen.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Uid);
+        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
+        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureCorrectiveUpdate(current, target,
+            current.ApplicationVersion, intentJson, receiptJson, document with { PropertyFingerprint = ResourcesReadyCheckpointCodec.Hash("other") }));
+        var drifted = current with
+        {
+            Inputs = Target(current, root =>
+            {
+                var template = root["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!;
+                template["members"]!["other"] = new JsonObject { ["kind"] = "boolean", ["value"] = false };
+            })
+        };
+        Assert.Throws<InvalidDataException>(() =>
+            adapter.CaptureCorrectiveUpdate(drifted, target, current.ApplicationVersion, intentJson, receiptJson, document));
     }
 
     private static JsonObject Value(string text) => new() { ["kind"] = "string", ["value"] = text };
