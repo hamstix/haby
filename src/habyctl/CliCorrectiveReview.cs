@@ -13,7 +13,9 @@ internal sealed record CliCorrectiveMember(string ComponentId, string WorkloadId
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetMinReadySeconds,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PreviousRolloutSeconds,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? TargetRolloutSeconds,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CliCorrectiveDocumentDelta? DocumentDelta);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CliCorrectiveDocumentDelta? DocumentDelta,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CliCorrectiveSelectionRemoval? SelectionRemoval);
+internal sealed record CliCorrectiveSelectionRemoval(string RemovedDocumentId, string[] Before, string[] After);
 internal sealed record CliCorrectiveDocumentDelta(string DocumentId, string PropertyFingerprint, string PreviousFingerprint,
     string TargetFingerprint);
 internal sealed record CliCorrectivePublication(string PermissionId, string BindingId, string RevisionId, bool Revoked);
@@ -45,7 +47,7 @@ internal static partial class PlanningPresentation
             correction.ConfirmedObjectCount is < 0 or > 1024 || correction.PreparationCount is < 0 or > 2048 ||
             correction.Members.Count is < 1 or > 512 || correction.InheritedPublications.Count > 1024 ||
             correction.Members.Select(x => (x.ComponentId, x.WorkloadId)).Distinct().Count() != correction.Members.Count ||
-            correction.Members.Count(x => x.DocumentDelta is not null) > 1 ||
+            correction.Members.Sum(x => (x.DocumentDelta is null ? 0 : 1) + (x.SelectionRemoval is null ? 0 : 1)) > 1 ||
             correction.InheritedPublications.Select(x => x.PermissionId).Distinct(StringComparer.Ordinal).Count() != correction.InheritedPublications.Count)
             throw InvalidCorrection();
 
@@ -90,6 +92,16 @@ internal static partial class PlanningPresentation
             delta.PreviousFingerprint == delta.TargetFingerprint || member.PreviousImage != member.TargetImage ||
             member.HasPreviousReplicas || member.HasPreviousMinReadySeconds || member.HasPreviousRolloutSeconds))
             throw InvalidCorrection();
+        var selection = member.SelectionRemoval;
+        if (selection is not null && (state != "confirmedOwned" || !Text(selection.RemovedDocumentId, 63) ||
+            member.PreviousImage != member.TargetImage || member.HasPreviousReplicas || member.HasPreviousMinReadySeconds ||
+            member.HasPreviousRolloutSeconds || selection.Before.Count is < 2 or > 256 ||
+            selection.Before.Any(x => !Text(x, 63)) ||
+            !selection.Before.SequenceEqual(selection.Before.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)) ||
+            !selection.Before.Contains(selection.RemovedDocumentId) ||
+            !selection.After.SequenceEqual(selection.Before.Where(x => x != selection.RemovedDocumentId)) ||
+            !selection.After.SequenceEqual(member.Documents)))
+            throw InvalidCorrection();
         return new(member.ComponentId, member.WorkloadId, state, member.HasManagedIdentity ? member.ManagedIdentity : null,
             member.HasOriginGeneration ? member.OriginGeneration : null, member.HasOperationId ? member.OperationId : null,
             member.HasAttemptId ? member.AttemptId : null, member.PreviousImage, member.TargetImage, member.Documents.ToArray(),
@@ -99,7 +111,8 @@ internal static partial class PlanningPresentation
             member.HasTargetMinReadySeconds ? member.TargetMinReadySeconds : null,
             member.HasPreviousRolloutSeconds ? member.PreviousRolloutSeconds : null,
             member.HasTargetRolloutSeconds ? member.TargetRolloutSeconds : null,
-            delta is null ? null : new(delta.DocumentId, delta.PropertyFingerprint, delta.PreviousFingerprint, delta.TargetFingerprint));
+            delta is null ? null : new(delta.DocumentId, delta.PropertyFingerprint, delta.PreviousFingerprint, delta.TargetFingerprint),
+            selection is null ? null : new(selection.RemovedDocumentId, selection.Before.ToArray(), selection.After.ToArray()));
     }
 
     private static CliCorrectivePublication Publication(CorrectivePublicationReview publication) =>
@@ -130,6 +143,8 @@ internal sealed partial class CliTextPresenter
                 _output.WriteLine($"Rollout seconds: {previousRollout} -> {member.TargetRolloutSeconds}.");
             if (member.DocumentDelta is { } document)
                 _output.WriteLine($"Document {document.DocumentId}; property fingerprint: {document.PropertyFingerprint}; template: {document.PreviousFingerprint} -> {document.TargetFingerprint}.");
+            if (member.SelectionRemoval is { } selection)
+                _output.WriteLine($"Removed selected document: {selection.RemovedDocumentId}; previous: {string.Join(", ", selection.Before)}; target: {string.Join(", ", selection.After)}.");
             if (member.ConfirmedObjectIdentity is { } identity)
                 _output.WriteLine($"Confirmed object: {identity}; confirmed image: {member.ConfirmedImage}; origin generation: {member.OriginGeneration}; operation: {member.OperationId}; attempt: {member.AttemptId}.");
         }

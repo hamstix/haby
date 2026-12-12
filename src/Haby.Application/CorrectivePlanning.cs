@@ -15,8 +15,8 @@ internal interface IInternalWorkloadCorrectionPlanner
         DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject);
 
     DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-        string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null) =>
-        document is null && this is IInternalWorkloadUpdatePlanner update
+        string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionRemoval? selection = null) =>
+        document is null && selection is null && this is IInternalWorkloadUpdatePlanner update
             ? update.CaptureUpdate(previous, target, targetVersion, intent, receipt)
             : throw new InvalidDataException("Corrective update adapter unavailable.");
 }
@@ -54,11 +54,34 @@ internal sealed record CorrectiveDocumentDelta(string Component, string Workload
     private static bool Hash(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigit);
 }
 
+internal sealed record CorrectiveSelectionRemoval(string Component, string Workload, string Removed, string[] Before, string[] After)
+{
+    internal static bool IsValid(CorrectiveSelectionRemoval value) =>
+        LocalId(value.Component) && LocalId(value.Workload) && LocalId(value.Removed) &&
+        value.Before is { Length: >= 2 and <= 256 } && value.After is { Length: >= 1 } &&
+        value.Before.All(LocalId) && value.After.All(LocalId) &&
+        value.Before.SequenceEqual(value.Before.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)) &&
+        value.Before.Length == value.After.Length + 1 &&
+        value.Before.Contains(value.Removed, StringComparer.Ordinal) &&
+        value.After.SequenceEqual(value.Before.Where(x => x != value.Removed));
+
+    internal bool Matches(CorrectiveSelectionRemoval? other) => other is not null &&
+        Component == other.Component && Workload == other.Workload && Removed == other.Removed &&
+        Before.SequenceEqual(other.Before) && After.SequenceEqual(other.After);
+
+    private static bool LocalId(string value)
+    {
+        try { _ = ManifestLocalId.Create(value); return true; }
+        catch (ArgumentException) { return false; }
+    }
+}
+
 internal sealed record CorrectiveImageDelta(string PreviousImage, string TargetImage,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveReplicaDelta? Replicas = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveMinReadySecondsDelta? MinReadySeconds = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveRolloutSecondsDelta? RolloutSeconds = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveDocumentDelta? Document = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveDocumentDelta? Document = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveSelectionRemoval? Selection = null);
 internal sealed record CorrectiveMember(string Component, string Workload, string State, Guid? ManagedIdentity,
     long? OriginGeneration, string? Operation, Guid? Attempt, string? IntentHash, string? ReceiptHash, CorrectiveConfirmedObject? Confirmation,
     CorrectiveImageDelta Image, string[] Documents);
@@ -86,8 +109,8 @@ internal sealed class CorrectiveInventory
             value.Publications.Any(x => x.Permission == Guid.Empty || x.Binding == Guid.Empty || x.Revision == Guid.Empty || x.Token == Guid.Empty ||
                 x.Status is not ("Published" or "Revoked") || !Hash(x.OriginHash) || !Hash(x.ReceiptHash)) ||
             value.Members.Select(x => (x.Component, x.Workload)).Distinct().Count() != value.Members.Length ||
-            value.Members.Count(x => x.Image.Document is not null) > 1 ||
-            value.Members.Any(x => x.Image.Document is not null) && value.Members.Any(x =>
+            value.Members.Sum(x => (x.Image.Document is null ? 0 : 1) + (x.Image.Selection is null ? 0 : 1)) > 1 ||
+            value.Members.Any(x => x.Image.Document is not null || x.Image.Selection is not null) && value.Members.Any(x =>
                 x.Image.PreviousImage != x.Image.TargetImage || x.Image.Replicas is not null ||
                 x.Image.MinReadySeconds is not null || x.Image.RolloutSeconds is not null) ||
             value.Members.Any(x => x.State is not ("ConfirmedOwned" or "NeverConfirmedInitialCreate") || x.Documents is not { Length: <= 256 } ||
@@ -99,6 +122,8 @@ internal sealed class CorrectiveInventory
                 x.Image.Document is { } document && (!CorrectiveDocumentDelta.IsValid(document) || x.State != "ConfirmedOwned" ||
                     document.Component != x.Component || document.Workload != x.Workload ||
                     !x.Documents.Contains(document.Document, StringComparer.Ordinal)) ||
+                x.Image.Selection is { } selection && (!CorrectiveSelectionRemoval.IsValid(selection) || x.State != "ConfirmedOwned" ||
+                    selection.Component != x.Component || selection.Workload != x.Workload || !selection.After.SequenceEqual(x.Documents)) ||
                 x.State == "ConfirmedOwned" && (x.ManagedIdentity is null || x.ManagedIdentity == Guid.Empty || x.OriginGeneration is not > 0 || x.Operation is null ||
                     x.Attempt is null || x.Attempt == Guid.Empty || !Hash(x.IntentHash) || !Hash(x.ReceiptHash) || x.Confirmation is null || x.Confirmation.Identity is not { Length: > 0 and <= 256 } || x.Confirmation.Image is not { Length: > 0 and <= 2048 }) ||
                 x.State == "NeverConfirmedInitialCreate" && (x.Attempt is not null || x.ReceiptHash is not null || x.Confirmation is not null)))

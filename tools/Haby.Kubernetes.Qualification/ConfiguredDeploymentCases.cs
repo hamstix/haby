@@ -254,16 +254,19 @@ internal static class ConfiguredDeploymentCases
                 string environment;
                 await using (var read = await contexts.CreateDbContextAsync(token))
                     environment = (await read.Environments.AsNoTracking().SingleAsync(token)).EnvironmentId;
-                await ConfiguredCorrectiveCases.Run(services, client, environment, configuredEnvelope, image, postgres,
-                    correctiveObservation, admin, lifetime,
+                var runtime = withDocument ? new ConfigurationDelivery.ConfigurationDeliveryClient(channel) : null;
+                Task<DeploymentReceipt> Correct(bool selectionOnly) => ConfiguredCorrectiveCases.Run(services, client, environment,
+                    configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime,
                     (outcome, arguments, diagnoseSubmit) => RunCliCore(environment, outcome, arguments, diagnoseSubmit),
-                    runtime: withDocument ? new ConfigurationDelivery.ConfigurationDeliveryClient(channel) : null,
-                    inspectFailedSubmit: historyOnly);
+                    runtime: runtime, inspectFailedSubmit: historyOnly, selectionOnly: selectionOnly);
+                await Correct(selectionOnly: false);
+                if (withDocument) await Correct(selectionOnly: true);
             });
             if (documentOnly)
             {
                 await RunCorrection(withDocument: true);
                 lifetime.Functional.Complete();
+                Console.WriteLine("Q243 configured corrective document verified");
                 return;
             }
             Task RunUpdate() => WithHost(() => ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,

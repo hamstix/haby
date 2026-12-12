@@ -390,15 +390,86 @@ public sealed class DeploymentImageUpdateTests
             adapter.CaptureCorrectiveUpdate(drifted, target, current.ApplicationVersion, intentJson, receiptJson, document));
     }
 
+    [Fact]
+    public void Corrective_capture_accepts_removing_one_selected_document_from_the_same_configured_workload()
+    {
+        var seed = InternalDeploymentPlacementTests.Contexts(false, configured: true)[0];
+        static JsonArray Selected(JsonNode root) =>
+            Properties(root)["configuration"]!["members"]!["documents"]!["items"]!.AsArray();
+
+        var current = seed with
+        {
+            Inputs = Target(seed, root =>
+            {
+                var documents = root["spec"]!["components"]!["api"]!["documents"]!;
+                documents["other"] = documents["settings"]!.DeepClone();
+                documents["other"]!["file"] = "other.json";
+                Selected(root).Add(Value("other"));
+            })
+        };
+        var target = Target(current, root => Selected(root).RemoveAt(1), revisionNumber: 3);
+        var subject = (ProviderInput.Workload)current.Subject;
+        var before = InternalDeploymentAction.Resolve(current);
+        var after = InternalDeploymentAction.Resolve(target, current.ApplicationVersion, subject);
+        Assert.Equal(before.ImageReference, after.ImageReference);
+        Assert.Equal(new[] { "other", "settings" }, before.Declaration.Documents.Select(x => x.Value).Order(StringComparer.Ordinal));
+        Assert.Equal(new[] { "settings" }, after.Declaration.Documents.Select(x => x.Value));
+        static JsonNode Documents(DurablePlanningInputs inputs) =>
+            JsonNode.Parse(NormalizedSnapshotCodec.Encode(inputs.Providers.Declaration))!["spec"]!["components"]!["api"]!["documents"]!;
+        Assert.True(JsonNode.DeepEquals(Documents(current.Inputs), Documents(target)));
+        Assert.False(WorkloadUpdateInputs.Same(current.Inputs, target));
+
+        IInternalWorkloadCorrectionPlanner planner = new InternalDeploymentAction(null!);
+        var captured = planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, target, current.ApplicationVersion, subject);
+        Assert.Equal(captured.PreviousImage, captured.TargetImage);
+        Assert.Null(captured.Document);
+        var removal = Assert.IsType<CorrectiveSelectionRemoval>(captured.Selection);
+        Assert.Equal(("api", "main", "other"), (removal.Component, removal.Workload, removal.Removed));
+        Assert.Equal(new[] { "other", "settings" }, removal.Before);
+        Assert.Equal(new[] { "settings" }, removal.After);
+
+        Assert.Throws<InvalidDataException>(() =>
+            planner.CaptureCorrection(target, current.ApplicationVersion, current.Inputs, current.ApplicationVersion, subject));
+        var empty = Target(current, root => Properties(root).Remove("configuration"), revisionNumber: 3);
+        Assert.Throws<InvalidDataException>(() =>
+            planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, empty, current.ApplicationVersion, subject));
+        var changed = Target(current, root =>
+        {
+            Selected(root).RemoveAt(1);
+            root["spec"]!["components"]!["api"]!["documents"]!["other"]!["file"] = "changed.json";
+        }, revisionNumber: 3);
+        Assert.Throws<InvalidDataException>(() =>
+            planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, changed, current.ApplicationVersion, subject));
+
+        var documents = removal.Before.ToImmutableSortedDictionary(id => id, _ => Guid.CreateVersion7().ToString("D"));
+        var bootstrap = new RuntimeBootstrap(1, Guid.CreateVersion7().ToString("D"), documents,
+            RuntimeBootstrap.TokenPath, before.Placement.Declaration.RuntimeConfiguration!);
+        var runtime = new DeploymentRuntime(before.Objects.Single(x => x.Kind == "ServiceAccount").Name, "account-uid",
+            $"urn:haby:{Guid.CreateVersion7():D}:{before.Provider.Instance}", RuntimeBootstrapCodec.Encode(bootstrap));
+        var original = DeploymentIntents.Prepare(before, Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker, runtime: runtime);
+        var adapter = new InternalDeploymentAction(null!);
+        var intentJson = DeploymentIntents.Encode(original);
+        var receiptJson = DeploymentIntents.Encode(Receipt(original));
+        var frozen = adapter.CaptureCorrectiveUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson, selection: removal);
+        Assert.Equal("original-uid", JsonSerializer.Deserialize(frozen.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Uid);
+        Assert.Throws<WorkloadUpdateRefusedException>(() =>
+            adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
+        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureCorrectiveUpdate(current, target,
+            current.ApplicationVersion, intentJson, receiptJson, selection: removal with { Removed = "settings" }));
+        Assert.Throws<WorkloadUpdateRefusedException>(() =>
+            adapter.CaptureCorrectiveUpdate(current with { Inputs = target }, target, current.ApplicationVersion, intentJson, receiptJson, selection: removal));
+    }
+
     private static JsonObject Value(string text) => new() { ["kind"] = "string", ["value"] = text };
     private static JsonObject Properties(JsonNode root) => root["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["members"]!.AsObject();
-    private static DurablePlanningInputs Target(InternalActionContext context, Action<JsonNode> change, bool rebuildProviders = false)
+    private static DurablePlanningInputs Target(InternalActionContext context, Action<JsonNode> change, bool rebuildProviders = false, long revisionNumber = 2)
     {
         var root = JsonNode.Parse(NormalizedSnapshotCodec.Encode(context.Inputs.Providers.Declaration))!;
         change(root);
         var manifest = NormalizedSnapshotCodec.Decode(root.ToJsonString(), context.Inputs.Providers.Declaration.InputApiVersion,
             context.Inputs.Providers.Declaration.NormalizedModelVersion, context.Inputs.Providers.Declaration.ApplicationId.Value, NormalizedSnapshotCodec.FormatVersion);
-        var reference = ManifestRevisionRef.Create(context.Inputs.Revision.ApplicationRecordId, ManifestRevisionNumber.Create(2));
+        var reference = ManifestRevisionRef.Create(context.Inputs.Revision.ApplicationRecordId, ManifestRevisionNumber.Create(revisionNumber));
         var scopes = ConfigurationPlanningSnapshot.Targets(manifest).Select(t => new ConfigurationPlanningScope(t, null, new(t, [])));
         var configuration = ConfigurationPlanningSnapshot.Prepare(reference, manifest, scopes, []).Snapshot!;
         var entries = context.Inputs.Providers.Entries.Values.ToArray();

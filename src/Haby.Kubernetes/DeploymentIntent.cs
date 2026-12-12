@@ -24,7 +24,8 @@ public sealed record DeploymentIntent(int Format, KubernetesBinding Binding, str
     long TargetGeneration, Guid Operation, DeploymentProjection Target, string? ExpectedUid,
     DeploymentProjection? LastConfirmed,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? TakeoverOperation = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ActivatesAdoptedDelivery = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ActivatesAdoptedDelivery = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RemovedSelectedDocument = null);
 public enum ConfirmationSource { Response = 1, Observation = 2 }
 public sealed record DeploymentReceipt(int Format, KubernetesBinding Binding, string Namespace, string Name,
     Guid Owner, Guid ManagedWorkload, long TargetGeneration, Guid Operation, string Uid, long KubernetesGeneration,
@@ -43,7 +44,11 @@ public static class DeploymentIntents
 
     /// <summary>Pure preparation; refuses unsupported effective defaults as well as explicit requests.</summary>
     public static DeploymentIntent Prepare(EffectiveWorkload workload, Guid owner, Guid managedWorkload,
-        long generation, Guid operation, DeploymentReceipt? previous = null, DeploymentRuntime? runtime = null)
+        long generation, Guid operation, DeploymentReceipt? previous = null, DeploymentRuntime? runtime = null) =>
+        PrepareWithSelection(workload, owner, managedWorkload, generation, operation, previous, runtime, null);
+
+    internal static DeploymentIntent PrepareWithSelection(EffectiveWorkload workload, Guid owner, Guid managedWorkload,
+        long generation, Guid operation, DeploymentReceipt? previous, DeploymentRuntime? runtime, string? removedSelectedDocument)
     {
         ValidatePreparation(workload);
         Need(workload.Declaration.Documents.IsEmpty == (runtime is null), "runtime-preparation-required");
@@ -73,7 +78,7 @@ public static class DeploymentIntents
         }
         var intent = new DeploymentIntent(4, binding, workload.Input.Component.Value, workload.Input.Id.Value,
             p.Declaration.Reference.Name.Value, p.Declaration.Reference.Revision, obj.Namespace, obj.Name, owner,
-            managedWorkload, generation, operation, target, previous?.Uid, previous?.Projection);
+            managedWorkload, generation, operation, target, previous?.Uid, previous?.Projection, RemovedSelectedDocument: removedSelectedDocument);
         Validate(intent); return intent;
     }
 
@@ -151,6 +156,12 @@ public static class DeploymentIntents
                 i.Target.Image != i.LastConfirmed.Image &&
                 JsonSerializer.Serialize(i.Target with { Image = i.LastConfirmed.Image, Runtime = null }, KernelJson.Default.DeploymentProjection) ==
                 JsonSerializer.Serialize(i.LastConfirmed, KernelJson.Default.DeploymentProjection), "adopted-delivery-transition");
+        if (i.RemovedSelectedDocument is not null)
+        {
+            Name(i.RemovedSelectedDocument);
+            Need(i.TakeoverOperation is null && !i.ActivatesAdoptedDelivery && i.Target.AdoptedSelector is null &&
+                i.LastConfirmed is { AdoptedSelector: null, Runtime: not null } && i.Target.Runtime is not null, "immutable-runtime-identity");
+        }
         if (i.LastConfirmed is not null)
         {
             Text(i.ExpectedUid!, 128); Projection(i.LastConfirmed, i.TakeoverOperation is not null);
@@ -163,10 +174,16 @@ public static class DeploymentIntents
                 var newBootstrap = RuntimeBootstrapCodec.Decode(next.Bootstrap);
                 Need(prior.ServiceAccount == next.ServiceAccount && prior.ServiceAccountUid == next.ServiceAccountUid && prior.Audience == next.Audience &&
                     oldBootstrap.BindingId == newBootstrap.BindingId && oldBootstrap.ProjectedTokenPath == newBootstrap.ProjectedTokenPath &&
-                    oldBootstrap.Delivery == newBootstrap.Delivery && oldBootstrap.Documents.Keys.SequenceEqual(newBootstrap.Documents.Keys), "immutable-runtime-identity");
+                    oldBootstrap.Delivery == newBootstrap.Delivery && SelectionMatches(i, oldBootstrap, newBootstrap), "immutable-runtime-identity");
             }
         }
     }
+    private static bool SelectionMatches(DeploymentIntent intent, RuntimeBootstrap previous, RuntimeBootstrap target) =>
+        intent.RemovedSelectedDocument is not { } removed
+            ? previous.Documents.Keys.SequenceEqual(target.Documents.Keys)
+            : previous.Documents.ContainsKey(removed) && target.Documents.Count > 0 &&
+              previous.Documents.Keys.Where(x => x != removed).SequenceEqual(target.Documents.Keys);
+
     internal static void Validate(DeploymentReceipt r)
     {
         Need(r is { Format: 4, Binding: not null, Projection: not null } && r.Owner != Guid.Empty && r.ManagedWorkload != Guid.Empty &&
