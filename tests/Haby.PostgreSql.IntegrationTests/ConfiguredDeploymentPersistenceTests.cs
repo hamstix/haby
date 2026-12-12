@@ -57,8 +57,12 @@ public sealed partial class DurableDeploymentPlanningTests
             string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null) =>
             adapter.CaptureCorrectiveUpdate(previous, target, targetVersion, intent, receipt, document, selection);
         public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) => adapter.CaptureConfirmedObject(previous, intent, receipt);
-        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string version, ProviderInput.Workload subject) =>
-            adapter.CaptureCorrection(previous, previousVersion, target, version, subject);
+        internal Action<DurablePlanningInputs, DurablePlanningInputs>? ObserveCorrectionCapture { get; set; }
+        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string version, ProviderInput.Workload subject)
+        {
+            ObserveCorrectionCapture?.Invoke(previous, target);
+            return adapter.CaptureCorrection(previous, previousVersion, target, version, subject);
+        }
         public int MaximumObservationCalls => 5;
         public ValueTask<RecipientObservation> ObserveRecipientsAsync(InternalActionContext context, string intent, string receipt, RecipientObservationOptions options, CancellationToken token)
         {

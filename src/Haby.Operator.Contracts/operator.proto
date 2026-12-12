@@ -336,11 +336,17 @@ message CorrectiveSelectionAdditionReview {
   repeated string before = 2;
   repeated string after = 3;
 }
+message CorrectiveProfileDocumentDeltaReview {
+  string profile_id = 1;
+  int32 previous_revision = 2;
+  int32 target_revision = 3;
+}
 message CorrectiveDocumentDeltaReview {
   string document_id = 1;
   string property_fingerprint = 2;
   string previous_fingerprint = 3;
   string target_fingerprint = 4;
+  CorrectiveProfileDocumentDeltaReview profile = 5;
 }
 message CorrectiveMemberReview {
   string component_id = 1; string workload_id = 2; CorrectiveMemberState state = 3;

@@ -391,6 +391,57 @@ public sealed class DeploymentImageUpdateTests
     }
 
     [Fact]
+    public void Corrective_Profile_scalar_requires_the_exact_confirmed_assignment_and_origin()
+    {
+        var seed = InternalDeploymentPlacementTests.Contexts(false, configured: true)[0];
+        var subject = (ProviderInput.Workload)seed.Subject;
+        var source = seed.Inputs.Configuration!;
+        DurablePlanningInputs Profile(int version, ConfigurationValue value, string path = "/profileValue")
+        {
+            var profile = new ProfileRevisionRef(ProfileId.Create("fixture-profile"), version);
+            var revised = ConfigurationPlanningSnapshot.PrepareCore(source.Revision, source.Manifest,
+                source.Scopes.Select(scope => scope.Target is ProfileAssignmentTarget.Component component && component.ComponentRef == subject.Component
+                    ? new ConfigurationPlanningScope(scope.Target, AssignmentToken.New(), new(scope.Target, [new ProfileDecision.Use(profile)]))
+                    : scope),
+                [new(profile, [], [new(ManifestLocalId.Create("value"), ManifestLocalId.Create("settings"), path, value)], [])],
+                frozenPins: source.RenderPins, frozenSecrets: source.FrozenSecrets).Snapshot;
+            return seed.Inputs with { Configuration = Assert.IsType<ConfigurationPlanningSnapshot>(revised) };
+        }
+
+        var current = seed with { Inputs = Profile(1, new ConfigurationString("old")) };
+        var target = Profile(2, new ConfigurationString("new"));
+        var resolved = InternalDeploymentAction.Resolve(current);
+        var adapter = new InternalDeploymentAction(null!);
+        var captured = adapter.CaptureCorrection(current.Inputs, current.ApplicationVersion, target, current.ApplicationVersion, subject);
+        var delta = Assert.IsType<CorrectiveDocumentDelta>(captured.Document);
+        var profile = Assert.IsType<CorrectiveProfileDocumentDelta>(delta.Profile);
+        Assert.Equal(("fixture-profile", 1, 2), (profile.ProfileId, profile.PreviousRevision, profile.TargetRevision));
+        Assert.Equal(ResourcesReadyCheckpointCodec.Hash("""{"profileValue":"new"}"""), delta.TargetFingerprint);
+        var bootstrap = new RuntimeBootstrap(1, Guid.CreateVersion7().ToString("D"),
+            ImmutableSortedDictionary<string, string>.Empty.Add("settings", Guid.CreateVersion7().ToString("D")),
+            RuntimeBootstrap.TokenPath, resolved.Placement.Declaration.RuntimeConfiguration!);
+        var runtime = new DeploymentRuntime(resolved.Objects.Single(x => x.Kind == "ServiceAccount").Name, "account-uid",
+            $"urn:haby:{Guid.CreateVersion7():D}:{resolved.Provider.Instance}", RuntimeBootstrapCodec.Encode(bootstrap));
+        var prior = DeploymentIntents.Prepare(resolved, Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker, runtime: runtime);
+        var intentJson = DeploymentIntents.Encode(prior);
+        var receiptJson = DeploymentIntents.Encode(Receipt(prior));
+        var proof = adapter.CaptureCorrectiveUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson, delta);
+        Assert.Equal("original-uid", JsonSerializer.Deserialize(proof.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Uid);
+        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
+        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureCorrectiveUpdate(
+            current with { Inputs = Profile(1, new ConfigurationString("old")) }, target,
+            current.ApplicationVersion, intentJson, receiptJson, delta));
+        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureCorrectiveUpdate(
+            current with { Inputs = Profile(3, new ConfigurationString("another-confirmed-value")) }, target,
+            current.ApplicationVersion, intentJson, receiptJson, delta));
+        Assert.Throws<InvalidDataException>(() => adapter.CaptureCorrection(current.Inputs, current.ApplicationVersion,
+            Profile(2, new ConfigurationString("old")), current.ApplicationVersion, subject));
+        Assert.Throws<InvalidDataException>(() => adapter.CaptureCorrection(current.Inputs, current.ApplicationVersion,
+            Profile(2, new ConfigurationString("new"), "/renamed"), current.ApplicationVersion, subject));
+    }
+
+    [Fact]
     public void Corrective_capture_accepts_adding_one_existing_document_to_a_nonempty_selection()
     {
         var seed = InternalDeploymentPlacementTests.Contexts(false, configured: true)[0];

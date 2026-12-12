@@ -38,12 +38,20 @@ internal sealed record CorrectiveRolloutSecondsDelta(int Previous, int Target)
         previous is >= 1 and <= 86400 && target is >= 1 and <= 86400 && previous != target;
 }
 
+internal sealed record CorrectiveProfileDocumentDelta(string ProfileId, int PreviousRevision, int TargetRevision,
+    string PreviousAssignmentFingerprint, string TargetAssignmentFingerprint);
+
 internal sealed record CorrectiveDocumentDelta(string Component, string Workload, string Document, string PropertyFingerprint,
-    string PreviousFingerprint, string TargetFingerprint)
+    string PreviousFingerprint, string TargetFingerprint,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveProfileDocumentDelta? Profile = null)
 {
     internal static bool IsValid(CorrectiveDocumentDelta value) =>
         LocalId(value.Component) && LocalId(value.Workload) && LocalId(value.Document) && Hash(value.PropertyFingerprint) &&
-        Hash(value.PreviousFingerprint) && Hash(value.TargetFingerprint) && value.PreviousFingerprint != value.TargetFingerprint;
+        Hash(value.PreviousFingerprint) && Hash(value.TargetFingerprint) && value.PreviousFingerprint != value.TargetFingerprint &&
+        (value.Profile is not { } profile || LocalId(profile.ProfileId) &&
+            profile.PreviousRevision > 0 && profile.TargetRevision > 0 && profile.PreviousRevision != profile.TargetRevision &&
+            Hash(profile.PreviousAssignmentFingerprint) && Hash(profile.TargetAssignmentFingerprint) &&
+            profile.PreviousAssignmentFingerprint != profile.TargetAssignmentFingerprint);
 
     private static bool LocalId(string value)
     {

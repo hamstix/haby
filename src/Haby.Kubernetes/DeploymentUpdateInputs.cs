@@ -7,7 +7,7 @@ using Haby.Kubernetes.Contracts;
 
 namespace Haby.Kubernetes;
 
-internal static class WorkloadUpdateInputs
+internal static partial class WorkloadUpdateInputs
 {
     // Compare all selected inputs, including absence/tokens and exact Profile revisions.
     // Only explicitly admitted adapter-owned declarations may differ. Layout
@@ -97,6 +97,11 @@ internal static class WorkloadUpdateInputs
         if (!SameProviders(previous, target) || !previous.Acquisitions.Equals(target.Acquisitions) ||
             previous.Acquisitions.WorkloadAdoption is not null)
             throw InvalidDocumentDelta();
+
+        var original = previous.Configuration!;
+        var revised = target.Configuration!;
+        if (!original.Scopes.SequenceEqual(revised.Scopes) || !original.Profiles.SequenceEqual(revised.Profiles))
+            return CaptureProfileDocumentDelta(previous, target);
 
         var before = Snapshot(previous);
         var after = Snapshot(target);

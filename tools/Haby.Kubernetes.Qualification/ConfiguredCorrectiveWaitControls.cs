@@ -379,6 +379,28 @@ internal static class ConfiguredCorrectiveWaitControls
             ConfiguredCorrectiveCases.MatchesAdditionPlan(selection.RootElement, sameImage, image))
             throw new InvalidOperationException("Configured corrective addition Plan proof differs.");
 
+        using var profile = JsonDocument.Parse($$"""
+            {
+              "componentId":"api","workloadId":"main","confirmedObjectIdentity":"same-uid",
+              "previousImage":"{{image}}","targetImage":"{{image}}","documents":["other","settings"],
+              "documentDelta":{"documentId":"settings","propertyFingerprint":"{{ResourcesReadyCheckpointCodec.Hash("CorrectiveProfileLiteral")}}",
+                "previousFingerprint":"{{previousTemplate}}","targetFingerprint":"{{targetTemplate}}",
+                "profile":{"profileId":"corrective-runtime-profile","previousRevision":1,"targetRevision":2}
+              }
+            }
+            """);
+        using var wrongProfile = JsonDocument.Parse(profile.RootElement.GetRawText()
+            .Replace("corrective-runtime-profile", "foreign-profile", StringComparison.Ordinal));
+        using var wrongRevision = JsonDocument.Parse(profile.RootElement.GetRawText()
+            .Replace("\"targetRevision\":2", "\"targetRevision\":3", StringComparison.Ordinal));
+        if (!ConfiguredCorrectiveCases.MatchesProfilePlan(profile.RootElement, sameImage, image, previousTemplate, targetTemplate) ||
+            ConfiguredCorrectiveCases.MatchesProfilePlan(profile.RootElement, sameImage with { Uid = "foreign" }, image, previousTemplate, targetTemplate) ||
+            ConfiguredCorrectiveCases.MatchesProfilePlan(wrongProfile.RootElement, sameImage, image, previousTemplate, targetTemplate) ||
+            ConfiguredCorrectiveCases.MatchesProfilePlan(wrongRevision.RootElement, sameImage, image, previousTemplate, targetTemplate) ||
+            ConfiguredCorrectiveCases.MatchesProfilePlan(profile.RootElement, sameImage, image, previousTemplate, "foreign-template") ||
+            ConfiguredCorrectiveCases.MatchesProfilePlan(document.RootElement, sameImage, image, previousTemplate, targetTemplate))
+            throw new InvalidOperationException("Configured corrective Profile Plan proof differs.");
+
         var live = new V1Deployment
         {
             Metadata = new() { Uid = prior.Uid, Generation = 1 },
