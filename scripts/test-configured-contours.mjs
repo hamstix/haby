@@ -5,7 +5,7 @@ import test from 'node:test';
 import { peerFailure } from './test-execution-control.mjs';
 import { qualificationFixture } from './qualification-test-fixture.mjs';
 import { validateEvidence } from './final-qualification.mjs';
-import { configuredContourContract, verifyConfiguredContours } from './configured-contours.mjs';
+import { configuredContourContract, configuredModes, documentContourContract, verifyConfiguredContours } from './configured-contours.mjs';
 
 const source = 'a'.repeat(40);
 const runId = 42;
@@ -22,7 +22,10 @@ const cleanup = ['Diagnostic workload: valid', 'PASS configured-owned-catalog-cl
 const staged = ['PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied',
   'PASS staged owned catalog cleanup', 'Staged harness exit code: 0'];
 
-function fixture() {
+const document = 'Diagnostic workload: configured corrective document verified';
+const documentPlan = { ...plan, configuredContourContract: documentContourContract };
+
+function fixture(withDocument = false) {
   const members = new Map();
   function add(mode, ordinal, lines) {
     const evidence = ['Evidence ID: ' + String(ordinal).repeat(32), 'Run ID: haby179-' + String(ordinal).repeat(12), `Source: ${source}`,
@@ -37,6 +40,7 @@ function fixture() {
     ['direct', 3, 'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'],
     ['previous', 4, 'PASS mixed previous-source adoption, authenticated same-UID successor and Applied']
   ]) add(mode, ordinal, [proof, `Migration ${mode} exit: 0`, `PASS migration-${mode}-owned-catalog-cleanup`]);
+  if (withDocument) add('document', 6, [document, ...cleanup]);
   return members;
 }
 
@@ -79,12 +83,50 @@ test('configured contours reject missing members and unsupported receipt routes'
   assert.throws(() => verifyConfiguredContours(fixture(), plan, source, runId, 0), /Invalid configured contour/);
 });
 
-test('installed Merge and Final reject mismatched split receipt digest or invocation', () => {
-  const members = fixture();
-  const { cases, receipt } = verifyConfiguredContours(members, plan, source, runId, attempt);
+test('configured routing preserves the marker-free and five-member states', () => {
+  assert.deepEqual(configuredModes(undefined), []);
+  assert.deepEqual(configuredModes(configuredContourContract), ['history', 'update', 'staged', 'direct', 'previous']);
+  assert.deepEqual(configuredModes(documentContourContract), [...configuredModes(configuredContourContract), 'document']);
+  for (const bad of [null, '', 'isolated-configured-v3']) assert.throws(() => configuredModes(bad), /Invalid configured contour/);
+  assert.throws(() => verifyConfiguredContours(fixture(true), plan, source, runId, attempt), /inventory/);
+  const old = verifyConfiguredContours(fixture(), plan, source, runId, attempt);
+  const activated = verifyConfiguredContours(fixture(true), documentPlan, source, runId, attempt);
+  assert.deepEqual(activated.cases, old.cases);
+  assert.equal(activated.receipt.contract, documentContourContract);
+  assert.equal(activated.receipt.contours.length, 6);
+  assert.throws(() => verifyConfiguredContours(fixture(), documentPlan, source, runId, attempt), /document/);
+});
+
+for (const [name, old, replacement] of [
+  ['missing proof', document, ''],
+  ['duplicate proof', document, `${document}\n${document}`],
+  ['failed harness', 'Harness: PASS', 'Harness: FAIL'],
+  ['missing catalog cleanup', cleanup[1], ''],
+  ['foreign source', source, 'b'.repeat(40)],
+  ['duplicate owner', 'haby179-' + '6'.repeat(12), 'haby179-' + '1'.repeat(12)]
+]) test(`document contour rejects ${name}`, () => {
+  const members = fixture(true);
+  const key = 'contours/document.txt';
+  const content = members.get(key).toString();
+  assert.ok(content.includes(old));
+  members.set(key, Buffer.from(content.replace(old, replacement)));
+  assert.throws(() => verifyConfiguredContours(members, documentPlan, source, runId, attempt), /document/);
+});
+
+test('document proof cannot also appear on History in the six-member contract', () => {
+  const members = fixture(true);
+  const key = 'contours/history.txt';
+  members.set(key, Buffer.concat([members.get(key), Buffer.from(`\n${document}`)]));
+  assert.throws(() => verifyConfiguredContours(members, documentPlan, source, runId, attempt), /history/);
+});
+
+for (const [withDocument, candidatePlan] of [[false, plan], [true, documentPlan]])
+test(`installed Merge and Final bind split receipt digest or invocation (${candidatePlan.configuredContourContract})`, () => {
+  const members = fixture(withDocument);
+  const { cases, receipt } = verifyConfiguredContours(members, candidatePlan, source, runId, attempt);
   for (const purpose of ['merge', 'release']) {
     const full = qualificationFixture({ merge: source });
-    full.plan.configuredContourContract = configuredContourContract;
+    full.plan.configuredContourContract = candidatePlan.configuredContourContract;
     full.plan.entries = full.plan.entries.filter(row => row.gate !== 'kubernetes-configured-deployment')
       .concat(plan.entries.filter(row => row.gate === 'kubernetes-configured-deployment'));
     const configured = full.artifacts.get(full.names.configured);
@@ -99,11 +141,12 @@ test('installed Merge and Final reject mismatched split receipt digest or invoca
     full.put('configured', 'contours.json', { ...receipt, attempt: attempt + 1 });
     assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId), /contour assurance failed/);
     full.put('configured', 'contours.json', receipt);
-    configured.delete('contours/update.txt');
+    const requiredMember = withDocument ? 'contours/document.txt' : 'contours/update.txt';
+    configured.delete(requiredMember);
     assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId), /contour assurance failed/);
-    configured.set('contours/update.txt', members.get('contours/update.txt'));
+    configured.set(requiredMember, members.get(requiredMember));
     const changed = structuredClone(receipt);
-    changed.contours[0].sha256 = 'f'.repeat(64);
+    changed.contours.at(-1).sha256 = 'f'.repeat(64);
     full.put('configured', 'contours.json', changed);
     assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId), /contour assurance failed/);
   }
@@ -112,7 +155,7 @@ test('only exact configured mandatory members can stop same-candidate peers', ()
   const repository = 'example/project';
   const base = { id: runId, run_attempt: attempt, path: '.github/workflows/kubernetes-deployment-kernel.yml',
     repository: { full_name: repository }, event: 'pull_request', display_title: `Haby tests ${source} merge` };
-  for (const mode of ['history', 'update', 'staged', 'direct', 'previous']) {
+  for (const mode of configuredModes(documentContourContract)) {
     const job = { id: 5, name: `workloads / configured-${mode}`, status: 'completed', conclusion: 'failure' };
     const run = { ...base, jobs: [job] };
     assert.equal(peerFailure(repository, source, [run])?.gate, `configured-${mode}`);
