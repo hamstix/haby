@@ -1,10 +1,18 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const configuredContourContract = 'isolated-configured-v1';
-const modes = ['history', 'update', 'staged', 'direct', 'previous'];
+export const documentContourContract = 'isolated-configured-v2';
+const legacyModes = ['history', 'update', 'staged', 'direct', 'previous'];
+export function configuredModes(contract) {
+  if (contract === undefined) return [];
+  if (contract === configuredContourContract) return legacyModes;
+  if (contract === documentContourContract) return [...legacyModes, 'document'];
+  throw new Error('Invalid configured contour: unsupported contract.');
+}
+const documentProof = 'Diagnostic workload: configured corrective document verified';
 const configuredGate = 'kubernetes-configured-deployment';
 const method = 'Haby.Kubernetes.Qualification.ConfiguredDeploymentCases.Run';
 const historyIds = 'C01 C02 C03 C04 C05 C06 C13 C07 C12 R01 R04 R06 R05 A01 B01 B02 B03 B04 C08 A02 R02 C09 R03 C10 C11 A03 R07 R08'.split(' ');
@@ -20,7 +28,10 @@ const count = (lines, expected) => lines.filter(line => line === expected).lengt
 
 export function verifyConfiguredContours(files, plan, source, runId, attempt) {
   check(/^[0-9a-f]{40}$/.test(source) && Number.isSafeInteger(runId) && runId > 0 &&
-    Number.isSafeInteger(attempt) && attempt > 0 && plan.configuredContourContract === configuredContourContract, 'identity');
+    Number.isSafeInteger(attempt) && attempt > 0, 'identity');
+  const contract = plan.configuredContourContract;
+  const modes = configuredModes(contract);
+  check(modes.length > 0, 'identity');
   const expected = plan.entries.filter(row => row.gate === configuredGate);
   check(expected.length === 40 && expected.every(row => row.method === method && row.suite === 'api-consumer'), 'ledger');
   const cases = [];
@@ -47,7 +58,12 @@ export function verifyConfiguredContours(files, plan, source, runId, attempt) {
       const match = /^PASS configured-([CRBAU][0-9]{2}-[a-zA-Z0-9-]+)$/.exec(line);
       return match ? [match[1]] : [];
     });
-    if (mode === 'history' || mode === 'update') {
+    if (contract === documentContourContract && mode !== 'document')
+      check(count(lines, documentProof) === 0, mode);
+    if (mode === 'document') {
+      check(ids.length === 0 && ['Diagnostic workload: valid', documentProof,
+        'PASS configured-owned-catalog-cleanup'].every(line => count(lines, line) === 1), mode);
+    } else if (mode === 'history' || mode === 'update') {
       check(['Diagnostic workload: valid', 'PASS configured-owned-catalog-cleanup'].every(line => count(lines, line) === 1), mode);
       const exported = mode === 'update' ? ids.filter(id => id.startsWith('U')) : ids;
       const requiredIds = mode === 'history' ? historyIds : updateIds;
@@ -68,14 +84,17 @@ export function verifyConfiguredContours(files, plan, source, runId, attempt) {
   }
   check([...files.keys()].filter(file => file.startsWith('contours/')).length === modes.length, 'member inventory');
   check(cases.map(row => row.case).sort().join(' ') === expected.map(row => row.case).sort().join(' '), 'ledger coverage');
-  return { cases, receipt: { source, runId, attempt, contract: configuredContourContract, contours: receipts } };
+  return { cases, receipt: { source, runId, attempt, contract, contours: receipts } };
 }
 
 function main([base, planPath, source, output, run, runAttempt]) {
   const runId = Number(run); const attempt = Number(runAttempt);
   check(/^\d+$/.test(run) && /^\d+$/.test(runAttempt), 'invocation');
-  const files = new Map(modes.map(mode => [member(mode), readFileSync(join(base, `configured-member-${mode}-${runId}-${attempt}`, 'evidence.txt'))]));
   const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+  const directories = configuredModes(plan.configuredContourContract)
+    .map(mode => [mode, `configured-member-${mode}-${runId}-${attempt}`]);
+  check(readdirSync(base).sort().join(' ') === directories.map(([, directory]) => directory).sort().join(' '), 'invocation members');
+  const files = new Map(directories.map(([mode, directory]) => [member(mode), readFileSync(join(base, directory, 'evidence.txt'))]));
   const { cases, receipt } = verifyConfiguredContours(files, plan, source, runId, attempt);
   mkdirSync(join(output, 'contours'), { recursive: true });
   for (const [file, bytes] of files) writeFileSync(join(output, file), bytes, { flag: 'wx' });
