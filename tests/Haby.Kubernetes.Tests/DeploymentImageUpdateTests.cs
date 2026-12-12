@@ -391,6 +391,35 @@ public sealed class DeploymentImageUpdateTests
     }
 
     [Fact]
+    public void Corrective_capture_accepts_adding_one_existing_document_to_a_nonempty_selection()
+    {
+        var seed = InternalDeploymentPlacementTests.Contexts(false, configured: true)[0];
+        var current = seed with
+        {
+            Inputs = Target(seed, root =>
+            {
+                var documents = root["spec"]!["components"]!["api"]!["documents"]!;
+                documents["other"] = documents["settings"]!.DeepClone();
+                documents["other"]!["file"] = "other.json";
+            })
+        };
+        var target = Target(current, root =>
+            Properties(root)["configuration"]!["members"]!["documents"]!["items"]!.AsArray().Add(Value("other")),
+            revisionNumber: 3);
+        IInternalWorkloadCorrectionPlanner planner = new InternalDeploymentAction(null!);
+        var capture = planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, target,
+            current.ApplicationVersion, (ProviderInput.Workload)current.Subject);
+        Assert.Equal(capture.PreviousImage, capture.TargetImage);
+        Assert.Null(capture.Document);
+        var delta = Assert.IsType<CorrectiveSelectionDelta>(capture.Selection);
+        Assert.Equal(("api", "main", "other"), (delta.Component, delta.Workload, delta.Added));
+        Assert.Null(delta.Removed);
+        Assert.Equal(new[] { "settings" }, delta.Before);
+        Assert.Equal(new[] { "other", "settings" }, delta.After);
+        Assert.False(WorkloadUpdateInputs.Same(current.Inputs, target));
+    }
+
+    [Fact]
     public void Corrective_capture_accepts_removing_one_selected_document_from_the_same_configured_workload()
     {
         var seed = InternalDeploymentPlacementTests.Contexts(false, configured: true)[0];
@@ -423,13 +452,11 @@ public sealed class DeploymentImageUpdateTests
         var captured = planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, target, current.ApplicationVersion, subject);
         Assert.Equal(captured.PreviousImage, captured.TargetImage);
         Assert.Null(captured.Document);
-        var removal = Assert.IsType<CorrectiveSelectionRemoval>(captured.Selection);
+        var removal = Assert.IsType<CorrectiveSelectionDelta>(captured.Selection);
         Assert.Equal(("api", "main", "other"), (removal.Component, removal.Workload, removal.Removed));
         Assert.Equal(new[] { "other", "settings" }, removal.Before);
         Assert.Equal(new[] { "settings" }, removal.After);
 
-        Assert.Throws<InvalidDataException>(() =>
-            planner.CaptureCorrection(target, current.ApplicationVersion, current.Inputs, current.ApplicationVersion, subject));
         var empty = Target(current, root => Properties(root).Remove("configuration"), revisionNumber: 3);
         Assert.Throws<InvalidDataException>(() =>
             planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, empty, current.ApplicationVersion, subject));

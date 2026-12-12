@@ -28,7 +28,7 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt) =>
         DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt));
     public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-        string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionRemoval? selection = null) =>
+        string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null) =>
         DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt, correctiveSettings: true, document: document, selection: selection));
     public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt)
     {
@@ -39,10 +39,10 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject)
     {
         CorrectiveDocumentDelta? document = null;
-        CorrectiveSelectionRemoval? selection = null;
+        CorrectiveSelectionDelta? selection = null;
         if (!WorkloadUpdateInputs.Same(previous, target, correctiveSettings: true))
         {
-            selection = WorkloadUpdateInputs.CaptureSelectionRemoval(previous, target);
+            selection = WorkloadUpdateInputs.CaptureSelectionDelta(previous, target);
             if (selection is null)
                 document = WorkloadUpdateInputs.CaptureDocumentDelta(previous, target) ??
                     throw new InvalidDataException("Unsupported corrective delta refused.");
@@ -137,14 +137,14 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         }
         else if (context.Update is not null) throw new InvalidDataException("CREATE cannot consume update authority.");
         return DeploymentIntents.Encode(DeploymentIntents.PrepareWithSelection(workload, Guid.Parse(context.Key.DeploymentId.ToString()),
-            context.ManagedIdentity, context.Key.Generation.Value, context.Marker, previous, runtime, RemovedSelection(context)));
+            context.ManagedIdentity, context.Key.Generation.Value, context.Marker, previous, runtime, SelectedDocumentDelta(context)));
     }
 
-    internal static string? RemovedSelection(InternalActionContext context)
+    internal static CorrectiveSelectionDelta? SelectedDocumentDelta(InternalActionContext context)
     {
         var selection = context.Update?.Correction?.Selection;
         return selection is not null && context.Subject is ProviderInput.Workload subject &&
-            selection.Component == subject.Component.Value && selection.Workload == subject.Id.Value ? selection.Removed : null;
+            selection.Component == subject.Component.Value && selection.Workload == subject.Id.Value ? selection : null;
     }
 
     private static DeploymentIntent AdoptionIntent(InternalActionContext context, EffectiveWorkload workload, DeploymentRuntime? runtime)

@@ -331,11 +331,17 @@ public sealed partial class ManifestOperatorService
                         PreviousFingerprint = delta.PreviousFingerprint,
                         TargetFingerprint = delta.TargetFingerprint
                     };
-                if (member.Image.Selection is { } selection)
+                if (member.Image.Selection is { Removed: { } removed } selection)
                 {
-                    item.SelectionRemoval = new() { RemovedDocumentId = selection.Removed };
+                    item.SelectionRemoval = new() { RemovedDocumentId = removed };
                     item.SelectionRemoval.Before.AddRange(selection.Before);
                     item.SelectionRemoval.After.AddRange(selection.After);
+                }
+                if (member.Image.Selection is { Added: { } added } addition)
+                {
+                    item.SelectionAddition = new() { AddedDocumentId = added };
+                    item.SelectionAddition.Before.AddRange(addition.Before);
+                    item.SelectionAddition.After.AddRange(addition.After);
                 }
                 if (member.ManagedIdentity is { } managed) item.ManagedIdentity = managed.ToString();
                 if (member.OriginGeneration is { } origin) item.OriginGeneration = origin;

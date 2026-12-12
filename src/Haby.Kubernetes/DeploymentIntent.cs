@@ -1,3 +1,4 @@
+using Haby.Application;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Diagnostics.CodeAnalysis;
@@ -25,7 +26,8 @@ public sealed record DeploymentIntent(int Format, KubernetesBinding Binding, str
     DeploymentProjection? LastConfirmed,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? TakeoverOperation = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ActivatesAdoptedDelivery = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RemovedSelectedDocument = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RemovedSelectedDocument = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AddedSelectedDocument = null);
 public enum ConfirmationSource { Response = 1, Observation = 2 }
 public sealed record DeploymentReceipt(int Format, KubernetesBinding Binding, string Namespace, string Name,
     Guid Owner, Guid ManagedWorkload, long TargetGeneration, Guid Operation, string Uid, long KubernetesGeneration,
@@ -48,7 +50,7 @@ public static class DeploymentIntents
         PrepareWithSelection(workload, owner, managedWorkload, generation, operation, previous, runtime, null);
 
     internal static DeploymentIntent PrepareWithSelection(EffectiveWorkload workload, Guid owner, Guid managedWorkload,
-        long generation, Guid operation, DeploymentReceipt? previous, DeploymentRuntime? runtime, string? removedSelectedDocument)
+        long generation, Guid operation, DeploymentReceipt? previous, DeploymentRuntime? runtime, CorrectiveSelectionDelta? selection)
     {
         ValidatePreparation(workload);
         Need(workload.Declaration.Documents.IsEmpty == (runtime is null), "runtime-preparation-required");
@@ -78,7 +80,8 @@ public static class DeploymentIntents
         }
         var intent = new DeploymentIntent(4, binding, workload.Input.Component.Value, workload.Input.Id.Value,
             p.Declaration.Reference.Name.Value, p.Declaration.Reference.Revision, obj.Namespace, obj.Name, owner,
-            managedWorkload, generation, operation, target, previous?.Uid, previous?.Projection, RemovedSelectedDocument: removedSelectedDocument);
+            managedWorkload, generation, operation, target, previous?.Uid, previous?.Projection, RemovedSelectedDocument: selection?.Removed,
+            AddedSelectedDocument: selection?.Added);
         Validate(intent); return intent;
     }
 
@@ -156,9 +159,10 @@ public static class DeploymentIntents
                 i.Target.Image != i.LastConfirmed.Image &&
                 JsonSerializer.Serialize(i.Target with { Image = i.LastConfirmed.Image, Runtime = null }, KernelJson.Default.DeploymentProjection) ==
                 JsonSerializer.Serialize(i.LastConfirmed, KernelJson.Default.DeploymentProjection), "adopted-delivery-transition");
-        if (i.RemovedSelectedDocument is not null)
+        if ((i.RemovedSelectedDocument ?? i.AddedSelectedDocument) is { } changedDocument)
         {
-            Name(i.RemovedSelectedDocument);
+            Name(changedDocument);
+            Need(i.RemovedSelectedDocument is null || i.AddedSelectedDocument is null, "immutable-runtime-identity");
             Need(i.TakeoverOperation is null && !i.ActivatesAdoptedDelivery && i.Target.AdoptedSelector is null &&
                 i.LastConfirmed is { AdoptedSelector: null, Runtime: not null } && i.Target.Runtime is not null, "immutable-runtime-identity");
         }
@@ -178,11 +182,16 @@ public static class DeploymentIntents
             }
         }
     }
-    private static bool SelectionMatches(DeploymentIntent intent, RuntimeBootstrap previous, RuntimeBootstrap target) =>
-        intent.RemovedSelectedDocument is not { } removed
-            ? previous.Documents.Keys.SequenceEqual(target.Documents.Keys)
-            : previous.Documents.ContainsKey(removed) && target.Documents.Count > 0 &&
-              previous.Documents.Keys.Where(x => x != removed).SequenceEqual(target.Documents.Keys);
+    private static bool SelectionMatches(DeploymentIntent intent, RuntimeBootstrap previous, RuntimeBootstrap target)
+    {
+        if (intent.RemovedSelectedDocument is { } removed)
+            return previous.Documents.ContainsKey(removed) && target.Documents.Count > 0 &&
+                previous.Documents.Keys.Where(x => x != removed).SequenceEqual(target.Documents.Keys);
+        if (intent.AddedSelectedDocument is { } added)
+            return previous.Documents.Count > 0 && target.Documents.ContainsKey(added) &&
+                previous.Documents.Keys.SequenceEqual(target.Documents.Keys.Where(x => x != added));
+        return previous.Documents.Keys.SequenceEqual(target.Documents.Keys);
+    }
 
     internal static void Validate(DeploymentReceipt r)
     {
