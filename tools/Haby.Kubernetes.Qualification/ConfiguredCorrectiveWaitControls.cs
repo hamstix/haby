@@ -117,16 +117,16 @@ internal static class ConfiguredCorrectiveWaitControls
         if (inner.Calls != 2) throw new InvalidOperationException("Corrective wrapper capture count differs.");
     }
 
-    private static void CheckHistoryBudget()
+    private static void CheckDocumentBudget()
     {
         static void Require(bool valid)
         {
-            if (!valid) throw new InvalidOperationException("Configured History lifecycle or routing differs.");
+            if (!valid) throw new InvalidOperationException("Configured document lifecycle or routing differs.");
         }
 
-        var history = ConfiguredLifecycle.ForConfiguredMode("--configured-history");
-        Require(history == ConfiguredLifecycle.Profile.History);
-        foreach (var mode in new[] { "--configured-deployment", "--configured-update-diagnostic" })
+        var document = ConfiguredLifecycle.ForConfiguredMode("--configured-document");
+        Require(document == ConfiguredLifecycle.Profile.Document);
+        foreach (var mode in new[] { "--configured-deployment", "--configured-history", "--configured-update-diagnostic" })
         {
             var profile = ConfiguredLifecycle.ForConfiguredMode(mode);
             using var standard = new ConfiguredLifecycle(clock: new MigrationPodSnapshotControls.ManualClock(), report: _ => { }, profile: profile);
@@ -135,7 +135,7 @@ internal static class ConfiguredCorrectiveWaitControls
         }
 
         var clock = new MigrationPodSnapshotControls.ManualClock();
-        using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, profile: history);
+        using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, profile: document);
         Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(180) && lifetime.Remaining == TimeSpan.FromSeconds(230));
         using (var normal = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli))
         {
@@ -149,7 +149,7 @@ internal static class ConfiguredCorrectiveWaitControls
         clock.Advance(TimeSpan.FromSeconds(1), dispatchTimers: false);
         Require(final.Remaining == TimeSpan.Zero && lifetime.Functional.Remaining == TimeSpan.Zero &&
             lifetime.Remaining == TimeSpan.FromSeconds(50) && !lifetime.Token.IsCancellationRequested);
-        try { final.Complete(); throw new InvalidOperationException("Late History child completion accepted."); }
+        try { final.Complete(); throw new InvalidOperationException("Late document child completion accepted."); }
         catch (OperationCanceledException) { }
         try { lifetime.Functional.Complete(); throw new InvalidOperationException("Late History functional completion accepted."); }
         catch (OperationCanceledException) { }
@@ -159,7 +159,7 @@ internal static class ConfiguredCorrectiveWaitControls
 
     internal static void Run()
     {
-        CheckHistoryBudget();
+        CheckDocumentBudget();
         CheckCorrectiveWrapperCapture();
         CheckRolloutProof();
         CheckFailedSubmitProof().GetAwaiter().GetResult();

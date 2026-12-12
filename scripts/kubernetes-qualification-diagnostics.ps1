@@ -317,7 +317,7 @@ function Format-QualificationJournal($Journal) {
 }
 
 # Only this finite workload channel is retained from child output, including on nonzero exit.
-function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[string]$ErrorOutput,[switch]$FocusedConfiguredUpdate) {
+function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[string]$ErrorOutput,[switch]$FocusedConfiguredUpdate,[switch]$ConfiguredDocument) {
     $invalid=[pscustomobject]@{Status='invalid';Records=@()}
     $oversized=[pscustomobject]@{Status='oversized';Records=@()}
     if($Mode -cnotin @('kernel','configured') -or ($FocusedConfiguredUpdate -and $Mode -cne 'configured')){return $invalid}
@@ -433,8 +433,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
             if($parts[2] -ceq 'corrective'){
                 if($Mode -cne 'configured'){return $invalid}
                 if($parts[3] -ceq 'document'){
-                    if($parts.Count -ne 5 -or $parts[4] -cne 'verified' -or $correctiveDocument -or $FocusedConfiguredUpdate -or
-                        'PASS configured-R08-real-Resources-first-install-correction-exact-UID-no-replay-retirement-Applied' -cnotin $records){return $invalid}
+                    if($parts.Count -ne 5 -or $parts[4] -cne 'verified' -or $correctiveDocument -or !$ConfiguredDocument -or $FocusedConfiguredUpdate){return $invalid}
                     $correctiveDocument=$true
                 }elseif($parts[3] -ceq 'Submitted'){
                     if($parts.Count -ne 4){return $invalid}

@@ -19,8 +19,10 @@ internal static class ConfiguredReportingControls
         if (!Source("Program").Contains("profile: ConfiguredLifecycle.ForConfiguredMode(args[2])", StringComparison.Ordinal) ||
             !File.ReadAllText(Path.Combine(root, "scripts/run-kubernetes-qualification.ps1"))
                 .Contains("elseif($ConfiguredDeployment){240}else{180}", StringComparison.Ordinal))
-            throw new InvalidOperationException("Configured History profile lost its real mode or hard-launcher binding.");
-        if (Regex.Matches(configured, "await WithHost\\(").Count != 5 ||
+            throw new InvalidOperationException("Configured document profile lost its real mode or hard-launcher binding.");
+        if (Regex.Matches(configured, "await WithHost\\(").Count != 4 ||
+            Regex.Matches(configured, "Task RunCorrection\\(bool withDocument\\) => WithHost\\(").Count != 1 ||
+            Regex.Matches(configured, "await RunCorrection\\(withDocument: (?:true|false)\\);").Count != 2 ||
             Regex.Matches(configured, "Task RunUpdate\\(\\) => WithHost\\(").Count != 1 ||
             Regex.Matches(configured, "await RunUpdate\\(\\);").Count != 2 ||
             Regex.Matches(configured, "await Startup\\(").Count != 4 ||
@@ -45,7 +47,8 @@ internal static class ConfiguredReportingControls
                 foreach (Match match in Regex.Matches(source, "Console\\.WriteLine\\(\"((?:Q243 configured|PASS configured-)[^\"]+)\"\\)"))
                 {
                     var line = match.Groups[1].Value;
-                    if (line.EndsWith(" failed", StringComparison.Ordinal) || line.Contains("Expired", StringComparison.Ordinal) ||
+                    if (line == "Q243 configured corrective document verified" || // Only the separate document contour emits this proof.
+                        line.EndsWith(" failed", StringComparison.Ordinal) || line.Contains("Expired", StringComparison.Ordinal) ||
                         line.Contains("DrainExhausted", StringComparison.Ordinal) || line.Contains("DrainOwnershipRefused", StringComparison.Ordinal)) continue;
                     var count = line.StartsWith("Q243 configured host-", StringComparison.Ordinal) ? 6 :
                         line.StartsWith("Q243 configured pod-startup", StringComparison.Ordinal) ? 4 : 1;

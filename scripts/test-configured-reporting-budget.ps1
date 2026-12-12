@@ -80,17 +80,17 @@ $legacy+=@($full | Where-Object {$_ -cmatch '^PASS configured-R[0-9]{2}-' -and $
 $r08='R08-real-Resources-first-install-correction-exact-UID-no-replay-retirement-Applied'
 $r08Pass='PASS configured-'+$r08
 $documentLine='Q243 configured corrective document verified'
-$withDocument="$prefix$r08Pass`n$documentLine"
-$document=Read-QualificationWorkloadEvidence configured $withDocument ''
+$withDocument="$prefix$documentLine"
+$document=Read-QualificationWorkloadEvidence configured $withDocument '' -ConfiguredDocument
 if($document.Status -cne 'valid' -or
     @($document.Records | Where-Object {$_ -ceq 'Diagnostic workload: configured corrective document verified'}).Count -ne 1 -or
-    (Read-QualificationWorkloadEvidence configured "$prefix$documentLine" '').Status -cne 'invalid' -or
-    (Read-QualificationWorkloadEvidence configured "$withDocument`n$documentLine" '').Status -cne 'invalid' -or
-    (Read-QualificationWorkloadEvidence configured "$withDocument private-value" '').Status -cne 'invalid' -or
-    (Read-QualificationWorkloadEvidence configured $withDocument '' -FocusedConfiguredUpdate).Status -cne 'invalid'){
-    throw 'Configured History document evidence accepted an unsupported shape.'
+    (Read-QualificationWorkloadEvidence configured $withDocument '').Status -cne 'invalid' -or
+    (Read-QualificationWorkloadEvidence configured "$withDocument`n$documentLine" '' -ConfiguredDocument).Status -cne 'invalid' -or
+    (Read-QualificationWorkloadEvidence configured "$withDocument private-value" '' -ConfiguredDocument).Status -cne 'invalid' -or
+    (Read-QualificationWorkloadEvidence configured $withDocument '' -FocusedConfiguredUpdate -ConfiguredDocument).Status -cne 'invalid'){
+    throw 'Configured document evidence accepted an unsupported shape.'
 }
-'PASS configured History keeps R08 and validates one closed document correction proof'
+'PASS configured document has its own closed proof without History R08'
 
 $legacyU01='U01-public-update-remains-closed'
 $currentU01='U01-public-image-update-plan-and-current-check'

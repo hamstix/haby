@@ -1,5 +1,5 @@
 {
-  "configuredContourContract": "isolated-configured-v1",
+  "configuredContourContract": "isolated-configured-v2",
   "baselineSource": "7f655c56f5279eeabe0535eb38dba72daea25f7c",
   "postgresqlBaseline": 884,
   "fastBaseline": 1299,
