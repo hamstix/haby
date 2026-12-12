@@ -16,7 +16,7 @@ internal static class DeploymentImageUpdate
     internal const string Format = "haby.kubernetes.deployment-image-update/v1";
     internal static DeploymentImageUpdateDocument Capture(InternalActionContext previous,
         DurablePlanningInputs target, string targetVersion, string intentJson, string receiptJson, int remaining = 256,
-        bool correctiveSettings = false, CorrectiveDocumentDelta? document = null)
+        bool correctiveSettings = false, CorrectiveDocumentDelta? document = null, CorrectiveSelectionRemoval? selection = null)
     {
         try
         {
@@ -27,9 +27,15 @@ internal static class DeploymentImageUpdate
             var next = InternalDeploymentAction.Resolve(target, targetVersion, workload);
             var intent = DeploymentIntents.Decode(intentJson);
             var receipt = DeploymentIntents.DecodeReceipt(receiptJson);
-            if (document is null && previous.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource)
+            if (document is null && selection is null && previous.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource)
                 return CaptureDeliveryTransition(previous, target, workload, old, next, intent, receipt, intentJson, receiptJson);
-            if (document is not null)
+            if (selection is not null)
+            {
+                if (!correctiveSettings || document is not null || !CorrectiveSelectionRemoval.IsValid(selection) ||
+                    !selection.Matches(WorkloadUpdateInputs.CaptureSelectionRemoval(previous.Inputs, target)))
+                    throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+            }
+            else if (document is not null)
             {
                 if (!correctiveSettings || old.ImageReference != next.ImageReference ||
                     !WorkloadUpdateInputs.MatchesDocumentTarget(target, document))
@@ -44,8 +50,9 @@ internal static class DeploymentImageUpdate
             // Reconstruct the accepted old managed projection with its original bootstrap.
             // No target revision IDs or generation-specific runtime authority are invented.
             var previousReceipt = previous.Update is null ? null : InternalDeploymentAction.UpdateReceipt(previous, remaining - 1);
-            var expected = DeploymentIntents.Prepare(old, intent.Owner, intent.ManagedWorkload,
-                intent.TargetGeneration, intent.Operation, previousReceipt, runtime: receipt.Projection.Runtime);
+            var expected = DeploymentIntents.PrepareWithSelection(old, intent.Owner, intent.ManagedWorkload,
+                intent.TargetGeneration, intent.Operation, previousReceipt, receipt.Projection.Runtime,
+                InternalDeploymentAction.RemovedSelection(previous));
             if (intent.Owner.ToString() != previous.Key.DeploymentId.ToString() || intent.TargetGeneration != previous.Key.Generation.Value ||
                 intent.Operation != previous.Marker || intent.ManagedWorkload != previous.ManagedIdentity ||
                 DeploymentIntents.Encode(expected) != intentJson || receipt.Binding != intent.Binding ||

@@ -150,11 +150,12 @@ internal sealed partial class InternalDurableActions
         var confirmed = correction.CaptureConfirmedObject(prior, original.Payload, output.Payload);
         if (confirmed != member.Confirmation) throw new InvalidDataException("Corrective confirmed object changed.");
         var documentDelta = document.Members.SingleOrDefault(x => x.Image.Document is not null)?.Image.Document;
-        var delta = correction.CaptureCorrectiveUpdate(prior, context.Inputs, context.ApplicationVersion, original.Payload, output.Payload, documentDelta);
+        var selection = document.Members.SingleOrDefault(x => x.Image.Selection is not null)?.Image.Selection;
+        var delta = correction.CaptureCorrectiveUpdate(prior, context.Inputs, context.ApplicationVersion, original.Payload, output.Payload, documentDelta, selection);
         return context with
         {
             Update = new(prior, delta, original.Payload, output.Payload,
-            new(document.ExpectedDesired, inventory.Fingerprint, confirmed.Identity, documentDelta))
+            new(document.ExpectedDesired, inventory.Fingerprint, confirmed.Identity, documentDelta, selection))
         };
     }
 }

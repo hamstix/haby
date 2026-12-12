@@ -73,15 +73,34 @@ internal static class ConfiguredCorrectiveCases
         delta.GetProperty("previousFingerprint"u8).GetString() == beforeTemplate &&
         delta.GetProperty("targetFingerprint"u8).GetString() == afterTemplate && beforeTemplate != afterTemplate;
 
+    internal static bool MatchesSelectionPlan(JsonElement member, DeploymentReceipt previous, string image) =>
+        member.GetProperty("componentId"u8).GetString() == "api" &&
+        member.GetProperty("workloadId"u8).GetString() == "main" &&
+        member.GetProperty("confirmedObjectIdentity"u8).GetString() == previous.Uid &&
+        previous.Projection.Image == image && member.GetProperty("previousImage"u8).GetString() == image &&
+        member.GetProperty("targetImage"u8).GetString() == image &&
+        !member.TryGetProperty("previousReplicas"u8, out _) &&
+        !member.TryGetProperty("previousMinReadySeconds"u8, out _) &&
+        !member.TryGetProperty("previousRolloutSeconds"u8, out _) &&
+        !member.TryGetProperty("documentDelta"u8, out _) &&
+        member.GetProperty("documents"u8).EnumerateArray().Select(x => x.GetString()).SequenceEqual(["settings"]) &&
+        member.TryGetProperty("selectionRemoval"u8, out var selection) &&
+        selection.GetProperty("removedDocumentId"u8).GetString() == "other" &&
+        selection.GetProperty("before"u8).EnumerateArray().Select(x => x.GetString()).SequenceEqual(["other", "settings"]) &&
+        selection.GetProperty("after"u8).EnumerateArray().Select(x => x.GetString()).SequenceEqual(["settings"]);
+
     internal static async Task<DeploymentReceipt> Run(ServiceProvider services, ManifestOperator.ManifestOperatorClient client,
         string environment, JsonNode template, string image, PostgreSqlFixture fixture,
         ConfiguredCorrectiveAdapterObservation correctiveObservation, Kubernetes admin, ConfiguredLifecycle lifetime,
         Func<string, string[], bool, Task<JsonDocument>> runCli, ConfigurationDelivery.ConfigurationDeliveryClient? runtime = null,
-        bool inspectFailedSubmit = false)
+        bool inspectFailedSubmit = false, bool selectionOnly = false)
     {
         Task<JsonDocument> cli(string outcome, string[] arguments) => runCli(outcome, arguments, false);
         var token = lifetime.Functional.Token;
         var documentOnly = runtime is not null;
+        if (selectionOnly && !documentOnly) throw new InvalidOperationException("Document selection requires runtime delivery.");
+        var providerAlias = selectionOnly ? "postgresql.corrective-selection" :
+            documentOnly ? "postgresql.corrective-document" : "postgresql.corrective";
         using var diagnostics = new ConfiguredCorrectiveDiagnostics();
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         EnvironmentRecordId environmentRecord;
@@ -117,7 +136,7 @@ internal static class ConfiguredCorrectiveCases
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.Preflight);
         var binding = new ProviderAliasBinding(provider, providerRevision);
         if ((await services.GetRequiredService<IProviderAliasStore>().ChangeAsync(environmentRecord,
-            ProviderAlias.Create(documentOnly ? "postgresql.corrective-document" : "postgresql.corrective"), null, binding, "qualification", token)).Outcome != ProviderAliasChangeOutcome.Changed ||
+            ProviderAlias.Create(providerAlias), null, binding, "qualification", token)).Outcome != ProviderAliasChangeOutcome.Changed ||
             (await services.GetRequiredService<IProviderRevisionPreflight>().CheckAsync(environmentRecord, binding, token)).Outcome != ProviderPreflightOutcome.Ready)
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.Preflight); throw new InvalidOperationException("Configured standard Provision fixture unavailable."); }
         diagnostics.Complete();
@@ -131,7 +150,7 @@ internal static class ConfiguredCorrectiveCases
             ["db"] = new JsonObject
             {
                 ["type"] = "postgresql.database/v1alpha1",
-                ["providerRef"] = documentOnly ? "postgresql.corrective-document" : "postgresql.corrective",
+                ["providerRef"] = providerAlias,
                 ["properties"] = new JsonObject { ["name"] = databaseName }
             }
         };
@@ -139,6 +158,7 @@ internal static class ConfiguredCorrectiveCases
         workload["image"]!["reference"] = documentOnly ? image : BadImage;
         JsonNode Settings() => envelope["manifest"]!["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!;
         if (documentOnly) Settings()[DocumentProperty] = PreviousLiteral;
+        if (selectionOnly) Settings()["HabyExampleStartupProfile"] = "previous-source-settings";
         string TemplateFingerprint() => ResourcesReadyCheckpointCodec.Hash(WorkloadUpdateInputs.Canonical(Settings()));
         var beforeTemplate = documentOnly ? TemplateFingerprint() : "";
         workload["overrides"]!["replicas"] = InitialReplicas;
@@ -208,16 +228,36 @@ internal static class ConfiguredCorrectiveCases
         if (!MatchesRolloutProjection(before, previous, InitialReplicas, InitialMinReadySeconds, InitialRolloutSeconds, requireReady: false))
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadWait); throw new InvalidOperationException("Configured corrective initial rollout projection differs."); }
         string? originalRevision = null;
+        string? removedRevision = null;
         if (documentOnly)
         {
             var priorDelivery = await RuntimeDelivery(previous);
             originalRevision = priorDelivery.Request.RevisionId;
             await RequireLiteral(priorDelivery.Request, priorDelivery.Headers, PreviousLiteral);
+            if (selectionOnly)
+            {
+                var oldBootstrap = RuntimeBootstrapCodec.Decode(previous.Projection.Runtime!.Bootstrap);
+                if (!oldBootstrap.Documents.Keys.SequenceEqual(["other", "settings"]))
+                    throw new InvalidOperationException("Configured original selection differs.");
+                removedRevision = oldBootstrap.Documents["other"];
+                var old = await runtime!.DeliverRuntimeAsync(new() { BindingId = oldBootstrap.BindingId, RevisionId = removedRevision },
+                    priorDelivery.Headers, cancellationToken: token);
+                using var json = JsonDocument.Parse(old.Json.Memory);
+                if (old.RevisionId != removedRevision || json.RootElement.ValueKind != JsonValueKind.Object || json.RootElement.EnumerateObject().Any())
+                    throw new InvalidOperationException("Configured old removed document delivery differs.");
+            }
         }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.CorrectivePlanCommit);
         envelope["applicationVersion"] = documentOnly ? "configured-corrected-document" : "configured-corrected-image";
-        if (documentOnly) Settings()[DocumentProperty] = TargetLiteral;
+        if (selectionOnly)
+        {
+            var documents = workload["configuration"]!["documents"]!.AsArray();
+            if (documents.Count != 2 || documents[0]?.GetValue<string>() != "settings" || documents[1]?.GetValue<string>() != "other")
+                throw new InvalidOperationException("Configured selection stimulus differs.");
+            documents.RemoveAt(1);
+        }
+        else if (documentOnly) Settings()[DocumentProperty] = TargetLiteral;
         else
         {
             workload["image"]!["reference"] = image;
@@ -226,8 +266,8 @@ internal static class ConfiguredCorrectiveCases
             workload["overrides"]!["rolloutSeconds"] = CorrectedRolloutSeconds;
         }
         var afterTemplate = documentOnly ? TemplateFingerprint() : "";
-        bool MatchesPlan(JsonElement member) => documentOnly ? MatchesDocumentPlan(member, previous, image, beforeTemplate, afterTemplate) :
-            MatchesRolloutPlan(member, previous, image);
+        bool MatchesPlan(JsonElement member) => selectionOnly ? MatchesSelectionPlan(member, previous, image) :
+            documentOnly ? MatchesDocumentPlan(member, previous, image, beforeTemplate, afterTemplate) : MatchesRolloutPlan(member, previous, image);
         var fixedRevision = await Import();
         using var correction = await cli("created", ["changeset", "correct", fixedRevision.ApplicationRecordId.ToString(),
             fixedRevision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--deployment", original.DeploymentId,
@@ -288,6 +328,16 @@ internal static class ConfiguredCorrectiveCases
                     submitted.GetProperty("generation"u8).GetInt64() != acceptedGeneration)
                 { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectiveSubmit); throw new InvalidOperationException("Configured corrective submission scope differs."); }
                 waitDiagnostics.Submitted();
+                if (selectionOnly)
+                {
+                    var revision = Guid.Parse(removedRevision!);
+                    var bindingId = Guid.Parse(RuntimeBootstrapCodec.Decode(previous.Projection.Runtime!.Bootstrap).BindingId);
+                    await using var catalog = await contexts.CreateDbContextAsync(token);
+                    var oldPermission = await catalog.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(x =>
+                        x.BindingId == bindingId && x.RevisionId == revision, token);
+                    if (oldPermission.Status != "Published" || RuntimePublicationCodec.Origin(oldPermission.OriginPayload).Generation != original.Generation)
+                        throw new InvalidOperationException("Configured removed document grant retired before readiness.");
+                }
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token); deadline.CancelAfter(TimeSpan.FromSeconds(30));
                 waitDiagnostics.Link(deadline.Token);
                 var iteration = 0;
@@ -341,10 +391,11 @@ internal static class ConfiguredCorrectiveCases
             DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof != resourceProof ||
             await verify.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == id && x.Generation == original.Generation && x.Stage == "RetirementCompleted", token) ||
             await verify.ResourceManagement.CountAsync(x => x.Deployment == id && x.Resource == "db" && x.SourceGeneration == original.Generation, token) != 1 ||
-            await ReadDatabaseOid() != originalDatabaseOid ||
-            (await verify.RuntimeConfigurationPermissions.AsNoTracking().Where(x => x.BindingId == runtimeBinding.Id).ToArrayAsync(token))
-                .Any(x => RuntimePublicationCodec.Origin(x.OriginPayload).Generation == original.Generation && x.Status != "Revoked"))
+            await ReadDatabaseOid() != originalDatabaseOid)
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.RetirementProof); throw new InvalidOperationException("Configured corrective identity, provenance or retirement mismatch."); }
+        var permissions = await verify.RuntimeConfigurationPermissions.AsNoTracking().Where(x => x.BindingId == runtimeBinding.Id).ToArrayAsync(token);
+        if (permissions.Any(x => RuntimePublicationCodec.Origin(x.OriginPayload).Generation == original.Generation && x.Status != "Revoked"))
+        { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.RetirementProof); throw new InvalidOperationException("Configured corrective old permissions were not retired."); }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.OidProof);
         var resourceSource = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == id && x.Generation == original.Generation, token);
@@ -371,15 +422,31 @@ internal static class ConfiguredCorrectiveCases
             receipt.Projection.Runtime!.ServiceAccountUid != previous.Projection.Runtime.ServiceAccountUid ||
             (await verify.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == id, token)).AppliedGeneration != acceptedGeneration)
             throw new InvalidOperationException("Configured document correction authority or Applied differs.");
-        await RequireLiteral(delivery.Request, delivery.Headers, TargetLiteral);
-        try
+        if (selectionOnly)
         {
-            await runtime!.DeliverRuntimeAsync(new() { BindingId = delivery.Request.BindingId, RevisionId = originalRevision },
-                delivery.Headers, cancellationToken: token);
-            throw new InvalidOperationException("Configured document correction retained obsolete delivery authority.");
+            var bootstrap = RuntimeBootstrapCodec.Decode(receipt.Projection.Runtime!.Bootstrap);
+            var successorPermissions = permissions.Where(x =>
+                RuntimePublicationCodec.Origin(x.OriginPayload).Generation == acceptedGeneration).ToArray();
+            if (!bootstrap.Documents.Keys.SequenceEqual(["settings"]) || bootstrap.Documents["settings"] != delivery.Request.RevisionId ||
+                successorPermissions is not [var permission] || permission.Status != "Published" ||
+                permission.RevisionId != Guid.Parse(delivery.Request.RevisionId) ||
+                RuntimePublicationCodec.Origin(permission.OriginPayload).Document != "settings")
+                throw new InvalidOperationException("Configured successor document selection differs.");
+            await RequireDenied(removedRevision!);
         }
-        catch (RpcException error) when (error.StatusCode == StatusCode.PermissionDenied) { }
-        Console.WriteLine("Q243 configured corrective document verified");
+        await RequireLiteral(delivery.Request, delivery.Headers, selectionOnly ? PreviousLiteral : TargetLiteral);
+        await RequireDenied(originalRevision!);
+
+        async Task RequireDenied(string revision)
+        {
+            try
+            {
+                await runtime!.DeliverRuntimeAsync(new() { BindingId = delivery.Request.BindingId, RevisionId = revision },
+                    delivery.Headers, cancellationToken: token);
+                throw new InvalidOperationException("Configured document correction retained obsolete delivery authority.");
+            }
+            catch (RpcException error) when (error.StatusCode == StatusCode.PermissionDenied) { }
+        }
         return receipt;
 
         async Task<(DeliverRuntimeConfigurationRequest Request, Metadata Headers)> RuntimeDelivery(DeploymentReceipt deployment)

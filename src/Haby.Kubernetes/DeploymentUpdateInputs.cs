@@ -38,6 +38,55 @@ internal static class WorkloadUpdateInputs
         return root;
     }
 
+    internal static CorrectiveSelectionRemoval? CaptureSelectionRemoval(DurablePlanningInputs previous, DurablePlanningInputs target)
+    {
+        if (!SameProviders(previous, target) || !previous.Acquisitions.Equals(target.Acquisitions) ||
+            previous.Acquisitions.WorkloadAdoption is not null)
+            throw InvalidDocumentDelta();
+
+        var before = Snapshot(previous);
+        var after = Snapshot(target);
+        CorrectiveSelectionRemoval? removal = null;
+        foreach (var (componentId, component) in previous.Providers.Declaration.Spec.Components)
+        {
+            if (!target.Providers.Declaration.Spec.Components.TryGetValue(componentId, out var next))
+                throw InvalidDocumentDelta();
+            foreach (var (workloadId, workload) in component.Workloads)
+            {
+                if (!next.Workloads.TryGetValue(workloadId, out var targetWorkload))
+                    throw InvalidDocumentDelta();
+                if (workload.Type != KubernetesContract.WorkloadType || targetWorkload.Type != KubernetesContract.WorkloadType)
+                    continue;
+                var oldSelection = KubernetesContract.Decode(workload).Documents.Select(x => x.Value).Order(StringComparer.Ordinal).ToArray();
+                var selection = KubernetesContract.Decode(targetWorkload).Documents.Select(x => x.Value).Order(StringComparer.Ordinal).ToArray();
+                if (oldSelection.SequenceEqual(selection)) continue;
+                if (removal is not null || oldSelection.Except(selection, StringComparer.Ordinal).ToArray() is not [var removed] ||
+                    !component.Documents.TryGetValue(ManifestLocalId.Create(removed), out var definition) ||
+                    definition is not NormalizedStructuredDocument { Format: StructuredDocumentFormat.Json, Template: ConfigurationObject template } ||
+                    template.Members.Values.Any(x => !OrdinaryScalar(x)))
+                    throw InvalidDocumentDelta();
+
+                var layout = previous.Configuration!.Layouts.Single(x => x.Component == componentId);
+                var documentId = ManifestLocalId.Create(removed);
+                if (layout.Contributions.Any(x => x.Contribution.Document == documentId) ||
+                    layout.BindingRequests.Any(x => x.Projections.Any(p => p.Document == documentId)) ||
+                    !layout.Documents.Single(x => x.Definition.Id == documentId).Definition.Template.Equals(template))
+                    throw InvalidDocumentDelta();
+
+                removal = new(componentId.Value, workloadId.Value, removed, oldSelection, selection);
+                if (!CorrectiveSelectionRemoval.IsValid(removal)) throw InvalidDocumentDelta();
+                SelectionMembers(before, removal)["documents"] = SelectionMembers(after, removal)["documents"]!.DeepClone();
+            }
+        }
+
+        if (removal is not null && Canonical(before) != Canonical(after)) throw InvalidDocumentDelta();
+        return removal;
+    }
+
+    private static JsonObject SelectionMembers(JsonObject snapshot, CorrectiveSelectionRemoval removal) =>
+        snapshot["manifest"]!["spec"]!["components"]![removal.Component]!["workloads"]![removal.Workload]!
+            ["properties"]!["members"]!["configuration"]!["members"]!.AsObject();
+
     internal static CorrectiveDocumentDelta? CaptureDocumentDelta(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         if (!SameProviders(previous, target) || !previous.Acquisitions.Equals(target.Acquisitions) ||

@@ -28,8 +28,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt) =>
         DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt));
     public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-        string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null) =>
-        DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt, correctiveSettings: true, document: document));
+        string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionRemoval? selection = null) =>
+        DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt, correctiveSettings: true, document: document, selection: selection));
     public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt)
     {
         var captured = DeploymentImageUpdate.Capture(previous, previous.Inputs, previous.ApplicationVersion, intent, receipt);
@@ -39,16 +39,21 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject)
     {
         CorrectiveDocumentDelta? document = null;
+        CorrectiveSelectionRemoval? selection = null;
         if (!WorkloadUpdateInputs.Same(previous, target, correctiveSettings: true))
-            document = WorkloadUpdateInputs.CaptureDocumentDelta(previous, target) ??
-                throw new InvalidDataException("Unsupported corrective delta refused.");
+        {
+            selection = WorkloadUpdateInputs.CaptureSelectionRemoval(previous, target);
+            if (selection is null)
+                document = WorkloadUpdateInputs.CaptureDocumentDelta(previous, target) ??
+                    throw new InvalidDataException("Unsupported corrective delta refused.");
+        }
         var old = Resolve(previous, previousVersion, subject);
         var next = Resolve(target, targetVersion, subject);
         if (document is not null && old.ImageReference != next.ImageReference)
             throw new InvalidDataException("Unsupported corrective delta refused.");
         DeploymentIntents.ValidatePreparation(next);
         return new(old.ImageReference, next.ImageReference, DeploymentImageUpdate.CaptureReplicas(old, next),
-            DeploymentImageUpdate.CaptureMinReadySeconds(old, next), DeploymentImageUpdate.CaptureRolloutSeconds(old, next), document);
+            DeploymentImageUpdate.CaptureMinReadySeconds(old, next), DeploymentImageUpdate.CaptureRolloutSeconds(old, next), document, selection);
     }
     internal const string Create = "haby.kubernetes.deployment-create/v1";
     internal const string Update = "haby.kubernetes.deployment-update/v1";
@@ -131,8 +136,15 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
             }
         }
         else if (context.Update is not null) throw new InvalidDataException("CREATE cannot consume update authority.");
-        return DeploymentIntents.Encode(DeploymentIntents.Prepare(workload, Guid.Parse(context.Key.DeploymentId.ToString()),
-            context.ManagedIdentity, context.Key.Generation.Value, context.Marker, previous, runtime));
+        return DeploymentIntents.Encode(DeploymentIntents.PrepareWithSelection(workload, Guid.Parse(context.Key.DeploymentId.ToString()),
+            context.ManagedIdentity, context.Key.Generation.Value, context.Marker, previous, runtime, RemovedSelection(context)));
+    }
+
+    internal static string? RemovedSelection(InternalActionContext context)
+    {
+        var selection = context.Update?.Correction?.Selection;
+        return selection is not null && context.Subject is ProviderInput.Workload subject &&
+            selection.Component == subject.Component.Value && selection.Workload == subject.Id.Value ? selection.Removed : null;
     }
 
     private static DeploymentIntent AdoptionIntent(InternalActionContext context, EffectiveWorkload workload, DeploymentRuntime? runtime)
@@ -172,7 +184,7 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         var authority = context.Update ?? throw new InvalidDataException("Verified update preparation required.");
         var captured = DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(authority.Original, context.Inputs,
             context.ApplicationVersion, authority.Intent, authority.Receipt, remaining, correctiveSettings: authority.Correction is not null,
-            document: authority.Correction?.Document));
+            document: authority.Correction?.Document, selection: authority.Correction?.Selection));
         var previous = DeploymentIntents.DecodeReceipt(authority.Receipt);
         var generationMatches = authority.Correction is null
             ? authority.Original.Key.Generation.Value + 1 == context.Key.Generation.Value
