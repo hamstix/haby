@@ -38,10 +38,11 @@ internal static class DeploymentImageUpdate
             else if (document is not null)
             {
                 if (!correctiveSettings || old.ImageReference != next.ImageReference ||
-                    !WorkloadUpdateInputs.MatchesDocumentTarget(target, document))
+                    document.Profile is null && !WorkloadUpdateInputs.MatchesDocumentTarget(target, document))
                     throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
                 var actual = WorkloadUpdateInputs.CaptureDocumentDelta(previous.Inputs, target);
-                if (actual is not null && actual with { PreviousFingerprint = document.PreviousFingerprint } != document)
+                if (document.Profile is not null ? actual != document :
+                    actual is not null && actual with { PreviousFingerprint = document.PreviousFingerprint } != document)
                     throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             }
             else if (!WorkloadUpdateInputs.Same(previous.Inputs, target, correctiveSettings: correctiveSettings))

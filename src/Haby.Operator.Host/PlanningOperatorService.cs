@@ -324,6 +324,7 @@ public sealed partial class ManifestOperatorService
                     item.TargetRolloutSeconds = rollout.Target;
                 }
                 if (member.Image.Document is { } delta)
+                {
                     item.DocumentDelta = new CorrectiveDocumentDeltaReview
                     {
                         DocumentId = delta.Document,
@@ -331,6 +332,14 @@ public sealed partial class ManifestOperatorService
                         PreviousFingerprint = delta.PreviousFingerprint,
                         TargetFingerprint = delta.TargetFingerprint
                     };
+                    if (delta.Profile is { } profile)
+                        item.DocumentDelta.Profile = new()
+                        {
+                            ProfileId = profile.ProfileId,
+                            PreviousRevision = profile.PreviousRevision,
+                            TargetRevision = profile.TargetRevision
+                        };
+                }
                 if (member.Image.Selection is { Removed: { } removed } selection)
                 {
                     item.SelectionRemoval = new() { RemovedDocumentId = removed };

@@ -19,7 +19,9 @@ internal sealed record CliCorrectiveMember(string ComponentId, string WorkloadId
 internal sealed record CliCorrectiveSelectionAddition(string AddedDocumentId, string[] Before, string[] After);
 internal sealed record CliCorrectiveSelectionRemoval(string RemovedDocumentId, string[] Before, string[] After);
 internal sealed record CliCorrectiveDocumentDelta(string DocumentId, string PropertyFingerprint, string PreviousFingerprint,
-    string TargetFingerprint);
+    string TargetFingerprint,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CliCorrectiveProfileDocumentDelta? Profile = null);
+internal sealed record CliCorrectiveProfileDocumentDelta(string ProfileId, int PreviousRevision, int TargetRevision);
 internal sealed record CliCorrectivePublication(string PermissionId, string BindingId, string RevisionId, bool Revoked);
 internal sealed record CliCorrectivePlan(string DeploymentId, long ExpectedIncompleteDesiredGeneration, long? LastAppliedGeneration,
     string OriginalPlanId, string OriginalChangeSetId, string ResourcesReadyCheckpointId, string ResourcesReadyFingerprint,
@@ -94,6 +96,10 @@ internal static partial class PlanningPresentation
             delta.PreviousFingerprint == delta.TargetFingerprint || member.PreviousImage != member.TargetImage ||
             member.HasPreviousReplicas || member.HasPreviousMinReadySeconds || member.HasPreviousRolloutSeconds))
             throw InvalidCorrection();
+        var profile = delta?.Profile;
+        if (profile is not null && (!Text(profile.ProfileId, 63) || profile.PreviousRevision <= 0 ||
+            profile.TargetRevision <= 0 || profile.PreviousRevision == profile.TargetRevision))
+            throw InvalidCorrection();
         var selection = member.SelectionRemoval;
         if (selection is not null && (state != "confirmedOwned" || !Text(selection.RemovedDocumentId, 63) ||
             member.PreviousImage != member.TargetImage || member.HasPreviousReplicas || member.HasPreviousMinReadySeconds ||
@@ -123,7 +129,8 @@ internal static partial class PlanningPresentation
             member.HasTargetMinReadySeconds ? member.TargetMinReadySeconds : null,
             member.HasPreviousRolloutSeconds ? member.PreviousRolloutSeconds : null,
             member.HasTargetRolloutSeconds ? member.TargetRolloutSeconds : null,
-            delta is null ? null : new(delta.DocumentId, delta.PropertyFingerprint, delta.PreviousFingerprint, delta.TargetFingerprint),
+            delta is null ? null : new(delta.DocumentId, delta.PropertyFingerprint, delta.PreviousFingerprint, delta.TargetFingerprint,
+                profile is null ? null : new(profile.ProfileId, profile.PreviousRevision, profile.TargetRevision)),
             selection is null ? null : new(selection.RemovedDocumentId, selection.Before.ToArray(), selection.After.ToArray()),
             addition is null ? null : new(addition.AddedDocumentId, addition.Before.ToArray(), addition.After.ToArray()));
     }
@@ -156,6 +163,8 @@ internal sealed partial class CliTextPresenter
                 _output.WriteLine($"Rollout seconds: {previousRollout} -> {member.TargetRolloutSeconds}.");
             if (member.DocumentDelta is { } document)
                 _output.WriteLine($"Document {document.DocumentId}; property fingerprint: {document.PropertyFingerprint}; template: {document.PreviousFingerprint} -> {document.TargetFingerprint}.");
+            if (member.DocumentDelta?.Profile is { } profile)
+                _output.WriteLine($"Profile {profile.ProfileId} revision {profile.PreviousRevision} -> {profile.TargetRevision}.");
             if (member.SelectionAddition is { } addition)
                 _output.WriteLine($"Added selected document: {addition.AddedDocumentId}; previous: {string.Join(", ", addition.Before)}; target: {string.Join(", ", addition.After)}.");
             if (member.SelectionRemoval is { } selection)

@@ -1,3 +1,4 @@
+using Google.Protobuf;
 using System.Text.Json.Nodes;
 using Grpc.Core;
 using Haby.Configuration.Contracts;
@@ -45,10 +46,62 @@ public sealed partial class DurableDeploymentPlanningTests
     public Task Authenticated_corrective_RPC_adds_one_selected_document_and_retires_the_prior_permission() =>
         VerifyCorrectiveRpcAsync(replicasOnly: false, addSelection: true);
 
+    [Fact]
+    public Task Authenticated_corrective_RPC_plans_exact_component_Profile_scalar_revision_change() =>
+        VerifyCorrectiveRpcAsync(replicasOnly: false, profileOnly: true);
+
+    [Fact]
+    public Task Authenticated_corrective_Profile_plan_is_stale_after_competing_component_assignment_CAS() =>
+        VerifyCorrectiveRpcAsync(replicasOnly: false, profileOnly: true, profileStale: true);
+
     private async Task VerifyCorrectiveRpcAsync(bool replicasOnly, bool minReadyOnly = false, bool rolloutOnly = false,
-        bool documentOnly = false, bool selectionOnly = false, bool addSelection = false)
+        bool documentOnly = false, bool selectionOnly = false, bool addSelection = false, bool profileOnly = false, bool profileStale = false)
     {
         JsonNode? envelope = null;
+        ManifestRevisionRef? originalManifest = null;
+        string? profileToken = null;
+
+        async Task<ProfileAssignmentState> SelectProfile(ManifestOperator.ManifestOperatorClient client, string environment,
+            int version, string? expectedToken)
+        {
+            const string profileId = "corrective-profile";
+            var profile = JsonNode.Parse("""
+                {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfile",
+                 "metadata":{"id":"corrective-profile","revision":1},
+                 "spec":{"staticContributions":{"value":{"documentRef":"settings","path":"/ProfileValue","value":"original"}}}}
+                """u8)!;
+            profile["metadata"]!["revision"] = version;
+            if (version == 2) profile["spec"]!["staticContributions"]!["value"]!["value"] = "corrected";
+            Assert.Equal(ProfileStatus.Created, (await client.ImportProfileAsync(new()
+            {
+                Payload = ByteString.CopyFromUtf8(profile.ToJsonString())
+            })).Status);
+            var app = envelope!["manifest"]!["metadata"]!["id"]!.GetValue<string>();
+            var assignment = new JsonObject
+            {
+                ["apiVersion"] = "haby.dev/v1alpha1", ["kind"] = "ConfigurationProfileAssignment",
+                ["spec"] = new JsonObject
+                {
+                    ["target"] = new JsonObject { ["kind"] = "component", ["applicationId"] = app, ["componentRef"] = "api" },
+                    ["decisions"] = new JsonArray(new JsonObject
+                    {
+                        ["kind"] = "use", ["profileRef"] = new JsonObject { ["profileId"] = profileId, ["revision"] = version }
+                    })
+                }
+            };
+            var apply = new ApplyProfileAssignmentRequest { Environment = environment,
+                ApplicationVersion = envelope["applicationVersion"]!.GetValue<string>(), Payload = ByteString.CopyFromUtf8(assignment.ToJsonString()) };
+            if (expectedToken is null) apply.ExpectedAbsence = true;
+            else apply.ExpectedConcurrencyToken = expectedToken;
+            var reply = await client.ApplyProfileAssignmentAsync(apply);
+            Assert.Equal(expectedToken is null ? ProfileAssignmentStatus.Created : ProfileAssignmentStatus.Updated, reply.Status);
+            var decision = Assert.Single(reply.Assignment.Decisions);
+            Assert.Equal(profileId, decision.ProfileId);
+            Assert.Equal(version, decision.UseRevision);
+            Assert.NotEqual(expectedToken, reply.Assignment.ConcurrencyToken);
+            return reply.Assignment;
+        }
+
         var scenario = await InternalScenarioAsync(combinedInitial: true, configureManifest: e =>
         {
             ConfiguredDocuments(e, secondDocument: selectionOnly || addSelection);
@@ -74,6 +127,11 @@ public sealed partial class DurableDeploymentPlanningTests
                 var firstChannel = GrpcChannel.ForAddress(firstHost.Urls.Single());
                 defer(() => { firstChannel.Dispose(); return ValueTask.CompletedTask; });
                 var firstClient = OperatorTestCredentials.Client(firstChannel);
+                if (profileOnly)
+                {
+                    originalManifest = reference;
+                    profileToken = (await SelectProfile(firstClient, key, 1, null)).ConcurrencyToken;
+                }
                 var change = (await firstClient.CreateChangeSetAsync(new() { EnvironmentId = key,
                     Reference = new() { ApplicationRecordId = reference.ApplicationRecordId.ToString(), RevisionNumber = reference.RevisionNumber.Value },
                     Precondition = PlanningPrecondition.ExpectedAbsence })).ChangeSet;
@@ -103,8 +161,8 @@ public sealed partial class DurableDeploymentPlanningTests
         else if (selectionOnly) properties["configuration"]!["documents"]!.AsArray().RemoveAt(1);
         else if (addSelection) properties["configuration"]!["documents"]!.AsArray().Add("z-last");
         else if (documentOnly) envelope["manifest"]!["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!["Mode"] = "corrected";
-        else properties["image"]!["reference"] = "registry.example/app:rpc-corrected";
-        var revision = await ImportUpdate(services, envelope, "rpc-correction");
+        else if (!profileOnly) properties["image"]!["reference"] = "registry.example/app:rpc-corrected";
+        var revision = profileOnly ? originalManifest! : await ImportUpdate(services, envelope, "rpc-correction");
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         string environmentKey;
         await using (var read = await contexts.CreateDbContextAsync())
@@ -113,11 +171,19 @@ public sealed partial class DurableDeploymentPlanningTests
         {
             void Compose(IServiceCollection collection)
             {
-                if (documentOnly || selectionOnly || addSelection)
+                if (documentOnly || selectionOnly || addSelection || profileOnly)
                 {
                     collection.RemoveAll<IRuntimeAuthenticator>();
                     collection.AddSingleton<IRuntimeAuthenticator, RuntimeRpcIdentity>();
                 }
+                if (profileOnly)
+                {
+                    collection.RemoveAll<IInternalActionHandler>();
+                    collection.AddSingleton<IInternalActionHandler>(deployment);
+                    collection.AddSingleton<IInternalActionHandler>(identity);
+                    collection.AddSingleton<IInternalActionHandler>(update);
+                }
+
                 collection.AddSingleton<InternalDurableActions>(p => new(
                     p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), [deployment, identity, update],
                     p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(), p.GetRequiredService<DurableActionAdmission>(),
@@ -137,9 +203,43 @@ public sealed partial class DurableDeploymentPlanningTests
             foreach (var forbidden in new[] { new Metadata(), new Metadata { { "authorization", "Bearer " + ConfigurationDeliveryCredential.Create(Guid.CreateVersion7()) } } })
                 Assert.Equal(StatusCode.Unauthenticated, (await Assert.ThrowsAsync<RpcException>(async () => await raw.CreateCorrectiveChangeSetAsync(request, forbidden))).StatusCode);
             var client = OperatorTestCredentials.Client(channel);
-            var change = (await client.CreateCorrectiveChangeSetAsync(request)).ChangeSet;
+            (DurablePlanningInputs Before, DurablePlanningInputs After)? compared = null;
+            string? targetProfileToken = null;
+            if (profileOnly)
+            {
+                Assert.False(string.IsNullOrEmpty(profileToken));
+                targetProfileToken = (await SelectProfile(client, environmentKey, 2, profileToken)).ConcurrencyToken;
+                var ordinary = await client.CreateChangeSetAsync(new()
+                {
+                    EnvironmentId = environmentKey, Reference = request.Reference,
+                    Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = request.ExpectedIncompleteDesiredGeneration
+                });
+                Assert.Equal(PlanningStatus.Created, ordinary.Status);
+                Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(new()
+                { ChangeSetId = ordinary.ChangeSet.ChangeSetId })).Status);
+                deployment.ObserveCorrectionCapture = (before, after) => compared = (before, after);
+            }
+
+            var correction = await client.CreateCorrectiveChangeSetAsync(request);
+            Assert.Equal(PlanningStatus.Created, correction.Status);
+            var change = correction.ChangeSet;
             Assert.NotNull(change);
             var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSetId });
+            if (profileOnly)
+            {
+                Assert.True(compared.HasValue, $"Corrective Plan returned {plan.Status} before exact adapter comparison.");
+                var capture = compared.Value;
+                Assert.Equal(revision, capture.Before.Revision);
+                Assert.Equal(revision, capture.After.Revision);
+                Assert.Equal(1, Assert.Single(capture.Before.Configuration!.Profiles).Reference.Revision);
+                Assert.Equal(2, Assert.Single(capture.After.Configuration!.Profiles).Reference.Revision);
+                await using var profileProof = await contexts.CreateDbContextAsync();
+                var owner = Assert.Single(await profileProof.ApplicationDeployments.AsNoTracking().ToArrayAsync());
+                Assert.Equal(scenario.Commit.Generation.Value, owner.DesiredGeneration);
+                Assert.Null(owner.AppliedGeneration);
+                Assert.Equal(1, deployment.Writes);
+                Assert.Equal(0, update.Writes);
+            }
             Assert.Equal(PlanningStatus.Planned, plan.Status);
             var member = Assert.Single(plan.Plan.Correction.Members);
             Assert.Equal(replicasOnly, member.HasPreviousReplicas && member.HasTargetReplicas);
@@ -161,7 +261,7 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(PlanningStatus.Current, checkedPlan.Status);
             foreach (var review in new[] { member, Assert.Single(checkedPlan.Plan.Correction.Members) })
             {
-                Assert.Equal(documentOnly, review.DocumentDelta is not null);
+                Assert.Equal(documentOnly || profileOnly, review.DocumentDelta is not null);
                 Assert.Equal(selectionOnly, review.SelectionRemoval is not null);
                 if (selectionOnly)
                 {
@@ -191,6 +291,20 @@ public sealed partial class DurableDeploymentPlanningTests
                     Assert.Equal(ResourcesReadyCheckpointCodec.Hash("""{"Mode":"frozen"}"""), review.DocumentDelta.PreviousFingerprint);
                     Assert.Equal(ResourcesReadyCheckpointCodec.Hash("""{"Mode":"corrected"}"""), review.DocumentDelta.TargetFingerprint);
                 }
+                if (profileOnly)
+                {
+                    Assert.NotNull(review.DocumentDelta);
+                    Assert.NotNull(review.DocumentDelta.Profile);
+                    Assert.Equal(review.PreviousImage, review.TargetImage);
+                    Assert.Equal("settings", review.DocumentDelta.DocumentId);
+                    Assert.Equal(ResourcesReadyCheckpointCodec.Hash("ProfileValue"), review.DocumentDelta.PropertyFingerprint);
+                    Assert.Equal(ResourcesReadyCheckpointCodec.Hash("""{"Mode":"frozen","ProfileValue":"original"}"""), review.DocumentDelta.PreviousFingerprint);
+                    Assert.Equal(ResourcesReadyCheckpointCodec.Hash("""{"Mode":"frozen","ProfileValue":"corrected"}"""), review.DocumentDelta.TargetFingerprint);
+                    Assert.Equal("corrective-profile", review.DocumentDelta.Profile.ProfileId);
+                    Assert.Equal(1, review.DocumentDelta.Profile.PreviousRevision);
+                    Assert.Equal(2, review.DocumentDelta.Profile.TargetRevision);
+                }
+
                 Assert.Equal(rolloutOnly, review.HasPreviousRolloutSeconds);
                 Assert.Equal(rolloutOnly, review.HasTargetRolloutSeconds);
                 if (rolloutOnly)
@@ -200,6 +314,20 @@ public sealed partial class DurableDeploymentPlanningTests
                     Assert.Equal(review.PreviousImage, review.TargetImage);
                 }
             }
+            if (profileStale)
+            {
+                Assert.False(string.IsNullOrEmpty(targetProfileToken));
+                await SelectProfile(client, environmentKey, 3, targetProfileToken);
+                Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
+                Assert.Equal(CommitStatus.PlanStale, (await client.CommitDesiredStateAsync(new()
+                { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId })).Status);
+                await using var catalog = await contexts.CreateDbContextAsync();
+                Assert.Single(await catalog.DeploymentGenerations.AsNoTracking().ToArrayAsync());
+                Assert.Equal(1, deployment.Writes);
+                Assert.Equal(0, update.Writes);
+                return;
+            }
+
             var commit = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId });
             Assert.Equal(CommitStatus.Committed, commit.Status);
             var accepted = new GenerationRequest { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation };
@@ -259,10 +387,10 @@ public sealed partial class DurableDeploymentPlanningTests
                 var reply = await runtime.DeliverRuntimeAsync(request, headers);
                 Assert.Equal(request.RevisionId, reply.RevisionId);
                 using var json = System.Text.Json.JsonDocument.Parse(reply.Json.Memory);
-                Assert.Equal(expected, json.RootElement.GetProperty("Mode"u8).GetString());
+                Assert.Equal(expected, json.RootElement.GetProperty(profileOnly ? "ProfileValue"u8 : "Mode"u8).GetString());
             }
             DeliverRuntimeConfigurationRequest? removedDocument = null, addedDocument = null;
-            if (documentOnly || selectionOnly || addSelection)
+            if (documentOnly || selectionOnly || addSelection || profileOnly)
             {
                 await using var catalog = await contexts.CreateDbContextAsync();
                 var permissions = await catalog.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync();
@@ -297,7 +425,7 @@ public sealed partial class DurableDeploymentPlanningTests
                     RequestId = "rpc-document-old-recipient", Settings = new() { MaximumRounds = 1 } });
                 Assert.True(coexist.CurrentReady); Assert.False(coexist.CurrentApplied);
                 Assert.Equal("old-recipients-present", coexist.CompletionReason);
-                await AssertDelivery(previousDocument, "frozen");
+                await AssertDelivery(previousDocument, profileOnly ? "original" : "frozen");
                 await AssertDelivery(targetDocument, selectionOnly || addSelection ? "frozen" : "corrected");
                 if (addSelection)
                 {
@@ -321,7 +449,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var ready = await resumed.WaitGenerationAsync(new() { DeploymentId = accepted.DeploymentId, Generation = accepted.Generation,
                 RequestId = "rpc-corrected-wait", Settings = new() { MaximumRounds = 1 } });
             Assert.Equal("observed", ready.Outcome); Assert.True(ready.CurrentReady); Assert.True(ready.CurrentApplied); Assert.True(ready.RetirementCompleted);
-            if (documentOnly || selectionOnly || addSelection)
+            if (documentOnly || selectionOnly || addSelection || profileOnly)
             {
                 await AssertDelivery(targetDocument!, selectionOnly || addSelection ? "frozen" : "corrected");
                 if (addSelection)
@@ -351,7 +479,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == accepted.Generation);
             Assert.Equal(originalResource, DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof);
             Assert.Equal(commit.Commit.TechnicalActorId, source.ActorId);
-            if (replicasOnly || minReadyOnly || rolloutOnly || documentOnly || selectionOnly || addSelection)
+            if (replicasOnly || minReadyOnly || rolloutOnly || documentOnly || selectionOnly || addSelection || profileOnly)
             {
                 var operations = await verify.OperationOutputs.AsNoTracking().Where(x => x.Generation == accepted.Generation &&
                     x.Contract == "haby.kubernetes.deployment-receipt/v4").ToArrayAsync();
@@ -389,12 +517,18 @@ public sealed partial class DurableDeploymentPlanningTests
                     Assert.Equal(targetDocument.RevisionId, next.Documents["settings"]);
                     Assert.Equal(addedDocument!.RevisionId, next.Documents["z-last"]);
                 }
-                if (documentOnly)
+                if (documentOnly || profileOnly)
                 {
                     Assert.Equal(member.ConfirmedImage, receipt.Projection.Image);
                     var saved = Assert.Single(DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.Members).Image.Document;
                     Assert.NotNull(saved);
                     Assert.Equal(member.DocumentDelta.TargetFingerprint, saved.TargetFingerprint);
+                    if (profileOnly)
+                    {
+                        Assert.NotNull(saved.Profile);
+                        Assert.Equal((member.DocumentDelta.Profile.ProfileId, 1, 2),
+                            (saved.Profile.ProfileId, saved.Profile.PreviousRevision, saved.Profile.TargetRevision));
+                    }
                 }
             }
         }, () => HostFailurePhase.Catalog, () => null);

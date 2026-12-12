@@ -1,3 +1,4 @@
+using Google.Protobuf;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -54,11 +55,13 @@ internal static class ConfiguredCorrectiveCases
         member.TryGetProperty("targetRolloutSeconds"u8, out var targetRollout) && targetRollout.GetInt32() == CorrectedRolloutSeconds;
 
     private const string DocumentProperty = "CorrectiveLiteral";
+    private const string ProfileProperty = "CorrectiveProfileLiteral";
+    private const string ProfileId = "corrective-runtime-profile";
     private const string PreviousLiteral = "original";
     private const string TargetLiteral = "corrected";
 
     internal static bool MatchesDocumentPlan(JsonElement member, DeploymentReceipt previous, string image,
-        string beforeTemplate, string afterTemplate) =>
+        string beforeTemplate, string afterTemplate, string property = DocumentProperty) =>
         member.GetProperty("componentId"u8).GetString() == "api" &&
         member.GetProperty("workloadId"u8).GetString() == "main" &&
         member.GetProperty("confirmedObjectIdentity"u8).GetString() == previous.Uid &&
@@ -69,9 +72,17 @@ internal static class ConfiguredCorrectiveCases
         !member.TryGetProperty("previousRolloutSeconds"u8, out _) &&
         member.TryGetProperty("documentDelta"u8, out var delta) &&
         delta.GetProperty("documentId"u8).GetString() == "settings" &&
-        delta.GetProperty("propertyFingerprint"u8).GetString() == ResourcesReadyCheckpointCodec.Hash(DocumentProperty) &&
+        delta.GetProperty("propertyFingerprint"u8).GetString() == ResourcesReadyCheckpointCodec.Hash(property) &&
         delta.GetProperty("previousFingerprint"u8).GetString() == beforeTemplate &&
         delta.GetProperty("targetFingerprint"u8).GetString() == afterTemplate && beforeTemplate != afterTemplate;
+
+    internal static bool MatchesProfilePlan(JsonElement member, DeploymentReceipt previous, string image, string before, string after) =>
+        MatchesDocumentPlan(member, previous, image, before, after, ProfileProperty) &&
+        member.GetProperty("documents"u8).EnumerateArray().Select(x => x.GetString()).SequenceEqual(["other", "settings"]) &&
+        !member.TryGetProperty("selectionRemoval"u8, out _) && !member.TryGetProperty("selectionAddition"u8, out _) &&
+        member.GetProperty("documentDelta"u8).TryGetProperty("profile"u8, out var profile) &&
+        profile.GetProperty("profileId"u8).GetString() == ProfileId &&
+        profile.GetProperty("previousRevision"u8).GetInt32() == 1 && profile.GetProperty("targetRevision"u8).GetInt32() == 2;
 
     internal static bool MatchesSelectionPlan(JsonElement member, DeploymentReceipt previous, string image) =>
         member.GetProperty("componentId"u8).GetString() == "api" &&
@@ -111,13 +122,14 @@ internal static class ConfiguredCorrectiveCases
         ConfiguredCorrectiveAdapterObservation correctiveObservation, Kubernetes admin, ConfiguredLifecycle lifetime,
         Func<string, string[], bool, Task<JsonDocument>> runCli, ConfigurationDelivery.ConfigurationDeliveryClient? runtime = null,
         bool inspectFailedSubmit = false, bool selectionOnly = false,
-        (InternalWorkloadConfiguration Configuration, DeploymentReceipt Foreign)? addition = null)
+        (InternalWorkloadConfiguration Configuration, DeploymentReceipt Foreign)? addition = null, bool profileOnly = false)
     {
         Task<JsonDocument> cli(string outcome, string[] arguments) => runCli(outcome, arguments, false);
         var token = lifetime.Functional.Token;
         var documentOnly = runtime is not null;
-        if ((selectionOnly || addition is not null) && !documentOnly || selectionOnly && addition is not null) throw new InvalidOperationException("Document selection requires runtime delivery.");
-        var providerAlias = addition is not null ? "postgresql.corrective-addition" : selectionOnly ? "postgresql.corrective-selection" :
+        if ((selectionOnly || addition is not null || profileOnly) && !documentOnly ||
+            selectionOnly && addition is not null || profileOnly && (selectionOnly || addition is not null)) throw new InvalidOperationException("Document selection requires runtime delivery.");
+        var providerAlias = profileOnly ? "postgresql.corrective-profile" : addition is not null ? "postgresql.corrective-addition" : selectionOnly ? "postgresql.corrective-selection" :
             documentOnly ? "postgresql.corrective-document" : "postgresql.corrective";
         using var diagnostics = new ConfiguredCorrectiveDiagnostics();
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -175,7 +187,7 @@ internal static class ConfiguredCorrectiveCases
         var workload = envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
         workload["image"]!["reference"] = documentOnly ? image : BadImage;
         JsonNode Settings() => envelope["manifest"]!["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!;
-        if (documentOnly) Settings()[DocumentProperty] = PreviousLiteral;
+        if (documentOnly && !profileOnly) Settings()[DocumentProperty] = PreviousLiteral;
         if (selectionOnly || addition is not null) Settings()["HabyExampleStartupProfile"] = "previous-source-settings";
         JsonArray Documents() => workload["configuration"]!["documents"]!.AsArray();
         if (addition is not null)
@@ -185,7 +197,14 @@ internal static class ConfiguredCorrectiveCases
             Documents().RemoveAt(1);
         }
         string TemplateFingerprint() => ResourcesReadyCheckpointCodec.Hash(WorkloadUpdateInputs.Canonical(Settings()));
-        var beforeTemplate = documentOnly ? TemplateFingerprint() : "";
+        string ProfileFingerprint(string value)
+        {
+            var template = Settings().DeepClone();
+            template[ProfileProperty] = value;
+            return ResourcesReadyCheckpointCodec.Hash(WorkloadUpdateInputs.Canonical(template));
+        }
+        var beforeTemplate = profileOnly ? ProfileFingerprint(PreviousLiteral) : documentOnly ? TemplateFingerprint() : "";
+        var literalProperty = profileOnly ? ProfileProperty : DocumentProperty;
         workload["overrides"]!["replicas"] = InitialReplicas;
         workload["overrides"]!["minReadySeconds"] = InitialMinReadySeconds;
         workload["overrides"]!["rolloutSeconds"] = InitialRolloutSeconds;
@@ -198,7 +217,53 @@ internal static class ConfiguredCorrectiveCases
             return result is ImportApplicationManifestResult.Succeeded succeeded ? succeeded.ManifestRevisionRef :
                 throw new InvalidOperationException("Configured corrective manifest refused.");
         }
+        async Task<string> SelectProfile(ManifestRevisionRef manifestRevision, int revision, string value, string? expectedToken)
+        {
+            var profile = new JsonObject
+            {
+                ["apiVersion"] = "haby.dev/v1alpha1",
+                ["kind"] = "ConfigurationProfile",
+                ["metadata"] = new JsonObject { ["id"] = ProfileId, ["revision"] = revision },
+                ["spec"] = new JsonObject
+                {
+                    ["staticContributions"] = new JsonObject
+                    {
+                        ["literal"] = new JsonObject
+                        { ["documentRef"] = "settings", ["path"] = "/" + ProfileProperty, ["value"] = value }
+                    }
+                }
+            };
+            var imported = await client.ImportProfileAsync(new() { Payload = ByteString.CopyFromUtf8(profile.ToJsonString()) }, cancellationToken: token);
+            if (imported.Status != ProfileStatus.Created)
+                throw new InvalidOperationException("Configured corrective Profile revision refused.");
+            var application = envelope["manifest"]!["metadata"]!["id"]!.GetValue<string>();
+            var assignment = new JsonObject
+            {
+                ["apiVersion"] = "haby.dev/v1alpha1",
+                ["kind"] = "ConfigurationProfileAssignment",
+                ["spec"] = new JsonObject
+                {
+                    ["target"] = new JsonObject { ["kind"] = "component", ["applicationId"] = application, ["componentRef"] = "api" },
+                    ["decisions"] = new JsonArray(new JsonObject
+                    { ["kind"] = "use", ["profileRef"] = new JsonObject { ["profileId"] = ProfileId, ["revision"] = revision } })
+                }
+            };
+            var request = new ApplyProfileAssignmentRequest { Environment = environment,
+                ApplicationVersion = envelope["applicationVersion"]!.GetValue<string>(), Payload = ByteString.CopyFromUtf8(assignment.ToJsonString()) };
+            if (expectedToken is null) request.ExpectedAbsence = true;
+            else request.ExpectedConcurrencyToken = expectedToken;
+            var result = await client.ApplyProfileAssignmentAsync(request, cancellationToken: token);
+            if (result.Status != (expectedToken is null ? ProfileAssignmentStatus.Created : ProfileAssignmentStatus.Updated) ||
+                result.Assignment is not { } state || state.Target.Kind != "component" || state.Target.ApplicationId != application ||
+                state.Target.ComponentRef != "api" || state.Decisions.Count != 1 || state.Decisions[0].ProfileId != ProfileId ||
+                state.Decisions[0].UseRevision != revision || string.IsNullOrEmpty(state.ConcurrencyToken) || state.ConcurrencyToken == expectedToken ||
+                state.CheckedRevision?.ApplicationRecordId != manifestRevision.ApplicationRecordId.ToString() ||
+                state.CheckedRevision.RevisionNumber != manifestRevision.RevisionNumber.Value)
+                throw new InvalidOperationException("Configured corrective component assignment CAS differs.");
+            return state.ConcurrencyToken;
+        }
         var firstRevision = await Import();
+        var profileToken = profileOnly ? await SelectProfile(firstRevision, 1, PreviousLiteral, null) : null;
         var change = (await client.CreateChangeSetAsync(new()
         {
             EnvironmentId = environment,
@@ -267,7 +332,7 @@ internal static class ConfiguredCorrectiveCases
                     throw new InvalidOperationException("Configured original addition selection differs.");
                 priorHeaders = priorDelivery.Headers;
             }
-            await RequireLiteral(priorDelivery.Request, priorDelivery.Headers, PreviousLiteral);
+            await RequireLiteral(priorDelivery.Request, priorDelivery.Headers, PreviousLiteral, literalProperty);
             if (selectionOnly)
             {
                 var oldBootstrap = RuntimeBootstrapCodec.Decode(previous.Projection.Runtime!.Bootstrap);
@@ -283,8 +348,10 @@ internal static class ConfiguredCorrectiveCases
         }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.CorrectivePlanCommit);
-        envelope["applicationVersion"] = documentOnly ? "configured-corrected-document" : "configured-corrected-image";
-        if (selectionOnly)
+        if (!profileOnly)
+            envelope["applicationVersion"] = documentOnly ? "configured-corrected-document" : "configured-corrected-image";
+        if (profileOnly) await SelectProfile(firstRevision, 2, TargetLiteral, profileToken!);
+        else if (selectionOnly)
         {
             var documents = Documents();
             if (documents.Count != 2 || documents[0]?.GetValue<string>() != "settings" || documents[1]?.GetValue<string>() != "other")
@@ -300,11 +367,12 @@ internal static class ConfiguredCorrectiveCases
             workload["overrides"]!["minReadySeconds"] = CorrectedMinReadySeconds;
             workload["overrides"]!["rolloutSeconds"] = CorrectedRolloutSeconds;
         }
-        var afterTemplate = documentOnly ? TemplateFingerprint() : "";
+        var afterTemplate = profileOnly ? ProfileFingerprint(TargetLiteral) : documentOnly ? TemplateFingerprint() : "";
         bool MatchesPlan(JsonElement member) => selectionOnly ? MatchesSelectionPlan(member, previous, image) :
             addition is not null ? MatchesAdditionPlan(member, previous, image) :
+            profileOnly ? MatchesProfilePlan(member, previous, image, beforeTemplate, afterTemplate) :
             documentOnly ? MatchesDocumentPlan(member, previous, image, beforeTemplate, afterTemplate) : MatchesRolloutPlan(member, previous, image);
-        var fixedRevision = await Import();
+        var fixedRevision = profileOnly ? firstRevision : await Import();
         using var correction = await cli("created", ["changeset", "correct", fixedRevision.ApplicationRecordId.ToString(),
             fixedRevision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--deployment", original.DeploymentId,
             "--expected-incomplete-generation", original.Generation.ToString(CultureInfo.InvariantCulture), "--request-id", Guid.CreateVersion7().ToString("D")]);
@@ -523,7 +591,18 @@ internal static class ConfiguredCorrectiveCases
             await RequireLiteral(foreign.Request, foreign.Headers, TargetLiteral);
             await RequireDenial(addedRequest, foreign.Headers, StatusCode.Unauthenticated);
         }
-        await RequireLiteral(delivery.Request, delivery.Headers, selectionOnly || addition is not null ? PreviousLiteral : TargetLiteral);
+        if (profileOnly)
+        {
+            var bootstrap = RuntimeBootstrapCodec.Decode(receipt.Projection.Runtime!.Bootstrap);
+            if (source.ApplicationRecordId != Guid.Parse(firstRevision.ApplicationRecordId.ToString()) ||
+                source.RevisionNumber != firstRevision.RevisionNumber.Value ||
+                !prior.Documents.Keys.SequenceEqual(["other", "settings"]) ||
+                !bootstrap.Documents.Keys.SequenceEqual(prior.Documents.Keys) ||
+                bootstrap.Documents["settings"] != delivery.Request.RevisionId ||
+                bootstrap.Documents["other"] == prior.Documents["other"])
+                throw new InvalidOperationException("Configured Profile bootstrap selection or revision differs.");
+        }
+        await RequireLiteral(delivery.Request, delivery.Headers, selectionOnly || addition is not null ? PreviousLiteral : TargetLiteral, literalProperty);
         await RequireDenied(originalRevision!);
 
         Task RequireDenied(string revision) =>
@@ -587,11 +666,11 @@ internal static class ConfiguredCorrectiveCases
                 throw new InvalidOperationException("Configured added document delivery differs.");
         }
 
-        async Task RequireLiteral(DeliverRuntimeConfigurationRequest request, Metadata headers, string expected)
+        async Task RequireLiteral(DeliverRuntimeConfigurationRequest request, Metadata headers, string expected, string property = DocumentProperty)
         {
             var reply = await runtime!.DeliverRuntimeAsync(request, headers, cancellationToken: token);
             using var json = JsonDocument.Parse(reply.Json.Memory);
-            if (reply.RevisionId != request.RevisionId || json.RootElement.GetProperty("CorrectiveLiteral"u8).GetString() != expected)
+            if (reply.RevisionId != request.RevisionId || json.RootElement.GetProperty(property).GetString() != expected)
                 throw new InvalidOperationException("Configured document delivery differs.");
         }
 
