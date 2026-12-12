@@ -514,7 +514,7 @@ try {
     $record.Add('Stage: copy-complete'); $stage='harness'; $record.Add('Stage: harness-start')
     [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($StagedAcquisition){@('--staged-acquisition')}elseif($ConfiguredHistory){@('--configured-history')}elseif($ConfiguredDocument){@('--configured-document')}elseif($ConfiguredUpdateDiagnostic){@('--configured-update-diagnostic')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
     $record.Add('Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output')
-    $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($StagedAcquisition){$stagedHarnessSeconds}elseif($ConfiguredDeployment){240}else{180}
+    $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($StagedAcquisition){$stagedHarnessSeconds}elseif($ConfiguredDocument){270}elseif($ConfiguredDeployment){240}else{180}
     if($AdoptionMigration -or $StagedAcquisition){
         $reason=if($StagedAcquisition){'staged-composition-build'}else{'migration-composition-build'}
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90

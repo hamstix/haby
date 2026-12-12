@@ -91,3 +91,37 @@ foreach($suffix in @('Complete Missing Confirmed','Complete private Missing','Ca
 if((Read-QualificationWorkloadEvidence configured "Q243 configured entry start`nQ243 configured corrective-submit-proof Complete Missing Missing" '').Status -cne 'invalid'){
     throw 'Corrective Submit proof missing prior failure binding.'
 }
+
+$documentBudget=$entry+"Q243 configured budget Overall Start 0 260000 260000 None"
+$parsed=Read-QualificationWorkloadEvidence configured $documentBudget '' -ConfiguredDocument
+if($parsed.Status -cne 'valid' -or 'Diagnostic workload: configured budget Overall Start 0 260000 260000 None' -cnotin $parsed.Records){
+    throw 'Document cooperative budget receipt lost.'
+}
+if((Read-QualificationWorkloadEvidence configured $documentBudget '').Status -cne 'invalid'){
+    throw 'Document budget accepted without Document routing.'
+}
+foreach($vector in @('260001 260000','260000 260001')){
+    if((Read-QualificationWorkloadEvidence configured ($entry+"Q243 configured budget Overall Start 0 $vector None") '' -ConfiguredDocument).Status -cne 'invalid'){
+        throw 'Over-cap Document budget accepted.'
+    }
+}
+
+# Evaluate only the launcher's pure budget selection, without starting a harness.
+$launcher=[System.Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/run-kubernetes-qualification.ps1",[ref]$null,[ref]$null)
+$assignment=$launcher.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$harnessSeconds'
+},$true)
+if($null -eq $assignment){throw 'Launcher budget selection missing.'}
+$select=[scriptblock]::Create('param($ConfiguredDeployment,$ConfiguredDocument,$AdoptionMigration,$StagedAcquisition,$previousMigrationHarnessSeconds,$stagedHarnessSeconds)'+
+    [Environment]::NewLine+$assignment.Right.Extent.Text)
+if((& $select $true $true '' $false 500 320) -ne 270 -or
+    (& $select $true $false '' $false 500 320) -ne 240 -or
+    (& $select $true $false 'direct' $false 500 320) -ne 240 -or
+    (& $select $true $false 'previous' $false 500 320) -ne 500 -or
+    (& $select $true $false '' $true 500 320) -ne 320 -or
+    (& $select $false $false '' $false 500 320) -ne 180){
+    throw 'Launcher budget selection escaped Document scope.'
+}
+'PASS Document-only remaining bounds and launcher routing'

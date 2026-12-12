@@ -139,14 +139,14 @@ internal static class ConfiguredCorrectiveWaitControls
 
         var clock = new MigrationPodSnapshotControls.ManualClock();
         using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, profile: document);
-        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(180) && lifetime.Remaining == TimeSpan.FromSeconds(230));
+        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(210) && lifetime.Remaining == TimeSpan.FromSeconds(260));
         using (var normal = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli))
         {
             Require(normal.Remaining == TimeSpan.FromSeconds(30));
             normal.Complete();
         }
 
-        clock.Advance(TimeSpan.FromSeconds(179));
+        clock.Advance(TimeSpan.FromSeconds(209));
         using var final = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli);
         Require(final.Remaining == TimeSpan.FromSeconds(1) && lifetime.Remaining == TimeSpan.FromSeconds(51));
         clock.Advance(TimeSpan.FromSeconds(1), dispatchTimers: false);
@@ -154,7 +154,7 @@ internal static class ConfiguredCorrectiveWaitControls
             lifetime.Remaining == TimeSpan.FromSeconds(50) && !lifetime.Token.IsCancellationRequested);
         try { final.Complete(); throw new InvalidOperationException("Late document child completion accepted."); }
         catch (OperationCanceledException) { }
-        try { lifetime.Functional.Complete(); throw new InvalidOperationException("Late History functional completion accepted."); }
+        try { lifetime.Functional.Complete(); throw new InvalidOperationException("Late document functional completion accepted."); }
         catch (OperationCanceledException) { }
         clock.Advance(TimeSpan.FromSeconds(50));
         Require(lifetime.Token.IsCancellationRequested && lifetime.Remaining == TimeSpan.Zero);
