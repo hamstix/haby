@@ -255,12 +255,17 @@ internal static class ConfiguredDeploymentCases
                 await using (var read = await contexts.CreateDbContextAsync(token))
                     environment = (await read.Environments.AsNoTracking().SingleAsync(token)).EnvironmentId;
                 var runtime = withDocument ? new ConfigurationDelivery.ConfigurationDeliveryClient(channel) : null;
-                Task<DeploymentReceipt> Correct(bool selectionOnly) => ConfiguredCorrectiveCases.Run(services, client, environment,
+                Task<DeploymentReceipt> Correct(bool selectionOnly, DeploymentReceipt? additionForeign = null) => ConfiguredCorrectiveCases.Run(services, client, environment,
                     configuredEnvelope, image, postgres, correctiveObservation, admin, lifetime,
                     (outcome, arguments, diagnoseSubmit) => RunCliCore(environment, outcome, arguments, diagnoseSubmit),
-                    runtime: runtime, inspectFailedSubmit: historyOnly, selectionOnly: selectionOnly);
-                await Correct(selectionOnly: false);
-                if (withDocument) await Correct(selectionOnly: true);
+                    runtime: runtime, inspectFailedSubmit: historyOnly, selectionOnly: selectionOnly,
+                    addition: additionForeign is null ? null : (activeHost.Services.GetRequiredService<InternalWorkloadConfiguration>(), additionForeign));
+                var scalar = await Correct(selectionOnly: false);
+                if (withDocument)
+                {
+                    await Correct(selectionOnly: true);
+                    await Correct(selectionOnly: false, additionForeign: scalar);
+                }
             });
             if (documentOnly)
             {

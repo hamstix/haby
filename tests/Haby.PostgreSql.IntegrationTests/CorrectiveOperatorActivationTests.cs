@@ -41,12 +41,22 @@ public sealed partial class DurableDeploymentPlanningTests
     public Task Authenticated_corrective_RPC_removes_one_selected_document_and_retires_its_old_permission() =>
         VerifyCorrectiveRpcAsync(replicasOnly: false, selectionOnly: true);
 
+    [Fact]
+    public Task Authenticated_corrective_RPC_adds_one_selected_document_and_retires_the_prior_permission() =>
+        VerifyCorrectiveRpcAsync(replicasOnly: false, addSelection: true);
+
     private async Task VerifyCorrectiveRpcAsync(bool replicasOnly, bool minReadyOnly = false, bool rolloutOnly = false,
-        bool documentOnly = false, bool selectionOnly = false)
+        bool documentOnly = false, bool selectionOnly = false, bool addSelection = false)
     {
         JsonNode? envelope = null;
         var scenario = await InternalScenarioAsync(combinedInitial: true, configureManifest: e =>
-        { ConfiguredDocuments(e, secondDocument: selectionOnly); envelope = e.DeepClone(); }, acceptGeneration: async (setup, environment, reference) =>
+        {
+            ConfiguredDocuments(e, secondDocument: selectionOnly || addSelection);
+            if (addSelection)
+                e["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!
+                    ["configuration"]!["documents"]!.AsArray().RemoveAt(1);
+            envelope = e.DeepClone();
+        }, acceptGeneration: async (setup, environment, reference) =>
         {
             DurableChangeSetCommit? accepted = null;
             await HostFailureDiagnostics.RunAsync(async defer =>
@@ -91,6 +101,7 @@ public sealed partial class DurableDeploymentPlanningTests
         else if (minReadyOnly) properties["overrides"] = new JsonObject { ["minReadySeconds"] = 1 };
         else if (rolloutOnly) properties["overrides"] = new JsonObject { ["rolloutSeconds"] = 599 };
         else if (selectionOnly) properties["configuration"]!["documents"]!.AsArray().RemoveAt(1);
+        else if (addSelection) properties["configuration"]!["documents"]!.AsArray().Add("z-last");
         else if (documentOnly) envelope["manifest"]!["spec"]!["components"]!["api"]!["documents"]!["settings"]!["template"]!["Mode"] = "corrected";
         else properties["image"]!["reference"] = "registry.example/app:rpc-corrected";
         var revision = await ImportUpdate(services, envelope, "rpc-correction");
@@ -102,7 +113,7 @@ public sealed partial class DurableDeploymentPlanningTests
         {
             void Compose(IServiceCollection collection)
             {
-                if (documentOnly || selectionOnly)
+                if (documentOnly || selectionOnly || addSelection)
                 {
                     collection.RemoveAll<IRuntimeAuthenticator>();
                     collection.AddSingleton<IRuntimeAuthenticator, RuntimeRpcIdentity>();
@@ -161,6 +172,16 @@ public sealed partial class DurableDeploymentPlanningTests
                     Assert.Equal(new[] { "settings" }, review.SelectionRemoval.After);
                     Assert.Equal(new[] { "settings" }, review.Documents);
                 }
+                Assert.Equal(addSelection, review.SelectionAddition is not null);
+                if (addSelection)
+                {
+                    Assert.Equal(review.PreviousImage, review.TargetImage);
+                    Assert.NotNull(review.SelectionAddition);
+                    Assert.Equal("z-last", review.SelectionAddition.AddedDocumentId);
+                    Assert.Equal(new[] { "settings" }, review.SelectionAddition.Before);
+                    Assert.Equal(new[] { "settings", "z-last" }, review.SelectionAddition.After);
+                    Assert.Equal(new[] { "settings", "z-last" }, review.Documents);
+                }
                 if (documentOnly)
                 {
                     Assert.Equal(review.PreviousImage, review.TargetImage);
@@ -193,6 +214,25 @@ public sealed partial class DurableDeploymentPlanningTests
             var execution = await resumed.ExecuteGenerationAsync(accepted);
             Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
             Assert.True(Guid.TryParse(execution.ExecutionId, out _));
+            var runtime = new ConfigurationDelivery.ConfigurationDeliveryClient(resumedChannel);
+            var headers = new Metadata { { "authorization", "Bearer runtime-test" } };
+            DeliverRuntimeConfigurationRequest? unpublished = null;
+            if (addSelection)
+            {
+                var committed = new DurableChangeSetCommit(DeploymentChangeSetId.Parse(commit.Commit.ChangeSetId),
+                    DeploymentPlanId.Parse(commit.Commit.PlanId), ApplicationDeploymentId.Parse(accepted.DeploymentId),
+                    DeploymentGeneration.Create(accepted.Generation), DateTimeOffset.Parse(commit.Commit.CommittedAtUtc),
+                    commit.Commit.TechnicalActorId);
+                using var scope = new DeploymentExecutionScope(committed.DeploymentId, committed.Generation, Guid.Parse(execution.ExecutionId));
+                var prepared = await restarted.Services.GetRequiredService<InternalWorkloadConfiguration>()
+                    .PrepareAsync(committed, commit.Commit.TechnicalActorId, default);
+                var revisionId = Assert.Single(prepared.Prepared, x => x.Document.Value == "z-last").Revision;
+                await using var catalog = await contexts.CreateDbContextAsync();
+                var binding = Assert.Single(await catalog.RuntimeIdentityBindings.AsNoTracking().ToArrayAsync());
+                unpublished = new() { BindingId = binding.Id.ToString(), RevisionId = revisionId.ToString() };
+                var denied = await Assert.ThrowsAsync<RpcException>(async () => await runtime.DeliverRuntimeAsync(unpublished, headers));
+                Assert.Equal(StatusCode.PermissionDenied, denied.StatusCode);
+            }
             var submitted = await resumed.SubmitGenerationAsync(accepted);
             Assert.True(submitted.Outcome == "submitted",
                 $"Corrective Submit returned {submitted.Outcome}, stage {submitted.Stage}, reason {submitted.Reason}.");
@@ -214,8 +254,6 @@ public sealed partial class DurableDeploymentPlanningTests
                 update.ObservedAvailableReplicas = 1;
             }
             DeliverRuntimeConfigurationRequest? previousDocument = null, targetDocument = null;
-            var runtime = new ConfigurationDelivery.ConfigurationDeliveryClient(resumedChannel);
-            var headers = new Metadata { { "authorization", "Bearer runtime-test" } };
             async Task AssertDelivery(DeliverRuntimeConfigurationRequest request, string expected)
             {
                 var reply = await runtime.DeliverRuntimeAsync(request, headers);
@@ -223,12 +261,12 @@ public sealed partial class DurableDeploymentPlanningTests
                 using var json = System.Text.Json.JsonDocument.Parse(reply.Json.Memory);
                 Assert.Equal(expected, json.RootElement.GetProperty("Mode"u8).GetString());
             }
-            DeliverRuntimeConfigurationRequest? removedDocument = null;
-            if (documentOnly || selectionOnly)
+            DeliverRuntimeConfigurationRequest? removedDocument = null, addedDocument = null;
+            if (documentOnly || selectionOnly || addSelection)
             {
                 await using var catalog = await contexts.CreateDbContextAsync();
                 var permissions = await catalog.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync();
-                Assert.Equal(selectionOnly ? 3 : 2, permissions.Length);
+                Assert.Equal(selectionOnly || addSelection ? 3 : 2, permissions.Length);
                 DeliverRuntimeConfigurationRequest Request(long generation, string document = "settings")
                 {
                     var item = Assert.Single(permissions, x =>
@@ -238,6 +276,17 @@ public sealed partial class DurableDeploymentPlanningTests
                     });
                     Assert.Equal("Published", item.Status);
                     return new() { BindingId = item.BindingId.ToString(), RevisionId = item.RevisionId.ToString() };
+                }
+                if (addSelection)
+                {
+                    Assert.DoesNotContain(permissions, x =>
+                    {
+                        var origin = RuntimePublicationCodec.Origin(x.OriginPayload);
+                        return origin.Generation == scenario.Commit.Generation.Value && origin.Document == "z-last";
+                    });
+                    addedDocument = Request(accepted.Generation, "z-last");
+                    Assert.Equal(unpublished!.BindingId, addedDocument.BindingId);
+                    Assert.Equal(unpublished.RevisionId, addedDocument.RevisionId);
                 }
                 previousDocument = Request(scenario.Commit.Generation.Value);
                 targetDocument = Request(accepted.Generation);
@@ -249,7 +298,14 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.True(coexist.CurrentReady); Assert.False(coexist.CurrentApplied);
                 Assert.Equal("old-recipients-present", coexist.CompletionReason);
                 await AssertDelivery(previousDocument, "frozen");
-                await AssertDelivery(targetDocument, selectionOnly ? "frozen" : "corrected");
+                await AssertDelivery(targetDocument, selectionOnly || addSelection ? "frozen" : "corrected");
+                if (addSelection)
+                {
+                    var added = await runtime.DeliverRuntimeAsync(addedDocument, headers);
+                    Assert.Equal(addedDocument!.RevisionId, added.RevisionId);
+                    using var json = System.Text.Json.JsonDocument.Parse(added.Json.Memory);
+                    Assert.Empty(json.RootElement.EnumerateObject());
+                }
                 if (selectionOnly)
                 {
                     removedDocument = Request(scenario.Commit.Generation.Value, "z-last");
@@ -265,9 +321,19 @@ public sealed partial class DurableDeploymentPlanningTests
             var ready = await resumed.WaitGenerationAsync(new() { DeploymentId = accepted.DeploymentId, Generation = accepted.Generation,
                 RequestId = "rpc-corrected-wait", Settings = new() { MaximumRounds = 1 } });
             Assert.Equal("observed", ready.Outcome); Assert.True(ready.CurrentReady); Assert.True(ready.CurrentApplied); Assert.True(ready.RetirementCompleted);
-            if (documentOnly || selectionOnly)
+            if (documentOnly || selectionOnly || addSelection)
             {
-                await AssertDelivery(targetDocument!, selectionOnly ? "frozen" : "corrected");
+                await AssertDelivery(targetDocument!, selectionOnly || addSelection ? "frozen" : "corrected");
+                if (addSelection)
+                {
+                    var added = await runtime.DeliverRuntimeAsync(addedDocument, headers);
+                    Assert.Equal(addedDocument!.RevisionId, added.RevisionId);
+                    using var json = System.Text.Json.JsonDocument.Parse(added.Json.Memory);
+                    Assert.Empty(json.RootElement.EnumerateObject());
+                    var foreign = new Metadata { { "authorization", "Bearer foreign-runtime-test" } };
+                    var refused = await Assert.ThrowsAsync<RpcException>(async () => await runtime.DeliverRuntimeAsync(addedDocument, foreign));
+                    Assert.Equal(StatusCode.Unauthenticated, refused.StatusCode);
+                }
                 var retired = await Assert.ThrowsAsync<RpcException>(async () => await runtime.DeliverRuntimeAsync(previousDocument, headers));
                 Assert.Equal(StatusCode.PermissionDenied, retired.StatusCode);
                 if (selectionOnly)
@@ -285,7 +351,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == accepted.Generation);
             Assert.Equal(originalResource, DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof);
             Assert.Equal(commit.Commit.TechnicalActorId, source.ActorId);
-            if (replicasOnly || minReadyOnly || rolloutOnly || documentOnly || selectionOnly)
+            if (replicasOnly || minReadyOnly || rolloutOnly || documentOnly || selectionOnly || addSelection)
             {
                 var operations = await verify.OperationOutputs.AsNoTracking().Where(x => x.Generation == accepted.Generation &&
                     x.Contract == "haby.kubernetes.deployment-receipt/v4").ToArrayAsync();
@@ -307,6 +373,21 @@ public sealed partial class DurableDeploymentPlanningTests
                     Assert.Equal(member.SelectionRemoval.RemovedDocumentId, saved.Removed);
                     Assert.Equal(member.SelectionRemoval.Before, saved.Before);
                     Assert.Equal(member.SelectionRemoval.After, saved.After);
+                }
+                if (addSelection)
+                {
+                    Assert.Equal(member.ConfirmedImage, receipt.Projection.Image);
+                    var original = Assert.Single(await verify.OperationOutputs.AsNoTracking().Where(x =>
+                        x.Generation == scenario.Commit.Generation.Value && x.Contract == "haby.kubernetes.deployment-receipt/v4").ToArrayAsync());
+                    var old = RuntimeBootstrapCodec.Decode(DeploymentIntents.DecodeReceipt(original.Payload).Projection.Runtime!.Bootstrap);
+                    var next = RuntimeBootstrapCodec.Decode(receipt.Projection.Runtime!.Bootstrap);
+                    Assert.Equal(previousDocument!.BindingId, old.BindingId);
+                    Assert.Equal(targetDocument!.BindingId, next.BindingId);
+                    Assert.Equal(new[] { "settings" }, old.Documents.Keys);
+                    Assert.Equal(previousDocument.RevisionId, old.Documents["settings"]);
+                    Assert.Equal(new[] { "settings", "z-last" }, next.Documents.Keys);
+                    Assert.Equal(targetDocument.RevisionId, next.Documents["settings"]);
+                    Assert.Equal(addedDocument!.RevisionId, next.Documents["z-last"]);
                 }
                 if (documentOnly)
                 {

@@ -16,7 +16,7 @@ internal static class DeploymentImageUpdate
     internal const string Format = "haby.kubernetes.deployment-image-update/v1";
     internal static DeploymentImageUpdateDocument Capture(InternalActionContext previous,
         DurablePlanningInputs target, string targetVersion, string intentJson, string receiptJson, int remaining = 256,
-        bool correctiveSettings = false, CorrectiveDocumentDelta? document = null, CorrectiveSelectionRemoval? selection = null)
+        bool correctiveSettings = false, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null)
     {
         try
         {
@@ -31,8 +31,8 @@ internal static class DeploymentImageUpdate
                 return CaptureDeliveryTransition(previous, target, workload, old, next, intent, receipt, intentJson, receiptJson);
             if (selection is not null)
             {
-                if (!correctiveSettings || document is not null || !CorrectiveSelectionRemoval.IsValid(selection) ||
-                    !selection.Matches(WorkloadUpdateInputs.CaptureSelectionRemoval(previous.Inputs, target)))
+                if (!correctiveSettings || document is not null || !CorrectiveSelectionDelta.IsValid(selection) ||
+                    !selection.Matches(WorkloadUpdateInputs.CaptureSelectionDelta(previous.Inputs, target)))
                     throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             }
             else if (document is not null)
@@ -52,7 +52,7 @@ internal static class DeploymentImageUpdate
             var previousReceipt = previous.Update is null ? null : InternalDeploymentAction.UpdateReceipt(previous, remaining - 1);
             var expected = DeploymentIntents.PrepareWithSelection(old, intent.Owner, intent.ManagedWorkload,
                 intent.TargetGeneration, intent.Operation, previousReceipt, receipt.Projection.Runtime,
-                InternalDeploymentAction.RemovedSelection(previous));
+                InternalDeploymentAction.SelectedDocumentDelta(previous));
             if (intent.Owner.ToString() != previous.Key.DeploymentId.ToString() || intent.TargetGeneration != previous.Key.Generation.Value ||
                 intent.Operation != previous.Marker || intent.ManagedWorkload != previous.ManagedIdentity ||
                 DeploymentIntents.Encode(expected) != intentJson || receipt.Binding != intent.Binding ||

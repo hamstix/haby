@@ -38,7 +38,7 @@ internal static class WorkloadUpdateInputs
         return root;
     }
 
-    internal static CorrectiveSelectionRemoval? CaptureSelectionRemoval(DurablePlanningInputs previous, DurablePlanningInputs target)
+    internal static CorrectiveSelectionDelta? CaptureSelectionDelta(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         if (!SameProviders(previous, target) || !previous.Acquisitions.Equals(target.Acquisitions) ||
             previous.Acquisitions.WorkloadAdoption is not null)
@@ -46,7 +46,7 @@ internal static class WorkloadUpdateInputs
 
         var before = Snapshot(previous);
         var after = Snapshot(target);
-        CorrectiveSelectionRemoval? removal = null;
+        CorrectiveSelectionDelta? delta = null;
         foreach (var (componentId, component) in previous.Providers.Declaration.Spec.Components)
         {
             if (!target.Providers.Declaration.Spec.Components.TryGetValue(componentId, out var next))
@@ -60,30 +60,35 @@ internal static class WorkloadUpdateInputs
                 var oldSelection = KubernetesContract.Decode(workload).Documents.Select(x => x.Value).Order(StringComparer.Ordinal).ToArray();
                 var selection = KubernetesContract.Decode(targetWorkload).Documents.Select(x => x.Value).Order(StringComparer.Ordinal).ToArray();
                 if (oldSelection.SequenceEqual(selection)) continue;
-                if (removal is not null || oldSelection.Except(selection, StringComparer.Ordinal).ToArray() is not [var removed] ||
-                    !component.Documents.TryGetValue(ManifestLocalId.Create(removed), out var definition) ||
+                var removed = oldSelection.Except(selection, StringComparer.Ordinal).ToArray();
+                var added = selection.Except(oldSelection, StringComparer.Ordinal).ToArray();
+                if (delta is not null || removed.Length + added.Length != 1)
+                    throw InvalidDocumentDelta();
+
+                var changed = ManifestLocalId.Create(removed.Concat(added).Single());
+                if (!component.Documents.TryGetValue(changed, out var definition) ||
                     definition is not NormalizedStructuredDocument { Format: StructuredDocumentFormat.Json, Template: ConfigurationObject template } ||
                     template.Members.Values.Any(x => !OrdinaryScalar(x)))
                     throw InvalidDocumentDelta();
 
                 var layout = previous.Configuration!.Layouts.Single(x => x.Component == componentId);
-                var documentId = ManifestLocalId.Create(removed);
+                var documentId = changed;
                 if (layout.Contributions.Any(x => x.Contribution.Document == documentId) ||
                     layout.BindingRequests.Any(x => x.Projections.Any(p => p.Document == documentId)) ||
                     !layout.Documents.Single(x => x.Definition.Id == documentId).Definition.Template.Equals(template))
                     throw InvalidDocumentDelta();
 
-                removal = new(componentId.Value, workloadId.Value, removed, oldSelection, selection);
-                if (!CorrectiveSelectionRemoval.IsValid(removal)) throw InvalidDocumentDelta();
-                SelectionMembers(before, removal)["documents"] = SelectionMembers(after, removal)["documents"]!.DeepClone();
+                delta = new(componentId.Value, workloadId.Value, oldSelection, selection, Removed: removed.SingleOrDefault(), Added: added.SingleOrDefault());
+                if (!CorrectiveSelectionDelta.IsValid(delta)) throw InvalidDocumentDelta();
+                SelectionMembers(before, delta)["documents"] = SelectionMembers(after, delta)["documents"]!.DeepClone();
             }
         }
 
-        if (removal is not null && Canonical(before) != Canonical(after)) throw InvalidDocumentDelta();
-        return removal;
+        if (delta is not null && Canonical(before) != Canonical(after)) throw InvalidDocumentDelta();
+        return delta;
     }
 
-    private static JsonObject SelectionMembers(JsonObject snapshot, CorrectiveSelectionRemoval removal) =>
+    private static JsonObject SelectionMembers(JsonObject snapshot, CorrectiveSelectionDelta removal) =>
         snapshot["manifest"]!["spec"]!["components"]![removal.Component]!["workloads"]![removal.Workload]!
             ["properties"]!["members"]!["configuration"]!["members"]!.AsObject();
 

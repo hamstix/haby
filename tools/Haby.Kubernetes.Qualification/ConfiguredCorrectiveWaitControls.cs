@@ -62,11 +62,11 @@ internal static class ConfiguredCorrectiveWaitControls
     {
         internal readonly DurableActionPayload Expected = new("fixture", "{}");
         internal CorrectiveDocumentDelta? Document { get; set; }
-        internal CorrectiveSelectionRemoval? Selection { get; set; }
+        internal CorrectiveSelectionDelta? Selection { get; set; }
         internal int Calls { get; private set; }
 
         public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-            string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionRemoval? selection = null)
+            string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null)
         {
             if (targetVersion != "target" || intent != "intent" || receipt != "receipt" || !ReferenceEquals(document, Document) || !ReferenceEquals(selection, Selection))
                 throw new InvalidOperationException("Corrective capture arguments differ.");
@@ -99,12 +99,12 @@ internal static class ConfiguredCorrectiveWaitControls
         var inner = new CorrectiveCaptureSpy();
         IInternalWorkloadCorrectionPlanner wrapper = new ConfiguredCorrectiveReadinessHandler(inner, new());
         var failures = new List<Exception>();
-        foreach (var (document, selection) in new (CorrectiveDocumentDelta?, CorrectiveSelectionRemoval?)[]
+        foreach (var (document, selection) in new (CorrectiveDocumentDelta?, CorrectiveSelectionDelta?)[]
         {
             (null, null),
             (new("api", "main", "settings", ResourcesReadyCheckpointCodec.Hash("property"),
                 ResourcesReadyCheckpointCodec.Hash("before"), ResourcesReadyCheckpointCodec.Hash("after")), null),
-            (null, new("api", "main", "other", ["other", "settings"], ["settings"]))
+            (null, new("api", "main", ["other", "settings"], ["settings"], Removed: "other"))
         })
         {
             inner.Document = document;
@@ -362,6 +362,22 @@ internal static class ConfiguredCorrectiveWaitControls
             .Replace("other", "foreign", StringComparison.Ordinal));
         if (ConfiguredCorrectiveCases.MatchesSelectionPlan(wrongSelection.RootElement, sameImage, image))
             throw new InvalidOperationException("Configured corrective foreign removal accepted.");
+
+        using var addition = JsonDocument.Parse($$"""
+            {
+              "componentId":"api","workloadId":"main","confirmedObjectIdentity":"same-uid",
+              "previousImage":"{{image}}","targetImage":"{{image}}","documents":["other","settings"],
+              "selectionAddition":{"addedDocumentId":"other","before":["settings"],"after":["other","settings"]}
+            }
+            """);
+        using var wrongAddition = JsonDocument.Parse(addition.RootElement.GetRawText()
+            .Replace("other", "foreign", StringComparison.Ordinal));
+        if (!ConfiguredCorrectiveCases.MatchesAdditionPlan(addition.RootElement, sameImage, image) ||
+            ConfiguredCorrectiveCases.MatchesAdditionPlan(addition.RootElement, sameImage with { Uid = "foreign" }, image) ||
+            ConfiguredCorrectiveCases.MatchesAdditionPlan(addition.RootElement, sameImage, "foreign-image") ||
+            ConfiguredCorrectiveCases.MatchesAdditionPlan(wrongAddition.RootElement, sameImage, image) ||
+            ConfiguredCorrectiveCases.MatchesAdditionPlan(selection.RootElement, sameImage, image))
+            throw new InvalidOperationException("Configured corrective addition Plan proof differs.");
 
         var live = new V1Deployment
         {

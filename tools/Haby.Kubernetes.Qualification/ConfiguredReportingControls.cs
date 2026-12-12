@@ -29,15 +29,25 @@ internal static class ConfiguredReportingControls
             !Source("ConfiguredUpdateRetirement").Contains("MaximumRounds: 128", StringComparison.Ordinal))
             throw new InvalidOperationException("Configured caller multiplicities changed; re-inventory reporting bounds.");
         const string documentMarker = "Q243 configured corrective document verified";
-        var scalar = configured.IndexOf("await Correct(selectionOnly: false);", StringComparison.Ordinal);
-        var selection = configured.IndexOf("if (withDocument) await Correct(selectionOnly: true);", StringComparison.Ordinal);
+        var scalar = configured.IndexOf("var scalar = await Correct(selectionOnly: false);", StringComparison.Ordinal);
+        var selection = configured.IndexOf("await Correct(selectionOnly: true);", StringComparison.Ordinal);
+        var addition = configured.IndexOf("await Correct(selectionOnly: false, additionForeign: scalar);", StringComparison.Ordinal);
         var documentContour = configured.IndexOf("await RunCorrection(withDocument: true);", StringComparison.Ordinal);
         var documentComplete = documentContour < 0 ? -1 : configured.IndexOf("lifetime.Functional.Complete();", documentContour, StringComparison.Ordinal);
         var documentProof = configured.IndexOf(documentMarker, StringComparison.Ordinal);
-        if (scalar < 0 || selection <= scalar || documentContour <= selection || documentComplete <= documentContour ||
+        if (scalar < 0 || selection <= scalar || addition <= selection || documentContour <= addition || documentComplete <= documentContour ||
             documentProof <= documentComplete || Regex.Matches(configured, documentMarker).Count != 1 ||
             Source("ConfiguredCorrectiveCases").Contains(documentMarker, StringComparison.Ordinal))
-            throw new InvalidOperationException("Document proof must follow both corrective cases and functional completion.");
+            throw new InvalidOperationException("Document proof must follow all three corrective cases and functional completion.");
+        var correctiveSource = Source("ConfiguredCorrectiveCases");
+        var unpublished = correctiveSource.IndexOf("await RequireDenial(addedRequest, priorHeaders!", StringComparison.Ordinal);
+        var submitted = correctiveSource.IndexOf("waitDiagnostics.Submitted();", StringComparison.Ordinal);
+        var published = correctiveSource.IndexOf("publish.Status != \"Published\"", StringComparison.Ordinal);
+        var predecessorDelivery = correctiveSource.IndexOf("await RequireAddedDocument(addedRequest, priorHeaders!);", StringComparison.Ordinal);
+        var firstWait = correctiveSource.IndexOf("await client.WaitGenerationAsync(new()", submitted, StringComparison.Ordinal);
+        if (unpublished < 0 || submitted <= unpublished || published <= submitted || predecessorDelivery <= published ||
+            firstWait <= predecessorDelivery)
+            throw new InvalidOperationException("The same predecessor credential must prove denial before publication and delivery after publication before corrective Wait.");
         var updateCaller = Source("ConfiguredDeploymentUpdateCases");
         if (!updateCaller.Contains("recipientDiagnostic: diagnostics.Recipient", StringComparison.Ordinal) ||
             !updateCaller.Contains("value => diagnostics.Completion(value.Stage.ToString(), value.Predicate.ToString())", StringComparison.Ordinal))
