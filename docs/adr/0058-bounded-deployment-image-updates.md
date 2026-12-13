@@ -1,5 +1,7 @@
 # ADR-058: Bounded Application image updates of managed Deployments
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Initial adoption can apply a different target image directly. Existing managed updates retain their identity checks.
+
 - Status: Accepted
 - Date: 2026-11-17
 - Scope: P3 durable UPDATE sequence after issue #248

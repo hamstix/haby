@@ -1,5 +1,7 @@
 # ADR-068: One active execution per deployment
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Synchronize replacement with the same Deployment execution admission. Superseded generations cannot resume or advance.
+
 - Status: Accepted; implementation pending
 - Date: 2026-12-05
 - Extends [ADR-065](0065-explicit-resource-stage-before-workload-advance.md) and [ADR-066](0066-workload-adoption-and-explicit-resource-authority.md).

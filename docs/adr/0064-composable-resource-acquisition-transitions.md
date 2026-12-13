@@ -1,5 +1,7 @@
 # ADR-064: Composable Resource acquisition across Application revisions
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Direct Plan acquisition replaces ChangeSet and request linkage. Apply section 13 for eligible unfinished baselines.
+
 - Status: Accepted
 - Date: 2026-11-25
 - Amends: [ADR-062](0062-existing-resource-import-and-attachment.md) and [ADR-063](0063-resource-capabilities-rendering-and-provider-status.md)
