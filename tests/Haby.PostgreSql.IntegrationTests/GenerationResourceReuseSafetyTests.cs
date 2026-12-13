@@ -194,12 +194,18 @@ public sealed partial class ApplicationGenerationTests
         var revision = await ImportUpdate(client, pair ? IndependentEnvelope(scenario, 2, "pair_race_" + Guid.NewGuid().ToString("N")) : mixed ? MixedEnvelope(scenario, 2, "mixed_race_" + Guid.NewGuid().ToString("N")) : UpdateEnvelope(scenario, 2));
         var first = pair ? await IndependentPlan(client, revision, 1, host.Urls.Single(), 5) : await UpdatePlan(client, revision, 1, created: mixed ? 1 : 0);
         var second = pair ? await IndependentPlan(client, revision, 1, host.Urls.Single(), 5) : await UpdatePlan(client, revision, 1, created: mixed ? 1 : 0);
+        Assert.NotEqual(first.ChangeSetId, second.ChangeSetId);
+        // Existing-deployment commits serialize within a Host. Use another Host to test the shared catalog lock.
+        await using var peerHost = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+        await OperatorTestCredentials.StartWithIssuedOperatorAsync(peerHost);
+        using var peerChannel = GrpcChannel.ForAddress(peerHost.Urls.Single());
+        var peer = OperatorTestCredentials.Client(peerChannel);
         var lockKey = $"haby-deployment:{Guid.Parse(scenario.Plan.Inputs.Environment.ToString()):N}:{Guid.Parse(scenario.Plan.Inputs.Revision.ApplicationRecordId.ToString()):N}";
         await using var blocker = new NpgsqlConnection(scenario.Connection); await blocker.OpenAsync(); await using var tx = await blocker.BeginTransactionAsync();
         await using (var hold = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", blocker, tx))
         { hold.Parameters.AddWithValue(lockKey); await hold.ExecuteNonQueryAsync(); }
         var one = client.CommitDesiredStateAsync(new() { ChangeSetId = first.ChangeSetId, PlanId = first.PlanId }).ResponseAsync;
-        var two = client.CommitDesiredStateAsync(new() { ChangeSetId = second.ChangeSetId, PlanId = second.PlanId }).ResponseAsync;
+        var two = peer.CommitDesiredStateAsync(new() { ChangeSetId = second.ChangeSetId, PlanId = second.PlanId }).ResponseAsync;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         await using (var observer = new NpgsqlConnection(scenario.Connection))
         {

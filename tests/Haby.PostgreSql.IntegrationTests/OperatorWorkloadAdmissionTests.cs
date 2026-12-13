@@ -312,8 +312,11 @@ public sealed partial class OperatorHostIntegrationTests
                     diagnostic.At(WorkloadAdmissionCheckpoint.ActorIdentity);
                     Assert.Equal(change.TechnicalActorId, accepted.Commit.TechnicalActorId);
                     var generationRequest = new GenerationRequest { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation };
-                    diagnostic.At(WorkloadAdmissionCheckpoint.ExecutionGuard);
-                    Assert.NotEqual(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(generationRequest)).Status);
+                    if (!initial)
+                    {
+                        diagnostic.At(WorkloadAdmissionCheckpoint.ExecutionGuard);
+                        Assert.NotEqual(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(generationRequest)).Status);
+                    }
                     diagnostic.At(WorkloadAdmissionCheckpoint.NoProgress);
                     Assert.Null((await client.GetGenerationAsync(generationRequest)).Progress);
                     diagnostic.At(WorkloadAdmissionCheckpoint.HostStop);

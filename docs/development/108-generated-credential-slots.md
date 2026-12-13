@@ -89,12 +89,17 @@ an administrator can grant an existing non-owner `catalog_writer` role:
 ```sql
 GRANT USAGE ON SCHEMA public TO catalog_writer;
 GRANT SELECT ON environments, applications TO catalog_writer;
+GRANT SELECT (id, environment_record_id, application_record_id, desired_generation,
+    applied_generation, concurrency_token) ON application_deployments TO catalog_writer;
 GRANT SELECT, INSERT ON secrets, secret_versions, secret_payloads,
     generated_credential_slots, generated_credential_creation_audits TO catalog_writer;
 GRANT UPDATE (current_version_id) ON secrets TO catalog_writer;
 ```
 
-These are the secret service's minimum grants, not a complete Host role setup.
+The deployment column grants support the fresh owner lookup during standalone
+slot creation. The lookup materializes the deployment row, including its
+Applied generation and concurrency token. All six columns are catalog metadata.
+Keep deployment writes and execution admission with the Host role.
 Schema initialization remains migration-owner work; no runtime role, grant or
 external Provider effect is provisioned automatically. Database owners and
 superusers remain privileged administrators capable of direct corruption;

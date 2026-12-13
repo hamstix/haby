@@ -95,6 +95,41 @@ public sealed partial class DurableDeploymentPlanningTests
                         diagnostic.At(SubmissionCheckpoint.DeniedCredentials);
                         foreach (var forbidden in new[] { new Metadata(), new Metadata { { "authorization", "Bearer " + ConfigurationDeliveryCredential.Create(Guid.CreateVersion7()) } } })
                             Assert.Equal(StatusCode.Unauthenticated, (await Assert.ThrowsAsync<RpcException>(async () => await submitter.SubmitGenerationAsync(request, forbidden))).StatusCode);
+                        if (mixedRecipients || (initial && !configured && !lost && concurrent))
+                        {
+                            var refused = await submitter.SubmitGenerationAsync(request, headers);
+                            Assert.Equal("stopped", refused.Outcome);
+                            Assert.Equal("execution-not-admitted", refused.Reason);
+                            Assert.Null(refused.Progress);
+                            Assert.Equal(0, deployment.Writes);
+                            Assert.Equal(0, identity.Writes);
+                            var deploymentId = Guid.Parse(request.DeploymentId);
+                            await using (var beforeExecute = await factory.CreateDbContextAsync())
+                            {
+                                Assert.False(await beforeExecute.DeploymentExecutions.AnyAsync(x => x.DeploymentId == deploymentId));
+                                Assert.False(await beforeExecute.ActionIntents.AnyAsync(x => x.DeploymentId == deploymentId));
+                                Assert.False(await beforeExecute.DurableOperationAttempts.AnyAsync(x => x.DeploymentId == deploymentId));
+                                Assert.False(await beforeExecute.WorkloadConfigurationRecipients.AnyAsync(x => x.DeploymentId == deploymentId));
+                                Assert.Empty(await beforeExecute.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync());
+                            }
+
+                            var execution = await submitter.ExecuteGenerationAsync(request, headers);
+                            Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
+                            Assert.True(Guid.TryParse(execution.ExecutionId, out var executionId));
+                            Assert.NotEqual(Guid.Empty, executionId);
+                            Assert.Equal(request.DeploymentId, execution.Progress.DeploymentId);
+                            Assert.Equal(request.Generation, execution.Progress.Generation);
+                            Assert.True(execution.Progress.RequiresSeparateWorkloadAdvance);
+                            Assert.NotNull(execution.Progress.ResourcesReady);
+                            Assert.False(execution.Progress.HasAppliedGeneration);
+                            await using var afterExecute = await factory.CreateDbContextAsync();
+                            var claim = await afterExecute.DeploymentExecutions.AsNoTracking().SingleAsync(x => x.DeploymentId == deploymentId);
+                            Assert.Equal(executionId, claim.Id);
+                            Assert.Equal(request.Generation, claim.Generation);
+                            Assert.Equal(OperatorCredential.Actor(created.Grant.Id), claim.Actor);
+                            Assert.Null(claim.ReleasedAt);
+                        }
+
                         WorkloadSubmissionReply first = null!;
                         diagnostic.At(SubmissionCheckpoint.InitialSubmit);
                         if (concurrent)
@@ -113,6 +148,32 @@ public sealed partial class DurableDeploymentPlanningTests
                                     peerClient.SubmitGenerationAsync(request, headers).ResponseAsync);
                                 diagnostic.At(SubmissionCheckpoint.ConcurrentOutcome);
                                 Assert.Contains(results, x => x.Outcome == "submitted");
+                                foreach (var refused in results.Where(x => x.Outcome != "submitted"))
+                                {
+                                    Assert.Equal("unavailable", refused.Outcome);
+                                    Assert.Equal("storage-unavailable", refused.Reason);
+                                    Assert.True(refused.RequiresInspection);
+                                    Assert.Null(refused.Progress);
+                                }
+
+                                var exactDeployment = Guid.Parse(request.DeploymentId);
+                                await using (var verify = await factory.CreateDbContextAsync())
+                                {
+                                    var attempt = await verify.DurableOperationAttempts.AsNoTracking().SingleAsync(x =>
+                                        x.DeploymentId == exactDeployment && x.Generation == request.Generation);
+                                    Assert.Equal(nameof(DurableAttemptOutcome.Succeeded), attempt.Outcome);
+                                    Assert.NotNull(attempt.DispatchedAt);
+                                    Assert.NotNull(attempt.FinishedAt);
+                                    var checkpoint = await verify.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x =>
+                                        x.DeploymentId == exactDeployment && x.Generation == request.Generation && x.Stage == "WorkloadsSubmitted");
+                                    foreach (var winner in results.Where(x => x.Outcome == "submitted"))
+                                    {
+                                        Assert.Equal(request.DeploymentId, winner.Progress.DeploymentId);
+                                        Assert.Equal(request.Generation, winner.Progress.Generation);
+                                        Assert.Equal(checkpoint.Id, Guid.Parse(winner.Progress.SubmittedId));
+                                    }
+                                    Assert.Equal(1, deployment.Writes);
+                                }
                                 diagnostic.At(SubmissionCheckpoint.InitialSubmit);
                                 first = await submitter.SubmitGenerationAsync(request, headers);
                             }, () => HostFailurePhase.Catalog, () => null, diagnostic.Record);
@@ -327,6 +388,17 @@ public sealed partial class DurableDeploymentPlanningTests
             var commit = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId });
             Assert.Equal(CommitStatus.Committed, commit.Status);
             var request = new GenerationRequest { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation };
+            if (!corrupt)
+            {
+                var execution = await client.ExecuteGenerationAsync(request);
+                Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
+                Assert.False(string.IsNullOrEmpty(execution.ExecutionId));
+                Assert.NotNull(execution.Progress);
+                Assert.Equal(request.DeploymentId, execution.Progress.DeploymentId);
+                Assert.Equal(request.Generation, execution.Progress.Generation);
+                Assert.NotNull(execution.Progress.ResourcesReady);
+            }
+
             var partial = await client.SubmitGenerationAsync(request);
             Assert.Equal("unavailable", partial.Outcome);
             Assert.Equal("confirmed", partial.Progress.Members.Single(x => x.Workload == "main").Submission);
@@ -380,6 +452,24 @@ public sealed partial class DurableDeploymentPlanningTests
         await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection,
             "--Haby:Tls:Enabled=false", "--Haby:Port=0", "--Haby:WorkloadSubmission:RequestMilliseconds=10"]);
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+        using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+        var client = OperatorTestCredentials.Client(channel);
+        var request = new GenerationRequest
+        {
+            DeploymentId = scenario.Commit.DeploymentId.ToString(),
+            Generation = scenario.Commit.Generation.Value
+        };
+        var execution = await client.ExecuteGenerationAsync(request, deadline: DateTime.UtcNow.AddSeconds(30));
+        Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
+        Assert.NotEmpty(execution.ExecutionId);
+        var factory = host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using var before = await factory.CreateDbContextAsync();
+        var checkpoint = await before.GenerationStageCheckpoints.AsNoTracking().SingleAsync();
+        Assert.Equal(Guid.Parse(request.DeploymentId), checkpoint.DeploymentId);
+        Assert.Equal(request.Generation, checkpoint.Generation);
+        Assert.Equal("ResourcesReady", checkpoint.Stage);
+        Assert.Equal(execution.Progress.ResourcesReady.CheckpointId, checkpoint.Id.ToString());
+
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var gate = host.Services.GetRequiredService<DurableOperationSerialization>();
@@ -388,16 +478,23 @@ public sealed partial class DurableDeploymentPlanningTests
         try
         {
             await entered.Task;
-            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
-            var reply = await OperatorTestCredentials.Client(channel).SubmitGenerationAsync(new GenerationRequest
-            { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = scenario.Commit.Generation.Value }, deadline: DateTime.UtcNow.AddSeconds(30));
-            Assert.Equal("cancelled", reply.Outcome); Assert.True(reply.RequiresInspection);
-            var factory = host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            var reply = await client.SubmitGenerationAsync(request, deadline: DateTime.UtcNow.AddSeconds(30));
+            Assert.Equal("cancelled", reply.Outcome);
+            Assert.Equal("cancelled", reply.Reason);
+            Assert.True(reply.RequiresInspection);
+            Assert.False(held.IsCompleted);
+            Assert.Null(reply.Progress);
+            Assert.False(reply.HasStage);
             await using var verify = await factory.CreateDbContextAsync();
             Assert.Empty(await verify.ActionIntents.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.DurableOperationAttempts.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.ConfigurationDocuments.AsNoTracking().ToArrayAsync());
-            Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
+            Assert.Empty(await verify.DurableOperations.AsNoTracking().ToArrayAsync());
+            var saved = await verify.GenerationStageCheckpoints.AsNoTracking().SingleAsync();
+            Assert.Equal((checkpoint.Id, checkpoint.DeploymentId, checkpoint.Generation, checkpoint.Stage, checkpoint.FormatVersion,
+                checkpoint.InputFingerprint, checkpoint.EvidenceJson, checkpoint.EvidenceFingerprint, checkpoint.ConfirmedAt),
+                (saved.Id, saved.DeploymentId, saved.Generation, saved.Stage, saved.FormatVersion,
+                    saved.InputFingerprint, saved.EvidenceJson, saved.EvidenceFingerprint, saved.ConfirmedAt));
             Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         }
         finally { release.TrySetResult(); await held; await host.StopAsync(); }

@@ -265,6 +265,8 @@ public sealed class GeneratedCredentialSlotTests(PostgreSqlFixture fixture) : IC
                 CREATE ROLE "{role}" NOLOGIN;
                 GRANT USAGE ON SCHEMA public TO "{role}";
                 GRANT SELECT ON environments, applications TO "{role}";
+                GRANT SELECT (id, environment_record_id, application_record_id, desired_generation,
+                    applied_generation, concurrency_token) ON application_deployments TO "{role}";
                 GRANT SELECT, INSERT ON secrets, secret_versions, secret_payloads,
                     generated_credential_slots, generated_credential_creation_audits TO "{role}";
                 GRANT UPDATE (current_version_id) ON secrets TO "{role}";
@@ -280,6 +282,7 @@ public sealed class GeneratedCredentialSlotTests(PostgreSqlFixture fixture) : IC
             foreach (var sql in new[] { "UPDATE generated_credential_slots SET generation_profile = 'changed'",
                          "DELETE FROM generated_credential_slots", "UPDATE generated_credential_creation_audits SET technical_actor = 'changed'",
                          "DELETE FROM generated_credential_creation_audits", "UPDATE secrets SET resource_local_id = 'changed'",
+                         "UPDATE application_deployments SET desired_generation = 2", "DELETE FROM application_deployments",
                          "TRUNCATE generated_credential_slots, generated_credential_creation_audits" })
             {
                 var error = await Assert.ThrowsAsync<PostgresException>(() => act.Database.ExecuteSqlRawAsync(sql));

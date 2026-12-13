@@ -39,8 +39,15 @@ public sealed partial class OperatorHostIntegrationTests
         Assert.Equal(GenerationExecutionStatus.Failed, failed.Status);
         Assert.Equal(OperationStatus.Failed, failed.StopOutcome);
         Assert.Equal(OperationReason.Conflict, Assert.Single(failed.Progress.Nodes).Operation.Reason);
-        Assert.Equal(failed, await client.ExecuteGenerationAsync(new() { DeploymentId = operation.DeploymentId, Generation = 1 }));
-        Assert.Single((await client.GetOperationAsync(operation)).Attempts);
+        Assert.NotEmpty(failed.ExecutionId);
+        await AssertExecutionCatalog(scenario, exists: true, applied: false, dispatched: 0);
+        var originalAttempt = Assert.Single((await client.GetOperationAsync(operation)).Attempts);
+        var duplicate = await client.ExecuteGenerationAsync(new() { DeploymentId = operation.DeploymentId, Generation = 1 });
+        Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, duplicate.Status);
+        Assert.Equal(failed.ExecutionId, duplicate.ExecutionId);
+        Assert.Equal(failed.Progress, duplicate.Progress);
+        Assert.Equal(originalAttempt, Assert.Single((await client.GetOperationAsync(operation)).Attempts));
+        await AssertExecutionCatalog(scenario, exists: true, applied: false, dispatched: 0);
     }
 
     [Fact]
@@ -72,11 +79,18 @@ public sealed partial class OperatorHostIntegrationTests
             Assert.Equal(0, progress.Progress.Completed);
             Assert.Equal(OperationState.Dispatching, Assert.Single(progress.Progress.Nodes).Operation.State);
             Assert.False(progress.Progress.Nodes[0].HasLastAttemptOutcome);
-            Assert.False(second.ResponseAsync.IsCompleted);
+            var duplicate = await second.ResponseAsync.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, duplicate.Status);
+            Assert.True(Guid.TryParse(duplicate.ExecutionId, out var executionId));
+            Assert.NotEqual(Guid.Empty, executionId);
+            Assert.Equal(OperationState.Dispatching, Assert.Single(duplicate.Progress.Nodes).Operation.State);
+            Assert.Equal(0, duplicate.Progress.Completed);
+            Assert.False(first.ResponseAsync.IsCompleted);
             Assert.False(direct.ResponseAsync.IsCompleted);
             release.SetResult();
-            Assert.Equal(GenerationExecutionStatus.Succeeded, (await first.ResponseAsync.WaitAsync(TimeSpan.FromSeconds(15))).Status);
-            Assert.Equal(GenerationExecutionStatus.Succeeded, (await second.ResponseAsync.WaitAsync(TimeSpan.FromSeconds(15))).Status);
+            var owner = await first.ResponseAsync.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(GenerationExecutionStatus.Succeeded, owner.Status);
+            Assert.Equal(duplicate.ExecutionId, owner.ExecutionId);
             Assert.Equal(OperationStatus.Succeeded, (await direct.ResponseAsync.WaitAsync(TimeSpan.FromSeconds(15))).Status);
             Assert.Single((await client.GetOperationAsync(operation)).Attempts);
         }

@@ -7,7 +7,7 @@
   "regularFullRetainsQualification": false,
   "nightlyAndReleaseRetainFullQualification": true,
   "currentPostgresql": 1468,
-  "currentFast": 2357,
+  "currentFast": 2358,
   "currentKubernetesApiObjects": 29,
   "currentKubernetesDurableActions": 36,
   "currentKubernetesProviderAccess": 10,
@@ -4255,6 +4255,7 @@
     {"method":"Haby.Kubernetes.Tests.ConfiguredForeignRolloutFixtureTests.Resume_requires_paused_exact_target_and_foreign_fields_without_rewriting_receipt","case":"ad4c7e8a53c363279ee2bc5176f44c95adc2deea2669adced6c1acdd1519ff90","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
     {"method":"Haby.Kubernetes.Tests.TlsRevocationTests.Revoked_fixture_DER_records_revocation_within_leaf_validity_before_CRL_issuance","case":"0313a2d64544aa440f48a85330beb0d14a90da8a4bec9405749756ca148c95d9","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
     {"method":"Haby.Kubernetes.Tests.ConfiguredWaitProofTests.Renewal_requires_one_new_exact_member_and_deadline","case":"cb00d0f87f62493d26ffa590f845c9206bb46374d0fbec4b7db7564b83471c66","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
-    {"method":"Haby.Kubernetes.Tests.ConfiguredWaitProofTests.Wait_proof_requires_fresh_applied_generation_and_exact_renewal_member","case":"63a45bb11c62d2f6c9edc850bb2e60db93a13cf527bbf5fbdaabfe4271791318","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true}
+    {"method":"Haby.Kubernetes.Tests.ConfiguredWaitProofTests.Wait_proof_requires_fresh_applied_generation_and_exact_renewal_member","case":"63a45bb11c62d2f6c9edc850bb2e60db93a13cf527bbf5fbdaabfe4271791318","suite":"fast","gate":"validate","trigger":"every-change","addedFor319":true},
+    {"method":"Haby.Persistence.PostgreSql.Tests.WorkloadSubmissionFailureTests.Submit_maps_direct_wrapped_serialization_failure_without_retry","case":"ff69f2e09cfb883b0e4e8c1d08c311cff3fa8c0d5f4aa7b8c8cd902ec7676a40","suite":"fast","gate":"validate","trigger":"every-change"}
   ]
 }

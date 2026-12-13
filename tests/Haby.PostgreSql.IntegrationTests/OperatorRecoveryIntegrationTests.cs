@@ -113,28 +113,30 @@ public sealed partial class OperatorHostIntegrationTests
         Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
         var assignment = RecoveryAssignment(await client.InspectOperationRecoveryAsync(key));
         var before = await RecoveryCatalog(scenario);
-        var cases = new List<(AssignExistingOperationRequest Request, RecoveryStatus Status)>();
-        void Add(Action<AssignExistingOperationRequest> mutate, RecoveryStatus status)
-        { var copy = assignment.Clone(); mutate(copy); cases.Add((copy, status)); }
-        Add(r => r.Acknowledged = false, RecoveryStatus.InvalidRequest);
-        Add(r => r.ExpectedAttemptId = Guid.NewGuid().ToString("D"), RecoveryStatus.Rejected);
-        Add(r => r.ExpectedAttemptId = "", RecoveryStatus.InvalidRequest);
-        Add(r => r.EnvironmentRecordId = EnvironmentRecordId.New().ToString(), RecoveryStatus.Rejected);
-        Add(r => r.EnvironmentRecordId = "", RecoveryStatus.InvalidRequest);
-        Add(r => r.EnvironmentRecordId = r.EnvironmentRecordId.ToUpperInvariant(), RecoveryStatus.InvalidRequest);
-        Add(r => r.Key.DeploymentId = r.Key.DeploymentId.ToUpperInvariant(), RecoveryStatus.InvalidRequest);
-        Add(r => r.Key.OperationId = "other", RecoveryStatus.OperationNotFound);
-        Add(r => r.Key.DeploymentId = ApplicationDeploymentId.New().ToString(), RecoveryStatus.OperationNotFound);
-        Add(r => r.Key.Generation = 2, RecoveryStatus.OperationNotFound);
-        Add(r => r.Key = null, RecoveryStatus.InvalidRequest);
-        Add(r => r.Reason = RecoveryReason.Unspecified, RecoveryStatus.InvalidRequest);
-        Add(r => r.Reason = (RecoveryReason)999, RecoveryStatus.InvalidRequest);
-        foreach (var note in new[] { "", " ", new string('x', 513), "password=secret-sentinel", "bad\ntext", "bad\u202etext" })
-            Add(r => r.Note = note, RecoveryStatus.InvalidRequest);
-        foreach (var (request, status) in cases)
+        var cases = new List<(string Name, AssignExistingOperationRequest Request, RecoveryStatus Status)>();
+        void Add(string name, Action<AssignExistingOperationRequest> mutate, RecoveryStatus status)
+        { var copy = assignment.Clone(); mutate(copy); cases.Add((name, copy, status)); }
+        Add("missing acknowledgement", r => r.Acknowledged = false, RecoveryStatus.InvalidRequest);
+        Add("stale attempt", r => r.ExpectedAttemptId = Guid.NewGuid().ToString("D"), RecoveryStatus.Rejected);
+        Add("missing attempt", r => r.ExpectedAttemptId = "", RecoveryStatus.InvalidRequest);
+        Add("foreign environment", r => r.EnvironmentRecordId = EnvironmentRecordId.New().ToString(), RecoveryStatus.Rejected);
+        Add("missing environment", r => r.EnvironmentRecordId = "", RecoveryStatus.InvalidRequest);
+        Add("noncanonical environment", r => r.EnvironmentRecordId = r.EnvironmentRecordId.ToUpperInvariant(), RecoveryStatus.InvalidRequest);
+        Add("noncanonical deployment", r => r.Key.DeploymentId = r.Key.DeploymentId.ToUpperInvariant(), RecoveryStatus.InvalidRequest);
+        Add("missing operation in admitted generation", r => r.Key.OperationId = "other", RecoveryStatus.OperationNotFound);
+        Add("foreign deployment without execution", r => r.Key.DeploymentId = ApplicationDeploymentId.New().ToString(), RecoveryStatus.Rejected);
+        Add("foreign generation without execution", r => r.Key.Generation = 2, RecoveryStatus.Rejected);
+        Add("missing key", r => r.Key = null, RecoveryStatus.InvalidRequest);
+        Add("missing reason", r => r.Reason = RecoveryReason.Unspecified, RecoveryStatus.InvalidRequest);
+        Add("unknown reason", r => r.Reason = (RecoveryReason)999, RecoveryStatus.InvalidRequest);
+        foreach (var (name, note) in new[] { ("empty note", ""), ("blank note", " "), ("oversized note", new string('x', 513)),
+            ("secret note", "password=secret-sentinel"), ("multiline note", "bad\ntext"), ("directional note", "bad\u202etext") })
+            Add(name, r => r.Note = note, RecoveryStatus.InvalidRequest);
+        foreach (var (name, request, status) in cases)
         {
             var reply = await client.AssignExistingOperationAsync(request);
-            Assert.Equal(status, reply.Status); Assert.Null(reply.Receipt);
+            Assert.True(status == reply.Status, $"{name}: expected {status}, actual {reply.Status}");
+            Assert.Null(reply.Receipt);
             Assert.DoesNotContain("secret-sentinel", reply.ToString());
             Assert.Equal(before, await RecoveryCatalog(scenario));
         }
