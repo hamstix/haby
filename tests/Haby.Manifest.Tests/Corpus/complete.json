@@ -10,7 +10,7 @@
   "spec": {
     "parameters": {
       "prefix": { "description": "A literal prefix", "minLength": 0, "maxLength": 30, "allowedValues": ["a", "b"], "default": "a", "type": "string" },
-      "enabled": { "defaultExpression": "{{ environment.key }}", "type": "boolean" },
+      "enabled": { "default": true, "type": "boolean" },
       "count": { "minimum": -999999999999999999999999999999999999999, "maximum": 999999999999999999999999999999999999999, "allowedValues": [1, 2], "default": 1, "type": "integer" },
       "ratio": { "minimum": 0.123456789012345678901234567890123456789, "maximum": 1e999, "allowedValues": [0.123456789012345678901234567890123456789, 1e999], "default": 0.123456789012345678901234567890123456789, "type": "number" }
     },

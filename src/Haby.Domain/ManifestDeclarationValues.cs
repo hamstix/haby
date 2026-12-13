@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 namespace Haby.Domain;
 
 /// <summary>An exact scalar number in a closed manifest parameter definition.</summary>
-public sealed class ExactManifestNumber : IEquatable<ExactManifestNumber>
+public sealed class ExactManifestNumber : IEquatable<ExactManifestNumber>, IComparable<ExactManifestNumber>
 {
     private readonly string _coefficient;
     private readonly BigInteger _exponent;
@@ -64,6 +64,23 @@ public sealed class ExactManifestNumber : IEquatable<ExactManifestNumber>
         exponent += digits.Length - significantLength;
         return new((negative ? "-" : "") + digits[..significantLength], exponent);
     }
+    public int CompareTo(ExactManifestNumber? other)
+    {
+        if (other is null) return 1;
+        var sign = Sign(_coefficient);
+        var otherSign = Sign(other._coefficient);
+        if (sign != otherSign) return sign.CompareTo(otherSign);
+        if (sign == 0) return 0;
+
+        var digits = _coefficient.AsSpan(sign < 0 ? 1 : 0);
+        var otherDigits = other._coefficient.AsSpan(sign < 0 ? 1 : 0);
+        var magnitude = (_exponent + digits.Length).CompareTo(other._exponent + otherDigits.Length);
+        // Equal magnitudes align the leading digits. Canonical coefficients have no trailing zeroes.
+        return sign * (magnitude != 0 ? magnitude : digits.SequenceCompareTo(otherDigits));
+    }
+
+    private static int Sign(string coefficient) => coefficient[0] switch { '-' => -1, '0' => 0, _ => 1 };
+
     private static bool IsDigit(char value) => value is >= '0' and <= '9';
     public bool Equals(ExactManifestNumber? other) => other is not null &&
         string.Equals(_coefficient, other._coefficient, StringComparison.Ordinal) && _exponent == other._exponent;

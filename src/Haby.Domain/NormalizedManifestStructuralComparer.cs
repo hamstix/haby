@@ -49,12 +49,14 @@ internal static class NormalizedManifestStructuralComparer
         Same(left.DisplayName, right.DisplayName) && Map(left.Labels, right.Labels, Same) &&
         Map(left.Bindings, right.Bindings, Binding) &&
         Map(left.Documents, right.Documents, Document) &&
-        Map(left.Workloads, right.Workloads, Workload);
+        Map(left.Workloads, right.Workloads, Workload) &&
+        Map(left.ParameterDefaults, right.ParameterDefaults, (a, b) => a.Equals(b));
     private static int ComponentHash(NormalizedComponent value) =>
         HashCode.Combine(Hash(value.DisplayName), MapHash(value.Labels, key => key, Hash),
             MapHash(value.Bindings, key => key.Value, BindingHash),
             MapHash(value.Documents, key => key.Value, DocumentHash),
-            MapHash(value.Workloads, key => key.Value, WorkloadHash));
+            MapHash(value.Workloads, key => key.Value, WorkloadHash),
+            MapHash(value.ParameterDefaults, key => key.Value, item => item.GetHashCode()));
 
     private static bool Binding(NormalizedBinding left, NormalizedBinding right) =>
         left.ConfigurationSlot == right.ConfigurationSlot && Target(left.Target, right.Target) && left.Options.Equals(right.Options) &&
@@ -84,14 +86,16 @@ internal static class NormalizedManifestStructuralComparer
     private static bool Document(NormalizedConfigurationDocument left, NormalizedConfigurationDocument right) => (left, right) switch
     {
         (NormalizedStructuredDocument a, NormalizedStructuredDocument b) =>
-            Same(a.FileName, b.FileName) && a.Format == b.Format && a.Template.Equals(b.Template),
+            Same(a.FileName, b.FileName) && a.Format == b.Format && a.Template.Equals(b.Template) &&
+            a.ParameterProjections.SequenceEqual(b.ParameterProjections),
         (NormalizedTextDocument a, NormalizedTextDocument b) =>
             Same(a.FileName, b.FileName) && Same(a.Template, b.Template),
         _ => false
     };
     private static int DocumentHash(NormalizedConfigurationDocument value) => value switch
     {
-        NormalizedStructuredDocument item => HashCode.Combine(0, Hash(item.FileName), item.Format, item.Template),
+        NormalizedStructuredDocument item => HashCode.Combine(0, Hash(item.FileName), item.Format, item.Template,
+            SequenceHash(item.ParameterProjections, projection => projection.GetHashCode())),
         NormalizedTextDocument item => HashCode.Combine(1, Hash(item.FileName), Hash(item.Template)),
         _ => throw new ArgumentException("Unknown normalized document.", nameof(value))
     };
@@ -111,6 +115,7 @@ internal static class NormalizedManifestStructuralComparer
                 a.MinLength == b.MinLength && a.MaxLength == b.MaxLength &&
                 OptionalSequence(a.AllowedValues, b.AllowedValues, Same),
             (NormalizedBooleanParameter, NormalizedBooleanParameter) => true,
+            (NormalizedObjectParameter, NormalizedObjectParameter) => true,
             (NormalizedIntegerParameter a, NormalizedIntegerParameter b) =>
                 object.Equals(a.Minimum, b.Minimum) && object.Equals(a.Maximum, b.Maximum) &&
                 OptionalSequence(a.AllowedValues, b.AllowedValues, object.Equals),
@@ -128,6 +133,7 @@ internal static class NormalizedManifestStructuralComparer
             NormalizedStringParameter item => HashCode.Combine(0, common, item.MinLength, item.MaxLength,
                 OptionalSequenceHash(item.AllowedValues, Hash)),
             NormalizedBooleanParameter => HashCode.Combine(1, common),
+            NormalizedObjectParameter => HashCode.Combine(4, common),
             NormalizedIntegerParameter item => HashCode.Combine(2, common, item.Minimum, item.Maximum,
                 OptionalSequenceHash(item.AllowedValues, x => x.GetHashCode())),
             NormalizedNumberParameter item => HashCode.Combine(3, common, item.Minimum, item.Maximum,
@@ -139,6 +145,7 @@ internal static class NormalizedManifestStructuralComparer
     {
         (null, null) => true,
         (NormalizedExpressionDefault a, NormalizedExpressionDefault b) => Same(a.Source, b.Source),
+        (NormalizedObjectDefault a, NormalizedObjectDefault b) => a.Value.Equals(b.Value),
         (NormalizedLiteralDefault a, NormalizedLiteralDefault b) => Scalar(a.Value, b.Value),
         _ => false
     };
@@ -147,6 +154,7 @@ internal static class NormalizedManifestStructuralComparer
         null => 0,
         NormalizedExpressionDefault item => HashCode.Combine(1, Hash(item.Source)),
         NormalizedLiteralDefault item => HashCode.Combine(2, ScalarHash(item.Value)),
+        NormalizedObjectDefault item => HashCode.Combine(3, item.Value),
         _ => throw new ArgumentException("Unknown normalized default.", nameof(value))
     };
     private static bool Scalar(NormalizedParameterScalar left, NormalizedParameterScalar right) => (left, right) switch

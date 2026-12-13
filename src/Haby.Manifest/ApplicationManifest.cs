@@ -68,6 +68,7 @@ public sealed class ResourceExport
 
 public sealed class ComponentDeclaration
 {
+    private Dictionary<string, JsonElement>? _parameterDefaults;
     private Dictionary<string, string>? _labels;
     private Dictionary<string, BindingDeclaration>? _bindings;
     private Dictionary<string, ConfigurationDocument>? _documents;
@@ -77,6 +78,7 @@ public sealed class ComponentDeclaration
     public Dictionary<string, string> Labels { get => _labels ??= []; init => _labels = value; }
     public Dictionary<string, BindingDeclaration> Bindings { get => _bindings ??= []; init => _bindings = value; }
     public Dictionary<string, ConfigurationDocument> Documents { get => _documents ??= []; init => _documents = value; }
+    public Dictionary<string, JsonElement> ParameterDefaults { get => _parameterDefaults ??= []; init => _parameterDefaults = value; }
     public Dictionary<string, WorkloadDeclaration> Workloads { get => _workloads ??= []; init => _workloads = value; }
 }
 
@@ -126,7 +128,15 @@ public abstract class ConfigurationDocument
 
 public sealed class JsonConfigurationDocument : ConfigurationDocument
 {
+    private List<ParameterProjection>? _parameterProjections;
+    public List<ParameterProjection> ParameterProjections { get => _parameterProjections ??= []; init => _parameterProjections = value; }
     [JsonRequired] public required JsonElement Template { get; init; }
+}
+
+public sealed class ParameterProjection
+{
+    [JsonRequired] public required string ParameterRef { get; init; }
+    [JsonRequired] public required string Path { get; init; }
 }
 
 public sealed class YamlConfigurationDocument : ConfigurationDocument
@@ -154,21 +164,24 @@ public sealed class WorkloadDeclaration
 [JsonDerivedType(typeof(BooleanParameterDefinition), "boolean")]
 [JsonDerivedType(typeof(IntegerParameterDefinition), "integer")]
 [JsonDerivedType(typeof(NumberParameterDefinition), "number")]
+[JsonDerivedType(typeof(ObjectParameterDefinition), "object")]
 public abstract class ParameterDefinition
 {
     public string? Description { get; init; }
     public JsonElement Default { get; init; }
-    public string? DefaultExpression { get; init; }
 }
 
 public sealed class StringParameterDefinition : ParameterDefinition
 {
+    public string? DefaultExpression { get; init; }
     public int? MinLength { get; init; }
     public int? MaxLength { get; init; }
     public List<string>? AllowedValues { get; init; }
 }
 
 public sealed class BooleanParameterDefinition : ParameterDefinition;
+
+public sealed class ObjectParameterDefinition : ParameterDefinition;
 
 public sealed class IntegerParameterDefinition : ParameterDefinition
 {

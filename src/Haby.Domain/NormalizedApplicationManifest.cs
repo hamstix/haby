@@ -80,15 +80,18 @@ public sealed class NormalizedComponent
     internal NormalizedComponent(string? displayName, ImmutableDictionary<string, string> labels,
         ImmutableDictionary<ManifestLocalId, NormalizedBinding> bindings,
         ImmutableDictionary<ManifestLocalId, NormalizedConfigurationDocument> documents,
-        ImmutableDictionary<ManifestLocalId, NormalizedWorkload> workloads)
+        ImmutableDictionary<ManifestLocalId, NormalizedWorkload> workloads,
+        ImmutableDictionary<ManifestLocalId, ConfigurationValue>? parameterDefaults = null)
     {
         DisplayName = displayName; Labels = labels; Bindings = bindings; Documents = documents; Workloads = workloads;
+        ParameterDefaults = parameterDefaults ?? ImmutableDictionary<ManifestLocalId, ConfigurationValue>.Empty;
     }
     public string? DisplayName { get; }
     public IReadOnlyDictionary<string, string> Labels { get; }
     public IReadOnlyDictionary<ManifestLocalId, NormalizedBinding> Bindings { get; }
     public IReadOnlyDictionary<ManifestLocalId, NormalizedConfigurationDocument> Documents { get; }
     public IReadOnlyDictionary<ManifestLocalId, NormalizedWorkload> Workloads { get; }
+    public IReadOnlyDictionary<ManifestLocalId, ConfigurationValue> ParameterDefaults { get; }
 }
 
 public sealed class NormalizedBinding
@@ -138,13 +141,18 @@ public abstract class NormalizedConfigurationDocument
 }
 public sealed class NormalizedStructuredDocument : NormalizedConfigurationDocument
 {
-    internal NormalizedStructuredDocument(string fileName, StructuredDocumentFormat format, ConfigurationValue template) : base(fileName)
+    internal NormalizedStructuredDocument(string fileName, StructuredDocumentFormat format, ConfigurationValue template,
+        ImmutableArray<NormalizedParameterProjection> parameterProjections = default) : base(fileName)
     {
         Format = format; Template = template;
+        ParameterProjections = parameterProjections.IsDefault ? [] : parameterProjections;
     }
     public StructuredDocumentFormat Format { get; }
     public ConfigurationValue Template { get; }
+    public IReadOnlyList<NormalizedParameterProjection> ParameterProjections { get; }
 }
+public sealed record NormalizedParameterProjection(ManifestLocalId ParameterRef, ProjectionPath Path);
+
 public sealed class NormalizedTextDocument : NormalizedConfigurationDocument
 {
     internal NormalizedTextDocument(string fileName, string template) : base(fileName) => Template = template;
@@ -177,6 +185,11 @@ public sealed class NormalizedLiteralDefault : NormalizedParameterDefault
 {
     internal NormalizedLiteralDefault(NormalizedParameterScalar value) => Value = value;
     public NormalizedParameterScalar Value { get; }
+}
+public sealed class NormalizedObjectDefault : NormalizedParameterDefault
+{
+    internal NormalizedObjectDefault(ConfigurationObject value) => Value = value;
+    public ConfigurationObject Value { get; }
 }
 public sealed class NormalizedExpressionDefault : NormalizedParameterDefault
 {
@@ -219,6 +232,11 @@ public sealed class NormalizedStringParameter : NormalizedParameterDefinition
     public int? MinLength { get; }
     public int? MaxLength { get; }
     public IReadOnlyList<string>? AllowedValues { get; }
+}
+public sealed class NormalizedObjectParameter : NormalizedParameterDefinition
+{
+    internal NormalizedObjectParameter(string? description, NormalizedObjectDefault? defaultValue)
+        : base(description, defaultValue) { }
 }
 public sealed class NormalizedBooleanParameter : NormalizedParameterDefinition
 {

@@ -78,7 +78,11 @@
         "labels": { "$ref": "#/$defs/labels" },
         "bindings": { "$ref": "#/$defs/bindingMap" },
         "documents": { "$ref": "#/$defs/documentMap" },
-        "workloads": { "$ref": "#/$defs/workloadMap" }
+        "workloads": { "$ref": "#/$defs/workloadMap" },
+        "parameterDefaults": {
+          "type": "object", "propertyNames": { "$ref": "#/$defs/localId" },
+          "additionalProperties": { "type": ["string", "boolean", "number", "object"] }
+        }
       },
       "additionalProperties": false
     },
@@ -127,9 +131,20 @@
       "properties": {
         "fileName": { "$ref": "#/$defs/fileName" },
         "format": { "enum": ["json", "yaml"] },
-        "template": true
+        "template": true,
+        "parameterProjections": { "type": "array", "items": { "$ref": "#/$defs/parameterProjection" } }
       },
-      "required": ["fileName", "format", "template"], "additionalProperties": false
+      "required": ["fileName", "format", "template"], "additionalProperties": false,
+      "if": { "required": ["parameterProjections"] },
+      "then": { "properties": { "format": { "const": "json" } } }
+    },
+    "parameterProjection": {
+      "type": "object",
+      "properties": {
+        "parameterRef": { "$ref": "#/$defs/localId" },
+        "path": { "type": "string", "minLength": 1, "pattern": "^/(?:[^~/]|~[01])*(?:/(?:[^~/]|~[01])*)*$" }
+      },
+      "required": ["parameterRef", "path"], "additionalProperties": false
     },
     "textDocument": {
       "type": "object",
@@ -155,7 +170,8 @@
         { "$ref": "#/$defs/stringParameter" },
         { "$ref": "#/$defs/booleanParameter" },
         { "$ref": "#/$defs/integerParameter" },
-        { "$ref": "#/$defs/numberParameter" }
+        { "$ref": "#/$defs/numberParameter" },
+        { "$ref": "#/$defs/objectParameter" }
       ]
     },
     "stringParameter": {
@@ -174,16 +190,15 @@
       "type": "object",
       "properties": {
         "type": { "const": "boolean" }, "description": { "type": "string", "maxLength": 2048 },
-        "default": { "type": "boolean" }, "defaultExpression": { "type": "string" }
+        "default": { "type": "boolean" }
       },
-      "required": ["type"], "additionalProperties": false,
-      "not": { "required": ["default", "defaultExpression"] }
+      "required": ["type"], "additionalProperties": false
     },
     "integerParameter": {
       "type": "object",
       "properties": {
         "type": { "const": "integer" }, "description": { "type": "string", "maxLength": 2048 },
-        "default": { "type": "integer" }, "defaultExpression": { "type": "string" },
+        "default": { "type": "integer" },
         "minimum": { "type": "integer" }, "maximum": { "type": "integer" },
         "allowedValues": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "integer" } }
       },
@@ -194,12 +209,20 @@
       "type": "object",
       "properties": {
         "type": { "const": "number" }, "description": { "type": "string", "maxLength": 2048 },
-        "default": { "type": "number" }, "defaultExpression": { "type": "string" },
+        "default": { "type": "number" },
         "minimum": { "type": "number" }, "maximum": { "type": "number" },
         "allowedValues": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "number" } }
       },
       "required": ["type"], "additionalProperties": false,
       "not": { "required": ["default", "defaultExpression"] }
+    },
+    "objectParameter": {
+      "type": "object",
+      "properties": {
+        "type": { "const": "object" }, "description": { "type": "string", "maxLength": 2048 },
+        "default": { "type": "object" }
+      },
+      "required": ["type"], "additionalProperties": false
     }
   }
 }

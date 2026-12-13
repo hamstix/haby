@@ -72,6 +72,7 @@ internal static class NormalizedManifestDiff
         Map(a.Bindings, b.Bindings, Child(p, "bindings"), (x, y, path) => Binding(x, y, path, add), add);
         Map(a.Documents, b.Documents, Child(p, "documents"), (x, y, path) => Document(x, y, path, add), add);
         Map(a.Workloads, b.Workloads, Child(p, "workloads"), (x, y, path) => Workload(x, y, path, add), add);
+        Map(a.ParameterDefaults, b.ParameterDefaults, Child(p, "parameterDefaults"), (x, y, path) => Configuration(x, y, path, add), add);
     }
     private static void Binding(NormalizedBinding a, NormalizedBinding b, string p, Action<string> add)
     {
@@ -101,6 +102,8 @@ internal static class NormalizedManifestDiff
         {
             Check(structuredA.Format, structuredB.Format, Child(p, "format"), add);
             Configuration(structuredA.Template, structuredB.Template, Child(p, "template"), add);
+            if (!structuredA.ParameterProjections.SequenceEqual(structuredB.ParameterProjections))
+                add(Child(p, "parameterProjections"));
         }
         else if (a is NormalizedTextDocument textA && b is NormalizedTextDocument textB)
             Check(textA.Template, textB.Template, Child(p, "template"), add);
@@ -121,6 +124,8 @@ internal static class NormalizedManifestDiff
             Check(expressionA.Source, expressionB.Source, Child(p, "defaultExpression"), add);
         else if (a.Default is NormalizedLiteralDefault literalA && b.Default is NormalizedLiteralDefault literalB &&
                  !ScalarEqual(literalA.Value, literalB.Value)) add(Child(p, "default"));
+        else if (a.Default is NormalizedObjectDefault objectA && b.Default is NormalizedObjectDefault objectB)
+            Configuration(objectA.Value, objectB.Value, Child(p, "default"), add);
         if (a is NormalizedStringParameter stringA && b is NormalizedStringParameter stringB)
         {
             Check(stringA.MinLength, stringB.MinLength, Child(p, "minLength"), add);

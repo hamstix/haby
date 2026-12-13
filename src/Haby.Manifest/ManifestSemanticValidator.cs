@@ -5,13 +5,14 @@ using Haby.Domain;
 namespace Haby.Manifest;
 
 /// <summary>Checks local v1alpha1 relationships after schema validation and DTO deserialization.</summary>
-internal static class ManifestSemanticValidator
+internal static partial class ManifestSemanticValidator
 {
     public static IEnumerable<ManifestDiagnostic> Validate(ApplicationManifest manifest, ManifestContractCatalog catalog)
     {
         var resources = manifest.Spec.Resources;
         var usedResources = new HashSet<string>(StringComparer.Ordinal);
         var diagnostics = new List<ManifestDiagnostic>();
+        ValidateParameterDefinitions(manifest.Spec.Parameters, diagnostics);
 
         foreach (var (exportId, export) in manifest.Spec.Exports)
         {
@@ -26,6 +27,7 @@ internal static class ManifestSemanticValidator
         {
             var componentPath = "/spec/components/" + Escape(componentId);
             var validProjections = new List<Projection>();
+            ValidateComponentParameters(manifest.Spec.Parameters, component, componentPath, validProjections, diagnostics);
             foreach (var (bindingId, binding) in component.Bindings)
             {
                 var bindingPath = componentPath + "/bindings/" + Escape(bindingId);
@@ -103,7 +105,7 @@ internal static class ManifestSemanticValidator
                         string code = "manifest.document.projection-collision";
                         if (first.CanonicalPath == second.CanonicalPath)
                         {
-                            if (first.RendererRef == second.RendererRef)
+                            if (first.RendererRef is not null && first.RendererRef == second.RendererRef)
                             {
                                 code = "manifest.document.projection-duplicate";
                             }
@@ -153,7 +155,7 @@ internal static class ManifestSemanticValidator
         return diagnostics;
     }
 
-    private sealed record Projection(string DocumentRef, string CanonicalPath, string RendererRef,
+    private sealed record Projection(string DocumentRef, string CanonicalPath, string? RendererRef,
         string ManifestPath, string[] Segments);
 
     private static string[]? Decode(string pointer)

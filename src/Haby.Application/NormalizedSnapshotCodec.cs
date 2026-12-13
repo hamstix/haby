@@ -12,6 +12,9 @@ namespace Haby.Application;
 internal static class NormalizedSnapshotCodec
 {
     internal const int FormatVersion = 3;
+    // Typed member/item wrappers can double the public manifest parser's 64 levels.
+    private const int SnapshotDepth = 144;
+    private static readonly NormalizedSnapshotJsonContext Context = new(new JsonSerializerOptions { MaxDepth = SnapshotDepth });
 
     internal static string Encode(NormalizedApplicationManifest manifest) => JsonSerializer.Serialize(new JsonObject
     {
@@ -42,7 +45,7 @@ internal static class NormalizedSnapshotCodec
             }),
             ["components"] = Entries(manifest.Spec.Components, EncodeComponent)
         }
-    }, NormalizedSnapshotJsonContext.Default.JsonObject);
+    }, Context.JsonObject);
 
     internal static NormalizedApplicationManifest Decode(string snapshot, string expectedApi, int expectedModel,
         string expectedApplicationId, int formatVersion)
@@ -51,9 +54,9 @@ internal static class NormalizedSnapshotCodec
         {
             if (formatVersion != FormatVersion)
                 throw new InvalidDataException("Unsupported normalized snapshot format.");
-            using (var document = JsonDocument.Parse(snapshot))
+            using (var document = JsonDocument.Parse(snapshot, new JsonDocumentOptions { MaxDepth = SnapshotDepth }))
                 RejectDuplicateProperties(document.RootElement);
-            var root = Object(JsonSerializer.Deserialize(snapshot, NormalizedSnapshotJsonContext.Default.JsonObject));
+            var root = Object(JsonSerializer.Deserialize(snapshot, Context.JsonObject));
             if (Int(root, "format") != FormatVersion || Int(root, "model") != expectedModel ||
                 expectedModel != NormalizedApplicationManifest.CurrentModelVersion ||
                 Text(root, "api") != expectedApi)
@@ -88,7 +91,7 @@ internal static class NormalizedSnapshotCodec
         }
     }
 
-    private static JsonObject EncodeComponent(NormalizedComponent component) => new()
+    private static JsonObject EncodeComponent(NormalizedComponent component) => WithParameterDefaults(component, new JsonObject
     {
         ["display"] = component.DisplayName,
         ["labels"] = Strings(component.Labels),
@@ -117,13 +120,7 @@ internal static class NormalizedSnapshotCodec
         }),
         ["documents"] = Entries(component.Documents, document => document switch
         {
-            NormalizedStructuredDocument structured => new JsonObject
-            {
-                ["kind"] = "structured",
-                ["file"] = structured.FileName,
-                ["format"] = structured.Format.ToString(),
-                ["template"] = EncodeValue(structured.Template)
-            },
+            NormalizedStructuredDocument structured => EncodeStructuredDocument(structured),
             NormalizedTextDocument text => new JsonObject
             {
                 ["kind"] = "text",
@@ -139,7 +136,32 @@ internal static class NormalizedSnapshotCodec
             ["placementRef"] = workload.PlacementRef?.Value,
             ["properties"] = EncodeValue(workload.Properties)
         })
-    };
+    });
+
+    private static JsonObject WithParameterDefaults(NormalizedComponent component, JsonObject result)
+    {
+        if (component.ParameterDefaults.Count != 0)
+            result["parameterDefaults"] = Entries(component.ParameterDefaults, EncodeValue);
+        return result;
+    }
+
+    private static JsonObject EncodeStructuredDocument(NormalizedStructuredDocument document)
+    {
+        var result = new JsonObject
+        {
+            ["kind"] = "structured",
+            ["file"] = document.FileName,
+            ["format"] = document.Format.ToString(),
+            ["template"] = EncodeValue(document.Template)
+        };
+        if (document.ParameterProjections.Count != 0)
+            result["parameterProjections"] = new JsonArray(document.ParameterProjections.Select(projection => (JsonNode?)new JsonObject
+            {
+                ["parameter"] = projection.ParameterRef.Value,
+                ["path"] = projection.Path.Value
+            }).ToArray());
+        return result;
+    }
 
     private static NormalizedComponent DecodeComponent(JsonNode? node)
     {
@@ -171,8 +193,7 @@ internal static class NormalizedSnapshotCodec
                 var document = Object(value);
                 return Text(document, "kind") switch
                 {
-                    "structured" => (NormalizedConfigurationDocument)new NormalizedStructuredDocument(Text(document, "file"),
-                        EnumValue<StructuredDocumentFormat>(document, "format"), DecodeValue(document["template"])),
+                    "structured" => (NormalizedConfigurationDocument)DecodeStructuredDocument(document),
                     "text" => new NormalizedTextDocument(Text(document, "file"), Text(document, "template")),
                     _ => throw new InvalidDataException("Unknown stored document kind.")
                 };
@@ -184,7 +205,24 @@ internal static class NormalizedSnapshotCodec
                 return new NormalizedWorkload(WorkloadTypeId.Create(Text(workload, "type")),
                     ProviderAlias.Create(Text(workload, "provider")), LocalId(OptionalText(workload, "placementRef")),
                     ReadObject(workload, "properties"));
-            }));
+            }), item.ContainsKey("parameterDefaults") ? ReadEntries(item, "parameterDefaults", DecodeParameterLiteral) : null);
+    }
+
+    private static NormalizedStructuredDocument DecodeStructuredDocument(JsonObject document)
+    {
+        var format = EnumValue<StructuredDocumentFormat>(document, "format");
+        var template = DecodeValue(document["template"]);
+        if (!document.ContainsKey("parameterProjections"))
+            return new NormalizedStructuredDocument(Text(document, "file"), format, template);
+        if (format != StructuredDocumentFormat.Json || template is not ConfigurationObject)
+            throw new InvalidDataException("Stored parameter projections require a JSON object document.");
+        var projections = Array(document, "parameterProjections").Select(value =>
+        {
+            var projection = Object(value);
+            return new NormalizedParameterProjection(ManifestLocalId.Create(Text(projection, "parameter")),
+                ProjectionPath.FromValidated(Text(projection, "path")));
+        }).ToImmutableArray();
+        return new NormalizedStructuredDocument(Text(document, "file"), format, template, projections);
     }
 
     private static JsonObject EncodeParameter(NormalizedParameterDefinition parameter)
@@ -196,6 +234,8 @@ internal static class NormalizedSnapshotCodec
                 result["kind"] = "string"; result["minLength"] = value.MinLength; result["maxLength"] = value.MaxLength;
                 result["allowed"] = value.AllowedValues is null ? null : new JsonArray(value.AllowedValues.Select(item => JsonValue.Create(item)).ToArray());
                 break;
+            case NormalizedObjectParameter:
+                result["kind"] = "object"; break;
             case NormalizedBooleanParameter:
                 result["kind"] = "boolean"; break;
             case NormalizedIntegerParameter value:
@@ -229,6 +269,8 @@ internal static class NormalizedSnapshotCodec
                 OptionalInt(item, "maxLength"), item["allowed"] is null ? null :
                     Array(item, "allowed").Select(value => ValueText(value)).ToImmutableArray()),
             "boolean" => new NormalizedBooleanParameter(description, defaultValue),
+            "object" when defaultValue is null or NormalizedObjectDefault =>
+                new NormalizedObjectParameter(description, (NormalizedObjectDefault?)defaultValue),
             "integer" => new NormalizedIntegerParameter(description, defaultValue, OptionalNumber(item, "minimum"),
                 OptionalNumber(item, "maximum"), ReadAllowedNumbers(item)),
             "number" => new NormalizedNumberParameter(description, defaultValue, OptionalNumber(item, "minimum"),
@@ -241,6 +283,7 @@ internal static class NormalizedSnapshotCodec
     {
         null => null,
         NormalizedExpressionDefault expression => new JsonObject { ["kind"] = "expression", ["source"] = expression.Source },
+        NormalizedObjectDefault literal => new JsonObject { ["kind"] = "object", ["value"] = EncodeValue(literal.Value) },
         NormalizedLiteralDefault literal => literal.Value switch
         {
             NormalizedStringScalar scalar => new JsonObject { ["kind"] = "string", ["value"] = scalar.Value },
@@ -259,6 +302,8 @@ internal static class NormalizedSnapshotCodec
         return Text(item, "kind") switch
         {
             "expression" => new NormalizedExpressionDefault(Text(item, "source")),
+            "object" => DecodeValue(item["value"], allowSecret: false) is ConfigurationObject value
+                ? new NormalizedObjectDefault(value) : throw new InvalidDataException("Stored object parameter default has the wrong kind."),
             "string" => new NormalizedLiteralDefault(new NormalizedStringScalar(Text(item, "value"))),
             "boolean" => new NormalizedLiteralDefault(new NormalizedBooleanScalar(Bool(item, "value"))),
             "integer" => new NormalizedLiteralDefault(new NormalizedIntegerScalar(ExactManifestNumber.Parse(Text(item, "value")))),
@@ -284,7 +329,14 @@ internal static class NormalizedSnapshotCodec
         _ => throw new InvalidOperationException("Unknown configuration value kind.")
     };
 
-    private static ConfigurationValue DecodeValue(JsonNode? node)
+    private static ConfigurationValue DecodeParameterLiteral(JsonNode? node) =>
+        DecodeValue(node, allowSecret: false) switch
+        {
+            ConfigurationNull or ConfigurationArray => throw new InvalidDataException("Stored Component parameter default has the wrong kind."),
+            var literal => literal
+        };
+
+    private static ConfigurationValue DecodeValue(JsonNode? node, bool allowSecret = true)
     {
         var item = Object(node);
         return Text(item, "kind") switch
@@ -293,10 +345,10 @@ internal static class NormalizedSnapshotCodec
             "boolean" => new ConfigurationBoolean(Bool(item, "value")),
             "string" => new ConfigurationString(Text(item, "value")),
             "number" => ConfigurationNumber.Parse(Text(item, "value")),
-            "array" => new ConfigurationArray(Array(item, "items").Select(DecodeValue)),
+            "array" => new ConfigurationArray(Array(item, "items").Select(value => DecodeValue(value, allowSecret))),
             "object" => new ConfigurationObject(Object(item["members"]).Select(member =>
-                new KeyValuePair<string, ConfigurationValue>(member.Key, DecodeValue(member.Value)))),
-            "secret" => new ConfigurationSecretReference(new SecretRef(SecretId.Parse(Text(item, "id")),
+                new KeyValuePair<string, ConfigurationValue>(member.Key, DecodeValue(member.Value, allowSecret)))),
+            "secret" when allowSecret => new ConfigurationSecretReference(new SecretRef(SecretId.Parse(Text(item, "id")),
                 SecretVersionId.Parse(Text(item, "version")))),
             _ => throw new InvalidDataException("Unknown stored configuration value kind.")
         };

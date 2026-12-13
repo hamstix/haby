@@ -32,7 +32,8 @@ public sealed class NormalizedApplicationManifestMapperTests
         Assert.Equal(30, prefix.MaxLength);
         Assert.Equal(["a", "b"], prefix.AllowedValues);
         Assert.Equal("a", Assert.IsType<NormalizedStringScalar>(Assert.IsType<NormalizedLiteralDefault>(prefix.Default).Value).Value);
-        Assert.Equal("{{ environment.key }}", Assert.IsType<NormalizedExpressionDefault>(mapped.Spec.Parameters[Id("enabled")].Default).Source);
+        Assert.True(Assert.IsType<NormalizedBooleanScalar>(
+            Assert.IsType<NormalizedLiteralDefault>(mapped.Spec.Parameters[Id("enabled")].Default).Value).Value);
         var count = Assert.IsType<NormalizedIntegerParameter>(mapped.Spec.Parameters[Id("count")]);
         Assert.Equal(ExactManifestNumber.Parse("-999999999999999999999999999999999999999"), count.Minimum);
         Assert.Equal(ExactManifestNumber.Parse("1"), Assert.IsType<NormalizedIntegerScalar>(Assert.IsType<NormalizedLiteralDefault>(count.Default).Value).Value);

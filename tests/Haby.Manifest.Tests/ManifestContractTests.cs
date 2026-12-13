@@ -174,7 +174,11 @@ public sealed class ManifestContractTests
             ("number forbidden string constraint", root => Parameter(root, "ratio")["minLength"] = 1),
             ("boolean forbidden numeric constraint", root => Parameter(root, "enabled")["minimum"] = 0),
             ("parameter null default", root => Parameter(root, "prefix")["default"] = null),
-            ("parameter null expression", root => Parameter(root, "enabled")["defaultExpression"] = null),
+            ("parameter null expression", root =>
+            {
+                Parameter(root, "prefix").Remove("default");
+                Parameter(root, "prefix")["defaultExpression"] = null;
+            }),
             ("parameter null allowed values", root => Parameter(root, "ratio")["allowedValues"] = null),
             ("parameter conflicting defaults", root => Parameter(root, "prefix")["defaultExpression"] = "literal"),
             ("parameter empty allowed values", root => Parameter(root, "prefix")["allowedValues"] = new JsonArray()),
