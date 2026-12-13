@@ -1,5 +1,7 @@
 # ADR-063: Resource acquisition capabilities, typed rendering and Provider status
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Supply Reference selections directly to Plan creation alongside typed groups. Shared credential restrictions remain.
+
 - Status: Accepted
 - Date: 2026-11-19
 - Implementation: This decision alone enables no runtime capability; shared foundation in [#267](https://github.com/hamstix/haby/issues/267), Reference in [#275](https://github.com/hamstix/haby/issues/275), bounded Provider status in [#274](https://github.com/hamstix/haby/issues/274)

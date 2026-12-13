@@ -1,5 +1,7 @@
 # ADR-066: Workload adoption and explicit Resource management authority
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Sections 14–24 replace the explicit per-object input, fixed object actions and previous-source lifecycle. Adopt directly into the target with documents-driven delivery. Preserve explicit independent Resource authority.
+
 - Status: Accepted
 - Date: 2026-11-28
 - Extends: [ADR-049](0049-kubernetes-object-ownership-and-uncertain-writes.md), [ADR-050](0050-kubernetes-runtime-identity-and-configuration-publication.md), [ADR-053](0053-forward-correction-without-rollback.md), [ADR-062](0062-existing-resource-import-and-attachment.md) and [ADR-065](0065-explicit-resource-stage-before-workload-advance.md)

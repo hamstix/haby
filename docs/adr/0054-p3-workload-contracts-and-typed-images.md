@@ -1,5 +1,7 @@
 # ADR-054: P3 Workload contracts, typed images and first planning slice
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). The effective Workload determines the object inventory and delivery requirements for first adoption as well as creation.
+
 - Status: Accepted
 - Date: 2026-11-11
 - Scope: Implementation entry packet for P3; contracts and pure resolution first

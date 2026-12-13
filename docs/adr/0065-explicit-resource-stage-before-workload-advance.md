@@ -1,5 +1,7 @@
 # ADR-065: Explicit Resource acquisition stage before Workload advance
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Remove import preparation as a separate operator step. Preserve ResourcesReady and explicit Workload advance during execution.
+
 - Status: Accepted
 - Date: 2026-11-28
 - Extends: [ADR-052](0052-corrective-generations-for-incomplete-workload-rollout.md), [ADR-062](0062-existing-resource-import-and-attachment.md), [ADR-063](0063-resource-capabilities-rendering-and-provider-status.md) and [ADR-064](0064-composable-resource-acquisition-transitions.md)

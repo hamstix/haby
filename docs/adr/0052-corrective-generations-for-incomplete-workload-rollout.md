@@ -1,5 +1,7 @@
 # ADR-052: Explicit corrective generations for incomplete Workload rollout
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Keep this bounded Workload correction after external changes. Section 13 governs unfinished generations without such changes.
+
 - Status: Accepted
 - Date: 2026-11-11
 - Scope: Sixth P3 Workload decision packet; design acceptance, not implementation

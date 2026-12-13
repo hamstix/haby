@@ -1,5 +1,7 @@
 # ADR-049: Kubernetes object ownership, conditional updates and uncertain writes
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Explicit adopt-or-create permits conditional takeover of compatible objects. Foreign ServiceAccounts remain excluded.
+
 - Status: Accepted
 - Date: 2026-11-10
 - Scope: Third P3 Workload decision packet; design acceptance, not implementation

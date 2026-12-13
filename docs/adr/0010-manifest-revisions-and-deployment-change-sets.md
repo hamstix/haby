@@ -1,5 +1,7 @@
 # ADR-010: Manifest revisions and deployment change sets
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Direct single-Application Plans replace ChangeSets.
+
 - Status: Accepted
 - Date: 2026-09-22
 
