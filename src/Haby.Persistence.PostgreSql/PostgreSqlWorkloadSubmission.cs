@@ -80,7 +80,9 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         }
         catch (OperationCanceledException) when (budget.IsCancellationRequested)
         { return new("cancelled", Reason: "cancelled", RequiresInspection: true); }
-        catch (Exception error) when (error is Npgsql.NpgsqlException or DbUpdateException)
+        catch (Exception error) when (error is Npgsql.NpgsqlException or DbUpdateException ||
+            error.GetType() == typeof(InvalidOperationException) &&
+            error.InnerException is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.SerializationFailure })
         { return new("unavailable", Reason: "storage-unavailable", RequiresInspection: true); }
     }
 

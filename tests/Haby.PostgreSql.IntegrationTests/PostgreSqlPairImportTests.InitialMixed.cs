@@ -530,8 +530,20 @@ public sealed partial class PostgreSqlPairImportTests
                             ExpectedGeneration = committed.Generation
                         });
                         Assert.Equal(PlanningStatus.Created, reuse.Status);
+                        var predecessor = committed;
+                        var predecessorExecution = executionId;
                         committed = await Confirm(reuse.ChangeSet.ChangeSetId);
-                        Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = committed.DeploymentId, Generation = committed.Generation })).Status);
+                        Assert.Equal(predecessor.DeploymentId, committed.DeploymentId);
+                        Assert.Equal(predecessor.Generation + 1, committed.Generation);
+                        var executedSuccessor = await client.ExecuteGenerationAsync(new()
+                        { DeploymentId = committed.DeploymentId, Generation = committed.Generation });
+                        Assert.Equal(GenerationExecutionStatus.Succeeded, executedSuccessor.Status);
+                        Assert.True(Guid.TryParse(executedSuccessor.ExecutionId, out var successorExecution) && successorExecution != Guid.Empty);
+                        Assert.NotEqual(predecessorExecution, executedSuccessor.ExecutionId);
+                        Assert.NotNull(executedSuccessor.Progress);
+                        Assert.Equal(committed.DeploymentId, executedSuccessor.Progress.DeploymentId);
+                        Assert.Equal(committed.Generation, executedSuccessor.Progress.Generation);
+                        executionId = executedSuccessor.ExecutionId;
                         Assert.Equal(Haby.Operator.Contracts.ConfigurationApplicationStatus.Succeeded, (await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.InitialMixedMaterialization,
                             async () => await client.MaterializeApplicationConfigurationAsync(new() { Environment = "pilot", ApplicationId = "transition-consumer" }))).Status);
                         await using var reused = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);

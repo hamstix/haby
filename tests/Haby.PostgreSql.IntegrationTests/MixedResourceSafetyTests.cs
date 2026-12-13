@@ -36,8 +36,22 @@ public sealed partial class ApplicationGenerationTests
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var plan = await UpdatePlan(client, await ImportUpdate(client, MixedEnvelope(scenario, 2, name)), 1, created: 1);
         Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
-        for (var repeat = 0; repeat < 2; repeat++) Assert.Equal(GenerationExecutionStatus.Failed,
-            (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
+        var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 };
+        var failed = await client.ExecuteGenerationAsync(request);
+        Assert.Equal(GenerationExecutionStatus.Failed, failed.Status);
+        Assert.False(string.IsNullOrEmpty(failed.ExecutionId));
+        Assert.NotNull(failed.Progress);
+        Assert.Equal(request.DeploymentId, failed.Progress.DeploymentId);
+        Assert.Equal(request.Generation, failed.Progress.Generation);
+        Assert.Equal(1, failed.Progress.AppliedGeneration);
+        var operation = Assert.Single(failed.Progress.Nodes).Operation;
+        Assert.Equal(OperationState.Failed, operation.State);
+        Assert.Equal(OperationReason.Conflict, operation.Reason);
+
+        var duplicate = await client.ExecuteGenerationAsync(request);
+        Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, duplicate.Status);
+        Assert.Equal(failed.ExecutionId, duplicate.ExecutionId);
+        Assert.Equal(failed.Progress, duplicate.Progress);
         Assert.Equal(oid, await DatabaseOid(name)); Assert.Equal(identity, await ExternalIdentity(scenario));
         await using var verify = Context(scenario.Connection);
         var attempt = Assert.Single(await verify.DurableOperationAttempts.AsNoTracking().Where(x => x.Generation == 2).ToArrayAsync());
@@ -105,10 +119,25 @@ public sealed partial class ApplicationGenerationTests
             var progress = await client.GetGenerationAsync(request);
             Assert.Equal(1, progress.Progress.AppliedGeneration); Assert.Equal(2, progress.Progress.ReusedResources);
             Assert.Equal(OperationState.Dispatching, Assert.Single(progress.Progress.Nodes).Operation.State);
-            Assert.False(second.ResponseAsync.IsCompleted); Assert.False(direct.ResponseAsync.IsCompleted);
+            var duplicate = await second.ResponseAsync.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, duplicate.Status);
+            Assert.False(string.IsNullOrEmpty(duplicate.ExecutionId));
+            Assert.NotNull(duplicate.Progress);
+            Assert.Equal(request.DeploymentId, duplicate.Progress.DeploymentId);
+            Assert.Equal(request.Generation, duplicate.Progress.Generation);
+            Assert.Equal(1, duplicate.Progress.AppliedGeneration);
+            Assert.Equal(2, duplicate.Progress.ReusedResources);
+            Assert.Equal(OperationState.Dispatching, Assert.Single(duplicate.Progress.Nodes).Operation.State);
+            if (direct.ResponseAsync.IsCompleted)
+            {
+                var early = await direct.ResponseAsync;
+                Assert.Fail($"Direct operation completed before release with {early.Status}.");
+            }
+
             release.TrySetResult();
-            Assert.Equal(GenerationExecutionStatus.Succeeded, (await first.ResponseAsync.WaitAsync(TimeSpan.FromSeconds(20))).Status);
-            Assert.Equal(GenerationExecutionStatus.Succeeded, (await second.ResponseAsync.WaitAsync(TimeSpan.FromSeconds(20))).Status);
+            var terminal = await first.ResponseAsync.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal(GenerationExecutionStatus.Succeeded, terminal.Status);
+            Assert.Equal(terminal.ExecutionId, duplicate.ExecutionId);
             Assert.Equal(OperationStatus.Succeeded, (await direct.ResponseAsync.WaitAsync(TimeSpan.FromSeconds(20))).Status);
         }
         finally { release.TrySetResult(); }
@@ -155,6 +184,7 @@ public sealed partial class ApplicationGenerationTests
     {
         var scenario = await Prepare(full: true, render: true); await AccessReady(scenario); await AccessExecute(scenario);
         var name = "mixed_final_" + Guid.NewGuid().ToString("N");
+        string? executionId = null;
         var hooks = new MixedHooks
         {
             BeforeSuccess = async _ =>
@@ -177,6 +207,8 @@ public sealed partial class ApplicationGenerationTests
             {
                 var executed = await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 });
                 Assert.Equal(GenerationExecutionStatus.InputUnavailable, executed.Status);
+                executionId = executed.ExecutionId;
+                Assert.False(string.IsNullOrEmpty(executionId));
                 Assert.Equal(1, executed.Progress.Completed); Assert.Equal(1, executed.Progress.AppliedGeneration);
             }
             await host.StopAsync();
@@ -187,8 +219,27 @@ public sealed partial class ApplicationGenerationTests
         await using var restart = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(restart);
         using var nextChannel = GrpcChannel.ForAddress(restart.Urls.Single()); var next = OperatorTestCredentials.Client(nextChannel);
-        for (var repeat = 0; repeat < 2; repeat++) Assert.Equal(uncertain ? GenerationExecutionStatus.NeedsAttention : GenerationExecutionStatus.Succeeded,
-            (await next.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
+        for (var repeat = 0; repeat < 2; repeat++)
+        {
+            var resumed = await next.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 });
+            if (uncertain)
+            {
+                Assert.Equal(GenerationExecutionStatus.NeedsAttention, resumed.Status);
+            }
+            else
+            {
+                Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, resumed.Status);
+                Assert.Equal(executionId, resumed.ExecutionId);
+                Assert.NotNull(resumed.Progress);
+                Assert.Equal(scenario.Commit.DeploymentId.ToString(), resumed.Progress.DeploymentId);
+                Assert.Equal(2, resumed.Progress.Generation);
+                Assert.Equal(2, resumed.Progress.DesiredGeneration);
+                Assert.Equal(2, resumed.Progress.AppliedGeneration);
+                Assert.Equal(1, resumed.Progress.Completed);
+                Assert.Equal(1, resumed.Progress.Total);
+                Assert.NotNull(resumed.Progress.ResourcesReady);
+            }
+        }
         Assert.Equal(oid, await DatabaseOid(name));
         var change = await next.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = await ImportUpdate(next, MixedEnvelope(scenario, 3, name)), Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 });
         var planned = await next.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
