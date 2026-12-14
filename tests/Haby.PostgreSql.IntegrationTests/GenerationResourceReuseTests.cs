@@ -94,6 +94,22 @@ public abstract partial class ApplicationLoginScenario
         finally { File.Delete(config); }
     }
 
+    private protected static void AssertAppliedExecution(GenerationRequest request, GenerationExecutionReply reply,
+        JsonElement? native = null, bool restored = false)
+    {
+        Assert.Equal(native is not null || restored ? GenerationExecutionStatus.AlreadyAdmitted : GenerationExecutionStatus.Succeeded, reply.Status);
+        Assert.True(reply.HasExecutionId);
+        if (native is { } executed)
+            Assert.Equal(executed.GetProperty("data"u8).GetProperty("executionId"u8).GetString(), reply.ExecutionId);
+        Assert.Equal(request.DeploymentId, reply.Progress.DeploymentId);
+        Assert.Equal(request.Generation, reply.Progress.Generation);
+        Assert.True(reply.Progress.HasAppliedGeneration);
+        Assert.Equal(reply.Progress.Total, reply.Progress.Completed);
+        Assert.NotNull(reply.Progress.ResourcesReady);
+        if (restored) Assert.True(reply.Progress.AppliedGeneration >= request.Generation);
+        else Assert.Equal(request.Generation, reply.Progress.AppliedGeneration);
+    }
+
 }
 
 public sealed partial class ApplicationGenerationTests
@@ -200,13 +216,16 @@ public sealed partial class ApplicationGenerationTests
                     Assert.Equal(2, n.GetProperty("data"u8).GetProperty("progress"u8).GetProperty("reusedResources"u8).GetInt32());
                 }
                 var executed = await client.ExecuteGenerationAsync(request);
-                Assert.Equal(GenerationExecutionStatus.Succeeded, executed.Status); Assert.Equal(0, executed.Progress.Total);
+                AssertAppliedExecution(request, executed, nativeExecute); Assert.Equal(0, executed.Progress.Total);
                 Assert.Equal(generation, executed.Progress.AppliedGeneration); Assert.Equal(2, executed.Progress.ReusedResources);
                 Assert.NotNull(executed.Progress.ResourcesReady);
                 Assert.Equal(1, executed.Progress.ResourcesReady.FormatVersion);
                 Assert.Equal(2, executed.Progress.ResourcesReady.ActiveResources);
                 Assert.Equal(5, executed.Progress.ResourcesReady.OriginalResults);
-                Assert.Equal(executed, await client.ExecuteGenerationAsync(request));
+                var replay = await client.ExecuteGenerationAsync(request);
+                AssertAppliedExecution(request, replay, restored: true);
+                Assert.Equal(executed.ExecutionId, replay.ExecutionId);
+                Assert.Equal(executed.Progress, replay.Progress);
                 var selection = DocumentRequest(scenario); selection.Generation = generation;
                 var batch = await client.MaterializeApplicationConfigurationAsync(new() { Environment = "pilot", ApplicationId = selection.ApplicationId, Generation = generation });
                 Assert.Equal(Haby.Operator.Contracts.ConfigurationApplicationStatus.Succeeded, batch.Status);
@@ -272,8 +291,11 @@ public sealed partial class ApplicationGenerationTests
             foreach (var item in grants) _ = await ReceivedConnection(channel, item.Document, item.Grant, item.Timeout);
             Assert.Equal(secondReceipt, await client.CommitPlanAsync(secondCommit!));
             Assert.Equal(noopReceipt, await client.CommitPlanAsync(noopCommit!));
-            for (var generation = 2; generation <= 3; generation++) Assert.Equal(GenerationExecutionStatus.Succeeded,
-                (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation })).Status);
+            for (var generation = 2; generation <= 3; generation++)
+            {
+                var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation };
+                AssertAppliedExecution(request, await client.ExecuteGenerationAsync(request), restored: true);
+            }
             Assert.Equal(history, await ReuseHistory(restored));
             Assert.Equal(checkpointHistory, await ReadCheckpointHistory(restored));
             await host.StopAsync();

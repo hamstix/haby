@@ -147,8 +147,9 @@ public sealed partial class ApplicationGenerationTests(HostPostgreSqlFixture ser
                 using var acceptedNaming = JsonDocument.Parse(JsonDocument.Parse(pending.DesiredGeneration.ProviderInputs.Single(x => x.ResourceId == "db").NamingJson).RootElement.GetProperty("snapshot"u8).GetString()!);
                 Assert.Equal(1, acceptedNaming.RootElement.GetProperty("reference"u8).GetProperty("revision"u8).GetInt64());
                 Assert.Equal(scenario.Plan.Inputs.Providers.Resource(ManifestLocalId.Create("db")).ResourceNaming().Policy.Prefix, acceptedNaming.RootElement.GetProperty("policy"u8).GetProperty("prefix"u8).GetString());
-                _ = await NativeReuseCommand(host.Urls.Single(), "deployment", "generation", "execute", scenario.Commit.DeploymentId.ToString(), "1");
-                Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 1 })).Status);
+                var native = await NativeReuseCommand(host.Urls.Single(), "deployment", "generation", "execute", scenario.Commit.DeploymentId.ToString(), "1");
+                var exact = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 1 };
+                AssertAppliedExecution(exact, await client.ExecuteGenerationAsync(exact), native);
                 _ = await NativeReuseCommand(host.Urls.Single(), "configuration", "materialize", DocumentRequest(scenario).ApplicationId, "--all", "--generation", "1");
                 var document = await client.MaterializeConfigurationAsync(DocumentRequest(scenario, exact: true));
                 ConfigurationAccessReply grant;

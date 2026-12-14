@@ -8,7 +8,10 @@ using Haby.Operator.Contracts;
 using Haby.Operator.Host;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 using Xunit;
 
 namespace Haby.PostgreSql.IntegrationTests;
@@ -16,6 +19,59 @@ namespace Haby.PostgreSql.IntegrationTests;
 public sealed partial class OperatorHostIntegrationTests
 {
     private const string RecoveryNote = "Provenance independently verified by the test operator";
+
+    [Fact]
+    public async Task Provision_recovery_migration_preserves_existing_postgresql_receipt_and_immutability()
+    {
+        await using var scenario = await ExecutionScenarioAsync();
+        var operation = await UncertainRecoveryOperation(scenario, created: true);
+        AssignExistingOperationRequest assignment;
+        RecoveryReceipt original;
+        await using (var host = await StartAsync(scenario.Connection, scenario.CertificatePath))
+        {
+            using var channel = Channel(host, scenario.Certificate);
+            var client = OperatorTestCredentials.Client(channel);
+            assignment = RecoveryAssignment(await client.InspectOperationRecoveryAsync(operation));
+            var recorded = await client.AssignExistingOperationAsync(assignment);
+            Assert.Equal(RecoveryStatus.Assigned, recorded.Status);
+            original = recorded.Receipt;
+        }
+
+        // Seed the exact legacy row shape from a real accepted attempt and its Applied checkpoint.
+        // The temporary trigger change is confined to this disposable arrangement transaction.
+        await ExecutionSql(scenario.Connection, """
+            BEGIN;
+            ALTER TABLE provision_recovery_decisions DISABLE TRIGGER provision_recovery_decisions_before_mutation;
+            UPDATE provision_recovery_decisions SET reason = 'OperatorAcceptedExistingDatabase', observation_id = NULL, target = NULL;
+            ALTER TABLE provision_recovery_decisions ENABLE TRIGGER provision_recovery_decisions_before_mutation;
+            COMMIT;
+            """);
+        await using (var historical = ReferenceReadContext(scenario.Connection))
+            await historical.GetService<IMigrator>().MigrateAsync("20261214122000_RequireDirectWorkloadAcquisition");
+        var legacy = Assert.IsType<string>(await ExecutionScalar(scenario.Connection,
+            "SELECT to_jsonb(d)::text FROM postgresql_database_recovery_decisions d"));
+        await using (var upgraded = ReferenceReadContext(scenario.Connection))
+            await upgraded.GetService<IMigrator>().MigrateAsync();
+        Assert.Equal(legacy, await ExecutionScalar(scenario.Connection, """
+            SELECT (to_jsonb(d) - 'observation_id' - 'target' - 'output_fingerprint')::text FROM provision_recovery_decisions d
+            """));
+        Assert.Null(await ExecutionScalar(scenario.Connection, "SELECT to_regclass('postgresql_database_recovery_decisions')::text"));
+        var rejected = await Assert.ThrowsAsync<PostgresException>(() => ExecutionSql(scenario.Connection,
+            "UPDATE provision_recovery_decisions SET note = 'mutated'"));
+        Assert.Equal(PostgresErrorCodes.RaiseException, rejected.SqlState);
+
+        await AlterRecoveryLogin(scenario, "NOLOGIN");
+        await using (var restarted = await StartRecoveryWithoutManifest(scenario))
+        {
+            using var channel = Channel(restarted, scenario.Certificate);
+            var client = OperatorTestCredentials.Client(channel);
+            Assert.Equal(original, (await client.InspectOperationRecoveryAsync(operation)).Receipt);
+            var replay = await client.AssignExistingOperationAsync(assignment);
+            Assert.Equal(RecoveryStatus.AlreadyAssigned, replay.Status);
+            Assert.Equal(original, replay.Receipt);
+        }
+        await AssertRecoveredCatalog(scenario);
+    }
 
     [Fact]
     public async Task Recovery_checkpoint_failure_rolls_back_decision_operation_and_applied_with_original_uncertain_attempt()

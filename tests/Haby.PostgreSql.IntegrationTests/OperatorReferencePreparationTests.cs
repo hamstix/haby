@@ -121,7 +121,7 @@ public sealed partial class OperatorHostIntegrationTests
             fresh["manifest"]!["metadata"]!["id"] = "initial-reference-workload";
             var freshRevision = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(fresh.ToJsonString()) });
             Assert.Equal(ImportReply.OutcomeOneofCase.Created, freshRevision.OutcomeCase);
-            Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreatePlanAsync(ReferenceChange(freshRevision.Created.Revision.Reference))).Status);
+            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(ReferenceChange(freshRevision.Created.Revision.Reference))).Status);
             foreach (var fault in new[] { "removal", "provider" })
             {
                 var refusedEnvelope = envelope.DeepClone();
@@ -138,7 +138,8 @@ public sealed partial class OperatorHostIntegrationTests
                 if (fault == "removal") refusal.Acquisitions.References.RemoveAt(1);
                 refusal.Precondition = PlanningPrecondition.ExpectedGeneration;
                 refusal.ExpectedGeneration = baseline.Generation;
-                Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(refusal)).Status);
+                Assert.Equal(fault == "provider" ? PlanningStatus.ReferenceNotSupported : PlanningStatus.UnsupportedShape,
+                    (await client.CreatePlanAsync(refusal)).Status);
             }
             Assert.Equal(before, await ReferenceSnapshot(connection));
             diagnostic.At(PublicReferenceCheckpoint.PlanCommit);
@@ -151,6 +152,21 @@ public sealed partial class OperatorHostIntegrationTests
             await using (var read = ReferenceReadContext(connection))
             { attempts = await read.DurableOperationAttempts.CountAsync(x => x.OperationId == "left-reference" || x.OperationId == "right-reference"); outputs = await read.OperationOutputs.CountAsync(x => x.Contract == "sample.access/v1"); }
             var exact = new GenerationRequest { DeploymentId = committed.Commit.DeploymentId, Generation = committed.Commit.Generation };
+            var beforeExecution = await client.SubmitGenerationAsync(exact);
+            Assert.Equal("execution-not-admitted", beforeExecution.Reason);
+            var wrongGeneration = exact.Clone();
+            wrongGeneration.Generation++;
+            var refusedExecution = await client.ExecuteGenerationAsync(wrongGeneration);
+            Assert.Equal(GenerationExecutionStatus.NotFound, refusedExecution.Status);
+            Assert.False(refusedExecution.HasExecutionId);
+            Assert.Equal(0, externalWrites);
+            var admitted = await client.ExecuteGenerationAsync(exact);
+            Assert.True(admitted.HasExecutionId);
+            Assert.Equal(GenerationExecutionStatus.ResourcesReady, admitted.Status);
+            Assert.Equal(exact.DeploymentId, admitted.Progress.DeploymentId);
+            Assert.Equal(exact.Generation, admitted.Progress.Generation);
+            Assert.Equal(baseline.Generation, admitted.Progress.AppliedGeneration);
+            Assert.Equal(0, externalWrites);
             var submissions = 0;
             var replies = await ReferencePreparationContinuation.RunAsync(exact, committed.Commit, imported.Created.Revision.Reference, baseline.Generation,
                 input =>

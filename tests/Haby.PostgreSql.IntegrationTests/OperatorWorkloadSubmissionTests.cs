@@ -404,7 +404,7 @@ public sealed partial class DurableDeploymentPlanningTests
                         diagnostic.At(SubmissionCheckpoint.DeniedCredentials);
                         foreach (var forbidden in new[] { new Metadata(), new Metadata { { "authorization", "Bearer " + ConfigurationDeliveryCredential.Create(Guid.CreateVersion7()) } } })
                             Assert.Equal(StatusCode.Unauthenticated, (await Assert.ThrowsAsync<RpcException>(async () => await submitter.SubmitGenerationAsync(request, forbidden))).StatusCode);
-                        if (mixedRecipients || (initial && !configured && !lost && concurrent))
+                        if (!initial || mixedRecipients || (initial && !configured && !lost && concurrent))
                         {
                             var refused = await submitter.SubmitGenerationAsync(request, headers);
                             Assert.Equal("stopped", refused.Outcome);
@@ -415,10 +415,10 @@ public sealed partial class DurableDeploymentPlanningTests
                             var deploymentId = Guid.Parse(request.DeploymentId);
                             await using (var beforeExecute = await factory.CreateDbContextAsync())
                             {
-                                Assert.False(await beforeExecute.DeploymentExecutions.AnyAsync(x => x.DeploymentId == deploymentId));
-                                Assert.False(await beforeExecute.ActionIntents.AnyAsync(x => x.DeploymentId == deploymentId));
-                                Assert.False(await beforeExecute.DurableOperationAttempts.AnyAsync(x => x.DeploymentId == deploymentId));
-                                Assert.False(await beforeExecute.WorkloadConfigurationRecipients.AnyAsync(x => x.DeploymentId == deploymentId));
+                                Assert.False(await beforeExecute.DeploymentExecutions.AnyAsync(x => x.DeploymentId == deploymentId && x.Generation == request.Generation));
+                                Assert.False(await beforeExecute.ActionIntents.AnyAsync(x => x.DeploymentId == deploymentId && x.Generation == request.Generation));
+                                Assert.False(await beforeExecute.DurableOperationAttempts.AnyAsync(x => x.DeploymentId == deploymentId && x.Generation == request.Generation));
+                                Assert.False(await beforeExecute.WorkloadConfigurationRecipients.AnyAsync(x => x.DeploymentId == deploymentId && x.Generation == request.Generation));
                                 Assert.Empty(await beforeExecute.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync());
                             }
 
@@ -430,9 +430,9 @@ public sealed partial class DurableDeploymentPlanningTests
                             Assert.Equal(request.Generation, execution.Progress.Generation);
                             Assert.True(execution.Progress.RequiresSeparateWorkloadAdvance);
                             Assert.NotNull(execution.Progress.ResourcesReady);
-                            Assert.False(execution.Progress.HasAppliedGeneration);
+                            Assert.Equal(baseline, execution.Progress.HasAppliedGeneration ? execution.Progress.AppliedGeneration : (long?)null);
                             await using var afterExecute = await factory.CreateDbContextAsync();
-                            var claim = await afterExecute.DeploymentExecutions.AsNoTracking().SingleAsync(x => x.DeploymentId == deploymentId);
+                            var claim = await afterExecute.DeploymentExecutions.AsNoTracking().SingleAsync(x => x.DeploymentId == deploymentId && x.Generation == request.Generation);
                             Assert.Equal(executionId, claim.Id);
                             Assert.Equal(request.Generation, claim.Generation);
                             Assert.Equal(OperatorCredential.Actor(created.Grant.Id), claim.Actor);
@@ -526,7 +526,7 @@ public sealed partial class DurableDeploymentPlanningTests
                         var replay = await freshClient.SubmitGenerationAsync(request);
                         diagnostic.At(SubmissionCheckpoint.ReplayOutcome);
                         diagnostic.Values(SubmissionDiagnosticValue.Submitted, replay.Outcome);
-                        Assert.Equal("submitted", replay.Outcome);
+                        Assert.True(replay.Outcome == "submitted", $"Expected submitted; got {replay.Outcome}/{replay.Stage}/{replay.Reason}.");
                         diagnostic.At(SubmissionCheckpoint.NativeRequired);
                         var binary = Environment.GetEnvironmentVariable("HABY_AOT_CLI_PATH");
                         if (Environment.GetEnvironmentVariable("HABY_AOT_CLI_REQUIRED") == "1") Assert.False(string.IsNullOrWhiteSpace(binary));
@@ -672,45 +672,45 @@ public sealed partial class DurableDeploymentPlanningTests
         }, acceptGeneration: async (services, environment, reference) =>
         {
             var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
-            string connection, environmentKey;
+            string connection;
             await using (var read = await factory.CreateDbContextAsync())
             {
                 connection = read.Database.GetConnectionString()!;
-                environmentKey = (await read.Environments.AsNoTracking().SingleAsync(x => x.Id == Guid.Parse(environment.ToString()))).EnvironmentId;
             }
+            IInternalActionHandler[] handlers = [deployment, identity];
             await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"],
                 collection => collection.AddSingleton<InternalDurableActions>(p => new(p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
-                    [deployment, identity], p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(),
+                    handlers, p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(),
                     p.GetRequiredService<DurableActionAdmission>(), p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
                     fault: point => { if (point == InternalActionFault.AfterCompletionCommit && interrupt) { interrupt = false; throw new IOException("Controlled confirmed-prefix interruption."); } },
                     configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>())));
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);
-            var plan = await client.CreatePlanAsync(new CreatePlanRequest
-            {
-                EnvironmentId = environmentKey,
-                Reference = new() { ApplicationRecordId = reference.ApplicationRecordId.ToString(), RevisionNumber = reference.RevisionNumber.Value },
-                Precondition = PlanningPrecondition.ExpectedAbsence
-            });
-            var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
-            Assert.Equal(CommitStatus.Committed, commit.Status);
-            var request = new GenerationRequest { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation };
-            if (!corrupt)
-            {
-                var execution = await client.ExecuteGenerationAsync(request);
-                Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
-                Assert.False(string.IsNullOrEmpty(execution.ExecutionId));
-                Assert.NotNull(execution.Progress);
-                Assert.Equal(request.DeploymentId, execution.Progress.DeploymentId);
-                Assert.Equal(request.Generation, execution.Progress.Generation);
-                Assert.NotNull(execution.Progress.ResourcesReady);
-            }
+            // Arrange against the controlled Workload handlers. This case exercises public Submit, not cluster planning.
+            var planner = host.Services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, reference,
+                new DeploymentPrecondition.ExpectedAbsence(), "planner", handlers, default)).Plan);
+            var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(host.Services.GetRequiredService<IDurableDesiredStateCommitter>());
+            var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id,
+                "committer", default, handlers)).Commit;
+            var request = new GenerationRequest { DeploymentId = accepted.DeploymentId.ToString(), Generation = accepted.Generation.Value };
+            var execution = await client.ExecuteGenerationAsync(request);
+            Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
+            Assert.True(execution.HasExecutionId);
+            Assert.Equal(request.DeploymentId, execution.Progress.DeploymentId);
+            Assert.Equal(request.Generation, execution.Progress.Generation);
+            Assert.NotNull(execution.Progress.ResourcesReady);
 
             var partial = await client.SubmitGenerationAsync(request);
             Assert.Equal("unavailable", partial.Outcome);
-            Assert.Equal("confirmed", partial.Progress.Members.Single(x => x.Workload == "main").Submission);
-            Assert.Equal("notAttempted", partial.Progress.Members.Single(x => x.Workload == "z-last").Submission);
+            Assert.Equal("storage-unavailable", partial.Reason);
+            Assert.True(partial.RequiresInspection);
+            var progress = (await client.GetGenerationAsync(request)).WorkloadSubmission;
+            Assert.Equal(request.DeploymentId, progress.DeploymentId);
+            Assert.Equal(request.Generation, progress.Generation);
+            Assert.Equal("confirmed", progress.Members.Single(x => x.Workload == "main").Submission);
+            Assert.Equal("notAttempted", progress.Members.Single(x => x.Workload == "z-last").Submission);
             Assert.Equal(1, deployment.Writes);
             await using (var arrange = await factory.CreateDbContextAsync())
             {
@@ -748,8 +748,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().Where(x => x.Stage == "WorkloadsSubmitted").ToArrayAsync());
                 Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
             }
-            return new(DeploymentPlanId.Parse(commit.Commit.PlanId), ApplicationDeploymentId.Parse(request.DeploymentId),
-                DeploymentGeneration.Create(request.Generation), DateTimeOffset.Parse(commit.Commit.CommittedAtUtc), commit.Commit.TechnicalActorId);
+            return accepted;
         });
     }
 

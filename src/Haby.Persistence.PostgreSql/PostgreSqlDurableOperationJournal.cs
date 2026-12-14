@@ -181,11 +181,14 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         };
     }
 
+    // Admission and completion validate the full frozen stage authority. This projection
+    // only selects the Resource stage of the exact admitted Workload generation.
     private static bool ScopedWorkloadExecution(DeploymentGenerationRow source, DurablePlanningInputs inputs, DurableOperationGraph graph) =>
         DeploymentExecutionScope.Current is { } scope && scope.DeploymentId == source.DeploymentId &&
         scope.Generation == source.Generation && source.InternalEffects &&
         (InternalResourceStage.IsInitialWithResources(inputs, graph) ||
-            InternalResourceStage.IsEmpty(inputs, graph) || graph.WorkloadUpdate is not null || graph.Correction is not null);
+            InternalResourceStage.IsEmpty(inputs, graph) || graph.Retirement?.Document.Shape == "ResourceBaseline" ||
+            graph.WorkloadUpdate is not null || graph.Correction is not null);
 
     public async ValueTask<DurableOperation?> FindAsync(DurableOperationKey key,
         CancellationToken cancellationToken)
