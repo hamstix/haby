@@ -87,7 +87,10 @@ internal static class ConfiguredDeploymentCases
                     }
                     finally { CryptographicOperations.ZeroMemory(bytes); }
                 }
-                return new(api, await File.ReadAllTextAsync(Path.Combine(directory, "ca.crt"), token), null, await Save("admin.crt"), await Save("admin.key"));
+                // The disposable K3s CA has no revocation endpoint. Keep provider certificate
+                // and hostname validation when the stock Host reads Workload targets during Plan.
+                return new(api, await File.ReadAllTextAsync(Path.Combine(directory, "ca.crt"), token), null,
+                    await Save("admin.crt"), await Save("admin.key"), new(KubernetesTlsMode.CustomCa, KubernetesRevocationMode.NoCheck));
             }
             ValueTask<ProviderPreflightResult> Preflight(ISecretStore store, EnvironmentRecordId environment, ProviderAliasBinding binding,
                 KubernetesProviderConfiguration configuration, CancellationToken ct) => new KubernetesPreflightHandler(new KubernetesProviderConfigurationCodec(),
