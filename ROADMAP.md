@@ -290,13 +290,14 @@ capabilities, not prerequisites for this milestone.
 - [x] Implement explicit Kubernetes Provider TLS policy under [#261 / PR #277](https://github.com/hamstix/haby/pull/277), including production client and frozen-input paths and controlled TLS evidence ([guide](docs/development/261-kubernetes-provider-tls.md)). This TLS slice precedes bounded image-only UPDATE and correction. The integrated lifecycle rehearsal remains open. Historical unexplained TLS failures remain separately recorded; completion is not a claim that every historical cause was fixed.
 
 - [x] Accept [ADR-061](docs/adr/0061-focused-development-and-final-qualification.md) and its latest amendment. The earlier #297 targeted/smoke policy is historical. The installed #337 policy below governs current PR and Merge qualification.
-- [ ] Frozen historical [#263](https://github.com/hamstix/haby/issues/263) remains open. Its former full-before-every-merge policy is superseded and is no longer an execution prerequisite.
+- [x] Retire [#263](https://github.com/hamstix/haby/issues/263) as superseded by #337. Its former full-before-every-merge policy is superseded and is no longer an execution prerequisite.
 
 ### Accepted staged acquisition and pre-P4 architecture checkpoint
 
 - [x] Accept [ADR-065](docs/adr/0065-explicit-resource-stage-before-workload-advance.md): one full immutable Application revision, one deployment/generation and full frozen Plan; explicit protected Import/Reference Resource stage, then separately authorized Workload advance of that same generation. ResourcesReady is not Applied. Architecture acceptance is not implementation.
 - [x] Deliver [#325 / PR #342](https://github.com/hamstix/haby/pull/342) after full #319 activation. Stage protected Import and legitimate Reference using one immutable revision, frozen Plan and deployment generation. Exact Resource proof establishes ResourcesReady with Applied unset. A separate authorized Submit advances Workloads for that generation without copying or stripping the manifest. See the [staged acquisition guide](docs/development/staged-resource-acquisition.md).
-- [ ] Resume Application parameters (#373вЂ“377, draft PR #378) only after explicit release of the pause. Resolve them in direct Plans before P4.
+- [x] Accept [ADR-070](docs/adr/0070-application-parameters.md) for Application parameters. One definition, Component defaults, two operator scopes, atomic object replacement and explicit JSON projections. No Liquid or Environment-wide assignments.
+- [ ] Resume [Application parameter implementation](docs/development/application-parameters.md) (#373–377, draft PR #378) only after explicit release of the pause. Resolve assignments in direct Plans under ADR-071 before P4.
 
 ### Accepted existing Workload adoption and Resource authority
 
@@ -601,7 +602,7 @@ Application slot and snapshot changes. Secret declaration parsing does not autho
 | --- | --- | --- |
 | Bounded image UPDATE and corrective continuation | [#319 / PR #333](https://github.com/hamstix/haby/pull/333) | #320 and #321 completed within their bounded scope. |
 | Protected staging before Workload advance | [#325 / PR #342](https://github.com/hamstix/haby/pull/342) | [PR #347](https://github.com/hamstix/haby/pull/347) integrated the operator path. #327 qualification remains open. |
-| Individual PR/Merge qualification without PostgreSQL | [#337 / PR #339](https://github.com/hamstix/haby/pull/339), verified in [installed Merge run 46797316320](https://github.com/hamstix/haby/actions/runs/46797316320) | Full nightly, declared-block and release/install routes remain available. Frozen #263 remains open. |
+| Individual PR/Merge qualification without PostgreSQL | [#337 / PR #339](https://github.com/hamstix/haby/pull/339), verified in [installed Merge run 46797316320](https://github.com/hamstix/haby/actions/runs/46797316320) | Full nightly, declared-block and release/install routes remain available. #263 closed as superseded. |
 | Explicit Resource management capability authority | [#328 / PR #343](https://github.com/hamstix/haby/pull/343) | This slice adds no management effects. |
 | Bounded adoption planning and durable execution | [#329 / PR #345](https://github.com/hamstix/haby/pull/345), [#330 / PR #346](https://github.com/hamstix/haby/pull/346) | [PR #347](https://github.com/hamstix/haby/pull/347) integrated the operator path. #327 qualification remains open. |
 | Provider connection status and shared Reference AвЂ“E | [#274 / PR #316](https://github.com/hamstix/haby/pull/316), [#275](https://github.com/hamstix/haby/issues/275) through [PR #295](https://github.com/hamstix/haby/pull/295) | [#301](https://github.com/hamstix/haby/issues/301) Reference retirement remains deferred. |

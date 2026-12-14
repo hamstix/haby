@@ -345,7 +345,7 @@ by the
 
 ## Application manifest shape
 
-The initial schema remains JSON and retains Liquid for explicit value templates.
+The example illustrates the ADR-070 target. The current schema still requires the implementation in #373 to accept parameter projections.
 JSON Schema validation occurs before semantic validation by plugins.
 The normative field matrix for required members, defaults, lexical constraints
 and closed DTO shapes is the
@@ -418,9 +418,10 @@ and closed DTO shapes is the
           "settings": {
             "fileName": "appsettings.json",
             "format": "json",
-            "template": {
-              "QueryPrefix": "{{ parameters['query-prefix'] }}"
-            }
+            "template": {},
+            "parameterProjections": [
+              { "parameterRef": "query-prefix", "path": "/QueryPrefix" }
+            ]
           }
         },
         "workloads": {
@@ -569,8 +570,7 @@ Arbitrary JSON is limited to intentional extension boundaries:
   schema;
 - a structured Configuration document's `template`;
 - typed literal parameter defaults whose JSON token kind is checked against the
-  parameter definition. `defaultExpression` remains an explicit Liquid string,
-  not an arbitrary value.
+  parameter definition. ADR-070 limits `defaultExpression` to two substitutions.
 
 These values use `JsonElement`, not `object`, and are never used to choose a CLR
 type. The JSON Schema mirrors the same discriminators with `oneOf` branches so
@@ -745,10 +745,8 @@ and invokes the document-format serializer only after composition is complete.
 The tree is the Haby-owned immutable `ConfigurationValue` union defined by
 [ADR-017](../adr/0017-structured-configuration-trees-and-document-projections.md),
 not a serializer-specific DOM. A Structured document template fixes Object keys,
-Array length and element order. Liquid evaluates string value nodes but cannot
-change that topology. A standalone output expression preserves String, Boolean,
-exact Number or Null; mixed literal and expression content produces String.
-Object, Array and SecretRef expression results are invalid.
+Array length and element order. The parameter path preserves literal strings.
+The YAML example illustrates declaration shape only. ADR-070 targets JSON.
 
 The `template` is represented with JSON syntax inside `haby.json` even when the
 output document is YAML. For example:
@@ -758,7 +756,7 @@ output document is YAML. For example:
   "fileName": "appsettings.yaml",
   "format": "yaml",
   "template": {
-    "QueryPrefix": "{{ parameters['query-prefix'] }}"
+    "QueryPrefix": "sample_"
   }
 }
 ```
@@ -778,7 +776,7 @@ document:
 serialized text. The output serializer can therefore produce:
 
 ```yaml
-QueryPrefix: production_
+QueryPrefix: sample_
 PostgreSql:
   DefaultConnection:
     ConnectionString: "..."
@@ -809,56 +807,19 @@ secret-bearing text interpolation requires a later explicit delivery contract.
 
 ### Parameters and assignments
 
-The manifest declares Application-owned kebab-case Parameter IDs. M2.1 supports
-source-generated definitions for `string`, `boolean`, `integer` and `number`.
-Values are non-null and non-secret; integer and number values retain the exact
-mathematical semantics from ADR-015.
+[ADR-070](../adr/0070-application-parameters.md) defines the pre-P4 target.
+The [v1alpha1 reference](application-manifest-v1alpha1.md#parameters) describes
+the current declaration subset.
 
-A definition may contain either literal `default` or Liquid
-`defaultExpression`, never both. A definition with neither is required. Literal
-defaults are type-checked during import. A default expression is syntax-checked
-during import and evaluated during planning against only `environment.key` and
-`application.id`. It cannot read another parameter, process environment
-variables, Resource outputs, secrets, time or random state.
+Declare scalars and objects under `spec.parameters`. Components can supply
+literal `parameterDefaults` and consume values through explicit JSON document
+`parameterProjections`. The operator Application override takes precedence over
+both manifest defaults. The operator Component override has the highest priority.
+Assignments belong to one Environment and Application. Reset removes one override.
+Objects replace the whole lower-priority value.
 
-The explicit migration for a legacy `%env%_` default is:
-
-```json
-{
-  "type": "string",
-  "defaultExpression": "{{ environment.key }}_"
-}
-```
-
-Effective parameter values use these layers:
-
-1. manifest literal default or evaluated default expression;
-2. Environment assignment;
-3. Application assignment;
-4. Component assignment.
-
-Assignments are typed, versioned operator state outside the ManifestRevision.
-Planning stores their exact revisions, resolved non-secret values and provenance
-in an immutable `ResolvedParameterSet`. A Component assignment affects only that
-Component's documents. Unknown assignments and missing required values fail
-planning instead of being silently ignored.
-
-Parameters are available through canonical bracket access such as
-`{{ parameters["query-prefix"] }}` only in structured or raw Configuration
-document templates. M2.1 does not execute Liquid in Resource or Workload
-`properties`, Binding `options` or exports.
-
-A new manifest default affects only scopes without an operator assignment. The
-UI must eventually show the effective value, source and reset-to-default action.
-Updating a manifest never converts a default into an operator value or
-overwrites an existing assignment.
-
-Generated values and resource outputs are not another merge layer. They are
-persisted state referenced by resource bindings.
-
-The exact constraints, diagnostics, precedence and M2.1 in-memory implementation
-boundary are defined by
-[ADR-019](../adr/0019-typed-parameters-and-effective-value-resolution.md).
+Require a value only where consumed. Reject stale assignments and freeze the
+resulting values and sources in the Plan. Keep secrets on their existing paths.
 
 ## Shared configuration profiles
 
