@@ -128,7 +128,8 @@ public sealed partial class PostgreSqlExternalOperationOutputs(IDbContextFactory
             output = new ExternalOperationOutput(row.Contract, row.Key, row.Payload);
             var operation = await context.DurableOperations.AsNoTracking().SingleOrDefaultAsync(r =>
                 r.DeploymentId == row.DeploymentId && r.Generation == row.Generation && r.OperationId == row.OperationId, cancellationToken);
-            if (operation?.CurrentAttemptId is not { } attempt || !await ConfirmAsync(context, producer, attempt, output, cancellationToken, validateAccepted: false)) return null;
+            if (operation?.CurrentAttemptId is not { } attempt || !await ConfirmAsync(context, producer, attempt, output, cancellationToken,
+                validateAccepted: false, dependentOperation: true)) return null;
             producerAccepted = (await AcceptedAsync(context, producer, cancellationToken))!;
             contract = contracts.Single(c => c.Producer == producerAccepted.Node.Action);
         }
@@ -181,7 +182,8 @@ public sealed partial class PostgreSqlExternalOperationOutputs(IDbContextFactory
     }
 
     private async Task<bool> ConfirmAsync(ManifestCatalogDbContext context, DurableOperationKey key, Guid attempt,
-        ExternalOperationOutput output, CancellationToken token, bool validateAccepted = true, ManifestLocalId? associationResource = null)
+        ExternalOperationOutput output, CancellationToken token, bool validateAccepted = true, ManifestLocalId? associationResource = null,
+        bool dependentOperation = false)
     {
         var accepted = await AcceptedAsync(context, key, token);
         var contract = accepted is null ? null : contracts.SingleOrDefault(c => c.Producer == accepted.Node.Action);
@@ -197,11 +199,19 @@ public sealed partial class PostgreSqlExternalOperationOutputs(IDbContextFactory
             var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(context, key, token);
             if (receipt is null || !ReferenceSharingAuthorizationCodec.Supports(accepted.Node, contract) || contract is not IResourceObservationOutputContract observation || !observation.ValidateObservationEvidence(accepted, receipt.Evidence)) return false;
         }
-        return await context.DurableOperations.AnyAsync(r => r.DeploymentId == row.DeploymentId && r.Generation == row.Generation &&
+        var confirmed = await context.DurableOperations.AnyAsync(r => r.DeploymentId == row.DeploymentId && r.Generation == row.Generation &&
             r.OperationId == row.OperationId && r.State == nameof(DurableOperationState.Succeeded) && r.CurrentAttemptId == attempt &&
             context.DurableOperationAttempts.Any(a => a.AttemptId == attempt && a.DeploymentId == r.DeploymentId &&
                 a.Generation == r.Generation && a.OperationId == r.OperationId && a.AttemptNumber == r.AttemptNumber &&
                 a.Outcome == nameof(DurableAttemptOutcome.Succeeded) && a.FinishedAt != null && a.DispatchedAt != null), token);
+        if (confirmed || accepted.Node.Action.Admission.Mode != ResourceAcquisitionMode.Provision) return confirmed;
+        var operation = await DurableOperationTransitions.Operation(context, key).AsNoTracking().SingleOrDefaultAsync(token);
+        var uncertain = await context.DurableOperationAttempts.AsNoTracking().SingleOrDefaultAsync(a => a.AttemptId == attempt &&
+            a.Outcome == nameof(DurableAttemptOutcome.Uncertain), token);
+        if (operation is null || uncertain is null) return false;
+        var decision = await ProvisionRecoveryEvidence.ReadAcceptedAsync(context, operation, uncertain, accepted.Graph, accepted.Node, [row], token);
+        // An operator's acceptance can satisfy a planned dependency without authorizing document delivery.
+        return decision is not null && (dependentOperation || decision.Reason == nameof(ProvisionRecoveryBasis.ProviderConfirmed));
     }
 
     private static Task<OperationOutputRow?> OutputAsync(ManifestCatalogDbContext context, DurableOperationKey key,

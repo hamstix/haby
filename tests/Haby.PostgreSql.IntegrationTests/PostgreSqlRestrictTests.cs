@@ -294,7 +294,7 @@ public sealed partial class PostgreSqlRestrictTests(PostgreSqlFixture fixture) :
         await using var verify = Context(scenario.Connection);
         Assert.Empty(await verify.OperationOutputs.AsNoTracking().ToArrayAsync());
         Assert.Equal("Uncertain", (await verify.DurableOperationAttempts.AsNoTracking().SingleAsync()).Outcome);
-        Assert.Empty(await verify.PostgreSqlDatabaseRecoveryDecisions.AsNoTracking().ToArrayAsync());
+        Assert.Empty(await verify.ProvisionRecoveryDecisions.AsNoTracking().ToArrayAsync());
         Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
     }
 }

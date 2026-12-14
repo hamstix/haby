@@ -64,6 +64,14 @@ internal sealed partial class CliCommandContext(
 
     internal int PrintRecovery(string command, RecoveryReply reply) =>
         jsonOutput() ? jsonPresenter.PrintRecovery(command, reply) : presenter.PrintRecovery(command, reply);
+    internal int PrintProvisionRecovery(string command, ProvisionRecoveryReply reply) =>
+        jsonOutput() ? jsonPresenter.PrintProvisionRecovery(command, reply) : presenter.PrintProvisionRecovery(reply);
+
+    internal int InvalidProvisionRecoveryInput()
+    {
+        error.WriteLine("Use providerConfirmed, or use operatorAccepted with --acknowledge and --note-file.");
+        return CliApplication.UsageError;
+    }
 
     internal void ShowRecoverySummary(RecoveryReply reply) => new CliTextPresenter(error).PrintRecovery("operation recovery inspect", reply);
 

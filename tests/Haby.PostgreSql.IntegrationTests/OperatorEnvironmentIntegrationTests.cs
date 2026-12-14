@@ -84,7 +84,7 @@ public sealed partial class OperatorHostIntegrationTests
             "provider_configuration_revisions", "provider_aliases", "provider_alias_audit", "provider_revision_secret_refs",
             "applications", "manifest_revisions", "deployment_plans",
             "application_deployments", "application_deployment_generations", "deployment_plan_commits", "durable_create_operations",
-            "durable_create_operation_attempts", "postgresql_database_recovery_decisions" })
+            "durable_create_operation_attempts", "provision_recovery_decisions" })
             Assert.Equal(0L, await verify.Database.SqlQueryRaw<long>($"SELECT count(*) AS \"Value\" FROM {table}").SingleAsync());
 #pragma warning restore EF1002
     }

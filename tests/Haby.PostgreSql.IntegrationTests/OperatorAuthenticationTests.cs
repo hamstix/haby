@@ -83,7 +83,7 @@ public sealed partial class OperatorHostIntegrationTests
             Assert.Empty(await verify.ConfigurationAccess.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.Secrets.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.DurableOperations.AsNoTracking().ToArrayAsync());
-            Assert.Empty(await verify.PostgreSqlDatabaseRecoveryDecisions.AsNoTracking().ToArrayAsync());
+            Assert.Empty(await verify.ProvisionRecoveryDecisions.AsNoTracking().ToArrayAsync());
             // Authentication storage failure, without changing any business table.
             await verify.Database.ExecuteSqlRawAsync("ALTER TABLE operator_access_grants RENAME TO unavailable_operator_access_grants");
         }

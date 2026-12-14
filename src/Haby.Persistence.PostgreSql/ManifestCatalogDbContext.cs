@@ -34,8 +34,8 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
     internal DbSet<DurableOperationRow> DurableOperations => Set<DurableOperationRow>();
     internal DbSet<DurableOperationAttemptRow> DurableOperationAttempts =>
         Set<DurableOperationAttemptRow>();
-    internal DbSet<PostgreSqlDatabaseRecoveryDecisionRow> PostgreSqlDatabaseRecoveryDecisions =>
-        Set<PostgreSqlDatabaseRecoveryDecisionRow>();
+    internal DbSet<ProvisionRecoveryDecisionRow> ProvisionRecoveryDecisions =>
+        Set<ProvisionRecoveryDecisionRow>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -481,21 +481,24 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
                 .HasForeignKey(row => new { row.DeploymentId, row.Generation, row.OperationId })
                 .OnDelete(DeleteBehavior.Restrict);
         });
-        modelBuilder.Entity<PostgreSqlDatabaseRecoveryDecisionRow>(entity =>
+        modelBuilder.Entity<ProvisionRecoveryDecisionRow>(entity =>
         {
-            entity.ToTable("postgresql_database_recovery_decisions", table =>
+            entity.ToTable("provision_recovery_decisions", table =>
             {
-                table.HasCheckConstraint("CK_postgresql_recovery_acknowledged", "acknowledged = true");
-                table.HasCheckConstraint("CK_postgresql_recovery_reason",
-                    "reason = 'OperatorAcceptedExistingDatabase'");
-                table.HasCheckConstraint("CK_postgresql_recovery_note",
-                    "length(btrim(note)) > 0 AND length(note) <= 512");
-                table.HasCheckConstraint("CK_postgresql_recovery_actor",
+                table.HasCheckConstraint("CK_provision_recovery_reason",
+                    "reason IN ('OperatorAcceptedExistingDatabase', 'OperatorAccepted', 'ProviderConfirmed', 'RetryAuthorized')");
+                table.HasCheckConstraint("CK_provision_recovery_acknowledged",
+                    "reason NOT IN ('OperatorAcceptedExistingDatabase', 'OperatorAccepted') OR (acknowledged AND length(btrim(note)) > 0)");
+                table.HasCheckConstraint("CK_provision_recovery_actor",
                     "length(btrim(technical_actor)) > 0 AND length(technical_actor) <= 256");
-                table.HasCheckConstraint("CK_postgresql_recovery_committed_state",
-                    "operation_state = 'Succeeded' AND (applied_generation IS NULL OR applied_generation = generation)");
-                table.HasCheckConstraint("CK_postgresql_recovery_uncertain_attempt",
+                table.HasCheckConstraint("CK_provision_recovery_committed_state",
+                    "(reason = 'RetryAuthorized' AND operation_state = 'Pending' AND applied_generation IS NULL AND output_fingerprint IS NULL) OR " +
+                    "(reason <> 'RetryAuthorized' AND operation_state = 'Succeeded' AND (applied_generation IS NULL OR applied_generation = generation))");
+                table.HasCheckConstraint("CK_provision_recovery_uncertain_attempt",
                     "attempt_outcome = 'Uncertain'");
+                table.HasCheckConstraint("CK_provision_recovery_observation",
+                    "(reason = 'OperatorAcceptedExistingDatabase' AND observation_id IS NULL AND target IS NULL AND output_fingerprint IS NULL) OR " +
+                    "(observation_id IS NOT NULL AND length(observation_id) = 64 AND target IS NOT NULL AND length(btrim(target)) > 0)");
             });
             entity.HasKey(row => row.Id);
             entity.Property(row => row.Id).HasColumnName("id");
@@ -514,7 +517,10 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
             entity.Property(row => row.OperationState).HasColumnName("operation_state")
                 .HasMaxLength(32).HasDefaultValue("Succeeded").IsRequired();
             entity.Property(row => row.AppliedGeneration).HasColumnName("applied_generation");
-            entity.HasIndex(row => new { row.DeploymentId, row.Generation, row.OperationId }).IsUnique();
+            entity.Property(row => row.ObservationId).HasColumnName("observation_id").HasMaxLength(64);
+            entity.Property(row => row.Target).HasColumnName("target").HasMaxLength(256);
+            entity.Property(row => row.OutputFingerprint).HasColumnName("output_fingerprint").HasMaxLength(64);
+            entity.HasIndex(row => new { row.DeploymentId, row.Generation, row.OperationId });
             entity.HasIndex(row => row.AttemptId).IsUnique();
             entity.HasOne<DurableOperationRow>().WithMany()
                 .HasForeignKey(row => new { row.DeploymentId, row.Generation, row.OperationId })
@@ -635,7 +641,7 @@ internal sealed class DurableOperationAttemptRow
     public string? Outcome { get; set; }
 }
 
-internal sealed class PostgreSqlDatabaseRecoveryDecisionRow
+internal sealed class ProvisionRecoveryDecisionRow
 {
     public Guid Id { get; set; }
     public Guid DeploymentId { get; set; }
@@ -651,6 +657,9 @@ internal sealed class PostgreSqlDatabaseRecoveryDecisionRow
     public DateTimeOffset DecidedAt { get; set; }
     public required string OperationState { get; set; }
     public long? AppliedGeneration { get; set; }
+    public string? ObservationId { get; set; }
+    public string? Target { get; set; }
+    public string? OutputFingerprint { get; set; }
 }
 
 internal sealed class EnvironmentRow

@@ -38,6 +38,32 @@ public sealed class CliCommandTests
         Assert.Equal(0, factory.Created);
     }
 
+    [Fact]
+    public async Task Provision_retry_passes_exact_provider_observation_to_the_API_without_executing()
+    {
+        var factory = new FakeFactory();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var cli = new CliApplication(new Endpoint("http://localhost"), factory, output, error, configEnvironment: new MissingConfig());
+        const string deployment = "019a2b70-1234-7123-8123-123456789abc";
+        const string environment = "019a2b70-1235-7123-8123-123456789abc";
+        const string attempt = "019a2b70-1236-7123-8123-123456789abc";
+        var stamp = new string('a', 64);
+        Assert.Equal(0, await cli.RunAsync(["operation", "retry", deployment, "7", "account-create",
+            "--environment-record-id", environment, "--expected-attempt-id", attempt, "--observation-id", stamp, "-o", "json"]));
+        var sent = Assert.IsType<ProvisionRecoveryDecisionRequest>(factory.Client.ProvisionDecision);
+        Assert.Equal(new OperationRequest { DeploymentId = deployment, Generation = 7, OperationId = "account-create" }, sent.Key);
+        Assert.Equal(environment, sent.EnvironmentRecordId);
+        Assert.Equal(attempt, sent.ExpectedAttemptId);
+        Assert.Equal(stamp, sent.ObservationId);
+        Assert.Equal(ProvisionDecisionBasis.RetryAuthorized, sent.Basis);
+        Assert.Equal(1, factory.Created);
+        using var reply = JsonDocument.Parse(output.ToString());
+        Assert.Equal("operation retry", reply.RootElement.GetProperty("command").GetString());
+        Assert.Equal("retryAuthorized", reply.RootElement.GetProperty("data").GetProperty("receipt").GetProperty("basis").GetString());
+        Assert.Empty(error.ToString());
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("--expected-generation 0")]
@@ -172,6 +198,18 @@ public sealed class CliCommandTests
             throw new NotImplementedException();
         public Task<RecoveryReply> InspectOperationRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<RecoveryReply> AssignExistingOperationAsync(AssignExistingOperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<ProvisionRecoveryReply> InspectProvisionRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<ProvisionRecoveryReply> AcceptProvisionRecoveryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public ProvisionRecoveryDecisionRequest? ProvisionDecision { get; private set; }
+        public Task<ProvisionRecoveryReply> AuthorizeProvisionRetryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken)
+        {
+            ProvisionDecision = request;
+            return Task.FromResult(new ProvisionRecoveryReply
+            {
+                Status = ProvisionRecoveryOutcome.Recorded,
+                Receipt = new() { Key = request.Key, AttemptId = request.ExpectedAttemptId, Basis = request.Basis }
+            });
+        }
         public Task<EnvironmentReply> CreateEnvironmentAsync(EnvironmentNameRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<EnvironmentReply> GetEnvironmentAsync(EnvironmentNameRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ListEnvironmentsReply> ListEnvironmentsAsync(ListEnvironmentsRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();

@@ -607,10 +607,9 @@ all typed execution rejections return exit `1`:
 
 Transport errors, deadlines and cancellation return exit `3`; they do not prove
 rollback and are never retried automatically by the CLI. Inspect with `operation
-get` after an interrupted request. A persisted `Dispatching` marker becomes
-`NeedsAttention` only on explicit execution, without sending SQL, even if a
-matching database exists. Neither its presence nor its absence authorizes a
-blind retry, adoption or success claim. Only aggregate confirmed success advances
+get` after an interrupted request. A persisted `Dispatching` marker is
+uncertainty whether or not a matching database exists. Execute refuses to send
+the same marked action again. Only aggregate validated evidence advances
 AppliedGeneration; desired-generation history is unchanged by execution.
 
 Manual assignment is available through the explicit recovery workflow below.
@@ -622,11 +621,59 @@ operator authentication and server-derived grant attribution follow ADR-043.
 
 ### Explicit recovery of one uncertain operation
 
-First inspect the exact operation. Inspection is read-only: it does not contact
-the Provider, change `Dispatching` to `NeedsAttention`, dispatch Create or assign
-anything. If a previous process died in `Dispatching`, the existing explicit
-`operation execute` path records `NeedsAttention` without sending SQL; inspect
-again afterwards. An ordinary definitive `conflict` is ineligible for assignment.
+Use [ADR-072](../adr/0072-operator-assisted-provision-recovery.md) on the original
+deployment, generation and operation. `operation inspect` reads the exact
+uncertain attempt through the opted-in Provider's read-only interface.
+
+```powershell
+& $cli operation inspect $deploymentId $generation $operationId --config .\config.yaml -o json
+```
+
+Keep the environment record, attempt and observation ID from the reply.
+`confirmed` identifies proof for that attempt. `exists` describes compatible
+state with unknown origin. Finding a matching name, password or grant cannot
+prove that Haby made it. `conflict` and `unknown` cannot be accepted.
+An unsupported action has no exact recovery handler. Installing a codec or
+changing an alias cannot enable recovery for it.
+
+```powershell
+& $cli operation accept $deploymentId $generation $operationId `
+    --environment-record-id $environmentRecordId --expected-attempt-id $attemptId `
+    --observation-id $observationId --basis operatorAccepted --acknowledge `
+    --note-file .\recovery-note.txt --config .\config.yaml -o json
+```
+
+Use `--basis providerConfirmed` for a confirmed observation. Operator acceptance
+requires explicit acknowledgement and a protected audit note. The UTF-8 note
+must exclude credentials and driver text and fit 512 characters without
+control characters. The CLI and server never echo it. Acceptance rechecks
+identity, access and exact typed outputs against the original attempt and
+records a receipt with its basis. Original uncertain attempt history survives.
+Repeat the same decision to recover its receipt after a lost response.
+For a typed recovery with outputs, run `deployment generation execute` with
+the same deployment and generation to resume dependent work and check Applied.
+
+When an absent observation offers `retryAuthorized`, use the same exact keys
+to authorize one retry. Authorization has no external effect. Execute is a
+separate explicit action.
+
+```powershell
+& $cli operation retry $deploymentId $generation $operationId `
+    --environment-record-id $environmentRecordId --expected-attempt-id $attemptId `
+    --observation-id $observationId --config .\config.yaml -o json
+& $cli deployment generation execute $deploymentId $generation --config .\config.yaml
+```
+
+Absence alone is insufficient. PostgreSQL database Create offers no retry.
+Its explicit assignment is limited to the exact standalone database and
+supplies no dependent outputs. The existing `operation recovery inspect` and
+`assign-existing` commands remain the PostgreSQL compatibility surface over
+the same durable decision journal.
+
+#### Legacy PostgreSQL database assignment
+
+The legacy metadata preview does not contact the Provider or change the journal.
+A definitive conflict is ineligible.
 
 ```powershell
 & $cli operation recovery inspect $deploymentId 1 db-create --config .\config.yaml -o json
@@ -668,14 +715,10 @@ Environment/attempt, eligible uncertainty, fresh existence on the pinned target
 and authoritative transaction guards. A competing state change fails closed.
 No Create is dispatched by assignment, and no new execution attempt is added.
 
-The server selects the compile-time adapter using the operation's immutable
-implementation, Resource contract and action. Only PostgreSQL database Create
-is registered initially. It never follows the current alias or defaults an
-unsupported operation to PostgreSQL. The adapter delegates to
-`IPostgreSqlDatabaseRecovery`; the existing atomic transaction records one
-immutable node-resolution decision and records `Succeeded`. `AppliedGeneration`
-advances in that transaction only when every mandatory sibling has succeeded.
-The original uncertain attempt remains retained.
+The legacy RPC selects only the exact PostgreSQL database Create registration.
+The decision journal records the original uncertain attempt, operator acceptance
+and standalone Applied proof in one transaction. Repeating the assignment
+returns the immutable receipt.
 
 | Recovery outcome | Meaning |
 | --- | --- |

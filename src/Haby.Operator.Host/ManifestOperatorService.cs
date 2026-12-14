@@ -9,7 +9,7 @@ namespace Haby.Operator.Host;
 public sealed partial class ManifestOperatorService(ManifestContractCatalog catalog, ImportApplicationManifest importer,
     IManifestRevisionQuery revisions, PreviewImportedDatabase preview,
     IOperatorDeploymentAdmission deploymentAdmission, DescribeWorkloadPlan workloadDescriptions, DescribeDurablePlan descriptions, IEnvironmentQuery environments, IDurableDesiredStateCommitter committer,
-    IDurableOperationExecutor executor, DurableGenerationRunner generationRunner, IOperatorWorkloadSubmission workloadSubmission, IOperatorRolloutObservation rolloutObservation, OperationRecoveryAdapter recovery, EnvironmentAdministration environmentAdministration, SecretAdministration secretAdministration,
+    IDurableOperationExecutor executor, DurableGenerationRunner generationRunner, IOperatorWorkloadSubmission workloadSubmission, IOperatorRolloutObservation rolloutObservation, OperationRecoveryAdapter recovery, ProvisionRecovery provisionRecovery, EnvironmentAdministration environmentAdministration, SecretAdministration secretAdministration,
     ProviderAdministration providerAdministration, ProviderAccessAdministration providerAccess, ProviderConnectionStatus providerConnections,
     ISharedCredentialAdministration sharedCredentials,
     ProfileAssignmentAdministration assignments, ImportConfigurationProfile profileImporter, IConfigurationProfileRevisionQuery profileRevisions,

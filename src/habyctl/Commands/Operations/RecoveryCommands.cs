@@ -81,7 +81,7 @@ internal static class RecoveryCommands
         return group;
     }
 
-    private static async Task<string> ReadNoteAsync(string path, CancellationToken cancellationToken)
+    internal static async Task<string> ReadNoteAsync(string path, CancellationToken cancellationToken)
     {
         // Bound the actual read, including files that grow after opening or have no useful Length.
         await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,

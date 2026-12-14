@@ -60,6 +60,7 @@ internal sealed record CliCurrentContextData([property: JsonIgnore(Condition = J
 [JsonSerializable(typeof(CliEnvelope<CliBatchData>))]
 [JsonSerializable(typeof(CliEnvelope<CliOperationData>))]
 [JsonSerializable(typeof(CliEnvelope<CliRecoveryData>))]
+[JsonSerializable(typeof(CliEnvelope<CliProvisionRecoveryData>))]
 [JsonSerializable(typeof(CliEnvelope<CliConfigData>))]
 [JsonSerializable(typeof(CliEnvelope<CliCurrentContextData>))]
 internal partial class CliOutputJsonContext : JsonSerializerContext;

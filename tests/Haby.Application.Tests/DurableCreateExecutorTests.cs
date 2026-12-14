@@ -828,7 +828,7 @@ public sealed class DurableCreateExecutorTests
         public ValueTask<PostgreSqlDatabaseRecoveryAudit?> FindDecisionAsync(DurableOperationKey key,
             Guid attemptId, CancellationToken cancellationToken) => new((PostgreSqlDatabaseRecoveryAudit?)null);
         public ValueTask<PostgreSqlDatabaseAssignmentResult> TryAssignAsync(
-            AssignExistingPostgreSqlDatabase command, DateTimeOffset at, CancellationToken cancellationToken)
+            AssignExistingPostgreSqlDatabase command, DateTimeOffset at, CancellationToken cancellationToken, string? observedTarget = null)
         {
             AssignCalls++;
             return new(new PostgreSqlDatabaseAssignmentResult(PostgreSqlDatabaseAssignmentOutcome.Assigned,

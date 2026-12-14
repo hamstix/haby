@@ -1791,105 +1791,6 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         });
                 });
 
-            modelBuilder.Entity("Haby.Persistence.PostgreSql.PostgreSqlDatabaseRecoveryDecisionRow", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("uuid")
-                        .HasColumnName("id");
-
-                    b.Property<bool>("Acknowledged")
-                        .HasColumnType("boolean")
-                        .HasColumnName("acknowledged");
-
-                    b.Property<long?>("AppliedGeneration")
-                        .HasColumnType("bigint")
-                        .HasColumnName("applied_generation");
-
-                    b.Property<Guid>("AttemptId")
-                        .HasColumnType("uuid")
-                        .HasColumnName("attempt_id");
-
-                    b.Property<long>("AttemptNumber")
-                        .HasColumnType("bigint")
-                        .HasColumnName("attempt_number");
-
-                    b.Property<string>("AttemptOutcome")
-                        .IsRequired()
-                        .ValueGeneratedOnAdd()
-                        .HasMaxLength(32)
-                        .HasColumnType("character varying(32)")
-                        .HasDefaultValue("Uncertain")
-                        .HasColumnName("attempt_outcome");
-
-                    b.Property<DateTimeOffset>("DecidedAt")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("decided_at");
-
-                    b.Property<Guid>("DeploymentId")
-                        .HasColumnType("uuid")
-                        .HasColumnName("deployment_id");
-
-                    b.Property<long>("Generation")
-                        .HasColumnType("bigint")
-                        .HasColumnName("generation");
-
-                    b.Property<string>("Note")
-                        .IsRequired()
-                        .HasMaxLength(512)
-                        .HasColumnType("character varying(512)")
-                        .HasColumnName("note");
-
-                    b.Property<string>("OperationId")
-                        .IsRequired()
-                        .HasMaxLength(128)
-                        .HasColumnType("character varying(128)")
-                        .HasColumnName("operation_id");
-
-                    b.Property<string>("OperationState")
-                        .IsRequired()
-                        .ValueGeneratedOnAdd()
-                        .HasMaxLength(32)
-                        .HasColumnType("character varying(32)")
-                        .HasDefaultValue("Succeeded")
-                        .HasColumnName("operation_state");
-
-                    b.Property<string>("Reason")
-                        .IsRequired()
-                        .HasMaxLength(48)
-                        .HasColumnType("character varying(48)")
-                        .HasColumnName("reason");
-
-                    b.Property<string>("TechnicalActor")
-                        .IsRequired()
-                        .HasMaxLength(256)
-                        .HasColumnType("character varying(256)")
-                        .HasColumnName("technical_actor");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("AttemptId")
-                        .IsUnique();
-
-                    b.HasIndex("DeploymentId", "Generation", "OperationId")
-                        .IsUnique();
-
-                    b.ToTable("postgresql_database_recovery_decisions", null, t =>
-                        {
-                            t.HasCheckConstraint("CK_postgresql_recovery_acknowledged", "acknowledged = true");
-
-                            t.HasCheckConstraint("CK_postgresql_recovery_actor", "length(btrim(technical_actor)) > 0 AND length(technical_actor) <= 256");
-
-                            t.HasCheckConstraint("CK_postgresql_recovery_committed_state", "operation_state = 'Succeeded' AND (applied_generation IS NULL OR applied_generation = generation)");
-
-                            t.HasCheckConstraint("CK_postgresql_recovery_note", "length(btrim(note)) > 0 AND length(note) <= 512");
-
-                            t.HasCheckConstraint("CK_postgresql_recovery_reason", "reason = 'OperatorAcceptedExistingDatabase'");
-
-                            t.HasCheckConstraint("CK_postgresql_recovery_uncertain_attempt", "attempt_outcome = 'Uncertain'");
-                        });
-                });
-
             modelBuilder.Entity("Haby.Persistence.PostgreSql.ProfileAssignmentRow", b =>
                 {
                     b.Property<Guid>("EnvironmentRecordId")
@@ -2355,6 +2256,119 @@ namespace Haby.Persistence.PostgreSql.Migrations
                     b.HasIndex("ProviderInstanceId", "RevisionNumber", "EnvironmentRecordId");
 
                     b.ToTable("provider_revision_secret_refs", (string)null);
+                });
+
+            modelBuilder.Entity("Haby.Persistence.PostgreSql.ProvisionRecoveryDecisionRow", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("Acknowledged")
+                        .HasColumnType("boolean")
+                        .HasColumnName("acknowledged");
+
+                    b.Property<long?>("AppliedGeneration")
+                        .HasColumnType("bigint")
+                        .HasColumnName("applied_generation");
+
+                    b.Property<Guid>("AttemptId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("attempt_id");
+
+                    b.Property<long>("AttemptNumber")
+                        .HasColumnType("bigint")
+                        .HasColumnName("attempt_number");
+
+                    b.Property<string>("AttemptOutcome")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasDefaultValue("Uncertain")
+                        .HasColumnName("attempt_outcome");
+
+                    b.Property<DateTimeOffset>("DecidedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("decided_at");
+
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("deployment_id");
+
+                    b.Property<long>("Generation")
+                        .HasColumnType("bigint")
+                        .HasColumnName("generation");
+
+                    b.Property<string>("Note")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("note");
+
+                    b.Property<string>("ObservationId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("observation_id");
+
+                    b.Property<string>("OperationId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("operation_id");
+
+                    b.Property<string>("OperationState")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasDefaultValue("Succeeded")
+                        .HasColumnName("operation_state");
+
+                    b.Property<string>("OutputFingerprint")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("output_fingerprint");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(48)
+                        .HasColumnType("character varying(48)")
+                        .HasColumnName("reason");
+
+                    b.Property<string>("Target")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)")
+                        .HasColumnName("target");
+
+                    b.Property<string>("TechnicalActor")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)")
+                        .HasColumnName("technical_actor");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AttemptId")
+                        .IsUnique();
+
+                    b.HasIndex("DeploymentId", "Generation", "OperationId");
+
+                    b.ToTable("provision_recovery_decisions", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_provision_recovery_acknowledged", "reason NOT IN ('OperatorAcceptedExistingDatabase', 'OperatorAccepted') OR (acknowledged AND length(btrim(note)) > 0)");
+
+                            t.HasCheckConstraint("CK_provision_recovery_actor", "length(btrim(technical_actor)) > 0 AND length(technical_actor) <= 256");
+
+                            t.HasCheckConstraint("CK_provision_recovery_committed_state", "(reason = 'RetryAuthorized' AND operation_state = 'Pending' AND applied_generation IS NULL AND output_fingerprint IS NULL) OR (reason <> 'RetryAuthorized' AND operation_state = 'Succeeded' AND (applied_generation IS NULL OR applied_generation = generation))");
+
+                            t.HasCheckConstraint("CK_provision_recovery_observation", "(reason = 'OperatorAcceptedExistingDatabase' AND observation_id IS NULL AND target IS NULL AND output_fingerprint IS NULL) OR (observation_id IS NOT NULL AND length(observation_id) = 64 AND target IS NOT NULL AND length(btrim(target)) > 0)");
+
+                            t.HasCheckConstraint("CK_provision_recovery_reason", "reason IN ('OperatorAcceptedExistingDatabase', 'OperatorAccepted', 'ProviderConfirmed', 'RetryAuthorized')");
+
+                            t.HasCheckConstraint("CK_provision_recovery_uncertain_attempt", "attempt_outcome = 'Uncertain'");
+                        });
                 });
 
             modelBuilder.Entity("Haby.Persistence.PostgreSql.ResourceIdentityClaimRow", b =>
@@ -3549,22 +3563,6 @@ namespace Haby.Persistence.PostgreSql.Migrations
                     b.Navigation("Revision");
                 });
 
-            modelBuilder.Entity("Haby.Persistence.PostgreSql.PostgreSqlDatabaseRecoveryDecisionRow", b =>
-                {
-                    b.HasOne("Haby.Persistence.PostgreSql.DurableOperationAttemptRow", null)
-                        .WithMany()
-                        .HasForeignKey("AttemptId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
-                    b.HasOne("Haby.Persistence.PostgreSql.DurableOperationRow", null)
-                        .WithMany()
-                        .HasForeignKey("DeploymentId", "Generation", "OperationId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired()
-                        .HasConstraintName("FK_postgresql_database_recovery_decisions_durable_create_oper~1");
-                });
-
             modelBuilder.Entity("Haby.Persistence.PostgreSql.ProfileAssignmentRow", b =>
                 {
                     b.HasOne("Haby.Persistence.PostgreSql.EnvironmentRow", null)
@@ -3689,6 +3687,21 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .WithMany()
                         .HasForeignKey("ProviderInstanceId", "RevisionNumber", "EnvironmentRecordId")
                         .HasPrincipalKey("ProviderInstanceId", "RevisionNumber", "EnvironmentRecordId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Haby.Persistence.PostgreSql.ProvisionRecoveryDecisionRow", b =>
+                {
+                    b.HasOne("Haby.Persistence.PostgreSql.DurableOperationAttemptRow", null)
+                        .WithMany()
+                        .HasForeignKey("AttemptId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Haby.Persistence.PostgreSql.DurableOperationRow", null)
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "Generation", "OperationId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });

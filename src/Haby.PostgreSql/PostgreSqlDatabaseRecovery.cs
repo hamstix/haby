@@ -8,12 +8,45 @@ namespace Haby.PostgreSql;
 /// <summary>Manual assignment of one uncertain PostgreSQL Create; no SQL Create is reachable here.</summary>
 public sealed class PostgreSqlDatabaseRecovery(IDurableOperationJournal operations,
     IPostgreSqlDatabaseRecoveryJournal decisions,
-    IPostgreSqlDatabaseCreateTarget target, TimeProvider clock, DurableOperationSerialization serialization) : IPostgreSqlDatabaseRecovery
+    IPostgreSqlDatabaseCreateTarget target, TimeProvider clock, DurableOperationSerialization serialization)
+    : IPostgreSqlDatabaseRecovery, IProvisionRecoveryHandler
 {
     private static readonly Regex CredentialPattern = new(
         @"(?i)(password|passwd|pwd|secret|token|api[_-]?key|connection[_-]?string)\s*[:=]|postgres(?:ql)?://|-----BEGIN |(?:host|username|user id)\s*=.+;",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private readonly PostgreSqlDurableCreateInputResolver resolver = new();
+    public DurableActionExecutionKey Key => PostgreSqlDatabaseCreateAction.RegistrationKey;
+
+    public async ValueTask<ProvisionObservation> InspectAsync(ProvisionRecoveryTarget request, CancellationToken token)
+    {
+        var graph = request.Accepted.Graph;
+        if (graph.Baseline is not null || graph.ReusedResources.Count != 0 || graph.RetainedResources.Count != 0 ||
+            graph.Nodes is not [var only] || only.Id != request.Operation.Key.OperationId ||
+            only.Dependencies.Count != 0 || only.OutputReferences.Count != 0)
+            return new(ProvisionObservationState.Unknown);
+        var shape = await resolver.ResolveAsync(request.Operation.Key, request.Operation, token);
+        return shape.Input is { } input ? await ObserveDatabaseAsync(input, verifyIdentity: true, token) : new(ProvisionObservationState.Unknown);
+    }
+
+    private async ValueTask<ProvisionObservation> ObserveDatabaseAsync(PostgreSqlDatabaseCreateInput input, bool verifyIdentity,
+        CancellationToken token)
+    {
+        try
+        {
+            var absence = await target.CheckDatabaseAbsentAsync(input, token);
+            if (absence == PostgreSqlDatabaseAbsenceOutcome.Absent)
+                return new(ProvisionObservationState.Absent, input.DatabaseName);
+            if (absence != PostgreSqlDatabaseAbsenceOutcome.Present) return new(ProvisionObservationState.Unknown);
+            if (!verifyIdentity) return new(ProvisionObservationState.Exists, input.DatabaseName);
+            var exact = await target.ReadDatabaseEvidenceAsync(input, token);
+            // Catalog identity and current access establish compatibility, never the origin of CREATE.
+            return exact is not null && exact.DatabaseName == input.DatabaseName
+                ? new(ProvisionObservationState.Exists, $"{exact.DatabaseName}/{exact.DatabaseOid}/{exact.PublicSchemaOid}")
+                : new(ProvisionObservationState.Unknown);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception) { return new(ProvisionObservationState.Unknown); }
+    }
 
     public async ValueTask<PostgreSqlDatabaseRecoveryPreview?> InspectAsync(DurableOperationKey key,
         CancellationToken cancellationToken)
@@ -77,16 +110,13 @@ public sealed class PostgreSqlDatabaseRecovery(IDurableOperationJournal operatio
                 IsRecoveryAttempt(operation, attempt)) != 1)
             return Rejected();
 
-        PostgreSqlDatabaseAbsenceOutcome absence;
-        try { absence = await target.CheckDatabaseAbsentAsync(shape.Input, cancellationToken); }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (Exception) { return new(PostgreSqlDatabaseAssignmentOutcome.TargetUnavailable, null); }
-        if (absence == PostgreSqlDatabaseAbsenceOutcome.Absent)
+        var observation = await ObserveDatabaseAsync(shape.Input, verifyIdentity: false, cancellationToken);
+        if (observation.State == ProvisionObservationState.Absent)
             return new(PostgreSqlDatabaseAssignmentOutcome.DatabaseAbsent, null);
-        if (absence != PostgreSqlDatabaseAbsenceOutcome.Present)
+        if (observation.State != ProvisionObservationState.Exists)
             return new(PostgreSqlDatabaseAssignmentOutcome.TargetUnavailable, null);
 
-        return await decisions.TryAssignAsync(command, clock.GetUtcNow(), cancellationToken);
+        return await decisions.TryAssignAsync(command, clock.GetUtcNow(), cancellationToken, observation.Target);
     }
 
     private static bool IsRecoveryAttempt(DurableOperation operation, DurableOperationAttempt attempt) =>
@@ -135,7 +165,9 @@ public static class PostgreSqlDatabaseRecoveryServiceCollectionExtensions
     public static IServiceCollection AddPostgreSqlDatabaseRecovery(this IServiceCollection services)
     {
         services.AddPostgreSqlDatabaseCreateTarget();
-        services.TryAddSingleton<IPostgreSqlDatabaseRecovery, PostgreSqlDatabaseRecovery>();
+        services.TryAddSingleton<PostgreSqlDatabaseRecovery>();
+        services.TryAddSingleton<IPostgreSqlDatabaseRecovery>(provider => provider.GetRequiredService<PostgreSqlDatabaseRecovery>());
+        services.AddSingleton<IProvisionRecoveryHandler>(provider => provider.GetRequiredService<PostgreSqlDatabaseRecovery>());
         return services;
     }
 }

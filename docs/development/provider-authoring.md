@@ -132,3 +132,42 @@ both producers. See
 [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md) and
 [ADR-068](../adr/0068-one-active-execution-per-deployment.md) for the durable
 boundaries and current action authority requirements.
+
+## Recover an uncertain Provision effect
+
+Implement `IProvisionRecoveryHandler` for the exact registered Provision
+action and implementation. Register it alongside the normal action and typed
+output validator. A codec, action description or execution registration alone
+does not provide recovery support. See the [synthetic account example](../../tools/Haby.Operator.Composition.Sample/ProvisionRecoveryAdapter.cs).
+It passes the accepted key, pinned Provider revision, action payload and
+original attempt to the adapter. The read-only inspection uses the same service
+identity as the action. Its result has a safe identity and a typed output when
+the operation requires one.
+
+- Return `Confirmed` only when external evidence ties the effect to this
+  attempt. A matching name, password or grant does not establish that tie.
+- Return `Exists` for a compatible identity with verified access and output
+  and unknown origin. An operator must explicitly accept responsibility.
+  Return `Conflict` for known foreign or incompatible state and `Unknown`
+  when evidence, registration or credentials cannot establish a result.
+- Mark an `Absent` observation retry-safe only with a Provider-specific
+  guarantee that the earlier request cannot still take effect or that the
+  same external idempotency key prevents duplicate effects. PostgreSQL database
+  Create has no such opt-in. The sample's service boundary must positively
+  establish that the earlier request cannot finish.
+
+Haby ties the decision to the inspected identity, exact attempt and fresh
+catalog authority. It atomically stores the audit and typed result or a single
+retry authorization, keeping the original attempt evidence. A typed dependent
+operation can continue after accepted evidence. Operator acceptance does not
+create lifecycle or delivery authority. Ordinary Execute retains the only
+dispatch boundary. Exact decision replay reads the immutable receipt and does
+not probe or mutate the service again.
+
+The [operator recovery procedure](alpha-operator-local.md#explicit-recovery-of-one-uncertain-operation)
+and [ADR-072](../adr/0072-operator-assisted-provision-recovery.md) describe the
+supported public calls and PostgreSQL limits. The published sample project
+builds the typed adapter. The focused
+`Public_provision_recovery_keeps_original_attempt_and_advances_through_ordinary_execute`
+case supplies a controlled external service and calls the real public Host
+against an isolated PostgreSQL catalog.

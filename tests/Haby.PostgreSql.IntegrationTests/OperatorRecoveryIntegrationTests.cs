@@ -306,7 +306,7 @@ public sealed partial class OperatorHostIntegrationTests
         await using var scenario = await ExecutionScenarioAsync();
         var key = await UncertainRecoveryOperation(scenario, created: true);
         var role = "recovery_reader_" + Guid.NewGuid().ToString("N");
-        await ExecutionSql(scenario.Connection, $"CREATE ROLE {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT ALL ON ALL TABLES IN SCHEMA public TO {role}; REVOKE INSERT ON postgresql_database_recovery_decisions FROM {role}");
+        await ExecutionSql(scenario.Connection, $"CREATE ROLE {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT ALL ON ALL TABLES IN SCHEMA public TO {role}; REVOKE INSERT ON provision_recovery_decisions FROM {role}");
         var restricted = new Npgsql.NpgsqlConnectionStringBuilder(scenario.Connection) { Options = "-c role=" + role }.ConnectionString;
         using var logs = new ExecutionLogs();
         await using var host = await StartExecutionLoggedHost(restricted, scenario.CertificatePath, logs);
@@ -423,23 +423,23 @@ public sealed partial class OperatorHostIntegrationTests
             SELECT jsonb_build_object(
                 'operations', (SELECT jsonb_agg(to_jsonb(o)) FROM durable_create_operations o),
                 'attempts', (SELECT jsonb_agg(to_jsonb(a)) FROM durable_create_operation_attempts a),
-                'decisions', (SELECT jsonb_agg(to_jsonb(d)) FROM postgresql_database_recovery_decisions d),
+                'decisions', (SELECT jsonb_agg(to_jsonb(d)) FROM provision_recovery_decisions d),
                 'deployments', (SELECT jsonb_agg(to_jsonb(p)) FROM application_deployments p))::text
             """))!;
 
     private static async Task AssertRecoveredCatalog(ExecutionScenario scenario)
     {
         await AssertExecutionCatalog(scenario, exists: true, applied: true, dispatched: 1);
-        Assert.Equal(1L, await ExecutionScalar(scenario.Connection, "SELECT count(*) FROM postgresql_database_recovery_decisions"));
+        Assert.Equal(1L, await ExecutionScalar(scenario.Connection, "SELECT count(*) FROM provision_recovery_decisions"));
         Assert.Equal("Succeeded", await ExecutionScalar(scenario.Connection, "SELECT state FROM durable_create_operations"));
         Assert.Equal("Uncertain", await ExecutionScalar(scenario.Connection, "SELECT outcome FROM durable_create_operation_attempts"));
-        Assert.Equal(RecoveryNote, await ExecutionScalar(scenario.Connection, "SELECT note FROM postgresql_database_recovery_decisions"));
-        Assert.Equal(true, await ExecutionScalar(scenario.Connection, "SELECT acknowledged FROM postgresql_database_recovery_decisions"));
+        Assert.Equal(RecoveryNote, await ExecutionScalar(scenario.Connection, "SELECT note FROM provision_recovery_decisions"));
+        Assert.Equal(true, await ExecutionScalar(scenario.Connection, "SELECT acknowledged FROM provision_recovery_decisions"));
         Assert.Equal(1L, await ExecutionScalar(scenario.Connection, "SELECT count(*) FROM generation_stage_checkpoints WHERE stage = 'ResourcesReady'"));
         var proof = ResourcesReadyCheckpointCodec.Decode((string)(await ExecutionScalar(scenario.Connection, "SELECT evidence_json FROM generation_stage_checkpoints"))!);
         var result = Assert.Single(Assert.Single(proof.Resources).Operations);
         Assert.Equal("db-create", result.OperationId);
-        Assert.Equal((Guid)(await ExecutionScalar(scenario.Connection, "SELECT id FROM postgresql_database_recovery_decisions"))!, result.RecoveryDecisionId);
+        Assert.Equal((Guid)(await ExecutionScalar(scenario.Connection, "SELECT id FROM provision_recovery_decisions"))!, result.RecoveryDecisionId);
         Assert.Equal((Guid)(await ExecutionScalar(scenario.Connection, "SELECT attempt_id FROM durable_create_operation_attempts"))!, result.AttemptId);
         Assert.Empty(result.Outputs); // Accepted standalone recovery intentionally has no original success output.
     }

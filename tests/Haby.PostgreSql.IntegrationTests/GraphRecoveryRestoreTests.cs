@@ -137,7 +137,7 @@ public sealed partial class OperatorHostIntegrationTests
             Assert.Equal(RecoveryStatus.Rejected, (await client.AssignExistingOperationAsync(assignment)).Status);
             Assert.Equal(before, await RestoreCatalogDigests(restored, false));
             await using var verify = await fresh.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
-            Assert.Empty(await verify.PostgreSqlDatabaseRecoveryDecisions.AsNoTracking().ToArrayAsync());
+            Assert.Empty(await verify.ProvisionRecoveryDecisions.AsNoTracking().ToArrayAsync());
             Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         }
         finally { await fixture.RunClientUtilityAsync("rm", "-rf", directory); }
