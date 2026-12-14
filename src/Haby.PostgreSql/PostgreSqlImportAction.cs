@@ -122,11 +122,10 @@ public static class PostgreSqlImportServices
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IResourceImportPreparer, PostgreSqlImportPreparer>());
         services.TryAddSingleton<PrepareResourceImport>();
         services.TryAddSingleton<IPostgreSqlImportFaultHooks, NullPostgreSqlImportFaultHooks>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IDurableResourceReuseVerifier, PostgreSqlImportReuseVerifier>());
         foreach (var type in new[] { PostgreSqlDatabaseContract.Id, PostgreSqlApplicationLoginContract.Id })
         {
             services.AddSingleton<IDurableActionAdmissionHandler>(new PostgreSqlImportAdmission(type));
-            services.AddSingleton<IDurableResourceReuseVerifier>(p => new PostgreSqlImportReuseVerifier(type,
-                p.GetRequiredService<PostgreSqlImportVerifier>(), p.GetRequiredService<IPostgreSqlImportFaultHooks>()));
             services.AddSingleton<IDurableActionHandler>(p => new PostgreSqlImportAction(type, p.GetRequiredService<IDurableOperationJournal>(),
                 p.GetRequiredService<IExternalOperationOutputs>(), p.GetRequiredService<IResourceObservationAcceptance>(), p.GetRequiredService<PostgreSqlImportVerifier>(),
                 p.GetRequiredService<IProviderConfigurationStore>(), p.GetRequiredService<IPostgreSqlImportFaultHooks>(), p.GetRequiredService<TimeProvider>()));

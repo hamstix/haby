@@ -39,6 +39,34 @@ internal static class DurableOperationTransitions
         if (!await PostgreSqlReuseVerificationScopes.BeforeAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value,
             key.OperationId, PostgreSqlReuseVerificationScopes.Transition.Begin, token, verification: verification)) return null;
         if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, token)) return null;
+        return await BeginStateAsync(db, key, at, token, actor, updatePermit, verification);
+    }
+
+    internal static async Task<DurableOperationRow?> AdmitSubmitActionAsync(ManifestCatalogDbContext db, DurableOperationKey key,
+        WorkloadSubmitInvocation invocation, DateTimeOffset at, string actor, IProviderConfigurationCodec[] codecs, CancellationToken token)
+    {
+        if (db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel != System.Data.IsolationLevel.RepeatableRead ||
+            !invocation.Binds(key) || !await invocation.HasCurrentAuthorityAsync(db, codecs, token) ||
+            !await ImportAdmissionAuthority.BeforeExecutionAsync(db, invocation.Source.DeploymentId, key.Generation.Value, key.OperationId, token))
+            return null;
+        var row = await BeginStateAsync(db, key, at, token, actor, updatePermit: false);
+        if (row?.CurrentAttemptId is not { } attempt || !await WriteMarkerAsync(db, key, attempt, at, token)) return null;
+        row.State = nameof(DurableOperationState.Dispatching);
+        row.DispatchedAt = at;
+        row.UpdatedAt = at;
+        return row;
+    }
+
+    internal static async Task<bool> ConfirmSubmitActionAsync(ManifestCatalogDbContext db, DurableOperationKey key, Guid attempt,
+        WorkloadSubmitInvocation invocation, DateTimeOffset at, bool observation, IProviderConfigurationCodec[] codecs, CancellationToken token)
+    {
+        if (!invocation.Binds(key) || !await invocation.HasCurrentAuthorityAsync(db, codecs, token)) return false;
+        return await ConfirmCoreAsync(db, key, attempt, at, observation, token);
+    }
+
+    private static async Task<DurableOperationRow?> BeginStateAsync(ManifestCatalogDbContext db, DurableOperationKey key,
+        DateTimeOffset at, CancellationToken token, string? actor, bool updatePermit, ResourceReuseValidationResult? verification = null)
+    {
         var attempt = Guid.CreateVersion7();
         var changed = await Operation(db, key).Where(x => x.State == nameof(DurableOperationState.Pending) || x.State == nameof(DurableOperationState.Preparing))
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, nameof(DurableOperationState.Preparing))

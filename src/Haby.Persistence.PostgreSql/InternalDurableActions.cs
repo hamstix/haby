@@ -80,22 +80,39 @@ internal sealed partial class InternalDurableActions(
             throw new InvalidDataException("Execution no longer authorizes action acceptance.");
         var proof = await DurableAggregateCompletion.ReadAsync(db, generation, token, true)
             ?? throw new InvalidDataException("Resource-stage proof unavailable.");
+        var actionRow = await ReadOrPrepareIntentAsync(db, generation, proof, key, subject, action, request, actor, token);
+        if (actionRow.Operation is null)
+        {
+            _ = await LoadAsync(db, key, token);
+            return key;
+        }
+        await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested(); await transaction.CommitAsync(CancellationToken.None);
+        return key;
+    }
+
+    private sealed record PreparedIntent(DurableActionIntentRow Intent, DurableOperationRow? Operation, InternalActionContext? Context,
+        IInternalActionHandler? Handler);
+
+    private async Task<PreparedIntent> ReadOrPrepareIntentAsync(ManifestCatalogDbContext db, DeploymentGenerationRow generation,
+        ResourcesReadyCheckpoint proof, DurableOperationKey key, ProviderInput subject, string action, string request, string? actor,
+        CancellationToken token, WorkloadSubmitInvocation? submission = null)
+    {
+        var deployment = generation.DeploymentId;
         var old = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == key.Generation.Value && x.RequestId == request, token);
         if (old is not null)
         {
             if (Subject(old) != subject || old.ActionContract != action || old.OperationId != key.OperationId.Value)
                 throw new InvalidDataException("Conflicting immutable action request.");
-            _ = await LoadAsync(db, key, token);
-            return key;
+            return new(old, null, null, null);
         }
-        var acceptedGraph = DurableOperationGraphCodec.Decode(generation.GraphJson);
+        var acceptedGraph = submission?.Graph ?? DurableOperationGraphCodec.Decode(generation.GraphJson);
         var targetActions = handlers.Where(h => h is IInternalReadinessHandler).Select(h => h.Contract.Action).ToArray();
         if ((acceptedGraph.WorkloadUpdate is not null || acceptedGraph.Correction is not null) &&
             await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation.Generation &&
                 x.SubjectKind == "Workload" && targetActions.Contains(x.ActionContract) && subject is ProviderInput.Workload && x.Component == ((ProviderInput.Workload)subject).Component.Value && x.LocalId == ((ProviderInput.Workload)subject).Id.Value, token))
             throw new InvalidDataException("An update action already owns this generation target.");
         var marker = Guid.CreateVersion7(); var managed = Guid.CreateVersion7();
-        var exact = await ContextAsync(db, generation, key, subject, action, marker, managed, token);
+        var exact = await ContextAsync(db, generation, key, subject, action, marker, managed, token, submission: submission);
         await RequireCurrentRuntimeAsync(db, exact.Context, token);
         if (subject is ProviderInput.Workload workload)
         {
@@ -111,15 +128,15 @@ internal sealed partial class InternalDurableActions(
         if (payload.Length is 0 or > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(payload) > 1_048_576 || !exact.Handler.Validate(exact.Context, payload)) throw new InvalidDataException("Action intent refused.");
         var contract = exact.Handler.Contract;
         var at = Now();
-        db.DurableOperations.Add(new()
+        var operation = new DurableOperationRow
         {
             DeploymentId = deployment,
             Generation = key.Generation.Value,
             OperationId = key.OperationId.Value,
             CreatedAt = at,
             State = nameof(DurableOperationState.Pending)
-        });
-        db.ActionIntents.Add(new()
+        };
+        var intent = new DurableActionIntentRow
         {
             DeploymentId = deployment,
             Generation = key.Generation.Value,
@@ -147,9 +164,10 @@ internal sealed partial class InternalDurableActions(
             PlacementId = exact.Context.Provider.Placement is { } placement ? InternalPlacementInput.Decode(placement).Id : null,
             CreatedAt = at,
             Actor = actor
-        });
-        await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested(); await transaction.CommitAsync(CancellationToken.None);
-        return key;
+        };
+        db.DurableOperations.Add(operation);
+        db.ActionIntents.Add(intent);
+        return new(intent, operation, exact.Context, exact.Handler);
     }
 
     internal ValueTask<InternalActionResult> ExecuteAsync(DurableOperationKey key, CancellationToken token) =>
@@ -157,34 +175,16 @@ internal sealed partial class InternalDurableActions(
     internal ValueTask<InternalActionResult> RecoverByObservationAsync(DurableOperationKey key, CancellationToken token) =>
         serialization.RunAsync(key, () => ExecuteCoreAsync(key, true, token), token);
 
-    internal async ValueTask<InternalActionResult> ExecuteCoreAsync(DurableOperationKey key, bool observationOnly, CancellationToken token, string? actor = null,
-        PublicationFailureTiming? identityTiming = null, bool routePendingUpdate = false, PublicationFailureTiming? deploymentTiming = null)
+    internal async ValueTask<InternalActionResult> ExecuteCoreAsync(DurableOperationKey key, bool observationOnly, CancellationToken token, string? actor = null)
     {
-        deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.PendingProbe);
-        if (routePendingUpdate && !observationOnly && await RoutePendingUpdateAsync(key, actor, token) is { } pending)
-        {
-            using var verification = await new PostgreSqlDurableOperationJournal(contexts, resourceOutputs, typedCodecs, reuseVerifiers)
-                .ValidateInternalReuseAsync(key.DeploymentId, key.Generation, resourceAdmission, token, key.OperationId, pendingUpdate: pending);
-            deploymentTiming?.CompleteDeployment();
-            if (verification.Status != ResourceReuseValidationStatus.Confirmed) return ReuseRefusal(verification.Status);
-            deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.LockedMarker);
-            var admitted = await AdmitExternalActionAsync(key, pending.Intent, actor, verification, token, pending);
-            deploymentTiming?.CompleteDeployment();
-            return await DispatchAsync(key, admitted, actor, verification, token, identityTiming, deploymentTiming);
-        }
-
-        deploymentTiming?.CompleteDeployment();
-        deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.ActionRead);
         Loaded loaded;
         await using (var db = await contexts.CreateDbContextAsync(token)) loaded = await LoadAsync(db, key, token);
         if (loaded.Operation.State == nameof(DurableOperationState.Succeeded))
         {
             var terminal = await TerminalAsync(key, loaded, token);
-            deploymentTiming?.CompleteDeployment();
             return terminal;
         }
         using var reuse = await VerifyReuseAsync(key, token, operation: true);
-        deploymentTiming?.CompleteDeployment();
         if (reuse.Status != ResourceReuseValidationStatus.Confirmed)
             return ReuseRefusal(reuse.Status);
         var uncertain = loaded.Operation.State is nameof(DurableOperationState.Dispatching) or nameof(DurableOperationState.NeedsAttention);
@@ -194,9 +194,7 @@ internal sealed partial class InternalDurableActions(
             if (!loaded.Handler.ObservationRecovery) return new(InternalActionOutcome.NotConfirmed, "manual-recovery-required");
             if (DeploymentExecutionScope.Current is not null && loaded.Operation.State == nameof(DurableOperationState.Dispatching))
             {
-                InternalActionResult seen;
-                using (identityTiming?.Measure(SubmissionPrefixTimingStage.IdentityProvider))
-                    seen = await loaded.Handler.ObserveAsync(loaded.Context, loaded.Intent.Payload, token);
+                var seen = await loaded.Handler.ObserveAsync(loaded.Context, loaded.Intent.Payload, token);
                 return seen.Outcome == InternalActionOutcome.Confirmed
                     ? await PublishAsync(key, loaded, seen, true, token, actor, reuse, observeMarkedAttempt: true)
                     : new(InternalActionOutcome.NotConfirmed, "dispatch-pending");
@@ -212,13 +210,10 @@ internal sealed partial class InternalDurableActions(
                 token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
             }
             // No catalog connection is retained over the API read.
-            InternalActionResult observed;
-            using (identityTiming?.Measure(SubmissionPrefixTimingStage.IdentityProvider))
-                observed = await loaded.Handler.ObserveAsync(loaded.Context, loaded.Intent.Payload, token);
+            var observed = await loaded.Handler.ObserveAsync(loaded.Context, loaded.Intent.Payload, token);
             return await PublishAsync(key, loaded, observed, true, token, actor, reuse);
         }
         if (loaded.Operation.State is not (nameof(DurableOperationState.Pending) or nameof(DurableOperationState.Preparing))) return new(InternalActionOutcome.Refused, "terminal-failure");
-        deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.LockedMarker);
         if (DeploymentExecutionScope.Current is not null)
         {
             loaded = await AdmitExternalActionAsync(key, loaded.Intent, actor, reuse, token);
@@ -248,8 +243,7 @@ internal sealed partial class InternalDurableActions(
                 token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
             }
         }
-        deploymentTiming?.CompleteDeployment();
-        return await DispatchAsync(key, loaded, actor, reuse, token, identityTiming, deploymentTiming);
+        return await DispatchAsync(key, loaded, actor, reuse, token);
     }
 
     private static InternalActionResult ReuseRefusal(ResourceReuseValidationStatus status) =>
@@ -257,25 +251,13 @@ internal sealed partial class InternalDurableActions(
             status switch { ResourceReuseValidationStatus.Conflict => "resource-reuse-conflict", ResourceReuseValidationStatus.Connectivity => "resource-reuse-connectivity", _ => "resource-reuse-unavailable" });
 
     private async Task<InternalActionResult> DispatchAsync(DurableOperationKey key, Loaded loaded, string? actor,
-        ResourceReuseValidationResult reuse, CancellationToken token, PublicationFailureTiming? identityTiming,
-        PublicationFailureTiming? deploymentTiming)
+        ResourceReuseValidationResult reuse, CancellationToken token)
     {
         fault?.Invoke(InternalActionFault.AfterMarkerCommit);
-        InternalActionResult result;
-        deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.Handler);
-        using (identityTiming?.Measure(SubmissionPrefixTimingStage.IdentityProvider))
-            result = await loaded.Handler.ExecuteAsync(loaded.Context, loaded.Intent.Payload, token);
-        deploymentTiming?.CompleteDeployment();
+        var result = await loaded.Handler.ExecuteAsync(loaded.Context, loaded.Intent.Payload, token);
         fault?.Invoke(InternalActionFault.AfterExternalResult);
         if (result.Outcome == InternalActionOutcome.Confirmed)
-        {
-            deploymentTiming?.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
-            var confirmationTiming = loaded.Handler is IInternalReadinessHandler && loaded.Handler.UpdatesObject &&
-                loaded.Context.Update is { Correction: null } ? deploymentTiming : null;
-            var confirmation = await PublishAsync(key, loaded, result, false, token, actor, reuse, confirmationTiming: confirmationTiming);
-            deploymentTiming?.CompleteDeployment();
-            return confirmation;
-        }
+            return await PublishAsync(key, loaded, result, false, token, actor, reuse);
         // Even a pre-send or positively rejected kernel result cannot reopen this durable barrier.
         // Keeping it uncertain is conservative and permits observation, never another write.
         await using (var db = await contexts.CreateDbContextAsync(token))
@@ -290,16 +272,14 @@ internal sealed partial class InternalDurableActions(
     }
 
     private async Task<Loaded> AdmitExternalActionAsync(DurableOperationKey key, DurableActionIntentRow intent, string? actor,
-        ResourceReuseValidationResult reuse, CancellationToken token, PendingUpdateRoute? pending = null)
+        ResourceReuseValidationResult reuse, CancellationToken token)
     {
         await using var db = await contexts.CreateDbContextAsync(token);
         await using var tx = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
         await DurableAggregateCompletion.LockAsync(db, intent.DeploymentId, token);
-        if (pending is not null && !await pending.IsCurrentAsync(db, token))
-            throw new InvalidDataException("Pending update no longer authorizes dispatch admission.");
-        var exact = await LoadAsync(db, key, token, adoptionAdmission: true);
+        var exact = await LoadAsync(db, key, token);
         await RequireCurrentRuntimeAsync(db, exact.Context, token);
-        if (exact.Intent.Payload != intent.Payload || pending is not null && !pending.Matches(exact.Intent) ||
+        if (exact.Intent.Payload != intent.Payload ||
             await DurableOperationTransitions.AdmitInternalActionAsync(db, key, Now(), token, actor, reuse) is not { } admitted)
             throw new InvalidDataException("Dispatch admission refused.");
         var permit = await PostgreSqlReuseVerificationScopes.ReadUpdatedAsync(db, key, token, begun: true, verification: reuse);
@@ -311,9 +291,8 @@ internal sealed partial class InternalDurableActions(
     }
 
     private async ValueTask<InternalActionResult> PublishAsync(DurableOperationKey key, Loaded dispatched, InternalActionResult result, bool observation, CancellationToken token, string? actor, ResourceReuseValidationResult verification,
-        bool observeMarkedAttempt = false, PublicationFailureTiming? confirmationTiming = null)
+        bool observeMarkedAttempt = false)
     {
-        confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Setup);
         if (result.Code.Length is 0 or > 128 || result.Code.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '.')))
             throw new InvalidDataException("Invalid bounded action outcome.");
         if (observation && result.Outcome is not (InternalActionOutcome.Confirmed or InternalActionOutcome.Unavailable or InternalActionOutcome.NotConfirmed or InternalActionOutcome.Refused))
@@ -321,29 +300,19 @@ internal sealed partial class InternalDurableActions(
         var confirmed = result.Outcome == InternalActionOutcome.Confirmed;
         if (confirmed && (result.Receipt is null || result.Receipt.Length > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(result.Receipt) > 1_048_576 ||
             !dispatched.Handler.ValidateReceipt(dispatched.Context, dispatched.Intent.Payload, result.Receipt, observation))) throw new InvalidDataException("Action receipt refused.");
-        var scoped = confirmed && !observation && IsDirectConfirmationTarget(dispatched)
-            ? await CapturePostResponseConfirmationAsync(key, dispatched, token) : null;
         await using var db = await contexts.CreateDbContextAsync(token);
         await using var tx = await db.Database.BeginTransactionAsync(token);
-        confirmationTiming?.CompleteConfirmation();
-        confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Lock);
         await DurableAggregateCompletion.LockAsync(db, dispatched.Intent.DeploymentId, token);
-        confirmationTiming?.CompleteConfirmation();
-        confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Load);
-        var loaded = scoped is { } proof ? await RefreshPostResponseConfirmationAsync(db, key, dispatched, proof, token)
-            : await LoadAsync(db, key, token);
+        var loaded = await LoadAsync(db, key, token);
         if (loaded.Operation.State == nameof(DurableOperationState.Succeeded))
         {
             var terminal = await TerminalAsync(db, loaded, token);
-            confirmationTiming?.CompleteConfirmation();
             return terminal;
         }
         if (loaded.Operation.CurrentAttemptId != dispatched.Operation.CurrentAttemptId || loaded.Intent.Payload != dispatched.Intent.Payload)
             throw new InvalidDataException("Stale action result.");
         var attempt = loaded.Operation.CurrentAttemptId ?? throw new InvalidDataException("Missing dispatched attempt.");
         var at = Now();
-        confirmationTiming?.CompleteConfirmation();
-        confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Write);
         if (observation)
         {
             if (observeMarkedAttempt && loaded.Operation.State == nameof(DurableOperationState.Dispatching))
@@ -357,58 +326,65 @@ internal sealed partial class InternalDurableActions(
                 !await db.DurableOperationAttempts.AsNoTracking().AnyAsync(x => x.AttemptId == attempt && x.DeploymentId == loaded.Intent.DeploymentId &&
                     x.Generation == key.Generation.Value && x.OperationId == key.OperationId.Value && x.Outcome == nameof(DurableAttemptOutcome.Uncertain), token))
                 throw new InvalidDataException("Observation has no uncertain dispatch authority.");
-            var ordinal = (await db.ActionObservations.Where(x => x.DeploymentId == loaded.Intent.DeploymentId && x.Generation == key.Generation.Value &&
-                x.OperationId == key.OperationId.Value).MaxAsync(x => (long?)x.Ordinal, token) ?? 0) + 1;
-            db.ActionObservations.Add(new()
-            {
-                Id = Guid.CreateVersion7(),
-                DeploymentId = loaded.Intent.DeploymentId,
-                Generation = key.Generation.Value,
-                OperationId = key.OperationId.Value,
-                AttemptId = attempt,
-                Ordinal = ordinal,
-                At = at,
-                Confirmed = confirmed,
-                FormatVersion = 1,
-                Outcome = result.Outcome.ToString(),
-                Code = result.Code,
-                Receipt = confirmed ? result.Receipt : null,
-                Actor = actor
-            });
+            await RecordActionObservationAsync(db, key, loaded.Intent, attempt, result, at, actor, token);
         }
         if (confirmed)
         {
             if (!loaded.Handler.ValidateReceipt(loaded.Context, loaded.Intent.Payload, result.Receipt!, observation) ||
                 !await DurableOperationTransitions.ConfirmAsync(db, key, attempt, at, observation, token, verification)) throw new InvalidDataException("Action completion refused.");
-            await AcceptIdentityAsync(db, loaded, result.Receipt!, token);
-            await AcceptObjectAsync(db, loaded, result.Receipt!, token);
-            db.OperationOutputs.Add(new()
-            {
-                DeploymentId = loaded.Intent.DeploymentId,
-                Generation = key.Generation.Value,
-                OperationId = key.OperationId.Value,
-                Contract = loaded.Intent.OutputContract,
-                Key = "receipt",
-                Payload = result.Receipt!
-            });
+            await WriteConfirmedEffectAsync(db, loaded, result.Receipt!, token);
         }
         await db.SaveChangesAsync(token);
-        confirmationTiming?.CompleteConfirmation();
         if (confirmed && loaded.Handler is IInternalReadinessHandler)
         {
-            confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Capture);
             var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == loaded.Intent.DeploymentId && x.Generation == key.Generation.Value, token);
             _ = await CaptureSubmittedAsync(db, source, token);
             await db.SaveChangesAsync(token);
-            confirmationTiming?.CompleteConfirmation();
         }
         fault?.Invoke(InternalActionFault.BeforeCompletionCommit);
         token.ThrowIfCancellationRequested();
-        confirmationTiming?.EnterConfirmation(SubmissionConfirmationBoundary.Commit);
         await tx.CommitAsync(CancellationToken.None);
-        confirmationTiming?.CompleteConfirmation();
         fault?.Invoke(InternalActionFault.AfterCompletionCommit);
         return confirmed ? new(InternalActionOutcome.Confirmed, "confirmed", result.Receipt) : result with { Receipt = null };
+    }
+
+    private static async Task RecordActionObservationAsync(ManifestCatalogDbContext db, DurableOperationKey key,
+        DurableActionIntentRow intent, Guid attempt, InternalActionResult result, DateTimeOffset at, string? actor, CancellationToken token)
+    {
+        var confirmed = result.Outcome == InternalActionOutcome.Confirmed;
+        var ordinal = (await db.ActionObservations.Where(x => x.DeploymentId == intent.DeploymentId && x.Generation == key.Generation.Value &&
+            x.OperationId == key.OperationId.Value).MaxAsync(x => (long?)x.Ordinal, token) ?? 0) + 1;
+        db.ActionObservations.Add(new()
+        {
+            Id = Guid.CreateVersion7(),
+            DeploymentId = intent.DeploymentId,
+            Generation = key.Generation.Value,
+            OperationId = key.OperationId.Value,
+            AttemptId = attempt,
+            Ordinal = ordinal,
+            At = at,
+            Confirmed = confirmed,
+            FormatVersion = 1,
+            Outcome = result.Outcome.ToString(),
+            Code = result.Code,
+            Receipt = confirmed ? result.Receipt : null,
+            Actor = actor
+        });
+    }
+
+    private static async Task WriteConfirmedEffectAsync(ManifestCatalogDbContext db, Loaded loaded, string receipt, CancellationToken token)
+    {
+        await AcceptIdentityAsync(db, loaded, receipt, token);
+        await AcceptObjectAsync(db, loaded, receipt, token);
+        db.OperationOutputs.Add(new()
+        {
+            DeploymentId = loaded.Intent.DeploymentId,
+            Generation = loaded.Intent.Generation,
+            OperationId = loaded.Intent.OperationId,
+            Contract = loaded.Intent.OutputContract,
+            Key = "receipt",
+            Payload = receipt
+        });
     }
 
     private async ValueTask<InternalActionResult> TerminalAsync(DurableOperationKey key, Loaded loaded, CancellationToken token)

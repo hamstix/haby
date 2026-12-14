@@ -195,10 +195,11 @@ internal sealed partial class InternalDurableActions
         WaitSubmissionProof? proof, CancellationToken token) =>
         InspectSubmittedAsync(db, source, true, token, completedRead: true, waitProof: proof);
 
-    private async Task<SubmittedSet> InspectSubmittedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        bool persist, CancellationToken token, bool completedRead = false, WaitSubmissionProof? waitProof = null)
+    private async Task<SubmittedSet> InspectSubmittedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, bool persist, CancellationToken token,
+        bool completedRead = false, WaitSubmissionProof? waitProof = null, WorkloadSubmitInvocation? submission = null, Loaded? provisional = null)
     {
-        source = await InternalGenerationAuthority.RequireStageReadAsync(db, source, token);
+        source = submission is null ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) :
+            await submission.RequireSourceAsync(db, token);
         var targets = Targets(source); var confirmed = new List<SubmittedMember>();
         var intents = await SubmittedIntentsAsync(db, source, token);
         foreach (var subject in targets)
@@ -207,9 +208,15 @@ internal sealed partial class InternalDurableActions
             if (candidate is null) continue;
             var key = new DurableOperationKey(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
                 DeploymentGeneration.Create(source.Generation), OperationId.Create(candidate.OperationId));
-            var loaded = waitProof is not null ? await RebindWaitSubmittedActionAsync(db, source, key, candidate, waitProof, token) : null;
-            loaded ??= completedRead ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token);
-            if (loaded.Operation.State != nameof(DurableOperationState.Succeeded)) continue;
+            Loaded? loaded;
+            if (submission is not null)
+                loaded = await ReadSubmitTargetAsync(db, submission, source, key, candidate, provisional, token);
+            else
+            {
+                loaded = waitProof is not null ? await RebindWaitSubmittedActionAsync(db, source, key, candidate, waitProof, token) : null;
+                loaded ??= completedRead ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token);
+            }
+            if (loaded is null || loaded.Operation.State != nameof(DurableOperationState.Succeeded)) continue;
             var result = await TerminalAsync(db, loaded, token); // Catalog-only proof; no terminal replay I/O.
             var observation = await db.ActionObservations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
                 x.Generation == source.Generation && x.OperationId == candidate.OperationId && x.Confirmed, token);

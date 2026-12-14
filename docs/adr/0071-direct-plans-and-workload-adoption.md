@@ -2,7 +2,7 @@
 
 - Status: Accepted for P3.5 on 2026-12-13. Implementation is pending.
 - Scope: one Environment and one Application per Plan.
-- Changes ADR-010, 016, 045, 049, 054, 058 and 062–068 where specified below.
+- Changes ADR-010, 016, 045, 049, 054, 058 and 062вЂ“068 where specified below.
   ADR-033, 035, 050, 052, 053 and 069 still apply.
 
 ## Why simplify
@@ -13,7 +13,7 @@ manifest. A second adoption path models how an old application reads settings.
 All three add state to recover, validate and test. Remove these responsibilities
 before adding parameter resolution.
 
-## 1–5. One proposal, one acceptance
+## 1вЂ“5. One proposal, one acceptance
 
 An immutable ManifestRevision and installation inputs produce one immutable
 Plan. Commit accepts that Plan. Execute advances the desired generation to
@@ -46,7 +46,7 @@ in bounded batches synchronized with Commit. Never remove an accepted input or
 live credential. Keep ordinary secret-free audit, without a separate history of
 failed import preparation.
 
-## 6–7. Direct acquisition and operator path
+## 6вЂ“7. Direct acquisition and operator path
 
 Remove ImportRequest, request identifiers, pre-Commit supersession, import stage
 commands and dedicated import correction APIs. One call accepts typed non-secret
@@ -118,7 +118,7 @@ delivery authorization remain separate. Before Commit, correct inputs by creatin
 a fresh Plan and supplying protected values again (#296). Reimport only a changed
 manifest under a new version.
 
-## 8–12. Execution, cost and Provider development
+## 8вЂ“12. Execution, cost and Provider development
 
 Use the accepted Plan as the immutable input source. Generation holds execution
 state and the Plan reference. Keep evidence needed for restart, attempts and
@@ -126,6 +126,14 @@ original producers. Remove redundant graph copies, repeated reconstruction and
 whole-progress reads per node. Load bounded rows for the relevant generation,
 operations, dependencies and attempts together. Decode once per logical step,
 advance in memory and reconstruct on restart. Do not load entire tables.
+
+The Workload Submit replacement ([#391](https://github.com/hamstix/haby/issues/391))
+uses this model for one invocation. Observe each exact declared imported Resource
+group once, and use direct typed receipts for completed dependencies. Retain the
+cross-Workload adoption barrier, one short admission transaction for a new effect's
+intent and dispatch, and conditional confirmation of the specific attempt. Current
+authority, UID, ownership, restart, observation-only recovery and fresh delivery
+checks follow ADR-068.
 Keep the fresh checks at external actions and independent delivery authorization
 from ADR-068. Preserve one active Execute per Deployment, cross-Application name
 uniqueness and shared-resource rules. Independent Applications can proceed
@@ -170,7 +178,7 @@ Replaying its original Commit cannot reactivate it. Preserve ADR-052's bounded
 Workload correction after external changes. Resolve uncertain writes first.
 Further partial-effect replacement and rollback are outside this decision.
 
-## 14–17. One installation file and deterministic object choices
+## 14вЂ“17. One installation file and deterministic object choices
 
 The optional workloads section defaults to create. An operator explicitly
 selects adopt-or-create for mixed installations. Derive the exact Provider,
@@ -193,7 +201,7 @@ UID as a new object. A name match alone is insufficient. Shared product Ingress,
 referenced Secrets, ConfigMaps, volumes and pull credentials are outside takeover.
 Do not require operators to enumerate object actions, GUIDs or observed UIDs.
 
-## 18–24. Apply the target directly
+## 18вЂ“24. Apply the target directly
 
 Use one desired-state builder for Create, Adopt and Update. Remove the adoption
 source enum, PreviousSource, the adoption-specific HabyDelivery mode and the
@@ -224,10 +232,10 @@ section 13 only before actual or uncertain external mutations.
 ## Transition and evidence
 
 After direct Plans (#380), deliver direct target-state adoption (#382) before
-execution simplification (#381), then Provider authoring guidance (#383) and
-block qualification (#384). Preserve the pre-adoption measurements and repeat
-the equivalent paths after #382 and before #381 to distinguish adoption changes
-from execution simplification.
+execution simplification (#381). Deliver the Workload Submit replacement (#391)
+before Provider authoring guidance (#383) and block qualification (#384). Preserve
+the pre-adoption and equivalent post-adoption measurements for comparison, with
+behavioral verification as the acceptance criterion for #391.
 
 Use one alpha contract. No legacy facades or parallel catalog model. Document
 any fresh catalog requirement before rollout. Never reset data automatically.
@@ -235,8 +243,8 @@ Removing Haby metadata cannot undo external effects.
 
 Measure comparable fresh and migration paths before and after, from manifest
 import to Applied. Include old intake steps, isolate operator and Kubernetes
-waiting, report SQL count, elapsed time, repeat spread and implementation changes.
-Use 1,000 commands and five seconds as directional goals only.
+waiting, and report SQL count, elapsed time, repeat spread and implementation changes
+in the block evidence. #391 has no timing, command-count or benchmarking gate.
 
 Keep one primary real Kubernetes adoption path: old Deployment and Service to
 the new image with authorized delivery, Applied and preserved UIDs. Cover action

@@ -21,19 +21,20 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
 
     // Submission already owns the same singleton deployment gate.
     internal async ValueTask<WorkloadConfigurationPreparation> PrepareCoreAsync(DurablePlanCommit accepted, string actor, CancellationToken token,
-        PublicationFailureTiming? timing = null)
+        WorkloadSubmitInvocation? submission = null)
     {
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);
-        using var reuse = await new PostgreSqlDurableOperationJournal(contexts, outputs, codecs, reuseVerifiers)
-            .ValidateInternalReuseAsync(accepted.DeploymentId, accepted.Generation, admission, token, timing: timing);
-        if (reuse.Status != ResourceReuseValidationStatus.Confirmed) throw new InvalidDataException($"Imported Resource reuse refused: {reuse.Status}.");
-        var authority = new Authority(this, accepted, reuse);
+        using var reuse = submission is null ? await new PostgreSqlDurableOperationJournal(contexts, outputs, codecs, reuseVerifiers)
+            .ValidateInternalReuseAsync(accepted.DeploymentId, accepted.Generation, admission, token) : null;
+        if (reuse is not null && reuse.Status != ResourceReuseValidationStatus.Confirmed)
+            throw new InvalidDataException($"Imported Resource reuse refused: {reuse.Status}.");
+        var authority = new Authority(this, accepted, reuse, submission);
         IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> selection;
         await using (var db = await contexts.CreateDbContextAsync(token))
         {
             var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
             selection = await SelectAsync(db, source, token); // Validate ALL subjects before preparing any document.
-            if (await DurableAggregateCompletion.ReadAsync(db, source, token, true) is null)
+            if (submission is null && await DurableAggregateCompletion.ReadAsync(db, source, token, true) is null)
             {
                 if (InternalResourceStage.IsInitialObservedAcquisition(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson)))
                     throw new InvalidDataException("Explicit Resource-stage proof is required before Workload advance.");
@@ -136,7 +137,8 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
                 ConfigurationDocumentRevisionId.Parse(x.RevisionId.ToString()))).ToArray();
     }
 
-    internal sealed class Authority(InternalWorkloadConfiguration owner, DurablePlanCommit accepted, ResourceReuseValidationResult? verification = null)
+    internal sealed class Authority(InternalWorkloadConfiguration owner, DurablePlanCommit accepted, ResourceReuseValidationResult? verification = null,
+        WorkloadSubmitInvocation? submission = null)
     {
         internal async Task<(ResourcesReadyCheckpoint Proof, ProviderInput.Workload[] Recipients)> RequireAsync(
             ManifestCatalogDbContext db, DeploymentGenerationRow source, ConfigurationDocumentTarget target, CancellationToken token,
@@ -144,8 +146,13 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
         {
             var exact = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token, joinFrozen: useFrozenReadShape);
             await InternalGenerationAuthority.RequireCurrentStageAsync(db, exact, token);
-            if (db.Database.CurrentTransaction is not null && !await PostgreSqlReuseVerificationScopes.BeforeAsync(db, exact.DeploymentId, exact.Generation,
-                null, PostgreSqlReuseVerificationScopes.Transition.Aggregate, token, verification: verification, workloadAdvance: true)) throw new InvalidDataException("Imported Resource reuse verification changed.");
+            if (db.Database.CurrentTransaction is not null)
+            {
+                var current = submission is not null ? await submission.HasCurrentAuthorityAsync(db, owner.Codecs.ToArray(), token) :
+                    await PostgreSqlReuseVerificationScopes.BeforeAsync(db, exact.DeploymentId, exact.Generation, null,
+                        PostgreSqlReuseVerificationScopes.Transition.Aggregate, token, verification: verification, workloadAdvance: true);
+                if (!current) throw new InvalidDataException("Imported Resource reuse verification changed.");
+            }
             if (source.DeploymentId != exact.DeploymentId || source.Generation != exact.Generation || source.Fingerprint != exact.Fingerprint ||
                 target.Deployment != accepted.DeploymentId || target.Generation != accepted.Generation)
                 throw new InvalidDataException("Preparation source mismatch.");

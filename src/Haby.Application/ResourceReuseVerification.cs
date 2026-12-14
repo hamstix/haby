@@ -27,4 +27,11 @@ public interface IDurableResourceReuseVerifier
     DurableActionAdmissionKey Key { get; }
     ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original, ResourceObservationReceipt receipt,
         CancellationToken cancellationToken);
+
+    bool Supports(DurableActionAdmissionKey admission) => Key == admission;
+
+    /// <summary>Observe one exact declared group together. A single-member adapter does not authorize a larger group.</summary>
+    ValueTask<ResourceReuseValidationStatus> VerifyGroupAsync(IReadOnlyList<AcceptedOperation> members,
+        ResourceObservationReceipt receipt, CancellationToken cancellationToken) => members is [var member] && Supports(member.Node.Action.Admission)
+        ? VerifyAsync(member, receipt, cancellationToken) : ValueTask.FromResult(ResourceReuseValidationStatus.InputUnavailable);
 }

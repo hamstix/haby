@@ -37,6 +37,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var publication = new InternalRuntimePublication(contexts, configuration, continuation, scenario.Time);
         var submitter = new PostgreSqlWorkloadSubmission(contexts, configuration, continuation, new(contexts, configuration, continuation, identity.Contract.Action),
             new(publication), services.GetRequiredService<DurableOperationSerialization>(), new(), InternalDeploymentAction.Create);
+        await AdvanceWorkloadFixtureResourcesAsync(services, accepted);
         var submitted = await submitter.SubmitAsync(accepted.DeploymentId, accepted.Generation, "operator", default);
         Assert.True(submitted.Outcome == "submitted", submitted.Outcome + "/" + submitted.Stage + "/" + submitted.Reason);
         var ready = await BatchFacade(services, scenario, continuation, deployment, identity).WaitAsync(accepted.DeploymentId, accepted.Generation,
@@ -143,6 +144,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var publication = new InternalRuntimePublication(contexts, configuration, continuation, scenario.Time);
         var submitter = new PostgreSqlWorkloadSubmission(contexts, configuration, continuation, new(contexts, configuration, continuation, identity.Contract.Action),
             new(publication), runtimeServices.GetRequiredService<DurableOperationSerialization>(), new(), InternalDeploymentAction.Create);
+        await AdvanceWorkloadFixtureResourcesAsync(services, accepted);
         var submitted = await submitter.SubmitAsync(accepted.DeploymentId, accepted.Generation, "operator", default);
         Assert.True(submitted.Outcome == "submitted", submitted.Outcome + "/" + submitted.Stage + "/" + submitted.Reason);
         if (successive)
@@ -193,6 +195,7 @@ public sealed partial class DurableDeploymentPlanningTests
                     (x.Stage == UpdateRetirementCompletion.Started || x.Stage == InitialRetirementCompletion.Stage)));
                 Assert.All(await verify.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync(), x => Assert.Equal("Published", x.Status));
             }
+            await AdvanceWorkloadFixtureResourcesAsync(services, accepted);
             var nextSubmitted = await submitter.SubmitAsync(accepted.DeploymentId, accepted.Generation, "operator", default);
             Assert.True(nextSubmitted.Outcome == "submitted", nextSubmitted.Outcome + "/" + nextSubmitted.Stage + "/" + nextSubmitted.Reason);
             await using var verifyOld = await contexts.CreateDbContextAsync();
@@ -265,6 +268,7 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Null(ordinaryPlan.Plan!.Graph.Correction); Assert.NotNull(ordinaryPlan.Plan.Graph.WorkloadUpdate);
             var ordinary = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(ordinaryPlan.Plan.Id,
                 "operator", default, handlers)).Commit;
+            await AdvanceWorkloadFixtureResourcesAsync(services, ordinary);
             var ordinarySubmitted = await submitter.SubmitAsync(ordinary.DeploymentId, ordinary.Generation, "operator", default);
             Assert.True(ordinarySubmitted.Outcome == "submitted", ordinarySubmitted.Outcome + "/" + ordinarySubmitted.Stage + "/" + ordinarySubmitted.Reason);
             var completed = await BatchFacade(runtimeServices, scenario, continuation, deployment, identity).WaitAsync(ordinary.DeploymentId, ordinary.Generation,

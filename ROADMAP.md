@@ -244,7 +244,7 @@ items below supersede those exclusions only for their explicitly implemented sco
 - [ ] Complete ADR-049 inventory and closed effect contracts for the remaining supported fields/companion objects, durable updates and deletion. Validate kind-specific names and headless suffixes without truncation; no foreign-object adoption, implicit rename/recreation or companion-object cascade. Prove against a real Kubernetes API.
 - [x] Implement internal pre-Applied exact document preparation under [issue #208](docs/development/208-preapplied-workload-configuration.md), with original Resource proof, stable recipient associations and unchanged public/executable guards. Merged [PR #210](https://github.com/hamstix/haby/pull/210) establishes this preparation boundary; subsequent identity/publication/CREATE slices are listed below. Static Profile configuration-secret execution under [ADR-057](docs/adr/0057-profile-configuration-secret-delivery.md) is delivered by [#209 / PR #242](https://github.com/hamstix/haby/pull/242), including exact frozen secret versions and authorized delivery.
 - [x] Implement internal stable Workload identity and owned ServiceAccount/binding preparation after complete exact documents ([issue #211](docs/development/211-stable-workload-runtime-identity.md)). Merged [PR #212](https://github.com/hamstix/haby/pull/212). Binding alone grants no access; publication and configured CREATE are separate implemented slices below, and operator submission follows below.
-- [x] Complete the supported bounded ResourcesReady → configuration/access → submission → readiness → retirement → Applied paths. [#237](docs/development/237-initial-retirement-applied.md) covers initial finalization, [#319 / PR #333](https://github.com/hamstix/haby/pull/333) covers image updates and correction, and [#325 / PR #342](https://github.com/hamstix/haby/pull/342) separates protected acquisition from authorized Workload advance. Preserve the Resource-only path and ordinary fully-applied configuration selection.
+- [x] Complete the supported bounded ResourcesReady в†’ configuration/access в†’ submission в†’ readiness в†’ retirement в†’ Applied paths. [#237](docs/development/237-initial-retirement-applied.md) covers initial finalization, [#319 / PR #333](https://github.com/hamstix/haby/pull/333) covers image updates and correction, and [#325 / PR #342](https://github.com/hamstix/haby/pull/342) separates protected acquisition from authorized Workload advance. Preserve the Resource-only path and ordinary fully-applied configuration selection.
 - [x] Accept [ADR-051](docs/adr/0051-workload-readiness-wait-and-retirement.md): exact readiness, bounded server-side wait/resume, product-upgrade and CI batch waiting, mandatory planned retirement before AppliedGeneration, and recovery by observation after external repairs. Design acceptance, not implementation.
 - [x] Expose bounded submission without waiting through authenticated Host/generated RPC and API-only habyctl for the two supported initial shapes: [#229 / merged PR #230](https://github.com/hamstix/haby/pull/230), [submission guide](docs/development/229-operator-workload-submission.md). Staged documents/identity/publication/CREATE retain durable partial progress, observation-only uncertainty and immutable principal attribution. Historical Submitted is distinct from current rights and readiness. Bounded wait/batch and initial Applied are delivered below.
 - [x] Expose exact-generation readiness observation, explicit expired-attempt renewal and bounded product/CI batch observation under ADR-051 ([single-generation guide](docs/development/233-operator-readiness-observation.md), [batch guide](docs/development/235-batch-readiness-wait.md)). CLI uses one Host RPC and never contacts Kubernetes; original rollout deadlines, immutable request history and current-rights checks remain effective. Later completion boundaries are listed below.
@@ -296,7 +296,7 @@ capabilities, not prerequisites for this milestone.
 
 - [x] Accept [ADR-065](docs/adr/0065-explicit-resource-stage-before-workload-advance.md): one full immutable Application revision, one deployment/generation and full frozen Plan; explicit protected Import/Reference Resource stage, then separately authorized Workload advance of that same generation. ResourcesReady is not Applied. Architecture acceptance is not implementation.
 - [x] Deliver [#325 / PR #342](https://github.com/hamstix/haby/pull/342) after full #319 activation. Stage protected Import and legitimate Reference using one immutable revision, frozen Plan and deployment generation. Exact Resource proof establishes ResourcesReady with Applied unset. A separate authorized Submit advances Workloads for that generation without copying or stripping the manifest. See the [staged acquisition guide](docs/development/staged-resource-acquisition.md).
-- [ ] Resume Application parameters (#373–377, draft PR #378) only after explicit release of the pause. Resolve them in direct Plans before P4.
+- [ ] Resume Application parameters (#373вЂ“377, draft PR #378) only after explicit release of the pause. Resolve them in direct Plans before P4.
 
 ### Accepted existing Workload adoption and Resource authority
 
@@ -431,7 +431,7 @@ authorization rules. Contract acceptance never enables an incomplete executor.
 The #275 A-E implementation is merged, including [initial downstream public
 admission](docs/development/275-public-reference-admission.md) and additive typed
 Host catalog composition in [PR #295](https://github.com/hamstix/haby/pull/295).
-The bounded A–E scope is closed as completed. Reference retirement is deferred
+The bounded AвЂ“E scope is closed as completed. Reference retirement is deferred
 to #301. Production upstream Reference Provider onboarding remains outside this
 delivery. Provider status #274 remains a separate connection/authentication
 observation without stronger preflight credit.
@@ -448,15 +448,16 @@ Redis implementation is admitted by this decision. P3 remains incomplete.
 
 [ADR-071](docs/adr/0071-direct-plans-and-workload-adoption.md) defines the accepted target. Earlier
 ChangeSet and staged intake descriptions record prior behavior. The new operator
-path is manifest import → Plan with optional acquisitions and protected inputs →
-Commit → Execute. Check is optional. Application batches compose independent
+path is manifest import в†’ Plan with optional acquisitions and protected inputs в†’
+Commit в†’ Execute. Check is optional. Application batches compose independent
 operations. A Deployment can replace unfinished desired state before mutations
 under section 13. Existing bounded Workload correction remains available.
 
 - [ ] [A / #379](https://github.com/hamstix/haby/issues/379) Measure the current deployment path and account for #327 regressions.
 - [ ] [B / #380](https://github.com/hamstix/haby/issues/380) Replace ChangeSet and ImportRequest with direct immutable Plans.
 - [ ] [D / #382](https://github.com/hamstix/haby/issues/382) Apply mixed Kubernetes adoption directly to target state.
-- [ ] [C / #381](https://github.com/hamstix/haby/issues/381) Simplify generation execution and eliminate repeated graph reads.
+- [x] [C / #381](https://github.com/hamstix/haby/issues/381) Bound generation execution and Direct Wait proof reads.
+- [ ] [#391](https://github.com/hamstix/haby/issues/391) Replace Workload Submit with invocation-local inputs, exact grouped observation, atomic dispatch admission and direct conditional confirmation.
 - [ ] [E / #383](https://github.com/hamstix/haby/issues/383) Simplify Provider authoring and document the supported paths.
 - [ ] [F / #384](https://github.com/hamstix/haby/issues/384) Qualify the simplified deployment block and reconcile #327.
 
@@ -603,9 +604,10 @@ Application slot and snapshot changes. Secret declaration parsing does not autho
 | Individual PR/Merge qualification without PostgreSQL | [#337 / PR #339](https://github.com/hamstix/haby/pull/339), verified in [installed Merge run 46797316320](https://github.com/hamstix/haby/actions/runs/46797316320) | Full nightly, declared-block and release/install routes remain available. Frozen #263 remains open. |
 | Explicit Resource management capability authority | [#328 / PR #343](https://github.com/hamstix/haby/pull/343) | This slice adds no management effects. |
 | Bounded adoption planning and durable execution | [#329 / PR #345](https://github.com/hamstix/haby/pull/345), [#330 / PR #346](https://github.com/hamstix/haby/pull/346) | [PR #347](https://github.com/hamstix/haby/pull/347) integrated the operator path. #327 qualification remains open. |
-| Provider connection status and shared Reference A–E | [#274 / PR #316](https://github.com/hamstix/haby/pull/316), [#275](https://github.com/hamstix/haby/issues/275) through [PR #295](https://github.com/hamstix/haby/pull/295) | [#301](https://github.com/hamstix/haby/issues/301) Reference retirement remains deferred. |
+| Provider connection status and shared Reference AвЂ“E | [#274 / PR #316](https://github.com/hamstix/haby/pull/316), [#275](https://github.com/hamstix/haby/issues/275) through [PR #295](https://github.com/hamstix/haby/pull/295) | [#301](https://github.com/hamstix/haby/issues/301) Reference retirement remains deferred. |
 
-The P3.5 delivery order is A, B, D, C, E, F. Direct target-state adoption (#382)
-precedes execution simplification (#381). Keep the pre-adoption measurement and
-capture the equivalent path after #382 before changing Execute in #381. #340
-remains proposed. Application parameters are paused. Mass-start rehearsal remains post-P4.
+The P3.5 delivery order is A, B, D, C, #391, E, F. Direct target-state adoption
+(#382) precedes execution simplification (#381). The Workload Submit replacement
+(#391) follows #381 and precedes Provider guidance (#383). Preserve the pre- and
+post-adoption measurements for comparison. #340 remains proposed. Application
+parameters are paused. Mass-start rehearsal remains post-P4.
