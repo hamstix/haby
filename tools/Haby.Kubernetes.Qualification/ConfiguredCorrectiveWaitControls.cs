@@ -139,14 +139,14 @@ internal static class ConfiguredCorrectiveWaitControls
 
         var clock = new MigrationPodSnapshotControls.ManualClock();
         using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, profile: document);
-        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(210) && lifetime.Remaining == TimeSpan.FromSeconds(260));
+        Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(305) && lifetime.Remaining == TimeSpan.FromSeconds(355));
         using (var normal = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli))
         {
             Require(normal.Remaining == TimeSpan.FromSeconds(30));
             normal.Complete();
         }
 
-        clock.Advance(TimeSpan.FromSeconds(209));
+        clock.Advance(TimeSpan.FromSeconds(304));
         using var final = lifetime.Start(ConfiguredLifecycle.Kind.NativeCli);
         Require(final.Remaining == TimeSpan.FromSeconds(1) && lifetime.Remaining == TimeSpan.FromSeconds(51));
         clock.Advance(TimeSpan.FromSeconds(1), dispatchTimers: false);
