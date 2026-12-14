@@ -459,9 +459,14 @@ public sealed partial class PostgreSqlPairImportTests
                     await using var afterMigration = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
                     Assert.Equal(protectedGroups, await afterMigration.DirectPlanImportGroups.AsNoTracking().Where(x => x.Plan == acceptedId)
                         .OrderBy(x => x.Group).Select(x => x.Group).ToArrayAsync());
-                    Assert.True(await afterMigration.DeploymentPlanCommits.AsNoTracking().AnyAsync(x =>
-                        x.PlanId == acceptedId && x.DeploymentId == Guid.Parse(committed.DeploymentId) && x.Generation == committed.Generation));
-                    Assert.Contains("20261213174808_PersistDirectPlanImportGroups", await afterMigration.Database.GetAppliedMigrationsAsync());
+                    // The rename was already reversed before the older Import-group downgrade refused.
+                    Assert.True(await afterMigration.Database.SqlQuery<bool>($"""
+                        SELECT EXISTS (SELECT 1 FROM change_set_commits WHERE plan_id = {acceptedId}
+                            AND deployment_id = {Guid.Parse(committed.DeploymentId)} AND generation = {committed.Generation}) AS "Value"
+                        """).SingleAsync());
+                    var appliedMigrations = await afterMigration.Database.GetAppliedMigrationsAsync();
+                    Assert.Contains("20261213174808_PersistDirectPlanImportGroups", appliedMigrations);
+                    Assert.DoesNotContain("20261213195004_NamePlanCommitStorage", appliedMigrations);
                 }
             }
             Assert.True(before == await Snapshot(pair), "Transition mutated existing PostgreSQL state.");

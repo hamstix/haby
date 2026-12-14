@@ -293,7 +293,9 @@ internal sealed partial class InternalDurableActions
             System.Text.Encoding.UTF8.GetByteCount(receipt) > 1_048_576 ||
             !loaded.Handler.ValidateReceipt(loaded.Context, loaded.Intent.Payload, receipt, observation))
             throw new InvalidDataException("Workload Submit receipt refused.");
-        await RequireCurrentRuntimeAsync(db, loaded.Context, token, observation);
+        // Observation records the original marked effect. Only a new action result
+        // depends on current runtime permission here. Readiness and delivery check it independently.
+        if (!observation) await RequireCurrentRuntimeAsync(db, loaded.Context, token);
         if (!await DurableOperationTransitions.ConfirmSubmitActionAsync(db, key, attempt, submission, at, observation, typedCodecs, token))
             throw new InvalidDataException("Workload Submit confirmation refused.");
         if (observation) await RecordActionObservationAsync(db, key, intent, attempt, result, at, observationActor, token);

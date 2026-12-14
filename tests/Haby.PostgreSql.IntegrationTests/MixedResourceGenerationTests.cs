@@ -105,8 +105,9 @@ public sealed partial class ApplicationGenerationTests
                         Assert.Equal(generation == 2 ? 1 : 0, json.GetProperty("data"u8).GetProperty("progress"u8).GetProperty("total"u8).GetInt32());
                         Assert.Equal(generation == 2 || retain && generation < 5 ? 2 : 3, json.GetProperty("data"u8).GetProperty("progress"u8).GetProperty("reusedResources"u8).GetInt32());
                     }
-                    var executed = await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation });
-                    Assert.Equal(GenerationExecutionStatus.Succeeded, executed.Status); Assert.Equal(generation, executed.Progress.AppliedGeneration);
+                    var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation };
+                    var executed = await client.ExecuteGenerationAsync(request);
+                    AssertAppliedExecution(request, executed, native);
                     Assert.Equal(generation == 2 ? 1 : 0, executed.Progress.Total);
                     var oid = await DatabaseOid(added); Assert.NotNull(oid); addedOid ??= oid; Assert.Equal(addedOid, oid);
                     if (generation == 2)
@@ -170,8 +171,11 @@ public sealed partial class ApplicationGenerationTests
             await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + restored, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
-            for (var generation = 2; generation <= last; generation++) Assert.Equal(GenerationExecutionStatus.Succeeded,
-                (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation })).Status);
+            for (var generation = 2; generation <= last; generation++)
+            {
+                var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation };
+                AssertAppliedExecution(request, await client.ExecuteGenerationAsync(request), restored: true);
+            }
             foreach (var item in retained)
             {
                 var delivered = await new Haby.Configuration.Contracts.ConfigurationDelivery.ConfigurationDeliveryClient(channel)

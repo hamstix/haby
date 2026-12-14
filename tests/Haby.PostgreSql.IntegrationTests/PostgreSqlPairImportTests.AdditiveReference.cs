@@ -42,6 +42,7 @@ public sealed partial class PostgreSqlPairImportTests
                 await issue.RequireExitAsync(0);
             credential = (await File.ReadAllTextAsync(Path.Combine(root, "operator.token"))).TrimEnd();
             DurableCommitSummary? committed = null;
+            string? executionId = null;
             ConfigurationAccessReply? grant = null;
             for (var startup = 0; startup < 2; startup++)
             {
@@ -110,7 +111,10 @@ public sealed partial class PostgreSqlPairImportTests
                         Assert.Equal(originalCredentials, await refused.ProtectedApplicationCredentials.AsNoTracking().Select(x => new { x.Id, x.Secret, x.Version, x.ConfirmedReceipt }).ToArrayAsync());
                         return;
                     }
-                    Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = committed.DeploymentId, Generation = committed.Generation })).Status);
+                    var executed = await client.ExecuteGenerationAsync(new() { DeploymentId = committed.DeploymentId, Generation = committed.Generation });
+                    Assert.Equal(GenerationExecutionStatus.Succeeded, executed.Status);
+                    Assert.True(executed.HasExecutionId);
+                    executionId = executed.ExecutionId;
                     Assert.Equal(Haby.Operator.Contracts.ConfigurationApplicationStatus.Succeeded, (await client.MaterializeApplicationConfigurationAsync(new() { Environment = "pilot", ApplicationId = "transition-consumer" })).Status);
                     grant = await client.CreateConfigurationAccessAsync(new() { Selector = new() { Environment = "pilot", ApplicationId = "transition-consumer", ComponentId = "worker", DocumentId = "settings" } });
                     Assert.Equal(ConfigurationAccessStatus.Created, grant.Status);
@@ -130,7 +134,13 @@ public sealed partial class PostgreSqlPairImportTests
                         var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId }); Assert.Equal(CommitStatus.Committed, commit.Status); return commit.Commit;
                     }
                 }
-                Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = committed!.DeploymentId, Generation = committed.Generation })).Status);
+                var replay = await client.ExecuteGenerationAsync(new() { DeploymentId = committed!.DeploymentId, Generation = committed.Generation });
+                Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, replay.Status);
+                Assert.Equal(executionId, replay.ExecutionId);
+                Assert.Equal(committed.DeploymentId, replay.Progress.DeploymentId);
+                Assert.Equal(committed.Generation, replay.Progress.Generation);
+                Assert.Equal(committed.Generation, replay.Progress.AppliedGeneration);
+                Assert.Equal(replay.Progress.Total, replay.Progress.Completed);
                 var delivery = new ConfigurationDelivery.ConfigurationDeliveryClient(channel);
                 var delivered = await delivery.DeliverAsync(new() { RevisionId = grant!.Grant.Document.RevisionId }, new Metadata { { "authorization", "Bearer " + grant.Credential } });
                 using var json = JsonDocument.Parse(delivered.Json.Memory);
