@@ -572,6 +572,18 @@ public sealed partial class DurableDeploymentPlanningTests
             var receipt = await read.OperationOutputs.AsNoTracking().SingleAsync(value => value.DeploymentId == id &&
                 value.Generation == generationId.Value && value.OperationId == target.OperationId);
             Assert.Equal("observed:" + target.Payload, receipt.Payload);
+            // An observation can be sampled, but the revoked Reference must prevent Ready.
+            var refusedWait = await client.WaitGenerationAsync(new()
+            {
+                DeploymentId = generation.DeploymentId, Generation = generation.Generation, RequestId = "revoked-before-adoption-wait",
+                Settings = new() { MaximumRounds = 1 }
+            });
+            Assert.False(refusedWait.CurrentReady);
+            Assert.False(refusedWait.CurrentApplied);
+            Assert.False(await read.GenerationStageCheckpoints.AsNoTracking().AnyAsync(row => row.DeploymentId == id &&
+                row.Generation == generationId.Value && row.Stage == "RolloutReady"));
+            Assert.Null(await read.ApplicationDeployments.AsNoTracking().Where(row => row.Id == id)
+                .Select(row => row.AppliedGeneration).SingleAsync());
             return;
         }
         Assert.Equal(4, confirmationViews.TakeWhile(view => !view.After).Count());
@@ -724,6 +736,14 @@ public sealed partial class DurableDeploymentPlanningTests
         var predecessor = await intents.SingleAsync(row => row.ActionContract == "fixture.adopt-service/v1");
         var key = new DurableOperationKey(deployment, generation, OperationId.Create(target.OperationId));
         await actions.RequireConfirmedSubmissionAsync(catalog, key, default);
+        var source = await catalog.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
+            row.DeploymentId == id && row.Generation == generation.Value);
+        var preparation = services.GetRequiredService<InternalWorkloadConfiguration>();
+        await using (var snapshot = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead))
+        {
+            var submission = await actions.ReadSubmissionAsync(catalog, source, preparation, default);
+            Assert.Equal("submitted", submission.Submission);
+        }
         foreach (var missing in new[] { false, true })
         {
             await using var transaction = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
@@ -732,6 +752,7 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(1, missing ? await receipt.ExecuteDeleteAsync() :
                 await receipt.ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Payload, "wrong-adoption-receipt")));
             await Assert.ThrowsAsync<InvalidDataException>(() => actions.RequireConfirmedSubmissionAsync(catalog, key, default));
+            await Assert.ThrowsAsync<InvalidDataException>(() => actions.ReadSubmissionAsync(catalog, source, preparation, default));
             await transaction.RollbackAsync();
         }
     }
@@ -975,6 +996,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 lock (selections)
                 {
                     if (requestMissingReceipt is { } missing && receiptTransaction is null &&
+                        PostgreSqlWorkloadSubmission.IsDeploymentLoad(DeploymentExecutionScope.Current) &&
                         selections.TryGetValue(terminalTransaction, out var visits) &&
                         visits is ["fixture.adopt-service/v1"] && !recursivePredecessorLoads.Contains(terminalTransaction))
                     {

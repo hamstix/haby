@@ -93,6 +93,7 @@ public sealed partial class ExactActionAdmissionTests
                 Assert.Equal(mode == "cancel", stopped.Canceled);
             }
         }
+        if (mode == "retry") await RequireExactProgressRosterAsync(scenario.Connection, id, gen);
         Assert.Equal(mode == "uncertain" ? 2 : 1, boundary.Calls);
         Assert.DoesNotContain(boundary.Effects, e => e.StartsWith("30-independent", StringComparison.Ordinal));
         await AssertGraphCatalog(scenario.Connection, 1, null, mode is "uncertain" or "crash" ? 2 : 1);
@@ -145,6 +146,76 @@ public sealed partial class ExactActionAdmissionTests
         Assert.Equal(DurableExecutionOutcome.Succeeded, (await direct).Outcome);
         Assert.Equal(3, boundary.Calls);
         await AssertGraphCatalog(scenario.Connection, 3, 1, 3);
+    }
+
+    private static async Task RequireExactProgressRosterAsync(string connection,
+        ApplicationDeploymentId deployment, DeploymentGeneration generation)
+    {
+        await using var composition = Services(connection, new QueueBoundary(), installed: false, codec: false);
+        var runner = composition.GetRequiredService<DurableGenerationRunner>();
+        var contexts = composition.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        var before = (await runner.ProgressAsync(deployment, generation, default))!;
+        var confirmed = before.Nodes.Single(node => node.Operation.Key.OperationId.Value == "10-first");
+        Assert.Equal(DurableAttemptOutcome.Succeeded, confirmed.LastAttemptOutcome);
+
+        await using (var arrange = await contexts.CreateDbContextAsync())
+        {
+            var pending = await arrange.DurableOperations.AsNoTracking().SingleAsync(row => row.OperationId == "30-independent");
+            await GraphSql(connection, """
+                ALTER TABLE durable_create_operations DISABLE TRIGGER USER;
+                DELETE FROM durable_create_operations WHERE operation_id = '30-independent';
+                ALTER TABLE durable_create_operations ENABLE TRIGGER USER;
+                """);
+            try
+            {
+                await Assert.ThrowsAsync<InvalidDataException>(() => runner.ProgressAsync(deployment, generation, default).AsTask());
+            }
+            finally
+            {
+                arrange.DurableOperations.Add(pending);
+                await arrange.SaveChangesAsync();
+            }
+        }
+
+        // Break and restore original Resource provenance in this owned fixture.
+        await GraphSql(connection, """
+            ALTER TABLE resource_management DISABLE TRIGGER USER;
+            UPDATE resource_management SET origin = 'Referenced', authority = 'ConsumptionOnly';
+            ALTER TABLE resource_management ENABLE TRIGGER USER;
+            """);
+        try
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(() => runner.ProgressAsync(deployment, generation, default).AsTask());
+        }
+        finally
+        {
+            await GraphSql(connection, """
+                ALTER TABLE resource_management DISABLE TRIGGER USER;
+                UPDATE resource_management SET origin = 'Provisioned', authority = 'Provisioned';
+                ALTER TABLE resource_management ENABLE TRIGGER USER;
+                """);
+        }
+
+        // The current attempt must belong to this operation and generation.
+        var attempt = confirmed.Operation.AttemptId!.Value;
+        await GraphSql(connection, "ALTER TABLE durable_create_operations DISABLE TRIGGER USER");
+        try
+        {
+            await GraphSql(connection, """
+                UPDATE durable_create_operations SET current_attempt_id = 'ffffffff-ffff-ffff-ffff-ffffffffffff' WHERE operation_id = '10-first';
+                """);
+            await Assert.ThrowsAsync<InvalidDataException>(() => runner.ProgressAsync(deployment, generation, default).AsTask());
+        }
+        finally
+        {
+            await GraphSql(connection, $"""
+                UPDATE durable_create_operations SET current_attempt_id = '{attempt:D}' WHERE operation_id = '10-first';
+                """);
+            await GraphSql(connection, "ALTER TABLE durable_create_operations ENABLE TRIGGER USER");
+        }
+        var restored = (await runner.ProgressAsync(deployment, generation, default))!;
+        Assert.Equal(before.Nodes.Select(node => node.Operation.Key), restored.Nodes.Select(node => node.Operation.Key));
+        Assert.Equal(before.Nodes.Select(node => node.LastAttemptOutcome), restored.Nodes.Select(node => node.LastAttemptOutcome));
     }
 
     private static async Task GraphSql(string connection, string sql)

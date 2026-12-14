@@ -151,7 +151,9 @@ internal sealed partial class InternalDurableActions
         var proof = await DurableAggregateCompletion.ReadAsync(db, generation, token, true, completedRead, referenceHistory);
         RequireActionIntent(intent, generation, proof?.Id);
         var confirmationInputs = confirmation is null ? null : await confirmation.InputsAsync(db, generation, proof!, typedCodecs, token);
-        var selected = await ContextAsync(db, generation, key, Subject(intent), intent.ActionContract, intent.Marker, intent.ManagedIdentity, token, completedRead, joinFrozen, adoptionAdmission, predecessors, adoptionCheckpoint: adoptionAdmission ? proof?.Id : null, confirmation: confirmation);
+        var adoptionCheckpoint = adoptionAdmission || purpose == OriginPurpose.HistoricalRead ? proof?.Id : null;
+        var selected = await ContextAsync(db, generation, key, Subject(intent), intent.ActionContract, intent.Marker, intent.ManagedIdentity,
+            token, completedRead, joinFrozen, adoptionAdmission, predecessors, adoptionCheckpoint, confirmation);
         if (Subject(intent) is ProviderInput.Workload workload)
         {
             await RefuseUnboundHistoryAsync(db, deployment, token);

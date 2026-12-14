@@ -106,13 +106,13 @@ internal sealed partial class InternalDurableActions
                 dependency.Operation.AttemptNumber != original.Operation.AttemptNumber)
                 throw new InvalidDataException("Post-response dependency attempt differs.");
             var role = dependency.Handler.AdoptionEffectRole ?? dependency.Handler.AdoptionIdentityRole ?? throw new InvalidDataException("Post-response dependency role unavailable.");
-            dependency = await RefreshConfirmationContextAsync(db, source, dependency,
+            dependency = await RefreshBoundActionContextAsync(db, source, dependency,
                 role == "service-account" ? receipts : null, token);
             if ((await TerminalAsync(db, dependency, token)).Receipt != receipt)
                 throw new InvalidDataException("Post-response dependency receipt differs.");
             receipts.Add(role, receipt);
         }
-        target = await RefreshConfirmationContextAsync(db, source, target, receipts, token);
+        target = await RefreshBoundActionContextAsync(db, source, target, receipts, token);
         await RequireCurrentRuntimeAsync(db, target.Context, token);
         return target;
     }
@@ -137,18 +137,18 @@ internal sealed partial class InternalDurableActions
         return original with { Intent = intent, Operation = await ReadActionStateAsync(db, original.Context.Key, token) };
     }
 
-    private async Task<Loaded> RefreshConfirmationContextAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        Loaded action, IReadOnlyDictionary<string, string>? receipts, CancellationToken token)
+    private async Task<Loaded> RefreshBoundActionContextAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        Loaded action, IReadOnlyDictionary<string, string>? receipts, CancellationToken token, bool completedRead = false)
     {
         // Rebuild provider pins, administrative input and placement membership,
         // installation identity and configuration from the fresh persistence view.
         var context = await ContextAsync(db, source, action.Context.Key, Subject(action.Intent), action.Intent.ActionContract,
-            action.Intent.Marker, action.Intent.ManagedIdentity, token, joinFrozen: true, refreshedConfirmationReceipts: receipts);
+            action.Intent.Marker, action.Intent.ManagedIdentity, token, completedRead, joinFrozen: !completedRead, refreshedConfirmationReceipts: receipts);
         if (!ReferenceEquals(action.Handler, context.Handler) || context.Context.Subject is not ProviderInput.Workload workload ||
             (await ManagedAsync(db, source, workload, context.Context, context.Handler, false, token)).Id != action.Intent.ManagedIdentity)
-            throw new InvalidDataException("Post-response ownership differs.");
+            throw new InvalidDataException("Rebound action ownership differs.");
         if (context.Handler.RequiresPreparedConfiguration)
-            await (configurationPreparation ?? throw new InvalidDataException("Configuration authority required.")).RequireCompleteAsync(db, source, token);
+            await (configurationPreparation ?? throw new InvalidDataException("Configuration authority required.")).RequireCompleteAsync(db, source, token, completedRead);
         RequireActionContract(action.Intent, context.Context, context.Handler);
         return action with { Context = context.Context };
     }
