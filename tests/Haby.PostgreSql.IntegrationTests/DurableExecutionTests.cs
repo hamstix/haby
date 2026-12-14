@@ -135,7 +135,7 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             "SELECT outcome FROM durable_create_operation_attempts"));
         Assert.Equal(0L, await ScalarLongAsync(prepared.Connection, "SELECT count(*) FROM operation_outputs"));
         Assert.Equal(1L, await ScalarLongAsync(prepared.Connection,
-            "SELECT count(*) FROM postgresql_database_recovery_decisions"));
+            "SELECT count(*) FROM provision_recovery_decisions"));
         await using (var restarted = Services(prepared.Connection, prepared.Time))
         {
             var recovery = restarted.GetRequiredService<IPostgreSqlDatabaseRecovery>();
@@ -152,11 +152,11 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             Assert.Equal(0L, await ScalarLongAsync(prepared.Connection, "SELECT count(*) FROM operation_outputs"));
         }
         Assert.Equal(1L, await ScalarLongAsync(prepared.Connection,
-            "SELECT count(*) FROM postgresql_database_recovery_decisions"));
+            "SELECT count(*) FROM provision_recovery_decisions"));
         await AssertRejectedAsync(prepared.Connection,
-            "UPDATE postgresql_database_recovery_decisions SET note = 'rewritten'");
+            "UPDATE provision_recovery_decisions SET note = 'rewritten'");
         await AssertRejectedAsync(prepared.Connection,
-            "DELETE FROM postgresql_database_recovery_decisions");
+            "DELETE FROM provision_recovery_decisions");
         await AssertRejectedAsync(prepared.Connection,
             "UPDATE durable_create_operations SET state = 'Pending'", "23514");
     }
@@ -198,7 +198,7 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         Assert.Equal(2L, await ScalarLongAsync(prepared.Connection,
             "SELECT applied_generation FROM application_deployments"));
         Assert.Equal(1L, await ScalarLongAsync(prepared.Connection,
-            "SELECT generation FROM postgresql_database_recovery_decisions"));
+            "SELECT generation FROM provision_recovery_decisions"));
     }
 
     [Fact]
@@ -256,7 +256,7 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         Assert.Null(await ScalarAsync(prepared.Connection,
             "SELECT applied_generation FROM application_deployments"));
         Assert.Equal(0L, await ScalarLongAsync(prepared.Connection,
-            "SELECT count(*) FROM postgresql_database_recovery_decisions"));
+            "SELECT count(*) FROM provision_recovery_decisions"));
         Assert.Equal(before, await RecoveryRowsAsync(prepared.Connection));
     }
 
@@ -278,7 +278,7 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         Assert.All(results, result => Assert.NotNull(result.Decision));
         Assert.Equal(results[0].Decision, results[1].Decision);
         Assert.Equal(1L, await ScalarLongAsync(prepared.Connection,
-            "SELECT count(*) FROM postgresql_database_recovery_decisions"));
+            "SELECT count(*) FROM provision_recovery_decisions"));
         Assert.Equal(1L, await ScalarLongAsync(prepared.Connection,
             "SELECT applied_generation FROM application_deployments"));
         Assert.Equal(["Uncertain"], await ScalarsAsync(prepared.Connection,
@@ -437,7 +437,7 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         var deployment = await ScalarAsync(connection,
             "SELECT row_to_json(d)::text FROM application_deployments d");
         var decisions = await ScalarLongAsync(connection,
-            "SELECT count(*) FROM postgresql_database_recovery_decisions");
+            "SELECT count(*) FROM provision_recovery_decisions");
         return $"{operation}|{attempt}|{deployment}|{decisions}";
     }
 
@@ -506,7 +506,7 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             "SELECT count(*) FROM pg_database WHERE datname = @name",
             command => command.Parameters.AddWithValue("name", prepared.Database)));
         await AssertRejectedAsync(prepared.Connection, """
-            INSERT INTO postgresql_database_recovery_decisions
+            INSERT INTO provision_recovery_decisions
                 (id, deployment_id, generation, operation_id, attempt_id, attempt_number,
                  reason, note, technical_actor, acknowledged, decided_at)
             SELECT gen_random_uuid(), o.deployment_id, o.generation, o.operation_id,
@@ -515,7 +515,7 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             FROM durable_create_operations o
             """, "23503");
         Assert.Equal(0L, await ScalarLongAsync(prepared.Connection,
-            "SELECT count(*) FROM postgresql_database_recovery_decisions"));
+            "SELECT count(*) FROM provision_recovery_decisions"));
         // C# transitions enforce terminal history; valid privileged catalog edits are trusted.
         await using var guarded = Services(prepared.Connection, prepared.Time);
         var journal = guarded.GetRequiredService<IDurableOperationJournal>();

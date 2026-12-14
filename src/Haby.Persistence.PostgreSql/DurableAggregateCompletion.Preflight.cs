@@ -9,7 +9,10 @@ namespace Haby.Persistence.PostgreSql;
 internal static partial class DurableAggregateCompletion
 {
     internal enum EvidencePurpose { Aggregate, Publication, InternalResourceStage }
-    internal sealed record PendingResult(DurableOperationKey Key, Guid AttemptId, ExternalOperationOutput? Output);
+    internal sealed record PendingResult(DurableOperationKey Key, Guid AttemptId, ExternalOperationOutput? Output)
+    {
+        internal bool Recovery { get; init; }
+    }
     internal sealed record ValidatedCandidate(PendingResult Request, long AttemptNumber, DateTimeOffset? DispatchedAt);
     internal sealed record PreparedCandidate(long Generation, string Operation, Guid AttemptId, long AttemptNumber,
         string? Contract, string? Key, string? Fingerprint);
@@ -239,7 +242,14 @@ internal static partial class DurableAggregateCompletion
                     if (operation.State != nameof(DurableOperationState.Succeeded))
                     {
                         var local = GeneratedCredentialContracts.IsProducer(node);
-                        if (operation.State != (local ? nameof(DurableOperationState.Preparing) : nameof(DurableOperationState.Dispatching)) ||
+                        if (candidate.Recovery && operation.State == nameof(DurableOperationState.NeedsAttention))
+                        {
+                            if (local || operation.ReasonCode != nameof(DurableOperationReason.UncertainAfterDispatch) ||
+                                current.Outcome != nameof(DurableAttemptOutcome.Uncertain) ||
+                                current.FinishedAt is null || operation.FinalizedAt != current.FinishedAt ||
+                                current.DispatchedAt is null || operation.DispatchedAt != current.DispatchedAt) return null;
+                        }
+                        else if (operation.State != (local ? nameof(DurableOperationState.Preparing) : nameof(DurableOperationState.Dispatching)) ||
                             current.FinishedAt is not null || current.Outcome is not null || operation.FinalizedAt is not null || operation.ReasonCode is not null ||
                             operation.DispatchedAt != current.DispatchedAt || (local ? current.DispatchedAt is not null : current.DispatchedAt is null)) return null;
                     }
@@ -281,7 +291,13 @@ internal static partial class DurableAggregateCompletion
                             new(source.Inputs, source.Graph, node, source.Inputs.Configuration!.Manifest.Spec), receipt.Evidence)) return null;
                     }
                     var attempt = attempts.SingleOrDefault(x => x.AttemptId == operation.CurrentAttemptId && x.OperationId == node.Id.Value && x.AttemptNumber == operation.AttemptNumber);
-                    if (attempt?.Outcome != nameof(DurableAttemptOutcome.Succeeded) || attempt.FinishedAt is null || operation.FinalizedAt != attempt.FinishedAt ||
+                    if (attempt?.Outcome == nameof(DurableAttemptOutcome.Uncertain))
+                    {
+                        var recovered = await ProvisionRecoveryEvidence.ReadAcceptedAsync(db, operation, attempt, source.Graph, node, rows, token);
+                        if (recovered is null || expected is not null && expected[(source.Row.Generation, node.Id.Value)].RecoveryDecisionId != recovered.Id) return null;
+                        if (rows.Length == 0 && node.RequiresExternalOutput) continue;
+                    }
+                    else if (attempt?.Outcome != nameof(DurableAttemptOutcome.Succeeded) || attempt.FinishedAt is null || operation.FinalizedAt != attempt.FinishedAt ||
                         operation.DispatchedAt != attempt.DispatchedAt || operation.ReasonCode is not null ||
                         (GeneratedCredentialContracts.IsProducer(node) ? attempt.DispatchedAt is not null : attempt.DispatchedAt is null)) return null;
                 }

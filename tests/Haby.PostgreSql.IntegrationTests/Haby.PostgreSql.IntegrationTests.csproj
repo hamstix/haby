@@ -6,6 +6,7 @@
   <ItemGroup>
     <Using Include="Microsoft.Extensions.DependencyInjection" />
     <Compile Include="..\..\tools\Haby.Operator.Composition.Sample\ReferenceAdapter.cs" Link="AdoptionReferenceFixture.cs" />
+    <Compile Include="..\..\tools\Haby.Operator.Composition.Sample\ProvisionRecoveryAdapter.cs" Link="ProvisionRecoveryAdapter.cs" />
     <Compile Include="..\CompositionExceptionDiagnostics.cs" Link="CompositionExceptionDiagnostics.cs" />
     <InternalsVisibleTo Include="Haby.Kubernetes.Qualification" />
     <Compile Include="..\InternalKubernetesFixturePreflight.cs" Link="InternalKubernetesFixturePreflight.cs" />

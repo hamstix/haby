@@ -294,6 +294,7 @@ public static class OperatorHostApplication
         builder.Services.AddPostgreSqlDatabaseRecovery();
         builder.Services.AddSingleton<PostgreSqlOperationRecoveryAdapter>();
         builder.Services.AddSingleton<OperationRecoveryAdapter>();
+        builder.Services.AddSingleton<ProvisionRecovery>();
 
         builder.Services.AddSingleton<PostgreSqlProviderRevisionPreflight>();
         builder.Services.AddSingleton<IProviderPreflightHandler, PostgreSqlPreflightHandler>();

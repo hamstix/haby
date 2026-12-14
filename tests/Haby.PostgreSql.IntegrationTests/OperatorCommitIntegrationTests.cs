@@ -249,7 +249,7 @@ public sealed partial class OperatorHostIntegrationTests
         await check.OpenAsync();
         foreach (var table in new[] { "application_deployments", "application_deployment_generations", "deployment_plan_commits", "durable_create_operations" })
             Assert.Equal(count, await new NpgsqlCommand("SELECT count(*) FROM " + table, check).ExecuteScalarAsync());
-        foreach (var table in new[] { "durable_create_operation_attempts", "postgresql_database_recovery_decisions" })
+        foreach (var table in new[] { "durable_create_operation_attempts", "provision_recovery_decisions" })
             Assert.Equal(0L, await new NpgsqlCommand("SELECT count(*) FROM " + table, check).ExecuteScalarAsync());
         Assert.Equal(0L, await new NpgsqlCommand("SELECT count(*) FROM pg_database WHERE datname = 'sample_db'", check).ExecuteScalarAsync());
         if (count == 0) return;

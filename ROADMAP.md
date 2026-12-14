@@ -454,12 +454,13 @@ Commit в†’ Execute. Check is optional. Application batches compose independ
 operations. A Deployment can replace unfinished desired state before mutations
 under section 13. Existing bounded Workload correction remains available.
 
-- [ ] [A / #379](https://github.com/hamstix/haby/issues/379) Measure the current deployment path and account for #327 regressions.
-- [ ] [B / #380](https://github.com/hamstix/haby/issues/380) Replace ChangeSet and ImportRequest with direct immutable Plans.
-- [ ] [D / #382](https://github.com/hamstix/haby/issues/382) Apply mixed Kubernetes adoption directly to target state.
+- [x] [A / #379](https://github.com/hamstix/haby/issues/379) Measure the current deployment path and account for #327 regressions.
+- [x] [B / #380](https://github.com/hamstix/haby/issues/380) Replace ChangeSet and ImportRequest with direct immutable Plans.
+- [x] [D / #382](https://github.com/hamstix/haby/issues/382) Apply mixed Kubernetes adoption directly to target state.
 - [x] [C / #381](https://github.com/hamstix/haby/issues/381) Bound generation execution and Direct Wait proof reads.
-- [ ] [#391](https://github.com/hamstix/haby/issues/391) Replace Workload Submit with invocation-local inputs, exact grouped observation, atomic dispatch admission and direct conditional confirmation.
-- [ ] [E / #383](https://github.com/hamstix/haby/issues/383) Simplify Provider authoring and document the supported paths.
+- [x] [#391](https://github.com/hamstix/haby/issues/391) Replace Workload Submit with invocation-local inputs, exact grouped observation, atomic dispatch admission and direct conditional confirmation.
+- [x] [E / #383](https://github.com/hamstix/haby/issues/383) Simplify Provider authoring and document the supported paths.
+- [ ] [#340](https://github.com/hamstix/haby/issues/340) Resolve uncertain Provision attempts through inspect, explicit acceptance and safe retry under [ADR-072](docs/adr/0072-operator-assisted-provision-recovery.md).
 - [ ] [F / #384](https://github.com/hamstix/haby/issues/384) Qualify the simplified deployment block and reconcile #327.
 
 Pause the old #327 fixture campaign without declaring success. Preserve its
@@ -607,8 +608,10 @@ Application slot and snapshot changes. Secret declaration parsing does not autho
 | Bounded adoption planning and durable execution | [#329 / PR #345](https://github.com/hamstix/haby/pull/345), [#330 / PR #346](https://github.com/hamstix/haby/pull/346) | [PR #347](https://github.com/hamstix/haby/pull/347) integrated the operator path. #327 qualification remains open. |
 | Provider connection status and shared Reference AвЂ“E | [#274 / PR #316](https://github.com/hamstix/haby/pull/316), [#275](https://github.com/hamstix/haby/issues/275) through [PR #295](https://github.com/hamstix/haby/pull/295) | [#301](https://github.com/hamstix/haby/issues/301) Reference retirement remains deferred. |
 
-The P3.5 delivery order is A, B, D, C, #391, E, F. Direct target-state adoption
+The P3.5 delivery order is A, B, D, C, #391, E, #340, F. Direct target-state adoption
 (#382) precedes execution simplification (#381). The Workload Submit replacement
 (#391) follows #381 and precedes Provider guidance (#383). Preserve the pre- and
-post-adoption measurements for comparison. #340 remains proposed. Application
-parameters are paused. Mass-start rehearsal remains post-P4.
+post-adoption measurements for comparison. After #383, unify PostgreSQL recovery
+with the public Provider contract in #340. Preserve the distinction between
+operator acceptance and proven effects. Include recovery in #384 block
+qualification. Application parameters are paused. Mass-start rehearsal remains post-P4.

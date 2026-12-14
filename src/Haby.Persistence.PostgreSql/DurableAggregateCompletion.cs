@@ -13,7 +13,7 @@ internal static partial class DurableAggregateCompletion
 
     // Confirmed operation/output/attempt writes precede this savepoint. Only the
     // checkpoint and Applied transition may roll back independently of that evidence.
-    // Recovery decisions deliberately use TryAdvanceAsync directly instead.
+    // The standalone legacy database assignment requires TryAdvanceAsync to commit its Applied proof atomically.
     internal static async Task<bool> TryAdvanceConfirmedAsync(ManifestCatalogDbContext context, Guid deployment,
         long generation, CancellationToken token, IEnumerable<IExternalOperationOutputContract>? contracts = null,
         IEnumerable<IProviderConfigurationCodec>? codecs = null, ReadinessPreparation? prepared = null, ResourceReuseValidationResult? verification = null)

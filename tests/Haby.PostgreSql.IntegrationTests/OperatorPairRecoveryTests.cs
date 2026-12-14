@@ -87,7 +87,7 @@ public sealed partial class OperatorHostIntegrationTests
             }
             await using var verify = PairContext(scenario.Connection);
             Assert.Empty(await verify.OperationOutputs.AsNoTracking().ToArrayAsync());
-            Assert.Equal(pair ? 0 : 1, await verify.PostgreSqlDatabaseRecoveryDecisions.CountAsync());
+            Assert.Equal(pair ? 0 : 1, await verify.ProvisionRecoveryDecisions.CountAsync());
             Assert.Equal(pair ? null : 1L, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
             Assert.Equal(pair ? null : "Uncertain", (await verify.DurableOperationAttempts.AsNoTracking().SingleAsync()).Outcome);
         }

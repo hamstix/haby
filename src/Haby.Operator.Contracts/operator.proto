@@ -69,6 +69,9 @@ service ManifestOperator {
   rpc GetOperation(OperationRequest) returns (OperationReply);
   rpc InspectOperationRecovery(OperationRequest) returns (RecoveryReply);
   rpc AssignExistingOperation(AssignExistingOperationRequest) returns (RecoveryReply);
+  rpc InspectProvisionRecovery(OperationRequest) returns (ProvisionRecoveryReply);
+  rpc AcceptProvisionRecovery(ProvisionRecoveryDecisionRequest) returns (ProvisionRecoveryReply);
+  rpc AuthorizeProvisionRetry(ProvisionRecoveryDecisionRequest) returns (ProvisionRecoveryReply);
 }
 
 message ResourceNamingRequest { string environment = 1; string name = 2; int64 revision = 3; }
@@ -638,6 +641,63 @@ message RecoveryReply {
   RecoveryStatus status = 1;
   RecoveryPreview preview = 2;
   RecoveryReceipt receipt = 3;
+}
+enum ProvisionRecoveryOutcome {
+  PROVISION_RECOVERY_OUTCOME_UNSPECIFIED = 0;
+  PROVISION_RECOVERY_OUTCOME_FOUND = 1;
+  PROVISION_RECOVERY_OUTCOME_RECORDED = 2;
+  PROVISION_RECOVERY_OUTCOME_ALREADY_RECORDED = 3;
+  PROVISION_RECOVERY_OUTCOME_REJECTED = 4;
+  PROVISION_RECOVERY_OUTCOME_OPERATION_NOT_FOUND = 5;
+  PROVISION_RECOVERY_OUTCOME_UNSUPPORTED = 6;
+  PROVISION_RECOVERY_OUTCOME_INVALID_REQUEST = 7;
+}
+enum ProvisionInspectionState {
+  PROVISION_INSPECTION_STATE_UNSPECIFIED = 0;
+  PROVISION_INSPECTION_STATE_CONFIRMED = 1;
+  PROVISION_INSPECTION_STATE_EXISTS = 2;
+  PROVISION_INSPECTION_STATE_ABSENT = 3;
+  PROVISION_INSPECTION_STATE_CONFLICT = 4;
+  PROVISION_INSPECTION_STATE_UNKNOWN = 5;
+}
+enum ProvisionDecisionBasis {
+  PROVISION_DECISION_BASIS_UNSPECIFIED = 0;
+  PROVISION_DECISION_BASIS_PROVIDER_CONFIRMED = 1;
+  PROVISION_DECISION_BASIS_OPERATOR_ACCEPTED = 2;
+  PROVISION_DECISION_BASIS_RETRY_AUTHORIZED = 3;
+}
+message ProvisionRecoveryDecisionRequest {
+  OperationRequest key = 1;
+  string environment_record_id = 2;
+  string expected_attempt_id = 3;
+  string observation_id = 4;
+  ProvisionDecisionBasis basis = 5;
+  bool acknowledged = 6;
+  // Protected audit input. Never returned in responses or diagnostics.
+  string note = 7;
+}
+message ProvisionRecoveryInspection {
+  DurableOperationSummary operation = 1;
+  optional string attempt_id = 2;
+  ProvisionInspectionState state = 3;
+  optional string target_identity = 4;
+  ProvisionDecisionBasis permitted_decision = 5;
+  optional string observation_id = 6;
+}
+message ProvisionRecoveryDecisionReceipt {
+  string decision_id = 1;
+  OperationRequest key = 2;
+  string attempt_id = 3;
+  ProvisionDecisionBasis basis = 4;
+  string technical_actor = 5;
+  string decided_at_utc = 6;
+  optional string target_identity = 7;
+  optional int64 applied_generation_at_decision = 8;
+}
+message ProvisionRecoveryReply {
+  ProvisionRecoveryOutcome status = 1;
+  ProvisionRecoveryInspection inspection = 2;
+  ProvisionRecoveryDecisionReceipt receipt = 3;
 }
 enum OperationStatus {
   OPERATION_STATUS_UNSPECIFIED = 0;

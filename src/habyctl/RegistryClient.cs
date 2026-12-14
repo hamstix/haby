@@ -63,6 +63,9 @@ internal interface IRegistryClient : IDisposable
     Task<ListEnvironmentsReply> ListEnvironmentsAsync(ListEnvironmentsRequest request, CancellationToken cancellationToken);
     Task<RecoveryReply> InspectOperationRecoveryAsync(OperationRequest request, CancellationToken cancellationToken);
     Task<RecoveryReply> AssignExistingOperationAsync(AssignExistingOperationRequest request, CancellationToken cancellationToken);
+    Task<ProvisionRecoveryReply> InspectProvisionRecoveryAsync(OperationRequest request, CancellationToken cancellationToken);
+    Task<ProvisionRecoveryReply> AcceptProvisionRecoveryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken);
+    Task<ProvisionRecoveryReply> AuthorizeProvisionRetryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken);
     Task<OperationReply> ExecuteOperationAsync(OperationRequest request, CancellationToken cancellationToken);
     Task<OperationReply> GetOperationAsync(OperationRequest request, CancellationToken cancellationToken);
     Task<WorkloadSubmissionReply> SubmitGenerationAsync(GenerationRequest request, CancellationToken token);
@@ -154,6 +157,12 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
 
     public async Task<RecoveryReply> AssignExistingOperationAsync(AssignExistingOperationRequest request, CancellationToken cancellationToken) =>
         await _client.AssignExistingOperationAsync(request, headers, cancellationToken: cancellationToken);
+    public async Task<ProvisionRecoveryReply> InspectProvisionRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) =>
+        await _client.InspectProvisionRecoveryAsync(request, headers, cancellationToken: cancellationToken);
+    public async Task<ProvisionRecoveryReply> AcceptProvisionRecoveryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken) =>
+        await _client.AcceptProvisionRecoveryAsync(request, headers, cancellationToken: cancellationToken);
+    public async Task<ProvisionRecoveryReply> AuthorizeProvisionRetryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken) =>
+        await _client.AuthorizeProvisionRetryAsync(request, headers, cancellationToken: cancellationToken);
 
     public async Task<ValidateReply> ValidateAsync(EnvelopeRequest request, CancellationToken cancellationToken) =>
         await _client.ValidateAsync(request, headers, cancellationToken: cancellationToken);
