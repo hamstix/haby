@@ -14,10 +14,6 @@ internal static class AdoptionDefaultingCases
     {
         const string name = "adoption-preview";
         var (target, inputs, placement) = Target(scope);
-        var intent = new WorkloadAdoptionMember("api", "main", Guid.Parse(target.Provider.Instance.ToString()), 1, scope,
-            [new("deployment", AdoptionObjectAction.Adopt), new("service", AdoptionObjectAction.Adopt),
-             new("ingress", AdoptionObjectAction.Adopt), new("service-account", AdoptionObjectAction.Create),
-             new("headless", AdoptionObjectAction.Create)]);
         // Arrange in the existing run-owned namespace. No Pods are needed to
         // exercise server-side defaulting, allocation and immutable identities.
         var deployment = KubernetesJson.Deserialize<V1Deployment>("""
@@ -39,20 +35,20 @@ internal static class AdoptionDefaultingCases
         var originalDeployment = await client.AppsV1.CreateNamespacedDeploymentAsync(deployment, scope, cancellationToken: token);
         var originalService = await client.CoreV1.CreateNamespacedServiceAsync(service, scope, cancellationToken: token);
         var originalIngress = await client.NetworkingV1.CreateNamespacedIngressAsync(ingress, scope, cancellationToken: token);
-        var observed = await KubernetesAdoptionPlanning.ObserveAsync(client, target, AdoptionConfigurationSource.PreviousSource, intent, token);
-        var replay = await KubernetesAdoptionPlanning.ObserveAsync(client, target, AdoptionConfigurationSource.PreviousSource, intent, token);
-        var proof = System.Text.Json.JsonSerializer.Deserialize(observed.Json, AdoptionProofJson.Default.KubernetesAdoptionProof);
-        if (proof is null || replay != observed ||
+        var observed = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, target, WorkloadAcquisitionMode.AdoptOrCreate, token);
+        var replay = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, target, WorkloadAcquisitionMode.AdoptOrCreate, token);
+        var proof = System.Text.Json.JsonSerializer.Deserialize(observed.Proof.Json, AdoptionProofJson.Default.KubernetesAdoptionProof);
+        if (proof is null || replay.Proof != observed.Proof || !replay.Member.Objects.SequenceEqual(observed.Member.Objects) ||
             proof.Objects.Single(x => x.Role == "deployment").Uid != originalDeployment.Metadata.Uid ||
             proof.Objects.Single(x => x.Role == "service").Uid != originalService.Metadata.Uid ||
             proof.Objects.Single(x => x.Role == "ingress").Uid != originalIngress.Metadata.Uid ||
-            proof.Service.Addresses.Single() != originalService.Spec.ClusterIP || proof.Baseline.Strategy != "RollingUpdate" ||
-            proof.Baseline.MaxSurge != "25%" || proof.Routes.Single().Port != "web" || !proof.PodTemplateRollout ||
+            proof.Service?.Addresses.Single() != originalService.Spec.ClusterIP || proof.Baseline?.Strategy != "RollingUpdate" ||
+            proof.Baseline?.MaxSurge != "25%" || proof.Routes.Single().Port != "web" || proof.PodTemplateRollout ||
             (await client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: token)).Metadata.Generation != originalDeployment.Metadata.Generation)
             throw new InvalidDataException("Adoption defaulting or read-only replay assertion failed.");
         Console.WriteLine("PASS adoption real API defaulting, exact identities and read-only replay");
 
-        var adoptedInputs = inputs with { Acquisitions = new([], new(AdoptionConfigurationSource.PreviousSource, [intent])) };
+        var adoptedInputs = inputs with { Acquisitions = new([], new([observed.Member])) };
         var configuration = new KubernetesProviderConfigurationCodec().Encode(new(endpoint, null,
             new(SecretId.New(), SecretVersionId.New()), null, null));
         var deploymentId = ApplicationDeploymentId.New();
@@ -62,14 +58,14 @@ internal static class AdoptionDefaultingCases
         var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
         InternalActionContext Context(string role) => new(new(deploymentId, generation, OperationId.Create("fixture-" + role)),
             adoptedInputs, target.Input, target.Provider, configuration, "1", Guid.NewGuid(), managed, placement, installation,
-            Adoption: observed, AdoptionReceipts: receipts);
+            Adoption: observed.Proof, AdoptionReceipts: receipts);
         KernelClient Connect(params DelegatingHandler[] handlers) => new(ClientFactory.Create(endpoint, directory, handlers: handlers));
         ValueTask<KernelClient> Fresh(CancellationToken _) => ValueTask.FromResult(Connect());
 
         // External metadata churn after preview is safe and remains untouched.
         await client.CoreV1.PatchNamespacedServiceAsync(new V1Patch("""{"metadata":{"annotations":{"external":"preserve"}}}""", V1Patch.PatchType.MergePatch),
             name, scope, cancellationToken: token);
-        foreach (var role in new[] { "deployment", "service", "ingress" })
+        foreach (var role in new[] { "service", "ingress" })
         {
             var context = Context(role);
             var handler = new InternalAdoptionTakeoverAction(null!, role, Fresh);
@@ -94,8 +90,7 @@ internal static class AdoptionDefaultingCases
                 JsonNode.Parse(KubernetesJson.Serialize(originalDeployment.Spec.Template))))
             throw new InvalidDataException("Adoption ownership markers changed the Pod template.");
 
-        await Execute("service-account", new InternalRuntimeIdentityAction(null!, (_, ct) => Fresh(ct), adoptionAccountOnly: true));
-        await Execute("headless", new InternalAdoptionHeadlessAction(null!, Fresh));
+        await Execute("headless", new InternalAdoptionTakeoverAction(null!, "headless", Fresh));
         var adapter = new InternalDeploymentAction(null!, connection => new(connection.Binding, Fresh), adoption: true);
         await Execute("target", adapter);
         var final = await client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: token);
@@ -105,10 +100,10 @@ internal static class AdoptionDefaultingCases
         if (final.Metadata.Uid != originalDeployment.Metadata.Uid || ordinary.Metadata.Uid != originalService.Metadata.Uid ||
             ordinary.Spec.ClusterIP != originalService.Spec.ClusterIP || stableIngress.Metadata.Uid != originalIngress.Metadata.Uid ||
             ordinary.Metadata.Annotations["external"] != "preserve" || headless.Spec.ClusterIP != "None" ||
-            final.Spec.Template.Spec.ServiceAccountName != name + "-runtime" ||
+            final.Spec.Template.Spec.ServiceAccountName != originalDeployment.Spec.Template.Spec.ServiceAccountName ||
             final.Spec.Template.Spec.Containers.Single().Image != originalDeployment.Spec.Template.Spec.Containers.Single().Image ||
             final.Spec.Template.Spec.Containers.Single().Env?.Any(v => v.Name == Haby.Configuration.Contracts.RuntimeBootstrap.Variable) == true)
-            throw new InvalidDataException("Adoption changed immutable identity, external metadata, or previous source.");
+            throw new InvalidDataException("Adoption changed immutable identity, external metadata, or the unselected configuration source.");
         Console.WriteLine("PASS adoption metadata-only takeover, lost response observation, dependencies and same-UID target");
 
         async Task Execute(string role, IInternalActionHandler handler)

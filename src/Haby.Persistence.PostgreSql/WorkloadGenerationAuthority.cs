@@ -40,6 +40,6 @@ internal static class WorkloadGenerationAuthority
             if (previous.InternalEffects || previous.Inputs().Configuration!.Manifest.Spec.Components.Values.Any(x => x.Workloads.Count > 0) || graph.ReusedResources.Any(x => x.Reintroduced))
                 return new(null, [], "unsupported-shape");
         }
-        return new(accepted, subjects, Adoption: graph.Acquisitions.WorkloadAdoption);
+        return new(accepted, subjects, Adoption: graph.Acquisitions.WorkloadDependencies);
     }
 }

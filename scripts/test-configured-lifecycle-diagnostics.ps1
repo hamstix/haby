@@ -119,14 +119,13 @@ $assignment=$launcher.Find({
         $node.Left.Extent.Text -ceq '$harnessSeconds'
 },$true)
 if($null -eq $assignment){throw 'Launcher budget selection missing.'}
-$select=[scriptblock]::Create('param($ConfiguredDeployment,$ConfiguredDocument,$AdoptionMigration,$StagedAcquisition,$previousMigrationHarnessSeconds,$stagedHarnessSeconds)'+
+$select=[scriptblock]::Create('param($ConfiguredDeployment,$ConfiguredDocument,$AdoptionMigration,$StagedAcquisition,$stagedHarnessSeconds)'+
     [Environment]::NewLine+$assignment.Right.Extent.Text)
-if((& $select $true $true '' $false 500 320) -ne 365 -or
-    (& $select $true $false '' $false 500 320) -ne 240 -or
-    (& $select $true $false 'direct' $false 500 320) -ne 240 -or
-    (& $select $true $false 'previous' $false 500 320) -ne 500 -or
-    (& $select $true $false '' $true 500 320) -ne 320 -or
-    (& $select $false $false '' $false 500 320) -ne 180){
+if((& $select $true $true '' $false 320) -ne 365 -or
+    (& $select $true $false '' $false 320) -ne 240 -or
+    (& $select $true $false 'direct' $false 320) -ne 240 -or
+    (& $select $true $false '' $true 320) -ne 320 -or
+    (& $select $false $false '' $false 320) -ne 180){
     throw 'Launcher budget selection escaped Document scope.'
 }
 'PASS Document-only remaining bounds and launcher routing'

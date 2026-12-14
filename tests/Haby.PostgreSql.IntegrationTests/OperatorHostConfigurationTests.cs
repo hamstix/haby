@@ -40,19 +40,11 @@ public sealed class OperatorHostConfigurationTests
             "haby.kubernetes.runtime-identity-create/v1"
         }, handlers.Select(handler => handler.Contract.Action).Order(StringComparer.Ordinal));
 
-        foreach (var source in new[] { AdoptionConfigurationSource.HabyDelivery, AdoptionConfigurationSource.PreviousSource })
-        {
-            foreach (var role in new[] { "deployment", "service", "ingress" })
-                Assert.Equal("haby.kubernetes.adopt-" + role + "/v1", WorkloadAdoptionAction.Require(handlers, source, role).Contract.Action);
-            Assert.Equal(source == AdoptionConfigurationSource.HabyDelivery ? "haby.kubernetes.runtime-identity-create/v1" :
-                "haby.kubernetes.adoption-account-create/v1", WorkloadAdoptionAction.Require(handlers, source, "service-account").Contract.Action);
-            foreach (var role in new[] { "Deployment", "target", "headless" })
-                Assert.Throws<InvalidDataException>(() => WorkloadAdoptionAction.Require(handlers, source, role));
-        }
-        var activation = Assert.Single(handlers, handler => handler.Contract.Action == "haby.kubernetes.adoption-account-activate/v1");
-        Assert.True(activation.EstablishesIdentity);
-        Assert.True(activation.UpdatesObject);
-        Assert.Equal("adoption-account", activation.RetainsIdentityFromRole);
+        foreach (var role in new[] { "service", "ingress" })
+            Assert.Equal("haby.kubernetes.adopt-" + role + "/v1", WorkloadAdoptionAction.Require(handlers, role).Contract.Action);
+        Assert.Equal("haby.kubernetes.runtime-identity-create/v1", WorkloadAdoptionAction.Require(handlers, "service-account").Contract.Action);
+        foreach (var role in new[] { "deployment", "target", "headless" })
+            Assert.Throws<InvalidDataException>(() => WorkloadAdoptionAction.Require(handlers, role));
     }
 
     [Theory]

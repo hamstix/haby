@@ -35,6 +35,13 @@ durable input and proof format. Catalogs created by unpublished intermediate
 builds with the retired proof fields require a separate fresh catalog. Both the
 upgrade and a fresh catalog initialization leave external resources untouched.
 
+For the direct Workload adoption cutover, stop the old Host before running
+migrations. A catalog with a Plan or accepted desired generation using the
+retired Workload adoption proof is refused before changes. Keep the backup
+and previous build for inspection and initialize a separately named fresh
+catalog for that installation. A catalog with no such proof can migrate in
+place. The catalog cutover leaves existing Kubernetes objects untouched.
+
 The operator host and `habyctl` are an internal alpha interface for a single
 Haby instance. The host listens only on IPv4 loopback with HTTP/2. TLS is
 enabled by default and can be explicitly disabled for local debugging. Administrative

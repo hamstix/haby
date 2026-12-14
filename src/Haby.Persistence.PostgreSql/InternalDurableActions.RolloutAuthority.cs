@@ -30,7 +30,7 @@ internal sealed partial class InternalDurableActions
         catalog.WaitReadinessReceipts = validations;
         var baseline = await catalog.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
             row.DeploymentId == target.DeploymentId && row.Generation == update.Document.BaselineGeneration, token);
-        if (baseline.Inputs().Acquisitions.WorkloadAdoption?.Source != AdoptionConfigurationSource.PreviousSource ||
+        if (baseline.Inputs().Acquisitions.WorkloadDependencies is null ||
             baseline.PlanId != update.Document.Plan ||
             baseline.Fingerprint != update.Document.Fingerprint || baseline.EnvironmentRecordId != target.EnvironmentRecordId ||
             baseline.ApplicationRecordId != target.ApplicationRecordId)

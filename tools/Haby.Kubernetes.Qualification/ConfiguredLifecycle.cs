@@ -20,7 +20,7 @@ internal sealed class ConfiguredLifecycle : IDisposable
     internal TimeProvider Clock => clock;
     internal TimeSpan Remaining => Positive(overallLimit - clock.GetElapsedTime(origin));
 
-    internal enum Profile { Standard, Document, PureStaged, PreviousSource }
+    internal enum Profile { Standard, Document, PureStaged }
     internal const int DocumentFunctionalSeconds = 305;
     internal const int DocumentCooperativeSeconds = 355;
     internal const int PureStagedFunctionalSeconds = 265;
@@ -35,13 +35,10 @@ internal sealed class ConfiguredLifecycle : IDisposable
         this.report = report ?? Console.WriteLine;
         this.user = user;
         origin = this.clock.GetTimestamp();
-        // PreviousSource proves two generations continuously. Retain 50 seconds
-        // inside its independent launcher cap for the owned teardown.
         var (functionalSeconds, overallSeconds) = profile switch
         {
             Profile.Document => (DocumentFunctionalSeconds, DocumentCooperativeSeconds),
             Profile.PureStaged => (PureStagedFunctionalSeconds, PureStagedCooperativeSeconds),
-            Profile.PreviousSource => (445, 495),
             _ => (150, 240)
         };
         overallLimit = TimeSpan.FromSeconds(overallSeconds);

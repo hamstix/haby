@@ -100,15 +100,16 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
         }
     }
     internal IReadOnlyList<DurableActionPayload> AdoptionProof { get; private init; } = [];
-    internal DurableOperationGraph WithAdoption(IEnumerable<DurableActionPayload> proof)
+    internal DurableOperationGraph WithAdoption(IEnumerable<DurableActionPayload> proof, ResourceAcquisitionIntent? acquisition = null)
     {
+        acquisition ??= Acquisitions;
         var items = proof.ToArray();
-        if (Acquisitions.WorkloadAdoption is not { } intent || intent.Members.Length != items.Length ||
+        if (!acquisition.Resources.SequenceEqual(Acquisitions.Resources) || acquisition.WorkloadAdoption is not { } intent || intent.Members.Length != items.Length ||
             items.Any(x => x.Format is not { Length: > 0 and <= 128 } || x.Json is not { Length: > 0 and <= 32768 }) ||
             Retirement?.Document is { Shape: not "Initial" } || Correction is not null || WorkloadUpdate is not null || Baseline is not null)
             throw new InvalidDataException("Invalid Workload adoption proof.");
         return new(Nodes, ReusedResources, Baseline, RetainedResources)
-        { Import = Import, Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, Retirement = Retirement, AdoptionProof = Array.AsReadOnly(items) };
+        { Import = Import, Acquisitions = acquisition, ObservationGroups = ObservationGroups, Retirement = Retirement, AdoptionProof = Array.AsReadOnly(items) };
     }
     internal CorrectiveInventory? Correction { get; private init; }
     internal DurableOperationGraph WithCorrection(CorrectiveInventory inventory) =>

@@ -37,11 +37,8 @@ internal static class RuntimeAuthenticationComposition
             IInternalActionHandler[] handlers =
             [
                 new InternalRuntimeIdentityAction(secrets),
-                new InternalAdoptionTakeoverAction(secrets, "deployment"),
                 new InternalAdoptionTakeoverAction(secrets, "service"),
                 new InternalAdoptionTakeoverAction(secrets, "ingress"),
-                new InternalRuntimeIdentityAction(secrets, adoptionAccountOnly: true),
-                new InternalRuntimeIdentityAction(secrets, activateAdoptedDelivery: true)
             ];
             var codecs = p.GetServices<IProviderConfigurationCodec>().ToArray();
             var outputs = p.GetServices<IExternalOperationOutputContract>().ToArray();

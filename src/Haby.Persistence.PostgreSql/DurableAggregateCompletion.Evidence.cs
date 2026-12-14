@@ -132,7 +132,7 @@ internal static partial class DurableAggregateCompletion
         var exact = inputs.Providers.Resource(node.ResourceId);
         var providerId = Guid.Parse(exact.Instance.ToString());
         var useBoundedInputs = !publication && source.Generation == 1 && source.InternalEffects &&
-            inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource &&
+            inputs.Acquisitions.WorkloadDependencies is not null &&
             graph.WorkloadUpdate is null && graph.Correction is null;
         ProviderInstanceRow? instance;
         ProviderConfigurationRevisionRow? revision;

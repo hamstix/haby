@@ -52,7 +52,7 @@ public sealed partial class HostFailureDiagnosticsTests
 
         Assert.False(logger.IsEnabled(LogLevel.Debug));
         Log(valid, eventId);
-        stage = CompositionDiagnosticStage.PreviousSourceSuccessorSubmit;
+        stage = CompositionDiagnosticStage.SuccessorSubmit;
         Assert.True(logger.IsEnabled(LogLevel.Debug));
         provider.CreateLogger(secret).Log(LogLevel.Debug, eventId, valid, null, static (value, _) => value);
         Log(valid.Replace("503 503", "0 503", StringComparison.Ordinal), eventId);
@@ -113,7 +113,7 @@ public sealed partial class HostFailureDiagnosticsTests
                 _ => throw new InvalidOperationException(secret), writeWait: observed.Add);
             var logger = provider.CreateLogger(CompositionExceptionDiagnostics.WaitCategory);
             Assert.Null(WaitFailureTiming.TryStart(logger, clock, 0));
-            stage = CompositionDiagnosticStage.PreviousSourceSuccessorWait;
+            stage = CompositionDiagnosticStage.SuccessorWait;
             var timing = Assert.IsType<WaitFailureTiming>(WaitFailureTiming.TryStart(logger, clock, 0));
             timing.Mark(phase, closure);
             timing.Emit(GenerationReadinessOutcome.Observed, caller, linked);
@@ -127,7 +127,7 @@ public sealed partial class HostFailureDiagnosticsTests
             Assert.Equal(new[] { expected, expected }, observed);
         }
         var phases = new List<string>();
-        using var phaseProvider = new CompositionExceptionDiagnostics(identity, () => CompositionDiagnosticStage.PreviousSourceSuccessorWait,
+        using var phaseProvider = new CompositionExceptionDiagnostics(identity, () => CompositionDiagnosticStage.SuccessorWait,
             _ => throw new InvalidOperationException(secret), writeWait: phases.Add);
         var phaseLogger = phaseProvider.CreateLogger(CompositionExceptionDiagnostics.WaitCategory);
         var closureTiming = Assert.IsType<WaitFailureTiming>(WaitFailureTiming.TryStart(phaseLogger, clock, 0));
@@ -152,7 +152,7 @@ public sealed partial class HostFailureDiagnosticsTests
         closureTiming.Emit(GenerationReadinessOutcome.Deadline, default);
         Assert.Equal("SampleClosure 42000 0 0 1 0 Deadline Closed 0 38", phases[1]);
 
-        using var broken = new CompositionExceptionDiagnostics(identity, () => CompositionDiagnosticStage.PreviousSourceSuccessorWait,
+        using var broken = new CompositionExceptionDiagnostics(identity, () => CompositionDiagnosticStage.SuccessorWait,
             _ => { }, writeWait: _ => throw new InvalidOperationException(secret));
         WaitFailureTiming.TryStart(broken.CreateLogger(CompositionExceptionDiagnostics.WaitCategory), clock, 0)!
             .Emit(GenerationReadinessOutcome.Deadline, default);
@@ -199,16 +199,15 @@ public sealed partial class HostFailureDiagnosticsTests
         CheckWaitReceipt(identity, secret);
         var waitStage = CompositionDiagnosticStage.Inactive;
         var repeatTiming = new List<string>();
-        var previousRepeatTiming = new List<string>();
-        var previousTiming = new List<string>();
+        var successorTiming = new List<string>();
         using var repeatRecorder = new CompositionExceptionDiagnostics(identity, () => waitStage, _ => { },
-            writeWait: previousTiming.Add, writeStagedRepeatWait: repeatTiming.Add, writePreviousRepeatWait: previousRepeatTiming.Add);
+            writeWait: successorTiming.Add, writeStagedRepeatWait: repeatTiming.Add);
         var waitLogger = repeatRecorder.CreateLogger(CompositionExceptionDiagnostics.WaitCategory);
         void WaitEvent(string receipt) => waitLogger.Log(LogLevel.Debug, new EventId(2293, "WaitFailureTiming"), receipt,
             null, static (value, _) => value);
         Assert.False(waitLogger.IsEnabled(LogLevel.Debug));
         WaitEvent("Inspect 44 0 1 0 0 Deadline");
-        waitStage = CompositionDiagnosticStage.PreviousSourceSuccessorWait;
+        waitStage = CompositionDiagnosticStage.SuccessorWait;
         WaitEvent("Inspect 44 0 1 0 0 Deadline");
         Assert.Empty(repeatTiming);
         waitStage = CompositionDiagnosticStage.StagedRepeatWait;
@@ -219,32 +218,7 @@ public sealed partial class HostFailureDiagnosticsTests
         WaitEvent("UpdateCompletion 30001 0 1 0 0 Deadline");
         WaitEvent("Gate 10 0 1 0 0 Deadline");
         Assert.Equal("UpdateCompletion 30001 0 1 0 0 Deadline", Assert.Single(repeatTiming));
-        Assert.Equal("Inspect 44 0 1 0 0 Deadline", Assert.Single(previousTiming));
-        waitStage = CompositionDiagnosticStage.PreviousSourceRepeatWait;
-        var earlierRequest = Guid.NewGuid().ToString("N");
-        var terminalRequest = Guid.NewGuid().ToString("N");
-        WaitEvent("Gate 10 0 1 0 0 Deadline");
-        Assert.Empty(previousRepeatTiming);
-        await CompositionExceptionDiagnostics.ForPreviousRepeatRequestAsync(earlierRequest, () =>
-        {
-            WaitEvent("Inspect 44 0 1 0 0 Deadline");
-            return Task.FromResult(true);
-        });
-        var earlierRecord = Assert.Single(previousRepeatTiming);
-        Assert.Null(CompositionExceptionDiagnostics.PreviousRepeatTiming(earlierRecord, terminalRequest));
-        Assert.DoesNotContain(earlierRequest, earlierRecord);
-        await CompositionExceptionDiagnostics.ForPreviousRepeatRequestAsync(terminalRequest, () =>
-        {
-            WaitEvent("Gate 42 1 0 0 0 Canceled");
-            WaitEvent("UpdateCompletion 42005 0 1 0 0 Deadline");
-            return Task.FromResult(true);
-        });
-        WaitEvent("Gate 10 0 1 0 0 Deadline");
-        Assert.Equal(2, previousRepeatTiming.Count);
-        Assert.Equal("UpdateCompletion 42005 0 1 0 0 Deadline",
-            CompositionExceptionDiagnostics.PreviousRepeatTiming(previousRepeatTiming[1], terminalRequest));
-        Assert.Null(CompositionExceptionDiagnostics.PreviousRepeatTiming(previousRepeatTiming[1] + "\n", terminalRequest));
-        Assert.Single(previousTiming);
+        Assert.Equal("Inspect 44 0 1 0 0 Deadline", Assert.Single(successorTiming));
         var root = Path.Combine(Path.GetTempPath(), "haby-composition-sentinel-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try

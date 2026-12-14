@@ -17,6 +17,11 @@ public sealed class ResourceAcquisitionIntent : IEquatable<ResourceAcquisitionIn
 {
     public IReadOnlyList<ResourceAcquisitionRequest> Resources { get; }
     public WorkloadAdoptionIntent? WorkloadAdoption { get; }
+
+    // Ordinary Deployment and runtime-account creation already have exact named
+    // journal actions. The Plan still carries their observed absence and roster.
+    internal WorkloadAdoptionIntent? WorkloadDependencies =>
+        WorkloadAdoption is { RequiresDependencies: true } intent ? intent : null;
     public ResourceAcquisitionIntent(IEnumerable<ResourceAcquisitionRequest> resources, WorkloadAdoptionIntent? workloadAdoption = null)
     {
         var values = resources.ToArray();

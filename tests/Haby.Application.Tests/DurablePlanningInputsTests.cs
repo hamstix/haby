@@ -70,8 +70,9 @@ public sealed class DurablePlanningInputsTests
             Acquisitions = new([acquisition with { ImportGroupId = Guid.NewGuid() }])
         }, graph));
         Assert.False(InternalResourceStage.SupportsProtectedAcquisition(new([acquisition with { ImportGroupId = null }])));
-        Assert.False(InternalResourceStage.SupportsProtectedAcquisition(new([acquisition,
-            new(ManifestLocalId.Create("foreign"), ResourceAcquisitionMode.Provision)])));
+        var mixed = new ResourceAcquisitionIntent([acquisition, new(ManifestLocalId.Create("foreign"), ResourceAcquisitionMode.Provision)]);
+        Assert.True(InternalResourceStage.SupportsProtectedAcquisition(mixed));
+        Assert.False(InternalResourceStage.IsInitialAcquisition(inputs with { Acquisitions = mixed }, graph));
         Assert.Equal(2, inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>().Count());
         Assert.Empty(InternalResourceStage.Project(inputs).Providers.Entries.Keys.OfType<ProviderInput.Workload>());
     }

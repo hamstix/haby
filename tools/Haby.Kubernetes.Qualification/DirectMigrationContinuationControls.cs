@@ -5,18 +5,6 @@ internal static class DirectMigrationContinuationControls
 {
     internal static async Task Run()
     {
-        if (PostgreSqlPairImportTests.MigrationHostOptions(AdoptionSource.HabyDelivery) is not
-                ["--Haby:WorkloadSubmission:RequestMilliseconds=75000"] ||
-            PostgreSqlPairImportTests.MigrationHostOptions(AdoptionSource.PreviousSource) is not
-                ["--Haby:WorkloadSubmission:RequestMilliseconds=180000", "--Haby:WorkloadObservation:RequestMilliseconds=55000"] ||
-            PostgreSqlPairImportTests.MigrationWaitSettings(null, successor: false) is not null ||
-            PostgreSqlPairImportTests.MigrationWaitSettings(AdoptionSource.HabyDelivery, successor: false) is not null ||
-            !new GenerationObservationSettings { RequestMilliseconds = 30000 }
-                .Equals(PostgreSqlPairImportTests.MigrationWaitSettings(AdoptionSource.PreviousSource, successor: false)) ||
-            !new GenerationObservationSettings { RequestMilliseconds = 55000 }
-                .Equals(PostgreSqlPairImportTests.MigrationWaitSettings(AdoptionSource.PreviousSource, successor: true)))
-            throw new InvalidOperationException("Migration fixture Submit or Wait setting differs.");
-        Console.WriteLine("PASS migration fixture limits: Direct unchanged, PreviousSource initial Wait 30000ms and successor Wait 55000ms");
         await Check("eligible", expectedInspection: 1, expectedSubmit: 1);
         await Check("wrong-phase", first: x => x.Stage = "Identity");
         await Check("wrong-reason", first: x => x.Reason = "input-unavailable");

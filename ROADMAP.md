@@ -455,8 +455,8 @@ under section 13. Existing bounded Workload correction remains available.
 
 - [ ] [A / #379](https://github.com/hamstix/haby/issues/379) Measure the current deployment path and account for #327 regressions.
 - [ ] [B / #380](https://github.com/hamstix/haby/issues/380) Replace ChangeSet and ImportRequest with direct immutable Plans.
-- [ ] [C / #381](https://github.com/hamstix/haby/issues/381) Simplify generation execution and eliminate repeated graph reads.
 - [ ] [D / #382](https://github.com/hamstix/haby/issues/382) Apply mixed Kubernetes adoption directly to target state.
+- [ ] [C / #381](https://github.com/hamstix/haby/issues/381) Simplify generation execution and eliminate repeated graph reads.
 - [ ] [E / #383](https://github.com/hamstix/haby/issues/383) Simplify Provider authoring and document the supported paths.
 - [ ] [F / #384](https://github.com/hamstix/haby/issues/384) Qualify the simplified deployment block and reconcile #327.
 
@@ -605,4 +605,7 @@ Application slot and snapshot changes. Secret declaration parsing does not autho
 | Bounded adoption planning and durable execution | [#329 / PR #345](https://github.com/hamstix/haby/pull/345), [#330 / PR #346](https://github.com/hamstix/haby/pull/346) | [PR #347](https://github.com/hamstix/haby/pull/347) integrated the operator path. #327 qualification remains open. |
 | Provider connection status and shared Reference A–E | [#274 / PR #316](https://github.com/hamstix/haby/pull/316), [#275](https://github.com/hamstix/haby/issues/275) through [PR #295](https://github.com/hamstix/haby/pull/295) | [#301](https://github.com/hamstix/haby/issues/301) Reference retirement remains deferred. |
 
-The active sequence is P3.5 A–F above. #340 remains proposed. Application parameters are paused. Mass-start rehearsal remains post-P4.
+The P3.5 delivery order is A, B, D, C, E, F. Direct target-state adoption (#382)
+precedes execution simplification (#381). Keep the pre-adoption measurement and
+capture the equivalent path after #382 before changing Execute in #381. #340
+remains proposed. Application parameters are paused. Mass-start rehearsal remains post-P4.

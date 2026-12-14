@@ -10,7 +10,8 @@ public interface IOperatorDeploymentAdmission
         DeploymentPrecondition precondition, ResourceAcquisitionIntent? acquisitions,
         IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
         IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
-        ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token);
+        ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
+        WorkloadAcquisitionMode? workloadMode = null);
     ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token);
     ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId plan, CancellationToken token);
     ValueTask<OperatorGenerationStage?> ReadStageAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token);

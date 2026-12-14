@@ -55,7 +55,7 @@ internal sealed partial class InternalDurableActions
     private static bool IsDirectConfirmationTarget(Loaded dispatched) =>
         dispatched.Handler is IInternalReadinessHandler && dispatched.Handler is { AdoptionEffectRole: "target", UpdatesObject: false } &&
         dispatched.Context.Key.Generation.Value == 1 && dispatched.Context.Subject is ProviderInput.Workload workload &&
-        dispatched.Context.Inputs.Acquisitions.WorkloadAdoption is { Source: AdoptionConfigurationSource.PreviousSource } adoption &&
+        dispatched.Context.Inputs.Acquisitions.WorkloadDependencies is { } adoption &&
         adoption.Members is [var member] && member.Component == workload.Component.Value && member.Workload == workload.Id.Value &&
         IsDirectConfirmationRoster(member) &&
         DeploymentExecutionScope.Current is { } execution && execution.DeploymentId == dispatched.Intent.DeploymentId &&
@@ -78,7 +78,7 @@ internal sealed partial class InternalDurableActions
         var scope = new PostResponseConfirmation(catalog, transaction, key, operation);
         var target = await LoadAsync(catalog, key, token, adoptionAdmission: true, confirmation: scope);
         if (!SameConfirmationIntent(target.Intent, dispatched.Intent) ||
-            scope.Dependencies.Count != 3 || scope.Dependencies.Select(value => value.Action.Intent.OperationId).Distinct(StringComparer.Ordinal).Count() != 3)
+            scope.Dependencies.Count != 2 || scope.Dependencies.Select(value => value.Action.Intent.OperationId).Distinct(StringComparer.Ordinal).Count() != 2)
             throw new InvalidDataException("Post-response target or dependencies differ.");
         return new(target, scope.Source, scope.Checkpoint, scope.Dependencies.ToArray());
     }
@@ -105,7 +105,7 @@ internal sealed partial class InternalDurableActions
                 dependency.Operation.CurrentAttemptId != original.Operation.CurrentAttemptId ||
                 dependency.Operation.AttemptNumber != original.Operation.AttemptNumber)
                 throw new InvalidDataException("Post-response dependency attempt differs.");
-            var role = dependency.Handler.AdoptionEffectRole ?? throw new InvalidDataException("Post-response dependency role unavailable.");
+            var role = dependency.Handler.AdoptionEffectRole ?? dependency.Handler.AdoptionIdentityRole ?? throw new InvalidDataException("Post-response dependency role unavailable.");
             dependency = await RefreshConfirmationContextAsync(db, source, dependency,
                 role == "service-account" ? receipts : null, token);
             if ((await TerminalAsync(db, dependency, token)).Receipt != receipt)

@@ -51,6 +51,7 @@ public sealed partial class DeploymentKernel
                 if (intent.ExpectedUid is null)
                 {
                     if (current is not null) return new(KernelOutcome.Conflict, "occupied-name", writes);
+                    if (verifyAdoption is not null) await verifyAdoption(client, budget.Token);
                     var body = DeploymentObjects.Create(intent);
                     budget.Token.ThrowIfCancellationRequested(); dispatchInFlight = true; writes++;
                     using var response = await client.AppsV1.CreateNamespacedDeploymentWithHttpMessagesAsync(body, intent.Namespace, cancellationToken: budget.Token);
@@ -61,13 +62,10 @@ public sealed partial class DeploymentKernel
                 }
                 if (current is null) return new(KernelOutcome.Conflict, "managed-object-missing", writes);
                 validatingLiveObject = true;
-                DeploymentObjects.Ownership(current, intent);
+                if (intent.AdoptsObject) DeploymentObjects.Unmanaged(current, intent);
+                else DeploymentObjects.Ownership(current, intent);
                 Need(DeploymentObjects.String(current, "metadata", "uid") == intent.ExpectedUid, "uid-conflict");
                 DeploymentObjects.Matches(current, intent.LastConfirmed!);
-                if (intent.TakeoverOperation is { } takeover)
-                    Need(DeploymentObjects.String(current, "metadata", "annotations", OperationKey) == takeover.ToString("N") &&
-                        DeploymentObjects.String(current, "metadata", "annotations", GenerationKey) ==
-                        intent.TargetGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture), "adoption-takeover-marker");
                 if (verifyAdoption is not null) await verifyAdoption(client, budget.Token);
                 var patch = DeploymentObjects.Patch(current, intent);
                 budget.Token.ThrowIfCancellationRequested();
@@ -147,8 +145,6 @@ public sealed partial class DeploymentKernel
             using var account = await client.CoreV1.ReadNamespacedServiceAccountWithHttpMessagesAsync(runtime.ServiceAccount, intent.Namespace, cancellationToken: token);
             Need(account.Body.Metadata.Name == runtime.ServiceAccount && account.Body.Metadata.NamespaceProperty == intent.Namespace &&
                 account.Body.Metadata.Uid == runtime.ServiceAccountUid && account.Body.AutomountServiceAccountToken == false &&
-                (!intent.ActivatesAdoptedDelivery || KubernetesAdoptionOwnership.ActiveWithoutOwner(
-                    account.Body.Metadata.DeletionTimestamp is not null, account.Body.Metadata.OwnerReferences is { Count: > 0 })) &&
                 account.Body.Metadata.Labels is { } labels && labels.TryGetValue(OwnerKey, out var owner) && owner == intent.Owner.ToString("N") &&
                 labels.TryGetValue(ManagedKey, out var managed) && managed == intent.ManagedWorkload.ToString("N"), "runtime-account-unconfirmed");
         }

@@ -31,8 +31,10 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
         DeploymentPrecondition precondition, ResourceAcquisitionIntent? acquisitions,
         IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
         IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
-        ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token) =>
-        planner.CreateDirectPlanAsync(environment, revision, precondition, actor, handlers, token, correctiveDeployment, acquisitions, groups, management);
+        ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
+        WorkloadAcquisitionMode? workloadMode = null) =>
+        planner.CreateDirectPlanAsync(environment, revision, precondition, actor, handlers, token, correctiveDeployment, acquisitions, groups, management,
+            workloadMode: workloadMode);
 
     public ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token) =>
         committer.CommitDirectPlanAsync(plan, actor, token, handlers);
@@ -180,8 +182,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             }
             if (adoption is not null)
             {
-                var observed = await CaptureAdoptionAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token);
-                return observed.SequenceEqual(plan.Graph.AdoptionProof) && DurableOperationGraphCodec.Fingerprint(inputs, plan.Graph) == row.Fingerprint
+                var prepared = await PrepareAdoptionObservationsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token);
+                var observed = await ObserveAdoptionAsync(prepared, WorkloadAcquisitionMode.AdoptOrCreate, token);
+                return new WorkloadAdoptionIntent(observed.Select(x => x.Member).ToArray()).Equals(adoption) &&
+                    observed.Select(x => x.Proof).SequenceEqual(plan.Graph.AdoptionProof) && DurableOperationGraphCodec.Fingerprint(inputs, plan.Graph) == row.Fingerprint
                     ? DurablePlanCurrentStatus.Current : DurablePlanCurrentStatus.PlanStale;
             }
             var selected = await SelectInternalDocumentsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token, plan.Graph);

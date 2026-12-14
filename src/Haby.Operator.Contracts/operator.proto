@@ -368,8 +368,16 @@ message DirectPlanAcquisitions {
   repeated PlanReference references = 2;
   repeated PlanImportGroup imports = 3;
   repeated PlanProtectedInput protected_inputs = 4;
-  WorkloadAdoptionRequest workload_adoption = 5;
+  reserved 5;
+  reserved "workload_adoption";
+  PlanWorkloads workloads = 6;
 }
+enum WorkloadAcquisitionMode {
+  WORKLOAD_ACQUISITION_MODE_UNSPECIFIED = 0;
+  WORKLOAD_ACQUISITION_MODE_CREATE = 1;
+  WORKLOAD_ACQUISITION_MODE_ADOPT_OR_CREATE = 2;
+}
+message PlanWorkloads { WorkloadAcquisitionMode mode = 1; }
 message PlanReference {
   string resource = 1;
   AcquisitionPayload input = 2;
@@ -400,26 +408,6 @@ message ConfirmedResourceManagement {
   string plan_id = 4;
   string technical_actor_id = 5;
 }
-enum AdoptionSource {
-  ADOPTION_SOURCE_UNSPECIFIED = 0;
-  ADOPTION_SOURCE_PREVIOUS_SOURCE = 1;
-  ADOPTION_SOURCE_HABY_DELIVERY = 2;
-}
-enum AdoptionAction {
-  ADOPTION_ACTION_UNSPECIFIED = 0;
-  ADOPTION_ACTION_ADOPT = 1;
-  ADOPTION_ACTION_CREATE = 2;
-}
-message AdoptionObjectRequest { string role = 1; AdoptionAction action = 2; }
-message AdoptionWorkloadRequest {
-  string component = 1;
-  string workload = 2;
-  string provider_instance_id = 3;
-  int64 provider_configuration_revision = 4;
-  string scope = 5;
-  repeated AdoptionObjectRequest objects = 6;
-}
-message WorkloadAdoptionRequest { AdoptionSource source = 1; repeated AdoptionWorkloadRequest members = 2; }
 message PlanRequest { string plan_id = 1; }
 message PlannedOperationSummary {
   optional string target_name = 5;

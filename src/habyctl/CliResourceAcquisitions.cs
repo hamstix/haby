@@ -11,7 +11,8 @@ internal partial class CliAcquisitionInputJsonContext : JsonSerializerContext;
 
 internal sealed record CliImportInput(string Format, JsonElement Input);
 internal sealed record CliDirectAcquisitionInput(string[]? Provisions = null, CliDirectReference[]? References = null,
-    CliDirectImport[]? Imports = null);
+    CliDirectImport[]? Imports = null, CliWorkloadInput? Workloads = null);
+internal sealed record CliWorkloadInput(string Mode);
 internal sealed record CliDirectReference(string Resource, CliImportInput Input, CliImportInput? SharingRequest = null);
 internal sealed record CliDirectImport(string[] Resources, CliImportInput Input, CliDirectCredential? Credential = null,
     bool Credentialless = false, CliDirectManagement[]? Management = null);
@@ -32,6 +33,16 @@ internal static class CliResourceAcquisitions
             var value = JsonSerializer.Deserialize(bytes.AsSpan(0, length), CliAcquisitionInputJsonContext.Default.CliDirectAcquisitionInput);
             if (value is null) throw Invalid();
             var result = new DirectPlanAcquisitions();
+            if (value.Workloads is { } workloads)
+                result.Workloads = new()
+                {
+                    Mode = workloads.Mode switch
+                    {
+                        "create" => WorkloadAcquisitionMode.Create,
+                        "adopt-or-create" => WorkloadAcquisitionMode.AdoptOrCreate,
+                        _ => throw Invalid()
+                    }
+                };
             var resources = new HashSet<string>(StringComparer.Ordinal);
             var inputNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (var provision in value.Provisions ?? [])

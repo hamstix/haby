@@ -251,7 +251,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
             foreach (var subject in subjects)
             {
                 var (member, _) = adoption!.RequireMember(subject);
-                foreach (var item in member.Objects.Where(x => x.Action == phase))
+                foreach (var item in member.Objects.Where(x => x.Action == phase && WorkloadAdoptionAction.IsDependency(x.Role)))
                 {
 
                     token.ThrowIfCancellationRequested();
@@ -261,7 +261,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                     await using (var db = await owner.Contexts.CreateDbContextAsync(token))
                     {
                         var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
-                        var handler = await owner.Actions.AdoptionSubmissionActionAsync(db, source, subject, adoption.Source, item.Role, token);
+                        var handler = await owner.Actions.AdoptionSubmissionActionAsync(db, source, subject, item.Role, token);
                         if (handler.EstablishesIdentity) continue; // Existing identity/publication path owns this action.
                         action = handler.Contract.Action;
                         var priorKey = Key("effect-" + request);
