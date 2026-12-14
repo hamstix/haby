@@ -7,8 +7,8 @@ namespace Haby.Persistence.PostgreSql;
 
 internal sealed partial class InternalDurableActions
 {
-    // Validated dependency evidence travels only down the one read-only nested ServiceAccount
-    // dependency Load in the exact target-admission transaction.
+    // An exact target validation can pass a checked Service receipt to its nested
+    // ServiceAccount check within the same catalog snapshot.
     private sealed record AdoptedPredecessors(ManifestCatalogDbContext Database, IDbContextTransaction Transaction,
         DeploymentGenerationRow Source, ProviderInput.Workload Subject,
         IReadOnlyDictionary<string, (Loaded Action, string Receipt)> Confirmed)
@@ -66,24 +66,26 @@ internal sealed partial class InternalDurableActions
             {
                 "service-account" => new[] { "service" },
                 "target" => new[] { "service", "service-account" },
-                _ => throw new InvalidDataException("Post-response dependency role differs.")
+                _ => throw new InvalidDataException("Rebound dependency role differs.")
             };
-            if (historical || adoption.Members.Length != 1 ||
+            if (adoption.Members.Length != 1 ||
                 !IsDirectConfirmationRoster(member) || refreshedConfirmationReceipts.Count != required.Length ||
                 required.Any(key => !refreshedConfirmationReceipts.TryGetValue(key, out var receipt) || string.IsNullOrEmpty(receipt)))
-                throw new InvalidDataException("Post-response dependency roster differs.");
+                throw new InvalidDataException("Rebound dependency roster differs.");
             return context with { AdoptionReceipts = refreshedConfirmationReceipts };
         }
 
-        if (!historical && role == "service-account" && predecessors?.ForAccount(db, source, context) is { } validated)
+        if (role == "service-account" && predecessors?.ForAccount(db, source, context) is { } validated)
             return context with { AdoptionReceipts = validated };
 
         var transaction = db.Database.CurrentTransaction;
-        var canPass = adoptionAdmission && adoptionCheckpoint is not null && !historical && role == "target" && source.Generation == 1 &&
-            adoption.Members.Length == 1 &&
-            IsDirectConfirmationRoster(member) && transaction?.GetDbTransaction().IsolationLevel == System.Data.IsolationLevel.RepeatableRead &&
-            DeploymentExecutionScope.Current is { } execution && execution.DeploymentId == source.DeploymentId &&
-            execution.Generation == source.Generation && PostgreSqlWorkloadSubmission.IsDeploymentLoad(execution);
+        var deploymentAdmission = adoptionAdmission && DeploymentExecutionScope.Current is { } execution &&
+            execution.DeploymentId == source.DeploymentId && execution.Generation == source.Generation &&
+            PostgreSqlWorkloadSubmission.IsDeploymentLoad(execution);
+        var canPass = adoptionCheckpoint is not null && role == "target" && source.Generation == 1 &&
+            adoption.Members.Length == 1 && IsDirectConfirmationRoster(member) &&
+            transaction?.GetDbTransaction().IsolationLevel == System.Data.IsolationLevel.RepeatableRead &&
+            (historical || deploymentAdmission);
         var confirmed = canPass ? new Dictionary<string, (Loaded Action, string Receipt)>(StringComparer.Ordinal) : null;
 
         // Every selected existing object across the generation is confirmed by its own
@@ -112,7 +114,8 @@ internal sealed partial class InternalDurableActions
                     ? new AdoptedPredecessors(db, transaction!, source, subject, confirmed)
                     : null;
                 var original = await RequireAdoptionReceiptAsync(db, source, subject, dependency.Role,
-                    token, historical, handoff, confirmation: canPass ? confirmation : null);
+                    token, historical, handoff, terminalCheckpoint: historical && handoff is not null ? adoptionCheckpoint : null,
+                    confirmation: canPass ? confirmation : null);
                 if (canPass) confirmation?.Dependencies.Add(original);
                 receipts.Add(dependency.Role, original.Receipt);
             }
@@ -148,10 +151,11 @@ internal sealed partial class InternalDurableActions
         if (rows is not [var row]) throw new InvalidDataException("Adoption predecessor receipt unavailable.");
         var key = new DurableOperationKey(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()), DeploymentGeneration.Create(source.Generation),
             OperationId.Create(row.OperationId));
-        var loaded = !historical && terminalCheckpoint is { } checkpoint &&
-            role == "service" && !handler.EstablishesIdentity && !handler.RequiresInstallationIdentity &&
-            !handler.RequiresRuntimePublication && !handler.RequiresPreparedConfiguration && !handler.UpdatesObject
-            ? await LoadTerminalAdoptedActionAsync(db, source, subject, handler, key, row, checkpoint, token)
+        var canReadTerminal = !handler.UpdatesObject && !handler.RequiresRuntimePublication &&
+            (role == "service" && !handler.EstablishesIdentity && !handler.RequiresInstallationIdentity && !handler.RequiresPreparedConfiguration ||
+                role == "service-account" && historical && predecessors is not null);
+        var loaded = canReadTerminal && terminalCheckpoint is { } checkpoint
+            ? await LoadTerminalAdoptedActionAsync(db, source, subject, handler, key, row, checkpoint, token, historical, predecessors)
             : historical ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token, predecessors: predecessors, confirmation: confirmation);
         if (loaded.Operation.State != nameof(DurableOperationState.Succeeded))
             throw new InvalidDataException("Adoption predecessor has not confirmed.");
@@ -160,24 +164,27 @@ internal sealed partial class InternalDurableActions
         return (loaded, receipt);
     }
 
-    // The target Load already established this exact source and checkpoint and will
-    // validate full current Resource metadata in the same read-only RR snapshot.
-    // These are the predecessor-specific obligations; no historical read is implied.
+    // The target already validated the exact source and checkpoint. It still validates
+    // Resource evidence in this same RepeatableRead step. Check each predecessor's
+    // own contract, managed identity, attempt and typed receipt against that snapshot.
     private async Task<Loaded> LoadTerminalAdoptedActionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         ProviderInput.Workload subject, IInternalActionHandler handler, DurableOperationKey key, DurableActionIntentRow intent,
-        Guid checkpoint, CancellationToken token)
+        Guid checkpoint, CancellationToken token, bool historical, AdoptedPredecessors? predecessors)
     {
         RequireActionIntent(intent, source, checkpoint);
         if (Subject(intent) != subject)
             throw new InvalidDataException("Adoption predecessor subject mismatch.");
         var selected = await ContextAsync(db, source, key, subject, intent.ActionContract, intent.Marker, intent.ManagedIdentity,
-            token, joinFrozen: DeploymentExecutionScope.Current?.ResourceHistory is not null);
+            token, completedRead: historical, joinFrozen: !historical && DeploymentExecutionScope.Current?.ResourceHistory is not null,
+            predecessors: predecessors);
         if (!ReferenceEquals(handler, selected.Handler))
             throw new InvalidDataException("Adoption predecessor handler mismatch.");
         await RefuseUnboundHistoryAsync(db, source.DeploymentId, token);
         var managed = await ManagedAsync(db, source, subject, selected.Context, selected.Handler, false, token);
         if (managed.Id != intent.ManagedIdentity)
             throw new InvalidDataException("Superseded Workload identity requires an explicitly initialized fresh catalog.");
+        if (handler.RequiresPreparedConfiguration)
+            await (configurationPreparation ?? throw new InvalidDataException("Configuration authority required.")).RequireCompleteAsync(db, source, token, historical);
         RequireActionContract(intent, selected.Context, selected.Handler);
         return new(intent, await ReadActionStateAsync(db, key, token), selected.Context, selected.Handler);
     }

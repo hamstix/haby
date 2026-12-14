@@ -28,7 +28,8 @@ internal sealed partial class InternalDurableActions
             callerToken, token, actor, true, totalBudget, batch, timing: timing), token);
 
     private async ValueTask<ObservationCall> BeginObservationCallAsync(DurablePlanCommit accepted, string request,
-        RolloutOptions? options, RolloutResume[]? resumes, string actor, CancellationToken token, bool publicRequest = false, BatchReadBudget? batch = null, bool updateWait = false, RecipientObservationOptions? recipientOptions = null)
+        RolloutOptions? options, RolloutResume[]? resumes, string actor, CancellationToken token, bool publicRequest = false,
+        BatchReadBudget? batch = null, bool updateWait = false, RecipientObservationOptions? recipientOptions = null, WaitSubmissionProof? proof = null)
     {
         await using var db = await contexts.CreateDbContextAsync(token);
         await using var tx = await db.Database.BeginTransactionAsync(token);
@@ -53,7 +54,7 @@ internal sealed partial class InternalDurableActions
                 throw new InvalidDataException("Historical completion reference mismatch.");
             return new(new(source, targets, [], historical.Submitted), previous, historical with { Replayed = true }, 0);
         }
-        var set = await CaptureSubmittedAsync(db, source, token, completedRead: true);
+        var set = await CaptureWaitSubmittedAsync(db, source, proof, token);
         if (previous is not null)
         {
             if (previous.InputJson != input) throw publicRequest ? new RolloutRequestConflictException() : new InvalidDataException("Conflicting observation idempotency request.");
@@ -101,6 +102,7 @@ internal sealed partial class InternalDurableActions
         if (clock.GetElapsedTime(started) >= requestBudget) throw new OperationCanceledException(callToken);
         batch?.Start();
         timing?.Mark(WaitFailureStage.Prepare);
+        var captureInitial = false;
         if (publicRequest && !updateWait)
         {
             await using var db = await contexts.CreateDbContextAsync(callToken);
@@ -109,8 +111,12 @@ internal sealed partial class InternalDurableActions
             var graph = DurableOperationGraphCodec.Decode(graphJson);
             updateWait = graph.WorkloadUpdate is not null || graph.Correction is not null;
             if (updateWait) { recipientOptions ??= new(); recipientOptions.Validate(); }
+            captureInitial = !updateWait && batch is null && accepted.Generation.Value == 1 &&
+                graph.Acquisitions.WorkloadDependencies is { Members: [var member] } && IsDirectConfirmationRoster(member);
         }
-        var call = await BeginObservationCallAsync(accepted, request, options, null, actor, callToken, publicRequest, batch?.Budget, updateWait, recipientOptions);
+        var proof = captureInitial ? await CaptureWaitProofAsync(accepted, request, callToken) : null;
+        var call = await BeginObservationCallAsync(accepted, request, options, null, actor, callToken,
+            publicRequest, batch?.Budget, updateWait, recipientOptions, proof);
         if (call.Replay is not null) return call.Replay;
         var set = call.Set;
         var observations = new Dictionary<string, RolloutObservation>(StringComparer.Ordinal);
@@ -321,6 +327,22 @@ internal sealed partial class InternalDurableActions
             member.Loaded.Context.Update?.Original.Inputs.Acquisitions.WorkloadDependencies is not null &&
             call.Set.Targets is [var subject] && subject == member.Subject && call.Set.Checkpoint is not null)
             captured = await CaptureWaitReadinessAsync(call.Set, lifecycle.Token);
+        WaitSubmissionProof? initialProof = null;
+        if (reuse.Status == ResourceReuseValidationStatus.Confirmed && !call.LifecycleToken.IsCancellationRequested &&
+            call.PublicWait && !call.UpdateWait && batch is null && call.Set.Source.Generation == 1 &&
+            call.Set.Targets is [var initial] && initial == member.Subject && call.Set.Checkpoint is not null &&
+            member.Loaded.Context.Inputs.Acquisitions.WorkloadDependencies is { Members: [var adopted] } &&
+            IsDirectConfirmationRoster(adopted))
+        {
+            var source = call.Set.Source;
+            var accepted = new DurablePlanCommit(DeploymentPlanId.Parse(source.PlanId.ToString()),
+                ApplicationDeploymentId.Parse(source.DeploymentId.ToString()), DeploymentGeneration.Create(source.Generation), source.AcceptedAt, source.ActorId);
+            try { initialProof = await CaptureWaitProofAsync(accepted, null, lifecycle.Token); }
+            catch (OperationCanceledException) when (call.LifecycleToken.IsCancellationRequested && !token.IsCancellationRequested)
+            {
+                // Caller cancellation still allows bounded closure of the admitted observation.
+            }
+        }
         timing?.MarkClosure(SampleClosurePhase.Lock);
         var payload = RolloutJson.Encode(observation);
         if (Encoding.UTF8.GetByteCount(payload) > 16384) throw new InvalidDataException("Observation exceeds bound.");
@@ -339,7 +361,7 @@ internal sealed partial class InternalDurableActions
         {
             samples[member.Subject] = reservation; observations[member.Subject] = observation;
             if (reuse.Status == ResourceReuseValidationStatus.Confirmed && !call.LifecycleToken.IsCancellationRequested)
-                completed = await FinishRoundAsync(db, call, samples, observations, token, reuse, timing, captured);
+                completed = await FinishRoundAsync(db, call, samples, observations, token, reuse, timing, captured, initialProof);
         }
         timing?.MarkClosure(SampleClosurePhase.Persist);
         await db.SaveChangesAsync(token);
@@ -361,13 +383,14 @@ internal sealed partial class InternalDurableActions
         }
     }
     private async Task<RolloutResult?> FinishRoundAsync(ManifestCatalogDbContext db, ObservationCall call, Dictionary<string, Guid> samples,
-        Dictionary<string, RolloutObservation> observations, CancellationToken token, ResourceReuseValidationResult verification, WaitFailureTiming? timing = null, WaitReadinessProof? captured = null)
+        Dictionary<string, RolloutObservation> observations, CancellationToken token, ResourceReuseValidationResult verification, WaitFailureTiming? timing = null, WaitReadinessProof? captured = null,
+        WaitSubmissionProof? initialProof = null)
     {
         if (call.Set.Checkpoint is null || samples.Count != call.Set.Targets.Length || observations.Count != call.Set.Targets.Length ||
             observations.Values.Any(x => x.Outcome != RolloutOutcome.Ready)) return null;
         timing?.MarkClosure(SampleClosurePhase.Capture);
         var current = captured is null
-            ? await CaptureSubmittedAsync(db, call.Set.Source, token, completedRead: true)
+            ? await CaptureWaitSubmittedAsync(db, call.Set.Source, initialProof, token)
             : await RebindWaitReadinessAsync(db, call, captured, samples, observations, token);
         timing?.MarkClosure(SampleClosurePhase.Finish);
         if (current is null) return null;

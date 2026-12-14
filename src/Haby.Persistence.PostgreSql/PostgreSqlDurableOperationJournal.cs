@@ -92,8 +92,9 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             if (source is null) return false;
             var internalStage = source.InternalEffects;
             var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
-            var usualStage = InternalResourceStage.IsInitialWithResources(source.Inputs(), graph);
-            var executionStage = internalStage && ScopedWorkloadExecution(source, graph);
+            var inputs = source.Inputs();
+            var usualStage = InternalResourceStage.IsInitialWithResources(inputs, graph);
+            var executionStage = internalStage && ScopedWorkloadExecution(source, inputs, graph);
             if (internalStage && !usualStage && !executionStage) return false;
             if (owner?.AppliedGeneration >= generation.Value)
                 return await DurableAggregateCompletion.ReadAsync(db, source, cancellationToken, internalResourceStage: internalStage, completedRead: true) is not null;
@@ -125,26 +126,56 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         if (gen is null) return null;
         var inputs = gen.Inputs();
         var graph = DurableOperationGraphCodec.Decode(gen.GraphJson);
-        var executionStage = ScopedWorkloadExecution(gen, graph);
+        var resourceStage = InternalResourceStage.IsInitialWithResources(inputs, graph);
+        var executionStage = ScopedWorkloadExecution(gen, inputs, graph);
         var directSuccessor = await context.Set<UnusedWorkloadSupersessionRow>().AsNoTracking()
             .Where(x => x.DeploymentId == id && x.Generation == generation.Value)
             .Select(x => (long?)x.SuccessorGeneration).SingleOrDefaultAsync(cancellationToken);
-        if (gen.InternalEffects && !InternalResourceStage.IsInitialWithResources(inputs, graph) && !executionStage && directSuccessor is null) return null;
+        if (gen.InternalEffects && !resourceStage && !executionStage && directSuccessor is null) return null;
         var owner = await context.ApplicationDeployments.AsNoTracking().SingleAsync(r => r.Id == id, cancellationToken);
         var supersededBy = directSuccessor;
-        var checkpoint = directSuccessor is null ? await DurableAggregateCompletion.ReadAsync(context, gen, cancellationToken, internalResourceStage: gen.InternalEffects) : null;
+        var checkpoint = directSuccessor is null ? await DurableAggregateCompletion.ReadAsync(context, gen, cancellationToken,
+            internalResourceStage: gen.InternalEffects, decodedSource: (inputs, graph)) : null;
         if (owner.AppliedGeneration >= generation.Value && checkpoint is null && supersededBy is null)
             throw new InvalidDataException("Applied generation has no Resource checkpoint.");
-        var operations = new List<DurableOperation>();
-        foreach (var node in graph.Nodes)
-            operations.Add(await ReadAsync(context, new(deployment, generation, node.Id), cancellationToken)
-                ?? throw new InvalidDataException("Incomplete operation journal."));
-        var succeeded = operations.Where(o => o.State == DurableOperationState.Succeeded).Select(o => o.Key.OperationId).ToHashSet();
-        var attempts = await context.DurableOperationAttempts.AsNoTracking().Where(r => r.DeploymentId == id && r.Generation == generation.Value)
-            .ToListAsync(cancellationToken);
-        return new(deployment, generation, owner.DesiredGeneration, owner.AppliedGeneration,
-            operations.Select(o => new DurableNodeProgress(o, Array.AsReadOnly(o.Node.Dependencies.Where(d => !succeeded.Contains(d)).ToArray()),
-                attempts.SingleOrDefault(a => a.AttemptId == o.AttemptId)?.Outcome is { } outcome ? ParseOutcome(outcome) : null)).ToArray())
+        var nodes = Array.Empty<DurableNodeProgress>();
+        if (graph.Nodes.Count != 0)
+        {
+            if (gen.InternalEffects && !resourceStage) throw new InvalidDataException("Incomplete operation journal.");
+            var operationIds = graph.Nodes.Select(node => node.Id.Value).ToArray();
+            var rows = await context.DurableOperations.AsNoTracking().Where(row => row.DeploymentId == id &&
+                row.Generation == generation.Value && operationIds.Contains(row.OperationId))
+                .ToDictionaryAsync(row => row.OperationId, cancellationToken);
+            if (rows.Count != operationIds.Length) throw new InvalidDataException("Incomplete operation journal.");
+
+            // Operation IDs are distinct from Resource IDs. Decode their correspondence once
+            // from the accepted graph, then read the exact origin rows in the same snapshot.
+            var resources = graph.Nodes.Select(node => node.ResourceId.Value).Distinct(StringComparer.Ordinal).ToArray();
+            var management = await context.ResourceManagement.AsNoTracking().Where(row => row.Deployment == id &&
+                row.SourceGeneration == generation.Value && resources.Contains(row.Resource)).ToListAsync(cancellationToken);
+            var origins = management.ToLookup(row => row.Resource, StringComparer.Ordinal);
+            var currentAttempts = rows.Values.Where(row => row.CurrentAttemptId is not null).Select(row => row.CurrentAttemptId!.Value).ToArray();
+            var attempts = await context.DurableOperationAttempts.AsNoTracking().Where(row => row.DeploymentId == id &&
+                row.Generation == generation.Value && currentAttempts.Contains(row.AttemptId))
+                .ToDictionaryAsync(row => row.AttemptId, cancellationToken);
+            var succeeded = rows.Values.Where(row => row.State == nameof(DurableOperationState.Succeeded))
+                .Select(row => row.OperationId).ToHashSet(StringComparer.Ordinal);
+            nodes = graph.Nodes.Select(node =>
+            {
+                var row = rows[node.Id.Value];
+                var operation = ToOperation(new(deployment, generation, node.Id), gen, inputs, node, row,
+                    origins[node.ResourceId.Value].SingleOrDefault());
+                DurableAttemptOutcome? outcome = null;
+                if (operation.AttemptId is { } attemptId)
+                {
+                    if (!attempts.TryGetValue(attemptId, out var attempt) || attempt.OperationId != node.Id.Value || attempt.AttemptNumber != row.AttemptNumber)
+                        throw new InvalidDataException("Current operation attempt does not match the journal.");
+                    if (attempt.Outcome is { } value) outcome = ParseOutcome(value);
+                }
+                return new DurableNodeProgress(operation, Array.AsReadOnly(node.Dependencies.Where(dependency => !succeeded.Contains(dependency.Value)).ToArray()), outcome);
+            }).ToArray();
+        }
+        return new(deployment, generation, owner.DesiredGeneration, owner.AppliedGeneration, nodes)
         {
             Reused = graph.ReusedResources.Count,
             Retained = graph.RetainedResources.Count,
@@ -155,11 +186,11 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         };
     }
 
-    private static bool ScopedWorkloadExecution(DeploymentGenerationRow source, DurableOperationGraph graph) =>
+    private static bool ScopedWorkloadExecution(DeploymentGenerationRow source, DurablePlanningInputs inputs, DurableOperationGraph graph) =>
         DeploymentExecutionScope.Current is { } scope && scope.DeploymentId == source.DeploymentId &&
         scope.Generation == source.Generation && source.InternalEffects &&
-        (InternalResourceStage.IsInitialWithResources(source.Inputs(), graph) ||
-            InternalResourceStage.IsEmpty(source.Inputs(), graph) || graph.WorkloadUpdate is not null || graph.Correction is not null);
+        (InternalResourceStage.IsInitialWithResources(inputs, graph) ||
+            InternalResourceStage.IsEmpty(inputs, graph) || graph.WorkloadUpdate is not null || graph.Correction is not null);
 
     public async ValueTask<DurableOperation?> FindAsync(DurableOperationKey key,
         CancellationToken cancellationToken)
@@ -371,24 +402,29 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
                             select new { operation, gen }).SingleOrDefaultAsync(cancellationToken);
         if (joined is null) return null;
         var graph = DurableOperationGraphCodec.Decode(joined.gen.GraphJson);
-        if (joined.gen.InternalEffects && (!InternalResourceStage.IsInitialWithResources(joined.gen.Inputs(), graph) || graph.Nodes.All(n => n.Id != key.OperationId))) return null;
-        var row = joined.operation;
-        if (joined.gen.Presence != nameof(DesiredPresence.Present))
-            throw new InvalidDataException("Stored create operation is inconsistent.");
         var inputs = joined.gen.Inputs();
+        if (joined.gen.InternalEffects && (!InternalResourceStage.IsInitialWithResources(inputs, graph) || graph.Nodes.All(n => n.Id != key.OperationId))) return null;
         var node = graph.Nodes.Single(n => n.Id == key.OperationId);
         // Historical metadata retains its original provenance; active execution is fenced separately.
         var management = await context.ResourceManagement.AsNoTracking().SingleOrDefaultAsync(x => x.Deployment == deployment &&
             x.Resource == node.ResourceId.Value && x.SourceGeneration == generation, cancellationToken);
-        if (management is null || management.SourceGeneration != generation ||
+        return ToOperation(key, joined.gen, inputs, node, joined.operation, management);
+    }
+
+    private static DurableOperation ToOperation(DurableOperationKey key, DeploymentGenerationRow source, DurablePlanningInputs inputs,
+        DurableOperationNode node, DurableOperationRow row, ResourceManagementRow? management)
+    {
+        if (source.Presence != nameof(DesiredPresence.Present))
+            throw new InvalidDataException("Stored create operation is inconsistent.");
+        if (management is null || management.Deployment != row.DeploymentId || management.SourceGeneration != row.Generation ||
             !ResourceContinuity.HasAcquisitionAuthority(management, inputs))
             throw new InvalidDataException("Operation has no persisted Resource authority.");
         var provider = inputs.Providers.Resource(node.ResourceId);
         return new DurableOperation(key, ParseState(row.State),
-            EnvironmentRecordId.Parse(joined.gen.EnvironmentRecordId.ToString()),
-            ApplicationRecordId.Parse(joined.gen.ApplicationRecordId.ToString()),
-            ManifestRevisionRef.Create(ApplicationRecordId.Parse(joined.gen.ApplicationRecordId.ToString()),
-                ManifestRevisionNumber.Create(joined.gen.RevisionNumber)),
+            EnvironmentRecordId.Parse(source.EnvironmentRecordId.ToString()),
+            ApplicationRecordId.Parse(source.ApplicationRecordId.ToString()),
+            ManifestRevisionRef.Create(ApplicationRecordId.Parse(source.ApplicationRecordId.ToString()),
+                ManifestRevisionNumber.Create(source.RevisionNumber)),
             provider.Instance, provider.Configuration,
             provider.Implementation.Value, row.CreatedAt, row.UpdatedAt, ParseReason(row.ReasonCode),
             row.CurrentAttemptId, row.AttemptNumber, row.DispatchedAt, row.FinalizedAt)
