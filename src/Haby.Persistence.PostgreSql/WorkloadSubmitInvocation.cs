@@ -66,6 +66,7 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
         CancellationToken token)
     {
         WorkloadSubmitInvocation invocation;
+        bool validateProvisionMaterial;
         IReadOnlyList<PostgreSqlReuseVerificationScopes.Original> imported;
         await using (var db = await contexts.CreateDbContextAsync(token))
         await using (var snapshot = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token))
@@ -76,9 +77,11 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
             var proof = await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true, decodedSource: (inputs, graph));
             if (proof is null) return (null, ResourceReuseValidationStatus.InputUnavailable);
             DurableAggregateCompletion.ReadinessMetadata? metadata;
-            if (InternalResourceStage.IsEmpty(inputs, graph))
+            validateProvisionMaterial = InternalResourceStage.IsInitialCreate(inputs, graph);
+            if (validateProvisionMaterial || InternalResourceStage.IsEmpty(inputs, graph))
             {
-                // There are no Resource groups in an exact, current Workload-only stage.
+                // Initial Provision and Workload-only stages have no reused observation groups.
+                // Bind the ordinary confirmed Resource outputs without requiring a reuse baseline.
                 metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, source.DeploymentId, source.Generation,
                     outputs, codecs, token, admission, internalResourceStage: true);
                 imported = [];
@@ -92,6 +95,12 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
             }
             if (metadata is not { Complete: true }) return (null, ResourceReuseValidationStatus.InputUnavailable);
             invocation = new(accepted, source, inputs, graph, proof, metadata with { Continuity = null }, outputs);
+        }
+        if (validateProvisionMaterial)
+        {
+            await using var material = await contexts.CreateDbContextAsync(token);
+            if (await DurableAggregateCompletion.PrepareAsync(material, invocation.Resources, token) is null)
+                return (null, ResourceReuseValidationStatus.InputUnavailable);
         }
         var observations = await ObserveGroupsAsync(imported, verifiers, token);
         return observations == ResourceReuseValidationStatus.Confirmed ? (invocation, observations) : (null, observations);

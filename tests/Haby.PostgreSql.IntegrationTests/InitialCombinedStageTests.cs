@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Haby.Application;
+using Haby.Kubernetes;
 using Haby.Persistence.PostgreSql;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -29,8 +30,15 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Null(resources.StopOutcome); Assert.NotNull(resources.Progress!.ResourcesReady);
         Assert.Null(resources.Progress.AppliedGeneration); Assert.Equal(resources.Progress.Total, resources.Progress.Completed);
         var original = ResourcesReadyCheckpointCodec.Encode(resources.Progress.ResourcesReady!);
-        var actions = await PrepareRollout(services, scenario, deployment, identity, configured);
-        await SubmitRollout(actions, scenario, deployment);
+        var actions = ConfiguredActions(services, deployment, identity);
+        var configuration = ConfigurationPreparation(services).Preparation;
+        var publication = new InternalRuntimePublication(contexts, configuration, actions, scenario.Time);
+        var submitter = new PostgreSqlWorkloadSubmission(contexts, configuration, actions, new(contexts, configuration, actions, identity.Contract.Action),
+            new(publication), services.GetRequiredService<DurableOperationSerialization>(), new(), InternalDeploymentAction.Create);
+        var submission = await submitter.SubmitAsync(scenario.Commit.DeploymentId, scenario.Commit.Generation, "operator", default);
+        Assert.True(submission.Outcome == "submitted", submission.Outcome + "/" + submission.Stage + "/" + submission.Reason);
+        Assert.NotNull(submission.Progress!.Submitted);
+        Assert.Equal(1, deployment.Writes);
         var pending = await actions.ObserveRolloutAsync(scenario.Commit, "initial-unready", OneRound, default);
         Assert.False(pending.Ready); Assert.False(pending.Applied); Assert.Equal(RolloutOutcome.Pending, Assert.Single(pending.Members).Observation.Outcome);
         await using (var verify = await contexts.CreateDbContextAsync())
