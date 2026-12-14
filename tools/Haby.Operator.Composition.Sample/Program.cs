@@ -13,6 +13,7 @@ if (args.FirstOrDefault() == "operator-token-issue")
 
 await using var app = await OperatorHostApplication.BuildComposedMigratedAsync(args, (services, configuration) =>
 {
+    CredentiallessReferenceAdapter.Register(services);
     ReferenceAdapter.Register(services);
     ImportAdapter.Register(services);
     if (configuration.GetValue<bool>("Sample:EnableFixtureManagement"))

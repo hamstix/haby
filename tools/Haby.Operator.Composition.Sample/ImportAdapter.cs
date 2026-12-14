@@ -154,7 +154,7 @@ internal static class ImportAdapter
     }
 
     private sealed class Handler(IDurableOperationJournal journal, IExternalOperationOutputs outputs, IResourceObservationAcceptance acceptance,
-        IProviderConfigurationStore configurations, IProtectedApplicationCredentialIntake credentials) :
+        IProviderConfigurationStore configurations, IProtectedApplicationCredentialIntake credentials, TimeProvider clock) :
         IDurableActionAdmissionHandler, IDurableResourcePlanComposer, IReadOnlyResourceImportHandler, IDurableResourceReusePolicy, IDurableResourceAdditionPolicy
     {
         public DurableActionExecutionKey Key => Action;
@@ -196,21 +196,15 @@ internal static class ImportAdapter
             var credentialResource = ManifestLocalId.Create(Read(own.Node.Input)!.CredentialResource);
             using var material = await credentials.ResolveStagedAsync(staged, new(own.Inputs.Environment, own.Inputs.Revision.ApplicationRecordId, credentialResource), token);
             if (material is null) return new(DurableExecutionOutcome.InputUnavailable, null);
+            if (await acceptance.FindAsync(operation.Key, token) is not null)
+                return new(DurableExecutionOutcome.Succeeded, await journal.FindAsync(operation.Key, token));
             if (!IsAcceptedMaterial(material))
             {
-                Guid attempt;
-                if (operation.State == DurableOperationState.Dispatching && operation.AttemptId is { } current) attempt = current;
-                else
-                {
-                    if (await journal.TryBeginAttemptAsync(operation.Key, DateTimeOffset.UtcNow, token) is not DurableBeginAttemptResult.Started started)
-                        return new(DurableExecutionOutcome.InputUnavailable, null);
-                    attempt = started.AttemptId;
-                    if (await journal.TryCommitDispatchMarkerAsync(operation.Key, attempt, DateTimeOffset.UtcNow, token) is not DurableMarkerResult.Committed)
-                        return new(DurableExecutionOutcome.InputUnavailable, null);
-                }
+                var (attemptId, failure) = await ResourceObservationAttempt.PrepareAsync(journal, operation.Key, clock, token);
+                if (attemptId is not { } attempt) return failure!;
                 // A definitive rejection from this synthetic read-only observer is terminal evidence.
                 var closed = await journal.TryFinalizeFailureAsync(operation.Key, attempt, DurableOperationState.Failed,
-                    DurableOperationReason.ServerRejected, DateTimeOffset.UtcNow, token);
+                    DurableOperationReason.ServerRejected, clock.GetUtcNow(), token);
                 return new(closed ? DurableExecutionOutcome.Failed : DurableExecutionOutcome.InputUnavailable, null);
             }
             // Synthetic external verification is read-only; accepted material is confirmed atomically below.
@@ -219,24 +213,14 @@ internal static class ImportAdapter
             foreach (var id in own.Graph.ObservationGroups.Single(x => x.Operations.Contains(own.Node.Id)).Operations)
             {
                 var key = operation.Key with { OperationId = id };
-                var current = await journal.FindAsync(key, token);
-                if (current is null) return new(DurableExecutionOutcome.InputUnavailable, null);
-                Guid attempt;
-                if (current.State == DurableOperationState.Dispatching) attempt = current.AttemptId!.Value;
-                else
-                {
-                    if (await journal.TryBeginAttemptAsync(key, DateTimeOffset.UtcNow, token) is not DurableBeginAttemptResult.Started started)
-                        return new(DurableExecutionOutcome.InputUnavailable, null);
-                    attempt = started.AttemptId;
-                    if (await journal.TryCommitDispatchMarkerAsync(key, attempt, DateTimeOffset.UtcNow, token) is not DurableMarkerResult.Committed)
-                        return new(DurableExecutionOutcome.InputUnavailable, null);
-                }
+                var (attemptId, failure) = await ResourceObservationAttempt.PrepareAsync(journal, key, clock, token);
+                if (attemptId is not { } attempt) return failure!;
                 var accepted = await outputs.FindAcceptedAsync(key, token);
                 if (accepted is null) return new(DurableExecutionOutcome.InputUnavailable, null);
                 confirmations.Add(new(key, attempt, new(Output.Contract, Output.Key, JsonSerializer.Serialize(AccessFor(accepted, revision.Configuration), ImportJson.Default.Access))));
                 identities.Add(new(accepted.Provider.Instance, accepted.Inputs.Environment, accepted.Inputs.Revision.ApplicationRecordId, accepted.Node.ResourceId, "sample.import", Read(accepted.Node.Input)!.Identity + "." + accepted.Node.ResourceId.Value));
             }
-            var result = await acceptance.CompleteAsync(new(confirmations, [new(new(own.Inputs.Environment, own.Inputs.Revision.ApplicationRecordId, credentialResource), staged)], identities, Observation(own)), DateTimeOffset.UtcNow, token);
+            var result = await acceptance.CompleteAsync(new(confirmations, [new(new(own.Inputs.Environment, own.Inputs.Revision.ApplicationRecordId, credentialResource), staged)], identities, Observation(own)), clock.GetUtcNow(), token);
             return new(result.IsSuccess ? DurableExecutionOutcome.Succeeded : DurableExecutionOutcome.InputUnavailable, await journal.FindAsync(operation.Key, token));
         }
     }

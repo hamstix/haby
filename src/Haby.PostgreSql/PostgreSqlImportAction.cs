@@ -44,24 +44,11 @@ public sealed class PostgreSqlImportAction(ResourceTypeId type, IDurableOperatio
         foreach (var node in members)
         {
             var key = operation.Key with { OperationId = node.Id };
-            var current = await journal.FindAsync(key, cancellationToken);
-            if (current is null) return new(DurableExecutionOutcome.InputUnavailable, operation);
-            Guid attempt;
-            if (current.State == DurableOperationState.Dispatching && current.AttemptId is { } existing && current.DispatchedAt is not null)
-            {
-                var history = await journal.FindAttemptsAsync(key, cancellationToken);
-                if (!history.Any(x => x.AttemptId == existing && x.AttemptNumber == current.AttemptNumber && x.DispatchedAt == current.DispatchedAt &&
-                    x.FinishedAt is null && x.Outcome is null)) return new(DurableExecutionOutcome.InputUnavailable, current);
-                attempt = existing;
-            }
-            else
-            {
-                var begin = await journal.TryBeginAttemptAsync(key, clock.GetUtcNow(), cancellationToken);
-                if (begin is not DurableBeginAttemptResult.Started started) return new(DurableExecutionOutcome.InputUnavailable, current);
-                attempt = started.AttemptId;
-                if (await journal.TryCommitDispatchMarkerAsync(key, attempt, clock.GetUtcNow(), cancellationToken) is not DurableMarkerResult.Committed)
-                    return await Observed(DurableExecutionOutcome.DispatchUncertain, key);
-            }
+            var (attemptId, failure) = await ResourceObservationAttempt.PrepareAsync(journal, key, clock, cancellationToken);
+            if (attemptId is not { } attempt)
+                return failure!.Outcome == DurableExecutionOutcome.InputUnavailable && failure.Operation is null
+                    ? failure with { Operation = operation }
+                    : failure;
             attempts.Add(node.Id, attempt);
             await hooks.AfterMarkerAsync(++markers, cancellationToken);
         }

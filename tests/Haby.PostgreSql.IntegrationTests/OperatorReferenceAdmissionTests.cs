@@ -33,6 +33,7 @@ public sealed partial class OperatorHostIntegrationTests
             string? credential = null;
             RevisionReference? revision = null;
             DurableCommitSummary? committed = null;
+            string? executionId = null;
             ConfigurationAccessReply? grant = null;
             string? provider = null;
             for (var startup = 0; startup < 2; startup++)
@@ -106,7 +107,7 @@ public sealed partial class OperatorHostIntegrationTests
                         diagnostic.At(PublicReferenceCheckpoint.InvalidIntake);
                         await InvalidReferenceRequests(client, connection, revision);
                         diagnostic.At(PublicReferenceCheckpoint.ConsumerConfirmation);
-                        committed = await ConfirmReference(client, revision);
+                        (committed, executionId) = await ConfirmReference(client, revision);
                         Assert.Equal(ConfigurationApplicationStatus.Succeeded, (await client.MaterializeApplicationConfigurationAsync(new()
                         { Environment = "pilot", ApplicationId = "reference-consumer" })).Status);
                         grant = await client.CreateConfigurationAccessAsync(new()
@@ -124,8 +125,14 @@ public sealed partial class OperatorHostIntegrationTests
                     diagnostic.At(PublicReferenceCheckpoint.Reuse);
                     Assert.NotNull(committed);
                     var before = await ReferenceSnapshot(connection);
-                    Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new()
-                    { DeploymentId = committed.DeploymentId, Generation = committed.Generation })).Status);
+                    var replay = await client.ExecuteGenerationAsync(new()
+                    { DeploymentId = committed.DeploymentId, Generation = committed.Generation });
+                    Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, replay.Status);
+                    Assert.Equal(executionId, replay.ExecutionId);
+                    Assert.Equal(committed.DeploymentId, replay.Progress.DeploymentId);
+                    Assert.Equal(committed.Generation, replay.Progress.Generation);
+                    Assert.Equal(committed.Generation, replay.Progress.AppliedGeneration);
+                    Assert.Equal(replay.Progress.Total, replay.Progress.Completed);
                     Assert.Equal(before, await ReferenceSnapshot(connection));
                     diagnostic.At(PublicReferenceCheckpoint.Delivery);
                     var delivery = new ConfigurationDelivery.ConfigurationDeliveryClient(channel);
@@ -216,16 +223,20 @@ public sealed partial class OperatorHostIntegrationTests
         });
         return request;
     }
-    private static async Task<DurableCommitSummary> ConfirmReference(ManifestOperator.ManifestOperatorClient client, RevisionReference revision)
+    private static async Task<(DurableCommitSummary Commit, string ExecutionId)> ConfirmReference(
+        ManifestOperator.ManifestOperatorClient client, RevisionReference revision)
     {
         var plan = await client.CreatePlanAsync(ReferenceChange(revision));
         Assert.Equal(PlanningStatus.Planned, plan.Status);
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
         var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
         Assert.Equal(CommitStatus.Committed, commit.Status);
-        Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new()
-        { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation })).Status);
-        return commit.Commit;
+        var executed = await client.ExecuteGenerationAsync(new()
+        { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation });
+        Assert.Equal(GenerationExecutionStatus.Succeeded, executed.Status);
+        Assert.False(string.IsNullOrEmpty(executed.ExecutionId));
+        Assert.Equal(commit.Commit.Generation, executed.Progress.AppliedGeneration);
+        return (commit.Commit, executed.ExecutionId);
     }
     private static async Task InvalidReferenceRequests(ManifestOperator.ManifestOperatorClient client, string connection, RevisionReference revision)
     {
@@ -262,7 +273,7 @@ public sealed partial class OperatorHostIntegrationTests
             }
             if (fault == "aggregate-bound")
                 Assert.Equal(StatusCode.ResourceExhausted, (await Assert.ThrowsAsync<RpcException>(async () => await client.CreatePlanAsync(request))).StatusCode);
-            else Assert.Equal(fault is "schema" or "format" ? PlanningStatus.PlanInputUnavailable : PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(request)).Status);
+            else Assert.Equal(fault is "schema" or "format" ? PlanningStatus.UnsupportedShape : PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(request)).Status);
             Assert.Equal(before, await ReferenceSnapshot(connection));
         }
         var stock = await client.ImportAsync(new()
