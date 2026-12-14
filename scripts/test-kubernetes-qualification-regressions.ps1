@@ -1262,8 +1262,8 @@ if($IsLinux){
             'nodes-refused'='node-query'; 'nodes-stalled'='node-query'
             'nodes-malformed'='node-response-decode'; 'node-not-ready'='node-ready-condition'
         }
-        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','staged-missing-operator-update','migration-image-pull-failure','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order'))){
-            $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;HarnessStarted=$false;OldImagePulled=''}
+        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','staged-missing-operator-update','migration-old-image-unready','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order'))){
+            $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;HarnessStarted=$false;DirectStarted=$false;UnexpectedImagePreparation=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
                 if($file -ceq 'chmod'){$state.Private=$arguments[1];return $result}
@@ -1272,15 +1272,17 @@ if($IsLinux){
                     if($arguments[0] -cin @('run','publish')){$state.HarnessStarted=$true}
                     if($arguments[0] -ceq 'run' -and '--mixed-adoption-direct' -cin $arguments){
                         if($seconds -ne 240){throw 'Migration child bound changed'}
-                        if(!$state.OldImagePulled -or [IO.File]::ReadAllText((Join-Path $state.Private 'migration-old-image')) -cne $state.OldImagePulled){
-                            throw 'Direct child did not receive the exact image prepared in its node'
-                        }
+                        $state.DirectStarted=$true
                         $result.Output='PASS mixed direct target adoption, old-to-new rollout, same Deployment UID, authorized delivery and persisted Applied'
                         if($operation -cne 'migration-missing-receipt'){$result.Output+="`nPASS staged owned catalog cleanup"}
                         if($operation -ceq 'migration-child-failure'){
                             $result.ExitCode=23
                             $result.Output+="`nQ243 staged budget Functional Failed 31000 119000 209000 None"
                             $result.Output+="`nQ243 staged budget Functional Failed protected-phase-sentinel"
+                        }
+                        if($operation -ceq 'migration-old-image-unready'){
+                            $result.ExitCode=23
+                            $result.Output+="`nQ331 migration pod old ImagePull"
                         }
                         if($operation -ceq 'migration-repeated-cleanup'){$result.Output+="`nPASS staged owned catalog cleanup"}
                         if($operation -ceq 'migration-child-failure'){$result.Output+="`nQ331 migration submit initial cancelled Identity cancelled"}
@@ -1344,14 +1346,10 @@ if($IsLinux){
                     'run' {$state.Name=$arguments[[Array]::IndexOf($arguments,'--name')+1]}
                     'exec' {
                         if('ctr' -cin $arguments){
-                            if(($arguments[2..7] -join ' ') -cne '/bin/k3s ctr --namespace k8s.io images pull' -or
-                                $arguments.Count -ne 9 -or $arguments[-1] -cnotmatch '^docker.io/library/nginx@sha256:[0-9a-f]{64}$' -or
-                                $seconds -ne 120 -or $state.OldImagePulled){
-                                throw 'Unexpected pinned old-image preparation'
-                            }
-                            if($operation -ceq 'migration-image-pull-failure'){$result.ExitCode=1; $result.Output='protected-image-pull-sentinel'}
-                            else{$state.OldImagePulled=$arguments[-1]}
-                        }elseif('nodes' -cin $arguments){
+                            $state.UnexpectedImagePreparation=$true
+                            throw 'Direct image acquisition belongs to Kubernetes'
+                        }
+                        if('nodes' -cin $arguments){
                             switch -CaseSensitive ($operation){
                                 'nodes-refused' {$result.ExitCode=1; $result.Output='protected-node-sentinel'}
                                 'nodes-stalled' {throw [TimeoutException]::new('protected-node-timeout-sentinel')}
@@ -1414,11 +1412,16 @@ if($IsLinux){
                 'Copy failure: operation=copy-server-ca' -cnotin $lines -or 'Copy native exit: 17' -cnotin $lines)){
                 throw 'Standalone migration ran downstream after a failed prerequisite'
             }
-            if($operation -ceq 'migration-image-pull-failure' -and (!$caught -or $state.HarnessStarted -or
-                'Failure: stage=setup; reason=migration-old-image; category=RuntimeException' -cnotin $lines -or
-                ($lines -match 'protected-image-pull-sentinel'))){throw 'Direct old-image preparation failure earned scenario credit'}
-            if($operation.StartsWith('staged-', [StringComparison]::Ordinal) -and $state.OldImagePulled){
-                throw 'Staged child pulled the unrelated Direct image'
+            if($state.UnexpectedImagePreparation -or (Test-Path -LiteralPath (Join-Path $state.Private 'migration-old-image'))){
+                throw 'Standalone image preparation escaped the pod'
+            }
+            if($operation.StartsWith('staged-', [StringComparison]::Ordinal) -and $state.DirectStarted){
+                throw 'Failed Staged child launched the unrelated Direct contour'
+            }
+            if($operation -ceq 'migration-old-image-unready' -and (
+                'Migration direct pod old ImagePull' -cnotin $lines -or 'Harness: PASS' -cin $lines -or
+                'PASS migration-direct-owned-catalog-cleanup' -cnotin $lines)){
+                throw 'Old-image readiness failure evidence differed'
             }
             if($caught -ne ($operation -cnotin @('none','migration-direct','migration-observed')) -or !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private) -or $lines -match 'protected-.*-sentinel'){throw 'Configured bridge or cleanup control failed'}
             if($operation -cin @('inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address') -and

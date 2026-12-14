@@ -3,12 +3,13 @@ using Haby.Kubernetes;
 using k8s;
 using k8s.Models;
 
-internal sealed record MigrationBaseline(V1Deployment Deployment, V1Service Service, V1Ingress Ingress, string OldImage)
+internal sealed record MigrationBaseline(V1Deployment Deployment, V1Service Service, V1Ingress Ingress)
 {
+    internal const string OldImage = "docker.io/library/nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236";
     private const string Name = "migration-consumer";
     private const string Legacy = "migration-legacy-source";
 
-    internal static async Task<MigrationBaseline> CreateAsync(Kubernetes api, string scope, string oldImage, CancellationToken token)
+    internal static async Task<MigrationBaseline> CreateAsync(Kubernetes api, string scope, CancellationToken token)
     {
         await api.CoreV1.CreateNamespacedConfigMapAsync(new()
         {
@@ -18,24 +19,7 @@ internal sealed record MigrationBaseline(V1Deployment Deployment, V1Service Serv
                 ["site.conf"] = "server { listen 8080; location /health { return 200 'legacy-ready'; } }"
             }
         }, scope, cancellationToken: token);
-        var deployment = JsonNode.Parse("""
-            {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"migration-consumer"},"spec":{
-              "replicas":1,"minReadySeconds":1,"selector":{"matchLabels":{"app":"migration-consumer"}},
-              "template":{"metadata":{"labels":{"app":"migration-consumer"}},"spec":{
-                "containers":[{"name":"configured-consumer","image":"fixture","ports":[
-                  {"name":"web","containerPort":8080},{"name":"dns","containerPort":5353,"protocol":"UDP"}],
-                  "resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1","memory":"512Mi"}},
-                  "startupProbe":{"httpGet":{"port":"web","path":"/health"}},
-                  "livenessProbe":{"tcpSocket":{"port":"web"}},
-                  "readinessProbe":{"httpGet":{"port":"web","path":"/health"},"periodSeconds":1,"failureThreshold":1},
-                  "volumeMounts":[{"name":"legacy-source","mountPath":"/etc/nginx/conf.d","readOnly":true}]}],
-                "volumes":[{"name":"legacy-source","configMap":{"name":"migration-legacy-source","items":[{"key":"site.conf","path":"default.conf"}]}}]
-              }}
-            }}
-            """u8)!;
-        deployment["spec"]!["template"]!["spec"]!["containers"]![0]!["image"] = oldImage;
-        var created = await api.AppsV1.CreateNamespacedDeploymentAsync(KubernetesJson.Deserialize<V1Deployment>(deployment.ToJsonString()),
-            scope, cancellationToken: token);
+        var created = await api.AppsV1.CreateNamespacedDeploymentAsync(DeploymentTarget(), scope, cancellationToken: token);
         var service = await api.CoreV1.CreateNamespacedServiceAsync(KubernetesJson.Deserialize<V1Service>("""
             {"apiVersion":"v1","kind":"Service","metadata":{"name":"migration-consumer"},"spec":{
               "selector":{"app":"migration-consumer"},"ports":[{"name":"web","port":8080,"targetPort":"web"},
@@ -47,7 +31,28 @@ internal sealed record MigrationBaseline(V1Deployment Deployment, V1Service Serv
                 {"path":"/","pathType":"Prefix","backend":{"service":{"name":"migration-consumer","port":{"number":8080}}}}
              ]}}]}}
             """), scope, cancellationToken: token);
-        return new(created, service, ingress, oldImage);
+        return new(created, service, ingress);
+    }
+
+    internal static V1Deployment DeploymentTarget()
+    {
+        var deployment = JsonNode.Parse("""
+            {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"migration-consumer"},"spec":{
+              "replicas":1,"minReadySeconds":1,"selector":{"matchLabels":{"app":"migration-consumer"}},
+              "template":{"metadata":{"labels":{"app":"migration-consumer"}},"spec":{
+                "containers":[{"name":"configured-consumer","image":"fixture","imagePullPolicy":"IfNotPresent","ports":[
+                  {"name":"web","containerPort":8080},{"name":"dns","containerPort":5353,"protocol":"UDP"}],
+                  "resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1","memory":"512Mi"}},
+                  "startupProbe":{"httpGet":{"port":"web","path":"/health"}},
+                  "livenessProbe":{"tcpSocket":{"port":"web"}},
+                  "readinessProbe":{"httpGet":{"port":"web","path":"/health"},"periodSeconds":1,"failureThreshold":1},
+                  "volumeMounts":[{"name":"legacy-source","mountPath":"/etc/nginx/conf.d","readOnly":true}]}],
+                "volumes":[{"name":"legacy-source","configMap":{"name":"migration-legacy-source","items":[{"key":"site.conf","path":"default.conf"}]}}]
+              }}
+            }}
+            """u8)!;
+        deployment["spec"]!["template"]!["spec"]!["containers"]![0]!["image"] = OldImage;
+        return KubernetesJson.Deserialize<V1Deployment>(deployment.ToJsonString());
     }
 
     internal async Task WaitUntilReadyAsync(Kubernetes api, string scope, CancellationToken token)

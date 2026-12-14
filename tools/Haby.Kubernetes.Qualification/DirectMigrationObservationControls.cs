@@ -1,5 +1,4 @@
 using Grpc.Core;
-using k8s;
 using k8s.Models;
 using Haby.Operator.Contracts;
 using Haby.Persistence.PostgreSql;
@@ -87,14 +86,20 @@ internal static class DirectMigrationObservationControls
 
     private static void CheckOldImageReadiness()
     {
-        const string image = "fixture.invalid/old-image:exact";
-        const string ready = """
-            {"metadata":{"name":"migration-consumer","namespace":"fixture","uid":"original","generation":2},
-              "spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"consumer","image":"fixture.invalid/old-image:exact"}]}}},
-              "status":{"observedGeneration":2,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}
-            """;
-        V1Deployment Fresh() => KubernetesJson.Deserialize<V1Deployment>(ready);
-        var baseline = new MigrationBaseline(Fresh(), new(), new(), image);
+        V1Deployment Fresh()
+        {
+            var deployment = MigrationBaseline.DeploymentTarget();
+            deployment.Metadata.NamespaceProperty = "fixture";
+            deployment.Metadata.Uid = "original";
+            deployment.Metadata.Generation = 2;
+            deployment.Status = new() { ObservedGeneration = 2, UpdatedReplicas = 1, ReadyReplicas = 1, AvailableReplicas = 1 };
+            return deployment;
+        }
+        var original = Fresh();
+        var container = original.Spec.Template.Spec.Containers.Single();
+        if (container.Image != MigrationBaseline.OldImage || container.ImagePullPolicy != "IfNotPresent")
+            throw new InvalidOperationException("Old image must be acquired by Kubernetes under its pinned reference.");
+        var baseline = new MigrationBaseline(original, new(), new());
         if (!baseline.IsReady(Fresh())) throw new InvalidOperationException("Exact old-image readiness was refused.");
         foreach (Action<V1Deployment> change in new Action<V1Deployment>[]
         {

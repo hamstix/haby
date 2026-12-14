@@ -225,16 +225,21 @@ internal static class StagedAcquisitionCases
         try
         {
             if (adoption)
-            {
-                var oldImage = await File.ReadAllTextAsync(Path.Combine(directory, "migration-old-image"), token);
-                baseline = await MigrationBaseline.CreateAsync(admin, name, oldImage, token);
-            }
+                baseline = await MigrationBaseline.CreateAsync(admin, name, token);
             await postgres.InitializeAsync();
             var scenario = new PostgreSqlPairImportTests(postgres);
             await scenario.InitializeAsync();
             try
             {
-                if (baseline is not null) await baseline.WaitUntilReadyAsync(admin, name, token);
+                if (baseline is not null)
+                {
+                    try { await baseline.WaitUntilReadyAsync(admin, name, token); }
+                    catch (TimeoutException)
+                    {
+                        await ReportMigrationPodAsync(baseline, predecessor: true);
+                        throw;
+                    }
+                }
                 await scenario.RunStagedWorkloadAsync(new(endpoint.AbsoluteUri, directory, certificate, root.ExportCertificatePem(),
                     hostAddress.ToString(), name, image, RequireNoWorkloadsAsync, VerifyDeliveryAsync, token)
                 {
@@ -271,25 +276,28 @@ internal static class StagedAcquisitionCases
                     Console.WriteLine("Q320 staged submit-stage " + refusedSubmit.Stage);
             }
             if (baseline is not null && pendingMigration)
-            {
-                var selector = "app=" + baseline.Deployment.Metadata.Name;
-                var state = await MigrationPodSnapshot.CaptureAsync(lifetime, baseline.Deployment,
-                    image, false,
-                    ct => admin.AppsV1.ListNamespacedReplicaSetAsync(name, labelSelector: selector,
-                        limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
-                    ct => admin.CoreV1.ListNamespacedPodAsync(name, labelSelector: selector,
-                        limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
-                    (pod, ct) => admin.CoreV1.ReadNamespacedPodLogAsync(pod.Metadata.Name, name,
-                        container: "configured-consumer", previous: true, limitBytes: MigrationPodSnapshot.PreviousLogLimit, cancellationToken: ct),
-                    (pod, ct) => admin.CoreV1.ReadNamespacedPodAsync(pod.Metadata.Name, name, cancellationToken: ct));
-                Console.WriteLine($"Q331 migration pod initial {state}");
-            }
+                await ReportMigrationPodAsync(baseline, predecessor: false);
             throw;
         }
         finally
         {
             try { await postgres.DisposeAsync(); Console.WriteLine("PASS staged owned catalog cleanup"); }
             catch (Exception error) { throw ConfiguredLifecycle.Combine(primary, [error]); }
+        }
+
+        async Task ReportMigrationPodAsync(MigrationBaseline migration, bool predecessor)
+        {
+            var selector = "app=" + migration.Deployment.Metadata.Name;
+            var state = await MigrationPodSnapshot.CaptureAsync(lifetime, migration.Deployment,
+                predecessor ? MigrationBaseline.OldImage : image, predecessor,
+                ct => admin.AppsV1.ListNamespacedReplicaSetAsync(name, labelSelector: selector,
+                    limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
+                ct => admin.CoreV1.ListNamespacedPodAsync(name, labelSelector: selector,
+                    limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
+                predecessor ? null : (pod, ct) => admin.CoreV1.ReadNamespacedPodLogAsync(pod.Metadata.Name, name,
+                    container: "configured-consumer", previous: true, limitBytes: MigrationPodSnapshot.PreviousLogLimit, cancellationToken: ct),
+                predecessor ? null : (pod, ct) => admin.CoreV1.ReadNamespacedPodAsync(pod.Metadata.Name, name, cancellationToken: ct));
+            Console.WriteLine(predecessor ? $"Q331 migration pod old {state}" : $"Q331 migration pod initial {state}");
         }
 
         async Task VerifyDeliveryAsync(GrpcChannel channel, GenerationRequest generation, string expectedPassword, CancellationToken cancellation)

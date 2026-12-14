@@ -244,6 +244,10 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $observed=@($lines | Where-Object { $_ -cin @('Q331 migration submitted observation confirmed','Q331 migration submitted observation refused') })
         if($observed.Count -eq 1){$record.Add($observed[0].Replace('Q331 migration submitted observation ', 'Migration direct submitted observation: ', [StringComparison]::Ordinal))}
     }
+    $oldPods=@($lines | Where-Object { $_.StartsWith('Q331 migration pod old ', [StringComparison]::Ordinal) })
+    if($oldPods.Count -eq 1 -and $oldPods[0] -cmatch '^Q331 migration pod old (Unknown|Absent|Unscheduled|UnscheduledCpu|UnscheduledMemory|UnscheduledCpuMemory|Waiting|WaitingCreating|WaitingInitializing|WaitingConfiguration|WaitingStartError|WaitingCrashLoop(?:Oom|Signal|ExitZero|ExitOne|ExitOther)?|ImagePull|RunningUnready|Ready|Exited|Terminating)$'){
+        $record.Add($oldPods[0].Replace('Q331 migration pod old ', "Migration $Mode pod old ", [StringComparison]::Ordinal))
+    }elseif($oldPods.Count -gt 0){$record.Add("Migration $Mode pod old: invalid")}
     $waitSteps=@('initial')
     foreach($step in $waitSteps){
         $prefix="Q331 migration wait $step "
@@ -373,12 +377,6 @@ try {
         Complete-CopyOperation
     }
     $record.Add('Stage: copy-complete')
-    if($ConfiguredDeployment -and ($AdoptionMigration -or (!$ConfiguredUpdateDiagnostic -and !$ConfiguredHistory -and !$ConfiguredDocument -and !$StagedAcquisition))){
-        $stage='setup'; $reason='migration-old-image'
-        $oldImage='docker.io/library/nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236'
-        RuntimeCall @('exec',$run,'/bin/k3s','ctr','--namespace','k8s.io','images','pull',$oldImage) 120 | Out-Null
-        [IO.File]::WriteAllText((Join-Path $private 'migration-old-image'),$oldImage)
-    }
     $stage='harness'; $record.Add('Stage: harness-start')
     [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($StagedAcquisition){@('--staged-acquisition')}elseif($ConfiguredHistory){@('--configured-history')}elseif($ConfiguredDocument){@('--configured-document')}elseif($ConfiguredUpdateDiagnostic){@('--configured-update-diagnostic')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
     $record.Add('Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output')
