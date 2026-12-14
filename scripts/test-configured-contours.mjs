@@ -24,6 +24,10 @@ const staged = ['PASS staged protected observation, restart, exact Kubernetes su
 
 const document = 'Diagnostic workload: configured corrective document verified';
 const documentPlan = { ...plan, configuredContourContract: documentContourContract };
+const directTargetPlan = { ...plan, configuredContourContract: 'isolated-configured-v3' };
+const directProof = 'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied';
+const previousProof = 'PASS mixed previous-source adoption, authenticated same-UID successor and Applied';
+const directTargetProof = 'PASS mixed direct target adoption, old-to-new rollout, same Deployment UID, authorized delivery and persisted Applied';
 
 function fixture(withDocument = false) {
   const members = new Map();
@@ -37,8 +41,8 @@ function fixture(withDocument = false) {
     'Diagnostic workload: configured retirement FinalWaitRemaining 101614']);
   add('staged', 5, staged);
   for (const [mode, ordinal, proof] of [
-    ['direct', 3, 'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'],
-    ['previous', 4, 'PASS mixed previous-source adoption, authenticated same-UID successor and Applied']
+    ['direct', 3, directProof],
+    ['previous', 4, previousProof]
   ]) add(mode, ordinal, [proof, `Migration ${mode} exit: 0`, `PASS migration-${mode}-owned-catalog-cleanup`]);
   if (withDocument) add('document', 6, [document, ...cleanup]);
   return members;
@@ -87,7 +91,7 @@ test('configured routing preserves the marker-free and five-member states', () =
   assert.deepEqual(configuredModes(undefined), []);
   assert.deepEqual(configuredModes(configuredContourContract), ['history', 'update', 'staged', 'direct', 'previous']);
   assert.deepEqual(configuredModes(documentContourContract), [...configuredModes(configuredContourContract), 'document']);
-  for (const bad of [null, '', 'isolated-configured-v3']) assert.throws(() => configuredModes(bad), /Invalid configured contour/);
+  for (const bad of [null, '', 'isolated-configured-v4']) assert.throws(() => configuredModes(bad), /Invalid configured contour/);
   assert.throws(() => verifyConfiguredContours(fixture(true), plan, source, runId, attempt), /inventory/);
   const old = verifyConfiguredContours(fixture(), plan, source, runId, attempt);
   const activated = verifyConfiguredContours(fixture(true), documentPlan, source, runId, attempt);
@@ -120,9 +124,68 @@ test('document proof cannot also appear on History in the six-member contract', 
   assert.throws(() => verifyConfiguredContours(members, documentPlan, source, runId, attempt), /history/);
 });
 
-for (const [withDocument, candidatePlan] of [[false, plan], [true, documentPlan]])
+function directTargetFixture() {
+  const members = fixture(true);
+  members.delete('contours/previous.txt');
+  const key = 'contours/direct.txt';
+  members.set(key, Buffer.from(members.get(key).toString().replace(directProof, directTargetProof)));
+  return members;
+}
+
+test('direct target routing retains the exact 40 history and update cases and Document', () => {
+  const required = ['history', 'update', 'staged', 'direct', 'document'];
+  assert.deepEqual(configuredModes(directTargetPlan.configuredContourContract), required);
+  const old = verifyConfiguredContours(fixture(true), documentPlan, source, runId, attempt);
+  const current = verifyConfiguredContours(directTargetFixture(), directTargetPlan, source, runId, attempt);
+  assert.equal(current.cases.length, 40);
+  assert.deepEqual(current.cases, old.cases);
+  assert.deepEqual(current.receipt.contours.map(row => row.mode), required);
+  assert.equal(current.receipt.contract, directTargetPlan.configuredContourContract);
+});
+
+test('direct target routing refuses missing Direct or Document and an unexpected Previous', () => {
+  for (const mode of ['direct', 'document']) {
+    const members = directTargetFixture();
+    members.delete(`contours/${mode}.txt`);
+    assert.throws(() => verifyConfiguredContours(members, directTargetPlan, source, runId, attempt), new RegExp(mode));
+  }
+  const members = directTargetFixture();
+  members.set('contours/previous.txt', fixture().get('contours/previous.txt'));
+  assert.throws(() => verifyConfiguredContours(members, directTargetPlan, source, runId, attempt), /member inventory/);
+});
+
+for (const [name, mode, old, replacement] of [
+  ['missing proof', 'direct', directTargetProof, ''],
+  ['legacy Direct proof', 'direct', directTargetProof, directProof],
+  ['legacy Direct proof mixed with target proof', 'direct', directTargetProof, `${directTargetProof}\n${directProof}`],
+  ['PreviousSource proof mixed with target proof', 'direct', directTargetProof, `${directTargetProof}\n${previousProof}`],
+  ['duplicate proof', 'direct', directTargetProof, `${directTargetProof}\n${directTargetProof}`],
+  ['Direct proof placed on History', 'history', cleanup[0], `${cleanup[0]}\n${directTargetProof}`],
+  ['Document proof placed on Direct', 'direct', directTargetProof, `${directTargetProof}\n${document}`],
+  ['wrong mode', 'direct', 'Migration direct exit: 0', 'Migration previous exit: 0'],
+  ['conflicting exit', 'direct', 'Migration direct exit: 0', 'Migration direct exit: 0\nMigration direct exit: 1'],
+  ['foreign cleanup', 'direct', 'PASS migration-direct-owned-catalog-cleanup',
+    'PASS migration-direct-owned-catalog-cleanup\nPASS migration-previous-owned-catalog-cleanup'],
+  ['source mismatch', 'direct', source, 'b'.repeat(40)],
+  ['duplicated run', 'direct', 'haby179-' + '3'.repeat(12), 'haby179-' + '1'.repeat(12)],
+  ['duplicated evidence ID', 'direct', '3'.repeat(32), '1'.repeat(32)],
+  ['missing catalog cleanup', 'direct', 'PASS migration-direct-owned-catalog-cleanup', ''],
+  ['missing node cleanup', 'direct', 'Run-owned private directory removed.', '']
+]) test(`direct target contour rejects ${name}`, () => {
+  const members = directTargetFixture();
+  const key = `contours/${mode}.txt`;
+  const content = members.get(key).toString();
+  assert.ok(content.includes(old));
+  members.set(key, Buffer.from(content.replace(old, replacement)));
+  assert.throws(() => verifyConfiguredContours(members, directTargetPlan, source, runId, attempt),
+    new RegExp(`Invalid configured contour: ${mode}\\.`));
+});
+
+for (const [createMembers, candidatePlan] of [
+  [fixture, plan], [() => fixture(true), documentPlan], [directTargetFixture, directTargetPlan]
+])
 test(`installed Merge and Final bind split receipt digest or invocation (${candidatePlan.configuredContourContract})`, () => {
-  const members = fixture(withDocument);
+  const members = createMembers();
   const { cases, receipt } = verifyConfiguredContours(members, candidatePlan, source, runId, attempt);
   for (const purpose of ['merge', 'release']) {
     const full = qualificationFixture({ merge: source });
@@ -141,7 +204,7 @@ test(`installed Merge and Final bind split receipt digest or invocation (${candi
     full.put('configured', 'contours.json', { ...receipt, attempt: attempt + 1 });
     assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId), /contour assurance failed/);
     full.put('configured', 'contours.json', receipt);
-    const requiredMember = withDocument ? 'contours/document.txt' : 'contours/update.txt';
+    const requiredMember = candidatePlan === plan ? 'contours/update.txt' : 'contours/document.txt';
     configured.delete(requiredMember);
     assert.throws(() => validateEvidence(full.identity, full.plan, full.artifacts, attempt, null, purpose, runId), /contour assurance failed/);
     configured.set(requiredMember, members.get(requiredMember));
