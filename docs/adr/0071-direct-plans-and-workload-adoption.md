@@ -145,7 +145,9 @@ Re-read uncertain catalog results before repeating observations. Preserve durabl
 dispatch and reconciliation for mutations. Missing proof never licenses a blind
 retry. Do not build a generic compensation framework. Document progressively
 richer Provider examples from ordinary Reference through shared credentials,
-Import and Provision. Keep provider-specific semantics in typed adapters.
+Import and Provision. The [Provider authoring guide](../development/provider-authoring.md)
+shows the public registration and focused verification path. Keep
+provider-specific semantics in typed adapters.
 
 ## 13. Replacing unfinished desired state
 
