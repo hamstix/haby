@@ -246,7 +246,7 @@ public sealed partial class ApplicationGenerationTests
                 await using var data = new NpgsqlConnection(login); await data.OpenAsync();
                 Assert.Equal("retained-v1", await new NpgsqlCommand("SELECT value FROM app.reuse_probe WHERE id = 158", data).ExecuteScalarAsync());
             }
-            // A new ChangeSet with the same complete effective state is a no-op; its own receipt is immutable.
+            // A new Plan with the same complete effective state is a no-op; its own receipt is immutable.
             var revision3 = configurationOnly ? SameRevision(scenario) : await ImportUpdate(client, changedComponents ? ComponentEnvelope(scenario, 3) : UpdateEnvelope(scenario, 3, 220));
             Assert.Equal(secondReceipt, await client.CommitPlanAsync(secondCommit!));
             var noop = await UpdatePlan(client, revision3, 3);

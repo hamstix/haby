@@ -127,7 +127,6 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
         var generation = Assert.Single(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
         Assert.Equal(Guid.Parse(original.PlanId.ToString()), generation.PlanId);
         Assert.Equal(original.ActorId, generation.ActorId);
-        Assert.Null(generation.ChangeSetId);
 
     }
 

@@ -31,9 +31,8 @@ internal static class ImportAdmissionAuthority
     {
         if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == source.DeploymentId &&
             x.DesiredGeneration == source.Generation, token)) return false;
-        if (source.ChangeSetId is not null) return false;
         var plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == source.PlanId, token);
-        if (plan is not { ChangeSetId: null, DirectExpectedGeneration: { } prior } || prior != source.Generation - 1 ||
+        if (plan is not { DirectExpectedGeneration: { } prior } || prior != source.Generation - 1 ||
             plan.InternalEffects != source.InternalEffects || plan.EnvironmentRecordId != source.EnvironmentRecordId ||
             plan.ApplicationRecordId != source.ApplicationRecordId || plan.RevisionNumber != source.RevisionNumber ||
             plan.EnvironmentKey != source.EnvironmentKey || plan.SnapshotFormatVersion != source.SnapshotFormatVersion ||

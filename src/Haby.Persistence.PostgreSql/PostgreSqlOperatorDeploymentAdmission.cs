@@ -107,7 +107,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         ArgumentNullException.ThrowIfNull(id);
         await using var db = await contexts.CreateDbContextAsync(token);
         var row = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == Guid.Parse(id.ToString()), token);
-        if (row is not { ChangeSetId: null }) return DurablePlanCurrentStatus.PlanNotFound;
+        if (row is null) return DurablePlanCurrentStatus.PlanNotFound;
         if (DurableOperationGraphCodec.Decode(row.GraphJson).Correction is not null)
             return await CheckCorrectivePlanAsync(db, row, handlers, token);
         if (!row.InternalEffects) return await CheckPlanAsync(id, token);

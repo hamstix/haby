@@ -28,7 +28,7 @@ internal static class ReferencePreparationCatalog
         var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == exact.Generation);
         diagnostic?.Predicate(ReferencePreparationPredicate.CatalogAccepted);
         Assert.True(source.InternalEffects); Assert.Equal(nameof(DesiredPresence.Present), source.Presence);
-        Assert.Null(source.ChangeSetId); Assert.Equal(accepted.PlanId, source.PlanId.ToString());
+        Assert.Equal(accepted.PlanId, source.PlanId.ToString());
         Assert.Equal(accepted.TechnicalActorId, source.ActorId);
         Assert.Equal(revision.ApplicationRecordId, source.ApplicationRecordId.ToString()); Assert.Equal(revision.RevisionNumber, source.RevisionNumber);
         var inputs = source.Inputs(); var graph = DurableOperationGraphCodec.Decode(source.GraphJson);

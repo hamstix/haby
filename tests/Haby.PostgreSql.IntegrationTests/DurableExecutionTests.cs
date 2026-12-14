@@ -182,11 +182,11 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             ALTER TABLE application_deployment_generations
                 DROP CONSTRAINT "CK_deployment_generations_first";
             INSERT INTO application_deployment_generations
-                (deployment_id, generation, presence, plan_id, change_set_id,
+                (deployment_id, generation, presence, plan_id,
                  application_record_id, revision_number, environment_record_id,
                  environment_key, snapshot_format_version, provider_inputs_json, fingerprint, graph_json, configuration_json,
                  accepted_at, actor_id)
-            SELECT deployment_id, 2, presence, plan_id, change_set_id,
+            SELECT deployment_id, 2, presence, plan_id,
                    application_record_id, revision_number, environment_record_id,
                    environment_key, snapshot_format_version, provider_inputs_json, fingerprint, graph_json, configuration_json,
                    now(), actor_id

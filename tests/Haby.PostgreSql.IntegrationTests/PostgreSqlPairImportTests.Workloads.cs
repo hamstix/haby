@@ -278,7 +278,6 @@ public sealed partial class PostgreSqlPairImportTests
         Assert.Equal(target.Generation, (await done.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         var generation = await done.DeploymentGenerations.AsNoTracking().SingleAsync();
         Assert.Equal(Guid.Parse(plan.PlanId), generation.PlanId);
-        Assert.Null(generation.ChangeSetId);
         var proof = await InitialRetirementCompletion.RequireProofAsync(done, generation, default);
         Assert.Equal(generation.PlanId, proof.Plan);
         Assert.Equal(submitted.Progress.SubmittedId, proof.Submitted.ToString());

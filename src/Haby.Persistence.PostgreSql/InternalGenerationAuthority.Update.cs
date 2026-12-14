@@ -84,13 +84,12 @@ internal static partial class InternalGenerationAuthority
             throw new InvalidDataException("Update baseline authority mismatch.");
         var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == update.BaselineGeneration, token);
         baseline = await RequireReadAsync(db, baseline, token);
-        if (exactInheritedAcquisitions && (baseline.ChangeSetId is not null ||
-            !baseline.Inputs().Acquisitions.Resources.SequenceEqual(inputs.Acquisitions.Resources)))
+        if (exactInheritedAcquisitions && !baseline.Inputs().Acquisitions.Resources.SequenceEqual(inputs.Acquisitions.Resources))
             throw new InvalidDataException("Inherited protected acquisition authority mismatch.");
         // RequireReadAsync already validated the complete initial completion proof.
         var completion = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == baseline.Generation && x.Stage == InitialRetirementCompletion.Stage, token);
         var proof = System.Text.Json.JsonSerializer.Deserialize(completion.EvidenceJson, InitialCompletionMetadata.Default.InitialCompletionProof)!;
-        if (baseline.PlanId != update.Plan || baseline.ChangeSetId != update.ChangeSet || baseline.Fingerprint != update.Fingerprint ||
+        if (baseline.PlanId != update.Plan || baseline.Fingerprint != update.Fingerprint ||
             baseline.EnvironmentRecordId != source.EnvironmentRecordId || baseline.ApplicationRecordId != source.ApplicationRecordId ||
             proof.Id != update.Completion || completion.EvidenceFingerprint != update.CompletionHash || update.RetainedPublications.Length != 0)
             throw new InvalidDataException("Original update completion proof mismatch.");

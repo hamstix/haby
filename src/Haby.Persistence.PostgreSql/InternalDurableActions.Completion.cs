@@ -83,7 +83,7 @@ internal sealed partial class InternalDurableActions
         var submitted = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == current.Checkpoint, token);
         var ready = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == result.SavedReady, token);
         var id = Guid.CreateVersion7(); var at = Now();
-        var proof = new InitialCompletionProof(1, id, source.DeploymentId, source.Generation, source.PlanId, source.ChangeSetId,
+        var proof = new InitialCompletionProof(1, id, source.DeploymentId, source.Generation, source.PlanId,
             source.Fingerprint, inventory.Fingerprint, owner.AppliedGeneration, resources.Id, resources.EvidenceFingerprint,
             submitted.Id, submitted.EvidenceFingerprint, ready.Id, ready.EvidenceFingerprint, fresh, call.Request.Request,
             JsonSerializer.Deserialize(call.Request.InputJson, RolloutMetadata.Default.RolloutRequest)!.Actor, at,

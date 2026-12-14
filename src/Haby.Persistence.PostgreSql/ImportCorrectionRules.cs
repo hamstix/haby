@@ -54,9 +54,9 @@ internal static class ImportCorrectionRules
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == owner.Id &&
             x.Generation == owner.DesiredGeneration && x.EnvironmentRecordId == owner.EnvironmentRecordId &&
             x.ApplicationRecordId == owner.ApplicationRecordId && x.RevisionNumber == proposal.RevisionNumber, token);
-        if (source is not { InternalEffects: false, ChangeSetId: null }) return null;
+        if (source is not { InternalEffects: false }) return null;
         var plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == source.PlanId, token);
-        if (plan is not { ChangeSetId: null, InternalEffects: false, DirectReplacementFingerprint: null } ||
+        if (plan is not { InternalEffects: false, DirectReplacementFingerprint: null } ||
             plan.Fingerprint != source.Fingerprint || plan.GraphJson != source.GraphJson ||
             plan.ProviderInputsJson != source.ProviderInputsJson || plan.ConfigurationJson != source.ConfigurationJson ||
             !await db.DeploymentPlanCommits.AsNoTracking().AnyAsync(x => x.PlanId == source.PlanId &&
@@ -122,11 +122,11 @@ internal static class ImportCorrectionRules
             await PostgreSqlDeploymentExecutionAdmission.HasActiveAsync(db, owner.Id, token)) return null;
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x =>
             x.DeploymentId == owner.Id && x.Generation == owner.DesiredGeneration, token);
-        if (source is not { InternalEffects: false, ChangeSetId: null } || source.RevisionNumber != proposal.RevisionNumber ||
+        if (source is not { InternalEffects: false } || source.RevisionNumber != proposal.RevisionNumber ||
             source.EnvironmentRecordId != owner.EnvironmentRecordId || source.ApplicationRecordId != owner.ApplicationRecordId)
             return null;
         var plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == source.PlanId, token);
-        if (plan is not { ChangeSetId: null, InternalEffects: false } || plan.Fingerprint != source.Fingerprint ||
+        if (plan is not { InternalEffects: false } || plan.Fingerprint != source.Fingerprint ||
             plan.EnvironmentRecordId != source.EnvironmentRecordId || plan.ApplicationRecordId != source.ApplicationRecordId ||
             plan.EnvironmentKey != source.EnvironmentKey || plan.RevisionNumber != source.RevisionNumber ||
             plan.SnapshotFormatVersion != source.SnapshotFormatVersion ||

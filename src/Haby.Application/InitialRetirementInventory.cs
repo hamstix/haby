@@ -19,7 +19,7 @@ internal sealed class InitialRetirementInventory
             document.ObsoleteObjects.Length > 512 || document.ObsoletePublications.Length > 512 ||
             document.Shape == "Initial" && (document.PriorApplied is not null || document.History.Length != 0) ||
             document.Shape == "ResourceBaseline" && (document.PriorApplied is not > 0 || document.History.Length != document.PriorApplied) ||
-            document.History.Where((x, i) => x.Generation != i + 1 || x.Plan == Guid.Empty || x.ChangeSet == Guid.Empty ||
+            document.History.Where((x, i) => x.Generation != i + 1 || x.Plan == Guid.Empty ||
                 x.Revision <= 0 || x.Checkpoint == Guid.Empty || !Hash(x.CheckpointHash) || x.Fingerprint is not { Length: 67 }).Any() ||
             !document.Targets.Select(x => x.Subject).SequenceEqual(document.Targets.Select(x => x.Subject).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)) ||
             document.Targets.Sum(x => (long)x.Documents.Length) > 512 || document.Targets.Any(x =>
@@ -37,7 +37,7 @@ internal sealed class InitialRetirementInventory
 
 internal sealed record InitialRetirementDocument(int Version, string Shape, long? PriorApplied,
     InitialRetirementHistory[] History, InitialRetirementTarget[] Targets, string[] ObsoleteObjects, string[] ObsoletePublications);
-internal sealed record InitialRetirementHistory(long Generation, Guid Plan, Guid? ChangeSet, long Revision,
+internal sealed record InitialRetirementHistory(long Generation, Guid Plan, long Revision,
     string Fingerprint, Guid Checkpoint, string CheckpointHash);
 internal sealed record InitialRetirementTarget(string Subject, string Contract, Guid Provider, long Configuration,
     string PlacementHash, string[] Documents, bool RuntimeIdentity);

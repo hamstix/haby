@@ -136,7 +136,6 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.NotNull(Assert.Single(imported, item => item.Resource.Value == "app-login").Credential);
 
             var group = await verify.DirectPlanImportGroups.AsNoTracking().SingleAsync(x => x.Plan == mixed.Id);
-            Assert.Null(mixed.ChangeSetId);
             Assert.All(imported, item => Assert.Equal(group.Group, item.ImportGroupId));
             Assert.Empty(await verify.ProtectedCredentialOwners.ToArrayAsync());
             Assert.Equal(mixed.Id, await verify.ProtectedApplicationCredentials.AsNoTracking()
@@ -726,7 +725,6 @@ public sealed partial class DurableDeploymentPlanningTests
         {
             var row = await arrange.DeploymentGenerations.AsNoTracking().SingleAsync(
                 x => x.DeploymentId == id && x.Generation == generation.Value, token);
-            Assert.Null(row.ChangeSetId);
             accepted = new(DeploymentPlanId.Parse(row.PlanId.ToString()), deployment,
                 generation, row.AcceptedAt, row.ActorId);
             var reference = DurableOperationGraphCodec.Decode(row.GraphJson).Nodes.First().References;

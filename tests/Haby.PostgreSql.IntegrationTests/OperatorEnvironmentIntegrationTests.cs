@@ -82,7 +82,7 @@ public sealed partial class OperatorHostIntegrationTests
 #pragma warning disable EF1002
         foreach (var table in new[] { "secrets", "secret_versions", "secret_payloads", "provider_instances",
             "provider_configuration_revisions", "provider_aliases", "provider_alias_audit", "provider_revision_secret_refs",
-            "applications", "manifest_revisions", "deployment_change_sets", "deployment_plans", "deployment_plan_closures",
+            "applications", "manifest_revisions", "deployment_plans",
             "application_deployments", "application_deployment_generations", "deployment_plan_commits", "durable_create_operations",
             "durable_create_operation_attempts", "postgresql_database_recovery_decisions" })
             Assert.Equal(0L, await verify.Database.SqlQueryRaw<long>($"SELECT count(*) AS \"Value\" FROM {table}").SingleAsync());

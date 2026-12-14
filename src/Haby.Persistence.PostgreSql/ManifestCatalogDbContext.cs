@@ -544,7 +544,6 @@ internal sealed class DurablePlanRow
 {
     public bool InternalEffects { get; set; }
     public Guid Id { get; set; }
-    public Guid? ChangeSetId => null;
     public long? DirectExpectedGeneration { get; set; }
     public string? DirectReplacementFingerprint { get; set; }
     public Guid EnvironmentRecordId { get; set; }
@@ -579,7 +578,6 @@ internal sealed class DeploymentGenerationRow
     public long Generation { get; set; }
     public required string Presence { get; set; }
     public Guid PlanId { get; set; }
-    public Guid? ChangeSetId => null;
     public Guid ApplicationRecordId { get; set; }
     public long RevisionNumber { get; set; }
     public Guid EnvironmentRecordId { get; set; }
@@ -601,7 +599,6 @@ internal sealed class UnusedWorkloadSupersessionRow
 
 internal sealed class DeploymentPlanCommitRow
 {
-    public Guid? ChangeSetId => null;
     public Guid PlanId { get; set; }
     public Guid DeploymentId { get; set; }
     public long Generation { get; set; }

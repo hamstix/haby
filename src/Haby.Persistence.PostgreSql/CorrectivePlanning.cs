@@ -219,7 +219,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var graph = DurableOperationGraphCodec.Decode(generation.GraphJson);
             inherited.Add(graph.Correction?.Fingerprint ?? graph.WorkloadUpdate?.Fingerprint ?? graph.Retirement?.Fingerprint ?? generation.Fingerprint);
         }
-        var inventory = new CorrectiveInventory(new(1, owner.Id, owner.DesiredGeneration, owner.AppliedGeneration, source.PlanId, source.ChangeSetId, source.Fingerprint,
+        var inventory = new CorrectiveInventory(new(1, owner.Id, owner.DesiredGeneration, owner.AppliedGeneration, source.PlanId, source.Fingerprint,
             proof.Id, ResourcesReadyCheckpointCodec.Encode(proof), members.ToArray(), objects.Select(x => new WorkloadUpdateObject(x.ManagedWorkloadId, x.Role, x.Contract, x.Format, x.Payload, x.Generation, x.OperationId))
                 .Concat(states.Select(x => new WorkloadUpdateObject(x.ManagedWorkloadId, "Current/" + x.Role, x.Contract, x.Format, x.Payload, x.Generation, x.OperationId))).ToArray(),
             bindings.Select(x => new WorkloadUpdateBinding(x.Id, x.ManagedWorkloadId, x.ConcurrencyToken, x.Contract, x.Format, x.ValidationPayload)).ToArray(), publications.ToArray(),
@@ -251,7 +251,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (graph.Correction?.Document is not { } correction || correction.ExpectedDesired >= current.Generation ||
                 correction.Members.SingleOrDefault(x => x.Component == subject.Component.Value && x.Workload == subject.Id.Value)?.State != "NeverConfirmedInitialCreate") return false;
             var previous = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == correction.ExpectedDesired, token);
-            if (previous.PlanId != correction.OriginalPlan || previous.ChangeSetId != correction.OriginalChangeSet || previous.Fingerprint != correction.OriginalFingerprint) return false;
+            if (previous.PlanId != correction.OriginalPlan || previous.Fingerprint != correction.OriginalFingerprint) return false;
             current = previous;
         }
         return false;

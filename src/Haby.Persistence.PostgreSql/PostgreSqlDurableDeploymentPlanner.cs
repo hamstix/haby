@@ -50,7 +50,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 else if (acquisitions.Resources.Count > 0 && acquisitions.Resources.All(x => retained.All(prior => prior.Resource != x.Resource)))
                     acquisitions = new(retained.Concat(acquisitions.Resources), acquisitions.WorkloadAdoption);
                 else if (owner!.DesiredGeneration == expected.Generation.Value &&
-                    owner.AppliedGeneration != owner.DesiredGeneration && previous is { InternalEffects: false, ChangeSetId: null } &&
+                    owner.AppliedGeneration != owner.DesiredGeneration && previous is { InternalEffects: false } &&
                     previous.RevisionNumber == revision.RevisionNumber.Value &&
                     ImportCorrectionRules.MatchesProtectedReplacementGroup(previous.Inputs().Acquisitions, acquisitions))
                 {
@@ -376,8 +376,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         }
         catch (NotSupportedException) { return new(DurablePlanStatus.UnsupportedShape); }
         catch (InvalidDataException) { return new(DurablePlanStatus.PlanInputUnavailable); }
-        if (!admission.Supports(graph))
-            return new(graph.Nodes.Any(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Reference)
+        // Observation requires exact evidence support at planning time. Provision
+        // planners may be composed separately from the Host that executes the graph.
+        if (graph.Nodes.FirstOrDefault(node => node.Action.Admission.Mode != ResourceAcquisitionMode.Provision &&
+            !admission.Supports(node)) is { } unsupported)
+            return new(unsupported.Action.Admission.Mode == ResourceAcquisitionMode.Reference
                 ? DurablePlanStatus.ReferenceNotSupported : DurablePlanStatus.ProviderCapabilityMismatch);
         if (referencePreview && !InternalResourceStage.IsInitialReferenceAdoptionPreview(inputs, graph))
             return new(DurablePlanStatus.UnsupportedShape);
@@ -448,7 +451,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         await using var context = await contexts.CreateDbContextAsync(cancellationToken);
         var row = await context.DurablePlans.AsNoTracking().SingleOrDefaultAsync(item =>
             item.Id == Guid.Parse(id.ToString()), cancellationToken);
-        return row is { ChangeSetId: null } ? ToPlan(row) : null;
+        return row is null ? null : ToPlan(row);
     }
 
     public async ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId id,
@@ -672,7 +675,6 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             {
                 0 => new DeploymentPrecondition.ExpectedAbsence(),
                 long value when value > 0 => new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(value)),
-                null when row.ChangeSetId is not null => null,
                 _ => throw new InvalidDataException("Planning precondition is inconsistent.")
             }
         };

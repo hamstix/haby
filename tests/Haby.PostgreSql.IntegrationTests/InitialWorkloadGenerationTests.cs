@@ -241,7 +241,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 "action-placement" => "UPDATE durable_action_intents SET placement_id = NULL",
                 "action-fingerprint" => "UPDATE durable_action_intents SET input_fingerprint = 'v4:' || repeat('0',64)",
                 "orphan-operation" => "UPDATE durable_create_operations SET operation_id = 'unattributed'",
-                _ => "UPDATE deployment_change_sets SET expected_absence = false, expected_generation = 1"
+                _ => "UPDATE deployment_plans SET direct_expected_generation = 1"
             };
             await using var command = new NpgsqlCommand(sql, edit);
             if (corruption == "nonempty-proof")

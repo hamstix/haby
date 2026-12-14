@@ -42,7 +42,7 @@ internal static class InitialRetirementAuthority
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
         var inventory = graph.Retirement?.Document ?? throw new InvalidDataException("Frozen retirement authority required.");
         var initialGeneration = source.Generation == 1;
-        if (!initialGeneration && inventory.Shape == "Initial" && source.ChangeSetId is null && InternalResourceStage.IsEmpty(source.Inputs(), graph))
+        if (!initialGeneration && inventory.Shape == "Initial" && InternalResourceStage.IsEmpty(source.Inputs(), graph))
         {
             var plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == source.PlanId, token);
             initialGeneration = plan is not null && await UnusedWorkloadReplacement.IsAcceptedAsync(db, source, plan, token);
@@ -80,12 +80,12 @@ internal static class InitialRetirementAuthority
             var commit = await db.DeploymentPlanCommits.AsNoTracking().SingleOrDefaultAsync(x => x.PlanId == row.PlanId, token);
             if (plan is null || commit is null || plan.Fingerprint != row.Fingerprint || plan.GraphJson != row.GraphJson ||
                 plan.ProviderInputsJson != row.ProviderInputsJson || plan.ConfigurationJson != row.ConfigurationJson || plan.InternalEffects ||
-                plan.ChangeSetId != row.ChangeSetId || plan.EnvironmentRecordId != row.EnvironmentRecordId || plan.ApplicationRecordId != row.ApplicationRecordId ||
-                plan.RevisionNumber != row.RevisionNumber || commit.PlanId != row.PlanId || commit.ChangeSetId != row.ChangeSetId || commit.DeploymentId != row.DeploymentId ||
+                plan.EnvironmentRecordId != row.EnvironmentRecordId || plan.ApplicationRecordId != row.ApplicationRecordId ||
+                plan.RevisionNumber != row.RevisionNumber || commit.PlanId != row.PlanId || commit.DeploymentId != row.DeploymentId ||
                 commit.Generation != row.Generation || commit.ActorId != row.ActorId || commit.CommittedAt != row.AcceptedAt)
                 throw new InvalidDataException("Accepted Resource-only history mismatch.");
             var proof = await DurableAggregateCompletion.ReadAsync(db, row, token) ?? throw new InvalidDataException("Applied baseline proof required.");
-            result.Add(new(row.Generation, row.PlanId, row.ChangeSetId, row.RevisionNumber, row.Fingerprint, proof.Id,
+            result.Add(new(row.Generation, row.PlanId, row.RevisionNumber, row.Fingerprint, proof.Id,
                 ResourcesReadyCheckpointCodec.Hash(ResourcesReadyCheckpointCodec.Encode(proof))));
         }
         return result.ToArray();

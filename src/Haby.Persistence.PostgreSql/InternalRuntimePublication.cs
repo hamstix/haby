@@ -83,7 +83,7 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
         var inventory = await db.OwnedObjects.AsNoTracking().SingleAsync(x => x.ManagedWorkloadId == managed.Id && x.Role == binding.Role, token);
         var proof = await DurableAggregateCompletion.ReadAsync(db, source, token, true)
             ?? throw new InvalidDataException("Runtime publication checkpoint unavailable.");
-        return new(source.DeploymentId, source.Generation, source.PlanId, source.ChangeSetId, source.AcceptedAt, source.ActorId,
+        return new(source.DeploymentId, source.Generation, source.PlanId, source.AcceptedAt, source.ActorId,
             source.EnvironmentRecordId, source.ApplicationRecordId, managed.Id, recipient.Workload.Component.Value,
             recipient.Workload.Id.Value, recipient.Document.Value, source.Fingerprint, proof.Id, inventory.Generation, inventory.OperationId);
     }

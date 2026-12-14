@@ -176,7 +176,7 @@ internal static class ResourceContinuity
     internal static async Task<ResourceReuse?> AcceptedReplacementReuseAsync(ManifestCatalogDbContext db,
         DeploymentGenerationRow source, ResourceManagementRow management, CancellationToken token)
     {
-        if (source is not { ChangeSetId: null, InternalEffects: false } || management.Origin != ResourceOrigin.Imported) return null;
+        if (source is not { InternalEffects: false } || management.Origin != ResourceOrigin.Imported) return null;
         var successor = await (from link in db.Set<UnusedWorkloadSupersessionRow>().AsNoTracking()
                                join generation in db.DeploymentGenerations.AsNoTracking()
                                    on new { link.DeploymentId, Generation = link.SuccessorGeneration } equals new { generation.DeploymentId, generation.Generation }
@@ -205,7 +205,7 @@ internal static class ResourceContinuity
         DeploymentGenerationRow source, ResourceManagementRow management, CancellationToken token)
     {
         if (management.Origin != ResourceOrigin.Imported || management.Authority != ResourceLifecycleAuthority.UseAndRetain ||
-            source.InternalEffects || source.ChangeSetId is not null || source.DeploymentId != management.Deployment ||
+            source.InternalEffects || source.DeploymentId != management.Deployment ||
             source.EnvironmentRecordId != management.Environment || source.ApplicationRecordId != management.Application ||
             source.Generation != management.SourceGeneration) return null;
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);

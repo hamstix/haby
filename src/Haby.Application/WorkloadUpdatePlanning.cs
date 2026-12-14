@@ -33,7 +33,7 @@ internal sealed record WorkloadUpdateBinding(Guid Id, Guid ManagedIdentity, Guid
 internal sealed record WorkloadUpdatePublication(Guid Permission, Guid Binding, Guid Revision, Guid PermissionToken,
     Guid BindingToken, string Request, Guid Receipt, string ReceiptHash);
 internal sealed record WorkloadUpdateDocument(int Version, Guid Deployment, long BaselineGeneration, long TargetGeneration, Guid Plan,
-    Guid? ChangeSet, string Fingerprint, Guid Completion, string CompletionHash, WorkloadUpdateMember[] Members,
+    string Fingerprint, Guid Completion, string CompletionHash, WorkloadUpdateMember[] Members,
     WorkloadUpdateObject[] RetainedObjects, WorkloadUpdateBinding[] RetainedBindings,
     WorkloadUpdatePublication[] RetainedPublications, WorkloadUpdatePublication[] ObsoletePublications)
 {
@@ -51,7 +51,7 @@ internal sealed class WorkloadUpdateInventory
             (document.ReplacedDesiredGeneration is null ? document.TargetGeneration > document.BaselineGeneration + 1 :
                 document.ReplacedDesiredGeneration != document.BaselineGeneration + 1 ||
                 document.TargetGeneration != document.ReplacedDesiredGeneration + 1) ||
-            document.Plan == Guid.Empty || document.ChangeSet == Guid.Empty || document.Completion == Guid.Empty ||
+            document.Plan == Guid.Empty || document.Completion == Guid.Empty ||
             !InitialRetirementInventory.Hash(document.CompletionHash) || document.Fingerprint is not { Length: 67 } ||
             document.Members is not { Length: > 0 and <= 512 } || document.RetainedObjects is not { Length: <= 1024 } ||
             document.RetainedBindings is not { Length: <= 512 } || document.RetainedPublications is not { Length: <= 512 } || document.ObsoletePublications is not { Length: <= 512 } ||

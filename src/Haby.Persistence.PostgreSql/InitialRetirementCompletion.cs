@@ -9,7 +9,7 @@ namespace Haby.Persistence.PostgreSql;
 internal sealed record CompletionPublication(Guid Permission, Guid Binding, Guid Revision, Guid PermissionToken,
     Guid BindingToken, string Request, Guid Receipt, string ReceiptHash);
 internal sealed record InitialCompletionProof(int Version, Guid Id, Guid Deployment, long Generation, Guid Plan,
-    Guid? ChangeSet, string InputFingerprint, string InventoryHash, long? PriorApplied, Guid ResourcesReady,
+    string InputFingerprint, string InventoryHash, long? PriorApplied, Guid ResourcesReady,
     string ResourcesHash, Guid Submitted, string SubmittedHash, Guid SavedReady, string SavedReadyHash,
     ReadyProof FreshReady, string Request, string Actor, DateTimeOffset At, string CatalogHash, string FreshSamplesHash,
     CompletionPublication[] Publications, RetirementRecipient[]? Recipients = null);
@@ -53,7 +53,7 @@ internal static class InitialRetirementCompletion
             ?? throw new InvalidDataException("Completion proof unavailable.");
         var inventory = DurableOperationGraphCodec.Decode(source.GraphJson).Retirement!;
         if (proof.Version != 1 || proof.Id != row.Id || proof.Deployment != source.DeploymentId || proof.Generation != source.Generation ||
-            proof.Plan != source.PlanId || proof.ChangeSet != source.ChangeSetId || proof.InputFingerprint != source.Fingerprint ||
+            proof.Plan != source.PlanId || proof.InputFingerprint != source.Fingerprint ||
             proof.InventoryHash != inventory.Fingerprint || proof.PriorApplied != inventory.Document.PriorApplied || proof.At != row.ConfirmedAt || proof.FreshReady.Submitted != proof.Submitted ||
             proof.Publications is not { Length: <= 512 } || proof.Publications.Select(x => x.Permission).Distinct().Count() != proof.Publications.Length)
             throw new InvalidDataException("Completion proof origin mismatch.");
@@ -228,7 +228,7 @@ internal static class InitialRetirementCompletion
                 !target.RuntimeIdentity || target.Provider != binding.Provider || target.Configuration != binding.Configuration ||
                 workload.Component != origin.Component || workload.Workload != origin.Workload || workload.Id != origin.ManagedWorkload ||
                 origin.Deployment != source.DeploymentId || origin.Generation != source.Generation || origin.Plan != source.PlanId ||
-                origin.ChangeSet != source.ChangeSetId || origin.Fingerprint != source.Fingerprint || origin.Environment != source.EnvironmentRecordId ||
+                origin.Fingerprint != source.Fingerprint || origin.Environment != source.EnvironmentRecordId ||
                 origin.Application != source.ApplicationRecordId || origin.CommittedAt != source.AcceptedAt || origin.CommitActor != source.ActorId ||
                 recipient.RevisionId != publication.Revision || recipient.CheckpointId != origin.Checkpoint || recipient.InputFingerprint != source.Fingerprint ||
                 receipt.Outcome != RuntimePublicationOutcome.Published || receipt.Request.Operation != RuntimePublicationOperation.PublishPermission ||

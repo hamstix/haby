@@ -29,9 +29,11 @@ stop the old Host and back up the catalog. The retirement migration refuses lega
 ChangeSet and ImportRequest history, Plan closure records and legacy protected
 credential stages, including orphan stages, before dropping their tables or links.
 If it refuses, keep the backup and use the original build to inspect it. Explicitly
-initialize a separately named empty catalog for the new build. A supported direct-only
-catalog can migrate with its Plan and acceptance state preserved. The upgrade and
-fresh catalog initialization leave external resources untouched.
+initialize a separately named empty catalog for the new build. Migration can
+preserve Plan and acceptance state in a direct-only catalog that uses the current
+durable input and proof format. Catalogs created by unpublished intermediate
+builds with the retired proof fields require a separate fresh catalog. Both the
+upgrade and a fresh catalog initialization leave external resources untouched.
 
 The operator host and `habyctl` are an internal alpha interface for a single
 Haby instance. The host listens only on IPv4 loopback with HTTP/2. TLS is

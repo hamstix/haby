@@ -101,12 +101,10 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(corrective ? null : (long?)target.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
             var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync();
             Assert.Equal(Guid.Parse(plan.Id.ToString()), source.PlanId);
-            Assert.Null(source.ChangeSetId);
             var proof = corrective ? null : await InitialRetirementCompletion.RequireProofAsync(verify, source, default);
             if (proof is not null)
             {
                 Assert.Equal(source.PlanId, proof.Plan);
-                Assert.Null(proof.ChangeSet);
                 Assert.NotEmpty(proof.Publications);
             }
 
@@ -147,14 +145,12 @@ public sealed partial class DurableDeploymentPlanningTests
             {
                 var original = Assert.IsType<CorrectiveInventory>(nextPlan.Graph.Correction).Document;
                 Assert.Equal(source.PlanId, original.OriginalPlan);
-                Assert.Null(original.OriginalChangeSet);
                 Assert.Null(original.LastApplied);
             }
             else
             {
                 var baseline = Assert.IsType<WorkloadUpdateInventory>(nextPlan.Graph.WorkloadUpdate).Document;
                 Assert.Equal(source.PlanId, baseline.Plan);
-                Assert.Null(baseline.ChangeSet);
                 Assert.Equal(proof!.Id, baseline.Completion);
                 Assert.Equal(accepted.Generation.Value, baseline.BaselineGeneration);
                 Assert.Equal(replaceApplied ? 2L : null, baseline.ReplacedDesiredGeneration);

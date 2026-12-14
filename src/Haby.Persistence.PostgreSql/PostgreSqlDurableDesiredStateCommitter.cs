@@ -51,7 +51,6 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
     {
         var receipt = await db.DeploymentPlanCommits.AsNoTracking().SingleOrDefaultAsync(x => x.PlanId == plan.Id, token);
         if (receipt is null) return null;
-        if (receipt.ChangeSetId is not null) return new DurableCommitResult.PlanInputUnavailable();
         var accepted = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == receipt.DeploymentId &&
             x.Generation == receipt.Generation, token);
         if (accepted is null || !MatchesDirectReceipt(plan, receipt, accepted)) return new DurableCommitResult.PlanInputUnavailable();
@@ -60,14 +59,15 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
 
     internal static bool MatchesDirectReceipt(DurablePlanRow plan, DeploymentPlanCommitRow receipt, DeploymentGenerationRow accepted)
     {
-        if (receipt.PlanId != plan.Id || accepted.DeploymentId != receipt.DeploymentId || accepted.Generation != receipt.Generation ||
+        if (plan.SnapshotFormatVersion != DurableInputStorage.Version || receipt.PlanId != plan.Id ||
+            accepted.DeploymentId != receipt.DeploymentId || accepted.Generation != receipt.Generation ||
             accepted.Presence != nameof(DesiredPresence.Present) || accepted.InternalEffects != plan.InternalEffects ||
             accepted.EnvironmentRecordId != plan.EnvironmentRecordId || accepted.ApplicationRecordId != plan.ApplicationRecordId ||
             accepted.RevisionNumber != plan.RevisionNumber || accepted.EnvironmentKey != plan.EnvironmentKey ||
             accepted.SnapshotFormatVersion != plan.SnapshotFormatVersion || accepted.ProviderInputsJson != plan.ProviderInputsJson ||
             accepted.ConfigurationJson != plan.ConfigurationJson) return false;
         if (accepted.PlanId == plan.Id)
-            return accepted.ChangeSetId is null && accepted.ActorId == receipt.ActorId && accepted.AcceptedAt == receipt.CommittedAt &&
+            return accepted.ActorId == receipt.ActorId && accepted.AcceptedAt == receipt.CommittedAt &&
                 accepted.GraphJson == plan.GraphJson && accepted.Fingerprint == plan.Fingerprint;
         if (plan.InternalEffects || plan.DirectExpectedGeneration != receipt.Generation) return false;
         try

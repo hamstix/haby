@@ -135,20 +135,20 @@ internal static partial class InternalGenerationAuthority
         var retirement = graph.Retirement?.Document;
         if (retirement is null && update is null && correction is null) throw new InvalidDataException("Frozen stage authority required.");
         var priorApplied = readOnly ? retirement?.PriorApplied ?? update?.BaselineGeneration ?? correction?.LastApplied : owner?.AppliedGeneration;
-        var direct = row.ChangeSetId is null && plan is { ChangeSetId: null } &&
+        var direct = plan is not null &&
             !inputs.Acquisitions.Resources.Any(resource => resource.ImportGroupId is not null || resource.Credential is not null ||
                 resource.Mode == ResourceAcquisitionMode.ImportUseAndRetain);
         var directInitial = direct && (plan!.DirectExpectedGeneration == 0 && row.Generation == 1 ||
             await UnusedWorkloadReplacement.IsAcceptedAsync(db, row, plan, token)) &&
             graph.Baseline is null && retirement is not null && update is null && correction is null;
-        var directProtectedUpdate = !direct && row.ChangeSetId is null && plan is { ChangeSetId: null } &&
+        var directProtectedUpdate = !direct && plan is not null &&
             update is { ReplacedDesiredGeneration: null } && plan.DirectExpectedGeneration == update.BaselineGeneration &&
             inputs.Acquisitions.Resources.Any(resource => resource.Mode == ResourceAcquisitionMode.ImportUseAndRetain);
         var directUpdate = directProtectedUpdate ||
             direct && update is not null && plan!.DirectExpectedGeneration == (update.ReplacedDesiredGeneration ?? update.BaselineGeneration);
         var directCorrection = direct && correction is not null && plan!.DirectExpectedGeneration == correction.ExpectedDesired;
-        var directProtected = row.ChangeSetId is null && row.Generation == 1 &&
-            plan is { ChangeSetId: null, DirectExpectedGeneration: 0 } &&
+        var directProtected = row.Generation == 1 &&
+            plan is { DirectExpectedGeneration: 0 } &&
             graph.Baseline is null && retirement is { Shape: "Initial" } && update is null && correction is null &&
             InternalResourceStage.IsInitialAcquisition(inputs, graph);
         if (directProtected)
@@ -176,12 +176,12 @@ internal static partial class InternalGenerationAuthority
             directResourceBaseline;
         if ((!initial && !mixed && update is null && correction is null) || !row.InternalEffects || row.Presence != nameof(DesiredPresence.Present) || owner is null || (readOnly ? owner.DesiredGeneration < row.Generation : owner.DesiredGeneration != row.Generation) ||
             owner.EnvironmentRecordId != row.EnvironmentRecordId || owner.ApplicationRecordId != row.ApplicationRecordId ||
-            plan is null || !plan.InternalEffects || plan.ChangeSetId != row.ChangeSetId || plan.EnvironmentRecordId != row.EnvironmentRecordId ||
+            plan is null || !plan.InternalEffects || plan.EnvironmentRecordId != row.EnvironmentRecordId ||
             plan.ApplicationRecordId != row.ApplicationRecordId || plan.RevisionNumber != row.RevisionNumber || plan.EnvironmentKey != row.EnvironmentKey ||
             plan.SnapshotFormatVersion != row.SnapshotFormatVersion || plan.Fingerprint != row.Fingerprint || plan.ProviderInputsJson != row.ProviderInputsJson || plan.ConfigurationJson != row.ConfigurationJson || plan.GraphJson != row.GraphJson ||
             !directInitial && !directProtected && !directUpdate && !directCorrection && !directResourceBaseline ||
             commit is null || commit.PlanId != row.PlanId || commit.DeploymentId != row.DeploymentId || commit.Generation != row.Generation ||
-            commit.PlanId != Guid.Parse(accepted.PlanId.ToString()) || commit.ChangeSetId != row.ChangeSetId ||
+            commit.PlanId != Guid.Parse(accepted.PlanId.ToString()) ||
             commit.ActorId != accepted.ActorId || commit.CommittedAt != accepted.CommittedAt || row.AcceptedAt != commit.CommittedAt || row.ActorId != commit.ActorId)
             throw new InvalidDataException("Accepted internal authority mismatch.");
         if (update is not null) await RequireUpdateBaselineAsync(db, row, owner, graph, update, token, readOnly, directProtectedUpdate);

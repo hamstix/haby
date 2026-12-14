@@ -20,6 +20,9 @@ public sealed class OperatorCommitReplayTests
         generation.GraphJson = plan.GraphJson;
         generation.Fingerprint = plan.Fingerprint;
         Assert.True(PostgreSqlDurableDesiredStateCommitter.MatchesDirectReceipt(plan, receipt, generation));
+        plan.SnapshotFormatVersion = generation.SnapshotFormatVersion = DurableInputStorage.Version - 1;
+        Assert.False(PostgreSqlDurableDesiredStateCommitter.MatchesDirectReceipt(plan, receipt, generation));
+        plan.SnapshotFormatVersion = generation.SnapshotFormatVersion = DurableInputStorage.Version;
         receipt.ActorId = "another-operator";
         Assert.False(PostgreSqlDurableDesiredStateCommitter.MatchesDirectReceipt(plan, receipt, generation));
         receipt.ActorId = generation.ActorId;

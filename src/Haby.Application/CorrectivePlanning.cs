@@ -107,7 +107,7 @@ internal sealed record CorrectivePublication(Guid Permission, Guid Binding, Guid
 internal sealed record CorrectivePreparation(long Generation, string Component, string Workload, string Document,
     Guid Revision, Guid Checkpoint, string InputFingerprint);
 internal sealed record CorrectiveDocument(int Version, Guid Deployment, long ExpectedDesired, long? LastApplied,
-    Guid OriginalPlan, Guid? OriginalChangeSet, string OriginalFingerprint, Guid ResourcesReady, string ResourceProof,
+    Guid OriginalPlan, string OriginalFingerprint, Guid ResourcesReady, string ResourceProof,
     CorrectiveMember[] Members, WorkloadUpdateObject[] Objects, WorkloadUpdateBinding[] Bindings,
     CorrectivePublication[] Publications, CorrectivePreparation[] Preparations, string[] InheritedInventoryHashes);
 internal sealed class CorrectiveInventory
@@ -116,7 +116,7 @@ internal sealed class CorrectiveInventory
     internal CorrectiveInventory(CorrectiveDocument value)
     {
         if (value.Version != 1 || value.Deployment == Guid.Empty || value.ExpectedDesired < 1 ||
-            value.LastApplied >= value.ExpectedDesired || value.OriginalPlan == Guid.Empty || value.OriginalChangeSet == Guid.Empty ||
+            value.LastApplied >= value.ExpectedDesired || value.OriginalPlan == Guid.Empty ||
             value.OriginalFingerprint is not { Length: 67 } || !value.OriginalFingerprint.StartsWith("v6:", StringComparison.Ordinal) ||
             value.OriginalFingerprint[3..].Any(c => !char.IsAsciiHexDigit(c)) ||
             value.ResourcesReady == Guid.Empty || value.Members is not { Length: > 0 and <= 512 } ||

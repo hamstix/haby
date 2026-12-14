@@ -55,7 +55,7 @@ public sealed class RuntimePublicationTests
     [Fact]
     public void Original_receipt_round_trip_does_not_serialize_computed_authority_or_lose_precondition()
     {
-        var origin = new RuntimePublicationOrigin(Guid.NewGuid(), 1, Guid.NewGuid(), Guid.NewGuid(), DateTimeOffset.UtcNow, "tester",
+        var origin = new RuntimePublicationOrigin(Guid.NewGuid(), 1, Guid.NewGuid(), DateTimeOffset.UtcNow, "tester",
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "api", "main", "settings", "fingerprint", Guid.NewGuid(), 1, "effect-runtime");
         var request = new RuntimePublicationRequest(InternalRuntimePublicationPreparation.Key(origin, Guid.NewGuid()),
             RuntimePublicationOperation.PublishPermission, Guid.NewGuid(), Guid.NewGuid(), null, "tester", origin);
@@ -63,6 +63,10 @@ public sealed class RuntimePublicationTests
             null, null, new(request.Binding, "Prepared", Guid.NewGuid(), null, null));
         var json = RuntimePublicationCodec.Encode(receipt);
         Assert.DoesNotContain("Accepted", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("ChangeSet", json, StringComparison.Ordinal);
+        var retiredOrigin = RuntimePublicationCodec.Encode(origin).Insert(1, """ "ChangeSet":null, """);
+        Assert.Throws<System.Text.Json.JsonException>(() => RuntimePublicationCodec.Origin(retiredOrigin));
+        Assert.Equal(origin.Plan, RuntimePublicationCodec.Origin(RuntimePublicationCodec.Encode(origin)).Plan);
         Assert.Equal(receipt, RuntimePublicationCodec.Receipt(json));
         Assert.Equal(RuntimePublicationCodec.Encode(origin), RuntimePublicationCodec.Encode(RuntimePublicationCodec.Origin(RuntimePublicationCodec.Encode(origin))));
         Assert.Throws<InvalidDataException>(() => RuntimePublicationCodec.Origin(RuntimePublicationCodec.Encode(origin with { Version = 2 })));

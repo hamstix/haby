@@ -23,9 +23,9 @@ public sealed partial class ManifestCatalogDbContext
                 x.Resource == owner.Resource && x.ConfirmedReceipt == null).Select(x => x.CandidatePlan);
             var candidatePlan = asynchronous ? await stageQuery.SingleOrDefaultAsync(token) : stageQuery.SingleOrDefault();
             var accepted = candidatePlan is null ? null : ChangeTracker.Entries<DeploymentPlanCommitRow>()
-                .SingleOrDefault(x => x.State == EntityState.Added && x.Entity.ChangeSetId == null && x.Entity.PlanId == candidatePlan)?.Entity;
+                .SingleOrDefault(x => x.State == EntityState.Added && x.Entity.PlanId == candidatePlan)?.Entity;
             var generation = accepted is null ? null : ChangeTracker.Entries<DeploymentGenerationRow>().SingleOrDefault(x =>
-                x.State == EntityState.Added && x.Entity.ChangeSetId == null && x.Entity.PlanId == accepted.PlanId &&
+                x.State == EntityState.Added && x.Entity.PlanId == accepted.PlanId &&
                 x.Entity.DeploymentId == accepted.DeploymentId && x.Entity.Generation == accepted.Generation &&
                 x.Entity.EnvironmentRecordId == owner.Environment && x.Entity.ApplicationRecordId == owner.Application)?.Entity;
             if (generation is not null && generation.Inputs().Acquisitions.Resources.Any(x =>

@@ -112,6 +112,18 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         await using var restarted = InternalServices(scenario.Connection, scenario.Time);
         var contexts = restarted.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using (var verify = await contexts.CreateDbContextAsync())
+        {
+            var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync();
+            var completion = await InitialRetirementCompletion.RequireProofAsync(verify, source, default);
+            var saved = await verify.GenerationStageCheckpoints.AsNoTracking()
+                .SingleAsync(row => row.Stage == InitialRetirementCompletion.Stage);
+            Assert.Equal(source.PlanId, completion.Plan);
+            Assert.DoesNotContain("ChangeSet", saved.EvidenceJson, StringComparison.Ordinal);
+            Assert.Equal(saved.EvidenceFingerprint, ResourcesReadyCheckpointCodec.Hash(saved.EvidenceJson));
+            var retired = saved.EvidenceJson.Insert(1, """ "ChangeSet":null, """);
+            Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(retired, InitialCompletionMetadata.Default.InitialCompletionProof));
+        }
         var actionsAfterRestart = ConfiguredActions(restarted, deployment, identity);
         var trust = (await new PostgreSqlRuntimeIdentityStore(contexts, actionsAfterRestart).ReadAsync(request.Binding, default))!;
         Assert.NotNull(trust); Assert.False(trust.Revoked);

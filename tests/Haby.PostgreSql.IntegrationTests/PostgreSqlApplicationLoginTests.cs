@@ -142,8 +142,11 @@ public abstract partial class ApplicationLoginScenario : IDisposable
             .ExecuteAsync(PostgreSqlPairPlanningTests.Bytes(envelope), "tester"));
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
-        var planned = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, imported.ManifestRevisionRef,
-            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
+        var planning = await planner.CreateDirectPlanAsync(environment, imported.ManifestRevisionRef,
+            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly);
+        Assert.True(planning.Status == DurablePlanStatus.Planned,
+            $"Application login Plan refused: {planning.Status}; configuration codes: {string.Join(", ", planning.ConfigurationReport?.Diagnostics.Select(item => item.Code) ?? [])}.");
+        var planned = Assert.IsType<DurablePlan>(planning.Plan);
         var plan = Assert.IsType<DurablePlan>(await planner.FindPlanAsync(planned.Id, default));
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Id, default));
         var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;

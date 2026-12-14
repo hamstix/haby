@@ -149,7 +149,7 @@ internal sealed partial class InternalDurableActions
             var publications = await InitialRetirementCompletion.PublicationsAsync(db, source, token);
             if (DurableOperationGraphCodec.Decode(source.GraphJson).Correction is not null) await CaptureCorrectiveCompletionObjectsAsync(db, current, token);
             else await UpdateRetirementCompletion.CaptureObjectsAsync(db, source, Now(), token);
-            var proof = new InitialCompletionProof(1, Guid.CreateVersion7(), source.DeploymentId, source.Generation, source.PlanId, source.ChangeSetId,
+            var proof = new InitialCompletionProof(1, Guid.CreateVersion7(), source.DeploymentId, source.Generation, source.PlanId,
                 source.Fingerprint, inventory.Fingerprint, inventory.PriorApplied, resources.Id, resources.EvidenceFingerprint,
                 submitted.Id, submitted.EvidenceFingerprint, ready.Id, ready.EvidenceFingerprint, fresh, call.Request.Request,
                 JsonSerializer.Deserialize(call.Request.InputJson, RolloutMetadata.Default.RolloutRequest)!.Actor, Now(),

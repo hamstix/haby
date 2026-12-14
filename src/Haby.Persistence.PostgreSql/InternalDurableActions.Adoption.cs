@@ -19,7 +19,7 @@ internal sealed partial class InternalDurableActions
             if (!ReferenceEquals(db, Database) || !ReferenceEquals(db.Database.CurrentTransaction, Transaction) ||
                 Transaction.GetDbTransaction().IsolationLevel != System.Data.IsolationLevel.RepeatableRead ||
                 context.Subject != Subject || source.DeploymentId != Source.DeploymentId || source.Generation != Source.Generation ||
-                source.PlanId != Source.PlanId || source.ChangeSetId != Source.ChangeSetId || source.Fingerprint != Source.Fingerprint ||
+                source.PlanId != Source.PlanId || source.Fingerprint != Source.Fingerprint ||
                 source.GraphJson != Source.GraphJson || source.ConfigurationJson != Source.ConfigurationJson ||
                 source.ProviderInputsJson != Source.ProviderInputsJson || Confirmed.Count != 2)
                 return null;

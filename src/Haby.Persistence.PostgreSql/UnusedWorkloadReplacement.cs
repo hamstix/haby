@@ -15,13 +15,13 @@ internal static class UnusedWorkloadReplacement
         var generation = owner.DesiredGeneration;
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x =>
             x.DeploymentId == id && x.Generation == generation, token);
-        if (source is not { InternalEffects: true, ChangeSetId: null } ||
+        if (source is not { InternalEffects: true } ||
             source.EnvironmentRecordId != owner.EnvironmentRecordId || source.ApplicationRecordId != owner.ApplicationRecordId)
             return null;
 
         var plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == source.PlanId, token);
         var receipt = await db.DeploymentPlanCommits.AsNoTracking().SingleOrDefaultAsync(x => x.PlanId == source.PlanId, token);
-        if (plan is not { ChangeSetId: null, InternalEffects: true } || receipt is not { ChangeSetId: null } ||
+        if (plan is not { InternalEffects: true } || receipt is null ||
             plan.Fingerprint != source.Fingerprint || plan.GraphJson != source.GraphJson ||
             plan.ProviderInputsJson != source.ProviderInputsJson || plan.ConfigurationJson != source.ConfigurationJson ||
             plan.EnvironmentRecordId != source.EnvironmentRecordId || plan.ApplicationRecordId != source.ApplicationRecordId ||
@@ -65,7 +65,7 @@ internal static class UnusedWorkloadReplacement
 
     internal static async Task<bool> IsAcceptedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         DurablePlanRow plan, CancellationToken token) =>
-        source.Generation > 1 && source.ChangeSetId is null && plan is { ChangeSetId: null, DirectReplacementFingerprint: not null } &&
+        source.Generation > 1 && plan is { DirectReplacementFingerprint: not null } &&
         plan.DirectExpectedGeneration == source.Generation - 1 &&
         await (from link in db.Set<UnusedWorkloadSupersessionRow>().AsNoTracking()
                join prior in db.DeploymentGenerations.AsNoTracking() on new { link.DeploymentId, link.Generation }

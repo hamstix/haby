@@ -126,8 +126,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         var inputs = gen.Inputs();
         var graph = DurableOperationGraphCodec.Decode(gen.GraphJson);
         var executionStage = ScopedWorkloadExecution(gen, graph);
-        var directSuccessor = gen.ChangeSetId is not null ? null :
-            await context.Set<UnusedWorkloadSupersessionRow>().AsNoTracking()
+        var directSuccessor = await context.Set<UnusedWorkloadSupersessionRow>().AsNoTracking()
             .Where(x => x.DeploymentId == id && x.Generation == generation.Value)
             .Select(x => (long?)x.SuccessorGeneration).SingleOrDefaultAsync(cancellationToken);
         if (gen.InternalEffects && !InternalResourceStage.IsInitialWithResources(inputs, graph) && !executionStage && directSuccessor is null) return null;

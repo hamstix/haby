@@ -105,7 +105,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
         var publicationInventory = publications.Select(x => new WorkloadUpdatePublication(x.Permission, x.Binding, x.Revision, x.PermissionToken,
             x.BindingToken, x.Request, x.Receipt, x.ReceiptHash)).ToArray();
-        return new(new(1, owner.Id, source.Generation, equivalent ? source.Generation : checked((replacedDesired ?? source.Generation) + 1), source.PlanId, source.ChangeSetId, source.Fingerprint,
+        return new(new(1, owner.Id, source.Generation, equivalent ? source.Generation : checked((replacedDesired ?? source.Generation) + 1), source.PlanId, source.Fingerprint,
             proof.Id, completion.EvidenceFingerprint, members.ToArray(), objects.Select(x => new WorkloadUpdateObject(x.ManagedWorkloadId,
                 x.Role, x.Contract, x.Format, x.Payload, x.Generation, x.OperationId)).ToArray(),
             bindings.Select(x => new WorkloadUpdateBinding(x.Id, x.ManagedWorkloadId, x.ConcurrencyToken, x.Contract, x.Format, x.ValidationPayload)).ToArray(),
