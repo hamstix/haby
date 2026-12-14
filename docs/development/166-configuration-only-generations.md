@@ -1,5 +1,11 @@
 # Configuration-only generations without an Application release
 
+> **Historical planning examples.** The current Host and CLI use direct Plans
+> under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
+> [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
+> and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
+> for current commands and request shapes.
+
 Issue #166 implements ADR-045's explicit same-ManifestRevision configuration path.
 Start with a fully applied managed Application and authenticated operator context.
 Keep the same immutable ApplicationVersion/ManifestRevision, Resource declarations,

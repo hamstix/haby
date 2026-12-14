@@ -8,9 +8,8 @@ internal static partial class InternalGenerationAuthority
     private static async Task<DeploymentGenerationRow> RequireUpdateReadAsync(ManifestCatalogDbContext db,
         DeploymentGenerationRow source, CancellationToken token)
     {
-        var commit = await db.ChangeSetCommits.AsNoTracking().SingleAsync(x => x.ChangeSetId == source.ChangeSetId, token);
-        var accepted = new DurableChangeSetCommit(Haby.Domain.DeploymentChangeSetId.Parse(commit.ChangeSetId.ToString()),
-            Haby.Domain.DeploymentPlanId.Parse(commit.PlanId.ToString()), Haby.Domain.ApplicationDeploymentId.Parse(commit.DeploymentId.ToString()),
+        var commit = await db.DeploymentPlanCommits.AsNoTracking().SingleAsync(x => x.PlanId == source.PlanId, token);
+        var accepted = new DurablePlanCommit(Haby.Domain.DeploymentPlanId.Parse(commit.PlanId.ToString()), Haby.Domain.ApplicationDeploymentId.Parse(commit.DeploymentId.ToString()),
             Haby.Domain.DeploymentGeneration.Create(commit.Generation), commit.CommittedAt, commit.ActorId);
         var verified = await RequireCoreAsync(db, accepted, true, token, true);
         if (verified.GraphJson != source.GraphJson || verified.Fingerprint != source.Fingerprint || verified.PlanId != source.PlanId ||
@@ -64,11 +63,20 @@ internal static partial class InternalGenerationAuthority
     }
 
     private static async Task RequireUpdateBaselineAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        ApplicationDeploymentRow owner, DurableOperationGraph graph, WorkloadUpdateDocument update, CancellationToken token, bool readOnly = false)
+        ApplicationDeploymentRow owner, DurableOperationGraph graph, WorkloadUpdateDocument update, CancellationToken token,
+        bool readOnly, bool exactInheritedAcquisitions)
     {
         var inputs = source.Inputs();
+        if (update.ReplacedDesiredGeneration is not null)
+        {
+            var replacement = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == source.PlanId, token);
+            if (replacement is null || update.ReplacedDesiredGeneration != source.Generation - 1 ||
+                update.BaselineGeneration != update.ReplacedDesiredGeneration - 1 ||
+                !await UnusedWorkloadReplacement.IsAcceptedAsync(db, source, replacement, token))
+                throw new InvalidDataException("Update replacement provenance mismatch.");
+        }
         if (graph.Retirement is not null || update.Deployment != source.DeploymentId || update.TargetGeneration != source.Generation ||
-            update.TargetGeneration != update.BaselineGeneration + 1 || (!readOnly && owner.AppliedGeneration != update.BaselineGeneration || readOnly && owner.AppliedGeneration != update.BaselineGeneration && owner.AppliedGeneration < source.Generation) ||
+            update.TargetGeneration != (update.ReplacedDesiredGeneration ?? update.BaselineGeneration) + 1 || (!readOnly && owner.AppliedGeneration != update.BaselineGeneration || readOnly && owner.AppliedGeneration != update.BaselineGeneration && owner.AppliedGeneration < source.Generation) ||
             graph.Baseline?.Generation != update.BaselineGeneration || graph.Baseline.Deployment.ToString() != source.DeploymentId.ToString() ||
             graph.Baseline.Fingerprint != update.Fingerprint || graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
             graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count || graph.ReusedResources.Any(x => x.Reintroduced) ||
@@ -76,6 +84,9 @@ internal static partial class InternalGenerationAuthority
             throw new InvalidDataException("Update baseline authority mismatch.");
         var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == update.BaselineGeneration, token);
         baseline = await RequireReadAsync(db, baseline, token);
+        if (exactInheritedAcquisitions && (baseline.ChangeSetId is not null ||
+            !baseline.Inputs().Acquisitions.Resources.SequenceEqual(inputs.Acquisitions.Resources)))
+            throw new InvalidDataException("Inherited protected acquisition authority mismatch.");
         // RequireReadAsync already validated the complete initial completion proof.
         var completion = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == baseline.Generation && x.Stage == InitialRetirementCompletion.Stage, token);
         var proof = System.Text.Json.JsonSerializer.Deserialize(completion.EvidenceJson, InitialCompletionMetadata.Default.InitialCompletionProof)!;

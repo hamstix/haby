@@ -68,6 +68,21 @@ public sealed class SecretInputTests
     }
 
     [Fact]
+    public void Direct_Plan_diagnostics_redact_the_request_acquisitions_and_private_input()
+    {
+        var input = new PlanProtectedInput { Name = "unpublished-input-name", Material = ByteString.CopyFromUtf8("sample-value") };
+        var acquisitions = new DirectPlanAcquisitions { ProtectedInputs = { input } };
+        var plan = new CreatePlanRequest { Acquisitions = acquisitions };
+        Assert.All(new[] { input.ToString(), acquisitions.ToString(), plan.ToString() }, diagnostic =>
+        {
+            Assert.Contains("[redacted]", diagnostic);
+            Assert.DoesNotContain("unpublished-input-name", diagnostic);
+            Assert.DoesNotContain("sample-value", diagnostic);
+            Assert.DoesNotContain(Convert.ToBase64String(input.Material.ToByteArray()), diagnostic);
+        });
+    }
+
+    [Fact]
     public void Generated_request_ToString_is_safe_without_material_names_or_request_snapshots()
     {
         var bytes = new byte[32];

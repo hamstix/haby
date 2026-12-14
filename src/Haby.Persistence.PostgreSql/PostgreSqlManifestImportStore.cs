@@ -76,6 +76,14 @@ public sealed class PostgreSqlManifestImportStore(IDbContextFactory<ManifestCata
         return row is null ? null : Rehydrate(row);
     }
 
+    public async ValueTask<ManifestRevision?> FindVersionAsync(ApplicationId application, ApplicationVersion version, CancellationToken cancellationToken)
+    {
+        await using var context = await contexts.CreateDbContextAsync(cancellationToken);
+        var row = await context.Revisions.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.ApplicationId == application.Value && x.ApplicationVersion == version.Value, cancellationToken);
+        return row is null ? null : Rehydrate(row);
+    }
+
     internal static ManifestRevision Rehydrate(ManifestRevisionRow row)
     {
         try

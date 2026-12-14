@@ -33,14 +33,14 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
             row.ChangedBy, row.ChangedAt, row.LastRequest);
     }
 
-    internal async Task<RuntimePublicationRequest[]> PreparationRequestsAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
+    internal async Task<RuntimePublicationRequest[]> PreparationRequestsAsync(DurablePlanCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
     {
         try { return await PreparationRequestsCoreAsync(accepted, actor, token, timing); }
         catch (Exception error) when (error is Npgsql.NpgsqlException or DbUpdateException)
         { throw new IOException("Runtime publication storage unavailable."); }
     }
 
-    private async Task<RuntimePublicationRequest[]> PreparationRequestsCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
+    private async Task<RuntimePublicationRequest[]> PreparationRequestsCoreAsync(DurablePlanCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
     {
         timing?.Enter(PublicationTimingStage.Preflight);
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);

@@ -241,7 +241,7 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
         DurablePlanningInputs inputs, PreparedProviderConfiguration configuration)
     {
         if (inputs.Acquisitions.Resource(resource) is not
-            { Mode: ResourceAcquisitionMode.ImportUseAndRetain, ImportRequestId: not null, ManagementCapability: { } capability } ||
+            { Mode: ResourceAcquisitionMode.ImportUseAndRetain, ImportGroupId: not null, ManagementCapability: { } capability } ||
             declaration.DeletionPolicy != ResourceDeletionPolicy.Retain) return false;
         var pin = inputs.Providers.Resource(resource);
         return registry.SupportsManagement(AdmissionKey(declaration.Type, provider, inputs, resource), capability, resource, declaration,

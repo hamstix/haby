@@ -124,7 +124,7 @@ function Assert-StagedEvidence($staged) {
     foreach($window in $windows){$record.Add($window)}
     $failures=@($stagedLines | Where-Object { $_ -clike 'Q320 staged failure*' })
     if($failures.Count -gt 0){
-        $phase='Setup|InitialChangeSet|InitialResources|InitialSubmit|InitialWait|InitialDelivery|OrdinaryImport|OrdinaryChangeSet|OrdinaryPlan|OrdinaryCheck|OrdinaryCommit|OrdinaryExecute|OrdinarySubmit|OrdinaryWait|OrdinaryDelivery|Terminal'
+        $phase='Setup|InitialChangeSet|InitialPlan|InitialResources|InitialSubmit|InitialWait|InitialDelivery|OrdinaryImport|OrdinaryChangeSet|OrdinaryPlan|OrdinaryCheck|OrdinaryCommit|OrdinaryExecute|OrdinarySubmit|OrdinaryWait|OrdinaryDelivery|Terminal'
         $failurePattern='^Q320 staged failure (?:('+$phase+') (?:CliRefused|Assertion|ReplyShape|Rpc|Canceled|Other|SubmitCanceled|SubmitUnavailable|SubmitStopped|SubmitUnsupported)|OrdinaryWait (?:WaitStderr|WaitEnvelope|WaitBareDeadline|WaitTypedRefusal))$'
         if($failures.Count -ne 1 -or $failures[0] -cnotmatch $failurePattern -or
             $staged.ExitCode -eq 0 -or $expectedStaged[0] -cin $stagedLines){

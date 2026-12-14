@@ -52,17 +52,16 @@ public sealed partial class OperatorHostIntegrationTests
                     });
                     Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
                     Assert.Equal("manifest.resource.unused", Assert.Single(imported.Created.Revision.HistoricalWarnings.Diagnostics).Code);
-                    var change = await client.CreateChangeSetAsync(new CreateChangeSetRequest
+                    var proposal = new CreatePlanRequest
                     {
                         EnvironmentId = "pilot",
                         Reference = imported.Created.Revision.Reference,
                         Precondition = PlanningPrecondition.ExpectedAbsence
-                    });
-                    Assert.Equal(PlanningStatus.Created, change.Status);
-                    var plan = await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = change.ChangeSet.ChangeSetId });
+                    };
+
+                    var plan = await client.CreatePlanAsync(proposal);
                     Assert.Equal(PlanningStatus.Planned, plan.Status);
-                    var commit = await client.CommitDesiredStateAsync(new CommitDesiredStateRequest
-                    { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = plan.Plan.PlanId });
+                    var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
                     Assert.Equal(CommitStatus.Committed, commit.Status);
                     var key = new OperationRequest
                     {
@@ -216,8 +215,7 @@ public sealed partial class OperatorHostIntegrationTests
         report("Active restore cleanup also failed; the original failure is preserved. Disposable container teardown is required.");
     }
 
-    private sealed record RestoreHistory(RevisionSummary Revision, DurableChangeSetSummary ChangeSet,
-        DurablePlanSummary Plan, CommitReply Commit, CommitReply Generation, OperationReply Operation, RecoveryReply Recovery);
+    private sealed record RestoreHistory(RevisionSummary Revision, DurablePlanSummary Plan, CommitReply Generation, OperationReply Operation, RecoveryReply Recovery);
 
     private static async Task<RestoreHistory> ReadRestoreHistory(ManifestOperator.ManifestOperatorClient client, OperationRequest key)
     {
@@ -225,11 +223,9 @@ public sealed partial class OperatorHostIntegrationTests
         Assert.Equal(OperationStatus.Found, operation.Status);
         var generation = await client.GetGenerationAsync(new GenerationRequest { DeploymentId = key.DeploymentId, Generation = key.Generation });
         Assert.Equal(CommitStatus.Found, generation.Status);
-        var change = new ChangeSetRequest { ChangeSetId = generation.DesiredGeneration.ChangeSetId };
         return new RestoreHistory((await client.GetRevisionAsync(new GetRevisionRequest { Reference = operation.Operation.Reference })).Found,
-            (await client.GetChangeSetAsync(change)).ChangeSet,
             (await client.GetPlanAsync(new PlanRequest { PlanId = generation.DesiredGeneration.PlanId })).Plan,
-            await client.GetCommitAsync(change), generation, operation, await client.InspectOperationRecoveryAsync(key));
+            generation, operation, await client.InspectOperationRecoveryAsync(key));
     }
 
     private static void AssertRestoreState(RestoreHistory history, string state)
@@ -264,7 +260,7 @@ public sealed partial class OperatorHostIntegrationTests
 
     private static void AssertSafeRestoreOutput(RestoreHistory history, string password)
     {
-        foreach (var message in new IMessage[] { history.Revision, history.ChangeSet, history.Plan, history.Commit,
+        foreach (var message in new IMessage[] { history.Revision, history.Plan,
             history.Generation, history.Operation, history.Recovery }) AssertSafeRestoreText(message.ToString()!, password);
     }
 

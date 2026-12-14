@@ -44,4 +44,4 @@ internal sealed class DeploymentExecutionScope : IDisposable
     public void Dispose() => current.Value = previous;
 }
 
-internal sealed record VerifiedResourceHistory(Guid PlanId, Guid ChangeSetId, string Evidence, ResourcesReadyCheckpoint Proof);
+internal sealed record VerifiedResourceHistory(Guid PlanId, Guid? ChangeSetId, string Evidence, ResourcesReadyCheckpoint Proof);

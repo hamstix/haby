@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore;
 namespace Haby.Persistence.PostgreSql;
 
 // Catalog-only inspection shared by submission and public observation. No effect preparation.
-internal sealed record WorkloadGenerationInspection(DurableChangeSetCommit? Accepted, ProviderInput.Workload[] Subjects, string? Reason = null, WorkloadAdoptionIntent? Adoption = null);
+internal sealed record WorkloadGenerationInspection(DurablePlanCommit? Accepted, ProviderInput.Workload[] Subjects, string? Reason = null, WorkloadAdoptionIntent? Adoption = null);
 internal static class WorkloadGenerationAuthority
 {
     internal static async ValueTask<WorkloadGenerationInspection> InspectAsync(
@@ -17,9 +17,9 @@ internal static class WorkloadGenerationAuthority
         var id = Guid.Parse(deployment.ToString());
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == id && x.Generation == generation.Value, token);
         if (source is null) return new(null, [], "generation-not-found");
-        var commit = await db.ChangeSetCommits.AsNoTracking().SingleOrDefaultAsync(x => x.ChangeSetId == source.ChangeSetId && x.DeploymentId == id && x.Generation == generation.Value, token);
+        var commit = await db.DeploymentPlanCommits.AsNoTracking().SingleOrDefaultAsync(x => x.PlanId == source.PlanId && x.DeploymentId == id && x.Generation == generation.Value, token);
         if (commit is null || !source.InternalEffects) return new(null, [], "unsupported-shape");
-        var accepted = new DurableChangeSetCommit(DeploymentChangeSetId.Parse(commit.ChangeSetId.ToString()), DeploymentPlanId.Parse(commit.PlanId.ToString()), deployment, generation, commit.CommittedAt, commit.ActorId);
+        var accepted = new DurablePlanCommit(DeploymentPlanId.Parse(commit.PlanId.ToString()), deployment, generation, commit.CommittedAt, commit.ActorId);
         if (source.SnapshotFormatVersion != DurableInputStorage.Version || source.GraphJson.Length > 2097152) return new(null, [], "unsupported-inventory");
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
         var transition = graph.WorkloadUpdate is not null || graph.Correction is not null;

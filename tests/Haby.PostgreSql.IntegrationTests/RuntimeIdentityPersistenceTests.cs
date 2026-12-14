@@ -226,46 +226,97 @@ public sealed partial class DurableDeploymentPlanningTests
         var prepared = await PrepareCommitAsync(); await using var services = InternalServices(prepared.Connection, prepared.Time);
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var envelope = System.Text.Json.Nodes.JsonNode.Parse(Envelope)!;
+        var name = "haby211_" + Guid.NewGuid().ToString("N");
         envelope["manifest"]!["metadata"]!["id"] = "upgrade-" + Guid.NewGuid().ToString("N")[..12];
-        envelope["manifest"]!["spec"]!["resources"]!["db"]!["properties"]!["name"] = "haby211_" + Guid.NewGuid().ToString("N");
+        envelope["manifest"]!["spec"]!["resources"]!["db"]!["properties"]!["name"] = name;
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), Catalog, prepared.Time).ExecuteAsync(System.Text.Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester"));
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(prepared.Environment, imported.ManifestRevisionRef.ApplicationRecordId, imported.ManifestRevisionRef,
-            new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-        var plan = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
-        Assert.Null((await services.GetRequiredService<DurableGenerationRunner>().RunAsync(commit.DeploymentId, commit.Generation, default)).StopOutcome);
-        string originalFingerprint;
-        (Guid Id, string Operation, string? Outcome)[] originalAttempts;
-        (string Operation, string State, Guid? Attempt)[] originalStates;
-        await using (var original = await contexts.CreateDbContextAsync())
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var revision = imported.ManifestRevisionRef;
+        var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(prepared.Environment, revision,
+            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
+        var node = Assert.Single(plan.Graph.Nodes);
+
+        await using var admin = new Npgsql.NpgsqlConnection(fixture.ConnectionString);
+        await admin.OpenAsync();
+        await using (var create = new Npgsql.NpgsqlCommand($"""CREATE DATABASE "{name}" """, admin))
+            await create.ExecuteNonQueryAsync();
+        await using var external = new Npgsql.NpgsqlConnection(new Npgsql.NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Database = name }.ConnectionString);
+        await external.OpenAsync();
+        async Task<(uint Database, uint Schema)> ReadIdentity()
         {
-            originalFingerprint = await original.DeploymentGenerations.AsNoTracking().Select(x => x.Fingerprint).SingleAsync();
-            originalAttempts = await original.DurableOperationAttempts.AsNoTracking().OrderBy(x => x.AttemptId)
-                .Select(x => new { x.AttemptId, x.OperationId, x.Outcome })
-                .Select(x => new ValueTuple<Guid, string, string?>(x.AttemptId, x.OperationId, x.Outcome)).ToArrayAsync();
-            originalStates = await original.DurableOperations.AsNoTracking().OrderBy(x => x.OperationId)
-                .Select(x => new { x.OperationId, x.State, x.CurrentAttemptId })
-                .Select(x => new ValueTuple<string, string, Guid?>(x.OperationId, x.State, x.CurrentAttemptId)).ToArrayAsync();
+            await using var command = new Npgsql.NpgsqlCommand("""
+                SELECT (SELECT oid FROM pg_database WHERE datname = current_database()),
+                       (SELECT oid FROM pg_namespace WHERE nspname = 'public')
+                """, external);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            return (reader.GetFieldValue<uint>(0), reader.GetFieldValue<uint>(1));
         }
-        Assert.NotEmpty(originalAttempts);
-        await using (var downgrade = await contexts.CreateDbContextAsync())
-            await downgrade.GetService<IMigrator>().MigrateAsync("20261116130234_InitialRetirementCompletion");
+        var originalIdentity = await ReadIdentity();
+        var output = Haby.PostgreSql.PostgreSqlDatabaseOutputContract.Encode(new(name, originalIdentity.Database, originalIdentity.Schema));
+
+        // The current direct proposal supplies canonical payloads only. Remove it through
+        // normal expiry before downgrading an empty history. Seed only in the historical schema.
+        prepared.Time.Advance(TimeSpan.FromHours(25));
+        Assert.Equal(1, await planner.CollectExpiredDirectPlansAsync(default));
+        var change = Guid.CreateVersion7();
+        var deployment = Guid.CreateVersion7();
+        var attempt = Guid.CreateVersion7();
+        var planId = Guid.Parse(plan.Id.ToString());
+        var environment = Guid.Parse(prepared.Environment.ToString());
+        var application = Guid.Parse(revision.ApplicationRecordId.ToString());
+        var configuration = ConfigurationPlanningSnapshotCodec.Encode(plan.Inputs.Configuration!);
+        var providers = ExactProviderResolutionSetCodec.Encode(plan.Inputs.Providers);
+        var graph = DurableOperationGraphCodec.Encode(plan.Graph);
+        var acceptedAt = plan.CreatedAt;
+        var completedAt = acceptedAt.AddSeconds(1);
+        await using (var historical = await contexts.CreateDbContextAsync())
+        {
+            await historical.GetService<IMigrator>().MigrateAsync("20261116130234_InitialRetirementCompletion");
+            await using var transaction = await historical.Database.BeginTransactionAsync();
+            await historical.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO deployment_change_sets (id, environment_record_id, application_record_id, revision_number, expected_absence, created_at, actor_id)
+                VALUES ({change}, {environment}, {application}, {revision.RevisionNumber.Value}, true, {acceptedAt}, 'tester');
+                INSERT INTO deployment_plans (id, change_set_id, environment_record_id, environment_key, application_record_id, revision_number,
+                    snapshot_format_version, provider_inputs_json, configuration_json, graph_json, fingerprint, created_at, expires_at, actor_id, internal_effects)
+                VALUES ({planId}, {change}, {environment}, 'pilot', {application}, {revision.RevisionNumber.Value}, {DurableInputStorage.Version},
+                    {providers}, {configuration}, {graph}, {plan.Fingerprint}, {acceptedAt}, {plan.ExpiresAt}, 'tester', false);
+                INSERT INTO application_deployments (id, environment_record_id, application_record_id, desired_generation, applied_generation, concurrency_token)
+                VALUES ({deployment}, {environment}, {application}, 1, 1, 1);
+                INSERT INTO application_deployment_generations (deployment_id, generation, environment_record_id, environment_key, application_record_id,
+                    revision_number, change_set_id, plan_id, snapshot_format_version, provider_inputs_json, configuration_json, graph_json,
+                    fingerprint, accepted_at, actor_id, presence, internal_effects)
+                VALUES ({deployment}, 1, {environment}, 'pilot', {application}, {revision.RevisionNumber.Value}, {change}, {planId},
+                    {DurableInputStorage.Version}, {providers}, {configuration}, {graph}, {plan.Fingerprint}, {acceptedAt}, 'tester', 'Present', false);
+                INSERT INTO change_set_commits (change_set_id, plan_id, deployment_id, generation, committed_at, actor_id)
+                VALUES ({change}, {planId}, {deployment}, 1, {acceptedAt}, 'tester');
+                INSERT INTO durable_create_operations (deployment_id, generation, operation_id, state, attempt_number, current_attempt_id,
+                    created_at, updated_at, dispatched_at, finalized_at)
+                VALUES ({deployment}, 1, {node.Id.Value}, 'Succeeded', 1, {attempt}, {acceptedAt}, {completedAt}, {acceptedAt}, {completedAt});
+                INSERT INTO durable_create_operation_attempts (attempt_id, deployment_id, generation, operation_id, attempt_number,
+                    started_at, dispatched_at, finished_at, outcome)
+                VALUES ({attempt}, {deployment}, 1, {node.Id.Value}, 1, {acceptedAt}, {acceptedAt}, {completedAt}, 'Succeeded');
+                INSERT INTO operation_outputs (deployment_id, generation, operation_id, output_contract, output_key, payload)
+                VALUES ({deployment}, 1, {node.Id.Value}, {output.Contract}, {output.Key}, {output.Payload});
+                """);
+            await transaction.CommitAsync();
+        }
         var before = await ReadMigrationHistory(contexts);
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
         Assert.Equal("Superseded Resource provenance requires an explicitly initialized fresh catalog; external resources remain unchanged.", refusal.Message);
         await using var verify = await contexts.CreateDbContextAsync();
         Assert.Equal(before, (await verify.Database.GetAppliedMigrationsAsync()).ToArray());
         Assert.Equal(1, await verify.ApplicationDeployments.AsNoTracking().Select(x => x.AppliedGeneration).SingleAsync());
-        Assert.Equal(originalFingerprint, await verify.DeploymentGenerations.AsNoTracking().Select(x => x.Fingerprint).SingleAsync());
-        Assert.Equal(1, await verify.OperationOutputs.CountAsync());
-        Assert.Equal(originalAttempts, await verify.DurableOperationAttempts.AsNoTracking().OrderBy(x => x.AttemptId)
-            .Select(x => new { x.AttemptId, x.OperationId, x.Outcome })
-            .Select(x => new ValueTuple<Guid, string, string?>(x.AttemptId, x.OperationId, x.Outcome)).ToArrayAsync());
-        Assert.Equal(originalStates, await verify.DurableOperations.AsNoTracking().OrderBy(x => x.OperationId)
-            .Select(x => new { x.OperationId, x.State, x.CurrentAttemptId })
-            .Select(x => new ValueTuple<string, string, Guid?>(x.OperationId, x.State, x.CurrentAttemptId)).ToArrayAsync());
+        Assert.Equal(plan.Fingerprint, await verify.DeploymentGenerations.AsNoTracking().Select(x => x.Fingerprint).SingleAsync());
+        var savedOutput = await verify.OperationOutputs.AsNoTracking().SingleAsync();
+        Assert.Equal((node.Id.Value, output.Contract, output.Key, output.Payload),
+            (savedOutput.OperationId, savedOutput.Contract, savedOutput.Key, savedOutput.Payload));
+        var savedAttempt = await verify.DurableOperationAttempts.AsNoTracking().SingleAsync();
+        Assert.Equal((attempt, node.Id.Value, "Succeeded"), (savedAttempt.AttemptId, savedAttempt.OperationId, savedAttempt.Outcome));
+        var savedOperation = await verify.DurableOperations.AsNoTracking().SingleAsync();
+        Assert.Equal((node.Id.Value, "Succeeded", (Guid?)attempt), (savedOperation.OperationId, savedOperation.State, savedOperation.CurrentAttemptId));
+        Assert.Equal(originalIdentity, await ReadIdentity());
     }
     [Fact]
     public async Task Concurrent_equivalent_preparation_keeps_one_identity_account_and_binding()

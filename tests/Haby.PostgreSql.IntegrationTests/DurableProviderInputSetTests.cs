@@ -19,11 +19,9 @@ public sealed partial class DurableDeploymentPlanningTests
     public async Task Singleton_catalog_refuses_startup_and_direct_migration_without_reinterpreting_or_resetting_history()
     {
         var setup = await PrepareCommitAsync();
-        DeploymentChangeSetId change;
+        var historicalChange = Guid.CreateVersion7();
         await using (var arrange = Services(setup.Connection, setup.Time))
         {
-            change = (await arrange.GetRequiredService<IDurableDeploymentPlanner>().CreateChangeSetAsync(setup.Environment,
-                setup.Revision.ApplicationRecordId, setup.Revision, new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!.Id;
             await using var db = await arrange.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
             // Only empty durable history crosses Down. Populate the actual previous schema
             // afterward to prove both startup and direct migration guard the format boundary.
@@ -33,6 +31,9 @@ public sealed partial class DurableDeploymentPlanningTests
         {
             await arrange.OpenAsync();
             await using var insert = new NpgsqlCommand("""
+                INSERT INTO deployment_change_sets (id, environment_record_id, application_record_id, revision_number,
+                    expected_absence, created_at, actor_id)
+                VALUES (@change, @environment, @application, @revision, true, now(), 'old-format-fixture');
                 INSERT INTO deployment_plans (id, change_set_id, environment_record_id, environment_key, application_record_id,
                     revision_number, provider_alias, provider_instance_id, configuration_revision_number, implementation_id,
                     snapshot_format_version, fingerprint, graph_json, configuration_json, naming_json, created_at, expires_at, actor_id)
@@ -40,7 +41,7 @@ public sealed partial class DurableDeploymentPlanningTests
                     3, @fingerprint, '{}', '{}', '{}', now(), now() + interval '1 hour', 'old-format-fixture')
                 """, arrange);
             insert.Parameters.AddWithValue("id", Guid.Parse(DeploymentPlanId.New().ToString()));
-            insert.Parameters.AddWithValue("change", Guid.Parse(change.ToString()));
+            insert.Parameters.AddWithValue("change", historicalChange);
             insert.Parameters.AddWithValue("environment", Guid.Parse(setup.Environment.ToString()));
             insert.Parameters.AddWithValue("application", Guid.Parse(setup.Revision.ApplicationRecordId.ToString()));
             insert.Parameters.AddWithValue("revision", setup.Revision.RevisionNumber.Value);
@@ -73,15 +74,15 @@ public sealed partial class DurableDeploymentPlanningTests
     public async Task Corrupt_committed_provider_inputs_refuse_before_dispatch_or_attempt_creation(string fault)
     {
         var setup = await PrepareCommitAsync();
-        DurableChangeSetCommit receipt;
+        DurablePlanCommit receipt;
         await using (var arrange = Services(setup.Connection, setup.Time))
         {
-            var planner = arrange.GetRequiredService<IDurableDeploymentPlanner>();
-            var change = (await planner.CreateChangeSetAsync(setup.Environment, setup.Revision.ApplicationRecordId, setup.Revision,
-                new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-            var plan = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
-            receipt = Assert.IsType<DurableCommitResult.Committed>(await arrange.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+            var planner = arrange.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var planned = await planner.CreateDirectPlanAsync(setup.Environment, setup.Revision,
+                new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly);
+            var plan = Assert.IsType<DurablePlan>(planned.Plan);
+            receipt = Assert.IsType<DurableCommitResult.Committed>(await Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(arrange.GetRequiredService<IDurableDesiredStateCommitter>())
+                .CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
         }
         await using (var arrange = new NpgsqlConnection(setup.Connection))
         {
@@ -134,10 +135,10 @@ public sealed partial class DurableDeploymentPlanningTests
         DurablePlan original;
         await using (var arrange = Services(setup.Connection, setup.Time))
         {
-            var planner = arrange.GetRequiredService<IDurableDeploymentPlanner>();
-            var change = (await planner.CreateChangeSetAsync(setup.Environment, setup.Revision.ApplicationRecordId, setup.Revision,
-                new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-            original = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
+            var planner = arrange.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var planned = await planner.CreateDirectPlanAsync(setup.Environment, setup.Revision,
+                new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly);
+            original = Assert.IsType<DurablePlan>(planned.Plan);
         }
         var document = JsonNode.Parse(ExactProviderResolutionSetCodec.Encode(original.Inputs.Providers))!;
         var entries = document["Entries"]!.AsArray();
@@ -175,7 +176,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var planner = act.GetRequiredService<IDurableDeploymentPlanner>();
             await Assert.ThrowsAsync<InvalidDataException>(async () => await planner.FindPlanAsync(original.Id, default));
             Assert.Equal(DurablePlanCurrentStatus.PlanInputUnavailable, await planner.CheckPlanAsync(original.Id, default));
-            Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await act.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(original.ChangeSetId, original.Id, "tester", default));
+            Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(act.GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(original.Id, "tester", default));
         }
         await using var verifyServices = Services(setup.Connection, setup.Time);
         await using var verify = await verifyServices.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
@@ -210,9 +211,9 @@ public sealed partial class DurableDeploymentPlanningTests
             var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
                 arrange.GetRequiredService<IManifestImportStore>(), Catalog, setup.Time).ExecuteAsync(Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester"));
             var revision = (await arrange.GetRequiredService<IManifestRevisionQuery>().FindAsync(imported.ManifestRevisionRef))!;
-            var change = (await arrange.GetRequiredService<IDurableDeploymentPlanner>().CreateChangeSetAsync(setup.Environment,
-                revision.Reference.ApplicationRecordId, revision.Reference, new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-            Assert.Equal(DurablePlanStatus.UnsupportedShape, (await arrange.GetRequiredService<IDurableDeploymentPlanner>().CreatePlanAsync(change.Id, "tester", default)).Status);
+            var planner = arrange.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            Assert.Equal(DurablePlanStatus.UnsupportedShape, (await planner.CreateDirectPlanAsync(setup.Environment, revision.Reference,
+                new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Status);
             var entries = revision.Declaration.Spec.Resources.Select(r =>
             {
                 var binding = r.Key.Value == "db" ? setup.First : secondary;
@@ -228,16 +229,16 @@ public sealed partial class DurableDeploymentPlanningTests
                 ((ProviderInput.Resource)x.Input).Id, Haby.PostgreSql.PostgreSqlDatabaseCreateAction.RegistrationKey,
                 new(x.Environment, x.Instance, x.Configuration, x.Implementation.Value), new("storage-only/v1", "{}"), [])).ToArray();
             var graph = new DurableOperationGraph(nodes);
-            saved = new(DeploymentPlanId.New(), change.Id, inputs, DurableOperationGraphCodec.Fingerprint(inputs, graph),
-                setup.Time.GetUtcNow(), setup.Time.GetUtcNow().AddHours(24), "storage-test", null, null)
-            { Graph = graph };
+            saved = new(DeploymentPlanId.New(), inputs, DurableOperationGraphCodec.Fingerprint(inputs, graph),
+                setup.Time.GetUtcNow(), setup.Time.GetUtcNow().AddHours(24), "storage-test")
+            { Graph = graph, Precondition = new DeploymentPrecondition.ExpectedAbsence() };
             // Narrow storage seam: insert a Plan only. No alternate admission, executor,
             // generation, operation, external Provider effect or fake Kubernetes Provider.
             await using var db = await arrange.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
             db.DurablePlans.Add(new DurablePlanRow
             {
                 Id = Guid.Parse(saved.Id.ToString()),
-                ChangeSetId = Guid.Parse(change.Id.ToString()),
+                DirectExpectedGeneration = 0,
                 EnvironmentRecordId = Guid.Parse(setup.Environment.ToString()),
                 EnvironmentKey = "pilot",
                 ApplicationRecordId = Guid.Parse(revision.Reference.ApplicationRecordId.ToString()),
@@ -267,7 +268,7 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(PlanDescriptionStatus.OperationGraph, (await description.ExecuteAsync(read, default)).Status);
             Assert.Equal(2, read.Graph.Nodes.Count);
             Assert.Equal(DurablePlanCurrentStatus.PlanInputUnavailable, await planner.CheckPlanAsync(saved.Id, default));
-            Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await act.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(saved.ChangeSetId, saved.Id, "tester", default));
+            Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(act.GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(saved.Id, "tester", default));
         }
         await using var verifyServices = Services(setup.Connection, setup.Time);
         await using var verify = await verifyServices.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();

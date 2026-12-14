@@ -120,17 +120,17 @@ internal static class ConfiguredDeploymentCases
                     await OperatorTestCredentials.StartWithIssuedOperatorAsync(admission);
                     using var channel = GrpcChannel.ForAddress(admission.Urls.Single());
                     var client = OperatorTestCredentials.Client(channel);
-                    var change = (await client.CreateChangeSetAsync(new CreateChangeSetRequest
+                    var plan = await client.CreatePlanAsync(new CreatePlanRequest
                     {
                         EnvironmentId = key,
                         Reference = new() { ApplicationRecordId = reference.ApplicationRecordId.ToString(), RevisionNumber = reference.RevisionNumber.Value },
                         Precondition = PlanningPrecondition.ExpectedAbsence
-                    }, cancellationToken: token)).ChangeSet;
-                    var plan = await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = change.ChangeSetId }, cancellationToken: token);
-                    var committed = await client.CommitDesiredStateAsync(new CommitDesiredStateRequest { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId }, cancellationToken: token);
+                    }, cancellationToken: token);
+                    if (plan.Status != PlanningStatus.Planned) throw new InvalidOperationException("Operator qualification plan refused.");
+                    var committed = await client.CommitPlanAsync(new PlanRequest { PlanId = plan.Plan.PlanId }, cancellationToken: token);
                     if (committed.Status != CommitStatus.Committed) throw new InvalidOperationException("Operator qualification acceptance refused.");
                     await admission.StopAsync(token);
-                    return new DurableChangeSetCommit(DeploymentChangeSetId.Parse(committed.Commit.ChangeSetId), DeploymentPlanId.Parse(committed.Commit.PlanId),
+                    return new DurablePlanCommit(null, DeploymentPlanId.Parse(committed.Commit.PlanId),
                         ApplicationDeploymentId.Parse(committed.Commit.DeploymentId), DeploymentGeneration.Create(committed.Commit.Generation),
                         DateTimeOffset.Parse(committed.Commit.CommittedAtUtc), committed.Commit.TechnicalActorId);
                 });
@@ -206,7 +206,7 @@ internal static class ConfiguredDeploymentCases
             }
             V1Pod? currentPod = null;
             ConfiguredWaitProof? nativeReady = null;
-            DurableChangeSetCommit updateBaseline = null!;
+            DurablePlanCommit updateBaseline = null!;
             System.Text.Json.Nodes.JsonNode updateEnvelope = null!;
             async Task<V1Pod> Startup(string marker, string? excludedUid = null)
             {

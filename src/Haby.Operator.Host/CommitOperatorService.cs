@@ -7,59 +7,43 @@ namespace Haby.Operator.Host;
 
 public sealed partial class ManifestOperatorService
 {
-    public override async Task<CommitReply> CommitDesiredState(CommitDesiredStateRequest request, ServerCallContext context)
+    public override async Task<CommitReply> CommitPlan(PlanRequest request, ServerCallContext context)
     {
-        context.CancellationToken.ThrowIfCancellationRequested();
-        DeploymentChangeSetId change;
+        var token = context.CancellationToken;
+        token.ThrowIfCancellationRequested();
         DeploymentPlanId plan;
-        try
-        {
-            change = DeploymentChangeSetId.Parse(request.ChangeSetId);
-            plan = DeploymentPlanId.Parse(request.PlanId);
-        }
+        try { plan = DeploymentPlanId.Parse(request.PlanId); }
         catch (ArgumentException) { return CommitResult(CommitStatus.InvalidRequest); }
-        // The committer alone owns retry ordering, pinned inputs, locks and the transaction.
-        var result = await deploymentAdmission.CommitAsync(change, plan, Actor,
-            context.CancellationToken);
-        if (result is DurableCommitResult.Committed)
-        {
-            // Reread PostgreSQL timestamp precision so first response and retry are identical.
-            var saved = await committer.FindCommitAsync(change, context.CancellationToken)
-                ?? throw new InvalidOperationException("Committed desired state was not found.");
-            return await CommitSnapshotAsync(saved, CommitStatus.Committed, context.CancellationToken);
-        }
-        var reply = CommitResult(result switch
-        {
-            DurableCommitResult.ChangeSetNotFound => CommitStatus.ChangeSetNotFound,
-            DurableCommitResult.PlanNotFound => CommitStatus.PlanNotFound,
-            DurableCommitResult.PlanDoesNotBelongToChangeSet => CommitStatus.PlanDoesNotBelongToChangeSet,
-            DurableCommitResult.Closed => CommitStatus.Closed,
-            DurableCommitResult.Expired => CommitStatus.Expired,
-            DurableCommitResult.ChangeSetStale => CommitStatus.ChangeSetStale,
-            DurableCommitResult.PlanStale => CommitStatus.PlanStale,
-            DurableCommitResult.ExecutionInProgress => CommitStatus.ExecutionInProgress,
-            DurableCommitResult.PlanInputUnavailable => CommitStatus.PlanInputUnavailable,
-            DurableCommitResult.UnsupportedPrecondition => CommitStatus.UnsupportedPrecondition,
-            DurableCommitResult.UnsupportedShape => CommitStatus.UnsupportedShape,
-            _ => throw new InvalidOperationException("Unknown commit outcome.")
-        });
-        if (result is DurableCommitResult.ChangeSetStale { ActualGeneration: { } actual })
-            reply.ActualGeneration = actual.Value;
-        return reply;
+        var result = await deploymentAdmission.CommitPlanAsync(plan, Actor, token);
+        return result is DurableCommitResult.Committed committed
+            ? await CommitSnapshotAsync(committed.Commit, CommitStatus.Committed, token)
+            : result is DurableCommitResult.PlanStale stale
+                ? new()
+                {
+                    Status = CommitStatus.PlanStale,
+                    StaleReason = stale.Reason switch
+                    {
+                        PlanCommitStaleReason.DeploymentPreconditionChanged => CommitPlanStaleReason.DeploymentPreconditionChanged,
+                        PlanCommitStaleReason.FrozenInputsChanged => CommitPlanStaleReason.FrozenInputsChanged,
+                        _ => throw new InvalidOperationException("Unknown stale Plan reason.")
+                    }
+                }
+                : CommitResult(CommitFailureStatus(result));
     }
 
-    public override async Task<CommitReply> GetCommit(ChangeSetRequest request, ServerCallContext context)
+    private static CommitStatus CommitFailureStatus(DurableCommitResult result) => result switch
     {
-        context.CancellationToken.ThrowIfCancellationRequested();
-        DeploymentChangeSetId id;
-        try { id = DeploymentChangeSetId.Parse(request.ChangeSetId); }
-        catch (ArgumentException) { return CommitResult(CommitStatus.InvalidRequest); }
-        var saved = await committer.FindCommitAsync(id, context.CancellationToken);
-        return saved is null ? CommitResult(CommitStatus.CommitNotFound)
-            : await CommitSnapshotAsync(saved, CommitStatus.Found, context.CancellationToken);
-    }
+        DurableCommitResult.PlanNotFound => CommitStatus.PlanNotFound,
+        DurableCommitResult.Expired => CommitStatus.Expired,
+        DurableCommitResult.PlanStale => CommitStatus.PlanStale,
+        DurableCommitResult.ExecutionInProgress => CommitStatus.ExecutionInProgress,
+        DurableCommitResult.PlanInputUnavailable => CommitStatus.PlanInputUnavailable,
+        DurableCommitResult.UnsupportedPrecondition => CommitStatus.UnsupportedPrecondition,
+        DurableCommitResult.UnsupportedShape => CommitStatus.UnsupportedShape,
+        _ => throw new InvalidOperationException("Unknown commit outcome.")
+    };
 
-    private async Task<CommitReply> CommitSnapshotAsync(DurableChangeSetCommit saved, CommitStatus status,
+    private async Task<CommitReply> CommitSnapshotAsync(DurablePlanCommit saved, CommitStatus status,
         CancellationToken cancellationToken)
     {
         // Project the exact accepted graph, never current aliases or a newly calculated Plan.
@@ -100,9 +84,8 @@ public sealed partial class ManifestOperatorService
 
     private static CommitReply CommitResult(CommitStatus status) => new() { Status = status };
 
-    private static DurableCommitSummary Summary(DurableChangeSetCommit value) => new()
+    private static DurableCommitSummary Summary(DurablePlanCommit value) => new()
     {
-        ChangeSetId = value.ChangeSetId.ToString(),
         PlanId = value.PlanId.ToString(),
         DeploymentId = value.DeploymentId.ToString(),
         Generation = value.Generation.Value,
@@ -138,7 +121,6 @@ public sealed partial class ManifestOperatorService
             DeploymentId = value.DeploymentId.ToString(),
             Generation = value.Generation.Value,
             DesiredPresence = value.Presence.ToString(),
-            ChangeSetId = value.ChangeSetId.ToString(),
             PlanId = value.PlanId.ToString(),
             AcceptedAtUtc = Utc(value.AcceptedAt),
             TechnicalActorId = value.ActorId,

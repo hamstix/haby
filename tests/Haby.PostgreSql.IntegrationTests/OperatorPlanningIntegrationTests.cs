@@ -87,7 +87,7 @@ public sealed partial class OperatorHostIntegrationTests
         using var certificate = Certificate();
         var certificatePath = Path.Combine(Path.GetTempPath(), "haby-planning-" + Guid.NewGuid().ToString("N") + ".pfx");
         await File.WriteAllBytesAsync(certificatePath, certificate.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pfx, "test-only"));
-        DurableChangeSetSummary change;
+        RevisionReference reference;
         DurablePlanSummary original;
         DurablePlanSummary replacement;
         try
@@ -100,36 +100,32 @@ public sealed partial class OperatorHostIntegrationTests
                 using var channel = Channel(host, certificate);
                 var client = OperatorTestCredentials.Client(channel);
                 var imported = await client.ImportAsync(new EnvelopeRequest { OriginalEnvelope = ByteString.CopyFromUtf8(Encoding.UTF8.GetString(Envelope("durable-operator")).Replace("\"id\":\"durable-operator\"", "\"id\":\"durable-operator\",\"displayName\":\"unrelated-secret-sentinel\"", StringComparison.Ordinal)) });
-                var reference = imported.Created.Revision.Reference;
-                var create = new CreateChangeSetRequest
+                reference = imported.Created.Revision.Reference;
+                var create = new CreatePlanRequest
                 {
                     EnvironmentId = "pilot",
                     Reference = reference,
                     Precondition = PlanningPrecondition.ExpectedAbsence
                 };
                 foreach (var precondition in new[] { PlanningPrecondition.Unspecified, PlanningPrecondition.ExpectedGeneration, (PlanningPrecondition)999 })
-                    Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreateChangeSetAsync(WithPrecondition(create, precondition))).Status);
+                    Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(WithPrecondition(create, precondition))).Status);
                 var missingEnvironment = create.Clone(); missingEnvironment.EnvironmentId = "missing";
-                Assert.Equal(PlanningStatus.EnvironmentNotFound, (await client.CreateChangeSetAsync(missingEnvironment)).Status);
+                Assert.Equal(PlanningStatus.EnvironmentNotFound, (await client.CreatePlanAsync(missingEnvironment)).Status);
                 var invalidEnvironment = create.Clone(); invalidEnvironment.EnvironmentId = environment.ToString();
-                Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreateChangeSetAsync(invalidEnvironment)).Status);
+                Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(invalidEnvironment)).Status);
                 var missingRevision = create.Clone(); missingRevision.Reference.RevisionNumber = 999;
-                Assert.Equal(PlanningStatus.RevisionNotFound, (await client.CreateChangeSetAsync(missingRevision)).Status);
+                Assert.Equal(PlanningStatus.RevisionNotFound, (await client.CreatePlanAsync(missingRevision)).Status);
                 var invalidRevision = create.Clone(); invalidRevision.Reference.ApplicationRecordId = "bad";
-                Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreateChangeSetAsync(invalidRevision)).Status);
-                change = (await client.CreateChangeSetAsync(create)).ChangeSet;
-                Assert.NotNull(change);
-                Assert.StartsWith("operator-grant:", change.TechnicalActorId);
-                var changeRequest = new ChangeSetRequest { ChangeSetId = change.ChangeSetId };
-                Assert.Equal(change, (await client.GetChangeSetAsync(changeRequest)).ChangeSet);
-                Assert.Equal(PlanningStatus.AliasNotResolved, (await client.CreatePlanAsync(changeRequest)).Status);
+                Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(invalidRevision)).Status);
+                Assert.Equal(PlanningStatus.AliasNotResolved, (await client.CreatePlanAsync(create)).Status);
                 Assert.Equal(ProviderAliasChangeOutcome.Changed,
                     (await aliasStore.ChangeAsync(environment, alias, null, firstBinding, "fixture", default)).Outcome);
-                var planned = await client.CreatePlanAsync(changeRequest);
+                var planned = await client.CreatePlanAsync(create);
                 Assert.Equal(PlanningStatus.Planned, planned.Status);
                 Assert.DoesNotContain(material, planned.ToString());
                 Assert.DoesNotContain("unrelated-secret-sentinel", planned.ToString());
                 original = planned.Plan;
+                Assert.StartsWith("operator-grant:", original.TechnicalActorId);
                 AssertIntendedDatabase(original);
                 Assert.Equal("pilot", original.EnvironmentId);
                 Assert.Equal(environment.ToString(), original.EnvironmentRecordId);
@@ -145,42 +141,32 @@ public sealed partial class OperatorHostIntegrationTests
                     (await aliasStore.ChangeAsync(environment, alias, firstBinding, nextBinding, "fixture", default)).Outcome);
                 Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(planRequest)).Status);
                 Assert.Equal(original, (await client.GetPlanAsync(planRequest)).Plan);
-                replacement = (await client.CreatePlanAsync(changeRequest)).Plan;
+                replacement = (await client.CreatePlanAsync(create)).Plan;
                 AssertIntendedDatabase(replacement);
                 Assert.Equal(nextInstance.ToString(), replacement.ProviderInputs.Single().ProviderInstanceId);
                 Assert.Equal(2, replacement.ProviderInputs.Single().ConfigurationRevision);
                 Assert.NotEqual(original.PlanId, replacement.PlanId);
-                Assert.Equal(PlanningStatus.Closed, (await client.ClosePlanAsync(planRequest)).Status);
-                Assert.Equal(PlanningStatus.AlreadyClosed, (await client.ClosePlanAsync(planRequest)).Status);
-                Assert.Equal(PlanningStatus.Closed, (await client.CheckPlanAsync(planRequest)).Status);
                 foreach (var malformed in new[] { "", "bad", Guid.NewGuid().ToString(), Guid.CreateVersion7().ToString().ToUpperInvariant() })
                 {
-                    Assert.Equal(PlanningStatus.InvalidRequest, (await client.GetChangeSetAsync(new ChangeSetRequest { ChangeSetId = malformed })).Status);
-                    Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = malformed })).Status);
                     Assert.Equal(PlanningStatus.InvalidRequest, (await client.GetPlanAsync(new PlanRequest { PlanId = malformed })).Status);
                     Assert.Equal(PlanningStatus.InvalidRequest, (await client.CheckPlanAsync(new PlanRequest { PlanId = malformed })).Status);
-                    Assert.Equal(PlanningStatus.InvalidRequest, (await client.ClosePlanAsync(new PlanRequest { PlanId = malformed })).Status);
                 }
-                var unknownChange = new ChangeSetRequest { ChangeSetId = Guid.CreateVersion7().ToString() };
-                Assert.Equal(PlanningStatus.ChangeSetNotFound, (await client.GetChangeSetAsync(unknownChange)).Status);
-                Assert.Equal(PlanningStatus.ChangeSetNotFound, (await client.CreatePlanAsync(unknownChange)).Status);
                 var unknownPlan = new PlanRequest { PlanId = Guid.CreateVersion7().ToString() };
                 Assert.Equal(PlanningStatus.PlanNotFound, (await client.GetPlanAsync(unknownPlan)).Status);
                 Assert.Equal(PlanningStatus.PlanNotFound, (await client.CheckPlanAsync(unknownPlan)).Status);
-                Assert.Equal(PlanningStatus.PlanNotFound, (await client.ClosePlanAsync(unknownPlan)).Status);
                 var unsupported = await client.ImportAsync(new EnvelopeRequest
                 {
                     OriginalEnvelope = ByteString.CopyFromUtf8(
                     """{"applicationVersion":"v1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"unsupported"},"spec":{}}}""")
                 });
                 Assert.NotNull(unsupported.Created);
-                var unsupportedChange = await client.CreateChangeSetAsync(new CreateChangeSetRequest
+                var unsupportedPlan = await client.CreatePlanAsync(new CreatePlanRequest
                 {
                     EnvironmentId = "pilot",
                     Reference = unsupported.Created.Revision.Reference,
                     Precondition = PlanningPrecondition.ExpectedAbsence
                 });
-                Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = unsupportedChange.ChangeSet.ChangeSetId })).Status);
+                Assert.Equal(PlanningStatus.UnsupportedShape, unsupportedPlan.Status);
             }
             // A separate provider with an old clock creates an already expired immutable Plan.
             await using var past = new ServiceCollection().AddPostgreSqlManifestCatalog(connection)
@@ -190,37 +176,35 @@ public sealed partial class OperatorHostIntegrationTests
                 .AddPostgreSqlPlaintextSecretStore().AddPostgreSqlProviderConfigurationStore()
                 .AddPostgreSqlDurableOperationJournal().AddPostgreSqlDurableOperationExecution()
                 .AddPostgreSqlDurableDeploymentPlanner().BuildServiceProvider();
-            var expired = (await past.GetRequiredService<IDurableDeploymentPlanner>().CreatePlanAsync(
-                DeploymentChangeSetId.Parse(change.ChangeSetId), "fixture", default)).Plan!;
             await using (var restarted = await StartExecutionLoggedHost(restricted, certificatePath, logs))
             {
                 using var channel = Channel(restarted, certificate);
                 var client = OperatorTestCredentials.Client(channel);
-                Assert.Equal(change, (await client.GetChangeSetAsync(new ChangeSetRequest { ChangeSetId = change.ChangeSetId })).ChangeSet);
-                var closed = await client.GetPlanAsync(new PlanRequest { PlanId = original.PlanId });
-                Assert.Equal(PlanningStatus.Closed, closed.Status);
-                Assert.True(closed.Plan.HasClosedAtUtc);
-                Assert.Equal(original, WithoutClosure(closed.Plan));
-                Assert.StartsWith("operator-grant:", closed.Plan.ClosedByTechnicalActorId);
+                var historical = await client.GetPlanAsync(new PlanRequest { PlanId = original.PlanId });
+                Assert.Equal(PlanningStatus.PlanStale, historical.Status);
+                Assert.Equal(original, historical.Plan);
                 Assert.Equal(replacement, (await client.GetPlanAsync(new PlanRequest { PlanId = replacement.PlanId })).Plan);
+                await NativePlanningSmoke(restarted.Urls.Single(), reference, material, nextInstance.ToString(), original);
+                var expired = (await past.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateDirectPlanAsync(environment,
+                    ManifestRevisionRef.Create(ApplicationRecordId.Parse(reference.ApplicationRecordId), ManifestRevisionNumber.Create(reference.RevisionNumber)),
+                    new DeploymentPrecondition.ExpectedAbsence(), "fixture", [], default)).Plan!;
                 var expiredRequest = new PlanRequest { PlanId = expired.Id.ToString() };
                 var expiredRead = await client.GetPlanAsync(expiredRequest);
                 Assert.Equal(PlanningStatus.Expired, expiredRead.Status);
                 AssertIntendedDatabase(expiredRead.Plan);
                 Assert.Equal(PlanningStatus.Expired, (await client.CheckPlanAsync(expiredRequest)).Status);
-                await NativePlanningSmoke(restarted.Urls.Single(), change, material, nextInstance.ToString(), original, expired.Id.ToString());
                 // Reads run with catalog writes denied, in addition to secret-material reads denied.
                 await using var admin = new NpgsqlConnection(connection);
                 await admin.OpenAsync();
                 await new NpgsqlCommand($"REVOKE INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public FROM {role}", admin).ExecuteNonQueryAsync();
                 AssertIntendedDatabase((await client.GetPlanAsync(new PlanRequest { PlanId = replacement.PlanId })).Plan);
                 // Simulate unavailable historical inputs only in this disposable catalog. Keep Plan rows untouched.
-                var snapshot = (string)(await new NpgsqlCommand("SELECT snapshot FROM manifest_revisions WHERE application_record_id = '" + change.Reference.ApplicationRecordId + "'", admin).ExecuteScalarAsync())!;
+                var snapshot = (string)(await new NpgsqlCommand("SELECT snapshot FROM manifest_revisions WHERE application_record_id = '" + reference.ApplicationRecordId + "'", admin).ExecuteScalarAsync())!;
                 async Task SetSnapshot(string value)
                 {
                     await using var command = new NpgsqlCommand("UPDATE manifest_revisions SET snapshot = @snapshot WHERE application_record_id = @application", admin);
                     command.Parameters.AddWithValue("snapshot", value);
-                    command.Parameters.AddWithValue("application", Guid.Parse(change.Reference.ApplicationRecordId));
+                    command.Parameters.AddWithValue("application", Guid.Parse(reference.ApplicationRecordId));
                     await command.ExecuteNonQueryAsync();
                 }
                 foreach (var (value, outcome) in new[]
@@ -231,7 +215,7 @@ public sealed partial class OperatorHostIntegrationTests
                 {
                     await SetSnapshot(value);
                     var unavailable = await client.GetPlanAsync(new PlanRequest { PlanId = original.PlanId });
-                    Assert.Equal(PlanningStatus.Closed, unavailable.Status);
+                    Assert.Contains(unavailable.Status, new[] { PlanningStatus.PlanStale, PlanningStatus.PlanInputUnavailable });
                     Assert.Equal(original.PlanId, unavailable.Plan.PlanId);
                     Assert.Equal(original.Fingerprint, unavailable.Plan.Fingerprint);
                     Assert.Equal(outcome, unavailable.Plan.IntendedWork.Status);
@@ -248,19 +232,19 @@ public sealed partial class OperatorHostIntegrationTests
                 // refuses a changed declaration without describing replacement work.
                 await SetSnapshot(snapshot.Replace("sample_db", "other_db", StringComparison.Ordinal));
                 var trustedRead = await client.GetPlanAsync(new PlanRequest { PlanId = original.PlanId });
-                Assert.Equal(PlanningStatus.Closed, trustedRead.Status);
+                Assert.Contains(trustedRead.Status, new[] { PlanningStatus.PlanStale, PlanningStatus.PlanInputUnavailable });
                 Assert.Equal(original.Fingerprint, trustedRead.Plan.Fingerprint);
                 Assert.Equal(DescriptionStatus.PinnedInputMismatch, trustedRead.Plan.IntendedWork.Status);
                 Assert.Null(trustedRead.Plan.IntendedWork.Action);
                 Assert.DoesNotContain("other_db", trustedRead.ToString());
                 await SetSnapshot(snapshot);
-                Assert.Equal(original, WithoutClosure((await client.GetPlanAsync(new PlanRequest { PlanId = original.PlanId })).Plan));
+                Assert.Equal(original, (await client.GetPlanAsync(new PlanRequest { PlanId = original.PlanId })).Plan);
             }
             Assert.DoesNotContain("secret-sentinel", logs.Text);
             Assert.False(providerContact.IsCompleted, "Planning must not contact the Provider endpoint.");
             await using var check = new NpgsqlConnection(connection);
             await check.OpenAsync();
-            foreach (var table in new[] { "application_deployments", "application_deployment_generations", "change_set_commits",
+            foreach (var table in new[] { "application_deployments", "application_deployment_generations", "deployment_plan_commits",
                 "durable_create_operations", "durable_create_operation_attempts", "postgresql_database_recovery_decisions" })
                 Assert.Equal(0L, await new NpgsqlCommand("SELECT count(*) FROM " + table, check).ExecuteScalarAsync());
             Assert.Equal(0L, await new NpgsqlCommand("SELECT count(*) FROM pg_database WHERE datname = 'sample_db'", check).ExecuteScalarAsync());
@@ -268,14 +252,9 @@ public sealed partial class OperatorHostIntegrationTests
         finally { File.Delete(certificatePath); }
     }
 
-    private static CreateChangeSetRequest WithPrecondition(CreateChangeSetRequest request, PlanningPrecondition precondition)
+    private static CreatePlanRequest WithPrecondition(CreatePlanRequest request, PlanningPrecondition precondition)
     {
         var copy = request.Clone(); copy.Precondition = precondition; return copy;
-    }
-
-    private static DurablePlanSummary WithoutClosure(DurablePlanSummary plan)
-    {
-        var copy = plan.Clone(); copy.ClearClosedAtUtc(); copy.ClearClosedByTechnicalActorId(); return copy;
     }
 
     private static void AssertIntendedDatabase(DurablePlanSummary plan)
@@ -287,8 +266,8 @@ public sealed partial class OperatorHostIntegrationTests
         Assert.Equal("sample_db", plan.IntendedWork.Action.Target.Name);
     }
 
-    private static async Task NativePlanningSmoke(string endpoint, DurableChangeSetSummary change, string material, string providerInstance,
-        DurablePlanSummary original, string expiredId)
+    private static async Task NativePlanningSmoke(string endpoint, RevisionReference reference, string material, string providerInstance,
+        DurablePlanSummary original)
     {
         var binary = Environment.GetEnvironmentVariable("HABY_AOT_CLI_PATH");
         if (Environment.GetEnvironmentVariable("HABY_AOT_CLI_REQUIRED") == "1") Assert.False(string.IsNullOrEmpty(binary));
@@ -327,23 +306,16 @@ public sealed partial class OperatorHostIntegrationTests
                 Assert.DoesNotContain("unrelated-secret-sentinel", text);
                 return text;
             }
-            using var historical = JsonDocument.Parse(await Run(0, "plan", "get", original.PlanId, "-o", "json"));
-            Assert.Equal("closed", historical.RootElement.GetProperty("outcome"u8).GetString());
+            using var historical = JsonDocument.Parse(await Run(1, "plan", "get", original.PlanId, "-o", "json"));
+            Assert.Equal("planStale", historical.RootElement.GetProperty("outcome"u8).GetString());
             var historicalPlan = historical.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
             var historicalProvider = historicalPlan.GetProperty("providerInputs"u8).EnumerateArray().Single(x => x.GetProperty("resourceId"u8).GetString() == "db");
             Assert.Equal(original.ProviderInputs.Single().ProviderInstanceId, historicalProvider.GetProperty("providerInstanceId"u8).GetString());
             Assert.Equal(1, historicalProvider.GetProperty("configurationRevision"u8).GetInt64());
             Assert.Equal("sample_db", historicalPlan.GetProperty("intendedWork"u8).GetProperty("action"u8)
                 .GetProperty("target"u8).GetProperty("name"u8).GetString());
-            var expiredText = await Run(0, "plan", "get", expiredId);
-            Assert.Contains("expired", expiredText);
-            Assert.Contains("Intended action: Create; Resource: db", expiredText);
-            var created = await Run(0, "changeset", "create", change.Reference.ApplicationRecordId,
-                change.Reference.RevisionNumber.ToString(), "--expected-absence", "-o", "json");
-            using var changesetJson = JsonDocument.Parse(created);
-            var id = changesetJson.RootElement.GetProperty("data"u8).GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()!;
-            Assert.Contains(id, await Run(0, "changeset", "get", id));
-            var planned = await Run(0, "plan", "create", id, "-o", "json");
+            var planned = await Run(0, "plan", "create", reference.ApplicationRecordId,
+                reference.RevisionNumber.ToString(), "--expected-absence", "-o", "json");
             using var planJson = JsonDocument.Parse(planned);
             var plan = planJson.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
             var planId = plan.GetProperty("planId"u8).GetString()!;
@@ -366,9 +338,6 @@ public sealed partial class OperatorHostIntegrationTests
             using var readJson = JsonDocument.Parse(await Run(0, "plan", "get", planId, "-o", "json"));
             Assert.Equal(intended.GetRawText(), readJson.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("intendedWork"u8).GetRawText());
             Assert.Contains("current", await Run(0, "plan", "check", planId, "-o", "json"));
-            Assert.Contains("closed", await Run(0, "plan", "close", planId, "-o", "json"));
-            Assert.Contains("closed", await Run(1, "plan", "check", planId));
-            Assert.Contains("closedAtUtc", await Run(0, "plan", "get", planId, "-o", "json"));
             Assert.Contains("invalidRequest", await Run(1, "plan", "get", "bad", "-o", "json"));
         }
         finally { File.Delete(config); }

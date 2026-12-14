@@ -934,14 +934,11 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
                 services.GetRequiredService<IManifestImportStore>(), Catalog, time)
                 .ExecuteAsync(ManifestFor(database), "tester"));
-            var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-            var changeSet = (await planner.CreateChangeSetAsync(environment,
-                imported.ManifestRevisionRef.ApplicationRecordId, imported.ManifestRevisionRef,
-                new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-            var plan = (await planner.CreatePlanAsync(changeSet.Id, "tester", default)).Plan!;
-            var committed = Assert.IsType<DurableCommitResult.Committed>(await services
-                .GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(changeSet.Id, plan.Id, "tester", default));
+            var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, imported.ManifestRevisionRef,
+                new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
+            var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+            var committed = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default));
             return new Prepared(connection, time, environment,
                 new DurableOperationKey(committed.Commit.DeploymentId, committed.Commit.Generation,
                     OperationId.Create("db" + "-create")),

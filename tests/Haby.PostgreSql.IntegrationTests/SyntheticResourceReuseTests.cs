@@ -64,10 +64,10 @@ public sealed partial class ExactActionAdmissionTests
             var catalog = new ManifestContractCatalog([new ResourceTypeDefinition(QueueContract, "{\"type\":\"object\"}")], [], [], [new(QueueRenderer)]);
             var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
                 services.GetRequiredService<IManifestImportStore>(), catalog, TimeProvider.System).ExecuteAsync(payload, "tester"));
-            var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-            var change = (await planner.CreateChangeSetAsync(scenario.Plan.Inputs.Environment, imported.ManifestRevisionRef.ApplicationRecordId,
-                imported.ManifestRevisionRef, new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(version - 1)), "tester", default)).ChangeSet!;
-            var planned = await planner.CreatePlanAsync(change.Id, "tester", default);
+            var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var planned = await planner.CreateDirectPlanAsync(scenario.Plan.Inputs.Environment, imported.ManifestRevisionRef,
+                new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(version - 1)), "tester", [], default,
+                mode: DeploymentAdmissionMode.ResourceOnly);
             Assert.True(planned.Plan is not null, $"Generation {version}: {planned.Status}"); var plan = planned.Plan!;
             Assert.Equal(mixed && version == 2 ? dependent ? 2 : 1 : 0, plan.Graph.Nodes.Count);
             Assert.Equal(mixed && version >= 3 && !absent ? dependent ? 3 : 2 : 1, plan.Graph.ReusedResources.Count);
@@ -92,7 +92,8 @@ public sealed partial class ExactActionAdmissionTests
                     Assert.Equal(2, retainedResource.SourceGeneration);
                 });
             }
-            var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "tester", default));
+            var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+            var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default));
             Assert.Equal(version, commit.Commit.Generation.Value);
             Assert.Equal(component, Assert.Single(plan.Inputs.Configuration!.Layouts).Component.Value);
             Assert.Contains(Assert.Single(plan.Inputs.Configuration.Layouts).BindingRequests, r => r.BindingId.Value == (version == 2 ? "first" : "second"));

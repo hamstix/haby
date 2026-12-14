@@ -49,7 +49,7 @@ internal static class ConfiguredUpdateRetirement
         await admin.CoreV1.PatchNamespacedPodAsync(new(patch.ToJsonString(), V1Patch.PatchType.JsonPatch), held.Metadata.Name, ns, cancellationToken: token);
     }
     internal static async Task CompleteAsync(Kubernetes admin, IDbContextFactory<ManifestCatalogDbContext> contexts,
-        Func<InternalDurableActions> actions, DurableChangeSetCommit accepted, DeploymentReceipt prior, RuntimeBootstrap target, DeploymentIntent targetIntent,
+        Func<InternalDurableActions> actions, DurablePlanCommit accepted, DeploymentReceipt prior, RuntimeBootstrap target, DeploymentIntent targetIntent,
         V1Pod held, ConcurrentQueue<Guid> requests,
         Func<CancellationToken, Action<DeploymentRecipientDiagnostic>, Task<RecipientObservation>> recipients,
         Func<RecipientObservation, bool> validateRecipients, CancellationToken token, ConfiguredLifecycle lifetime,

@@ -28,6 +28,7 @@ internal static class ImportAdapter
         services.AddSingleton<Handler>();
         services.AddSingleton<IDurableActionAdmissionHandler>(p => p.GetRequiredService<Handler>());
         services.AddSingleton<IDurableActionHandler>(p => p.GetRequiredService<Handler>());
+        services.AddSingleton<IDurableResourceReuseVerifier, ReuseVerifier>();
         services.AddSingleton<IExternalOperationOutputContract, Evidence>();
         services.AddSingleton<ConfigurationRendererContract>(new RenderContract());
         services.AddSingleton<ConfigurationFormatterContract>(new FormatContract());
@@ -45,8 +46,8 @@ internal static class ImportAdapter
     }
     private static ProtectedCredentialReference? Credential(DurablePlanningInputs inputs, ManifestLocalId resource)
     {
-        var request = inputs.Acquisitions.Resource(resource).ImportRequestId;
-        return inputs.Acquisitions.Resources.SingleOrDefault(x => x.ImportRequestId == request && x.Credential is not null)?.Credential;
+        var request = inputs.Acquisitions.Resource(resource).ImportGroupId;
+        return inputs.Acquisitions.Resources.SingleOrDefault(x => x.ImportGroupId == request && x.Credential is not null)?.Credential;
     }
     private static Access AccessFor(AcceptedOperation own, SampleConfiguration config) => new(own.Inputs.Environment.ToString(),
         own.Inputs.Revision.ApplicationRecordId.ToString(), own.Node.ResourceId.Value, own.Provider.Instance.ToString(), own.Provider.Configuration.Value,
@@ -74,7 +75,7 @@ internal static class ImportAdapter
     {
         public string InputFormat => "sample.import-names/v1";
         public ImportCredentialSlot CredentialSlot => new("application-password", SecretPurpose.ApplicationLogin);
-        public bool MatchesPreparedRequest(ResourceImportPreparationRequest request, OperatorImportRequestBinding binding)
+        public bool MatchesPreparedRequest(ResourceImportPreparationRequest request, PreparedResourceImportGroup binding)
         {
             try
             {
@@ -128,6 +129,30 @@ internal static class ImportAdapter
 
     }
 
+    private sealed class ReuseVerifier(IProtectedApplicationCredentialIntake credentials) : IDurableResourceReuseVerifier
+    {
+        public DurableActionAdmissionKey Key => Action.Admission;
+
+        public async ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original,
+            ResourceObservationReceipt receipt, CancellationToken token)
+        {
+            if (original.Node.Action != Action || Read(original.Node.Input) is not { } input ||
+                Credential(original.Inputs, original.Node.ResourceId) is not { } staged || receipt.Evidence != Observation(original))
+                return ResourceReuseValidationStatus.InputUnavailable;
+            using var material = await credentials.ResolveStagedAsync(staged, new(original.Inputs.Environment,
+                original.Inputs.Revision.ApplicationRecordId, ManifestLocalId.Create(input.CredentialResource)), token);
+            return material is null ? ResourceReuseValidationStatus.InputUnavailable :
+                IsAcceptedMaterial(material) ? ResourceReuseValidationStatus.Confirmed : ResourceReuseValidationStatus.Conflict;
+        }
+    }
+
+    private static bool IsAcceptedMaterial(SecretMaterial material)
+    {
+        var bytes = material.CopyBytes();
+        try { return bytes.AsSpan().SequenceEqual("synthetic-import-material"u8); }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+    }
+
     private sealed class Handler(IDurableOperationJournal journal, IExternalOperationOutputs outputs, IResourceObservationAcceptance acceptance,
         IProviderConfigurationStore configurations, IProtectedApplicationCredentialIntake credentials) :
         IDurableActionAdmissionHandler, IDurableResourcePlanComposer, IReadOnlyResourceImportHandler, IDurableResourceReusePolicy, IDurableResourceAdditionPolicy
@@ -171,9 +196,23 @@ internal static class ImportAdapter
             var credentialResource = ManifestLocalId.Create(Read(own.Node.Input)!.CredentialResource);
             using var material = await credentials.ResolveStagedAsync(staged, new(own.Inputs.Environment, own.Inputs.Revision.ApplicationRecordId, credentialResource), token);
             if (material is null) return new(DurableExecutionOutcome.InputUnavailable, null);
-            var bytes = material.CopyBytes();
-            try { if (!bytes.AsSpan().SequenceEqual("synthetic-import-material"u8)) return new(DurableExecutionOutcome.Failed, null); }
-            finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+            if (!IsAcceptedMaterial(material))
+            {
+                Guid attempt;
+                if (operation.State == DurableOperationState.Dispatching && operation.AttemptId is { } current) attempt = current;
+                else
+                {
+                    if (await journal.TryBeginAttemptAsync(operation.Key, DateTimeOffset.UtcNow, token) is not DurableBeginAttemptResult.Started started)
+                        return new(DurableExecutionOutcome.InputUnavailable, null);
+                    attempt = started.AttemptId;
+                    if (await journal.TryCommitDispatchMarkerAsync(operation.Key, attempt, DateTimeOffset.UtcNow, token) is not DurableMarkerResult.Committed)
+                        return new(DurableExecutionOutcome.InputUnavailable, null);
+                }
+                // A definitive rejection from this synthetic read-only observer is terminal evidence.
+                var closed = await journal.TryFinalizeFailureAsync(operation.Key, attempt, DurableOperationState.Failed,
+                    DurableOperationReason.ServerRejected, DateTimeOffset.UtcNow, token);
+                return new(closed ? DurableExecutionOutcome.Failed : DurableExecutionOutcome.InputUnavailable, null);
+            }
             // Synthetic external verification is read-only; accepted material is confirmed atomically below.
             var confirmations = new List<ObservationOperationConfirmation>();
             var identities = new List<ProviderResourceReservation>();

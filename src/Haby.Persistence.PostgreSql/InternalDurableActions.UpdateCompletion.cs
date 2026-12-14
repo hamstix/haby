@@ -8,7 +8,7 @@ namespace Haby.Persistence.PostgreSql;
 internal sealed partial class InternalDurableActions
 {
     /// <summary>Trusted transition completion; public observation enters the same qualified path.</summary>
-    internal async ValueTask<RolloutResult> WaitUpdateAsync(DurableChangeSetCommit accepted, string request, string actor,
+    internal async ValueTask<RolloutResult> WaitUpdateAsync(DurablePlanCommit accepted, string request, string actor,
         RolloutOptions options, RecipientObservationOptions recipients, CancellationToken token)
     {
         options.Validate(); recipients.Validate(); PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);

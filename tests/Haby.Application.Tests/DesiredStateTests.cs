@@ -17,13 +17,11 @@ public class DesiredStateTests
     {
         var fixture = await Fixture.Create();
         Assert.Empty(fixture.Desired.Deployments);
-        var changeSet = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        Assert.Empty(fixture.Desired.Deployments);
-        var plan = fixture.Plan(changeSet);
+        var plan = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
         Assert.Empty(fixture.Desired.Deployments);
         Assert.Equal([fixture.First.ApplicationRecordId], plan.DependencyOrder);
         Assert.Equal("provider-1", Assert.Single(plan.Inputs.Providers).Resolution.ProviderInstanceId);
-        var commit = fixture.Commit(changeSet, plan);
+        var commit = fixture.Commit(plan);
         Assert.Equal(1, commit.Generation.Value);
         Assert.False(commit.NoOp);
         var deployment = Assert.Single(fixture.Desired.Deployments);
@@ -38,32 +36,30 @@ public class DesiredStateTests
     public async Task Stale_intent_wins_over_stale_plan_and_changes_nothing()
     {
         var fixture = await Fixture.Create();
-        var one = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        var two = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        var plan = fixture.Plan(two);
-        fixture.Commit(one, fixture.Plan(one));
+        var one = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
+        var two = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
+        fixture.Commit(one);
         fixture.Desired.SetProviderAlias(fixture.Environment.RecordId, ProviderAlias.Create("main"),
             new ProviderResolution("provider-2", 2, "fake-v2"));
-        var stale = Assert.IsType<CommitDesiredStateResult.ChangeSetStale>(fixture.Desired.Commit(two.Id, plan.Id, "actor"));
+        var stale = Assert.IsType<CommitDesiredStateResult.PreconditionChanged>(fixture.Desired.Commit(two.Id, "actor"));
         Assert.Equal(1, stale.ActualGeneration?.Value);
         Assert.Single(fixture.Desired.Generations);
-        Assert.IsType<PlanChangeSetResult.ChangeSetStale>(fixture.Desired.Plan(two.Id, "actor"));
+        Assert.IsType<CheckpointPlanResult.PreconditionChanged>(fixture.Propose(fixture.First, new DeploymentPrecondition.ExpectedAbsence()));
     }
 
     [Fact]
     public async Task Changed_alias_stales_plan_and_replan_pins_new_resolution()
     {
         var fixture = await Fixture.Create();
-        var changeSet = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        var original = fixture.Plan(changeSet);
+        var original = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
         fixture.Desired.SetProviderAlias(fixture.Environment.RecordId, ProviderAlias.Create("main"),
             new ProviderResolution("provider-2", 2, "fake-v2"));
-        Assert.IsType<CommitDesiredStateResult.PlanStale>(fixture.Desired.Commit(changeSet.Id, original.Id, "actor"));
+        Assert.IsType<CommitDesiredStateResult.PlanStale>(fixture.Desired.Commit(original.Id, "actor"));
         Assert.Empty(fixture.Desired.Deployments);
-        var replacement = fixture.Plan(changeSet);
+        var replacement = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
         Assert.Equal("provider-1", Assert.Single(original.Inputs.Providers).Resolution.ProviderInstanceId);
         Assert.Equal("provider-2", Assert.Single(replacement.Inputs.Providers).Resolution.ProviderInstanceId);
-        fixture.Commit(changeSet, replacement);
+        fixture.Commit(replacement);
         Assert.Equal("provider-2", Assert.Single(Assert.Single(fixture.Desired.Generations).Inputs.Providers)
             .Resolution.ProviderInstanceId);
     }
@@ -72,17 +68,17 @@ public class DesiredStateTests
     public async Task Equivalent_state_is_no_op_but_revision_or_resolution_change_advances_generation()
     {
         var fixture = await Fixture.Create();
-        var first = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        fixture.Commit(first, fixture.Plan(first));
-        var repeat = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)));
-        Assert.True(fixture.Commit(repeat, fixture.Plan(repeat)).NoOp);
+        var first = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
+        fixture.Commit(first);
+        var repeat = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)));
+        Assert.True(fixture.Commit(repeat).NoOp);
         Assert.Single(fixture.Desired.Generations);
         fixture.Desired.SetProviderAlias(fixture.Environment.RecordId, ProviderAlias.Create("main"),
             new ProviderResolution("provider-1", 2, "fake-v1"));
-        var changedInput = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)));
-        Assert.Equal(2, fixture.Commit(changedInput, fixture.Plan(changedInput)).Generation.Value);
-        var changedRevision = fixture.ChangeSet(fixture.Second, new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(2)));
-        Assert.Equal(3, fixture.Commit(changedRevision, fixture.Plan(changedRevision)).Generation.Value);
+        var changedInput = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)));
+        Assert.Equal(2, fixture.Commit(changedInput).Generation.Value);
+        var changedRevision = fixture.Plan(fixture.Second, new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(2)));
+        Assert.Equal(3, fixture.Commit(changedRevision).Generation.Value);
         Assert.Equal(3, fixture.Desired.Generations.Count);
         Assert.All(fixture.Desired.Deployments, deployment => Assert.Null(deployment.AppliedGeneration));
     }
@@ -91,16 +87,14 @@ public class DesiredStateTests
     public async Task Concurrent_apply_and_retry_return_one_commit_even_with_another_plan()
     {
         var fixture = await Fixture.Create();
-        var changeSet = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        var first = fixture.Plan(changeSet);
-        var alternate = fixture.Plan(changeSet);
+        var first = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
+        var alternate = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
         var results = await Task.WhenAll(Enumerable.Range(0, 20).Select(_ => Task.Run(() =>
-            Assert.IsType<CommitDesiredStateResult.Committed>(fixture.Desired.Commit(changeSet.Id, first.Id, "actor")).Commit)));
+            Assert.IsType<CommitDesiredStateResult.Committed>(fixture.Desired.Commit(first.Id, "actor")).Commit)));
         Assert.All(results, result => Assert.Equal(results[0], result));
-        var retry = Assert.IsType<CommitDesiredStateResult.Committed>(fixture.Desired.Commit(changeSet.Id, alternate.Id, "actor"));
-        Assert.Equal(first.Id, retry.Commit.PlanId);
+        Assert.Equal(results[0], fixture.Commit(first));
+        Assert.IsType<CommitDesiredStateResult.PreconditionChanged>(fixture.Desired.Commit(alternate.Id, "actor"));
         Assert.Single(fixture.Desired.Generations);
-        Assert.IsType<PlanChangeSetResult.AlreadyCommitted>(fixture.Desired.Plan(changeSet.Id, "actor"));
     }
 
     [Fact]
@@ -109,17 +103,15 @@ public class DesiredStateTests
         var fixture = await Fixture.Create();
         var other = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await fixture.Import.ExecuteAsync(
             Payload("other", "1", ""), "actor"));
-        Assert.IsType<CreateChangeSetResult.RevisionNotOwnedByApplication>(fixture.Desired.CreateChangeSet(
+        Assert.IsType<CheckpointPlanResult.RevisionNotOwnedByApplication>(fixture.Desired.Plan(
             fixture.Environment.RecordId, fixture.First.ApplicationRecordId, other.ManifestRevisionRef,
             new DeploymentPrecondition.ExpectedAbsence(), "actor"));
         var missing = await Fixture.Create(addAlias: false);
-        var missingChangeSet = missing.ChangeSet(missing.First, new DeploymentPrecondition.ExpectedAbsence());
-        Assert.IsType<PlanChangeSetResult.ProviderAliasNotResolved>(missing.Desired.Plan(missingChangeSet.Id, "actor"));
+        Assert.IsType<CheckpointPlanResult.ProviderAliasNotResolved>(missing.Propose(missing.First, new DeploymentPrecondition.ExpectedAbsence()));
         Assert.Empty(missing.Desired.Deployments);
         var external = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await fixture.Import.ExecuteAsync(
             Payload("example", "3", "\"components\":{\"consumer\":{\"bindings\":{\"remote\":{\"target\":{\"kind\":\"application-export\",\"applicationId\":\"other\",\"exportRef\":\"data\",\"contract\":\"example.output/v1\"}}}}}"), "actor"));
-        var unsupported = fixture.ChangeSet(external.ManifestRevisionRef, new DeploymentPrecondition.ExpectedAbsence());
-        Assert.IsType<PlanChangeSetResult.UnsupportedDependency>(fixture.Desired.Plan(unsupported.Id, "actor"));
+        Assert.IsType<CheckpointPlanResult.UnsupportedDependency>(fixture.Propose(external.ManifestRevisionRef, new DeploymentPrecondition.ExpectedAbsence()));
         Assert.Empty(fixture.Desired.Deployments);
     }
 
@@ -127,37 +119,28 @@ public class DesiredStateTests
     public async Task Cancellation_before_commit_and_returned_snapshot_mutation_change_nothing()
     {
         var fixture = await Fixture.Create();
-        var changeSet = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        var plan = fixture.Plan(changeSet);
+        var plan = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
         using var source = new CancellationTokenSource();
         source.Cancel();
-        Assert.ThrowsAny<OperationCanceledException>(() => fixture.Desired.Commit(changeSet.Id, plan.Id, "actor", source.Token));
+        Assert.ThrowsAny<OperationCanceledException>(() => fixture.Desired.Commit(plan.Id, "actor", source.Token));
         Assert.Empty(fixture.Desired.Deployments);
         Assert.Throws<NotSupportedException>(() => ((IList<ResolvedProviderAlias>)plan.Inputs.Providers)[0] =
             new ResolvedProviderAlias(ProviderAlias.Create("main"), new ProviderResolution("changed", 1, "fake")));
-        var committed = fixture.Commit(changeSet, plan);
+        var committed = fixture.Commit(plan);
         Assert.Equal("provider-1", Assert.Single(Assert.Single(fixture.Desired.Generations).Inputs.Providers)
             .Resolution.ProviderInstanceId);
         Assert.Equal(committed, Assert.IsType<CommitDesiredStateResult.Committed>(
-            fixture.Desired.Commit(changeSet.Id, plan.Id, "actor", source.Token)).Commit);
+            fixture.Desired.Commit(plan.Id, "actor", source.Token)).Commit);
     }
 
     [Fact]
     public async Task Unknown_environment_change_set_and_plan_have_distinct_results()
     {
         var fixture = await Fixture.Create();
-        Assert.IsType<CreateChangeSetResult.EnvironmentNotFound>(fixture.Desired.CreateChangeSet(
+        Assert.IsType<CheckpointPlanResult.EnvironmentNotFound>(fixture.Desired.Plan(
             EnvironmentRecordId.New(), fixture.First.ApplicationRecordId, fixture.First,
             new DeploymentPrecondition.ExpectedAbsence(), "actor"));
-        Assert.IsType<PlanChangeSetResult.ChangeSetNotFound>(fixture.Desired.Plan(DeploymentChangeSetId.New(), "actor"));
-        Assert.IsType<CommitDesiredStateResult.ChangeSetNotFound>(fixture.Desired.Commit(
-            DeploymentChangeSetId.New(), DeploymentPlanId.New(), "actor"));
-
-        var first = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        var second = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        var secondPlan = fixture.Plan(second);
-        Assert.IsType<CommitDesiredStateResult.PlanNotFound>(fixture.Desired.Commit(first.Id, DeploymentPlanId.New(), "actor"));
-        Assert.IsType<CommitDesiredStateResult.PlanDoesNotBelongToChangeSet>(fixture.Desired.Commit(first.Id, secondPlan.Id, "actor"));
+        Assert.IsType<CommitDesiredStateResult.PlanNotFound>(fixture.Desired.Commit(DeploymentPlanId.New(), "actor"));
         Assert.Empty(fixture.Desired.Deployments);
         Assert.Empty(fixture.Desired.Generations);
     }
@@ -166,21 +149,19 @@ public class DesiredStateTests
     public async Task Wrong_expected_generation_is_stale_during_plan_and_commit()
     {
         var fixture = await Fixture.Create();
-        var initial = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        fixture.Commit(initial, fixture.Plan(initial));
-        var wrong = fixture.ChangeSet(fixture.Second,
-            new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(2)));
-        var atPlan = Assert.IsType<PlanChangeSetResult.ChangeSetStale>(fixture.Desired.Plan(wrong.Id, "actor"));
+        var initial = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
+        fixture.Commit(initial);
+        var atPlan = Assert.IsType<CheckpointPlanResult.PreconditionChanged>(fixture.Propose(fixture.Second,
+            new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(2))));
         Assert.Equal(1, atPlan.ActualGeneration?.Value);
 
-        var pending = fixture.ChangeSet(fixture.Second,
+        var pendingPlan = fixture.Plan(fixture.Second,
             new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)));
-        var pendingPlan = fixture.Plan(pending);
-        var advancing = fixture.ChangeSet(fixture.Second,
+        var advancing = fixture.Plan(fixture.Second,
             new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)));
-        fixture.Commit(advancing, fixture.Plan(advancing));
-        var atCommit = Assert.IsType<CommitDesiredStateResult.ChangeSetStale>(
-            fixture.Desired.Commit(pending.Id, pendingPlan.Id, "actor"));
+        fixture.Commit(advancing);
+        var atCommit = Assert.IsType<CommitDesiredStateResult.PreconditionChanged>(
+            fixture.Desired.Commit(pendingPlan.Id, "actor"));
         Assert.Equal(2, atCommit.ActualGeneration?.Value);
         Assert.Equal(2, fixture.Desired.Generations.Count);
     }
@@ -189,14 +170,14 @@ public class DesiredStateTests
     public async Task Rollback_to_earlier_revision_creates_a_new_generation()
     {
         var fixture = await Fixture.Create();
-        var first = fixture.ChangeSet(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
-        fixture.Commit(first, fixture.Plan(first));
-        var second = fixture.ChangeSet(fixture.Second,
+        var first = fixture.Plan(fixture.First, new DeploymentPrecondition.ExpectedAbsence());
+        fixture.Commit(first);
+        var second = fixture.Plan(fixture.Second,
             new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)));
-        fixture.Commit(second, fixture.Plan(second));
-        var rollback = fixture.ChangeSet(fixture.First,
+        fixture.Commit(second);
+        var rollback = fixture.Plan(fixture.First,
             new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(2)));
-        var result = fixture.Commit(rollback, fixture.Plan(rollback));
+        var result = fixture.Commit(rollback);
         Assert.Equal(3, result.Generation.Value);
         Assert.Equal([fixture.First, fixture.Second, fixture.First],
             fixture.Desired.Generations.Select(item => item.ManifestRevisionRef));
@@ -265,12 +246,11 @@ public class DesiredStateTests
                 new ProviderResolution("provider-1", 1, "fake-v1"));
             return new Fixture(revisions, import, desired, environment, first, second);
         }
-        public DeploymentChangeSet ChangeSet(ManifestRevisionRef revision, DeploymentPrecondition precondition) =>
-            Assert.IsType<CreateChangeSetResult.Created>(Desired.CreateChangeSet(Environment.RecordId,
-                revision.ApplicationRecordId, revision, precondition, "actor")).ChangeSet;
-        public DeploymentPlan Plan(DeploymentChangeSet changeSet) =>
-            Assert.IsType<PlanChangeSetResult.Planned>(Desired.Plan(changeSet.Id, "actor")).Plan;
-        public ChangeSetCommit Commit(DeploymentChangeSet changeSet, DeploymentPlan plan) =>
-            Assert.IsType<CommitDesiredStateResult.Committed>(Desired.Commit(changeSet.Id, plan.Id, "actor")).Commit;
+        public CheckpointPlanResult Propose(ManifestRevisionRef revision, DeploymentPrecondition precondition) =>
+            Desired.Plan(Environment.RecordId, revision.ApplicationRecordId, revision, precondition, "actor");
+        public DeploymentPlan Plan(ManifestRevisionRef revision, DeploymentPrecondition precondition) =>
+            Assert.IsType<CheckpointPlanResult.Planned>(Propose(revision, precondition)).Plan;
+        public CheckpointPlanCommit Commit(DeploymentPlan plan) =>
+            Assert.IsType<CommitDesiredStateResult.Committed>(Desired.Commit(plan.Id, "actor")).Commit;
     }
 }

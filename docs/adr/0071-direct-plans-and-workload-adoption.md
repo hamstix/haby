@@ -102,7 +102,14 @@ Workload adoption. No implicit rotation, privilege change or deletion.
 
 Read values interactively or via protected stdin. Do not put secret material in
 arguments, acquisition JSON, traces, errors, fingerprints, audit or Plan output.
-Until acceptance, encrypted candidates belong to the Plan and intended group,
+Apply the [installation-wide SecretStore policy](0006-secret-storage-and-encryption.md)
+to private candidate payloads. For #380 use the supported PostgreSQL Plaintext
+mode, with no encryption key or candidate-specific mechanism. Protected intake
+means restricted access, isolated storage and redaction. Plaintext provides no
+application-level encryption at rest. The future MasterKey mode covers candidates
+and permanent secrets together under [#386](https://github.com/hamstix/haby/issues/386).
+
+Until acceptance, candidates belong to the Plan and intended group,
 Resource and purpose. They confer no exclusive owner reservation or delivery.
 Prefer saving candidates and Plan together after validation. Clean failed
 preparations without deleting a successfully persisted Plan on response loss.

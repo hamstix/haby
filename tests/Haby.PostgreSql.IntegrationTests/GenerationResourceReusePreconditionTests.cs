@@ -20,7 +20,7 @@ public abstract partial class ApplicationLoginScenario
         public bool Enabled;
         public override ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData data, int result, CancellationToken token = default)
         {
-            if (Enabled && data.Context!.ChangeTracker.Entries().Any(x => x.Metadata.GetTableName() == "change_set_commits")) source.Cancel();
+            if (Enabled && data.Context!.ChangeTracker.Entries().Any(x => x.Metadata.GetTableName() == "deployment_plan_commits")) source.Cancel();
             return new(result);
         }
     }
@@ -80,13 +80,13 @@ public sealed partial class ApplicationGenerationTests
         if (plan is not null)
         {
             Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = plan.PlanId })).Status);
-            Assert.Equal(CommitStatus.PlanStale, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+            Assert.Equal(CommitStatus.PlanStale, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         }
         else
         {
-            var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = mode == "wrong-generation" ? 2 : 1 });
-            var result = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
-            Assert.Equal(mode switch { "wrong-generation" => PlanningStatus.ChangeSetStale, "provider-revision" => PlanningStatus.UnsupportedShape, _ => PlanningStatus.PlanInputUnavailable }, result.Status);
+            var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = mode == "wrong-generation" ? 2 : 1 };
+            var result = await client.CreatePlanAsync(proposal);
+            Assert.Equal(mode switch { "wrong-generation" => PlanningStatus.PlanStale, "provider-revision" => PlanningStatus.UnsupportedShape, _ => PlanningStatus.PlanInputUnavailable }, result.Status);
         }
         Assert.Equal(history, await ReuseHistory(scenario.Connection));
         await using var verify = Context(scenario.Connection); Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
@@ -108,16 +108,16 @@ public sealed partial class ApplicationGenerationTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host); using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var revision = pair ? await ImportUpdate(client, IndependentEnvelope(scenario, 2, "pair_cancel_" + Guid.NewGuid().ToString("N"))) : configurationOnly ? await SelectConfigurationRevision(client, scenario, 2) : await ImportUpdate(client, mixed ? MixedEnvelope(scenario, 2, "mixed_cancel_" + Guid.NewGuid().ToString("N")) : UpdateEnvelope(scenario, 2));
         var plan = pair ? await IndependentPlan(client, revision, 1, host.Urls.Single(), 5) : await UpdatePlan(client, revision, 1, created: mixed ? 1 : 0);
-        var committer = host.Services.GetRequiredService<IDurableDesiredStateCommitter>();
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(host.Services.GetRequiredService<IDurableDesiredStateCommitter>());
         cancelBefore.Enabled = true;
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await committer.CommitAsync(DeploymentChangeSetId.Parse(plan.ChangeSetId), DeploymentPlanId.Parse(plan.PlanId), "tester", before.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await committer.CommitDirectPlanAsync(DeploymentPlanId.Parse(plan.PlanId), "tester", before.Token));
         await using (var verify = Context(scenario.Connection))
         { Assert.Equal(1, await verify.DeploymentGenerations.CountAsync()); Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration); }
         cancelBefore.Enabled = false; cancelAfter.Enabled = true;
-        var result = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitAsync(DeploymentChangeSetId.Parse(plan.ChangeSetId), DeploymentPlanId.Parse(plan.PlanId), "tester", after.Token));
+        var result = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(DeploymentPlanId.Parse(plan.PlanId), "tester", after.Token));
         Assert.True(after.IsCancellationRequested); Assert.Equal(2, result.Commit.Generation.Value);
-        var saved = (await committer.FindCommitAsync(result.Commit.ChangeSetId, default))!;
-        Assert.Equal(saved, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitAsync(saved.ChangeSetId, saved.PlanId, "retry", default)).Commit);
+        Assert.Equal(result.Commit, Assert.IsType<DurableCommitResult.Committed>(
+            await committer.CommitDirectPlanAsync(result.Commit.PlanId, "retry", default)).Commit);
         await using (var verify = Context(scenario.Connection))
         { Assert.Equal(2, await verify.DeploymentGenerations.CountAsync()); Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration); }
         await host.StopAsync();

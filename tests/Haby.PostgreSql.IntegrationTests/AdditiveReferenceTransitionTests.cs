@@ -17,25 +17,23 @@ public sealed partial class ResourceReferenceKernelTests
     {
         var (connection, boundary, baseline, revision, secondProvider) = await AdditiveTransitionAsync("two-added");
         await using var services = Services(connection, boundary);
-        var result = await services.GetRequiredService<IDurableDeploymentPlanner>().CreateAcquisitionChangeSetAsync(baseline.Environment,
-            revision.ApplicationRecordId, revision, new DeploymentPrecondition.ExpectedGeneration(baseline.Commit.Generation),
-            new([new(ManifestLocalId.Create("added"), ResourceAcquisitionMode.Reference, Payload("added-service")),
-                new(ManifestLocalId.Create("peer"), ResourceAcquisitionMode.Reference, Payload("peer-service"))]), "tester", default);
-        Assert.Equal(DurableChangeSetCreateStatus.Created, result.Status);
-        var change = Assert.IsType<DeploymentChangeSet>(result.ChangeSet);
-        Assert.Equal(baseline.Plan.Inputs.Acquisitions.Resource(Referenced), change.Acquisitions!.Resource(Referenced));
-        Assert.Equal(3, change.Acquisitions.Resources.Count);
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var planned = await planner.CreatePlanAsync(change.Id, "tester", default);
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var planned = await planner.CreateDirectPlanAsync(baseline.Environment, revision,
+            new DeploymentPrecondition.ExpectedGeneration(baseline.Commit.Generation), "tester", [], default,
+            requestedAcquisitions: new([new(ManifestLocalId.Create("added"), ResourceAcquisitionMode.Reference, Payload("added-service")),
+                new(ManifestLocalId.Create("peer"), ResourceAcquisitionMode.Reference, Payload("peer-service"))]),
+            mode: DeploymentAdmissionMode.ResourceOnly);
         Assert.Equal(DurablePlanStatus.Planned, planned.Status);
         var plan = planned.Plan!;
+        Assert.Equal(baseline.Plan.Inputs.Acquisitions.Resource(Referenced), plan.Inputs.Acquisitions.Resource(Referenced));
+        Assert.Equal(3, plan.Inputs.Acquisitions.Resources.Count);
         Assert.Equal(baseline.Plan.Inputs.Providers.Resource(Referenced), plan.Inputs.Providers.Resource(Referenced));
         Assert.Equal(secondProvider, plan.Inputs.Providers.Resource(ManifestLocalId.Create("added")).Instance);
         Assert.Equal(Referenced, Assert.Single(plan.Graph.ReusedResources).Resource);
         Assert.All(plan.Graph.Nodes, x => Assert.Contains(x.ResourceId.Value, new[] { "added", "peer" }));
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Id, default));
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-            .CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+        var commit = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
+            .CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
         await using (var before = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
             Assert.Equal(1, (await before.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         await using var restart = Services(connection, boundary);
@@ -60,13 +58,14 @@ public sealed partial class ResourceReferenceKernelTests
         var followup = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             restart.GetRequiredService<IManifestImportStore>(), new([new(Type, "{\"type\":\"object\",\"additionalProperties\":false}")], [], [], []), TimeProvider.System)
             .ExecuteAsync(Encoding.UTF8.GetBytes(followupEnvelope.ToJsonString()), "tester")).ManifestRevisionRef;
-        var nextPlanner = restart.GetRequiredService<IDurableDeploymentPlanner>();
-        var nextChange = (await nextPlanner.CreateChangeSetAsync(baseline.Environment, revision.ApplicationRecordId, followup,
-            new DeploymentPrecondition.ExpectedGeneration(commit.Generation), "tester", default)).ChangeSet!;
-        var nextPlan = (await nextPlanner.CreatePlanAsync(nextChange.Id, "tester", default)).Plan!;
+        var nextPlanner = restart.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var nextPlan = (await nextPlanner.CreateDirectPlanAsync(baseline.Environment, followup,
+            new DeploymentPrecondition.ExpectedGeneration(commit.Generation), "tester", [], default,
+            mode: DeploymentAdmissionMode.ResourceOnly)).Plan!;
         Assert.Empty(nextPlan.Graph.Nodes);
         Assert.Equal(3, nextPlan.Graph.ReusedResources.Count);
-        var nextCommit = Assert.IsType<DurableCommitResult.Committed>(await restart.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(nextChange.Id, nextPlan.Id, "tester", default)).Commit;
+        var nextCommit = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)restart.GetRequiredService<IDurableDesiredStateCommitter>())
+            .CommitDirectPlanAsync(nextPlan.Id, "tester", default)).Commit;
         var nextRun = await restart.GetRequiredService<DurableGenerationRunner>().RunAsync(nextCommit.DeploymentId, nextCommit.Generation, default);
         Assert.Null(nextRun.StopOutcome);
         Assert.Equal(3, nextRun.Progress!.AppliedGeneration);
@@ -126,20 +125,21 @@ public sealed partial class ResourceReferenceKernelTests
     {
         var (connection, boundary, baseline, revision, secondProvider) = await AdditiveTransitionAsync();
         await using var services = Services(connection, boundary, referenceEvidence: fault != "missing-capability");
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var requests = new List<ResourceAcquisitionRequest> { new(ManifestLocalId.Create("added"), ResourceAcquisitionMode.Reference, Payload("added-service")) };
         if (fault == "existing-input") requests.Add(new(Referenced, ResourceAcquisitionMode.Reference, Payload("replacement-origin")));
-        var result = await planner.CreateAcquisitionChangeSetAsync(baseline.Environment, revision.ApplicationRecordId, revision,
-            new DeploymentPrecondition.ExpectedGeneration(baseline.Commit.Generation), new(requests), "tester", default);
+        var result = await planner.CreateDirectPlanAsync(baseline.Environment, revision,
+            new DeploymentPrecondition.ExpectedGeneration(baseline.Commit.Generation), "tester", [], default,
+            requestedAcquisitions: new(requests), mode: DeploymentAdmissionMode.ResourceOnly);
         if (fault is "existing-input" or "missing-capability")
         {
-            Assert.Equal(DurableChangeSetCreateStatus.ReferenceNotSupported, result.Status);
-            Assert.Null(result.ChangeSet);
+            Assert.Equal(DurablePlanStatus.ReferenceNotSupported, result.Status);
+            Assert.Null(result.Plan);
         }
         else
         {
-            Assert.Equal(DurableChangeSetCreateStatus.Created, result.Status);
-            var plan = (await planner.CreatePlanAsync(result.ChangeSet!.Id, "tester", default)).Plan!;
+            Assert.Equal(DurablePlanStatus.Planned, result.Status);
+            var plan = result.Plan!;
             if (fault == "alias-race")
             {
                 await services.GetRequiredService<IProviderConfigurationStore>().AddRevisionAsync(baseline.Environment, secondProvider,
@@ -154,14 +154,17 @@ public sealed partial class ResourceReferenceKernelTests
                     .ExecuteAsync("""
                     {"applicationVersion":"v3","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"reference-app"},"spec":{"resources":{"referenced":{"type":"test.capability/v1","providerRef":"sample.primary","properties":{}}}}}}
                     """u8.ToArray(), "tester")).ManifestRevisionRef;
-                var competitor = (await planner.CreateChangeSetAsync(baseline.Environment, revision.ApplicationRecordId, competingRevision,
-                    new DeploymentPrecondition.ExpectedGeneration(baseline.Commit.Generation), "tester", default)).ChangeSet!;
-                var other = (await planner.CreatePlanAsync(competitor.Id, "tester", default)).Plan!;
-                Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(competitor.Id, other.Id, "tester", default));
+                var other = (await planner.CreateDirectPlanAsync(baseline.Environment, competingRevision,
+                    new DeploymentPrecondition.ExpectedGeneration(baseline.Commit.Generation), "tester", [], default,
+                    mode: DeploymentAdmissionMode.ResourceOnly)).Plan!;
+                Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services
+                    .GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(other.Id, "tester", default));
             }
-            Assert.Equal(fault == "alias-race" ? DurablePlanCurrentStatus.PlanStale : DurablePlanCurrentStatus.ChangeSetStale, await planner.CheckPlanAsync(plan.Id, default));
-            var committed = await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(result.ChangeSet.Id, plan.Id, "tester", default);
-            Assert.True(committed is DurableCommitResult.PlanStale or DurableCommitResult.ChangeSetStale);
+            Assert.Equal(DurablePlanCurrentStatus.PlanStale, await planner.CheckPlanAsync(plan.Id, default));
+            var committed = await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
+                .CommitDirectPlanAsync(plan.Id, "tester", default);
+            Assert.Equal(fault == "alias-race" ? PlanCommitStaleReason.FrozenInputsChanged : PlanCommitStaleReason.DeploymentPreconditionChanged,
+                Assert.IsType<DurableCommitResult.PlanStale>(committed).Reason);
         }
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
@@ -179,11 +182,12 @@ public sealed partial class ResourceReferenceKernelTests
     {
         var (connection, boundary, baseline, revision, _) = await AdditiveTransitionAsync(fault);
         await using var services = Services(connection, boundary);
-        var result = await services.GetRequiredService<IDurableDeploymentPlanner>().CreateAcquisitionChangeSetAsync(baseline.Environment,
-            revision.ApplicationRecordId, revision, new DeploymentPrecondition.ExpectedGeneration(baseline.Commit.Generation),
-            new([new(ManifestLocalId.Create("added"), ResourceAcquisitionMode.Reference, Payload("added-service"))]), "tester", default);
-        Assert.Equal(DurableChangeSetCreateStatus.UnsupportedShape, result.Status);
-        Assert.Null(result.ChangeSet);
+        var result = await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateDirectPlanAsync(baseline.Environment,
+            revision, new DeploymentPrecondition.ExpectedGeneration(baseline.Commit.Generation), "tester", [], default,
+            requestedAcquisitions: new([new(ManifestLocalId.Create("added"), ResourceAcquisitionMode.Reference, Payload("added-service"))]),
+            mode: DeploymentAdmissionMode.ResourceOnly);
+        Assert.Equal(DurablePlanStatus.UnsupportedShape, result.Status);
+        Assert.Null(result.Plan);
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
         Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);

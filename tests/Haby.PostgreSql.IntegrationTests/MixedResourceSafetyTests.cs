@@ -35,7 +35,7 @@ public sealed partial class ApplicationGenerationTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var plan = await UpdatePlan(client, await ImportUpdate(client, MixedEnvelope(scenario, 2, name)), 1, created: 1);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 };
         var failed = await client.ExecuteGenerationAsync(request);
         Assert.Equal(GenerationExecutionStatus.Failed, failed.Status);
@@ -73,7 +73,7 @@ public sealed partial class ApplicationGenerationTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var plan = await UpdatePlan(client, await ImportUpdate(client, MixedEnvelope(scenario, 2, name)), 1, created: 1);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
         var oid = await DatabaseOid(name); Assert.NotNull(oid);
         await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
@@ -83,8 +83,8 @@ public sealed partial class ApplicationGenerationTests
             _ => "UPDATE resource_management SET source_generation = 1 WHERE resource_local_id = 'extra'"
         }));
         var revision = await ImportUpdate(client, MixedEnvelope(scenario, 3, name));
-        var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 });
-        Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Status);
+        var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 };
+        Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(proposal)).Status);
         Assert.Equal(oid, await DatabaseOid(name));
         await using var verify = Context(scenario.Connection);
         Assert.Equal(2, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
@@ -104,7 +104,7 @@ public sealed partial class ApplicationGenerationTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var plan = await UpdatePlan(client, await ImportUpdate(client, MixedEnvelope(scenario, 2, "mixed_gate_" + Guid.NewGuid().ToString("N"))), 1, created: 1);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 };
         using var first = client.ExecuteGenerationAsync(request);
         try
@@ -159,7 +159,7 @@ public sealed partial class ApplicationGenerationTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var plan = await UpdatePlan(client, await ImportUpdate(client, MixedEnvelope(scenario, 2, name)), 1, created: 1);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
         {
             "management" => "UPDATE resource_management SET environment_record_id = '00000000-0000-0000-0000-000000000001' WHERE resource_local_id = 'app-login'",
@@ -199,7 +199,7 @@ public sealed partial class ApplicationGenerationTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
             var plan = await UpdatePlan(client, await ImportUpdate(client, MixedEnvelope(scenario, 2, name)), 1, created: 1);
-            Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+            Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
             if (uncertain)
                 await Assert.ThrowsAsync<IOException>(() => host.Services.GetRequiredService<DurableGenerationRunner>()
                     .RunAsync(scenario.Commit.DeploymentId, Haby.Domain.DeploymentGeneration.Create(2), default).AsTask());
@@ -241,8 +241,8 @@ public sealed partial class ApplicationGenerationTests
             }
         }
         Assert.Equal(oid, await DatabaseOid(name));
-        var change = await next.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = await ImportUpdate(next, MixedEnvelope(scenario, 3, name)), Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 });
-        var planned = await next.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = await ImportUpdate(next, MixedEnvelope(scenario, 3, name)), Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 };
+        var planned = await next.CreatePlanAsync(proposal);
         Assert.Equal(uncertain ? PlanningStatus.PlanInputUnavailable : PlanningStatus.Planned, planned.Status);
         // Mixed graphs do not acquire standalone uncertain-create assignment semantics.
         var recovery = await next.InspectOperationRecoveryAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2, OperationId = "extra-create" });

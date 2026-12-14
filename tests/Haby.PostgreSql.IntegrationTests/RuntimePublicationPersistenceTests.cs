@@ -362,17 +362,55 @@ public sealed partial class DurableDeploymentPlanningTests
                 .Select(x => new ValueTuple<string, string, Guid?>(x.OperationId, x.State, x.CurrentAttemptId)).ToArrayAsync();
         }
         Assert.NotEmpty(originalAttempts);
-        string inventory;
-        await using (var arrange = await contexts.CreateDbContextAsync())
+        await using var source = await contexts.CreateDbContextAsync();
+        var inventory = (await source.OwnedObjects.AsNoTracking().SingleAsync()).Payload;
+
+        // A modern direct Plan must not downgrade. Seed its observed Prepared
+        // origin into an independently initialized catalog in the historical schema.
+        var historicalConnection = await NewDatabaseAsync();
+        await using var historicalServices = InternalServices(historicalConnection, scenario.Time);
+        var historicalContexts = historicalServices.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using (var historical = await historicalContexts.CreateDbContextAsync())
         {
-            inventory = (await arrange.OwnedObjects.AsNoTracking().SingleAsync()).Payload;
-            await arrange.GetService<IMigrator>().MigrateAsync("20261116130234_InitialRetirementCompletion");
+            await historical.GetService<IMigrator>().MigrateAsync("20261116130234_InitialRetirementCompletion");
+            await using var transaction = await historical.Database.BeginTransactionAsync();
+            async Task Copy(string table, string? originalTable = null, string? projection = null)
+            {
+                // Both table names and projections are fixed by the fixture.
+                var select = $"""SELECT coalesce(jsonb_agg(to_jsonb(row){projection}), '[]'::jsonb)::text AS "Value" FROM {originalTable ?? table} row""";
+                var rows = await source.Database.SqlQueryRaw<string>(select).SingleAsync();
+                var insert = $"INSERT INTO {table} SELECT * FROM jsonb_populate_recordset(NULL::{table}, CAST({{0}} AS jsonb))";
+                await historical.Database.ExecuteSqlRawAsync(insert, rows);
+            }
+
+            foreach (var table in new[] { "environments", "applications", "manifest_revisions", "provider_instances",
+                "placement_revisions", "installation_identity" })
+                await Copy(table);
+            // The format refusal never resolves Provider secrets. Copy the pinned metadata only.
+            await Copy("provider_configuration_revisions", projection: " || jsonb_build_object('is_sealed', false)");
+            await historical.Database.ExecuteSqlRawAsync("UPDATE provider_configuration_revisions SET is_sealed = true");
+            var change = Guid.CreateVersion7();
+            var environment = Guid.Parse(scenario.Environment.ToString());
+            var application = Guid.Parse(scenario.Revision.ApplicationRecordId.ToString());
+            await historical.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO deployment_change_sets (id, environment_record_id, application_record_id, revision_number, expected_absence, created_at, actor_id)
+                VALUES ({change}, {environment}, {application}, {scenario.Revision.RevisionNumber.Value}, true, {scenario.Commit.CommittedAt}, {scenario.Commit.ActorId})
+                """);
+            var ownedByHistorical = $" || jsonb_build_object('change_set_id', '{change:D}')";
+            await Copy("deployment_plans", projection: ownedByHistorical);
+            await Copy("application_deployments", projection: " || jsonb_build_object('concurrency_token', 1)");
+            await Copy("application_deployment_generations", projection: ownedByHistorical);
+            await Copy("change_set_commits", "deployment_plan_commits", ownedByHistorical);
+            foreach (var table in new[] { "generation_stage_checkpoints", "managed_workloads", "durable_create_operations",
+                "durable_create_operation_attempts", "durable_action_intents", "operation_outputs", "owned_objects", "runtime_identity_bindings" })
+                await Copy(table);
+            await transaction.CommitAsync();
         }
         string[] before;
-        await using (var inspect = await contexts.CreateDbContextAsync()) before = (await inspect.Database.GetAppliedMigrationsAsync()).ToArray();
-        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
+        await using (var inspect = await historicalContexts.CreateDbContextAsync()) before = (await inspect.Database.GetAppliedMigrationsAsync()).ToArray();
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => historicalServices.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
         Assert.Equal("Superseded Resource provenance requires an explicitly initialized fresh catalog; external resources remain unchanged.", refusal.Message);
-        await using var verify = await contexts.CreateDbContextAsync();
+        await using var verify = await historicalContexts.CreateDbContextAsync();
         Assert.Equal(before, (await verify.Database.GetAppliedMigrationsAsync()).ToArray());
         Assert.Equal(originalFingerprint, await verify.DeploymentGenerations.AsNoTracking().Select(x => x.Fingerprint).SingleAsync());
         Assert.Equal(originalApplied, await verify.ApplicationDeployments.AsNoTracking().Select(x => x.AppliedGeneration).SingleAsync());

@@ -121,7 +121,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
 
     private sealed class Steps(PostgreSqlWorkloadSubmission owner, ApplicationDeploymentId deployment, DeploymentGeneration generation, string actor, bool handoff, PublicationFailureTiming? timing) : IWorkloadSubmissionSteps
     {
-        private DurableChangeSetCommit accepted = null!;
+        private DurablePlanCommit accepted = null!;
         private ProviderInput.Workload[] subjects = [];
         private WorkloadAdoptionIntent? adoption;
         public async ValueTask<WorkloadSubmissionStep> InspectAsync(CancellationToken token)

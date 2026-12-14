@@ -59,7 +59,7 @@ public sealed partial class DurableDeploymentPlanningTests
             foreach (var source in new[] { AdoptionSource.PreviousSource, AdoptionSource.HabyDelivery })
             {
                 fixture.Uid = "original";
-                var request = new CreateChangeSetRequest
+                var request = new CreatePlanRequest
                 {
                     EnvironmentId = "initial",
                     Precondition = PlanningPrecondition.ExpectedAbsence,
@@ -76,11 +76,9 @@ public sealed partial class DurableDeploymentPlanningTests
                 request.Acquisitions.WorkloadAdoption.Members.Add(member);
                 var malformed = request.Clone();
                 malformed.Acquisitions.WorkloadAdoption.Source = AdoptionSource.Unspecified;
-                Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreateChangeSetAsync(malformed)).Status);
-                await OperatorHostIntegrationTests.AuthDenied(async () => await new ManifestOperator.ManifestOperatorClient(channel).CreateChangeSetAsync(request));
-                var change = await client.CreateChangeSetAsync(request);
-                Assert.Equal(PlanningStatus.Created, change.Status);
-                var planned = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+                Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(malformed)).Status);
+                await OperatorHostIntegrationTests.AuthDenied(async () => await new ManifestOperator.ManifestOperatorClient(channel).CreatePlanAsync(request));
+                var planned = await client.CreatePlanAsync(request);
                 Assert.Equal(PlanningStatus.Planned, planned.Status);
                 Assert.Equal(request.Reference, planned.Plan.Reference);
                 var key = new PlanRequest { PlanId = planned.Plan.PlanId };
@@ -88,7 +86,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal(planned.Plan, loaded.Plan);
                 Assert.Contains(source.ToString(), Assert.Single(loaded.Plan.WorkloadAdoption).Json, StringComparison.Ordinal);
                 Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(key)).Status);
-                var refused = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = key.PlanId });
+                var refused = await client.CommitPlanAsync(key);
                 Assert.Equal(CommitStatus.PlanInputUnavailable, refused.Status);
                 fixture.Uid = "replacement";
                 Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(key)).Status);
@@ -136,13 +134,17 @@ public sealed partial class DurableDeploymentPlanningTests
             var imported = acquisitions.Resources.Where(item => item.Mode == ResourceAcquisitionMode.ImportUseAndRetain).ToArray();
             Assert.Equal(new[] { "app-login", "db" }, imported.Select(item => item.Resource.Value).Order(StringComparer.Ordinal));
             Assert.NotNull(Assert.Single(imported, item => item.Resource.Value == "app-login").Credential);
-            var stagedRequest = await verify.OperatorImportRequestRecords.AsNoTracking().SingleAsync();
-            Assert.All(imported, item => Assert.Equal(stagedRequest.Id, item.ImportRequestId));
-            Assert.Equal(mixed.ChangeSetId, stagedRequest.ChangeSet);
+
+            var group = await verify.DirectPlanImportGroups.AsNoTracking().SingleAsync(x => x.Plan == mixed.Id);
+            Assert.Null(mixed.ChangeSetId);
+            Assert.All(imported, item => Assert.Equal(group.Group, item.ImportGroupId));
+            Assert.Empty(await verify.ProtectedCredentialOwners.ToArrayAsync());
+            Assert.Equal(mixed.Id, await verify.ProtectedApplicationCredentials.AsNoTracking()
+                .Where(x => x.Request == group.Group).Select(x => x.CandidatePlan).SingleAsync());
             Assert.Equal("service", Assert.Single(acquisitions.Resources, item => item.Mode == ResourceAcquisitionMode.Reference).Resource.Value);
             Assert.Empty(await verify.ResourceManagement.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
-            Assert.Empty(await verify.ChangeSetCommits.AsNoTracking().ToArrayAsync());
+            Assert.Empty(await verify.DeploymentPlanCommits.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.ActionIntents.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
@@ -242,39 +244,36 @@ public sealed partial class DurableDeploymentPlanningTests
         var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
         var revision = imported.Created.Revision.Reference;
-        var id = Guid.NewGuid().ToString();
-        var staged = await client.StageResourceImportAsync(new()
-        {
-            RequestId = id,
-            EnvironmentRecordId = environment.ToString(),
-            Reference = revision,
-            InputFormat = PostgreSqlImportPreparer.NamesFormat,
-            InputJson = ByteString.CopyFromUtf8(PostgreSqlImportPreparer.Encode(new(database, login, "public")).Json),
-            CredentialMaterial = ByteString.CopyFromUtf8(material),
-            CredentialSlot = "application-password"
-        });
-        Assert.Equal(ResourceImportRequestStatus.Pending, staged.Status);
-        var request = new CreateChangeSetRequest
+        var request = new CreatePlanRequest
         {
             EnvironmentId = "initial",
             Precondition = PlanningPrecondition.ExpectedAbsence,
             Reference = revision,
             Acquisitions = new() { WorkloadAdoption = new() { Source = AdoptionSource.PreviousSource } }
         };
-        request.Acquisitions.Resources.AddRange([
-            new() { Resource = "db", Mode = AcquisitionMode.ImportUseAndRetain, ImportRequestId = id, Management = new() { Capability = capability } },
-            new() { Resource = "app-login", Mode = AcquisitionMode.ImportUseAndRetain, ImportRequestId = id },
-            new() { Resource = "service", Mode = AcquisitionMode.Reference, Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } }]);
+        var group = new PlanImportGroup
+        {
+            Input = new() { Format = PostgreSqlImportPreparer.NamesFormat,
+                Json = PostgreSqlImportPreparer.Encode(new(database, login, "public")).Json },
+            Credential = new() { Slot = "application-password", InputName = "adoption-credential" }
+        };
+        group.Resources.AddRange(["db", "app-login"]);
+        group.Management.Add(new PlanImportManagement { Resource = "db", Capability = capability });
+        request.Acquisitions.Imports.Add(group);
+        request.Acquisitions.ProtectedInputs.Add(new PlanProtectedInput { Name = "adoption-credential", Material = ByteString.CopyFromUtf8(material) });
+        request.Acquisitions.References.Add(new PlanReference { Resource = "service",
+            Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } });
         var workload = new AdoptionWorkloadRequest { Component = "api", Workload = "main", ProviderInstanceId = provider.ToString(),
             ProviderConfigurationRevision = 1, Scope = "test" };
         workload.Objects.AddRange([new() { Role = "deployment", Action = AdoptionAction.Adopt }, new() { Role = "service", Action = AdoptionAction.Adopt },
             new() { Role = "service-account", Action = AdoptionAction.Create }]);
         request.Acquisitions.WorkloadAdoption.Members.Add(workload);
 
-        var change = await client.CreateChangeSetAsync(request);
-        Assert.Equal(PlanningStatus.Created, change.Status);
-        Assert.Equal(change.ChangeSet.ChangeSetId, (await client.CreateChangeSetAsync(request)).ChangeSet.ChangeSetId);
-        var result = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        var mismatched = request.Clone();
+        mismatched.Acquisitions.Imports[0].Management[0].Resource = "service";
+        Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(mismatched)).Status);
+        var result = await client.CreatePlanAsync(request);
+        request.Acquisitions.ProtectedInputs.Clear();
         Assert.Equal(PlanningStatus.Planned, result.Status);
         Assert.True(result.Plan.RequiresSeparateWorkloadAdvance);
         Assert.Equal(revision, result.Plan.Reference);
@@ -287,8 +286,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(result.Plan, (await client.GetPlanAsync(planKey)).Plan);
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(planKey)).Status);
         Assert.DoesNotContain(material, result.Plan.ToString(), StringComparison.Ordinal);
-        Assert.Equal(CommitStatus.PlanInputUnavailable, (await client.CommitDesiredStateAsync(
-            new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = planKey.PlanId })).Status);
+        Assert.Equal(CommitStatus.PlanInputUnavailable, (await client.CommitPlanAsync(planKey)).Status);
 
         async Task Secret(string name, string purpose, string value) =>
             Assert.Equal(SecretStatus.Created, (await client.CreateSecretAsync(new() { Environment = "initial", Name = name, Purpose = purpose,
@@ -315,17 +313,17 @@ public sealed partial class DurableDeploymentPlanningTests
             """u8);
         var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
-        var request = new CreateChangeSetRequest
+        var request = new CreatePlanRequest
         {
             EnvironmentId = "initial",
             Precondition = PlanningPrecondition.ExpectedAbsence,
             Reference = imported.Created.Revision.Reference,
             Acquisitions = new()
         };
-        request.Acquisitions.Resources.AddRange([
-            new() { Resource = "service", Mode = AcquisitionMode.Reference, Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } },
-            new() { Resource = "monitor", Mode = AcquisitionMode.Reference, Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } }]);
-        Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreateChangeSetAsync(request)).Status);
+        request.Acquisitions.References.AddRange([
+            new() { Resource = "service", Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } },
+            new() { Resource = "monitor", Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } }]);
+        Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(request)).Status);
         request.Acquisitions.WorkloadAdoption = new() { Source = AdoptionSource.PreviousSource };
         var member = new AdoptionWorkloadRequest { Component = "api", Workload = "main", ProviderInstanceId = provider.ToString(),
             ProviderConfigurationRevision = 1, Scope = "test" };
@@ -333,27 +331,23 @@ public sealed partial class DurableDeploymentPlanningTests
             new() { Role = "service-account", Action = AdoptionAction.Create }]);
         request.Acquisitions.WorkloadAdoption.Members.Add(member);
         var unregistered = request.Clone();
-        unregistered.Acquisitions.Resources[0].Input.Format = "sample.unregistered/v1";
-        Assert.NotEqual(PlanningStatus.Created, (await client.CreateChangeSetAsync(unregistered)).Status);
-        var change = await client.CreateChangeSetAsync(request);
-        Assert.Equal(PlanningStatus.Created, change.Status);
-        var replay = await client.CreateChangeSetAsync(request);
-        Assert.Equal(PlanningStatus.Created, replay.Status);
-        var result = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        unregistered.Acquisitions.References[0].Input.Format = "sample.unregistered/v1";
+        Assert.NotEqual(PlanningStatus.Planned, (await client.CreatePlanAsync(unregistered)).Status);
+        var result = await client.CreatePlanAsync(request);
         Assert.Equal(PlanningStatus.Planned, result.Status);
         Assert.Equal(request.Reference, result.Plan.Reference);
         Assert.Single(result.Plan.WorkloadAdoption);
         Assert.Empty(result.Plan.ResourceManagement);
         Assert.Equal(effects is not null, result.Plan.RequiresSeparateWorkloadAdvance);
         Assert.Equal(new[] { "monitor", "service" }, result.Plan.Operations.Select(operation => operation.ResourceId).Order(StringComparer.Ordinal));
-        var repeated = await client.CreatePlanAsync(new() { ChangeSetId = replay.ChangeSet.ChangeSetId });
+        var repeated = await client.CreatePlanAsync(request);
         Assert.Equal(PlanningStatus.Planned, repeated.Status);
         Assert.Equal(result.Plan.Fingerprint, repeated.Plan.Fingerprint);
         Assert.Equal(result.Plan.WorkloadAdoption, repeated.Plan.WorkloadAdoption);
         var key = new PlanRequest { PlanId = result.Plan.PlanId };
         Assert.Equal(result.Plan, (await client.GetPlanAsync(key)).Plan);
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(key)).Status);
-        CommitDesiredStateRequest? competingCommit = null;
+        PlanRequest? competingCommit = null;
         if (effects is not null)
         {
             var alternative = envelope.DeepClone();
@@ -362,13 +356,11 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(ImportReply.OutcomeOneofCase.Created, alternativeImport.OutcomeCase);
             var alternativeRequest = request.Clone();
             alternativeRequest.Reference = alternativeImport.Created.Revision.Reference;
-            var alternativeChange = await client.CreateChangeSetAsync(alternativeRequest);
-            Assert.Equal(PlanningStatus.Created, alternativeChange.Status);
-            var alternativePlan = await client.CreatePlanAsync(new() { ChangeSetId = alternativeChange.ChangeSet.ChangeSetId });
+            var alternativePlan = await client.CreatePlanAsync(alternativeRequest);
             Assert.Equal(PlanningStatus.Planned, alternativePlan.Status);
-            competingCommit = new() { ChangeSetId = alternativeChange.ChangeSet.ChangeSetId, PlanId = alternativePlan.Plan.PlanId };
+            competingCommit = new() { PlanId = alternativePlan.Plan.PlanId };
         }
-        var committed = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = key.PlanId });
+        var committed = await client.CommitPlanAsync(key);
         if (effects is null)
         {
             Assert.Equal(CommitStatus.PlanInputUnavailable, committed.Status);
@@ -423,9 +415,9 @@ public sealed partial class DurableDeploymentPlanningTests
         var conflicting = await competingClient.ExecuteGenerationAsync(new()
         { DeploymentId = generation.DeploymentId, Generation = generation.Generation + 1 });
         Assert.Equal(GenerationExecutionStatus.ExecutionInProgress, conflicting.Status);
-        Assert.Equal(CommitStatus.Committed, (await competingClient.CommitDesiredStateAsync(
-            new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = key.PlanId })).Status);
-        Assert.Equal(CommitStatus.ExecutionInProgress, (await competingClient.CommitDesiredStateAsync(competingCommit!)).Status);
+        Assert.Equal(CommitStatus.Committed, (await competingClient.CommitPlanAsync(
+            key)).Status);
+        Assert.Equal(CommitStatus.PlanStale, (await competingClient.CommitPlanAsync(competingCommit!)).Status);
         foreach (var node in checkpoint.Progress.Nodes)
         {
             var operation = await client.GetOperationAsync(new() { DeploymentId = generation.DeploymentId,
@@ -438,16 +430,13 @@ public sealed partial class DurableDeploymentPlanningTests
         peerEnvelope["manifest"]!["spec"]!.AsObject().Remove("resources");
         var peerImport = await competingClient.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(peerEnvelope.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, peerImport.OutcomeCase);
-        var peerChange = await competingClient.CreateChangeSetAsync(new()
+        var peerPlan = await competingClient.CreatePlanAsync(new()
         {
             EnvironmentId = "initial", Precondition = PlanningPrecondition.ExpectedAbsence,
             Reference = peerImport.Created.Revision.Reference
         });
-        Assert.Equal(PlanningStatus.Created, peerChange.Status);
-        var peerPlan = await competingClient.CreatePlanAsync(new() { ChangeSetId = peerChange.ChangeSet.ChangeSetId });
         Assert.Equal(PlanningStatus.Planned, peerPlan.Status);
-        var peerCommit = await competingClient.CommitDesiredStateAsync(
-            new() { ChangeSetId = peerChange.ChangeSet.ChangeSetId, PlanId = peerPlan.Plan.PlanId });
+        var peerCommit = await competingClient.CommitPlanAsync(new() { PlanId = peerPlan.Plan.PlanId });
         Assert.Equal(CommitStatus.Committed, peerCommit.Status);
         var peer = new GenerationRequest { DeploymentId = peerCommit.Commit.DeploymentId, Generation = peerCommit.Commit.Generation };
         var peerClaim = await executionStore.AdmitAsync(ApplicationDeploymentId.Parse(peer.DeploymentId),
@@ -587,7 +576,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.True(resumed.Outcome == "submitted", "Submission outcome: " + resumed.Outcome + "/" + resumed.Reason + "/" + resumed.Stage);
         Assert.False(resumed.Progress.HasAppliedGeneration);
         Assert.Equal(held! with { Active = false }, await executionStore.FindAsync(deploymentId, generationId, default));
-        Assert.Equal(CommitStatus.ChangeSetStale, (await competingClient.CommitDesiredStateAsync(competingCommit!)).Status);
+        Assert.Equal(CommitStatus.PlanStale, (await competingClient.CommitPlanAsync(competingCommit!)).Status);
         Assert.Equal("submitted", (await client.SubmitGenerationAsync(generation)).Outcome);
         Assert.Equal(restartAfterStaleResponse is null ? 5 : 6, effects.Count);
         await CheckMissingOrMismatchedAdoptionReceiptAsync(contender.Services, deploymentId, generationId);
@@ -607,15 +596,13 @@ public sealed partial class DurableDeploymentPlanningTests
             "registry.example/app:successor";
         var next = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(successor.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, next.OutcomeCase);
-        var transition = await client.CreateChangeSetAsync(new()
+        var successorPlan = await client.CreatePlanAsync(new()
         {
             EnvironmentId = "initial",
             Reference = next.Created.Revision.Reference,
             Precondition = PlanningPrecondition.ExpectedGeneration,
             ExpectedGeneration = generation.Generation
         });
-        Assert.Equal(PlanningStatus.Created, transition.Status);
-        var successorPlan = await client.CreatePlanAsync(new() { ChangeSetId = transition.ChangeSet.ChangeSetId });
         Assert.Equal(PlanningStatus.Planned, successorPlan.Status);
         var successorKey = new PlanRequest { PlanId = successorPlan.Plan.PlanId };
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(successorKey)).Status);
@@ -733,13 +720,14 @@ public sealed partial class DurableDeploymentPlanningTests
         var second = secondHost.GetRequiredService<InternalDurableActions>();
         var id = Guid.Parse(deployment.ToString());
         var subject = new ProviderInput.Workload(ManifestLocalId.Create("api"), ManifestLocalId.Create("main"));
-        DurableChangeSetCommit accepted;
+        DurablePlanCommit accepted;
         SharedCredentialScope grant;
         await using (var arrange = await contexts.CreateDbContextAsync(token))
         {
             var row = await arrange.DeploymentGenerations.AsNoTracking().SingleAsync(
                 x => x.DeploymentId == id && x.Generation == generation.Value, token);
-            accepted = new(DeploymentChangeSetId.Parse(row.ChangeSetId.ToString()), DeploymentPlanId.Parse(row.PlanId.ToString()), deployment,
+            Assert.Null(row.ChangeSetId);
+            accepted = new(DeploymentPlanId.Parse(row.PlanId.ToString()), deployment,
                 generation, row.AcceptedAt, row.ActorId);
             var reference = DurableOperationGraphCodec.Decode(row.GraphJson).Nodes.First().References;
             var provider = Guid.Parse(reference.ProviderInstance.ToString());

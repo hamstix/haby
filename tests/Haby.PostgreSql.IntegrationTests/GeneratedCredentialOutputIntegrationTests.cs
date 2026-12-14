@@ -12,9 +12,9 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class ExactActionAdmissionTests
 {
-    private static DurableOperationKey MaterialKey(DurableChangeSetCommit commit) =>
+    private static DurableOperationKey MaterialKey(DurablePlanCommit commit) =>
         new(commit.DeploymentId, commit.Generation, OperationId.Create("10-material"));
-    private static DurableOperationKey ConsumerKey(DurableChangeSetCommit commit) =>
+    private static DurableOperationKey ConsumerKey(DurablePlanCommit commit) =>
         new(commit.DeploymentId, commit.Generation, OperationId.Create("20-dependent"));
     private static OperationOutputRef PasswordSelector => GeneratedCredentialContracts.PasswordFrom(OperationId.Create("10-material"));
     private static ManifestCatalogDbContext OutputContext(string connection) =>
@@ -365,8 +365,8 @@ public sealed partial class ExactActionAdmissionTests
             {
                 Assert.Equal(DurablePlanCurrentStatus.PlanInputUnavailable,
                     await act.GetRequiredService<IDurableDeploymentPlanner>().CheckPlanAsync(plan.Id, default));
-                Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await act.GetRequiredService<IDurableDesiredStateCommitter>()
-                    .CommitAsync(plan.ChangeSetId, plan.Id, "tester", default));
+                Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await ((PostgreSqlDurableDesiredStateCommitter)act
+                    .GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(plan.Id, "tester", default));
             }
             await using (var verify = OutputContext(connection))
             {

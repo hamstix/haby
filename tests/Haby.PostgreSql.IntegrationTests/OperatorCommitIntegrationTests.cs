@@ -72,7 +72,6 @@ public sealed partial class OperatorHostIntegrationTests
         }
         DurableCommitSummary original;
         DesiredGenerationSummary generation;
-        string retryPlan;
         try
         {
             await using (var host = await StartAsync(restricted, certificatePath))
@@ -85,36 +84,25 @@ public sealed partial class OperatorHostIntegrationTests
                 var client = OperatorTestCredentials.Client(channel);
                 var imported = await client.ImportAsync(new EnvelopeRequest { OriginalEnvelope = ByteString.CopyFrom(Envelope("durable-commit")) });
                 var reference = imported.Created.Revision.Reference;
-                async Task<string> Change() => (await client.CreateChangeSetAsync(new CreateChangeSetRequest
+                async Task<string> Plan() => (await client.CreatePlanAsync(new CreatePlanRequest
                 {
                     EnvironmentId = "pilot",
                     Reference = reference,
                     Precondition = PlanningPrecondition.ExpectedAbsence
-                })).ChangeSet.ChangeSetId;
-                async Task<string> Plan(string change) => (await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = change })).Plan.PlanId;
-                async Task<CommitReply> Commit(string change, string plan) => await client.CommitDesiredStateAsync(
-                    new CommitDesiredStateRequest { ChangeSetId = change, PlanId = plan },
+                })).Plan.PlanId;
+                async Task<CommitReply> Commit(string plan) => await client.CommitPlanAsync(new PlanRequest { PlanId = plan },
                     headers: new Grpc.Core.Metadata { { "x-actor-id", "untrusted-client" } });
-                var first = await Change();
-                var competing = await Change();
-                var firstPlan = await Plan(first);
-                var competingPlan = await Plan(competing);
-                Assert.Equal(CommitStatus.PlanDoesNotBelongToChangeSet, (await Commit(first, competingPlan)).Status);
-                Assert.Equal(CommitStatus.PlanNotFound, (await Commit(first, Guid.CreateVersion7().ToString())).Status);
-                Assert.Equal(CommitStatus.ChangeSetNotFound, (await Commit(Guid.CreateVersion7().ToString(), firstPlan)).Status);
+                var firstPlan = await Plan();
+                var unknown = Guid.CreateVersion7().ToString();
+                Assert.Equal(CommitStatus.PlanNotFound, (await Commit(unknown)).Status);
                 foreach (var malformed in new[] { "", "bad", Guid.NewGuid().ToString(), Guid.CreateVersion7().ToString().ToUpperInvariant() })
                 {
-                    Assert.Equal(CommitStatus.InvalidRequest, (await Commit(malformed, firstPlan)).Status);
-                    Assert.Equal(CommitStatus.InvalidRequest, (await Commit(first, malformed)).Status);
-                    Assert.Equal(CommitStatus.InvalidRequest, (await client.GetCommitAsync(new ChangeSetRequest { ChangeSetId = malformed })).Status);
+                    Assert.Equal(CommitStatus.InvalidRequest, (await Commit(malformed)).Status);
                     Assert.Equal(CommitStatus.InvalidRequest, (await client.GetGenerationAsync(new GenerationRequest { DeploymentId = malformed, Generation = 1 })).Status);
                 }
                 foreach (var number in new long[] { 0, -1 })
-                    Assert.Equal(CommitStatus.InvalidRequest, (await client.GetGenerationAsync(new GenerationRequest { DeploymentId = first, Generation = number })).Status);
-                Assert.Equal(CommitStatus.CommitNotFound, (await client.GetCommitAsync(new ChangeSetRequest { ChangeSetId = first })).Status);
-                Assert.Equal(CommitStatus.GenerationNotFound, (await client.GetGenerationAsync(new GenerationRequest { DeploymentId = first, Generation = 1 })).Status);
-                await client.ClosePlanAsync(new PlanRequest { PlanId = firstPlan });
-                Assert.Equal(CommitStatus.Closed, (await Commit(first, firstPlan)).Status);
+                    Assert.Equal(CommitStatus.InvalidRequest, (await client.GetGenerationAsync(new GenerationRequest { DeploymentId = unknown, Generation = number })).Status);
+                Assert.Equal(CommitStatus.GenerationNotFound, (await client.GetGenerationAsync(new GenerationRequest { DeploymentId = unknown, Generation = 1 })).Status);
                 await using (var past = new ServiceCollection().AddPostgreSqlManifestCatalog(connection)
                     .AddSingleton<TimeProvider, PastClock>().AddPostgreSqlProviderConfigurationCodec()
                     .AddSingleton<IProviderAliasResolver, PostgreSqlProviderAliasResolver>()
@@ -123,52 +111,47 @@ public sealed partial class OperatorHostIntegrationTests
                     .AddPostgreSqlDurableOperationJournal().AddPostgreSqlDurableOperationExecution()
                     .AddPostgreSqlDurableDeploymentPlanner().BuildServiceProvider())
                 {
-                    var expired = (await past.GetRequiredService<IDurableDeploymentPlanner>().CreatePlanAsync(
-                        DeploymentChangeSetId.Parse(first), "fixture", default)).Plan!;
-                    Assert.Equal(CommitStatus.Expired, (await Commit(first, expired.Id.ToString())).Status);
+                    var revision = ManifestRevisionRef.Create(ApplicationRecordId.Parse(reference.ApplicationRecordId),
+                        ManifestRevisionNumber.Create(reference.RevisionNumber));
+                    var expired = (await past.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateDirectPlanAsync(
+                        environment, revision, new DeploymentPrecondition.ExpectedAbsence(), "fixture", [], default)).Plan!;
+                    Assert.Equal(CommitStatus.Expired, (await Commit(expired.Id.ToString())).Status);
                 }
-                firstPlan = await Plan(first);
                 // Remove only the mutable alias through a fresh setup connection to model unavailable input.
                 await using (var mutableSetup = new NpgsqlConnection(connection))
                 {
                     await mutableSetup.OpenAsync();
                     await new NpgsqlCommand("DELETE FROM provider_aliases", mutableSetup).ExecuteNonQueryAsync();
                 }
-                Assert.Equal(CommitStatus.PlanInputUnavailable, (await Commit(first, firstPlan)).Status);
+                Assert.Equal(CommitStatus.PlanInputUnavailable, (await Commit(firstPlan)).Status);
                 var unavailableCheck = await client.GetPlanAsync(new PlanRequest { PlanId = firstPlan });
                 Assert.Equal(PlanningStatus.PlanInputUnavailable, unavailableCheck.Status);
                 AssertIntendedDatabase(unavailableCheck.Plan);
                 Assert.Equal(ProviderAliasChangeOutcome.Changed,
                     (await aliasStore.ChangeAsync(environment, alias, null, nextBinding, "fixture", default)).Outcome);
-                Assert.Equal(CommitStatus.PlanStale, (await Commit(first, firstPlan)).Status);
+                var drift = await Commit(firstPlan);
+                Assert.Equal(CommitStatus.PlanStale, drift.Status);
+                Assert.Equal(CommitPlanStaleReason.FrozenInputsChanged, drift.StaleReason);
                 await AssertCommitCatalog(connection, 0);
-                firstPlan = await Plan(first);
-                competingPlan = await Plan(competing);
-                var firstAlternative = await Plan(first);
-                var competingAlternative = await Plan(competing);
-                var results = await Task.WhenAll(Commit(first, firstPlan), Commit(competing, competingPlan));
+                firstPlan = await Plan();
+                var competingPlan = await Plan();
+                var results = await Task.WhenAll(Commit(firstPlan), Commit(competingPlan));
                 var accepted = Assert.Single(results, r => r.Status == CommitStatus.Committed);
-                var stale = Assert.Single(results, r => r.Status == CommitStatus.ChangeSetStale);
-                Assert.True(stale.HasActualGeneration);
-                Assert.Equal(1, stale.ActualGeneration);
+                Assert.Equal(CommitPlanStaleReason.DeploymentPreconditionChanged, Assert.Single(results, r => r.Status == CommitStatus.PlanStale).StaleReason);
                 original = accepted.Commit;
-                retryPlan = original.ChangeSetId == first ? firstAlternative : competingAlternative;
                 Assert.Equal(1, original.Generation);
                 Assert.StartsWith("operator-grant:", original.TechnicalActorId);
                 Assert.DoesNotContain(material, accepted.ToString());
-                // Ignore the initial response as a client would after losing it; retry different Plans concurrently.
-                var retries = await Task.WhenAll(Commit(original.ChangeSetId, original.PlanId), Commit(original.ChangeSetId, retryPlan));
-                Assert.All(retries, r => { Assert.Equal(CommitStatus.Committed, r.Status); Assert.Equal(original, r.Commit); });
-                // Even a no-longer-current alias cannot invalidate an existing commit.
+                var retries = await Task.WhenAll(Commit(original.PlanId), Commit(original.PlanId));
+                Assert.All(retries, r => { Assert.Equal(CommitStatus.Committed, r.Status); Assert.Equal(original, r.Commit); Assert.Equal(CommitPlanStaleReason.Unspecified, r.StaleReason); });
+                // A no-longer-current alias cannot invalidate an existing Plan receipt.
                 Assert.Equal(ProviderAliasChangeOutcome.Changed,
                     (await aliasStore.ChangeAsync(environment, alias, nextBinding, firstBinding, "fixture", default)).Outcome);
-                Assert.Equal(original, (await Commit(original.ChangeSetId, retryPlan)).Commit);
-                // ChangeSet staleness takes precedence when its Plan inputs have also changed.
-                var loser = original.ChangeSetId == first ? competing : first;
-                var loserPlan = original.ChangeSetId == first ? competingPlan : firstPlan;
-                Assert.Equal(CommitStatus.ChangeSetStale, (await Commit(loser, loserPlan)).Status);
-                var staleDescription = await client.GetPlanAsync(new PlanRequest { PlanId = loserPlan });
-                Assert.Equal(PlanningStatus.ChangeSetStale, staleDescription.Status);
+                Assert.Equal(original, (await Commit(original.PlanId)).Commit);
+                var loser = original.PlanId == firstPlan ? competingPlan : firstPlan;
+                Assert.Equal(CommitStatus.PlanStale, (await Commit(loser)).Status);
+                var staleDescription = await client.GetPlanAsync(new PlanRequest { PlanId = loser });
+                Assert.Equal(PlanningStatus.PlanStale, staleDescription.Status);
                 AssertIntendedDatabase(staleDescription.Plan);
                 generation = (await client.GetGenerationAsync(new GenerationRequest { DeploymentId = original.DeploymentId, Generation = 1 })).DesiredGeneration;
                 Assert.Equal(original.PlanId, generation.PlanId);
@@ -180,11 +163,10 @@ public sealed partial class OperatorHostIntegrationTests
             {
                 using var channel = Channel(restarted, certificate);
                 var client = OperatorTestCredentials.Client(channel);
-                Assert.Equal(original, (await client.GetCommitAsync(new ChangeSetRequest { ChangeSetId = original.ChangeSetId })).Commit);
+                Assert.Equal(original, (await client.CommitPlanAsync(new PlanRequest { PlanId = original.PlanId })).Commit);
                 Assert.Equal(generation, (await client.GetGenerationAsync(new GenerationRequest { DeploymentId = original.DeploymentId, Generation = 1 })).DesiredGeneration);
                 Assert.Equal(CommitStatus.GenerationNotFound, (await client.GetGenerationAsync(new GenerationRequest { DeploymentId = original.DeploymentId, Generation = 2 })).Status);
-                Assert.Equal(original, (await client.CommitDesiredStateAsync(new CommitDesiredStateRequest { ChangeSetId = original.ChangeSetId, PlanId = retryPlan })).Commit);
-                await NativeCommitSmoke(restarted.Urls.Single(), original, retryPlan, material);
+                await NativeCommitSmoke(restarted.Urls.Single(), original, material);
             }
             Assert.False(providerContact.IsCompleted, "Desired-state acceptance must never contact a Provider.");
             await AssertCommitCatalog(connection, 1);
@@ -243,20 +225,18 @@ public sealed partial class OperatorHostIntegrationTests
                 async Task<JsonDocument> Run(params string[] args) => JsonDocument.Parse(await RunNativeCommitCli(binary, host.Urls.Single(), args));
                 using var imported = await Run("manifest", "import", envelope);
                 var reference = imported.RootElement.GetProperty("data"u8).GetProperty("revision"u8).GetProperty("reference"u8);
-                using var change = await Run("changeset", "create", reference.GetProperty("applicationRecordId"u8).GetString()!,
+                using var planned = await Run("plan", "create", reference.GetProperty("applicationRecordId"u8).GetString()!,
                     reference.GetProperty("revisionNumber"u8).GetInt64().ToString(), "--expected-absence");
-                var id = change.RootElement.GetProperty("data"u8).GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()!;
-                using var planned = await Run("plan", "create", id);
                 plan = planned.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()!;
-                using var accepted = await Run("changeset", "commit", id, "--plan", plan);
+                using var accepted = await Run("plan", "commit", plan);
                 Assert.Equal("committed", accepted.RootElement.GetProperty("outcome"u8).GetString());
                 using var channel = Channel(host, certificate);
-                commit = (await OperatorTestCredentials.Client(channel).GetCommitAsync(new ChangeSetRequest { ChangeSetId = id })).Commit;
+                commit = (await OperatorTestCredentials.Client(channel).CommitPlanAsync(new PlanRequest { PlanId = plan })).Commit;
                 Assert.Equal(plan, commit.PlanId);
                 Assert.StartsWith("operator-grant:", commit.TechnicalActorId);
             }
             await using (var restarted = await StartAsync(connection, certificatePath))
-                await NativeCommitSmoke(restarted.Urls.Single(), commit, plan, material);
+                await NativeCommitSmoke(restarted.Urls.Single(), commit, material);
             Assert.False(providerContact.IsCompleted);
             await AssertCommitCatalog(connection, 1);
         }
@@ -267,7 +247,7 @@ public sealed partial class OperatorHostIntegrationTests
     {
         await using var check = new NpgsqlConnection(connection);
         await check.OpenAsync();
-        foreach (var table in new[] { "application_deployments", "application_deployment_generations", "change_set_commits", "durable_create_operations" })
+        foreach (var table in new[] { "application_deployments", "application_deployment_generations", "deployment_plan_commits", "durable_create_operations" })
             Assert.Equal(count, await new NpgsqlCommand("SELECT count(*) FROM " + table, check).ExecuteScalarAsync());
         foreach (var table in new[] { "durable_create_operation_attempts", "postgresql_database_recovery_decisions" })
             Assert.Equal(0L, await new NpgsqlCommand("SELECT count(*) FROM " + table, check).ExecuteScalarAsync());
@@ -276,7 +256,7 @@ public sealed partial class OperatorHostIntegrationTests
         Assert.Equal(1L, await new NpgsqlCommand("SELECT desired_generation FROM application_deployments", check).ExecuteScalarAsync());
         Assert.Equal(DBNull.Value, await new NpgsqlCommand("SELECT applied_generation FROM application_deployments", check).ExecuteScalarAsync());
         Assert.Equal(1L, await new NpgsqlCommand("SELECT generation FROM application_deployment_generations", check).ExecuteScalarAsync());
-        Assert.Equal(1L, await new NpgsqlCommand("SELECT generation FROM change_set_commits", check).ExecuteScalarAsync());
+        Assert.Equal(1L, await new NpgsqlCommand("SELECT generation FROM deployment_plan_commits", check).ExecuteScalarAsync());
         Assert.Equal("Pending", await new NpgsqlCommand("SELECT state FROM durable_create_operations", check).ExecuteScalarAsync());
         Assert.Equal(0L, await new NpgsqlCommand("SELECT attempt_number FROM durable_create_operations", check).ExecuteScalarAsync());
         Assert.Equal(DBNull.Value, await new NpgsqlCommand("SELECT dispatched_at FROM durable_create_operations", check).ExecuteScalarAsync());
@@ -325,7 +305,7 @@ public sealed partial class OperatorHostIntegrationTests
         finally { File.Delete(config); }
     }
 
-    private static async Task NativeCommitSmoke(string endpoint, DurableCommitSummary commit, string alternative, string material)
+    private static async Task NativeCommitSmoke(string endpoint, DurableCommitSummary commit, string material)
     {
         var binary = Environment.GetEnvironmentVariable("HABY_AOT_CLI_PATH");
         if (Environment.GetEnvironmentVariable("HABY_AOT_CLI_REQUIRED") == "1") Assert.False(string.IsNullOrEmpty(binary));
@@ -349,8 +329,7 @@ public sealed partial class OperatorHostIntegrationTests
             foreach (var format in new[] { "text", "json" })
                 foreach (var args in new string[][]
                 {
-                    ["changeset", "commit", commit.ChangeSetId, "--plan", alternative],
-                    ["changeset", "commit", "get", commit.ChangeSetId],
+                    ["plan", "commit", commit.PlanId],
                     ["deployment", "generation", "get", commit.DeploymentId, "1"]
                 })
                 {

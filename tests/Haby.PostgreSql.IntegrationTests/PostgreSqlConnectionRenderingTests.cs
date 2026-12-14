@@ -117,7 +117,7 @@ public sealed partial class ApplicationConfigurationTests
             var committer = services.GetRequiredService<IDurableDesiredStateCommitter>();
             var generation = (await committer.FindGenerationAsync(current.Commit.DeploymentId, current.Commit.Generation, default))!;
             Assert.Equal(frozen, generation.Inputs.Configuration);
-            Assert.Equal(current.Commit, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitAsync(saved.ChangeSetId, saved.Id, "retry", default)).Commit);
+            Assert.Equal(current.Commit, Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)committer).CommitDirectPlanAsync(saved.Id, "retry", default)).Commit);
             await using var readOnly = Services(current.Connection, full: true, access: true, queryTrap: new RenderingReadTrap());
             var renderer = new ConfigurationOutputRenderer(catalog, readOnly.GetRequiredService<IConfigurationOutputEvidence>());
             var references = new List<SecretRef>();

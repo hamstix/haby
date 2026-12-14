@@ -224,13 +224,9 @@ this decision does not authorize unsafe garbage collection in advance.
 ## Secret-storage dependency
 
 Provider administrative credentials use exact `SecretRef` identities under
-ADR-006. Its PostgreSQL SecretStore has the standard `Plaintext` and
-`EnvelopeEncrypted` protection modes. The first isolated active pilot may
-explicitly choose `Plaintext` once that mode is implemented and its database
-and backup access are restricted and documented. This does not make plaintext
-the default for other deployments. `Plaintext` exposes secret material to
-readers of the relevant database rows and backups; prefer
-`EnvelopeEncrypted` when that exposure is unacceptable. Neither mode permits
+ADR-006. They follow the same installation-wide policy as
+other recoverable secrets. The current Plaintext mode exposes material to
+database and backup readers. MasterKey is planned under #386. Neither mode permits
 plaintext in Provider configuration revisions, Plans, generations, diagnostics
 or ordinary read APIs. Active-pilot execution requires an implemented storage
 mode and an explicit operational decision about its threat and backup boundary.

@@ -68,11 +68,7 @@ public sealed partial class DurableDeploymentPlanningTests
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         if (fault != "version-only") envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
         var reference = await ImportUpdate(services, envelope);
-        var change = await UpdateChange(services, scenario, reference);
-        var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        var plan = (await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateInternalPlanAsync(change.Id, "tester", default, handlers)).Plan!;
-        var accepted = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
-            .CommitInternalAsync(change.Id, plan.Id, "tester", default, handlers)).Commit;
+        var (plan, accepted) = await AcceptDirectUpdate(services, scenario, reference);
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var configuration = ConfigurationPreparation(services).Preparation;
         var update = new UpdateSubmissionFixture(); var identity = new IdentityFixture { Exists = true }; var create = new ConfiguredSubmissionFixture();
@@ -187,11 +183,7 @@ public sealed partial class DurableDeploymentPlanningTests
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
         var reference = await ImportUpdate(services, envelope);
-        var change = await UpdateChange(services, scenario, reference);
-        var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        var plan = (await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateInternalPlanAsync(change.Id, "tester", default, handlers)).Plan!;
-        var accepted = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
-            .CommitInternalAsync(change.Id, plan.Id, "tester", default, handlers)).Commit;
+        var (plan, accepted) = await AcceptDirectUpdate(services, scenario, reference);
         var preparation = ConfigurationPreparation(services).Preparation;
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var initialDeployment = new ConfiguredSubmissionFixture(); var identity = new IdentityFixture();

@@ -6,6 +6,7 @@ public sealed partial class ManifestCatalogDbContext
 {
     internal DbSet<ProtectedApplicationCredentialRow> ProtectedApplicationCredentials => Set<ProtectedApplicationCredentialRow>();
     internal DbSet<ResourceObservationReceiptRow> ResourceObservationReceipts => Set<ResourceObservationReceiptRow>();
+    internal DbSet<DirectPlanImportGroupRow> DirectPlanImportGroups => Set<DirectPlanImportGroupRow>();
 
     private static void ConfigureApplicationCredentials(ModelBuilder model)
     {
@@ -23,6 +24,17 @@ public sealed partial class ManifestCatalogDbContext
             e.HasOne<DeploymentGenerationRow>().WithMany().HasForeignKey(x => new { DeploymentId = x.Deployment, Generation = x.Generation })
                 .OnDelete(DeleteBehavior.Restrict);
         });
+        model.Entity<DirectPlanImportGroupRow>(e =>
+        {
+            e.ToTable("direct_plan_import_groups");
+            e.HasKey(x => new { x.Plan, x.Group });
+            e.Property(x => x.Plan).HasColumnName("plan_id");
+            e.Property(x => x.Group).HasColumnName("group_id");
+            e.Property(x => x.Input).HasColumnName("input").HasColumnType("text");
+            e.Property(x => x.CredentiallessFormat).HasColumnName("credentialless_input_format").HasMaxLength(128);
+            e.Property(x => x.CredentialResource).HasColumnName("credential_resource").HasMaxLength(63);
+            e.HasOne<DurablePlanRow>().WithMany().HasForeignKey(x => x.Plan).OnDelete(DeleteBehavior.Cascade);
+        });
         model.Entity<ProtectedApplicationCredentialRow>(e =>
         {
             e.ToTable("protected_application_credentials", t =>
@@ -30,6 +42,8 @@ public sealed partial class ManifestCatalogDbContext
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasColumnName("id");
             e.Property(x => x.Request).HasColumnName("request_id");
+            e.Property(x => x.CandidatePlan).HasColumnName("candidate_plan_id");
+            e.HasOne<DurablePlanRow>().WithMany().HasForeignKey(x => x.CandidatePlan).OnDelete(DeleteBehavior.Cascade);
             e.Property(x => x.Environment).HasColumnName("environment_record_id");
             e.Property(x => x.Application).HasColumnName("application_record_id");
             e.Property(x => x.Resource).HasColumnName("resource_local_id").HasMaxLength(63);
@@ -47,10 +61,20 @@ public sealed partial class ManifestCatalogDbContext
     }
 }
 
+internal sealed class DirectPlanImportGroupRow
+{
+    public Guid Plan { get; set; }
+    public Guid Group { get; set; }
+    public string Input { get; set; } = "";
+    public string? CredentiallessFormat { get; set; }
+    public string? CredentialResource { get; set; }
+}
+
 internal sealed class ProtectedApplicationCredentialRow
 {
     public Guid Id { get; set; }
     public Guid Request { get; set; }
+    public Guid? CandidatePlan { get; set; }
     public Guid Environment { get; set; }
     public Guid Application { get; set; }
     public string Resource { get; set; } = "";

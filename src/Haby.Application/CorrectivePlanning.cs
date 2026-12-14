@@ -6,7 +6,7 @@ using Haby.Domain;
 namespace Haby.Application;
 
 /// <summary>Explicit exact incomplete-generation intent; never an execution capability.</summary>
-public sealed record CorrectiveChangeSetIntent(ApplicationDeploymentId Deployment, DeploymentGeneration ExpectedIncompleteDesiredGeneration);
+public sealed record CorrectivePlanningIntent(ApplicationDeploymentId Deployment, DeploymentGeneration ExpectedIncompleteDesiredGeneration);
 
 internal interface IInternalWorkloadCorrectionPlanner
 {
@@ -107,7 +107,7 @@ internal sealed record CorrectivePublication(Guid Permission, Guid Binding, Guid
 internal sealed record CorrectivePreparation(long Generation, string Component, string Workload, string Document,
     Guid Revision, Guid Checkpoint, string InputFingerprint);
 internal sealed record CorrectiveDocument(int Version, Guid Deployment, long ExpectedDesired, long? LastApplied,
-    Guid OriginalPlan, Guid OriginalChangeSet, string OriginalFingerprint, Guid ResourcesReady, string ResourceProof,
+    Guid OriginalPlan, Guid? OriginalChangeSet, string OriginalFingerprint, Guid ResourcesReady, string ResourceProof,
     CorrectiveMember[] Members, WorkloadUpdateObject[] Objects, WorkloadUpdateBinding[] Bindings,
     CorrectivePublication[] Publications, CorrectivePreparation[] Preparations, string[] InheritedInventoryHashes);
 internal sealed class CorrectiveInventory
@@ -157,9 +157,9 @@ internal sealed class CorrectiveInventory
 }
 internal static class CorrectiveIntentCodec
 {
-    internal static string? Encode(CorrectiveChangeSetIntent? value) => value is null ? null :
+    internal static string? Encode(CorrectivePlanningIntent? value) => value is null ? null :
         JsonSerializer.Serialize(new CorrectiveIntentDocument(1, Guid.Parse(value.Deployment.ToString()), value.ExpectedIncompleteDesiredGeneration.Value), CorrectiveMetadata.Default.CorrectiveIntentDocument);
-    internal static CorrectiveChangeSetIntent? Decode(string? json)
+    internal static CorrectivePlanningIntent? Decode(string? json)
     {
         if (json is null) return null;
         try

@@ -54,8 +54,8 @@ public sealed partial class ApplicationGenerationTests
         var envelope = PostgreSqlPairPlanningTests.Example();
         envelope["manifest"]!["spec"]!["resources"]!["db"]!["properties"]!["name"] = "exact_" + Guid.NewGuid().ToString("N");
         var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFrom(PostgreSqlPairPlanningTests.Bytes(envelope)) });
-        var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = imported.Created.Revision.Reference, Precondition = PlanningPrecondition.ExpectedAbsence });
-        var original = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        var request = new CreatePlanRequest { EnvironmentId = "pilot", Reference = imported.Created.Revision.Reference, Precondition = PlanningPrecondition.ExpectedAbsence };
+        var original = await client.CreatePlanAsync(request);
         Assert.Equal(PlanningStatus.Planned, original.Status);
         foreach (var revision in new[] { 1L, 2L })
             Assert.Equal(ResourceNamingStatus.Created, (await client.CreateResourceNamingAsync(new() { Reference = new() { Environment = "pilot", Name = "literal", Revision = revision }, DeclarationJson = "{\"mode\":\"exact\"}" })).Status);
@@ -82,7 +82,7 @@ public sealed partial class ApplicationGenerationTests
         var winner = Assert.Single(race, r => r.Status == ResourceNamingStatus.Changed);
         Assert.Single(race, r => r.Status == ResourceNamingStatus.StaleExpectation);
         Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = original.Plan.PlanId })).Status);
-        Assert.Equal(CommitStatus.PlanStale, (await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = original.Plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.PlanStale, (await client.CommitPlanAsync(new() { PlanId = original.Plan.PlanId })).Status);
         var repeat = await client.SelectResourceNamingAsync(Select(winner.Revision, winner.Token));
         Assert.Equal(ResourceNamingStatus.Unchanged, repeat.Status);
         Assert.Equal(winner.Token, repeat.Token); Assert.Equal(winner.Actor, repeat.Actor); Assert.Equal(winner.ChangedAtUtc, repeat.ChangedAtUtc);
@@ -90,18 +90,19 @@ public sealed partial class ApplicationGenerationTests
         Assert.Equal(ResourceNamingStatus.RevisionNotFound, (await client.SelectResourceNamingAsync(Select(999, winner.Token))).Status);
         var wrong = Select(winner.Revision, winner.Token); wrong.ExpectedProviderInstanceId = ProviderInstanceId.New().ToString();
         Assert.Equal(ResourceNamingStatus.StaleExpectation, (await client.SelectResourceNamingAsync(wrong)).Status);
-        var beforeReturn = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        var beforeReturn = await client.CreatePlanAsync(request);
         var other = await client.SelectResourceNamingAsync(Select(winner.Revision == 1 ? 2 : 1, winner.Token));
         Assert.Equal(ResourceNamingStatus.Changed, other.Status);
         var returned = await client.SelectResourceNamingAsync(Select(winner.Revision, other.Token));
         Assert.Equal(ResourceNamingStatus.Changed, returned.Status);
         Assert.NotEqual(winner.Token, returned.Token);
         Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = beforeReturn.Plan.PlanId })).Status);
-        var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        var plan = await client.CreatePlanAsync(request);
         Assert.Equal(PlanningStatus.Planned, plan.Status);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = plan.Plan.PlanId })).Status);
+        var committed = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
+        Assert.Equal(CommitStatus.Committed, committed.Status);
         var saved = (await host.Services.GetRequiredService<IDurableDeploymentPlanner>().FindPlanAsync(DeploymentPlanId.Parse(plan.Plan.PlanId), default))!;
-        var receipt = (await host.Services.GetRequiredService<IDurableDesiredStateCommitter>().FindCommitAsync(DeploymentChangeSetId.Parse(change.ChangeSet.ChangeSetId), default))!;
+        var receipt = committed.Commit;
         var logical = (string)envelope["manifest"]!["spec"]!["resources"]!["db"]!["properties"]!["name"]!;
         Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = receipt.DeploymentId.ToString(), Generation = 1 })).Status);
         Assert.NotNull(await DatabaseOid(logical));
@@ -145,12 +146,12 @@ public sealed partial class ApplicationGenerationTests
             ExpectedAbsence = true
         })).Status);
         var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFrom(PostgreSqlPairPlanningTests.Bytes(PostgreSqlPairPlanningTests.Example())) });
-        var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = imported.Created.Revision.Reference, Precondition = PlanningPrecondition.ExpectedAbsence });
+        var request = new CreatePlanRequest { EnvironmentId = "pilot", Reference = imported.Created.Revision.Reference, Precondition = PlanningPrecondition.ExpectedAbsence };
         await using (var corrupt = Context(catalog.Connection))
             await corrupt.ResourceNamingPolicies.ExecuteUpdateAsync(s => s.SetProperty(x => x.Snapshot, "{\"version\":99}"));
         Assert.Equal(ResourceNamingStatus.StoreUnavailable, (await client.GetResourceNamingAsync(new() { Environment = "pilot", Name = "contour", Revision = 1 })).Status);
         Assert.Equal(ResourceNamingStatus.StoreUnavailable, (await client.GetResourceNamingSelectionAsync(new() { Environment = "pilot", Alias = "postgresql.primary" })).Status);
-        Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Status);
+        Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(request)).Status);
         await using (var verify = Context(catalog.Connection))
         { Assert.Empty(await verify.DurablePlans.ToArrayAsync()); Assert.Empty(await verify.GeneratedCredentialSlots.ToArrayAsync()); }
         await host.StopAsync();
@@ -164,17 +165,17 @@ public sealed partial class ApplicationGenerationTests
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), PostgreSqlPairPlanningTests.Catalog, TimeProvider.System)
             .ExecuteAsync(PostgreSqlPairPlanningTests.Bytes(PostgreSqlPairPlanningTests.Example()), "tester"));
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(catalog.Environment, imported.ManifestRevisionRef.ApplicationRecordId, imported.ManifestRevisionRef,
-            new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-        var plan = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(catalog.Environment, imported.ManifestRevisionRef,
+            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
         await using var blocker = new NpgsqlConnection(catalog.Connection); await blocker.OpenAsync();
         await using var transaction = await blocker.BeginTransactionAsync();
         var lockKey = $"haby-naming:{Guid.Parse(catalog.Environment.ToString()):N}:postgresql.primary";
         await using (var command = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", blocker, transaction))
         { command.Parameters.AddWithValue(lockKey); await command.ExecuteNonQueryAsync(); }
         using var cancellation = new CancellationTokenSource();
-        var commit = services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "tester", cancellation.Token).AsTask();
+        var commit = committer.CommitDirectPlanAsync(plan.Id, "tester", cancellation.Token).AsTask();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         await using (var observer = new NpgsqlConnection(catalog.Connection))
         {
@@ -192,12 +193,12 @@ public sealed partial class ApplicationGenerationTests
         await transaction.RollbackAsync();
         await using (var verify = Context(catalog.Connection))
         {
-            Assert.Empty(await verify.ApplicationDeployments.ToArrayAsync()); Assert.Empty(await verify.ChangeSetCommits.ToArrayAsync());
+            Assert.Empty(await verify.ApplicationDeployments.ToArrayAsync()); Assert.Empty(await verify.DeploymentPlanCommits.ToArrayAsync());
             Assert.Empty(await verify.DeploymentGenerations.ToArrayAsync()); Assert.Empty(await verify.DurableOperations.ToArrayAsync());
             Assert.Empty(await verify.ResourceManagement.ToArrayAsync()); Assert.Empty(await verify.GeneratedCredentialSlots.ToArrayAsync());
         }
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Id, default));
-        Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "tester", default));
+        Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default));
     }
 
 }

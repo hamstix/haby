@@ -2,6 +2,9 @@
 
 - Status: Accepted
 - Date: 2026-09-21
+- Amended 2026-12-13. One installation-wide policy replaces the proposed
+  envelope-only encrypted design. [#386](https://github.com/hamstix/haby/issues/386)
+  tracks the encrypted implementation before production.
 
 ## Context
 
@@ -57,7 +60,7 @@ version number.
 and hash code use both identifiers. A stored reference always pins an exact
 version; it cannot mean `current`, `latest` or another mutable alias. Secret
 rotation creates a new SecretVersion and therefore a different `SecretRef`.
-KEK rotation does not change the referenced SecretVersion or its `SecretRef`.
+Master-key rotation does not change the referenced SecretVersion or its `SecretRef`.
 
 Environment, owner, purpose, storage backend, external path and secret material
 are not fields of `SecretRef`. They remain in Secret and SecretVersion metadata
@@ -82,104 +85,83 @@ storage mechanism. When a plugin generates a password or token, it writes the
 value directly to the secret service and returns a `SecretRef`. It must not
 return the plaintext through an ordinary generated-value contract.
 
-### PostgreSQL secret storage has two standard protection modes
+### One protection policy per installation
 
-The standard PostgreSQL SecretStore supports two protection modes under the
-same Secret and SecretRef domain contract:
+The current Host uses PostgreSQL Plaintext. Keep it supported indefinitely.
+Anyone who can read the relevant rows or backups can recover the material.
+Restrict both accordingly. Plaintext requires no encryption key.
 
-- `Plaintext` stores recoverable secret material in PostgreSQL without
-  application-level encryption. It is a fully supported mode, not a pilot-only
-  exception or a compatibility fallback.
-- `EnvelopeEncrypted` stores application-level encrypted secret material in
-  PostgreSQL, with key-encryption material kept outside that database.
+MasterKey is the planned primary production mode. Implement it before production
+rollout. An installation may explicitly choose Plaintext. Never switch modes
+implicitly on upgrade, configuration failure, missing keys or decryption errors.
 
-The modes may be implemented in separate increments. This decision does not
-claim that either mode is already implemented, select the initial write-mode
-default, or define an operator configuration key. Those implementation choices
-must be explicit before secret writes are enabled.
+One setting and one implementation cover all Hosts using the catalog and all
+recoverable values, including Provider credentials, generated and imported
+logins, configuration and shared secrets, and private Plan candidates. Apply
+the policy to direct persistence paths too. There are no per-kind, Environment,
+Provider, Resource or Plan overrides. Hash-only token verifiers remain hashes.
+Storage protection does not change authorization, delivery or redaction.
 
-**Security warning:** In `Plaintext` mode, a party able to read the relevant
-database rows or a database backup can recover the secrets. Restrict database
-and backup access and handle both as secret-bearing assets. Prefer
-`EnvelopeEncrypted` whenever the threat model includes database or backup
-readers. Database or disk encryption can add protection against other threats,
-but does not provide the same boundary against an authorized database reader.
+### Replaceable protection boundary (design for #386)
 
-Every persisted SecretVersion records its protection format and format version.
-The reader interprets that version using its stored format, never the current
-write-mode setting. Changing the write mode affects new writes only; it does
-not silently convert existing versions. A future explicit re-protection
-procedure must preserve the logical SecretVersion identity and its SecretRef
-when the secret material is unchanged. Its exact migration and recovery
-procedure remains a follow-up decision.
+Keep the existing ISecretStore responsible for storage and resolution. A trusted
+Host selects one protector at composition time. The following is the proposed
+public shape, not an API shipped by #380.
 
-### Envelope-encrypted PostgreSQL mode
+```csharp
+public interface ISecretProtector
+{
+    string FormatId { get; }
+    int FormatVersion { get; }
+    ValueTask<ProtectedPayload> ProtectAsync(
+        SecretProtectionContext context, SecretMaterial material,
+        CancellationToken cancellationToken);
+    ValueTask<SecretMaterial> UnprotectAsync(
+        SecretProtectionContext context, ProtectedPayload payload,
+        CancellationToken cancellationToken);
+}
+```
 
-In `EnvelopeEncrypted` mode, each SecretVersion uses a new cryptographically
-random data-encryption key (DEK). Haby encrypts the payload with AES-256-GCM and
-wraps the DEK with a key-encryption key (KEK). PostgreSQL stores only:
+ProtectedPayload carries a format identifier, version and bounded opaque bytes.
+The selected implementation owns its encoding, key acquisition and algorithm.
+A format marker checks compatibility. It cannot authorize switching protectors
+or loading arbitrary code. All Hosts must agree on the installation policy.
+Reject mismatches before writing. Unknown formats and failed authentication
+must never return unprotected bytes.
 
-- ciphertext;
-- nonce and authentication tag;
-- wrapped DEK;
-- encryption format and algorithm version;
-- KEK provider, key ID and key version;
-- non-confidential SecretVersion metadata.
+SecretProtectionContext is a closed set of typed scopes derived by Haby from
+trusted records. Include Environment, owner and purpose plus exact Secret and
+SecretVersion identifiers for permanent values. For candidates bind Plan, group,
+Resource, purpose and input slot. Keep scope outside caller control. Authenticate
+scope and format with encrypted payloads. When the scope changes, verify the old
+scope and protect the material under the new scope within the ownership transition.
+Do not relabel ciphertext. Preserve the access checks of ADR-071 in both modes.
 
-Authenticated additional data binds the ciphertext to the Secret ID,
-SecretVersion, environment, owner, purpose and encryption-format version. This
-prevents an encrypted payload from being silently moved to a different record or
-scope.
+Downstream Hosts can replace the built-in encrypted implementation through
+public trusted composition, including a different authenticated algorithm and
+key integration. The generic contract exposes no raw keys, vendor types, EF
+entities, algorithm-specific columns or per-call algorithm selection. No dynamic
+discovery. A second test implementation must work without changing the engine,
+schema, Resource adapters or CLI. Do not introduce unused interfaces in #380.
 
-The design supports cryptographic agility through persisted format and algorithm
-versions. New writes use the current approved format; old formats remain
-readable only for a controlled migration period.
+### Built-in MasterKey mode
 
-### The KEK is outside PostgreSQL in encrypted mode
+Use a cryptographically random 256-bit master key with AES-256-GCM. Ensure
+nonce uniqueness across writers and restarts for each key. Authenticate every
+record and reject a failed tag before exposing material. Specify key usage limits
+and recovery procedures before enabling encrypted writes. A separate data key
+per row, key wrapping service and automatic rotation are outside the first scope.
 
-No usable KEK is stored in the Haby database or its backups. An encrypted
-standalone deployment reads a versioned key ring from an operator-provided
-bootstrap source such as:
+Supply the master key separately, initially through a read-only mounted file.
+Never store it in the catalog or its backups. Never generate a replacement on
+startup. Back up the key separately and test a complete restore. Losing the
+only usable key makes the encrypted secrets unrecoverable.
 
-- a read-only mounted file;
-- a Docker secret;
-- a Kubernetes Secret volume;
-- an operating-system protected store.
-
-An environment variable may be supported for local development or compatibility
-but is not the recommended production source. Haby must not automatically write
-the bootstrap key into the same PostgreSQL database that contains the encrypted
-payloads.
-
-Loss of every KEK version capable of unwrapping stored DEKs makes the affected
-secret versions unrecoverable. Backup and restore procedures must therefore
-cover the PostgreSQL data and the external key ring separately and must test a
-complete restore.
-
-### Secret storage and key protection are separate contracts
-
-M2 defines transport- and persistence-neutral abstractions with byte-oriented
-secret material and cancellation-aware operations:
-
-- `ISecretStore` stores, resolves and removes versioned secret payloads;
-- `IKeyEncryptionProvider` wraps, unwraps and rewraps DEKs.
-
-Neither contract exposes EF Core entities, ASP.NET Core types, gRPC-generated
-types or a vendor SDK. Providers are selected through trusted Haby configuration
-and composed at build time under ADR-003.
-
-The first PostgreSQL implementation may support `Plaintext` before
-`EnvelopeEncrypted`; the latter also requires a local bootstrap key-ring
-provider. `IKeyEncryptionProvider` is not required to read or write plaintext
-versions. External implementations may later provide:
-
-- Vault or OpenBao KV storage through `ISecretStore`;
-- Vault or OpenBao Transit, or a cloud KMS, through
-  `IKeyEncryptionProvider`.
-
-Dynamic credentials with leases, renewal and revocation have a different
-lifecycle. If required, they will use a separate leased-credential issuer
-contract rather than being hidden behind `ISecretStore`.
+A policy or algorithm change requires an explicit installation-wide transition.
+Changing settings alone must not leave new and old writes in different modes.
+Retain format metadata for validation and controlled conversion. Preserve logical
+identities and SecretRefs. Define conversion, interruption and recovery before
+supporting a change on populated catalogs. No automatic catalog reset.
 
 ### Secret material remains controlled outside its selected storage mode
 
@@ -209,9 +191,9 @@ requires a separate permission, explicit audit and a new decision.
 
 ### Key rotation and secret rotation are distinct
 
-KEK rotation changes key protection without changing the logical secret. Haby
-rewraps DEKs under the new KEK, records durable progress and retains the old KEK
-until every required version has been rewrapped and verified.
+Changing a master key requires explicit re-protection of existing encrypted
+payloads and verification before retiring the previous key. It preserves logical
+secret identities. Automated key rotation is deferred.
 
 Secret rotation creates a new SecretVersion and can require external resource
 changes and workload rollout. It uses the normal plan, operation, audit and
@@ -224,8 +206,10 @@ operations.
 
 ### External stores are deferred implementations
 
-M2 establishes the domain model and interfaces. Subsequent work implements the
-standard PostgreSQL storage modes in separately testable increments. Haby does
+Dynamic credentials with leases, renewal and revocation require a separate
+issuer contract. Keep that lifecycle outside the storage and protection APIs.
+
+The storage and protection contracts remain independent. Haby does
 not require Vault, OpenBao or a cloud KMS for its first usable distribution.
 
 External adapters are planned with standard provider integrations after the
@@ -244,14 +228,12 @@ same provider it unlocks.
 ### Positive
 
 - A standalone Haby installation can use the `Plaintext` mode with PostgreSQL
-  alone; `EnvelopeEncrypted` additionally requires separately supplied key
+  alone; `MasterKey` additionally requires separately supplied key
   material.
-- In `EnvelopeEncrypted` mode, a database dump alone does not disclose secret
-  plaintext without the KEK.
+- In `MasterKey` mode, a database dump alone does not disclose secret
+  plaintext without the master key.
 - Plugins, manifests and configuration history exchange stable references
   instead of confidential values.
-- KEK rotation can rewrap small DEKs instead of decrypting and re-encrypting all
-  payloads.
 - External secret stores and KMS products can be added without changing the
   domain model or configuration-document format.
 - Secret rotation participates in the same durable operation and audit model as
@@ -261,16 +243,15 @@ same provider it unlocks.
 
 - `Plaintext` mode exposes secret material to readers of its database rows and
   backups. It must not be represented as equivalent to encrypted storage.
-- In `EnvelopeEncrypted` mode, operators must back up, restore and rotate a key
-  ring separately from PostgreSQL.
-- Losing the key ring permanently loses affected encrypted secrets.
-- A compromised Haby process that is authorized to unwrap keys can still read
-  plaintext; envelope encryption primarily protects the database and backups,
-  not a fully compromised runtime.
+- In `MasterKey` mode, operators must back up, restore and rotate the key
+  separately from PostgreSQL.
+- Losing the only key permanently loses affected encrypted secrets.
+- A compromised Haby process that is authorized to decrypt secrets can still read
+  plaintext; storage encryption cannot protect against a fully compromised runtime.
 - Just-in-time materialization makes secret-backend availability part of
   provisioning and workload startup.
 - Searching, sorting or comparing secrets by plaintext is not supported.
-- Secret replacement, KEK rewrap and external credential rotation require
+- Secret replacement, key replacement and external credential rotation require
   explicit operational state and tests.
 
 ## Rejected alternatives
@@ -288,10 +269,10 @@ as an encrypted mode under another name.
 This makes the first OSS deployment operationally heavier and introduces an
 availability and bootstrap dependency before the secret model has been proven.
 
-### Store the KEK in the same PostgreSQL database
+### Store the master key in the same PostgreSQL database
 
 An attacker obtaining the database would obtain both encrypted values and the
-material needed to decrypt them, defeating the main purpose of envelope
+material needed to decrypt them, defeating the main purpose of storage
 encryption.
 
 ### Use one interface for storage, encryption and leased credentials
@@ -312,7 +293,7 @@ materialized only at a controlled delivery boundary.
 
 Separate ADRs are required before adding:
 
-- a default write-mode policy and operator configuration contract;
+- the concrete operator configuration and activation contract;
 - an explicit plaintext-to-encrypted re-protection and recovery procedure;
 - a production external KV secret-store adapter;
 - a Transit or cloud-KMS key-encryption provider;

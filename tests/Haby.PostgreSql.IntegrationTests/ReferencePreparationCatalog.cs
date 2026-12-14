@@ -28,7 +28,7 @@ internal static class ReferencePreparationCatalog
         var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == exact.Generation);
         diagnostic?.Predicate(ReferencePreparationPredicate.CatalogAccepted);
         Assert.True(source.InternalEffects); Assert.Equal(nameof(DesiredPresence.Present), source.Presence);
-        Assert.Equal(accepted.ChangeSetId, source.ChangeSetId.ToString()); Assert.Equal(accepted.PlanId, source.PlanId.ToString());
+        Assert.Null(source.ChangeSetId); Assert.Equal(accepted.PlanId, source.PlanId.ToString());
         Assert.Equal(accepted.TechnicalActorId, source.ActorId);
         Assert.Equal(revision.ApplicationRecordId, source.ApplicationRecordId.ToString()); Assert.Equal(revision.RevisionNumber, source.RevisionNumber);
         var inputs = source.Inputs(); var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
@@ -56,10 +56,8 @@ internal static class ReferencePreparationCatalog
             originals.Add(Assert.Single(originalProof.Resources, x => x.Resource == reuse.Resource.Value));
         }
         var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == deployment);
-        var superseded = await (from audit in db.ImportSupersessions.AsNoTracking()
-                                join successor in db.OperatorImportRequestRecords.AsNoTracking() on audit.SuccessorRequest equals successor.Id
-                                where successor.ExpectedDeployment == deployment && successor.ExpectedGeneration == exact.Generation && audit.Deployment == deployment
-                                select audit).AnyAsync();
+        var superseded = await db.Set<UnusedWorkloadSupersessionRow>().AsNoTracking()
+            .AnyAsync(link => link.DeploymentId == deployment && link.Generation == exact.Generation);
         return new(deployment, source.Generation, owner.DesiredGeneration, owner.AppliedGeneration, superseded,
             source.Fingerprint, checkpoint.FormatVersion, ready, graph.ReusedResources, graph.RetainedResources,
             inputs.Acquisitions.Resources.Where(x => x.Mode == ResourceAcquisitionMode.Reference).Select(x => x.Resource.Value).Order(StringComparer.Ordinal).ToArray(), originals);

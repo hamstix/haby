@@ -1,5 +1,11 @@
 # Explicit incomplete-generation corrective planning
 
+> **Historical planning examples.** The current Host and CLI use direct Plans
+> under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
+> [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
+> and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
+> for current commands and request shapes.
+
 Issue [#318](https://github.com/hamstix/haby/issues/318) implements the contracts and
 catalog capture portion of [#317](https://github.com/hamstix/haby/issues/317).
 It does not accept a corrective desired generation or execute any effect.

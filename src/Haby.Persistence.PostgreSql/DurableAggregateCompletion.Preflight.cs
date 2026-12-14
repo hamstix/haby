@@ -125,7 +125,39 @@ internal static partial class DurableAggregateCompletion
                 var revision = await db.Revisions.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationRecordId == row.ApplicationRecordId && x.LocalRevisionNumber == row.RevisionNumber, token);
                 if (revision is null) return null;
                 var spec = NormalizedSnapshotCodec.Decode(revision.Snapshot, revision.InputApiVersion, revision.NormalizedModelVersion, revision.ApplicationId, revision.SnapshotFormatVersion);
+                var confirmedImportSource = false;
+                var sourceReuses = target.ReusedResources.Where(x => x.SourceGeneration == number).ToArray();
+                if (closure is null && number != generation && sourceReuses.Length > 0 && graph.Baseline is not null &&
+                    !row.InternalEffects && graph.ObservationGroups.Count == 2)
+                {
+                    confirmedImportSource = target.Baseline?.ConfirmedImportGeneration == number;
+                    if (!confirmedImportSource)
+                    {
+                        // A subsequent ordinary generation uses its actual Applied baseline.
+                        // The original incomplete producer still needs its exact earlier accepted replacement.
+                        confirmedImportSource = true;
+                        foreach (var reuse in sourceReuses)
+                        {
+                            var identity = managed.Single(x => x.Id == reuse.ManagementId);
+                            if (await ResourceContinuity.AcceptedReplacementReuseAsync(db, row, identity, token) != reuse)
+                            {
+                                confirmedImportSource = false;
+                                break;
+                            }
+                        }
+                    }
+                }
                 var selected = closure is null ? graph.Nodes : graph.Nodes.Where(x => closure.Contains(x.Id)).ToArray();
+                if (confirmedImportSource)
+                {
+                    // Current continuity has already proved these members and their original receipt.
+                    var resources = sourceReuses.Select(x => x.Resource).ToHashSet();
+                    selected = graph.Nodes.Where(x => resources.Contains(x.ResourceId)).ToArray();
+                    var ids = selected.Select(x => x.Id).ToHashSet();
+                    var groups = graph.ObservationGroups.Where(x => x.Operations.Any(ids.Contains)).ToArray();
+                    if (ids.Count == 0 || !groups.SelectMany(x => x.Operations).ToHashSet().SetEquals(ids) ||
+                        groups.Any(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain)) return null;
+                }
                 foreach (var node in selected)
                 {
                     if (!spec.Spec.Resources.TryGetValue(node.ResourceId, out var resource) || resource.Type != node.Action.Admission.ResourceContract || resource.ProviderRef != inputs.Providers.Resource(node.ResourceId).Alias) return null;
@@ -170,12 +202,12 @@ internal static partial class DurableAggregateCompletion
                     ? await CaptureProviderValidationInputsAsync(db, source.Row, source.Inputs, token) : null);
                 var ids = source.Nodes.Select(x => x.Id.Value).ToArray();
                 var operationsQuery = db.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == source.Row.Generation);
-                if (closure is not null || source.Row.InternalEffects) operationsQuery = operationsQuery.Where(x => ids.Contains(x.OperationId));
+                if (closure is not null || source.Row.InternalEffects || source.Nodes.Count != source.Graph.Nodes.Count) operationsQuery = operationsQuery.Where(x => ids.Contains(x.OperationId));
                 var operations = await operationsQuery.OrderBy(x => x.OperationId).Take(source.Nodes.Count + 1).ToArrayAsync(token);
                 var attemptIds = operations.Where(x => x.CurrentAttemptId is not null).Select(x => x.CurrentAttemptId!.Value).ToArray();
                 var attempts = await db.DurableOperationAttempts.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == source.Row.Generation && attemptIds.Contains(x.AttemptId)).ToArrayAsync(token);
                 var outputsQuery = db.OperationOutputs.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == source.Row.Generation);
-                if (closure is not null || source.Row.InternalEffects) outputsQuery = outputsQuery.Where(x => ids.Contains(x.OperationId));
+                if (closure is not null || source.Row.InternalEffects || source.Nodes.Count != source.Graph.Nodes.Count) outputsQuery = outputsQuery.Where(x => ids.Contains(x.OperationId));
                 var outputs = await outputsQuery.OrderBy(x => x.OperationId).ThenBy(x => x.Contract).ThenBy(x => x.Key).Take(source.Nodes.Count + 1).ToArrayAsync(token);
                 if (operations.Length != source.Nodes.Count || outputs.Any(x => source.Nodes.All(node => node.Id.Value != x.OperationId))) return null;
                 foreach (var node in source.Nodes)

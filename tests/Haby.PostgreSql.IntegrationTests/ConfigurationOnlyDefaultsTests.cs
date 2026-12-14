@@ -62,9 +62,10 @@ public sealed partial class ExactActionAdmissionTests
         // A new compatible build must validate and Commit the saved Plan's defaults, not today's defaults.
         await using (var act = Services(scenario.Connection, boundary, rendering: changed))
         {
-            var planner = act.GetRequiredService<IDurableDeploymentPlanner>();
+            var planner = act.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var committer = (PostgreSqlDurableDesiredStateCommitter)act.GetRequiredService<IDurableDesiredStateCommitter>();
             Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(saved.Id, default));
-            var commit = Assert.IsType<DurableCommitResult.Committed>(await act.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(saved.ChangeSetId, saved.Id, "tester", default)).Commit;
+            var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(saved.Id, "tester", default)).Commit;
             Assert.Equal(2, commit.Generation.Value);
             Assert.Equal(2, (await act.GetRequiredService<DurableGenerationRunner>().RunAsync(commit.DeploymentId, commit.Generation, default)).Progress!.AppliedGeneration);
             var store = new PostgreSqlConfigurationDocumentStore(act.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
@@ -76,7 +77,7 @@ public sealed partial class ExactActionAdmissionTests
             Assert.Equal(saved.Inputs.Revision, fresh.Inputs.Revision);
             Assert.Equal(new ConfigurationString("changed"), Assert.Single(fresh.Inputs.Configuration!.RenderPins).Defaults.Members["mode"]);
             Assert.Equal(new ConfigurationString("original"), Assert.Single(saved.Inputs.Configuration!.RenderPins).Defaults.Members["mode"]);
-            var next = Assert.IsType<DurableCommitResult.Committed>(await act.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(fresh.ChangeSetId, fresh.Id, "tester", default)).Commit;
+            var next = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(fresh.Id, "tester", default)).Commit;
             Assert.Equal(3, next.Generation.Value);
             Assert.Empty(fresh.Graph.Nodes); Assert.Single(fresh.Graph.ReusedResources);
             Assert.Equal(3, (await act.GetRequiredService<DurableGenerationRunner>().RunAsync(next.DeploymentId, next.Generation, default)).Progress!.AppliedGeneration);
@@ -84,7 +85,7 @@ public sealed partial class ExactActionAdmissionTests
             Assert.Equal(ConfigurationDocumentStatus.Created, materialized.Status); Assert.Equal(new ConfigurationString("changed"), Mode(materialized.Revision!));
             Assert.Equal(old.Revision, (await store.MaterializeAsync(oldTarget, "retry", default)).Revision);
             var noop = await Plan(act, saved.Inputs.Revision, 3);
-            var receipt = Assert.IsType<DurableCommitResult.Committed>(await act.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(noop.ChangeSetId, noop.Id, "tester", default));
+            var receipt = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(noop.Id, "tester", default));
             Assert.Equal(3, receipt.Commit.Generation.Value);
             Assert.Equal(saved.Inputs.Configuration, (await planner.FindPlanAsync(saved.Id, default))!.Inputs.Configuration);
         }
@@ -98,10 +99,12 @@ public sealed partial class ExactActionAdmissionTests
 
         async Task<DurablePlan> Plan(ServiceProvider services, ManifestRevisionRef revision, int generation)
         {
-            var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-            var change = (await planner.CreateChangeSetAsync(scenario.Plan.Inputs.Environment, revision.ApplicationRecordId, revision,
-                new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(generation)), "tester", default)).ChangeSet!;
-            var result = await planner.CreatePlanAsync(change.Id, "tester", default); Assert.Equal(DurablePlanStatus.Planned, result.Status);
+            var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var result = await planner.CreateDirectPlanAsync(scenario.Plan.Inputs.Environment, revision,
+                new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(generation)), "tester", [], default,
+                mode: DeploymentAdmissionMode.ResourceOnly);
+            Assert.Equal(DurablePlanStatus.Planned, result.Status);
+
             return result.Plan!;
         }
     }

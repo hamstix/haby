@@ -9,7 +9,7 @@ namespace Haby.Persistence.PostgreSql;
 internal sealed record CompletionPublication(Guid Permission, Guid Binding, Guid Revision, Guid PermissionToken,
     Guid BindingToken, string Request, Guid Receipt, string ReceiptHash);
 internal sealed record InitialCompletionProof(int Version, Guid Id, Guid Deployment, long Generation, Guid Plan,
-    Guid ChangeSet, string InputFingerprint, string InventoryHash, long? PriorApplied, Guid ResourcesReady,
+    Guid? ChangeSet, string InputFingerprint, string InventoryHash, long? PriorApplied, Guid ResourcesReady,
     string ResourcesHash, Guid Submitted, string SubmittedHash, Guid SavedReady, string SavedReadyHash,
     ReadyProof FreshReady, string Request, string Actor, DateTimeOffset At, string CatalogHash, string FreshSamplesHash,
     CompletionPublication[] Publications, RetirementRecipient[]? Recipients = null);

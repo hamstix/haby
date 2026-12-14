@@ -328,12 +328,10 @@ public sealed partial class OperatorHostIntegrationTests
                 async Task<JsonDocument> Run(params string[] args) => JsonDocument.Parse(await RunNativeCommitCli(binary, host.Urls.Single(), args));
                 using var imported = await Run("manifest", "import", envelope);
                 var reference = imported.RootElement.GetProperty("data"u8).GetProperty("revision"u8).GetProperty("reference"u8);
-                using var change = await Run("changeset", "create", reference.GetProperty("applicationRecordId"u8).GetString()!,
+                using var planned = await Run("plan", "create", reference.GetProperty("applicationRecordId"u8).GetString()!,
                     reference.GetProperty("revisionNumber"u8).GetInt64().ToString(), "--expected-absence");
-                var changeId = change.RootElement.GetProperty("data"u8).GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()!;
-                using var planned = await Run("plan", "create", changeId);
                 var plan = planned.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()!;
-                using var accepted = await Run("changeset", "commit", changeId, "--plan", plan);
+                using var accepted = await Run("plan", "commit", plan);
                 deployment = accepted.RootElement.GetProperty("data"u8).GetProperty("commit"u8).GetProperty("deploymentId"u8).GetString()!;
                 await AssertExecutionCatalog(scenario, exists: false, applied: false, dispatched: 0);
                 using var executed = await Run(generationExecution ? ["deployment", "generation", "execute", deployment, "1"] : ["operation", "execute", deployment, "1", "db-create"]);
@@ -364,15 +362,14 @@ public sealed partial class OperatorHostIntegrationTests
     private static async Task<OperationRequest> CommitExecutionAsync(ManifestOperator.ManifestOperatorClient client, string database)
     {
         var imported = await client.ImportAsync(new EnvelopeRequest { OriginalEnvelope = ByteString.CopyFrom(ExecutionEnvelope(database)) });
-        var change = await client.CreateChangeSetAsync(new CreateChangeSetRequest
+        var proposal = new CreatePlanRequest
         {
             EnvironmentId = "pilot",
             Reference = imported.Created.Revision.Reference,
             Precondition = PlanningPrecondition.ExpectedAbsence
-        });
-        var plan = await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = change.ChangeSet.ChangeSetId });
-        var committed = await client.CommitDesiredStateAsync(new CommitDesiredStateRequest
-        { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = plan.Plan.PlanId });
+        };
+        var plan = await client.CreatePlanAsync(proposal);
+        var committed = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
         Assert.Equal(CommitStatus.Committed, committed.Status);
         return new OperationRequest { DeploymentId = committed.Commit.DeploymentId, Generation = 1, OperationId = "db-create" };
     }

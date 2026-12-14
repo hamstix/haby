@@ -36,15 +36,6 @@ public sealed record ApplicationDeploymentId
     public override string ToString() => _value.ToString("D");
 }
 
-public sealed record DeploymentChangeSetId
-{
-    private readonly Guid _value;
-    private DeploymentChangeSetId(Guid value) => _value = value;
-    public static DeploymentChangeSetId New() => new(Guid.CreateVersion7());
-    public static DeploymentChangeSetId Parse(string value) => new(UuidV7.Parse(value));
-    public override string ToString() => _value.ToString("D");
-}
-
 public sealed record DeploymentPlanId
 {
     private readonly Guid _value;

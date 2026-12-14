@@ -264,15 +264,14 @@ internal static class ConfiguredCorrectiveCases
         }
         var firstRevision = await Import();
         var profileToken = profileOnly ? await SelectProfile(firstRevision, 1, PreviousLiteral, null) : null;
-        var change = (await client.CreateChangeSetAsync(new()
+        var plan = await client.CreatePlanAsync(new()
         {
             EnvironmentId = environment,
             Reference = new() { ApplicationRecordId = firstRevision.ApplicationRecordId.ToString(), RevisionNumber = firstRevision.RevisionNumber.Value },
             Precondition = PlanningPrecondition.ExpectedAbsence
-        }, cancellationToken: token)).ChangeSet;
-        var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSetId }, cancellationToken: token);
+        }, cancellationToken: token);
         if (plan.Status != PlanningStatus.Planned) { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.InitialPlan); throw new InvalidOperationException("Configured corrective initial plan refused."); }
-        var committed = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId }, cancellationToken: token);
+        var committed = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId }, cancellationToken: token);
         if (committed.Status != CommitStatus.Committed) { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.InitialCommit); throw new InvalidOperationException("Configured corrective initial acceptance refused."); }
         var original = committed.Commit;
         var originalRequest = new GenerationRequest { DeploymentId = original.DeploymentId, Generation = original.Generation };
@@ -373,11 +372,9 @@ internal static class ConfiguredCorrectiveCases
             profileOnly ? MatchesProfilePlan(member, previous, image, beforeTemplate, afterTemplate) :
             documentOnly ? MatchesDocumentPlan(member, previous, image, beforeTemplate, afterTemplate) : MatchesRolloutPlan(member, previous, image);
         var fixedRevision = profileOnly ? firstRevision : await Import();
-        using var correction = await cli("created", ["changeset", "correct", fixedRevision.ApplicationRecordId.ToString(),
-            fixedRevision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--deployment", original.DeploymentId,
-            "--expected-incomplete-generation", original.Generation.ToString(CultureInfo.InvariantCulture), "--request-id", Guid.CreateVersion7().ToString("D")]);
-        var changeId = correction.RootElement.GetProperty("data"u8).GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()!;
-        using var plannedCorrection = await cli("planned", ["plan", "create", changeId]);
+        using var plannedCorrection = await cli("planned", ["plan", "create", fixedRevision.ApplicationRecordId.ToString(),
+            fixedRevision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--corrective-deployment", original.DeploymentId,
+            "--expected-generation", original.Generation.ToString(CultureInfo.InvariantCulture)]);
         var correctivePlan = plannedCorrection.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
         var planId = correctivePlan.GetProperty("planId"u8).GetString()!;
         var proof = correctivePlan.GetProperty("correction"u8);
@@ -393,12 +390,12 @@ internal static class ConfiguredCorrectiveCases
         if (checkedPlan.GetProperty("planId"u8).GetString() != planId || checkedMembers.GetArrayLength() != 1 ||
             !MatchesPlan(checkedMembers[0]))
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectivePlan); throw new InvalidOperationException("Configured corrective checked Plan differs."); }
-        using var accepted = await cli("committed", ["changeset", "commit", changeId, "--plan", planId]);
+        using var accepted = await cli("committed", ["plan", "commit", planId]);
         var acceptedCommit = accepted.RootElement.GetProperty("data"u8).GetProperty("commit"u8);
         var acceptedGeneration = acceptedCommit.GetProperty("generation"u8).GetInt64();
         var generationArgument = acceptedGeneration.ToString(CultureInfo.InvariantCulture);
         if (acceptedCommit.GetProperty("deploymentId"u8).GetString() != original.DeploymentId ||
-            acceptedCommit.GetProperty("changeSetId"u8).GetString() != changeId || acceptedCommit.GetProperty("planId"u8).GetString() != planId ||
+            acceptedCommit.GetProperty("planId"u8).GetString() != planId ||
             acceptedGeneration != original.Generation + 1)
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.CorrectiveCommit); throw new InvalidOperationException("Configured corrective acceptance scope differs."); }
         diagnostics.Complete();
@@ -423,7 +420,7 @@ internal static class ConfiguredCorrectiveCases
                 if (addition is { } add)
                 {
                     var execution = Guid.Parse(executed.RootElement.GetProperty("data"u8).GetProperty("executionId"u8).GetString()!);
-                    var commit = new DurableChangeSetCommit(DeploymentChangeSetId.Parse(changeId), DeploymentPlanId.Parse(planId),
+                    var commit = new DurablePlanCommit(null, DeploymentPlanId.Parse(planId),
                         ApplicationDeploymentId.Parse(original.DeploymentId), DeploymentGeneration.Create(acceptedGeneration),
                         DateTimeOffset.Parse(acceptedCommit.GetProperty("committedAtUtc"u8).GetString()!, CultureInfo.InvariantCulture),
                         acceptedCommit.GetProperty("technicalActorId"u8).GetString()!);
@@ -444,7 +441,7 @@ internal static class ConfiguredCorrectiveCases
                     documentOnly ? ConfiguredNativeCli.CorrectiveInvocation.Submit : ConfiguredNativeCli.CorrectiveInvocation.LegacySubmit,
                     () => runCli("submitted", ["deployment", "generation", "submit", original.DeploymentId, generationArgument], !documentOnly),
                     documentOnly || !inspectFailedSubmit ? null : () => ConfiguredCorrectiveSubmitProof.CaptureAsync(lifetime, inspection =>
-                        ConfiguredCorrectiveSubmitProof.ReadAsync(contexts, id, acceptedGeneration, Guid.Parse(changeId),
+                        ConfiguredCorrectiveSubmitProof.ReadAsync(contexts, id, acceptedGeneration,
                             Guid.Parse(planId), ResourcesReadyCheckpointCodec.Decode(resourceProof).Id, previous.Uid, inspection)));
                 var submitted = submission.RootElement.GetProperty("data"u8).GetProperty("progress"u8);
                 var submittedId = submitted.GetProperty("submittedId"u8).GetString();

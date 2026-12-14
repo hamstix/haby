@@ -38,12 +38,12 @@ public abstract partial class ApplicationLoginScenario
         envelope["manifest"]!["spec"]!["resources"]!["db"]!["properties"]!["name"] = logical;
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), PostgreSqlPairPlanningTests.Catalog, TimeProvider.System).ExecuteAsync(PostgreSqlPairPlanningTests.Bytes(envelope), "tester"));
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(catalog.Environment, imported.ManifestRevisionRef.ApplicationRecordId, imported.ManifestRevisionRef,
-            new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-        var plan = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(catalog.Environment, imported.ManifestRevisionRef,
+            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
         Assert.NotNull(plan);
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+        var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
         return new(catalog.Connection, prefix + logical, commit, plan) { DeclaredDatabase = logical };
     }
 

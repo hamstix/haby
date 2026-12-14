@@ -62,13 +62,13 @@ internal static partial class InternalGenerationAuthority
             var next = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == original.DeploymentId && x.Generation == number, token);
             var graph = DurableOperationGraphCodec.Decode(next.GraphJson);
             var plan = await db.DurablePlans.AsNoTracking().SingleAsync(x => x.Id == next.PlanId, token);
-            var commit = await db.ChangeSetCommits.AsNoTracking().SingleAsync(x => x.ChangeSetId == next.ChangeSetId, token);
-            var change = await db.DurableChangeSets.AsNoTracking().SingleAsync(x => x.Id == next.ChangeSetId, token);
+            var commit = await db.DeploymentPlanCommits.AsNoTracking().SingleAsync(x => x.PlanId == next.PlanId, token);
+            var expected = next.ChangeSetId is null && plan.DirectExpectedGeneration == previous.Generation &&
+                (graph.WorkloadUpdate is not null || graph.Correction is not null);
             if (!next.InternalEffects || next.EnvironmentRecordId != original.EnvironmentRecordId || next.ApplicationRecordId != original.ApplicationRecordId ||
                 graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 || graph.Baseline?.Generation != previous.Generation ||
                 graph.Baseline.Fingerprint != previous.Fingerprint || graph.Baseline.Deployment.ToString() != original.DeploymentId.ToString() ||
-                change.ExpectedAbsence || change.ExpectedGeneration != previous.Generation || change.ImportIntentJson is not null ||
-                change.EnvironmentRecordId != next.EnvironmentRecordId || change.ApplicationRecordId != next.ApplicationRecordId || change.RevisionNumber != next.RevisionNumber ||
+                !expected || commit.ChangeSetId != next.ChangeSetId ||
                 plan.ChangeSetId != next.ChangeSetId || !plan.InternalEffects || plan.GraphJson != next.GraphJson || plan.Fingerprint != next.Fingerprint ||
                 plan.EnvironmentRecordId != next.EnvironmentRecordId || plan.ApplicationRecordId != next.ApplicationRecordId || plan.RevisionNumber != next.RevisionNumber ||
                 plan.ProviderInputsJson != next.ProviderInputsJson || plan.ConfigurationJson != next.ConfigurationJson ||
@@ -78,7 +78,6 @@ internal static partial class InternalGenerationAuthority
                 throw new InvalidDataException("Accepted Workload descendant provenance mismatch.");
             if (graph.Correction?.Document is { } correction)
             {
-                var intent = CorrectiveIntentCodec.Decode(change.CorrectiveIntentJson);
                 var previousCorrection = DurableOperationGraphCodec.Decode(previous.GraphJson).Correction?.Document;
                 var retained = previousCorrection is null ? null : ResourcesReadyCheckpointCodec.Decode(previousCorrection.ResourceProof);
                 var proof = retained is null
@@ -92,8 +91,7 @@ internal static partial class InternalGenerationAuthority
                 if (correction.Deployment != previous.DeploymentId || correction.ExpectedDesired != previous.Generation ||
                     correction.OriginalPlan != previous.PlanId || correction.OriginalChangeSet != previous.ChangeSetId || correction.OriginalFingerprint != previous.Fingerprint ||
                     correction.ResourceProof != proof.EvidenceJson || correction.ResourcesReady != proof.Id ||
-                    proof.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(proof.EvidenceJson) ||
-                    intent?.Deployment.ToString() != original.DeploymentId.ToString() || intent.ExpectedIncompleteDesiredGeneration.Value != previous.Generation)
+                    proof.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(proof.EvidenceJson))
                     throw new InvalidDataException("Corrective descendant link mismatch.");
             }
             else if (graph.WorkloadUpdate?.Document is { } update)
@@ -102,7 +100,7 @@ internal static partial class InternalGenerationAuthority
                 // completed predecessor, never by treating incomplete history as Applied.
                 var completion = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == previous.DeploymentId &&
                     x.Generation == previous.Generation && x.Stage == InitialRetirementCompletion.Stage, token);
-                if (change.CorrectiveIntentJson is not null || update.Deployment != previous.DeploymentId || update.BaselineGeneration != previous.Generation ||
+                if (update.Deployment != previous.DeploymentId || update.BaselineGeneration != previous.Generation ||
                     update.TargetGeneration != next.Generation || update.Plan != previous.PlanId || update.ChangeSet != previous.ChangeSetId ||
                     update.Fingerprint != previous.Fingerprint || update.Completion != completion.Id || update.CompletionHash != completion.EvidenceFingerprint ||
                     completion.InputFingerprint != previous.Fingerprint || completion.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(completion.EvidenceJson))

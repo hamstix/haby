@@ -41,7 +41,7 @@ public sealed class DurablePlanningInputsTests
             new ConfigurationPlanningScope(target, null, new(target, [])));
         var input = new DurableActionPayload("sample.import/v1", "{}");
         var acquisition = new ResourceAcquisitionRequest(resource, ResourceAcquisitionMode.ImportUseAndRetain, input)
-        { ImportRequestId = Guid.NewGuid() };
+        { ImportGroupId = Guid.NewGuid() };
         var inputs = new DurablePlanningInputs(environment, EnvironmentId.Create("pilot"), revision,
             new(manifest, environment, workloads.Prepend(provider)))
         {
@@ -67,9 +67,9 @@ public sealed class DurablePlanningInputsTests
         { Acquisitions = inputs.Acquisitions, ObservationGroups = [] }));
         Assert.False(InternalResourceStage.IsInitialAcquisition(inputs with
         {
-            Acquisitions = new([acquisition with { ImportRequestId = Guid.NewGuid() }])
+            Acquisitions = new([acquisition with { ImportGroupId = Guid.NewGuid() }])
         }, graph));
-        Assert.False(InternalResourceStage.SupportsProtectedAcquisition(new([acquisition with { ImportRequestId = null }])));
+        Assert.False(InternalResourceStage.SupportsProtectedAcquisition(new([acquisition with { ImportGroupId = null }])));
         Assert.False(InternalResourceStage.SupportsProtectedAcquisition(new([acquisition,
             new(ManifestLocalId.Create("foreign"), ResourceAcquisitionMode.Provision)])));
         Assert.Equal(2, inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>().Count());

@@ -1,3 +1,4 @@
+using Google.Protobuf;
 using Grpc.Core;
 using Grpc.Net.Client;
 using System.Text.Json;
@@ -61,18 +62,23 @@ public sealed partial class OperatorHostIntegrationTests
                 await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
                 using var channel = GrpcChannel.ForAddress(host.Urls.Single());
                 var client = OperatorTestCredentials.Client(channel);
-                var change = (await services.GetRequiredService<IDurableDeploymentPlanner>().CreateChangeSetAsync(environment, reference.ApplicationRecordId, reference,
-                    baseline is null ? new DeploymentPrecondition.ExpectedAbsence() : new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(baseline.Value)), "tester", default)).ChangeSet!;
+                var request = new CreatePlanRequest
+                {
+                    EnvironmentId = initial ? "initial" : "pilot",
+                    Reference = new() { ApplicationRecordId = reference.ApplicationRecordId.ToString(), RevisionNumber = reference.RevisionNumber.Value },
+                    Precondition = baseline is null ? PlanningPrecondition.ExpectedAbsence : PlanningPrecondition.ExpectedGeneration
+                };
+                if (baseline is { } expected) request.ExpectedGeneration = expected;
                 using var bytes = new MemoryStream();
                 using (var wire = new Google.Protobuf.CodedOutputStream(bytes, leaveOpen: true))
                 {
-                    wire.WriteTag(1, Google.Protobuf.WireFormat.WireType.LengthDelimited); wire.WriteString(change.Id.ToString());
+                    request.WriteTo(wire);
                     wire.WriteTag(91, Google.Protobuf.WireFormat.WireType.Varint); wire.WriteBool(true);
                     wire.WriteTag(92, Google.Protobuf.WireFormat.WireType.LengthDelimited); wire.WriteString("forged-internal-receipt");
                     wire.WriteTag(93, Google.Protobuf.WireFormat.WireType.LengthDelimited); wire.WriteString("operator-admin");
                 }
                 Assert.Equal(fault == "initial-resource" ? PlanningStatus.AliasNotResolved : PlanningStatus.UnsupportedShape,
-                    (await client.CreatePlanAsync(ChangeSetRequest.Parser.ParseFrom(bytes.ToArray()))).Status);
+                    (await client.CreatePlanAsync(CreatePlanRequest.Parser.ParseFrom(bytes.ToArray()))).Status);
                 await using var verify = await factory.CreateDbContextAsync();
                 Assert.Equal(initial ? 0 : 1, await verify.DeploymentGenerations.CountAsync());
                 Assert.Empty(await verify.ActionIntents.AsNoTracking().ToArrayAsync());
@@ -84,7 +90,6 @@ public sealed partial class OperatorHostIntegrationTests
     [Theory]
     [InlineData("handler")]
     [InlineData("placement")]
-    [InlineData("closed")]
     [InlineData("expired")]
     public async Task Operator_Workload_Check_and_Commit_revalidate_saved_support_and_freshness(string fault)
     {
@@ -99,11 +104,14 @@ public sealed partial class OperatorHostIntegrationTests
                 await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
                 using var channel = GrpcChannel.ForAddress(host.Urls.Single());
                 var client = OperatorTestCredentials.Client(channel);
-                var change = (await services.GetRequiredService<IDurableDeploymentPlanner>().CreateChangeSetAsync(environment,
-                    reference.ApplicationRecordId, reference, new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-                var plan = await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = change.Id.ToString() });
+                var request = new CreatePlanRequest
+                {
+                    EnvironmentId = "initial",
+                    Reference = new() { ApplicationRecordId = reference.ApplicationRecordId.ToString(), RevisionNumber = reference.RevisionNumber.Value },
+                    Precondition = PlanningPrecondition.ExpectedAbsence
+                };
+                var plan = await client.CreatePlanAsync(request);
                 Assert.Equal(PlanningStatus.Planned, plan.Status);
-                if (fault == "closed") await client.ClosePlanAsync(new PlanRequest { PlanId = plan.Plan.PlanId });
                 if (fault == "placement")
                 {
                     var codec = new Haby.Kubernetes.Contracts.KubernetesPlacementCodec();
@@ -128,10 +136,10 @@ public sealed partial class OperatorHostIntegrationTests
                 client = OperatorTestCredentials.Client(freshChannel);
                 Assert.NotEqual(PlanningStatus.Current, (await client.CheckPlanAsync(new PlanRequest { PlanId = plan.Plan.PlanId })).Status);
                 Assert.Equal(plan.Plan.ProviderInputs, (await client.GetPlanAsync(new PlanRequest { PlanId = plan.Plan.PlanId })).Plan.ProviderInputs);
-                var result = await client.CommitDesiredStateAsync(new CommitDesiredStateRequest { ChangeSetId = change.Id.ToString(), PlanId = plan.Plan.PlanId });
-                Assert.Equal(fault switch { "closed" => CommitStatus.Closed, "expired" => CommitStatus.Expired, _ => CommitStatus.PlanInputUnavailable }, result.Status);
+                var result = await client.CommitPlanAsync(new PlanRequest { PlanId = plan.Plan.PlanId });
+                Assert.Equal(fault == "expired" ? CommitStatus.Expired : CommitStatus.PlanInputUnavailable, result.Status);
                 if (fault == "handler")
-                    Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = change.Id.ToString() })).Status);
+                    Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(request)).Status);
                 await using var verify = await factory.CreateDbContextAsync();
                 Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
                 Assert.Empty(await verify.ActionIntents.AsNoTracking().ToArrayAsync());
@@ -197,7 +205,7 @@ public sealed partial class OperatorHostIntegrationTests
             }, configureManifest: e => DurableDeploymentPlanningTests.ConfiguredDocuments(e), acceptGeneration: async (services, environment, reference) =>
             {
                 diagnostic.At(WorkloadAdmissionCheckpoint.AdmissionServices);
-                DurableChangeSetCommit? saved = null;
+                DurablePlanCommit? saved = null;
                 await diagnostic.RunAsync(async releaseAdmission =>
                 {
                     var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -229,7 +237,7 @@ public sealed partial class OperatorHostIntegrationTests
                     releaseAdmission(() => { channel.Dispose(); return ValueTask.CompletedTask; });
                     var client = OperatorTestCredentials.Client(channel);
                     diagnostic.At(WorkloadAdmissionCheckpoint.RequestBuild);
-                    var request = new CreateChangeSetRequest
+                    var request = new CreatePlanRequest
                     {
                         EnvironmentId = initial ? "initial" : "pilot",
                         Reference = new RevisionReference { ApplicationRecordId = reference.ApplicationRecordId.ToString(), RevisionNumber = reference.RevisionNumber.Value },
@@ -249,14 +257,10 @@ public sealed partial class OperatorHostIntegrationTests
                     foreach (var headers in new[] { new Metadata(), new Metadata { { "authorization", "Bearer " + ConfigurationDeliveryCredential.Create(Guid.CreateVersion7()) } } })
                     {
                         diagnostic.At(WorkloadAdmissionCheckpoint.AnonymousDenied);
-                        Assert.Equal(StatusCode.Unauthenticated, (await Assert.ThrowsAsync<RpcException>(async () => await anonymous.CreateChangeSetAsync(request, headers))).StatusCode);
+                        Assert.Equal(StatusCode.Unauthenticated, (await Assert.ThrowsAsync<RpcException>(async () => await anonymous.CreatePlanAsync(request, headers))).StatusCode);
                     }
-                    diagnostic.At(WorkloadAdmissionCheckpoint.ChangeSetCreate);
-                    var change = (await client.CreateChangeSetAsync(request)).ChangeSet;
-                    diagnostic.At(WorkloadAdmissionCheckpoint.ChangeSetPresent);
-                    Assert.NotNull(change);
                     diagnostic.At(WorkloadAdmissionCheckpoint.PlanCreate);
-                    var plan = await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = change.ChangeSetId });
+                    var plan = await client.CreatePlanAsync(request);
                     diagnostic.At(WorkloadAdmissionCheckpoint.PlanStatus);
                     Assert.Equal(PlanningStatus.Planned, plan.Status);
                     diagnostic.At(WorkloadAdmissionCheckpoint.PlanCurrent);
@@ -267,10 +271,9 @@ public sealed partial class OperatorHostIntegrationTests
                     Assert.Single(plan.Plan.WorkloadDescription.Items);
                     diagnostic.At(WorkloadAdmissionCheckpoint.DescriptionRedaction);
                     Assert.DoesNotContain("operator-workload-no-effects-sentinel", plan.ToString());
-                    diagnostic.At(WorkloadAdmissionCheckpoint.OtherChangeSetCreate);
-                    var wrong = (await client.CreateChangeSetAsync(request)).ChangeSet;
+                    var key = new PlanRequest { PlanId = plan.Plan.PlanId };
                     diagnostic.At(WorkloadAdmissionCheckpoint.PlanMembership);
-                    Assert.Equal(CommitStatus.PlanDoesNotBelongToChangeSet, (await client.CommitDesiredStateAsync(new CommitDesiredStateRequest { ChangeSetId = wrong.ChangeSetId, PlanId = plan.Plan.PlanId })).Status);
+                    Assert.Equal(CommitStatus.PlanNotFound, (await client.CommitPlanAsync(new() { PlanId = Guid.CreateVersion7().ToString() })).Status);
                     var binary = Environment.GetEnvironmentVariable("HABY_AOT_CLI_PATH");
                     diagnostic.At(WorkloadAdmissionCheckpoint.NativeRequired);
                     if (Environment.GetEnvironmentVariable("HABY_AOT_CLI_REQUIRED") == "1") Assert.False(string.IsNullOrWhiteSpace(binary));
@@ -278,27 +281,22 @@ public sealed partial class OperatorHostIntegrationTests
                     {
                         await diagnostic.RunAsync(async releaseNative =>
                     {
-                        diagnostic.At(WorkloadAdmissionCheckpoint.NativeChangeSet);
-                        var created = JsonDocument.Parse(await RunNativeCommitCli(binary, host.Urls.Single(), ["changeset", "create", reference.ApplicationRecordId.ToString(), reference.RevisionNumber.Value.ToString(), .. (baseline is null ? new[] { "--expected-absence" } : new[] { "--expected-generation", baseline.Value.ToString() })], environment: request.EnvironmentId));
-                        releaseNative(() => { created.Dispose(); return ValueTask.CompletedTask; });
-                        diagnostic.At(WorkloadAdmissionCheckpoint.NativeChangeSetRead);
-                        var nativeChange = created.RootElement.GetProperty("data"u8).GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()!;
                         diagnostic.At(WorkloadAdmissionCheckpoint.NativePlan);
-                        var nativePlan = JsonDocument.Parse(await RunNativeCommitCli(binary, host.Urls.Single(), ["plan", "create", nativeChange], environment: request.EnvironmentId));
+                        var nativePlan = JsonDocument.Parse(await RunNativeCommitCli(binary, host.Urls.Single(), ["plan", "create", reference.ApplicationRecordId.ToString(), reference.RevisionNumber.Value.ToString(), .. (baseline is null ? new[] { "--expected-absence" } : new[] { "--expected-generation", baseline.Value.ToString() })], environment: request.EnvironmentId));
                         releaseNative(() => { nativePlan.Dispose(); return ValueTask.CompletedTask; });
                         diagnostic.At(WorkloadAdmissionCheckpoint.NativeDescription);
                         Assert.Equal("available", nativePlan.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("workloadDescription"u8).GetProperty("status"u8).GetString());
                         diagnostic.At(WorkloadAdmissionCheckpoint.NativeCheck);
                         await RunNativeCommitCli(binary, host.Urls.Single(), ["plan", "check", plan.Plan.PlanId]);
                         diagnostic.At(WorkloadAdmissionCheckpoint.NativeCommit);
-                        var committed = JsonDocument.Parse(await RunNativeCommitCli(binary, host.Urls.Single(), ["changeset", "commit", change.ChangeSetId, "--plan", plan.Plan.PlanId]));
+                        var committed = JsonDocument.Parse(await RunNativeCommitCli(binary, host.Urls.Single(), ["plan", "commit", plan.Plan.PlanId]));
                         releaseNative(() => { committed.Dispose(); return ValueTask.CompletedTask; });
                         diagnostic.At(WorkloadAdmissionCheckpoint.NativeSubmission);
                         Assert.Equal("notSubmitted", committed.RootElement.GetProperty("data"u8).GetProperty("workloadStage"u8).GetProperty("submission"u8).GetString());
                     });
                     }
                     diagnostic.At(WorkloadAdmissionCheckpoint.Commit);
-                    var accepted = await client.CommitDesiredStateAsync(new CommitDesiredStateRequest { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId });
+                    var accepted = await client.CommitPlanAsync(key);
                     diagnostic.At(WorkloadAdmissionCheckpoint.CommitStatus);
                     Assert.Equal(CommitStatus.Committed, accepted.Status);
                     diagnostic.At(WorkloadAdmissionCheckpoint.Submission);
@@ -310,7 +308,12 @@ public sealed partial class OperatorHostIntegrationTests
                     diagnostic.At(WorkloadAdmissionCheckpoint.ActorAuthorization);
                     Assert.Equal(OperatorCredential.Actor((await host.Services.GetRequiredService<IOperatorAccessStore>().AuthorizeAsync(OperatorTestCredentials.Credential(host.Urls.Single()), default))!.Id), accepted.Commit.TechnicalActorId);
                     diagnostic.At(WorkloadAdmissionCheckpoint.ActorIdentity);
-                    Assert.Equal(change.TechnicalActorId, accepted.Commit.TechnicalActorId);
+                    await using (var identity = await factory.CreateDbContextAsync())
+                    {
+                        var id = Guid.Parse(key.PlanId);
+                        Assert.Equal(accepted.Commit.TechnicalActorId, await identity.DurablePlans.AsNoTracking()
+                            .Where(x => x.Id == id).Select(x => x.ActorId).SingleAsync());
+                    }
                     var generationRequest = new GenerationRequest { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation };
                     if (!initial)
                     {
@@ -349,11 +352,12 @@ public sealed partial class OperatorHostIntegrationTests
                     });
                     }
                     diagnostic.At(WorkloadAdmissionCheckpoint.Replay);
-                    var retry = await client.CommitDesiredStateAsync(new CommitDesiredStateRequest { ChangeSetId = change.ChangeSetId, PlanId = Guid.CreateVersion7().ToString() });
+                    var retry = await client.CommitPlanAsync(key);
                     diagnostic.At(WorkloadAdmissionCheckpoint.ReplayIdentity);
                     Assert.Equal(accepted, retry);
                     diagnostic.At(WorkloadAdmissionCheckpoint.ReceiptRead);
-                    saved = await services.GetRequiredService<IDurableDesiredStateCommitter>().FindCommitAsync(DeploymentChangeSetId.Parse(change.ChangeSetId), default);
+                    saved = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)
+                        services.GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(DeploymentPlanId.Parse(key.PlanId), "tester", default)).Commit;
                     diagnostic.At(WorkloadAdmissionCheckpoint.ReceiptPresent);
                     Assert.NotNull(saved);
                     diagnostic.At(WorkloadAdmissionCheckpoint.SecretReads);

@@ -28,13 +28,11 @@ public sealed partial class DurableDeploymentPlanningTests
         {
             Assert.Equal(plan, await unavailable.GetRequiredService<IDurableDeploymentPlanner>().FindPlanAsync(plan.Id, default));
             Assert.Equal(DurablePlanCurrentStatus.PlanInputUnavailable, await unavailable.GetRequiredService<IDurableDeploymentPlanner>().CheckPlanAsync(plan.Id, default));
-            Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await unavailable.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(plan.ChangeSetId, plan.Id, "operator", default));
+            Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await ConfigurationCommitter(unavailable).CommitDirectPlanAsync(plan.Id, "operator", default));
         }
         await using var changed = Services(setup.Connection, setup.Time, rendering: CatalogWith("changed"));
         Assert.Equal(DurablePlanCurrentStatus.Current, await changed.GetRequiredService<IDurableDeploymentPlanner>().CheckPlanAsync(plan.Id, default));
-        var committed = Assert.IsType<DurableCommitResult.Committed>(await changed.GetRequiredService<IDurableDesiredStateCommitter>()
-            .CommitAsync(plan.ChangeSetId, plan.Id, "operator", default)).Commit;
+        var committed = Assert.IsType<DurableCommitResult.Committed>(await ConfigurationCommitter(changed).CommitDirectPlanAsync(plan.Id, "operator", default)).Commit;
         var generation = (await changed.GetRequiredService<IDurableDesiredStateCommitter>().FindGenerationAsync(committed.DeploymentId, committed.Generation, default))!;
         Assert.Equal(plan.Inputs, generation.Inputs);
         Assert.All(generation.Inputs.Configuration!.RenderPins, p =>
@@ -71,12 +69,16 @@ public sealed partial class DurableDeploymentPlanningTests
             new("operator", Time, null), default);
         return new(setup.Connection, setup.Time, environment!, revision.ManifestRevisionRef, imported.Revision.Reference);
     }
+    private static PostgreSqlDurableDesiredStateCommitter ConfigurationCommitter(IServiceProvider services) =>
+        Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+
+    private static ValueTask<DurablePlanResult> ProposeConfigurationPlan(ConfigSetup setup, IServiceProvider services, CancellationToken token = default) =>
+        services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateDirectPlanAsync(setup.Environment.RecordId, setup.Revision,
+            new DeploymentPrecondition.ExpectedAbsence(), "operator", [], token, mode: DeploymentAdmissionMode.ResourceOnly);
+
     private static async Task<DurablePlan> ConfigurationPlan(ConfigSetup setup, IServiceProvider services)
     {
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(setup.Environment.RecordId, setup.Revision.ApplicationRecordId, setup.Revision,
-            new DeploymentPrecondition.ExpectedAbsence(), "operator", default)).ChangeSet!;
-        var result = await planner.CreatePlanAsync(change.Id, "operator", default);
+        var result = await ProposeConfigurationPlan(setup, services);
         Assert.Equal(DurablePlanStatus.Planned, result.Status);
         return result.Plan!;
     }
@@ -117,17 +119,15 @@ public sealed partial class DurableDeploymentPlanningTests
         await ReplaceConfiguration(setup, app);
         Assert.Equal(DurablePlanCurrentStatus.PlanStale, await planner.CheckPlanAsync(plan.Id, default));
         Assert.Equal(frozen, (await planner.FindPlanAsync(plan.Id, default))!.Inputs.Configuration);
-        var second = (await planner.CreatePlanAsync(plan.ChangeSetId, "operator", default)).Plan!;
+        var second = await ConfigurationPlan(setup, services);
         Assert.NotEqual(plan.Fingerprint, second.Fingerprint);
         Assert.NotNull(second.Inputs.Configuration!.Scopes[1].Token);
-        Assert.IsType<DurableCommitResult.PlanStale>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-            .CommitAsync(plan.ChangeSetId, plan.Id, "operator", default));
+        Assert.IsType<DurableCommitResult.PlanStale>(await ConfigurationCommitter(services).CommitDirectPlanAsync(plan.Id, "operator", default));
         await ReplaceConfiguration(setup, app, ConfigDisable());
         await ReplaceConfiguration(setup, app);
         Assert.Equal(DurablePlanCurrentStatus.PlanStale, await planner.CheckPlanAsync(second.Id, default));
-        var current = (await planner.CreatePlanAsync(plan.ChangeSetId, "operator", default)).Plan!;
-        Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-            .CommitAsync(current.ChangeSetId, current.Id, "operator", default));
+        var current = await ConfigurationPlan(setup, services);
+        Assert.IsType<DurableCommitResult.Committed>(await ConfigurationCommitter(services).CommitDirectPlanAsync(current.Id, "operator", default));
     }
 
     [Theory]
@@ -156,7 +156,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Task<AssignmentResult> write;
         if (commitFirst)
         {
-            commit = committer.CommitAsync(plan.ChangeSetId, plan.Id, "commit", timeout.Token).AsTask();
+            commit = committer.CommitDirectPlanAsync(plan.Id, "commit", timeout.Token).AsTask();
             await save.Entered.Task.WaitAsync(timeout.Token);
             write = writer.ApplyAsync(setup.Environment, new(app, [ConfigDisable()]), precondition, new("writer", Time, null), timeout.Token).AsTask();
         }
@@ -164,7 +164,7 @@ public sealed partial class DurableDeploymentPlanningTests
         {
             write = writer.ApplyAsync(setup.Environment, new(app, [ConfigDisable()]), precondition, new("writer", Time, null), timeout.Token).AsTask();
             await save.Entered.Task.WaitAsync(timeout.Token);
-            commit = committer.CommitAsync(plan.ChangeSetId, plan.Id, "commit", timeout.Token).AsTask();
+            commit = committer.CommitDirectPlanAsync(plan.Id, "commit", timeout.Token).AsTask();
         }
         try
         {
@@ -181,7 +181,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var generation = (await committer.FindGenerationAsync(accepted.DeploymentId, accepted.Generation, default))!;
             Assert.Equal(plan.Inputs, generation.Inputs);
             Assert.Equal(plan.Inputs.Configuration, generation.Inputs.Configuration);
-            Assert.Equal(accepted, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitAsync(plan.ChangeSetId, plan.Id, "retry", default)).Commit);
+            Assert.Equal(accepted, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "retry", default)).Commit);
         }
         else Assert.IsType<DurableCommitResult.PlanStale>(result);
         await using var verify = new ConfigFactory(setup.Connection).CreateDbContext();
@@ -195,12 +195,8 @@ public sealed partial class DurableDeploymentPlanningTests
         var save = new ConfigReadPause();
         await using var services = Services(setup.Connection, setup.Time, commandInterceptor: save);
         // Pause after the Environment scope query and before the Application scope read.
-        DeploymentChangeSet change;
-        await using (var arrange = Services(setup.Connection, setup.Time))
-            change = (await arrange.GetRequiredService<IDurableDeploymentPlanner>().CreateChangeSetAsync(setup.Environment.RecordId,
-                setup.Revision.ApplicationRecordId, setup.Revision, new DeploymentPrecondition.ExpectedAbsence(), "operator", default)).ChangeSet!;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
-        var pending = services.GetRequiredService<IDurableDeploymentPlanner>().CreatePlanAsync(change.Id, "operator", timeout.Token).AsTask();
+        var pending = ProposeConfigurationPlan(setup, services, timeout.Token).AsTask();
         await save.Entered.Task.WaitAsync(timeout.Token);
         var signal = new ConfigLockSignal("pg_advisory_xact_lock(");
         var writer = new PostgreSqlProfileAssignmentStore(new ConfigFactory(setup.Connection, signal));
@@ -225,12 +221,11 @@ public sealed partial class DurableDeploymentPlanningTests
     public async Task Restart_and_real_dump_restore_retain_full_plan_generation_fingerprints_and_audit_after_assignment_changes()
     {
         var setup = await PrepareConfigurationAsync();
-        DurablePlan plan; DurableChangeSetCommit committed;
+        DurablePlan plan; DurablePlanCommit committed;
         await using (var services = Services(setup.Connection, setup.Time))
         {
             plan = await ConfigurationPlan(setup, services);
-            committed = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(plan.ChangeSetId, plan.Id, "acceptor", default)).Commit;
+            committed = Assert.IsType<DurableCommitResult.Committed>(await ConfigurationCommitter(services).CommitDirectPlanAsync(plan.Id, "acceptor", default)).Commit;
         }
         await ReplaceConfiguration(setup, ConfigEnvironment, ConfigDisable());
         var restored = await NewDatabaseAsync();
@@ -249,13 +244,18 @@ public sealed partial class DurableDeploymentPlanningTests
                 await using var fresh = Services(connection, setup.Time);
                 await fresh.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
                 Assert.Equal(plan, await fresh.GetRequiredService<IDurableDeploymentPlanner>().FindPlanAsync(plan.Id, default));
-                var committer = fresh.GetRequiredService<IDurableDesiredStateCommitter>();
+                var committer = ConfigurationCommitter(fresh);
                 var generation = (await committer.FindGenerationAsync(committed.DeploymentId, committed.Generation, default))!;
                 Assert.Equal(plan.Inputs, generation.Inputs); Assert.Equal(plan.Graph, generation.Graph);
                 Assert.Equal(committed.CommittedAt, generation.AcceptedAt); Assert.Equal("acceptor", generation.ActorId);
-                Assert.Equal(committed, await committer.FindCommitAsync(plan.ChangeSetId, default));
-                Assert.Equal(committed, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitAsync(plan.ChangeSetId, plan.Id, "retry", default)).Commit);
+                Assert.Equal(committed, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "retry", default)).Commit);
                 await using var check = new ConfigFactory(connection).CreateDbContext();
+                var receipt = await check.DeploymentPlanCommits.AsNoTracking().SingleAsync();
+                Assert.Equal(Guid.Parse(committed.PlanId.ToString()), receipt.PlanId);
+                Assert.Equal(Guid.Parse(committed.DeploymentId.ToString()), receipt.DeploymentId);
+                Assert.Equal(committed.Generation.Value, receipt.Generation);
+                Assert.Equal(committed.ActorId, receipt.ActorId);
+                Assert.Equal(committed.CommittedAt, receipt.CommittedAt);
                 Assert.False(check.Database.HasPendingModelChanges());
                 Assert.Equal(plan.Fingerprint, (await check.DeploymentGenerations.AsNoTracking().SingleAsync()).Fingerprint);
             }
@@ -301,10 +301,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var choices = new List<ProfileDecision> { new ProfileDecision.Use(imported.Revision.Reference) };
         if (mode is "duplicate-document" or "file-conflict") choices.Add(new ProfileDecision.Use(new(ProfileId.Create("other"), 2)));
         await ReplaceConfiguration(setup, ConfigEnvironment, choices.ToArray());
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(setup.Environment.RecordId, setup.Revision.ApplicationRecordId, setup.Revision,
-            new DeploymentPrecondition.ExpectedAbsence(), "operator", default)).ChangeSet!;
-        var result = await planner.CreatePlanAsync(change.Id, "operator", default);
+        var result = await ProposeConfigurationPlan(setup, services);
         Assert.Equal(DurablePlanStatus.ConfigurationRefused, result.Status); Assert.Null(result.Plan);
         Assert.Null(result.ConfigurationReport!.Layouts);
         // Keep the historical theory row identity; the current diagnostic is resolved by mode.
@@ -338,8 +335,7 @@ public sealed partial class DurableDeploymentPlanningTests
             command.Parameters.AddWithValue("json", json); command.Parameters.AddWithValue("id", Guid.Parse(plan.Id.ToString()));
             await command.ExecuteNonQueryAsync();
             Assert.Equal(DurablePlanCurrentStatus.PlanInputUnavailable, await planner.CheckPlanAsync(plan.Id, default));
-            Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(plan.ChangeSetId, plan.Id, "operator", default));
+            Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await ConfigurationCommitter(services).CommitDirectPlanAsync(plan.Id, "operator", default));
         }
         await using var check = new ConfigFactory(setup.Connection).CreateDbContext();
         Assert.Empty(await check.DeploymentGenerations.AsNoTracking().ToArrayAsync());

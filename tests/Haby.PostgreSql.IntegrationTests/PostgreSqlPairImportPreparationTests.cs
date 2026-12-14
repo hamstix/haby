@@ -22,18 +22,20 @@ public sealed partial class PostgreSqlPairImportTests
         await VerificationLogging();
         var request = new ResourceImportPreparationRequest(Guid.NewGuid(), setup.Owner.EnvironmentRecordId,
             setup.Plan.Inputs.Revision, PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, "public")));
-        OperatorImportRequestBinding binding;
         await using (var services = Services(setup.Connection))
         {
             var result = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(request, default);
             Assert.Equal(ResourceImportPreparationStatus.Prepared, result.Status);
-            binding = result.Binding!;
-            Assert.Equal(request.RequestId, binding.RequestId);
+            var binding = Assert.IsType<PreparedResourceImportGroup>(result.Binding);
+            Assert.Equal(request.RequestId, binding.GroupId);
             Assert.All(binding.Input.Resources, x => Assert.Null(x.Credential));
             Assert.All(binding.Input.Resources, x => Assert.Equal(pair.Input, PostgreSqlImportContracts.Decode(x.Input)));
             var accepted = await services.GetRequiredService<IManifestRevisionQuery>().FindAsync(request.Revision);
-            var inputs = setup.Plan.Inputs with { Import = binding.Attach(setup.Staged) };
-            Assert.NotNull(PostgreSqlImportAdmission.Prepare(accepted!.Declaration.Spec, inputs));
+            ResourceAcquisitionIntent Acquisition(PreparedResourceImportGroup group) =>
+                new(group.Attach(setup.Staged).Resources.Select(x => new ResourceAcquisitionRequest(
+                    x.Resource, ResourceAcquisitionMode.ImportUseAndRetain, x.Input, x.Credential) { ImportGroupId = group.GroupId }));
+            var inputs = setup.Plan.Inputs with { Acquisitions = Acquisition(binding) };
+            Assert.NotNull(PostgreSqlImportAdmission.Prepare(accepted!.Declaration.Spec, inputs, setup.Owner.ResourceLocalId));
             // Pure admission must refuse the same observed OIDs prepared against another exact Provider revision.
             var changed = binding.Input.Resources.Select(x =>
             {
@@ -44,13 +46,14 @@ public sealed partial class PostgreSqlPairImportTests
             Assert.Null(PostgreSqlImportAdmission.Prepare(accepted.Declaration.Spec,
                 inputs with
                 {
-                    Import = new OperatorImportRequestBinding(binding.RequestId, binding.Environment, binding.Revision,
-                    binding.CredentialResource, new(changed)).Attach(setup.Staged)
-                }));
+                    Acquisitions = Acquisition(binding with { Input = new(changed) })
+                }, setup.Owner.ResourceLocalId));
             await using var db = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
             Assert.Single(await db.ProtectedApplicationCredentials.AsNoTracking().Select(x => x.Id).ToArrayAsync());
-            Assert.Single(await db.DurableChangeSets.AsNoTracking().Select(x => x.Id).ToArrayAsync());
-            Assert.Empty(await db.OperatorImportRequestRecords.AsNoTracking().ToArrayAsync());
+            Assert.Equal(Guid.Parse(setup.Plan.Id.ToString()), await db.DurablePlans.AsNoTracking().Select(x => x.Id).SingleAsync());
+            var exact = await db.DirectPlanImportGroups.AsNoTracking().SingleAsync();
+            Assert.Equal(setup.Request, exact.Group);
+            Assert.NotEqual(binding.GroupId, exact.Group);
             Assert.Empty(await db.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
         }
         Assert.True(before == await Snapshot(pair), "Preparation changed external identities, owners, ACLs or data.");

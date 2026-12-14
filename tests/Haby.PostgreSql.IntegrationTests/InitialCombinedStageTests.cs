@@ -51,10 +51,9 @@ public sealed partial class DurableDeploymentPlanningTests
         envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:corrected";
         var revision = await ImportUpdate(restarted, envelope);
         var planner = restarted.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-        var change = await planner.CreateCorrectiveChangeSetAsync(scenario.Environment, revision.ApplicationRecordId, revision,
-            new(scenario.Commit.DeploymentId, scenario.Commit.Generation), Guid.CreateVersion7(), "operator", default);
-        Assert.Equal(DurableChangeSetCreateStatus.Created, change.Status);
-        var plan = await planner.CreateOperatorPlanAsync(change.ChangeSet!.Id, "operator", default, restarted.GetServices<IInternalActionHandler>().ToArray());
+        var plan = await planner.CreateDirectPlanAsync(scenario.Environment, revision,
+            new DeploymentPrecondition.ExpectedGeneration(scenario.Commit.Generation), "operator",
+            restarted.GetServices<IInternalActionHandler>().ToArray(), default, correctiveDeployment: scenario.Commit.DeploymentId);
         Assert.Equal(DurablePlanStatus.Planned, plan.Status);
         Assert.Null(plan.Plan!.Graph.Correction!.Document.LastApplied);
         Assert.Equal(original, plan.Plan.Graph.Correction.Document.ResourceProof);
@@ -94,10 +93,9 @@ public sealed partial class DurableDeploymentPlanningTests
         envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:corrected";
         var revision = await ImportUpdate(services, envelope);
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-        var change = await planner.CreateCorrectiveChangeSetAsync(scenario.Environment, revision.ApplicationRecordId, revision,
-            new(scenario.Commit.DeploymentId, scenario.Commit.Generation), Guid.CreateVersion7(), "operator", default);
-        Assert.Equal(DurablePlanStatus.PlanInputUnavailable, (await planner.CreateOperatorPlanAsync(change.ChangeSet!.Id, "operator", default,
-            services.GetServices<IInternalActionHandler>().ToArray())).Status);
+        Assert.Equal(DurablePlanStatus.PlanInputUnavailable, (await planner.CreateDirectPlanAsync(scenario.Environment, revision,
+            new DeploymentPrecondition.ExpectedGeneration(scenario.Commit.Generation), "operator",
+            services.GetServices<IInternalActionHandler>().ToArray(), default, correctiveDeployment: scenario.Commit.DeploymentId)).Status);
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Empty(await verify.ActionIntents.ToArrayAsync()); Assert.Empty(await verify.OperationOutputs.ToArrayAsync());
         Assert.Empty(await verify.RuntimeConfigurationPermissions.ToArrayAsync()); Assert.Empty(await verify.GenerationStageCheckpoints.ToArrayAsync());

@@ -25,7 +25,7 @@ public abstract partial class ApplicationLoginScenario : IDisposable
     protected ApplicationLoginScenario(PostgreSqlFixture fixture) => this.fixture = fixture;
     private protected readonly TestCatalogPools _catalogPools = new();
     public void Dispose() => _catalogPools.Dispose();
-    private protected sealed record Scenario(string Connection, string Database, DurableChangeSetCommit Commit, DurablePlan Plan)
+    private protected sealed record Scenario(string Connection, string Database, DurablePlanCommit Commit, DurablePlan Plan)
     {
         public DurableOperationKey Key(string id) => new(Commit.DeploymentId, Commit.Generation, OperationId.Create(id));
         public ManagedResourceKey Owner => new(Plan.Inputs.Environment, Plan.Inputs.Revision.ApplicationRecordId, ManifestLocalId.Create("app-login"));
@@ -140,14 +140,16 @@ public abstract partial class ApplicationLoginScenario : IDisposable
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), importCatalog, TimeProvider.System)
             .ExecuteAsync(PostgreSqlPairPlanningTests.Bytes(envelope), "tester"));
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(environment, imported.ManifestRevisionRef.ApplicationRecordId,
-            imported.ManifestRevisionRef, new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-        var planned = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
-        var plan = (await planner.FindPlanAsync(planned.Id, default))!;
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var planned = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, imported.ManifestRevisionRef,
+            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
+        var plan = Assert.IsType<DurablePlan>(await planner.FindPlanAsync(planned.Id, default));
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Id, default));
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
-        return new(connection, PostgreSqlResourceNaming.Database(name, plan.Inputs.Providers.RequireUniformResourceProvider().ResourceNaming().Policy)!, (await services.GetRequiredService<IDurableDesiredStateCommitter>().FindCommitAsync(change.Id, default))!, plan) { DeclaredDatabase = name };
+        var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
+        var replay = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "replay", default)).Commit;
+        Assert.Equal(commit, replay);
+        return new(connection, PostgreSqlResourceNaming.Database(name, plan.Inputs.Providers.RequireUniformResourceProvider().ResourceNaming().Policy)!, commit, plan) { DeclaredDatabase = name };
     }
     private protected static async Task<DurableExecutionResult> Execute(Scenario scenario, string id, IPostgreSqlLoginFaultHooks? fault = null, CancellationToken token = default)
     {

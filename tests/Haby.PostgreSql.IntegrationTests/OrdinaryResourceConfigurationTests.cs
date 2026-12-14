@@ -133,7 +133,7 @@ public sealed partial class ExactActionAdmissionTests
               "documentProjections":[{"documentRef":"settings","path":"/Credential","rendererRef":"sample.queue-render/v1"}]}
             """u8);
 
-        DurableChangeSetCommit commit;
+        DurablePlanCommit commit;
         await using (var services = Services(connection, boundary, rendering: rendering))
         {
             await services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
@@ -172,10 +172,10 @@ public sealed partial class ExactActionAdmissionTests
                 Assert.Equal(GeneratedCredentialOutcome.Created, generated.Outcome);
                 boundary.DeliveryCredential = generated.Reference;
             }
-            var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-            var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, revision,
-                new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-            var planned = await planner.CreatePlanAsync(change.Id, "tester", default);
+            var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+            var planned = await planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
+                "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly);
             Assert.Equal(DurablePlanStatus.Planned, planned.Status);
             var plan = planned.Plan!;
             var ordinaryPins = plan.Inputs.Configuration!.RenderPins.Where(p => p.Renderer == OrdinaryQueueRendererId).ToArray();
@@ -189,8 +189,7 @@ public sealed partial class ExactActionAdmissionTests
             });
             Assert.Equal(new[] { "2e1", "3e1" },
                 ordinaryPins.Select(p => ((ConfigurationNumber)p.Options.Members["capacity"]).CanonicalText).Order(StringComparer.Ordinal));
-            commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+            commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
             Assert.Equal(2, (await services.GetRequiredService<DurableGenerationRunner>().RunAsync(commit.DeploymentId, commit.Generation, default)).Progress!.Completed);
         }
 

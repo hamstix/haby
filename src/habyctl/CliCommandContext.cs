@@ -77,6 +77,36 @@ internal sealed partial class CliCommandContext(
         Func<IRegistryClient, string, CancellationToken, Task<int>> action, CancellationToken cancellationToken) =>
         ExecuteResolvedAsync(action, requireContext: true, cancellationToken);
 
+    internal async Task<PlanningReply> CreateDirectPlanAsync(IRegistryClient client, CreatePlanRequest request, string? acquisitionPath,
+        bool stdin, CancellationToken token)
+    {
+        if (acquisitionPath is not null) request.Acquisitions = await CliResourceAcquisitions.ReadDirectAsync(acquisitionPath, token);
+        var credentials = request.Acquisitions?.Imports.Where(x => x.Credential is not null).Select(x => x.Credential.InputName).ToArray() ?? [];
+        if (stdin && credentials.Length != 1) throw new InvalidDataException("--stdin requires exactly one protected input.");
+        var copies = new List<byte[]>(credentials.Length);
+        try
+        {
+            foreach (var name in credentials)
+            {
+                if (!stdin) error.WriteLine($"Protected input {name}");
+                var bytes = await SecretInput.ReadAsync(secretTerminal, stdin, error, token);
+                copies.Add(bytes);
+                request.Acquisitions!.ProtectedInputs.Add(new PlanProtectedInput
+                {
+                    Name = name,
+                    Material = Google.Protobuf.ByteString.CopyFrom(bytes)
+                });
+                if (request.CalculateSize() > 1024 * 1024) throw new InvalidDataException("Plan request exceeds the Host limit.");
+            }
+            return await client.CreatePlanAsync(request, token);
+        }
+        finally
+        {
+            request.Acquisitions?.ProtectedInputs.Clear();
+            foreach (var copy in copies) Array.Clear(copy);
+        }
+    }
+
     internal int MissingSubcommand()
     {
         error.WriteLine("A command is required. Use --help to see available commands.");

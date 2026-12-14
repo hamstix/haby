@@ -1,70 +1,23 @@
 using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Haby.Persistence.PostgreSql;
 
 public sealed partial class PostgreSqlDurableDeploymentPlanner
 {
-    public async ValueTask<DurableChangeSetCreateResult> CreateCorrectiveChangeSetAsync(EnvironmentRecordId environment,
-        ApplicationRecordId application, ManifestRevisionRef revision, CorrectiveChangeSetIntent correction, Guid requestId,
-        string actor, CancellationToken token)
-    {
-        ArgumentNullException.ThrowIfNull(correction);
-        ArgumentNullException.ThrowIfNull(environment);
-        ArgumentNullException.ThrowIfNull(application);
-        ArgumentNullException.ThrowIfNull(revision);
-        ValidateActor(actor);
-        if (requestId == Guid.Empty) return new(DurableChangeSetCreateStatus.InvalidInput);
-        var intent = CorrectiveIntentCodec.Encode(correction);
-        await using var db = await contexts.CreateDbContextAsync(token);
-        await using var transaction = await db.Database.BeginTransactionAsync(token);
-        var key = $"haby-corrective-request:{requestId:N}";
-        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({key}, 0))", token);
-        var prior = await db.DurableChangeSets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == requestId, token);
-        if (prior is not null)
-            return prior.EnvironmentRecordId.ToString() == environment.ToString() && prior.ApplicationRecordId.ToString() == application.ToString() &&
-                prior.RevisionNumber == revision.RevisionNumber.Value && prior.CorrectiveIntentJson == intent
-                ? new(DurableChangeSetCreateStatus.Created, ToChangeSet(prior)) : new(DurableChangeSetCreateStatus.InvalidInput);
-        var refused = await ValidateChangeSetInputAsync(db, environment, application, revision, null, false, token);
-        if (refused is { } failure) return new(failure);
-        var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == Guid.Parse(correction.Deployment.ToString()) &&
-            x.EnvironmentRecordId == Guid.Parse(environment.ToString()) && x.ApplicationRecordId == Guid.Parse(application.ToString()), token);
-        if (owner is null || owner.DesiredGeneration != correction.ExpectedIncompleteDesiredGeneration.Value || owner.AppliedGeneration == owner.DesiredGeneration)
-            return new(DurableChangeSetCreateStatus.ExpectedGenerationUnsupported);
-        var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == owner.Id && x.Generation == owner.DesiredGeneration, token);
-        if (source is not { InternalEffects: true }) return new(DurableChangeSetCreateStatus.UnsupportedShape);
-        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
-        if (graph.Acquisitions.WorkloadAdoption is not null ||
-            graph.WorkloadUpdate?.Document.Members.Any(x => x.ActivateIdentityFromRole is not null) == true)
-            return new(DurableChangeSetCreateStatus.UnsupportedShape);
-        DeploymentChangeSet change;
-        try
-        {
-            change = await AddChangeSetAsync(db, environment, application, revision,
-                new DeploymentPrecondition.ExpectedGeneration(correction.ExpectedIncompleteDesiredGeneration), null, actor, token,
-                source.Inputs().Acquisitions, correction, requestId);
-        }
-        catch (InvalidDataException) { return new(DurableChangeSetCreateStatus.UnsupportedShape); }
-        await db.SaveChangesAsync(token);
-        token.ThrowIfCancellationRequested();
-        await transaction.CommitAsync(CancellationToken.None);
-        return new(DurableChangeSetCreateStatus.Created, ToChangeSet(await db.DurableChangeSets.AsNoTracking().SingleAsync(x => x.Id == requestId, token)));
-    }
-
-    private async Task<DurablePlanResult> CreateCorrectivePlanAsync(ManifestCatalogDbContext db, IDbContextTransaction transaction,
-        DurableChangeSetRow change, ApplicationDeploymentRow? owner, string actor, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token)
+    private async Task<DurablePlanResult> CreateCorrectivePlanAsync(ManifestCatalogDbContext db,
+        DeploymentPlanningProposal change, ApplicationDeploymentRow? owner, string actor, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token)
     {
         try
         {
-            if (owner is null) return new(DurablePlanStatus.ChangeSetStale);
+            if (owner is null) return new(DurablePlanStatus.PlanStale);
             var captured = await CaptureCorrectiveAsync(db, change, owner, handlers, token);
             var id = Guid.CreateVersion7(); var at = clock.GetUtcNow();
             var row = new DurablePlanRow
             {
                 Id = id,
-                ChangeSetId = change.Id,
+                DirectExpectedGeneration = change.ExpectedGeneration,
                 InternalEffects = true,
                 EnvironmentRecordId = change.EnvironmentRecordId,
                 EnvironmentKey = captured.Inputs.EnvironmentKey.Value,
@@ -91,9 +44,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                     PlacementId = exact.Placement is { } placement ? InternalPlacementInput.Decode(placement).Id : null
                 });
             await db.SaveChangesAsync(token);
-            token.ThrowIfCancellationRequested();
-            await transaction.CommitAsync(CancellationToken.None);
-            return new(DurablePlanStatus.Planned, ToPlan(row, null, null));
+            return new(DurablePlanStatus.Planned, ToPlan(row));
         }
         catch (Exception error) when (error is InvalidDataException or WorkloadUpdateRefusedException or ArgumentException or System.Text.Json.JsonException)
         { return new(DurablePlanStatus.PlanInputUnavailable); }
@@ -103,16 +54,15 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token)
     {
         if (clock.GetUtcNow() >= row.ExpiresAt) return DurablePlanCurrentStatus.Expired;
-        if (await db.DurablePlanClosures.AnyAsync(x => x.PlanId == row.Id, token)) return DurablePlanCurrentStatus.Closed;
         await using var transaction = await db.Database.BeginTransactionAsync(token);
         var key = $"haby-deployment:{row.EnvironmentRecordId:N}:{row.ApplicationRecordId:N}";
         await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({key}, 0))", token);
-        var change = await db.DurableChangeSets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == row.ChangeSetId, token);
         var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.EnvironmentRecordId == row.EnvironmentRecordId && x.ApplicationRecordId == row.ApplicationRecordId, token);
-        if (change is null || owner is null || !Matches(change, owner)) return DurablePlanCurrentStatus.ChangeSetStale;
         try
         {
-            _ = ToPlan(row, null, null);
+            var plan = ToPlan(row);
+            var change = DirectPlanProposal(plan);
+            if (owner is null || !Matches(change, owner)) return DurablePlanCurrentStatus.PlanStale;
             if (change.EnvironmentRecordId != row.EnvironmentRecordId || change.ApplicationRecordId != row.ApplicationRecordId || change.RevisionNumber != row.RevisionNumber)
                 return DurablePlanCurrentStatus.PlanInputUnavailable;
             var captured = await CaptureCorrectiveAsync(db, change, owner, handlers, token);
@@ -124,7 +74,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     }
 
     internal async Task<(DurablePlanningInputs Inputs, DurableOperationGraph Graph)> CaptureCorrectiveAsync(ManifestCatalogDbContext db,
-        DurableChangeSetRow change, ApplicationDeploymentRow owner, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token)
+        DeploymentPlanningProposal change, ApplicationDeploymentRow owner, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token)
     {
         var intent = CorrectiveIntentCodec.Decode(change.CorrectiveIntentJson) ?? throw new InvalidDataException("Explicit corrective intent required.");
         if (intent.Deployment.ToString() != owner.Id.ToString() || intent.ExpectedIncompleteDesiredGeneration.Value != owner.DesiredGeneration ||

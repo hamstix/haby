@@ -1,5 +1,11 @@
 # Composable Resource transitions: implementation and review tasks
 
+> **Historical planning examples.** The current Host and CLI use direct Plans
+> under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
+> [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
+> and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
+> for current commands and request shapes.
+
 Authority: [ADR-064](../adr/0064-composable-resource-acquisition-transitions.md),
 ADRs 033/035/061/062/063 and current CONTRIBUTING. Queue: #292 -> [A / #303](https://github.com/hamstix/haby/issues/303) -> [B / #304](https://github.com/hamstix/haby/issues/304) -> [C / #305](https://github.com/hamstix/haby/issues/305).
 All three are required adoption work. Reference retirement #301 is independent.

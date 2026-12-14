@@ -21,7 +21,6 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using Xunit;
 using ConfigurationDocumentStatus = Haby.Operator.Contracts.ConfigurationDocumentStatus;
-using ImportStatus = Haby.Operator.Contracts.ResourceImportRequestStatus;
 
 namespace Haby.PostgreSql.IntegrationTests;
 
@@ -204,9 +203,6 @@ public sealed partial class ResourceReferenceKernelTests
     {
         public string InputFormat => DeliveryFormat;
         public bool SupportsCredentialless => true;
-        public bool MatchesPreparedRequest(ResourceImportPreparationRequest request, OperatorImportRequestBinding binding) =>
-            JsonSerializer.Deserialize(request.Input.Json, SharedDatabaseJson.Default.SharedDatabaseInput) == new SharedDatabaseInput(name) &&
-            binding.Input.Resources.Single().Resource == Referenced;
 
         public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
             NormalizedManifestSpec spec, CancellationToken token)
@@ -527,7 +523,7 @@ public sealed partial class ResourceReferenceKernelTests
                     manifest["manifest"]!["spec"]!["resources"]!["referenced"]!["properties"]!["name"] = logical;
                     var importedManifest = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(manifest.ToJsonString()) });
                     Assert.Equal(ImportReply.OutcomeOneofCase.Created, importedManifest.OutcomeCase);
-                    var changeRequest = new CreateChangeSetRequest
+                    var request = new CreatePlanRequest
                     {
                         EnvironmentId = "pilot",
                         Reference = importedManifest.Created.Revision.Reference,
@@ -535,29 +531,20 @@ public sealed partial class ResourceReferenceKernelTests
                     };
                     if (importing)
                     {
-                        var request = new CreateResourceImportChangeSetRequest
+                        var group = new PlanImportGroup
                         {
-                            RequestId = Guid.NewGuid().ToString("D"),
-                            EnvironmentRecordId = env.Environment.RecordId,
-                            Reference = changeRequest.Reference,
-                            InputFormat = DeliveryFormat,
                             Credentialless = true,
-                            InputJson = ByteString.CopyFromUtf8(JsonSerializer.Serialize(new SharedDatabaseInput(actual), SharedDatabaseJson.Default.SharedDatabaseInput))
+                            Input = new() { Format = DeliveryFormat, Json = JsonSerializer.Serialize(new SharedDatabaseInput(actual), SharedDatabaseJson.Default.SharedDatabaseInput) }
                         };
-                        var stage = await client.StageResourceImportAsync(request);
-                        Assert.Equal(ImportStatus.Pending, stage.Status);
-                        Assert.Empty(stage.Request.CredentialResourceId);
-                        changeRequest.Acquisitions = new();
-                        changeRequest.Acquisitions.Resources.Add(new ResourceAcquisitionMember
-                        { Resource = Referenced.Value, Mode = AcquisitionMode.ImportUseAndRetain, ImportRequestId = request.RequestId });
+                        group.Resources.Add(Referenced.Value);
+                        request.Acquisitions = new();
+                        request.Acquisitions.Imports.Add(group);
                     }
 
-                    var change = await client.CreateChangeSetAsync(changeRequest);
-                    Assert.Equal(PlanningStatus.Created, change.Status);
-                    var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+                    var plan = await client.CreatePlanAsync(request);
                     Assert.Equal(PlanningStatus.Planned, plan.Status);
                     Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
-                    var accepted = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = plan.Plan.PlanId });
+                    var accepted = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
                     Assert.Equal(CommitStatus.Committed, accepted.Status);
                     var commit = accepted.Commit;
                     var selector = new ConfigurationDocumentRequest

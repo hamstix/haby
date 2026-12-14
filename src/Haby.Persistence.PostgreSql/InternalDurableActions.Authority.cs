@@ -118,7 +118,7 @@ internal sealed partial class InternalDurableActions
         var snapshotProviderInputs = currentExecutionLoad && PostgreSqlWorkloadSubmission.IsDeploymentLoad(execution);
         DurableActionIntentRow intent;
         DeploymentGenerationRow generation;
-        ChangeSetCommitRow accepted;
+        DeploymentPlanCommitRow accepted;
         if (joinFrozen)
         {
             var linked = await (
@@ -127,8 +127,8 @@ internal sealed partial class InternalDurableActions
                 join source in db.DeploymentGenerations.AsNoTracking()
                     on new { action.DeploymentId, action.Generation } equals new { source.DeploymentId, source.Generation } into sources
                 from source in sources.DefaultIfEmpty()
-                join commit in db.ChangeSetCommits.AsNoTracking()
-                    on source.ChangeSetId equals commit.ChangeSetId into commits
+                join commit in db.DeploymentPlanCommits.AsNoTracking()
+                    on source.PlanId equals commit.PlanId into commits
                 from commit in commits.DefaultIfEmpty()
                 select new { Intent = action, Generation = source, Commit = commit }).SingleOrDefaultAsync(token);
             intent = linked?.Intent ?? throw new InvalidDataException("Immutable action intent unavailable.");
@@ -141,10 +141,10 @@ internal sealed partial class InternalDurableActions
                 ?? throw new InvalidDataException("Immutable action intent unavailable.");
             generation = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == key.Generation.Value, token)
                 ?? throw new InvalidDataException("Accepted action generation unavailable.");
-            accepted = await db.ChangeSetCommits.AsNoTracking().SingleOrDefaultAsync(x => x.ChangeSetId == generation.ChangeSetId, token)
+            accepted = await db.DeploymentPlanCommits.AsNoTracking().SingleOrDefaultAsync(x => x.PlanId == generation.PlanId, token)
                 ?? throw new InvalidDataException("Accepted action commit unavailable.");
         }
-        var receipt = new DurableChangeSetCommit(DeploymentChangeSetId.Parse(accepted.ChangeSetId.ToString()), DeploymentPlanId.Parse(accepted.PlanId.ToString()),
+        var receipt = new DurablePlanCommit(DeploymentPlanId.Parse(accepted.PlanId.ToString()),
             key.DeploymentId, key.Generation, accepted.CommittedAt, accepted.ActorId);
         var completedRead = purpose != OriginPurpose.CompleteConfiguration;
         var referenceHistory = purpose == OriginPurpose.AuthenticationIdentity &&

@@ -13,107 +13,107 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
     PostgreSqlDurableDeploymentPlanner planner,
     TimeProvider clock, DurableOperationSerialization serialization) : IDurableDesiredStateCommitter
 {
-    public ValueTask<DurableCommitResult> CommitAsync(DeploymentChangeSetId changeSetId,
-        DeploymentPlanId planId, string actorId, CancellationToken cancellationToken) => CommitSerializedAsync(changeSetId, planId, actorId, DeploymentAdmissionMode.ResourceOnly, cancellationToken);
-
-    internal ValueTask<DurableCommitResult> CommitInternalAsync(DeploymentChangeSetId change, DeploymentPlanId plan, string actor, CancellationToken token, IReadOnlyList<IInternalActionHandler>? handlers = null) =>
-        CommitSerializedAsync(change, plan, actor, DeploymentAdmissionMode.Internal, token, handlers);
-
-    internal ValueTask<DurableCommitResult> CommitOperatorAsync(DeploymentChangeSetId change, DeploymentPlanId plan, string actor, CancellationToken token, IReadOnlyList<IInternalActionHandler> handlers) =>
-        CommitSerializedAsync(change, plan, actor, DeploymentAdmissionMode.Operator, token, handlers);
-
-    private async ValueTask<DurableCommitResult> CommitSerializedAsync(DeploymentChangeSetId change, DeploymentPlanId plan, string actor,
-        DeploymentAdmissionMode mode, CancellationToken token, IReadOnlyList<IInternalActionHandler>? handlers = null)
+    internal async ValueTask<DurableCommitResult> CommitDirectPlanAsync(DeploymentPlanId planId, string actor, CancellationToken token,
+        IReadOnlyList<IInternalActionHandler>? handlers = null, bool internalComposition = false)
     {
-        ArgumentNullException.ThrowIfNull(change); ArgumentNullException.ThrowIfNull(plan);
-        PostgreSqlDurableDeploymentPlanner.ValidateActor(actor); token.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(planId);
+        PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);
+        token.ThrowIfCancellationRequested();
+        var mode = internalComposition ? DeploymentAdmissionMode.Internal :
+            handlers is null ? DeploymentAdmissionMode.ResourceOnly : DeploymentAdmissionMode.Operator;
+        var id = Guid.Parse(planId.ToString());
         Guid? deployment;
         bool active;
         await using (var db = await contexts.CreateDbContextAsync(token))
         {
-            var id = Guid.Parse(change.ToString());
-            deployment = await (from candidate in db.DurableChangeSets.AsNoTracking()
-                                join owner in db.ApplicationDeployments.AsNoTracking() on new { candidate.EnvironmentRecordId, candidate.ApplicationRecordId }
-                                    equals new { owner.EnvironmentRecordId, owner.ApplicationRecordId }
-                                where candidate.Id == id
-                                select (Guid?)owner.Id).SingleOrDefaultAsync(token);
+            var plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, token);
+            if (plan is null) return new DurableCommitResult.PlanNotFound();
+            if (await ReplayDirectPlanAsync(db, plan, token) is { } replay) return replay;
+            if (plan.InternalEffects && mode == DeploymentAdmissionMode.ResourceOnly)
+                return new DurableCommitResult.UnsupportedShape();
+            if (clock.GetUtcNow() >= plan.ExpiresAt &&
+                await CommitCoreAsync(planId, actor, mode, token, handlers, conflictOnly: true) is { } expired)
+                return expired;
+            deployment = await db.ApplicationDeployments.AsNoTracking()
+                .Where(x => x.EnvironmentRecordId == plan.EnvironmentRecordId && x.ApplicationRecordId == plan.ApplicationRecordId)
+                .Select(x => (Guid?)x.Id).SingleOrDefaultAsync(token);
             active = deployment is { } known && await PostgreSqlDeploymentExecutionAdmission.HasActiveAsync(db, known, token);
         }
-        // Before initial acceptance no deployment ID exists. The existing catalog
-        // advisory lock still orders all competing first commits atomically.
         if (deployment is null)
-            return (await CommitCoreAsync(change, plan, actor, mode, token, handlers))!;
-        if (active && await CommitCoreAsync(change, plan, actor, mode, token, handlers, conflictOnly: true) is { } result)
-            return result;
+            return (await CommitCoreAsync(planId, actor, mode, token, handlers))!;
+        if (active && await CommitCoreAsync(planId, actor, mode, token, handlers, conflictOnly: true) is { } refused)
+            return refused;
         return await serialization.RunDeploymentAsync(ApplicationDeploymentId.Parse(deployment.Value.ToString()),
-            async () => (await CommitCoreAsync(change, plan, actor, mode, token, handlers))!, token);
+            async () => (await CommitCoreAsync(planId, actor, mode, token, handlers))!, token);
     }
 
-    private async ValueTask<DurableCommitResult?> CommitCoreAsync(DeploymentChangeSetId changeSetId,
-        DeploymentPlanId planId, string actorId, DeploymentAdmissionMode mode, CancellationToken cancellationToken, IReadOnlyList<IInternalActionHandler>? handlers = null,
+    private static async Task<DurableCommitResult?> ReplayDirectPlanAsync(ManifestCatalogDbContext db, DurablePlanRow plan, CancellationToken token)
+    {
+        var receipt = await db.DeploymentPlanCommits.AsNoTracking().SingleOrDefaultAsync(x => x.PlanId == plan.Id, token);
+        if (receipt is null) return null;
+        if (receipt.ChangeSetId is not null) return new DurableCommitResult.PlanInputUnavailable();
+        var accepted = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == receipt.DeploymentId &&
+            x.Generation == receipt.Generation, token);
+        if (accepted is null || !MatchesDirectReceipt(plan, receipt, accepted)) return new DurableCommitResult.PlanInputUnavailable();
+        return new DurableCommitResult.Committed(ToCommit(receipt));
+    }
+
+    internal static bool MatchesDirectReceipt(DurablePlanRow plan, DeploymentPlanCommitRow receipt, DeploymentGenerationRow accepted)
+    {
+        if (receipt.PlanId != plan.Id || accepted.DeploymentId != receipt.DeploymentId || accepted.Generation != receipt.Generation ||
+            accepted.Presence != nameof(DesiredPresence.Present) || accepted.InternalEffects != plan.InternalEffects ||
+            accepted.EnvironmentRecordId != plan.EnvironmentRecordId || accepted.ApplicationRecordId != plan.ApplicationRecordId ||
+            accepted.RevisionNumber != plan.RevisionNumber || accepted.EnvironmentKey != plan.EnvironmentKey ||
+            accepted.SnapshotFormatVersion != plan.SnapshotFormatVersion || accepted.ProviderInputsJson != plan.ProviderInputsJson ||
+            accepted.ConfigurationJson != plan.ConfigurationJson) return false;
+        if (accepted.PlanId == plan.Id)
+            return accepted.ChangeSetId is null && accepted.ActorId == receipt.ActorId && accepted.AcceptedAt == receipt.CommittedAt &&
+                accepted.GraphJson == plan.GraphJson && accepted.Fingerprint == plan.Fingerprint;
+        if (plan.InternalEffects || plan.DirectExpectedGeneration != receipt.Generation) return false;
+        try
+        {
+            var graph = DurableOperationGraphCodec.Decode(plan.GraphJson);
+            return graph.Nodes.Count == 0 && graph.Baseline is { } baseline &&
+                baseline.Deployment.ToString() == receipt.DeploymentId.ToString() && baseline.Generation == receipt.Generation &&
+                baseline.Fingerprint == accepted.Fingerprint;
+        }
+        catch (InvalidDataException) { return false; }
+    }
+
+    private async ValueTask<DurableCommitResult?> CommitCoreAsync(DeploymentPlanId planId, string actorId, DeploymentAdmissionMode mode, CancellationToken cancellationToken, IReadOnlyList<IInternalActionHandler>? handlers = null,
         bool conflictOnly = false)
     {
-        ArgumentNullException.ThrowIfNull(changeSetId);
         ArgumentNullException.ThrowIfNull(planId);
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actorId);
         cancellationToken.ThrowIfCancellationRequested();
-        var changeId = Guid.Parse(changeSetId.ToString());
         var requestedPlanId = Guid.Parse(planId.ToString());
         await using var context = await contexts.CreateDbContextAsync(cancellationToken);
         await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
 
-        var identity = await context.DurableChangeSets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == changeId, cancellationToken);
-        if (identity is null) return new DurableCommitResult.ChangeSetNotFound();
-        var adopting = identity.AcquisitionIntentJson is { } adopted && ResourceAcquisitionIntentCodec.Decode(adopted).WorkloadAdoption is not null;
+        var direct = await context.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == requestedPlanId, cancellationToken);
+        if (direct is null) return new DurableCommitResult.PlanNotFound();
+        DurablePlanningInputs directInputs;
+        try { directInputs = direct.Inputs(); }
+        catch (InvalidDataException) { return new DurableCommitResult.PlanInputUnavailable(); }
+        if (directInputs.Acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain))
+            await ImportMutationGate.LockAsync(context, direct.EnvironmentRecordId, direct.ApplicationRecordId, cancellationToken);
+        var gate = $"haby-deployment:{direct.EnvironmentRecordId:N}:{direct.ApplicationRecordId:N}";
+        await context.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({gate}, 0))", cancellationToken);
+        await context.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM deployment_plans WHERE id = {requestedPlanId} FOR UPDATE", cancellationToken);
+        var plan = (await context.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == requestedPlanId, cancellationToken))!;
+        if (plan is null) return new DurableCommitResult.PlanNotFound();
+        if (await ReplayDirectPlanAsync(context, plan, cancellationToken) is { } replay) return replay;
+        if (clock.GetUtcNow() >= plan.ExpiresAt) return new DurableCommitResult.Expired();
+        if (plan.InternalEffects && mode == DeploymentAdmissionMode.ResourceOnly)
+            return new DurableCommitResult.UnsupportedShape();
+        var internalEffects = plan.InternalEffects;
+        DeploymentPlanningProposal change;
+        try { change = PostgreSqlDurableDeploymentPlanner.DirectPlanProposal(PostgreSqlDurableDeploymentPlanner.ToPlan(plan)); }
+        catch (InvalidDataException) { return new DurableCommitResult.PlanInputUnavailable(); }
+        var correctiveIntent = CorrectiveIntentCodec.Decode(change.CorrectiveIntentJson);
+        var adopting = plan.Inputs().Acquisitions.WorkloadAdoption is not null;
         if (adopting && (mode != DeploymentAdmissionMode.Operator || handlers?.Any(x => x.AdoptionEffectRole == "target") != true))
             return new DurableCommitResult.PlanInputUnavailable();
-        if (identity.ImportIntentJson is not null || identity.AcquisitionIntentJson is { } acquisitionJson &&
-            ResourceAcquisitionIntentCodec.Decode(acquisitionJson).Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain))
-            await ImportMutationGate.LockAsync(context, identity.EnvironmentRecordId, identity.ApplicationRecordId, cancellationToken);
-
-        // A row lock serializes retries of one ChangeSet. The advisory transaction lock
-        // serializes different ExpectedAbsence ChangeSets for the same deployment key,
-        // including the interval before the deployment row exists. The unique index is
-        // a second database backstop. READ COMMITTED gives each post-lock read a fresh view.
-        await context.Database.ExecuteSqlInterpolatedAsync(
-            $"SELECT id FROM deployment_change_sets WHERE id = {changeId} FOR UPDATE", cancellationToken);
-        var change = await context.DurableChangeSets.AsNoTracking()
-            .SingleOrDefaultAsync(row => row.Id == changeId, cancellationToken);
-        if (change is null) return new DurableCommitResult.ChangeSetNotFound();
-        var correctiveIntent = CorrectiveIntentCodec.Decode(change.CorrectiveIntentJson);
-        var lockKey = $"haby-deployment:{change.EnvironmentRecordId:N}:{change.ApplicationRecordId:N}";
-        await context.Database.ExecuteSqlInterpolatedAsync(
-            $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", cancellationToken);
-
-        var internalEffects = mode == DeploymentAdmissionMode.Internal;
-        var prior = await context.ChangeSetCommits.AsNoTracking()
-            .SingleOrDefaultAsync(row => row.ChangeSetId == changeId, cancellationToken);
-        if (prior is not null)
-        {
-            var accepted = await context.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == prior.DeploymentId && x.Generation == prior.Generation, cancellationToken);
-            if (mode == DeploymentAdmissionMode.Operator)
-            {
-                var original = await context.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == prior.PlanId, cancellationToken);
-                if (!OperatorReplayMatches(change, prior, original, accepted))
-                    return new DurableCommitResult.PlanInputUnavailable();
-                internalEffects = accepted.InternalEffects;
-            }
-            return accepted.InternalEffects == internalEffects ? new DurableCommitResult.Committed(ToCommit(prior)) : new DurableCommitResult.UnsupportedShape();
-        }
-
-        var plan = await context.DurablePlans.AsNoTracking()
-            .SingleOrDefaultAsync(row => row.Id == requestedPlanId, cancellationToken);
-        if (plan is null) return new DurableCommitResult.PlanNotFound();
-        if (mode == DeploymentAdmissionMode.Operator) internalEffects = plan.InternalEffects;
-        if (plan.InternalEffects != internalEffects) return new DurableCommitResult.UnsupportedShape();
-        if (plan.ChangeSetId != changeId) return new DurableCommitResult.PlanDoesNotBelongToChangeSet();
-        // The closure insert takes a foreign-key KEY SHARE lock on this Plan;
-        // FOR UPDATE orders closure against the commit's closure check.
-        await context.Database.ExecuteSqlInterpolatedAsync(
-            $"SELECT id FROM deployment_plans WHERE id = {requestedPlanId} FOR UPDATE", cancellationToken);
-        if (clock.GetUtcNow() >= plan.ExpiresAt) return new DurableCommitResult.Expired();
-        if (await context.DurablePlanClosures.AsNoTracking().AnyAsync(row => row.PlanId == requestedPlanId,
-            cancellationToken)) return new DurableCommitResult.Closed();
         var actual = await context.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(row =>
             row.EnvironmentRecordId == change.EnvironmentRecordId &&
             row.ApplicationRecordId == change.ApplicationRecordId, cancellationToken);
@@ -123,23 +123,29 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             await DurableAggregateCompletion.LockAsync(context, actual.Id, cancellationToken);
             activeExecution = await PostgreSqlDeploymentExecutionAdmission.HasActiveAsync(context, actual.Id, cancellationToken);
             actual = await context.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == actual.Id, cancellationToken);
+            if (!PostgreSqlDurableDeploymentPlanner.Matches(change, actual)) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.DeploymentPreconditionChanged);
             if (activeExecution && (internalEffects || correctiveIntent is not null ||
                 !await CouldRecordUnchangedAsync(context, actual, plan, cancellationToken)))
                 return new DurableCommitResult.ExecutionInProgress();
         }
         if (conflictOnly) return null;
         if (!PostgreSqlDurableDeploymentPlanner.Matches(change, actual))
-            return new DurableCommitResult.ChangeSetStale(actual is null ? null : DeploymentGeneration.Create(actual.DesiredGeneration));
-        if (change.ImportIntentJson is null && !await GenericImportIntake.ValidateAsync(context, change, cancellationToken))
-            return new DurableCommitResult.PlanInputUnavailable();
-        var correction = change.ImportIntentJson is null ? null : await ImportAdmissionAuthority.CorrectionAsync(context, change.Id, cancellationToken);
-        if (change.ImportIntentJson is not null && !await ImportAdmissionAuthority.CanPlanAsync(context, change, correction, cancellationToken))
-            return new DurableCommitResult.PlanInputUnavailable();
+            return new DurableCommitResult.PlanStale(PlanCommitStaleReason.DeploymentPreconditionChanged);
+        DeploymentGenerationRow? replaced = null;
+        if (plan.DirectReplacementFingerprint is not null)
+        {
+            if (actual is null || correctiveIntent is not null)
+                return new DurableCommitResult.PlanInputUnavailable();
+            replaced = internalEffects ? await UnusedWorkloadReplacement.CaptureAsync(context, actual, cancellationToken)
+                : await ImportCorrectionRules.CaptureDirectReplacementAsync(context, actual, change, cancellationToken) ??
+                    await ImportCorrectionRules.CaptureMixedDirectReplacementAsync(context, actual, change, cancellationToken);
+            if (replaced?.Fingerprint != plan.DirectReplacementFingerprint) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
+        }
         if (actual is not null)
         {
             if (correctiveIntent is null && mode == DeploymentAdmissionMode.ResourceOnly && await PostgreSqlDurableDeploymentPlanner.HasWorkloadBaselineAsync(context, actual, cancellationToken)) return new DurableCommitResult.UnsupportedShape();
-            if (correction is null && correctiveIntent is null && actual.AppliedGeneration != actual.DesiredGeneration) return new DurableCommitResult.PlanInputUnavailable();
-            if (correction is null && correctiveIntent is null && !await PostgreSqlDurableDeploymentPlanner.HasAppliedBaselineProofAsync(context, actual.Id, actual.DesiredGeneration, cancellationToken))
+            if (replaced is null && correctiveIntent is null && actual.AppliedGeneration != actual.DesiredGeneration) return new DurableCommitResult.PlanInputUnavailable();
+            if (replaced is null && correctiveIntent is null && !await PostgreSqlDurableDeploymentPlanner.HasAppliedBaselineProofAsync(context, actual.Id, actual.DesiredGeneration, cancellationToken))
                 return new DurableCommitResult.PlanInputUnavailable();
             await ResourceContinuity.LockAsync(context, actual.Id, cancellationToken);
         }
@@ -168,7 +174,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                     x.EnvironmentRecordId == change.EnvironmentRecordId && x.Alias == aliasName, cancellationToken);
                 if (alias is null) return new DurableCommitResult.PlanInputUnavailable();
                 if (alias.ProviderInstanceId != Guid.Parse(frozen.Instance.ToString()) || alias.RevisionNumber != frozen.Configuration.Value)
-                    return new DurableCommitResult.PlanStale();
+                    return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
                 var exactRevision = await context.ProviderConfigurationRevisions.AsNoTracking().SingleOrDefaultAsync(x =>
                     x.ProviderInstanceId == alias.ProviderInstanceId && x.RevisionNumber == alias.RevisionNumber &&
                     x.EnvironmentRecordId == change.EnvironmentRecordId && x.IsSealed, cancellationToken);
@@ -177,7 +183,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                 if (frozen.Input is ProviderInput.Resource)
                 {
                     var naming = await PostgreSqlResourceNamingStore.CaptureAsync(context, change.EnvironmentRecordId, aliasName, cancellationToken);
-                    if (naming.Snapshot != frozen.ResourceNaming()) return new DurableCommitResult.PlanStale();
+                    if (naming.Snapshot != frozen.ResourceNaming()) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
                 }
                 if (!await planner.CodecAvailableAsync(context, exactRevision, cancellationToken)) return new DurableCommitResult.PlanInputUnavailable();
             }
@@ -193,11 +199,14 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             }
         }
         catch (InvalidDataException) { return new DurableCommitResult.PlanInputUnavailable(); }
-        var emptyStage = internalEffects && (actual is null && change.ExpectedAbsence && change.ExpectedGeneration is null && InternalResourceStage.IsEmpty(inputs, graph) ||
+        if (replaced is { InternalEffects: false } && !replaced.Inputs().Providers.Equals(inputs.Providers))
+            return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
+        var emptyStage = internalEffects && ((replaced is not null || actual is null && change.ExpectedAbsence && change.ExpectedGeneration is null) && InternalResourceStage.IsEmpty(inputs, graph) ||
             (graph.WorkloadUpdate is not null || graph.Correction is not null) && inputs.Providers.Declaration.Spec.Resources.Count == 0);
         if (revision is null && !emptyStage) return new DurableCommitResult.UnsupportedShape();
-        if (correction is not null ? graph.Baseline is not null : actual is null ? graph.Baseline is not null : graph.Baseline is not { } baseline ||
-            baseline.Deployment.ToString() != actual.Id.ToString() || baseline.Generation != actual.DesiredGeneration)
+        var baselineGeneration = replaced is not null ? actual?.AppliedGeneration : actual?.DesiredGeneration;
+        if (baselineGeneration is null ? graph.Baseline is not null : graph.Baseline is not { } baseline ||
+            baseline.Deployment.ToString() != actual!.Id.ToString() || baseline.Generation != baselineGeneration)
             return new DurableCommitResult.PlanInputUnavailable();
         if (plan.EnvironmentRecordId != change.EnvironmentRecordId ||
             plan.ApplicationRecordId != change.ApplicationRecordId || plan.RevisionNumber != change.RevisionNumber ||
@@ -212,7 +221,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                 new(inputs.Environment, inputs.EnvironmentKey), inputs.Configuration!.Manifest, cancellationToken);
         }
         catch (InvalidDataException) { return new DurableCommitResult.PlanInputUnavailable(); }
-        if (!ConfigurationPlanningCapture.SameScopes(scopes, inputs.Configuration.Scopes)) return new DurableCommitResult.PlanStale();
+        if (!ConfigurationPlanningCapture.SameScopes(scopes, inputs.Configuration.Scopes)) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
 
         var manifestRow = await context.Revisions.AsNoTracking().SingleOrDefaultAsync(row =>
             row.ApplicationRecordId == change.ApplicationRecordId &&
@@ -251,13 +260,14 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
 
         try
         {
-            if (!emptyStage && !await planner.ValidateGraphAsync(context, spec, revision!, resourceInputs, graph, cancellationToken))
-                return graph.Baseline is null ? new DurableCommitResult.PlanInputUnavailable() : new DurableCommitResult.PlanStale();
+            if (!emptyStage && !await planner.ValidateGraphAsync(context, spec, revision!, resourceInputs, graph, cancellationToken,
+                    change))
+                return graph.Baseline is null ? new DurableCommitResult.PlanInputUnavailable() : new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
         }
         catch (InvalidDataException) { return new DurableCommitResult.PlanInputUnavailable(); }
 
         if (mode == DeploymentAdmissionMode.Operator && internalEffects &&
-            (correctiveIntent is null && !await planner.OperatorWorkloadShapeAsync(context, change, actual, inputs, graph, cancellationToken) ||
+            (correctiveIntent is null && !await planner.OperatorWorkloadShapeAsync(context, change, replaced is null || actual?.AppliedGeneration is not null ? actual : null, inputs, graph, cancellationToken, unusedReplacement: replaced is not null) ||
             !await PostgreSqlDurableDeploymentPlanner.ValidateOperatorPinsAsync(context, plan.Id, inputs, cancellationToken)))
             return new DurableCommitResult.UnsupportedShape();
 
@@ -271,12 +281,12 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                     if (actual is null || correctiveIntent is null) return new DurableCommitResult.PlanInputUnavailable();
                     var recaptured = await planner.CaptureCorrectiveAsync(context, change, actual, handlers ?? [], cancellationToken);
                     if (recaptured.Graph.Correction?.Fingerprint != corrective.Fingerprint ||
-                        DurableOperationGraphCodec.Fingerprint(recaptured.Inputs, recaptured.Graph) != plan.Fingerprint) return new DurableCommitResult.PlanStale();
+                        DurableOperationGraphCodec.Fingerprint(recaptured.Inputs, recaptured.Graph) != plan.Fingerprint) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
                 }
                 else if (graph.WorkloadUpdate is { } update)
                 {
-                    if (actual is null || (await planner.CaptureWorkloadUpdateAsync(context, actual, inputs, graph, manifestRow.ApplicationVersion, handlers ?? [], selected, cancellationToken)).Fingerprint != update.Fingerprint) return new DurableCommitResult.PlanStale();
-                    var previous = await context.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == actual.Id && x.Generation == actual.DesiredGeneration, cancellationToken);
+                    if (actual is null || (await planner.CaptureWorkloadUpdateAsync(context, actual, inputs, graph, manifestRow.ApplicationVersion, handlers ?? [], selected, cancellationToken, replaced?.Generation)).Fingerprint != update.Fingerprint) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
+                    var previous = await context.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == actual.Id && x.Generation == (replaced == null ? actual.DesiredGeneration : actual.AppliedGeneration), cancellationToken);
                     if (DurableOperationGraphCodec.Decode(previous.GraphJson).WorkloadUpdate is not null)
                         await UpdateRetirementCompletion.CaptureObjectsAsync(context, previous, clock.GetUtcNow(), cancellationToken);
                 }
@@ -286,13 +296,13 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                     {
                         if (graph.AdoptionProof.Count == 0) return new DurableCommitResult.PlanInputUnavailable();
                         var observed = await planner.CaptureAdoptionAsync(context, inputs, manifestRow.ApplicationVersion, handlers ?? [], cancellationToken);
-                        if (!observed.SequenceEqual(graph.AdoptionProof)) return new DurableCommitResult.PlanStale();
+                        if (!observed.SequenceEqual(graph.AdoptionProof)) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
                     }
-                    var inventory = await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, actual, selected, cancellationToken);
+                    var inventory = await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, replaced is null ? actual : null, selected, cancellationToken);
                     if (graph.Retirement is null || !InitialRetirementAuthority.Same(inventory, graph.Retirement)) return new DurableCommitResult.PlanInputUnavailable();
                 }
             }
-            catch (WorkloadUpdateRefusedException) { return new DurableCommitResult.PlanStale(); }
+            catch (WorkloadUpdateRefusedException) { return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged); }
             catch (InvalidDataException) { return new DurableCommitResult.PlanInputUnavailable(); }
         }
         cancellationToken.ThrowIfCancellationRequested();
@@ -305,19 +315,23 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         if (actual is not null)
         {
             var previous = await context.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == actual.Id && x.Generation == actual.DesiredGeneration, cancellationToken);
-            unchanged = correction is null && correctiveIntent is null && previous.RevisionNumber == plan.RevisionNumber && previous.ConfigurationJson == plan.ConfigurationJson &&
-                previous.Inputs().Providers.Equals(inputs.Providers);
+            unchanged = replaced is null && correctiveIntent is null && previous.RevisionNumber == plan.RevisionNumber && previous.ConfigurationJson == plan.ConfigurationJson &&
+                previous.Inputs().Providers.Equals(inputs.Providers) &&
+                graph.Nodes.Count == 0 && previous.Inputs().Acquisitions.Equals(inputs.Acquisitions);
             if (unchanged) generation = actual.DesiredGeneration;
             else
             {
                 if (activeExecution) return new DurableCommitResult.ExecutionInProgress();
-                var requiredApplied = correctiveIntent is not null ? graph.Correction!.Document.LastApplied : correction is not null ? null : (long?)actual.DesiredGeneration;
+                var requiredApplied = correctiveIntent is not null ? graph.Correction!.Document.LastApplied : replaced is not null ? actual.AppliedGeneration : (long?)actual.DesiredGeneration;
                 var changed = await context.ApplicationDeployments.Where(x => x.Id == actual.Id && x.DesiredGeneration == actual.DesiredGeneration &&
                     x.AppliedGeneration == requiredApplied)
                     .ExecuteUpdateAsync(s => s.SetProperty(x => x.DesiredGeneration, generation).SetProperty(x => x.ConcurrencyToken, x => x.ConcurrencyToken + 1), cancellationToken);
-                if (changed != 1) return new DurableCommitResult.ChangeSetStale(DeploymentGeneration.Create(actual.DesiredGeneration));
+                if (changed != 1) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.DeploymentPreconditionChanged);
             }
         }
+        if (replaced is not null)
+            context.Set<UnusedWorkloadSupersessionRow>().Add(new()
+            { DeploymentId = replaced.DeploymentId, Generation = replaced.Generation, SuccessorGeneration = generation });
         if (actual is null)
             context.ApplicationDeployments.Add(new ApplicationDeploymentRow
             {
@@ -334,7 +348,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             DeploymentId = deploymentGuid,
             Generation = generation,
             Presence = nameof(DesiredPresence.Present),
-            ChangeSetId = changeId,
+
             PlanId = requestedPlanId,
             ApplicationRecordId = change.ApplicationRecordId,
             RevisionNumber = change.RevisionNumber,
@@ -348,16 +362,44 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             AcceptedAt = committedAt,
             ActorId = actorId
         });
-        var commit = new ChangeSetCommitRow
+        var commit = new DeploymentPlanCommitRow
         {
-            ChangeSetId = changeId,
+
             PlanId = requestedPlanId,
             DeploymentId = deploymentGuid,
             Generation = generation,
             CommittedAt = committedAt,
             ActorId = actorId
         };
-        context.ChangeSetCommits.Add(commit);
+        context.DeploymentPlanCommits.Add(commit);
+        if (inputs.Acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain))
+        {
+            var candidates = await PostgreSqlDurableDeploymentPlanner.ReadPrivateCandidateOwnersAsync(context, plan.Id, inputs, graph, cancellationToken);
+            if (candidates is null || unchanged && candidates.Length > 0) return new DurableCommitResult.PlanInputUnavailable();
+            foreach (var candidate in candidates)
+            {
+                if (replaced is { InternalEffects: false })
+                {
+                    var prior = replaced.Inputs().Acquisitions.Resources.Single(x => x.Resource.Value == candidate.Resource);
+                    if (prior.Credential is not { } credential || !context.HoldsImportGate(candidate.Environment, candidate.Application) ||
+                        await context.ProtectedCredentialOwners.Where(x => x.Environment == candidate.Environment &&
+                            x.Application == candidate.Application && x.Resource == candidate.Resource && x.Request == prior.ImportGroupId &&
+                            x.Stage == credential.Id).ExecuteUpdateAsync(set => set.SetProperty(x => x.Request, candidate.Request)
+                                .SetProperty(x => x.Stage, candidate.Stage), cancellationToken) != 1)
+                        return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
+                    if (await context.ProtectedApplicationCredentials.Where(x => x.Id == credential.Id &&
+                        x.CandidatePlan == replaced.PlanId && x.Request == prior.ImportGroupId && x.ConfirmedReceipt == null)
+                        .ExecuteDeleteAsync(cancellationToken) != 1) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
+                }
+                else
+                {
+                    if (await context.ProtectedCredentialOwners.AsNoTracking().AnyAsync(x => x.Environment == candidate.Environment &&
+                        x.Application == candidate.Application && x.Resource == candidate.Resource, cancellationToken))
+                        return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
+                    context.ProtectedCredentialOwners.Add(candidate);
+                }
+            }
+        }
         if (!unchanged) foreach (var node in graph.Nodes)
             context.DurableOperations.Add(new DurableOperationRow
             {
@@ -383,14 +425,23 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             };
             context.ResourceManagement.Add(management);
             managementRows.Add(management);
-            if (correction is null) context.ResourceManagementHeads.Add(new()
+            if (replaced is not { InternalEffects: false }) context.ResourceManagementHeads.Add(new()
             { Environment = management.Environment, Application = management.Application, Resource = management.Resource, Management = management.Id });
         }
         await context.SaveChangesAsync(cancellationToken);
-        if (correction is not null && !await ImportCorrectionCommit.ApplyAsync(context, correction, commit, managementRows, cancellationToken))
-            return new DurableCommitResult.PlanInputUnavailable();
-        if (change.ImportIntentJson is null && !await GenericImportIntake.AcceptCorrectionsAsync(context, change, commit, cancellationToken))
-            return new DurableCommitResult.PlanInputUnavailable();
+        if (replaced is { InternalEffects: false })
+        {
+            foreach (var management in managementRows)
+            {
+                var old = await context.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(x =>
+                    x.Environment == management.Environment && x.Application == management.Application && x.Resource == management.Resource &&
+                    x.Deployment == replaced.DeploymentId && x.SourceGeneration == replaced.Generation, cancellationToken);
+                if (old is null || await context.ResourceManagementHeads.Where(x => x.Environment == management.Environment &&
+                    x.Application == management.Application && x.Resource == management.Resource && x.Management == old.Id)
+                    .ExecuteUpdateAsync(set => set.SetProperty(x => x.Management, management.Id), cancellationToken) != 1)
+                    return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
+            }
+        }
         cancellationToken.ThrowIfCancellationRequested();
         await transaction.CommitAsync(CancellationToken.None);
         return new DurableCommitResult.Committed(ToCommit(commit));
@@ -406,17 +457,6 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             source.ConfigurationJson != plan.ConfigurationJson) return false;
         try { return source.Inputs().Providers.Equals(plan.Inputs().Providers); }
         catch (InvalidDataException) { return false; }
-    }
-
-    public async ValueTask<DurableChangeSetCommit?> FindCommitAsync(DeploymentChangeSetId changeSetId,
-        CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(changeSetId);
-        await using var context = await contexts.CreateDbContextAsync(cancellationToken);
-        var id = Guid.Parse(changeSetId.ToString());
-        var row = await context.ChangeSetCommits.AsNoTracking()
-            .SingleOrDefaultAsync(item => item.ChangeSetId == id, cancellationToken);
-        return row is null ? null : ToCommit(row);
     }
 
     public async ValueTask<DurableDesiredGeneration?> FindGenerationAsync(ApplicationDeploymentId deploymentId,
@@ -442,38 +482,12 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         if (row.Fingerprint != DurableOperationGraphCodec.Fingerprint(inputs, graph))
             throw new InvalidDataException("Generation snapshot is inconsistent.");
         return new(deploymentId, generation, DesiredPresence.Present, inputs, DeploymentPlanId.Parse(row.PlanId.ToString()),
-            DeploymentChangeSetId.Parse(row.ChangeSetId.ToString()), row.AcceptedAt, row.ActorId)
+            row.AcceptedAt, row.ActorId)
         { Graph = graph };
     }
 
-    // Pure retained-receipt policy; the transaction still owns all catalog reads and retry ordering.
-    internal static bool OperatorReplayMatches(DurableChangeSetRow change, ChangeSetCommitRow prior, DurablePlanRow? original, DeploymentGenerationRow accepted)
-    {
-        if (original is null || original.Id != prior.PlanId || original.ChangeSetId != change.Id || prior.ChangeSetId != change.Id ||
-            accepted.DeploymentId != prior.DeploymentId || accepted.Generation != prior.Generation || accepted.Presence != nameof(DesiredPresence.Present) ||
-            original.EnvironmentRecordId != change.EnvironmentRecordId || original.ApplicationRecordId != change.ApplicationRecordId || original.RevisionNumber != change.RevisionNumber ||
-            accepted.EnvironmentRecordId != change.EnvironmentRecordId || accepted.ApplicationRecordId != change.ApplicationRecordId || accepted.RevisionNumber != change.RevisionNumber ||
-            original.InternalEffects != accepted.InternalEffects || original.SnapshotFormatVersion != accepted.SnapshotFormatVersion || original.EnvironmentKey != accepted.EnvironmentKey ||
-            original.ProviderInputsJson != accepted.ProviderInputsJson || original.ConfigurationJson != accepted.ConfigurationJson) return false;
-        if (accepted.ChangeSetId == change.Id && accepted.PlanId == prior.PlanId)
-            return accepted.ActorId == prior.ActorId && accepted.AcceptedAt == prior.CommittedAt &&
-                accepted.Fingerprint == original.Fingerprint && accepted.GraphJson == original.GraphJson;
-        // A Resource-only no-op has its OWN immutable receipt and Plan, pointing to
-        // an older generation. Its actor/time must never replace that generation's creation audit.
-        // No Workload no-op authority is introduced; historical replay does not check live aliases.
-        if (accepted.InternalEffects || accepted.ChangeSetId == change.Id || accepted.PlanId == prior.PlanId ||
-            change.ExpectedAbsence || change.ExpectedGeneration != prior.Generation) return false;
-        try
-        {
-            var graph = DurableOperationGraphCodec.Decode(original.GraphJson);
-            return graph.Nodes.Count == 0 && graph.Baseline is { } baseline &&
-                baseline.Deployment.ToString() == prior.DeploymentId.ToString() && baseline.Generation == prior.Generation && baseline.Fingerprint == accepted.Fingerprint;
-        }
-        catch (InvalidDataException) { return false; }
-    }
-
-    private static DurableChangeSetCommit ToCommit(ChangeSetCommitRow row) => new(
-        DeploymentChangeSetId.Parse(row.ChangeSetId.ToString()), DeploymentPlanId.Parse(row.PlanId.ToString()),
+    private static DurablePlanCommit ToCommit(DeploymentPlanCommitRow row) => new(
+        DeploymentPlanId.Parse(row.PlanId.ToString()),
         ApplicationDeploymentId.Parse(row.DeploymentId.ToString()), DeploymentGeneration.Create(row.Generation),
         row.CommittedAt, row.ActorId);
 }

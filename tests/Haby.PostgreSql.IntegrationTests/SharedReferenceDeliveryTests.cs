@@ -403,7 +403,7 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
         declaration["manifest"]!["metadata"]!["id"] = application;
         return declaration;
     }
-    private static async Task<DurableChangeSetCommit> Confirm(Scenario scenario, string application = "reference-consumer")
+    private static async Task<DurablePlanCommit> Confirm(Scenario scenario, string application = "reference-consumer")
     {
         scenario.Boundary.ResetMaterial();
         await using var services = Services(scenario.Connection, scenario.Boundary);
@@ -418,9 +418,9 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
         var sharing = new DurableActionPayload("sample.sharing/v1", JsonSerializer.Serialize(new Sharing("verified-service"), AdapterJson.Default.Sharing));
         var requests = new[] { "left", "right" }.Select(r => new ResourceAcquisitionRequest(ManifestLocalId.Create(r), ResourceAcquisitionMode.Reference, input) { SharingRequest = sharing }).ToArray();
         var planner = Assert.IsType<PostgreSqlDurableDeploymentPlanner>(services.GetRequiredService<IDurableDeploymentPlanner>());
-        var change = (await planner.CreateAcquisitionChangeSetAsync(scenario.Environment, revision.ApplicationRecordId, revision,
-            new(requests), "operator", default)).ChangeSet!;
-        var result = await planner.CreatePlanAsync(change.Id, "operator", default);
+        var result = await planner.CreateDirectPlanAsync(scenario.Environment, revision,
+            new DeploymentPrecondition.ExpectedAbsence(), "operator", [], default,
+            requestedAcquisitions: new(requests), mode: DeploymentAdmissionMode.ResourceOnly);
         Assert.Equal(DurablePlanStatus.Planned, result.Status);
         Assert.Equal(0, scenario.Boundary.MaterialReads);
         Assert.Equal(0, scenario.Boundary.PayloadQueries);
@@ -430,7 +430,8 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
         Assert.Equal(ProfileOptionScope.Binding, api.OptionOrigins["consumer"]);
         Assert.Equal(ProfileOptionScope.Profile, api.OptionOrigins["client"]);
         Assert.False(((ConfigurationObject)api.Options.Members["client"]).Members.ContainsKey("label"));
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "operator", default)).Commit;
+        var commit = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
+            .CommitDirectPlanAsync(plan.Id, "operator", default)).Commit;
         foreach (var node in plan.Graph.Nodes)
             Assert.Equal(DurableExecutionOutcome.Succeeded, (await services.GetRequiredService<IDurableOperationExecutor>()
                 .ExecuteAsync(new(commit.DeploymentId, commit.Generation, node.Id), default)).Outcome);

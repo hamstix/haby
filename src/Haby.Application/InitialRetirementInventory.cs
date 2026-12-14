@@ -37,7 +37,7 @@ internal sealed class InitialRetirementInventory
 
 internal sealed record InitialRetirementDocument(int Version, string Shape, long? PriorApplied,
     InitialRetirementHistory[] History, InitialRetirementTarget[] Targets, string[] ObsoleteObjects, string[] ObsoletePublications);
-internal sealed record InitialRetirementHistory(long Generation, Guid Plan, Guid ChangeSet, long Revision,
+internal sealed record InitialRetirementHistory(long Generation, Guid Plan, Guid? ChangeSet, long Revision,
     string Fingerprint, Guid Checkpoint, string CheckpointHash);
 internal sealed record InitialRetirementTarget(string Subject, string Contract, Guid Provider, long Configuration,
     string PlacementHash, string[] Documents, bool RuntimeIdentity);

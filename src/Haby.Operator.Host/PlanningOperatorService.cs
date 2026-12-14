@@ -7,112 +7,6 @@ namespace Haby.Operator.Host;
 
 public sealed partial class ManifestOperatorService
 {
-    public override async Task<PlanningReply> CreateCorrectiveChangeSet(CreateCorrectiveChangeSetRequest request, ServerCallContext context)
-    {
-        context.CancellationToken.ThrowIfCancellationRequested();
-        try
-        {
-            var key = EnvironmentId.Create(request.EnvironmentId);
-            if (request.Reference is null || !Guid.TryParseExact(request.RequestId, "D", out var requestId) || requestId == Guid.Empty)
-                return Result(PlanningStatus.InvalidRequest);
-            var revision = ManifestRevisionRef.Create(ApplicationRecordId.Parse(request.Reference.ApplicationRecordId), ManifestRevisionNumber.Create(request.Reference.RevisionNumber));
-            var intent = new CorrectiveChangeSetIntent(ApplicationDeploymentId.Parse(request.DeploymentId), DeploymentGeneration.Create(request.ExpectedIncompleteDesiredGeneration));
-            var environment = await environments.FindAsync(key, context.CancellationToken);
-            if (environment is null) return Result(PlanningStatus.EnvironmentNotFound);
-            var created = await planner.CreateCorrectiveChangeSetAsync(environment, revision.ApplicationRecordId, revision, intent, requestId, Actor, context.CancellationToken);
-            var status = created.Status switch
-            {
-                DurableChangeSetCreateStatus.Created => PlanningStatus.Created,
-                DurableChangeSetCreateStatus.EnvironmentNotFound => PlanningStatus.EnvironmentNotFound,
-                DurableChangeSetCreateStatus.RevisionNotFound => PlanningStatus.RevisionNotFound,
-                DurableChangeSetCreateStatus.RevisionNotOwnedByApplication => PlanningStatus.RevisionNotOwnedByApplication,
-                DurableChangeSetCreateStatus.ExpectedGenerationUnsupported => PlanningStatus.UnsupportedPrecondition,
-                DurableChangeSetCreateStatus.UnsupportedShape => PlanningStatus.UnsupportedShape,
-                DurableChangeSetCreateStatus.InvalidInput => PlanningStatus.InvalidRequest,
-                _ => throw new InvalidOperationException("Unknown corrective intake outcome.")
-            };
-            return new()
-            {
-                Status = status,
-                ChangeSet = created.ChangeSet is null ? null : Summary(await planner.FindChangeSetAsync(created.ChangeSet.Id, context.CancellationToken)
-                ?? throw new InvalidOperationException("Committed corrective ChangeSet unavailable."))
-            };
-        }
-        catch (ArgumentException) { return Result(PlanningStatus.InvalidRequest); }
-    }
-
-    public override async Task<PlanningReply> CreateChangeSet(CreateChangeSetRequest request, ServerCallContext context)
-    {
-        context.CancellationToken.ThrowIfCancellationRequested();
-        EnvironmentId key;
-        ManifestRevisionRef reference;
-        try
-        {
-            key = EnvironmentId.Create(request.EnvironmentId);
-            if (request.Reference is null) return Result(PlanningStatus.InvalidRequest);
-            reference = ManifestRevisionRef.Create(ApplicationRecordId.Parse(request.Reference.ApplicationRecordId),
-                ManifestRevisionNumber.Create(request.Reference.RevisionNumber));
-        }
-        catch (ArgumentException) { return Result(PlanningStatus.InvalidRequest); }
-        DeploymentPrecondition precondition;
-        if (request.Precondition == PlanningPrecondition.ExpectedAbsence && !request.HasExpectedGeneration)
-            precondition = new DeploymentPrecondition.ExpectedAbsence();
-        else if (request.Precondition == PlanningPrecondition.ExpectedGeneration && request.HasExpectedGeneration && request.ExpectedGeneration > 0)
-            precondition = new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(request.ExpectedGeneration));
-        else return Result(PlanningStatus.InvalidRequest);
-        var environment = await environments.FindAsync(key, context.CancellationToken);
-        if (environment is null) return Result(PlanningStatus.EnvironmentNotFound);
-        ResourceAcquisitionIntent? acquisitions = null;
-        if (request.Acquisitions is not null)
-        {
-            try
-            {
-                acquisitions = new(request.Acquisitions.Resources.Select(x => new ResourceAcquisitionRequest(
-                    ManifestLocalId.Create(x.Resource), x.Mode switch
-                    {
-                        AcquisitionMode.Provision => ResourceAcquisitionMode.Provision,
-                        AcquisitionMode.ImportUseAndRetain when x.Input is null && x.SharingRequest is null && Guid.TryParse(x.ImportRequestId, out var requestId) && requestId != Guid.Empty => ResourceAcquisitionMode.ImportUseAndRetain,
-                        AcquisitionMode.Reference => ResourceAcquisitionMode.Reference,
-                        _ => throw new ArgumentException("Invalid acquisition mode.")
-                    }, Payload(x.Input))
-                {
-                    SharingRequest = Payload(x.SharingRequest),
-                    ImportRequestId = x.ImportRequestId.Length == 0 ? null : Guid.TryParse(x.ImportRequestId, out var importId) && importId != Guid.Empty ? importId : throw new ArgumentException("Invalid durable import request."),
-                    ManagementCapability = x.Management is null ? null : OperationContractId.Create(x.Management.Capability)
-                }), Adoption(request.Acquisitions.WorkloadAdoption));
-                _ = ResourceAcquisitionIntentCodec.Encode(acquisitions);
-            }
-            catch (Exception error) when (error is ArgumentException or InvalidDataException)
-            { return Result(PlanningStatus.InvalidRequest); }
-        }
-        var result = acquisitions is null
-            ? await planner.CreateChangeSetAsync(environment, reference.ApplicationRecordId, reference, precondition, Actor, context.CancellationToken)
-            : await planner.CreateAcquisitionChangeSetAsync(environment, reference.ApplicationRecordId, reference, precondition, acquisitions, Actor, context.CancellationToken);
-        return new PlanningReply
-        {
-            Status = result.Status switch
-            {
-                DurableChangeSetCreateStatus.Created => PlanningStatus.Created,
-                DurableChangeSetCreateStatus.EnvironmentNotFound => PlanningStatus.EnvironmentNotFound,
-                DurableChangeSetCreateStatus.RevisionNotFound => PlanningStatus.RevisionNotFound,
-                DurableChangeSetCreateStatus.RevisionNotOwnedByApplication => PlanningStatus.RevisionNotOwnedByApplication,
-                DurableChangeSetCreateStatus.ExpectedGenerationUnsupported => PlanningStatus.UnsupportedPrecondition,
-                DurableChangeSetCreateStatus.InvalidInput => PlanningStatus.InvalidRequest,
-                DurableChangeSetCreateStatus.ImportNotSupported => PlanningStatus.ImportNotSupported,
-                DurableChangeSetCreateStatus.ReferenceNotSupported => PlanningStatus.ReferenceNotSupported,
-                DurableChangeSetCreateStatus.AliasNotResolved => PlanningStatus.AliasNotResolved,
-                DurableChangeSetCreateStatus.ProviderRevisionUnavailable => PlanningStatus.ProviderRevisionUnavailable,
-                DurableChangeSetCreateStatus.ProviderCapabilityMismatch => PlanningStatus.ProviderCapabilityMismatch,
-                DurableChangeSetCreateStatus.UnsupportedShape => PlanningStatus.UnsupportedShape,
-                _ => throw new InvalidOperationException("Unknown ChangeSet outcome.")
-            },
-            // Read committed values, including the catalog's timestamp precision.
-            ChangeSet = result.ChangeSet is null ? null : Summary(
-                await planner.FindChangeSetAsync(result.ChangeSet.Id, context.CancellationToken)
-                    ?? throw new InvalidOperationException("Committed ChangeSet was not found."))
-        };
-    }
-
     private static WorkloadAdoptionIntent? Adoption(WorkloadAdoptionRequest? request) => request is null ? null :
         new((AdoptionConfigurationSource)request.Source, request.Members.Select(x =>
             new WorkloadAdoptionMember(x.Component, x.Workload,
@@ -122,29 +16,114 @@ public sealed partial class ManifestOperatorService
 
     private static DurableActionPayload? Payload(AcquisitionPayload? value) => value is null ? null : new(value.Format, value.Json);
 
-    public override async Task<PlanningReply> GetChangeSet(ChangeSetRequest request, ServerCallContext context)
+    public override async Task<PlanningReply> CreatePlan(CreatePlanRequest request, ServerCallContext context)
     {
-        DeploymentChangeSetId id;
-        try { id = DeploymentChangeSetId.Parse(request.ChangeSetId); }
-        catch (ArgumentException) { return Result(PlanningStatus.InvalidRequest); }
-        var value = await planner.FindChangeSetAsync(id, context.CancellationToken);
-        return value is null ? Result(PlanningStatus.ChangeSetNotFound)
-            : new PlanningReply { Status = PlanningStatus.Found, ChangeSet = Summary(value) };
+        var token = context.CancellationToken;
+        token.ThrowIfCancellationRequested();
+        var groups = new List<(PreparedResourceImportGroup Binding, SecretMaterial? Material)>();
+        var management = new Dictionary<ManifestLocalId, OperationContractId>();
+        try
+        {
+            var key = EnvironmentId.Create(request.EnvironmentId);
+            DeploymentPrecondition precondition;
+            if (request.Precondition == PlanningPrecondition.ExpectedAbsence && !request.HasExpectedGeneration)
+                precondition = new DeploymentPrecondition.ExpectedAbsence();
+            else if (request.Precondition == PlanningPrecondition.ExpectedGeneration && request.HasExpectedGeneration && request.ExpectedGeneration > 0)
+                precondition = new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(request.ExpectedGeneration));
+            else return Result(PlanningStatus.InvalidRequest);
+
+            var correction = request.HasCorrectiveDeploymentId ? ApplicationDeploymentId.Parse(request.CorrectiveDeploymentId) : null;
+            var environment = await environments.FindAsync(key, token);
+            if (environment is null) return Result(PlanningStatus.EnvironmentNotFound);
+            ManifestRevisionRef revision;
+            if (request.Reference is { } exact)
+                revision = ManifestRevisionRef.Create(ApplicationRecordId.Parse(exact.ApplicationRecordId), ManifestRevisionNumber.Create(exact.RevisionNumber));
+            else if (request.Version is { } version)
+            {
+                var current = await revisions.FindVersionAsync(Haby.Domain.ApplicationId.Create(version.ApplicationId), ApplicationVersion.Create(version.ApplicationVersion), token);
+                if (current is null) return Result(PlanningStatus.RevisionNotFound);
+                revision = current.Reference;
+            }
+            else return Result(PlanningStatus.InvalidRequest);
+            ResourceAcquisitionIntent? acquisitions = null;
+            if (request.Acquisitions is { } supplied)
+            {
+                if (correction is not null ||
+                    supplied.Provisions.Count + supplied.References.Count > 256 ||
+                    supplied.Imports.Count > 256 || supplied.ProtectedInputs.Count > 256) return Result(PlanningStatus.InvalidRequest);
+                acquisitions = new(supplied.Provisions.Select(x => new ResourceAcquisitionRequest(ManifestLocalId.Create(x), ResourceAcquisitionMode.Provision))
+                    .Concat(supplied.References.Select(x => new ResourceAcquisitionRequest(ManifestLocalId.Create(x.Resource),
+                        ResourceAcquisitionMode.Reference, Payload(x.Input))
+                    { SharingRequest = Payload(x.SharingRequest) })), Adoption(supplied.WorkloadAdoption));
+                var members = acquisitions.Resources.Select(x => x.Resource).ToHashSet();
+                var protectedInputs = new Dictionary<ManifestLocalId, Google.Protobuf.ByteString>();
+                foreach (var input in supplied.ProtectedInputs)
+                    if (input.Material.Length is < 1 or > 65536 || !protectedInputs.TryAdd(ManifestLocalId.Create(input.Name), input.Material))
+                        return Result(PlanningStatus.InvalidRequest);
+                var prepared = new List<(ResourceImportPreparationRequest Request, Google.Protobuf.ByteString? Material)>();
+                foreach (var group in supplied.Imports)
+                {
+                    if (group.Input is null || group.Resources.Count is < 1 or > 256) return Result(PlanningStatus.InvalidRequest);
+                    var selected = group.Resources.Select(ManifestLocalId.Create).ToArray();
+                    if (selected.Any(resource => !members.Add(resource)) || members.Count > 256) return Result(PlanningStatus.InvalidRequest);
+                    if (group.Management.Count > selected.Length) return Result(PlanningStatus.InvalidRequest);
+                    foreach (var transfer in group.Management)
+                    {
+                        var resource = ManifestLocalId.Create(transfer.Resource);
+                        if (!selected.Contains(resource) || !management.TryAdd(resource, OperationContractId.Create(transfer.Capability)))
+                            return Result(PlanningStatus.InvalidRequest);
+                    }
+                    string? slot = null;
+                    Google.Protobuf.ByteString? bytes = null;
+                    var credentialless = group.CredentialModeCase == PlanImportGroup.CredentialModeOneofCase.Credentialless && group.Credentialless;
+                    if (!credentialless)
+                    {
+                        if (group.Credential is not { } credential || !protectedInputs.Remove(ManifestLocalId.Create(credential.InputName), out bytes))
+                            return Result(PlanningStatus.InvalidRequest);
+                        slot = ManifestLocalId.Create(credential.Slot).Value;
+                    }
+                    prepared.Add((new(Guid.CreateVersion7(), environment, revision, Payload(group.Input)!)
+                    { SelectedResources = selected, CredentialSlot = slot, Credentialless = credentialless }, bytes));
+                }
+                if (protectedInputs.Count != 0) return Result(PlanningStatus.InvalidRequest);
+                foreach (var group in prepared)
+                {
+                    var binding = await directImportPreparation.ExecuteAsync(group.Request, token);
+                    if (binding is not { Status: ResourceImportPreparationStatus.Prepared, Binding: { } accepted })
+                        return Result(binding.Status switch
+                        {
+                            ResourceImportPreparationStatus.InvalidInput => PlanningStatus.InvalidRequest,
+                            ResourceImportPreparationStatus.RevisionNotFound => PlanningStatus.RevisionNotFound,
+                            ResourceImportPreparationStatus.ImportNotSupported => PlanningStatus.ImportNotSupported,
+                            _ => PlanningStatus.PlanInputUnavailable
+                        });
+                    var bytes = group.Material?.ToByteArray();
+                    try { groups.Add((accepted, bytes is null ? null : new SecretMaterial(bytes))); }
+                    finally { if (bytes is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+                }
+            }
+            var result = await deploymentAdmission.CreateDirectPlanAsync(environment, revision, precondition, acquisitions, groups, management,
+                correction, Actor, token);
+            return await PlanReplyAsync(result, token);
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidDataException)
+        { return Result(PlanningStatus.InvalidRequest); }
+        finally
+        {
+            foreach (var group in groups) group.Material?.Dispose();
+        }
     }
 
-    public override async Task<PlanningReply> CreatePlan(ChangeSetRequest request, ServerCallContext context)
+    private async Task<PlanningReply> PlanReplyAsync(DurablePlanResult result, CancellationToken token)
     {
-        DeploymentChangeSetId id;
-        try { id = DeploymentChangeSetId.Parse(request.ChangeSetId); }
-        catch (ArgumentException) { return Result(PlanningStatus.InvalidRequest); }
-        var result = await deploymentAdmission.CreatePlanAsync(id, Actor, context.CancellationToken);
         var reply = new PlanningReply
         {
             Status = result.Status switch
             {
                 DurablePlanStatus.Planned => PlanningStatus.Planned,
-                DurablePlanStatus.ChangeSetNotFound => PlanningStatus.ChangeSetNotFound,
-                DurablePlanStatus.ChangeSetStale => PlanningStatus.ChangeSetStale,
+                DurablePlanStatus.InvalidInput => PlanningStatus.InvalidRequest,
+                DurablePlanStatus.EnvironmentNotFound => PlanningStatus.EnvironmentNotFound,
+                DurablePlanStatus.PlanStale => PlanningStatus.PlanStale,
                 DurablePlanStatus.RevisionNotFound => PlanningStatus.RevisionNotFound,
                 DurablePlanStatus.AliasNotResolved => PlanningStatus.AliasNotResolved,
                 DurablePlanStatus.ProviderRevisionUnavailable => PlanningStatus.ProviderRevisionUnavailable,
@@ -157,8 +136,8 @@ public sealed partial class ManifestOperatorService
                 _ => throw new InvalidOperationException("Unknown Plan outcome.")
             },
             Plan = result.Plan is null ? null : await PlanSummaryAsync(
-                await planner.FindPlanAsync(result.Plan.Id, context.CancellationToken)
-                    ?? throw new InvalidOperationException("Committed Plan was not found."), context.CancellationToken)
+                await deploymentAdmission.FindPlanAsync(result.Plan.Id, token)
+                    ?? throw new InvalidOperationException("Committed Plan was not found."), token)
         };
         if (result.ConfigurationReport is { } report)
             reply.ConfigurationErrorCodes.AddRange(report.Diagnostics.Select(x => x.Code).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
@@ -166,15 +145,12 @@ public sealed partial class ManifestOperatorService
     }
 
     public override Task<PlanningReply> GetPlan(PlanRequest request, ServerCallContext context) =>
-        ReadPlan(request, context, close: false);
+        ReadPlan(request, context);
 
     public override Task<PlanningReply> CheckPlan(PlanRequest request, ServerCallContext context) =>
-        ReadPlan(request, context, close: false);
+        ReadPlan(request, context);
 
-    public override Task<PlanningReply> ClosePlan(PlanRequest request, ServerCallContext context) =>
-        ReadPlan(request, context, close: true);
-
-    private async Task<PlanningReply> ReadPlan(PlanRequest request, ServerCallContext context, bool close)
+    private async Task<PlanningReply> ReadPlan(PlanRequest request, ServerCallContext context)
     {
         context.CancellationToken.ThrowIfCancellationRequested();
         DeploymentPlanId id;
@@ -183,53 +159,21 @@ public sealed partial class ManifestOperatorService
         // Refuse unreadable saved state before checking it. A typed unavailable result
         // must not be followed by another decode of the same unsupported Plan.
         DurablePlan? plan;
-        try { plan = await planner.FindPlanAsync(id, context.CancellationToken); }
+        try { plan = await deploymentAdmission.FindPlanAsync(id, context.CancellationToken); }
         catch (InvalidDataException) { return Result(PlanningStatus.PlanInputUnavailable); }
-        var status = close
-            ? (await planner.ClosePlanAsync(id, Actor, context.CancellationToken)) switch
-            {
-                DurablePlanCloseStatus.Closed => PlanningStatus.Closed,
-                DurablePlanCloseStatus.AlreadyClosed => PlanningStatus.AlreadyClosed,
-                DurablePlanCloseStatus.PlanNotFound => PlanningStatus.PlanNotFound,
-                _ => throw new InvalidOperationException("Unknown closure outcome.")
-            }
-            : (await deploymentAdmission.CheckPlanAsync(id, context.CancellationToken)) switch
-            {
-                DurablePlanCurrentStatus.Current => PlanningStatus.Current,
-                DurablePlanCurrentStatus.PlanNotFound => PlanningStatus.PlanNotFound,
-                DurablePlanCurrentStatus.Closed => PlanningStatus.Closed,
-                DurablePlanCurrentStatus.Expired => PlanningStatus.Expired,
-                DurablePlanCurrentStatus.ChangeSetStale => PlanningStatus.ChangeSetStale,
-                DurablePlanCurrentStatus.PlanStale => PlanningStatus.PlanStale,
-                DurablePlanCurrentStatus.PlanInputUnavailable => PlanningStatus.PlanInputUnavailable,
-                _ => throw new InvalidOperationException("Unknown Plan status.")
-            };
-        if (close)
+        var status = (await deploymentAdmission.CheckPlanAsync(id, context.CancellationToken)) switch
         {
-            // Closure is a separate record: return its committed timestamp and actor.
-            try { plan = await planner.FindPlanAsync(id, context.CancellationToken); }
-            catch (InvalidDataException) { return Result(PlanningStatus.PlanInputUnavailable); }
-        }
+            DurablePlanCurrentStatus.Current => PlanningStatus.Current,
+            DurablePlanCurrentStatus.PlanNotFound => PlanningStatus.PlanNotFound,
+            DurablePlanCurrentStatus.Expired => PlanningStatus.Expired,
+            DurablePlanCurrentStatus.PlanStale => PlanningStatus.PlanStale,
+            DurablePlanCurrentStatus.PlanInputUnavailable => PlanningStatus.PlanInputUnavailable,
+            _ => throw new InvalidOperationException("Unknown Plan status.")
+        };
         return new PlanningReply { Status = status, Plan = plan is null ? null : await PlanSummaryAsync(plan, context.CancellationToken) };
     }
 
     private static PlanningReply Result(PlanningStatus status) => new() { Status = status };
-
-    private static DurableChangeSetSummary Summary(DeploymentChangeSet value)
-    {
-        var result = new DurableChangeSetSummary
-        {
-            ChangeSetId = value.Id.ToString(),
-            EnvironmentRecordId = value.EnvironmentRecordId.ToString(),
-            Reference = Reference(value.Member.ManifestRevisionRef),
-            Precondition = value.Member.Precondition is DeploymentPrecondition.ExpectedAbsence ? PlanningPrecondition.ExpectedAbsence : PlanningPrecondition.ExpectedGeneration,
-            CreatedAtUtc = Utc(value.CreatedAt),
-            TechnicalActorId = value.ActorId
-        };
-        if (value.Member.Precondition is DeploymentPrecondition.ExpectedGeneration expected) result.ExpectedGeneration = expected.Generation.Value;
-        if (value.Correction is { } correction) result.Correction = new() { DeploymentId = correction.Deployment.ToString(), ExpectedIncompleteDesiredGeneration = correction.ExpectedIncompleteDesiredGeneration.Value };
-        return result;
-    }
 
     private async Task<DurablePlanSummary> PlanSummaryAsync(DurablePlan plan, CancellationToken cancellationToken)
     {
@@ -267,7 +211,6 @@ public sealed partial class ManifestOperatorService
         var result = new DurablePlanSummary
         {
             PlanId = value.Id.ToString(),
-            ChangeSetId = value.ChangeSetId.ToString(),
             EnvironmentRecordId = value.Inputs.Environment.ToString(),
             EnvironmentId = value.Inputs.EnvironmentKey.Value,
             Reference = Reference(value.Inputs.Revision),
@@ -277,6 +220,12 @@ public sealed partial class ManifestOperatorService
             TechnicalActorId = value.ActorId,
             RequiresSeparateWorkloadAdvance = InternalResourceStage.IsInitialObservedAcquisition(value.Inputs, value.Graph)
         };
+        if (value.Precondition is DeploymentPrecondition.ExpectedAbsence) result.Precondition = PlanningPrecondition.ExpectedAbsence;
+        else if (value.Precondition is DeploymentPrecondition.ExpectedGeneration generation)
+        {
+            result.Precondition = PlanningPrecondition.ExpectedGeneration;
+            result.ExpectedGeneration = generation.Generation.Value;
+        }
         if (value.Graph.Correction is { } inventory)
         {
             var captured = inventory.Document;
@@ -285,7 +234,6 @@ public sealed partial class ManifestOperatorService
                 DeploymentId = captured.Deployment.ToString(),
                 ExpectedIncompleteDesiredGeneration = captured.ExpectedDesired,
                 OriginalPlanId = captured.OriginalPlan.ToString(),
-                OriginalChangeSetId = captured.OriginalChangeSet.ToString(),
                 ResourcesReadyCheckpointId = captured.ResourcesReady.ToString(),
                 ResourcesReadyFingerprint = ResourcesReadyCheckpointCodec.Hash(captured.ResourceProof),
                 ConfirmedObjectCount = captured.Objects.Length,
@@ -376,8 +324,6 @@ public sealed partial class ManifestOperatorService
         { ResourceId = x.Resource.Value, ManagementId = x.ManagementId.ToString(), SourceGeneration = x.SourceGeneration, Reintroduced = x.Reintroduced }));
         result.RetainedResources.AddRange(value.Graph.RetainedResources.Select(x => new ReusedResourceSummary
         { ResourceId = x.Resource.Value, ManagementId = x.ManagementId.ToString(), SourceGeneration = x.SourceGeneration }));
-        if (value.ClosedAt is { } closed) result.ClosedAtUtc = Utc(closed);
-        if (value.ClosedByActorId is { } actor) result.ClosedByTechnicalActorId = actor;
         return result;
     }
 

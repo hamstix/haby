@@ -13,17 +13,16 @@ Use the generated ManifestOperator client and existing operator-admin access.
 1. Call `Import` with the complete original envelope, including its Workloads.
    Keep the returned exact application revision. Repeat registration with the
    same bytes only. Changing bytes under the same application version conflicts.
-2. Call `StageResourceImport` with the exact Environment and revision, a stable
-   request ID, the adapter's protected input and the original credential
-   material. Use the adapter's explicit credential slot. Keep the opaque
-   request ID. The material does not belong in the manifest or ChangeSet.
-3. Call `CreateChangeSet` for `ExpectedAbsence`. Supply one acquisition member
-   for every Resource. Pass each protected import group's request ID on every
-   member of that group. Supply the typed Reference inputs and any required
-   sharing authority. The server checks group membership and capability.
-4. Call `CreatePlan`, review the frozen Resource operations and Workload pins,
-   then call `CheckPlan` and `CommitDesiredState` for those exact identifiers.
-   The Plan identifies when a separate Workload advance is required.
+2. Call `CreatePlan` with `ExpectedAbsence` and the exact Environment and
+   revision. Declare each acquisition, including the exact members of each
+   Import group, its typed adapter input and credential slot. Bind protected
+   material to the named input in the request. Supply typed Reference inputs
+   and any required sharing authority. No material belongs in the manifest
+   or returned Plan.
+3. Review the frozen Resource operations and Workload pins and call
+   `CheckPlan`. The Plan identifies when Workload advance is required.
+4. Call `CommitPlan` with that exact Plan ID.
+
 5. Call `ExecuteGeneration` with the returned deployment and generation. A
    `ResourcesReady` result confirms the Resource stage. The progress contains
    its durable checkpoint, and this result leaves Applied unset. Use
@@ -58,24 +57,30 @@ registration, intent, review, Commit, Resource execution, Workload Submit and
 Wait as separate operator actions.
 
 ```text
-habyctl changeset import stage <application-record-id> <revision> --input <names.json> --credential-slot <slot> --request-id <uuid> --password-stdin
-habyctl changeset create <application-record-id> <revision> --expected-absence --acquisitions <acquisitions.json>
-habyctl plan create <change-set-id>
+habyctl plan create <application-record-id> <revision> --expected-absence --acquisitions <acquisitions.json> --stdin
 habyctl plan check <plan-id>
-habyctl changeset commit <change-set-id> --plan <plan-id>
+habyctl plan commit <plan-id>
 habyctl deployment generation execute <deployment-id> <generation>
 habyctl deployment generation get <deployment-id> <generation>
 habyctl deployment generation submit <deployment-id> <generation>
 habyctl deployment generation wait <deployment-id> <generation> --request-id <uuid>
 ```
 
-The acquisitions file has a `resources` array. Use
-`{"resource":"db","mode":"importUseAndRetain","importRequestId":"<uuid>"}`
-for each member of a protected import group and
-`{"resource":"shared","mode":"reference","input":{"format":"<adapter-format>","input":{}}}`
-for a Reference. Fill in the adapter's typed input and any required sharing
-request. The file carries no credential material. Use the same opaque staged
-request ID for every member of its group.
+Use an `imports` array with each group's `resources`, typed `input` and
+`credential` slot and input name. Use a `references` array with each
+Resource's typed `input` and optional `sharingRequest`. The file carries
+no credential material. With one protected input, supply its bytes on
+standard input via `--stdin`. For example:
+
+```json
+{
+  "imports": [{
+    "resources": ["db", "app-login"],
+    "input": {"format": "haby.postgresql.import-names/v1", "input": {"databaseName": "existing", "loginName": "app", "schema": "public"}},
+    "credential": {"slot": "application-password", "inputName": "login-password"}
+  }]
+}
+```
 
 Expect `ResourcesReady` and no Applied generation during an initial admission.
 A subsequent update can retain the earlier Applied generation through the
@@ -83,15 +88,16 @@ Resource stage. Submit the exact desired generation separately and check the
 submitted identity, readiness, retirement and Applied generation in Wait.
 
 For an ordinary image-only update, register the complete new revision and use
-`changeset create` with `--expected-generation <applied-generation>`.
+`plan create <application-record-id> <revision> --expected-generation <applied-generation>`.
 For explicit correction of a failed initial image deployment, register the
 complete corrected revision and use
-`changeset correct <application-record-id> <revision> --deployment <uuid> --expected-incomplete-generation <generation> --request-id <uuid>`.
+`plan create <application-record-id> <revision> --corrective-deployment <uuid> --expected-generation <incomplete-generation>`.
 Review the original Resource lineage and workload member classifications in
 the corrective Plan before checking or committing it. A refused update never
 selects corrective admission automatically. After an interrupted operation,
 inspect the exact persisted generation and use the supported recovery action
 for its observed state.
+
 ## Code-agent task
 
 Start an isolated topic branch from verified main after verified completion and

@@ -5,115 +5,80 @@ namespace Haby.Cli.Commands.Planning;
 
 internal static class PlanningCommands
 {
-    internal static Command ChangeSet(CliCommandContext context)
+    internal static Command Plan(CliCommandContext context)
     {
-        var group = new Command("changeset", "Create and inspect durable deployment intent.");
+        var group = new Command("plan", "Create, inspect, check and commit durable Plans.");
         group.SetAction(_ => context.MissingSubcommand());
-        var application = new Argument<string>("application-record-id");
-        var revision = new Argument<long>("revision-number");
-        var absence = new Option<bool>("--expected-absence") { Description = "Require no existing deployment." };
-        var expected = new Option<long?>("--expected-generation") { Description = "Require this exact fully applied desired generation." };
-        var acquisitions = new Option<string?>("--acquisitions") { Description = "Path to the explicit, non-secret Resource acquisition set for initial staging." };
-        var create = new Command("create", "Create intent for an exact revision in the selected Environment.")
-            { application, revision, absence, expected, acquisitions };
-        create.Validators.Add(result =>
+        group.Subcommands.Add(CreateDirect(context));
+        var accepted = new Argument<string>("plan-id");
+        var commit = new Command("commit", "Accept one exact Plan and record Pending work.") { accepted };
+        commit.Validators.Add(result =>
         {
-            if (result.GetValue(absence) == (result.GetValue(expected) is not null) || result.GetValue(expected) is <= 0)
-                result.AddError("Select --expected-absence or a positive --expected-generation, exclusively.");
-            if (result.GetValue(acquisitions) is not null && !result.GetValue(absence))
-                result.AddError("Explicit Resource staging requires --expected-absence.");
+            if (!Guid.TryParseExact(result.GetValue(accepted), "D", out var value) || value == Guid.Empty)
+                result.AddError("Specify an exact Plan ID.");
         });
-        create.SetAction((parse, token) => context.ExecutePlanningAsync(async (client, environment, ct) =>
+        commit.SetAction((parse, token) => context.ExecutePlanningAsync(async (client, _, ct) =>
         {
-            var request = new CreateChangeSetRequest
-            {
-                EnvironmentId = environment,
-                Reference = new RevisionReference
-                {
-                    ApplicationRecordId = parse.GetRequiredValue(application),
-                    RevisionNumber = parse.GetRequiredValue(revision)
-                },
-                Precondition = parse.GetValue(absence) ? PlanningPrecondition.ExpectedAbsence : PlanningPrecondition.ExpectedGeneration
-            };
-            if (parse.GetValue(expected) is { } generation) request.ExpectedGeneration = generation;
-            if (parse.GetValue(acquisitions) is { } path)
-            {
-                request.Acquisitions = await CliResourceAcquisitions.ReadAsync(path, ct);
-                if (request.CalculateSize() > 1024 * 1024) throw new InvalidDataException("ChangeSet request exceeds the Host limit.");
-            }
-            return context.PrintPlanning("changeset create", await client.CreateChangeSetAsync(request, ct));
+            var id = Guid.Parse(parse.GetRequiredValue(accepted)).ToString("D");
+            var reply = await client.CommitPlanAsync(new PlanRequest { PlanId = id }, ct);
+            if (reply.Status == CommitStatus.Committed && reply.Commit?.PlanId != id)
+                throw new InvalidDataException("Commit reply does not match the requested Plan.");
+            return context.PrintCommit("plan commit", reply);
         }, token));
-        group.Subcommands.Add(create);
-        group.Subcommands.Add(Correct(context));
-        group.Subcommands.Add(ForChangeSet("get", "changeset get", context,
-            (client, request, ct) => client.GetChangeSetAsync(request, ct)));
-        group.Subcommands.Add(CommitCommands.Commit(context));
-        group.Subcommands.Add(ResourceImportCommands.Create(context));
+        group.Subcommands.Add(commit);
+        group.Subcommands.Add(ForPlan("get", context, (client, request, ct) => client.GetPlanAsync(request, ct)));
+        group.Subcommands.Add(ForPlan("check", context, (client, request, ct) => client.CheckPlanAsync(request, ct)));
         return group;
     }
 
-    private static Command Correct(CliCommandContext context)
+    private static Command CreateDirect(CliCommandContext context)
     {
-        var application = new Argument<string>("application-record-id");
-        var revision = new Argument<long>("revision-number");
-        var deployment = new Option<string>("--deployment") { Required = true, Description = "Exact deployment UUID." };
-        var incomplete = new Option<long>("--expected-incomplete-generation") { Required = true, Description = "Exact incomplete desired generation." };
-        var requestId = new Option<string>("--request-id") { Required = true, Description = "Stable UUID for this exact corrective intent." };
-        var command = new Command("correct", "Create explicit image correction intent for an incomplete generation. Plan and Commit remain separate.")
-            { application, revision, deployment, incomplete, requestId };
+        var application = new Argument<string>("application");
+        var revision = new Argument<long?>("revision-number") { Arity = ArgumentArity.ZeroOrOne };
+        var version = new Option<string?>("--version") { Description = "Exact accepted application version." };
+        var absence = new Option<bool>("--expected-absence") { Description = "Require no existing deployment." };
+        var expected = new Option<long?>("--expected-generation") { Description = "Require this exact desired generation." };
+        var correction = new Option<string?>("--corrective-deployment") { Description = "Correct this exact incomplete Deployment." };
+        var acquisitions = new Option<string?>("--acquisitions") { Description = "Path to a non-secret Plan acquisition document." };
+        var stdin = new Option<bool>("--stdin") { Description = "Read the single protected input from standard input." };
+        var command = new Command("create", "Plan an exact revision in the selected Environment.")
+            { application, revision, version, absence, expected, correction, acquisitions, stdin };
         command.Validators.Add(result =>
         {
-            if (!NonemptyUuid(result.GetValue(application)) || !NonemptyUuid(result.GetValue(deployment)) ||
-                !NonemptyUuid(result.GetValue(requestId)) || result.GetValue(revision) <= 0 || result.GetValue(incomplete) <= 0)
-                result.AddError("Corrective intent requires exact nonempty UUIDs and positive revision and generation numbers.");
+            if (result.GetValue(absence) == (result.GetValue(expected) is not null) || result.GetValue(expected) is <= 0)
+                result.AddError("Select --expected-absence or a positive --expected-generation.");
+            if (result.GetValue(version) is { } named)
+            {
+                if (string.IsNullOrWhiteSpace(named) || result.GetValue(revision) is not null)
+                    result.AddError("Specify a logical Application and exact --version.");
+            }
+            else if (result.GetValue(revision) is null or <= 0 ||
+                !Guid.TryParseExact(result.GetValue(application), "D", out var id) || id == Guid.Empty)
+                result.AddError("Specify an exact Application record and revision number or use --version.");
+            if (result.GetValue(correction) is { } deployment &&
+                (result.GetValue(expected) is null || !Guid.TryParseExact(deployment, "D", out var known) || known == Guid.Empty))
+                result.AddError("Corrective planning requires an exact Deployment ID and expected generation.");
         });
         command.SetAction((parse, token) => context.ExecutePlanningAsync(async (client, environment, ct) =>
         {
-            var request = new CreateCorrectiveChangeSetRequest
+            var request = new CreatePlanRequest
             {
                 EnvironmentId = environment,
-                Reference = new()
-                {
-                    ApplicationRecordId = Guid.Parse(parse.GetRequiredValue(application)).ToString("D"),
-                    RevisionNumber = parse.GetRequiredValue(revision)
-                },
-                DeploymentId = Guid.Parse(parse.GetRequiredValue(deployment)).ToString("D"),
-                ExpectedIncompleteDesiredGeneration = parse.GetRequiredValue(incomplete),
-                RequestId = Guid.Parse(parse.GetRequiredValue(requestId)).ToString("D")
+                Precondition = parse.GetValue(absence) ? PlanningPrecondition.ExpectedAbsence : PlanningPrecondition.ExpectedGeneration
             };
-            var reply = await client.CreateCorrectiveChangeSetAsync(request, ct);
-            if (reply.Status == PlanningStatus.Created &&
-                (reply.ChangeSet is not { Correction: { } correction, Reference: { } actual } ||
-                 !actual.Equals(request.Reference) || correction.DeploymentId != request.DeploymentId ||
-                 correction.ExpectedIncompleteDesiredGeneration != request.ExpectedIncompleteDesiredGeneration))
-                throw new InvalidDataException("Corrective ChangeSet reply does not match the requested intent.");
-            return context.PrintPlanning("changeset correct", reply);
+            if (parse.GetValue(version) is { } named)
+                request.Version = new() { ApplicationId = parse.GetRequiredValue(application), ApplicationVersion = named };
+            else request.Reference = new() { ApplicationRecordId = parse.GetRequiredValue(application), RevisionNumber = parse.GetRequiredValue(revision)!.Value };
+            if (parse.GetValue(expected) is { } generation) request.ExpectedGeneration = generation;
+            if (parse.GetValue(correction) is { } deployment) request.CorrectiveDeploymentId = deployment;
+            var reply = await context.CreateDirectPlanAsync(client, request, parse.GetValue(acquisitions), parse.GetValue(stdin), ct);
+            if (reply.Status == PlanningStatus.Planned && (reply.Plan?.Reference is null ||
+                request.Reference is { } exact && !exact.Equals(reply.Plan.Reference) ||
+                reply.Plan.Precondition != request.Precondition || reply.Plan.HasExpectedGeneration != request.HasExpectedGeneration ||
+                request.HasExpectedGeneration && reply.Plan.ExpectedGeneration != request.ExpectedGeneration))
+                throw new InvalidDataException("Plan reply does not match the requested revision or precondition.");
+            return context.PrintPlanning("plan create", reply);
         }, token));
-        return command;
-
-        static bool NonemptyUuid(string? identity) => Guid.TryParseExact(identity, "D", out var value) && value != Guid.Empty;
-    }
-
-    internal static Command Plan(CliCommandContext context)
-    {
-        var group = new Command("plan", "Create, inspect, check and close durable Plans.");
-        group.SetAction(_ => context.MissingSubcommand());
-        group.Subcommands.Add(ForChangeSet("create", "plan create", context,
-            (client, request, ct) => client.CreatePlanAsync(request, ct)));
-        group.Subcommands.Add(ForPlan("get", context, (client, request, ct) => client.GetPlanAsync(request, ct)));
-        group.Subcommands.Add(ForPlan("check", context, (client, request, ct) => client.CheckPlanAsync(request, ct)));
-        group.Subcommands.Add(ForPlan("close", context, (client, request, ct) => client.ClosePlanAsync(request, ct)));
-        return group;
-    }
-
-    private static Command ForChangeSet(string name, string path, CliCommandContext context,
-        Func<IRegistryClient, ChangeSetRequest, CancellationToken, Task<PlanningReply>> call)
-    {
-        var id = new Argument<string>("changeset-id");
-        var command = new Command(name) { id };
-        command.SetAction((parse, token) => context.ExecutePlanningAsync(async (client, _, ct) =>
-            context.PrintPlanning(path, await call(client,
-                new ChangeSetRequest { ChangeSetId = parse.GetRequiredValue(id) }, ct)), token));
         return command;
     }
 

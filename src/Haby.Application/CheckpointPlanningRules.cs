@@ -16,7 +16,7 @@ internal abstract record CheckpointPlanningResolution
 {
     private CheckpointPlanningResolution() { }
     internal sealed record Resolved(IReadOnlyList<ResolvedProviderAlias> Providers) : CheckpointPlanningResolution;
-    internal sealed record Blocked(PlanChangeSetResult Error) : CheckpointPlanningResolution;
+    internal sealed record Blocked(CheckpointPlanResult Error) : CheckpointPlanningResolution;
 }
 
 internal static class CheckpointPlanningRules
@@ -26,7 +26,7 @@ internal static class CheckpointPlanningRules
     {
         if (declaration.Spec.Parameters.Count != 0 || declaration.Spec.Components.Values.Any(component =>
                 component.Bindings.Values.Any(binding => binding.Target is NormalizedApplicationExportTarget)))
-            return new CheckpointPlanningResolution.Blocked(new PlanChangeSetResult.UnsupportedDependency());
+            return new CheckpointPlanningResolution.Blocked(new CheckpointPlanResult.UnsupportedDependency());
         var aliases = declaration.Spec.Resources.Values.Select(item => item.ProviderRef)
             .Concat(declaration.Spec.Components.Values.SelectMany(component => component.Workloads.Values.Select(item => item.ProviderRef)))
             .Distinct().OrderBy(item => item.Value, StringComparer.Ordinal);
@@ -35,7 +35,7 @@ internal static class CheckpointPlanningRules
         {
             var provider = select(alias);
             if (provider is null) return new CheckpointPlanningResolution.Blocked(
-                new PlanChangeSetResult.ProviderAliasNotResolved(alias));
+                new CheckpointPlanResult.ProviderAliasNotResolved(alias));
             resolved.Add(new ResolvedProviderAlias(alias, provider));
         }
         foreach (var resource in declaration.Spec.Resources.Values)
@@ -44,7 +44,7 @@ internal static class CheckpointPlanningRules
             var selected = resolved.Single(item => item.Alias == resource.ProviderRef);
             if (capability?.Supports(selected.Resolution, resource.Type) != true)
                 return new CheckpointPlanningResolution.Blocked(
-                    new PlanChangeSetResult.ProviderCapabilityMismatch(resource.ProviderRef));
+                    new CheckpointPlanResult.ProviderCapabilityMismatch(resource.ProviderRef));
         }
         return new CheckpointPlanningResolution.Resolved(resolved);
     }

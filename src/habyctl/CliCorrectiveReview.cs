@@ -3,7 +3,6 @@ using Haby.Operator.Contracts;
 
 namespace Haby.Cli;
 
-internal sealed record CliCorrectionIntent(string DeploymentId, long ExpectedIncompleteDesiredGeneration);
 internal sealed record CliCorrectiveMember(string ComponentId, string WorkloadId, string State,
     string? ManagedIdentity, long? OriginGeneration, string? OperationId, string? AttemptId,
     string PreviousImage, string TargetImage, string[] Documents, string? ConfirmedObjectIdentity, string? ConfirmedImage,
@@ -24,29 +23,19 @@ internal sealed record CliCorrectiveDocumentDelta(string DocumentId, string Prop
 internal sealed record CliCorrectiveProfileDocumentDelta(string ProfileId, int PreviousRevision, int TargetRevision);
 internal sealed record CliCorrectivePublication(string PermissionId, string BindingId, string RevisionId, bool Revoked);
 internal sealed record CliCorrectivePlan(string DeploymentId, long ExpectedIncompleteDesiredGeneration, long? LastAppliedGeneration,
-    string OriginalPlanId, string OriginalChangeSetId, string ResourcesReadyCheckpointId, string ResourcesReadyFingerprint,
+    string OriginalPlanId, string ResourcesReadyCheckpointId, string ResourcesReadyFingerprint,
     CliCorrectiveMember[] Members, CliCorrectivePublication[] InheritedPublications, int ConfirmedObjectCount,
     int PreparationCount, string InventoryFingerprint);
 
 internal static partial class PlanningPresentation
 {
-    private static CliCorrectionIntent? Correction(DurableChangeSetSummary change)
-    {
-        if (change.Correction is not { } intent) return null;
-        if (!Id(intent.DeploymentId) || intent.ExpectedIncompleteDesiredGeneration <= 0 ||
-            change.Precondition != PlanningPrecondition.ExpectedGeneration || !change.HasExpectedGeneration ||
-            change.ExpectedGeneration != intent.ExpectedIncompleteDesiredGeneration)
-            throw InvalidCorrection();
-        return new(intent.DeploymentId, intent.ExpectedIncompleteDesiredGeneration);
-    }
-
     private static CliCorrectivePlan? Correction(CorrectivePlanReview? correction)
     {
         if (correction is null) return null;
         var generation = correction.ExpectedIncompleteDesiredGeneration;
         if (!Id(correction.DeploymentId) || generation <= 0 ||
             correction.HasLastAppliedGeneration && (correction.LastAppliedGeneration <= 0 || correction.LastAppliedGeneration >= generation) ||
-            !Id(correction.OriginalPlanId) || !Id(correction.OriginalChangeSetId) || !Id(correction.ResourcesReadyCheckpointId) ||
+            !Id(correction.OriginalPlanId) || !Id(correction.ResourcesReadyCheckpointId) ||
             !Hash(correction.ResourcesReadyFingerprint) || !Hash(correction.InventoryFingerprint) ||
             correction.ConfirmedObjectCount is < 0 or > 1024 || correction.PreparationCount is < 0 or > 2048 ||
             correction.Members.Count is < 1 or > 512 || correction.InheritedPublications.Count > 1024 ||
@@ -56,7 +45,7 @@ internal static partial class PlanningPresentation
             throw InvalidCorrection();
 
         return new(correction.DeploymentId, generation, correction.HasLastAppliedGeneration ? correction.LastAppliedGeneration : null,
-            correction.OriginalPlanId, correction.OriginalChangeSetId, correction.ResourcesReadyCheckpointId, correction.ResourcesReadyFingerprint,
+            correction.OriginalPlanId, correction.ResourcesReadyCheckpointId, correction.ResourcesReadyFingerprint,
             correction.Members.Select(Member).ToArray(), correction.InheritedPublications.Select(Publication).ToArray(),
             correction.ConfirmedObjectCount, correction.PreparationCount, correction.InventoryFingerprint);
     }
@@ -151,7 +140,7 @@ internal sealed partial class CliTextPresenter
     private void PrintCorrection(CliCorrectivePlan correction)
     {
         _output.WriteLine($"Correction: deployment {correction.DeploymentId}; expected incomplete generation {correction.ExpectedIncompleteDesiredGeneration}; last Applied: {correction.LastAppliedGeneration?.ToString() ?? "(none)"}.");
-        _output.WriteLine($"Original ChangeSet: {correction.OriginalChangeSetId}; Plan: {correction.OriginalPlanId}; ResourcesReady: {correction.ResourcesReadyCheckpointId}; proof: {correction.ResourcesReadyFingerprint}.");
+        _output.WriteLine($"Original Plan: {correction.OriginalPlanId}; ResourcesReady: {correction.ResourcesReadyCheckpointId}; proof: {correction.ResourcesReadyFingerprint}.");
         foreach (var member in correction.Members)
         {
             _output.WriteLine($"Workload {member.ComponentId}/{member.WorkloadId}; {member.State}; previous image: {member.PreviousImage}; target image: {member.TargetImage}; documents: {string.Join(", ", member.Documents)}");

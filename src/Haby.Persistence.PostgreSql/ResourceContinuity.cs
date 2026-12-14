@@ -39,7 +39,7 @@ internal static class ResourceContinuity
 
     internal static async Task<bool> ValidateOutputsAsync(ManifestCatalogDbContext db, Guid deployment,
         DurableOperationGraph reuse, IEnumerable<IExternalOperationOutputContract> registrations,
-        IEnumerable<IProviderConfigurationCodec> codecs, DurableActionAdmission admission, DurablePlanningInputs target, CancellationToken token, bool validateMaterial = false, long? creationGeneration = null)
+        IEnumerable<IProviderConfigurationCodec> codecs, DurableActionAdmission admission, DurablePlanningInputs target, CancellationToken token, bool validateMaterial = false, long? creationGeneration = null, DeploymentGenerationRow? partialSource = null)
     {
         var contracts = registrations.ToArray();
         // Adapter validation consumes this transaction's snapshot, never rents another
@@ -59,10 +59,15 @@ internal static class ResourceContinuity
             var resourceInputs = source.InternalEffects ? InternalResourceStage.Project(inputs) : inputs;
             var resourceGraph = source.InternalEffects ? InternalResourceStage.Project(graph) : graph;
             if (!admission.Supports(resourceGraph) || !await ResourceProviderDispatch.ValidateCreationAsync(db, resourceInputs, resourceGraph, codecs, admission, token)) return false;
+            var confirmedSubset = new HashSet<ManifestLocalId>();
             foreach (var requirement in reuse.ReusedResources.Where(x => x.SourceGeneration == generation))
             {
                 var management = await db.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(x => x.Id == requirement.ManagementId, token);
                 if (management is null) return false;
+                if (partialSource?.Generation == generation ||
+                    graph.Baseline is not null && graph.ObservationGroups.Count == 2 &&
+                    await AcceptedReplacementReuseAsync(db, source, management, token) is { } accepted && accepted == requirement)
+                    confirmedSubset.Add(requirement.Resource);
                 if (management.Authority == ResourceLifecycleAuthority.UseAndRetain)
                 {
                     var a = inputs.Configuration!.Manifest.Spec.Resources[requirement.Resource];
@@ -75,9 +80,19 @@ internal static class ResourceContinuity
             foreach (var requirement in reuse.RetainedResources.Where(x => x.SourceGeneration == generation))
                 if (!admission.CanRetainResource(resourceInputs.Configuration!.Manifest.Spec, target.Configuration!.Manifest.Spec, requirement.Resource,
                     contexts[requirement.Resource].Provider, target, contexts[requirement.Resource].Configuration, resourceInputs)) return false;
+            var observed = graph.Nodes;
+            if (confirmedSubset.Count > 0)
+            {
+                var operations = graph.ObservationGroups.Where(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
+                    x.Operations.Any(operation => graph.Nodes.Any(node => node.Id == operation && confirmedSubset.Contains(node.ResourceId))))
+                    .SelectMany(x => x.Operations).ToHashSet();
+                observed = graph.Nodes.Where(x => operations.Contains(x.Id)).ToArray();
+                if (observed.Count == 0 || !confirmedSubset.SetEquals(observed.Select(x => x.ResourceId))) return false;
+            }
             var all = await db.OperationOutputs.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation).ToArrayAsync(token);
-            var references = all.Select(x => new ConfirmedOperationOutput(OperationId.Create(x.OperationId), new(x.Contract, x.Key, x.Payload))).ToArray();
-            foreach (var node in graph.Nodes)
+            var references = all.Where(x => confirmedSubset.Count == 0 || observed.Any(node => node.Id.Value == x.OperationId))
+                .Select(x => new ConfirmedOperationOutput(OperationId.Create(x.OperationId), new(x.Contract, x.Key, x.Payload))).ToArray();
+            foreach (var node in observed)
             {
                 if (node.Action.Admission.Mode != ResourceAcquisitionMode.Provision)
                 {
@@ -87,7 +102,8 @@ internal static class ResourceContinuity
                     if (receipt is null || validator is not IResourceObservationOutputContract observation || !observation.ValidateObservationEvidence(
                         new(inputs, graph, node, inputs.Configuration!.Manifest.Spec), receipt.Evidence)) return false;
                     if (validateMaterial)
-                        foreach (var request in inputs.Acquisitions.Resources.Where(x => x.Credential is not null))
+                        foreach (var request in inputs.Acquisitions.Resources.Where(x => x.Credential is not null &&
+                            (confirmedSubset.Count == 0 || confirmedSubset.Contains(x.Resource))))
                             if (!await PostgreSqlApplicationCredentialReader.ConfirmImportedAsync(db, new(inputs.Environment,
                                 inputs.Revision.ApplicationRecordId, request.Resource), request.Credential!.Reference, token)) return false;
                 }
@@ -124,13 +140,13 @@ internal static class ResourceContinuity
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
         var inputs = Inputs(source);
         var mode = inputs.Acquisitions.Resource(ManifestLocalId.Create(management.Resource)).Mode;
-        var imported = mode != ResourceAcquisitionMode.Provision;
         if (management.Origin != ResourceAcquisitionIntent.Origin(mode) ||
             management.Authority != ResourceAcquisitionIntent.Authority(mode)) return null;
         // The creation generation may contain reused peers. Its aggregate must have
         // completed; inspect this Resource's original nodes directly, never recurse.
         if (requireApplied && !await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == management.Deployment &&
-            x.AppliedGeneration >= management.SourceGeneration, token)) return null;
+            x.AppliedGeneration >= management.SourceGeneration, token))
+            return await ReplacementEvidenceAsync();
         if (requireApplied)
         {
             if (source.InternalEffects)
@@ -144,12 +160,73 @@ internal static class ResourceContinuity
                 }
                 if (await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true, completedRead: true, referenceHistory: referenceHistory) is null) return null;
             }
-            else if (!await DurableAggregateCompletion.HasProofAsync(db, management.Deployment, management.SourceGeneration, token, referenceHistory)) return null;
+            else if (!await DurableAggregateCompletion.HasProofAsync(db, management.Deployment, management.SourceGeneration, token, referenceHistory))
+                return await ReplacementEvidenceAsync();
         }
+        return await ReadEvidenceAsync(db, source, management, graph, mode, token);
+
+        async Task<string?> ReplacementEvidenceAsync()
+        {
+            if (await AcceptedReplacementReuseAsync(db, source, management, token) is not { } retained) return null;
+            var evidence = await ConfirmedImportGroupEvidenceAsync(db, source, management, token);
+            return evidence == retained.EvidenceFingerprint ? evidence : null;
+        }
+    }
+
+    internal static async Task<ResourceReuse?> AcceptedReplacementReuseAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, ResourceManagementRow management, CancellationToken token)
+    {
+        if (source is not { ChangeSetId: null, InternalEffects: false } || management.Origin != ResourceOrigin.Imported) return null;
+        var successor = await (from link in db.Set<UnusedWorkloadSupersessionRow>().AsNoTracking()
+                               join generation in db.DeploymentGenerations.AsNoTracking()
+                                   on new { link.DeploymentId, Generation = link.SuccessorGeneration } equals new { generation.DeploymentId, generation.Generation }
+                               join plan in db.DurablePlans.AsNoTracking() on generation.PlanId equals plan.Id
+                               join commit in db.DeploymentPlanCommits.AsNoTracking() on plan.Id equals commit.PlanId
+                               where link.DeploymentId == source.DeploymentId && link.Generation == source.Generation &&
+                                   !generation.InternalEffects &&
+                                   generation.EnvironmentRecordId == source.EnvironmentRecordId && generation.ApplicationRecordId == source.ApplicationRecordId &&
+                                   plan.DirectReplacementFingerprint == source.Fingerprint && plan.DirectExpectedGeneration == source.Generation &&
+                                   plan.Fingerprint == generation.Fingerprint && plan.GraphJson == generation.GraphJson &&
+                                   commit.DeploymentId == generation.DeploymentId && commit.Generation == generation.Generation &&
+                                   commit.ActorId == generation.ActorId && commit.CommittedAt == generation.AcceptedAt
+                               select generation).SingleOrDefaultAsync(token);
+        if (successor is null) return null;
+        var graph = DurableOperationGraphCodec.Decode(successor.GraphJson);
+        var priorBaseline = DurableOperationGraphCodec.Decode(source.GraphJson).Baseline;
+        if (graph.Baseline is not { } baseline || baseline.ConfirmedImportGeneration != source.Generation ||
+            priorBaseline != (baseline with { ConfirmedImportGeneration = null }) || baseline.Generation >= source.Generation ||
+            Guid.Parse(baseline.Deployment.ToString()) != source.DeploymentId ||
+            DurableOperationGraphCodec.Fingerprint(successor.Inputs(), graph) != successor.Fingerprint) return null;
+        return graph.ReusedResources.SingleOrDefault(x => x.ManagementId == management.Id &&
+            x.SourceGeneration == source.Generation && x.Resource.Value == management.Resource);
+    }
+
+    internal static async Task<string?> ConfirmedImportGroupEvidenceAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, ResourceManagementRow management, CancellationToken token)
+    {
+        if (management.Origin != ResourceOrigin.Imported || management.Authority != ResourceLifecycleAuthority.UseAndRetain ||
+            source.InternalEffects || source.ChangeSetId is not null || source.DeploymentId != management.Deployment ||
+            source.EnvironmentRecordId != management.Environment || source.ApplicationRecordId != management.Application ||
+            source.Generation != management.SourceGeneration) return null;
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var resource = ManifestLocalId.Create(management.Resource);
+        var node = graph.Nodes.FirstOrDefault(x => x.ResourceId == resource);
+        if (node is null || node.Action.Admission.Mode != ResourceAcquisitionMode.ImportUseAndRetain) return null;
+        var key = new DurableOperationKey(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()), DeploymentGeneration.Create(source.Generation), node.Id);
+        if (!await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(db, key, token, resource, source)) return null;
+        var group = graph.ObservationGroups.Single(x => x.Operations.Contains(node.Id));
+        return await ReadEvidenceAsync(db, source, management, graph, ResourceAcquisitionMode.ImportUseAndRetain, token, group);
+    }
+
+    private static async Task<string?> ReadEvidenceAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        ResourceManagementRow management, DurableOperationGraph graph, ResourceAcquisitionMode mode, CancellationToken token,
+        ResourceObservationGroup? group = null)
+    {
+        var imported = mode != ResourceAcquisitionMode.Provision;
         if (graph.ReusedResources.Any(r => r.Resource.Value == management.Resource)) return null;
-        var ids = graph.Nodes.Select(x => x.Id.Value).ToArray();
+        var ids = group is null ? graph.Nodes.Select(x => x.Id.Value).ToArray() : group.Operations.Select(x => x.Value).ToArray();
         var operations = db.DurableOperations.Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation);
-        if (source.InternalEffects) operations = operations.Where(x => ids.Contains(x.OperationId));
+        if (source.InternalEffects || group is not null) operations = operations.Where(x => ids.Contains(x.OperationId));
         if (await operations.CountAsync(token) != ids.Length || await operations.AnyAsync(x =>
                 !ids.Contains(x.OperationId) || x.State != nameof(DurableOperationState.Succeeded), token)) return null;
         var nodes = graph.Nodes.Where(x => x.ResourceId.Value == management.Resource).ToArray();
@@ -217,7 +294,6 @@ internal static class ResourceContinuity
         var previousGraph = DurableOperationGraphCodec.Decode(previous.GraphJson);
         var inventory = accepted.Configuration!.Manifest.Spec.Resources.Keys.Concat(previousGraph.RetainedResources.Select(x => x.Resource)).ToHashSet();
         var requirements = graph.ReusedResources.Concat(graph.RetainedResources).ToArray();
-        if (!inventory.SetEquals(requirements.Select(x => x.Resource))) return false;
         foreach (var reuse in requirements)
         {
             var managed = referenceHistory
@@ -231,12 +307,19 @@ internal static class ResourceContinuity
                     : await EvidenceAsync(db, managed, token, referenceHistory: referenceHistory)) != reuse.EvidenceFingerprint) return false;
             if (graph.ReusedResources.Contains(reuse) && reuse.Reintroduced != previousGraph.RetainedResources.Any(x => x.Resource == reuse.Resource)) return false;
             var original = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == reuse.SourceGeneration, token);
+            if (!inventory.Contains(reuse.Resource))
+            {
+                if (!graph.ReusedResources.Contains(reuse) || reuse.SourceGeneration != baseline.ConfirmedImportGeneration ||
+                    await AcceptedReplacementReuseAsync(db, original, managed, token) != reuse) return false;
+                inventory.Add(reuse.Resource);
+            }
             var originalInputs = Inputs(original);
             var originalProvider = originalInputs.Providers.Resource(reuse.Resource);
             var previousProvider = accepted.Providers.Declaration.Spec.Resources.ContainsKey(reuse.Resource) ? accepted.Providers.Resource(reuse.Resource) : originalProvider;
             if (originalProvider.Instance != previousProvider.Instance || originalProvider.Configuration != previousProvider.Configuration ||
                 originalProvider.Implementation != previousProvider.Implementation) return false;
         }
+        if (!inventory.SetEquals(requirements.Select(x => x.Resource))) return false;
         // A corrective generation may have an explicitly empty original Resource stage.
         // Its exact original checkpoint is authenticated by the caller; continuity here
         // still requires the pinned predecessor and exact empty inventory above.
