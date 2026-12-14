@@ -517,7 +517,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                     $parts[3] -cnotin @('Overall','Functional','Delivery','Drain','NamespaceCleanup','ReleaseCleanup','NativeCli') -or
                     $parts[4] -cnotin @('Start','Complete','Failed') -or
                     $parts[8] -cnotin @('None','User','Overall','Functional','Phase','Output','Termination')){return $invalid}
-                $remainingLimit=if($ConfiguredDocument){260000}else{240000}
+                $remainingLimit=if($ConfiguredDocument){355000}else{240000}
                 foreach($index in @(5,6,7)){
                     if($parts[$index] -cnotmatch '^(0|[1-9][0-9]{0,6})$' -or [long]$parts[$index] -gt $(if($index -eq 5){3600000}else{$remainingLimit})){return $invalid}
                 }

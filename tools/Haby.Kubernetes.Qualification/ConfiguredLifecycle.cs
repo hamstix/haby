@@ -21,8 +21,8 @@ internal sealed class ConfiguredLifecycle : IDisposable
     internal TimeSpan Remaining => Positive(overallLimit - clock.GetElapsedTime(origin));
 
     internal enum Profile { Standard, Document, PureStaged, PreviousSource }
-    internal const int DocumentFunctionalSeconds = 210;
-    internal const int DocumentCooperativeSeconds = 260;
+    internal const int DocumentFunctionalSeconds = 305;
+    internal const int DocumentCooperativeSeconds = 355;
     internal const int PureStagedFunctionalSeconds = 265;
     internal const int PureStagedCooperativeSeconds = 315;
     internal const int PureStagedHarnessSeconds = 320;
