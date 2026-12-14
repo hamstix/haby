@@ -73,12 +73,17 @@ internal static class ResourceObservationReceiptIntegrity
         DurableOperationGraphCodec.Decode(graph).ObservationGroups.SingleOrDefault(x => x.Operations.Contains(operation));
 
     private static async Task<ReceiptHeader?> ReadKnownHeaderAsync(ManifestCatalogDbContext db, DurableOperationKey key,
-        Guid deployment, DeploymentGenerationRow? knownSource, bool asynchronous, CancellationToken token)
+        Guid deployment, DeploymentGenerationRow? knownSource, bool asynchronous, CancellationToken token,
+        DurableOperationGraph? frozenGraph = null)
     {
         if (knownSource is null || knownSource.DeploymentId != deployment || knownSource.Generation != key.Generation.Value)
             return null;
         ResourceObservationGroup? group;
-        try { group = FindGroup(knownSource.GraphJson, key.OperationId); }
+        try
+        {
+            group = frozenGraph?.ObservationGroups.SingleOrDefault(x => x.Operations.Contains(key.OperationId)) ??
+                FindGroup(knownSource.GraphJson, key.OperationId);
+        }
         catch (Exception error) when (error is InvalidDataException or JsonException or ArgumentException or InvalidOperationException)
         { return null; }
         if (group is null) return null;
@@ -110,7 +115,8 @@ internal static class ResourceObservationReceiptIntegrity
     }
 
     internal static async Task<ResourceObservationReceipt?> ReadAsync(ManifestCatalogDbContext db,
-        DurableOperationKey key, CancellationToken token, bool asynchronous = true, DeploymentGenerationRow? knownSource = null)
+        DurableOperationKey key, CancellationToken token, bool asynchronous = true, DeploymentGenerationRow? knownSource = null,
+        DurableAggregateCompletion.ReadinessSource? frozenSource = null)
     {
         var deployment = Guid.Parse(key.DeploymentId.ToString());
         var capture = db.WaitReadinessReceipts;
@@ -120,9 +126,10 @@ internal static class ResourceObservationReceiptIntegrity
             token.ThrowIfCancellationRequested();
             return known;
         }
-        var header = await ReadKnownHeaderAsync(db, key, deployment, knownSource, asynchronous, token);
+        var header = await ReadKnownHeaderAsync(db, key, deployment, frozenSource?.Row ?? knownSource, asynchronous, token, frozenSource?.Graph);
         if (header is null)
         {
+            if (frozenSource is not null) return null;
             var sourceGraph = await db.DeploymentGenerations.AsNoTracking().Where(x => x.DeploymentId == deployment &&
                 x.Generation == key.Generation.Value).Select(x => x.GraphJson).ReceiptSingleAsync(asynchronous, token);
             if (sourceGraph is null) return null;
@@ -133,11 +140,14 @@ internal static class ResourceObservationReceiptIntegrity
         if (header is null) return null;
         var (row, source) = (header.Receipt, header.Source);
         if (row.Fingerprint != Fingerprint(source.Fingerprint, row.Document)) return null;
-        var inputs = source.Inputs();
-        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        if (frozenSource is { Row: var frozen } && (source.PlanId != frozen.PlanId || source.Fingerprint != frozen.Fingerprint ||
+            source.ConfigurationJson != frozen.ConfigurationJson || source.ProviderInputsJson != frozen.ProviderInputsJson ||
+            source.EnvironmentRecordId != frozen.EnvironmentRecordId || source.ApplicationRecordId != frozen.ApplicationRecordId)) return null;
+        var inputs = frozenSource?.Inputs ?? source.Inputs();
+        var graph = frozenSource?.Graph ?? DurableOperationGraphCodec.Decode(source.GraphJson);
         var document = Decode(row.Document);
         var group = graph.ObservationGroups.SingleOrDefault(x => x.Id == document.Group);
-        if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != source.Fingerprint || group is null || row.Group != group.Id ||
+        if (frozenSource is null && DurableOperationGraphCodec.Fingerprint(inputs, graph) != source.Fingerprint || group is null || row.Group != group.Id ||
             document.Mode != (int)group.Mode || !group.Operations.Select(x => x.Value).ToHashSet(StringComparer.Ordinal).SetEquals(document.Operations.Select(x => x.Operation)) ||
             document.Operations.All(x => x.Operation != key.OperationId.Value)) return null;
         var resources = group.Operations.Select(id => graph.Nodes.Single(x => x.Id == id).ResourceId).Distinct().ToArray();

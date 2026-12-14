@@ -6,7 +6,7 @@ namespace Haby.Persistence.PostgreSql;
 
 internal sealed partial class InternalDurableActions
 {
-    private sealed record Loaded(DurableActionIntentRow Intent, DurableOperationRow Operation,
+    internal sealed record Loaded(DurableActionIntentRow Intent, DurableOperationRow Operation,
         InternalActionContext Context, IInternalActionHandler Handler);
     private static ProviderInput Subject(DurableActionIntentRow row) => row.SubjectKind switch
     {
@@ -17,10 +17,29 @@ internal sealed partial class InternalDurableActions
 
     private async Task<(InternalActionContext Context, IInternalActionHandler Handler)> ContextAsync(ManifestCatalogDbContext db,
         DeploymentGenerationRow source, DurableOperationKey key, ProviderInput subject, string action, Guid marker, Guid managed, CancellationToken token, bool completedRead = false, bool joinFrozen = false,
-        bool adoptionAdmission = false, AdoptedPredecessors? predecessors = null, Guid? adoptionCheckpoint = null, PostResponseConfirmation? confirmation = null,
-        IReadOnlyDictionary<string, string>? refreshedConfirmationReceipts = null)
+        AdoptedPredecessors? predecessors = null, Guid? adoptionCheckpoint = null,
+        IReadOnlyDictionary<string, string>? refreshedConfirmationReceipts = null, WorkloadSubmitInvocation? submission = null,
+        IReadOnlyDictionary<string, string>? verifiedDependencies = null, SubmitDependencySource? dependencySource = null)
     {
-        var inputs = source.Inputs();
+        var inputs = dependencySource?.Inputs ?? submission?.Inputs ?? source.Inputs();
+        var stageGraph = dependencySource?.Graph ?? submission?.Graph ?? DurableOperationGraphCodec.Decode(source.GraphJson);
+        var (context, handler) = await ReadActionContextPinsAsync(db, source, key, subject, action, marker, managed,
+            inputs, stageGraph, token, joinFrozen);
+        context = await AdoptionContextAsync(db, source, stageGraph, context, handler, token, historical: completedRead, predecessors: predecessors, adoptionCheckpoint: adoptionCheckpoint, refreshedConfirmationReceipts: refreshedConfirmationReceipts,
+            submission: submission, verifiedDependencies: verifiedDependencies, dependencySource: dependencySource);
+        context = await UpdateContextAsync(db, source, context, handler, token);
+        if (handler is IInternalReadinessHandler && handler.UpdatesObject)
+            context = await RetainedDeploymentDependenciesAsync(db, context, token, submission);
+        return (await RuntimeContextAsync(db, source, context, handler, token, completedRead), handler);
+    }
+
+    // These are current catalog rows, even when the generation and typed predecessor
+    // proofs are already known. Confirmation reads them without rebuilding the action graph.
+    private async Task<(InternalActionContext Context, IInternalActionHandler Handler)> ReadActionContextPinsAsync(
+        ManifestCatalogDbContext db, DeploymentGenerationRow source, DurableOperationKey key, ProviderInput subject, string action,
+        Guid marker, Guid managed, DurablePlanningInputs inputs, DurableOperationGraph stageGraph, CancellationToken token, bool joinFrozen,
+        bool requireInstallation = false)
+    {
         if (!inputs.Providers.Entries.TryGetValue(subject, out var exact)) throw new InvalidDataException("Subject is not declared in this generation.");
         var contract = subject switch
         {
@@ -43,7 +62,6 @@ internal sealed partial class InternalDurableActions
         var matches = handlers.Where(x => x.Contract.Subject == contract && x.Contract.ProviderKind == instance.ProviderKindId &&
             x.Contract.Configuration == revision.ConfigurationShapeId && x.Contract.Implementation == revision.ImplementationId && x.Contract.Action == action).ToArray();
         if (matches is not [var handler]) throw new InvalidDataException("Exact action handler unavailable or ambiguous.");
-        var stageGraph = DurableOperationGraphCodec.Decode(source.GraphJson);
         var correctionMember = subject is ProviderInput.Workload correctiveSubject ? stageGraph.Correction?.Document.Members
             .Single(x => x.Component == correctiveSubject.Component.Value && x.Workload == correctiveSubject.Id.Value) : null;
         var updatesObject = correctionMember is null ? stageGraph.WorkloadUpdate is not null :
@@ -78,42 +96,39 @@ internal sealed partial class InternalDurableActions
         var manifestRow = await db.Revisions.AsNoTracking().SingleAsync(x => x.ApplicationRecordId == source.ApplicationRecordId && x.LocalRevisionNumber == source.RevisionNumber, token);
         var installation = handler.RequiresInstallationIdentity
             ? await db.InstallationIdentities.AsNoTracking().Where(x => x.Singleton == 1).Select(x => x.Id).SingleOrDefaultAsync(token) : Guid.Empty;
+        if (requireInstallation && handler.RequiresInstallationIdentity && installation == Guid.Empty)
+            throw new InvalidDataException("Exact installation identity unavailable.");
         // Pure pre-acceptance shape validation has no installation authority; the final acceptance replaces this placeholder.
         var context = new InternalActionContext(key, inputs, subject, exact, prepared, manifestRow.ApplicationVersion, marker, managed, placement,
             installation == Guid.Empty && handler.RequiresInstallationIdentity ? managed : installation);
-        context = await AdoptionContextAsync(db, source, stageGraph, context, handler, token, historical: completedRead, adoptionAdmission: adoptionAdmission, predecessors: predecessors, adoptionCheckpoint: adoptionCheckpoint, confirmation: confirmation, refreshedConfirmationReceipts: refreshedConfirmationReceipts);
-        context = await UpdateContextAsync(db, source, context, handler, token);
-        if (handler is IInternalReadinessHandler && handler.UpdatesObject)
-            context = await RetainedDeploymentDependenciesAsync(db, context, token);
-        return (await RuntimeContextAsync(db, source, context, handler, token, completedRead), handler);
+        return (context, handler);
     }
 
     private enum OriginPurpose { CompleteConfiguration, AuthenticationIdentity, HistoricalRead }
     private Task<Loaded> LoadAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token,
-        bool adoptionAdmission = false, AdoptedPredecessors? predecessors = null, PostResponseConfirmation? confirmation = null) =>
-        LoadProofAsync(db, key, OriginPurpose.CompleteConfiguration, token, adoptionAdmission, predecessors, confirmation);
+        AdoptedPredecessors? predecessors = null) =>
+        LoadProofAsync(db, key, OriginPurpose.CompleteConfiguration, token, predecessors);
     private Task<Loaded> LoadReadAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token) =>
         LoadProofAsync(db, key, OriginPurpose.HistoricalRead, token);
     private Task<Loaded> LoadAuthenticationIdentityAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token) =>
         LoadProofAsync(db, key, OriginPurpose.AuthenticationIdentity, token);
 
     private async Task<Loaded> LoadProofAsync(ManifestCatalogDbContext db, DurableOperationKey key, OriginPurpose purpose, CancellationToken token,
-        bool adoptionAdmission = false, AdoptedPredecessors? predecessors = null, PostResponseConfirmation? confirmation = null)
+        AdoptedPredecessors? predecessors = null)
     {
         await db.Database.OpenConnectionAsync(token);
-        try { return await LoadProofCoreAsync(db, key, purpose, token, adoptionAdmission, predecessors, confirmation); }
+        try { return await LoadProofCoreAsync(db, key, purpose, token, predecessors); }
         finally { await db.Database.CloseConnectionAsync(); }
     }
 
     private async Task<Loaded> LoadProofCoreAsync(ManifestCatalogDbContext db, DurableOperationKey key, OriginPurpose purpose, CancellationToken token,
-        bool adoptionAdmission, AdoptedPredecessors? predecessors, PostResponseConfirmation? confirmation)
+        AdoptedPredecessors? predecessors)
     {
         var deployment = Guid.Parse(key.DeploymentId.ToString());
         var execution = DeploymentExecutionScope.Current;
         var currentExecutionLoad = purpose == OriginPurpose.CompleteConfiguration && execution is { Generation: 1 } &&
             execution.DeploymentId == deployment && execution.Generation == key.Generation.Value;
         var joinFrozen = currentExecutionLoad && execution?.ResourceHistory is not null;
-        var snapshotProviderInputs = currentExecutionLoad && PostgreSqlWorkloadSubmission.IsDeploymentLoad(execution);
         DurableActionIntentRow intent;
         DeploymentGenerationRow generation;
         DeploymentPlanCommitRow accepted;
@@ -150,10 +165,9 @@ internal sealed partial class InternalDurableActions
         generation = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, receipt, token) : completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, receipt, token) : await InternalGenerationAuthority.RequireStageAsync(db, receipt, token, joinFrozen);
         var proof = await DurableAggregateCompletion.ReadAsync(db, generation, token, true, completedRead, referenceHistory);
         RequireActionIntent(intent, generation, proof?.Id);
-        var confirmationInputs = confirmation is null ? null : await confirmation.InputsAsync(db, generation, proof!, typedCodecs, token);
-        var adoptionCheckpoint = adoptionAdmission || purpose == OriginPurpose.HistoricalRead ? proof?.Id : null;
+        var adoptionCheckpoint = purpose == OriginPurpose.HistoricalRead ? proof?.Id : null;
         var selected = await ContextAsync(db, generation, key, Subject(intent), intent.ActionContract, intent.Marker, intent.ManagedIdentity,
-            token, completedRead, joinFrozen, adoptionAdmission, predecessors, adoptionCheckpoint, confirmation);
+            token, completedRead, joinFrozen, predecessors, adoptionCheckpoint);
         if (Subject(intent) is ProviderInput.Workload workload)
         {
             await RefuseUnboundHistoryAsync(db, deployment, token);
@@ -162,13 +176,13 @@ internal sealed partial class InternalDurableActions
             if (purpose != OriginPurpose.AuthenticationIdentity && selected.Handler.RequiresPreparedConfiguration)
                 await (configurationPreparation ?? throw new InvalidDataException("Configuration authority required.")).RequireCompleteAsync(db, generation, token, completedRead);
         }
-        var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, deployment, key.Generation.Value, resourceOutputs, typedCodecs, token, resourceAdmission, internalResourceStage: true, completedRead: completedRead, referenceHistory: referenceHistory, joinFrozen: joinFrozen, snapshotProviderInputs: snapshotProviderInputs, confirmationInputs: confirmationInputs);
+        var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, deployment, key.Generation.Value, resourceOutputs, typedCodecs, token, resourceAdmission, internalResourceStage: true, completedRead: completedRead, referenceHistory: referenceHistory, joinFrozen: joinFrozen);
         var credentialsValid = metadata is not null && (purpose == OriginPurpose.AuthenticationIdentity
             ? await DurableAggregateCompletion.CheckAuthenticationOriginCredentialMetadataAsync(db, metadata, token)
             : await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token));
         if (!credentialsValid) throw new InvalidDataException("Current Resource evidence metadata unavailable.");
         RequireActionContract(intent, selected.Context, selected.Handler);
-        return new(intent, confirmation?.TargetState(key) ?? await ReadActionStateAsync(db, key, token), selected.Context, selected.Handler);
+        return new(intent, await ReadActionStateAsync(db, key, token), selected.Context, selected.Handler);
     }
 
     private static void RequireActionIntent(DurableActionIntentRow intent, DeploymentGenerationRow generation, Guid? checkpoint)

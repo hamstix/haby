@@ -19,14 +19,15 @@ internal static partial class InternalGenerationAuthority
         return verified;
     }
 
-    internal static async Task RequireCurrentStageAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
+    internal static async Task RequireCurrentStageAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token,
+        DurableOperationGraph? validatedGraph = null)
     {
         if (db.Database.CurrentTransaction is not null &&
             !await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, source.DeploymentId, source.Generation, token))
             throw new InvalidDataException("Execution no longer authorizes a current stage transition.");
         if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == source.DeploymentId && x.DesiredGeneration == source.Generation, token))
             throw new InvalidDataException("Superseded generation cannot authorize current effects.");
-        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var graph = validatedGraph ?? DurableOperationGraphCodec.Decode(source.GraphJson);
         if (graph.Correction is { } correction)
         {
             foreach (var retained in correction.Document.Bindings)

@@ -40,8 +40,9 @@ internal sealed partial class InternalDurableActions
 
     private async Task<InternalActionContext> AdoptionContextAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         DurableOperationGraph graph, InternalActionContext context, IInternalActionHandler handler, CancellationToken token, bool historical = false,
-        bool adoptionAdmission = false, AdoptedPredecessors? predecessors = null, Guid? adoptionCheckpoint = null, PostResponseConfirmation? confirmation = null,
-        IReadOnlyDictionary<string, string>? refreshedConfirmationReceipts = null)
+        AdoptedPredecessors? predecessors = null, Guid? adoptionCheckpoint = null,
+        IReadOnlyDictionary<string, string>? refreshedConfirmationReceipts = null, WorkloadSubmitInvocation? submission = null,
+        IReadOnlyDictionary<string, string>? verifiedDependencies = null, SubmitDependencySource? dependencySource = null)
     {
         if (graph.Acquisitions.WorkloadDependencies is not { } adoption)
         {
@@ -60,6 +61,12 @@ internal sealed partial class InternalDurableActions
         if (member.Objects.Any(x => x.Role == role && x.Action == AdoptionObjectAction.Adopt))
             return context;
 
+        if (submission is not null)
+        {
+            var submitReceipts = verifiedDependencies ?? await SubmitDependencyReceiptsAsync(db, source, submission,
+                (ProviderInput.Workload)context.Subject, role, token, dependencySource);
+            return context with { AdoptionReceipts = submitReceipts };
+        }
         if (refreshedConfirmationReceipts is not null)
         {
             var required = role switch
@@ -79,13 +86,9 @@ internal sealed partial class InternalDurableActions
             return context with { AdoptionReceipts = validated };
 
         var transaction = db.Database.CurrentTransaction;
-        var deploymentAdmission = adoptionAdmission && DeploymentExecutionScope.Current is { } execution &&
-            execution.DeploymentId == source.DeploymentId && execution.Generation == source.Generation &&
-            PostgreSqlWorkloadSubmission.IsDeploymentLoad(execution);
-        var canPass = adoptionCheckpoint is not null && role == "target" && source.Generation == 1 &&
+        var canPass = historical && adoptionCheckpoint is not null && role == "target" && source.Generation == 1 &&
             adoption.Members.Length == 1 && IsDirectConfirmationRoster(member) &&
-            transaction?.GetDbTransaction().IsolationLevel == System.Data.IsolationLevel.RepeatableRead &&
-            (historical || deploymentAdmission);
+            transaction?.GetDbTransaction().IsolationLevel == System.Data.IsolationLevel.RepeatableRead;
         var confirmed = canPass ? new Dictionary<string, (Loaded Action, string Receipt)>(StringComparer.Ordinal) : null;
 
         // Every selected existing object across the generation is confirmed by its own
@@ -98,7 +101,6 @@ internal sealed partial class InternalDurableActions
             {
                 var original = await RequireAdoptionReceiptAsync(db, source, subject, item.Role, token, historical,
                     terminalCheckpoint: canPass ? adoptionCheckpoint : null);
-                if (canPass) confirmation?.Dependencies.Add(original);
                 if (context.Subject == subject)
                 {
                     receipts.Add(item.Role, original.Receipt);
@@ -114,21 +116,19 @@ internal sealed partial class InternalDurableActions
                     ? new AdoptedPredecessors(db, transaction!, source, subject, confirmed)
                     : null;
                 var original = await RequireAdoptionReceiptAsync(db, source, subject, dependency.Role,
-                    token, historical, handoff, terminalCheckpoint: historical && handoff is not null ? adoptionCheckpoint : null,
-                    confirmation: canPass ? confirmation : null);
-                if (canPass) confirmation?.Dependencies.Add(original);
+                    token, historical, handoff, terminalCheckpoint: historical && handoff is not null ? adoptionCheckpoint : null);
                 receipts.Add(dependency.Role, original.Receipt);
             }
         return context with { AdoptionReceipts = receipts };
     }
 
     private async Task<InternalActionContext> RetainedDeploymentDependenciesAsync(ManifestCatalogDbContext db,
-        InternalActionContext current, CancellationToken token)
+        InternalActionContext current, CancellationToken token, WorkloadSubmitInvocation? submission)
     {
         if (current.Update is not { } update) return current;
         if (update.Original.Inputs.Acquisitions.WorkloadDependencies is null)
         {
-            var nested = await RetainedDeploymentDependenciesAsync(db, update.Original, token);
+            var nested = await RetainedDeploymentDependenciesAsync(db, update.Original, token, submission);
             return current with { Update = update with { Original = nested } };
         }
         var id = Guid.Parse(current.Key.DeploymentId.ToString());
@@ -136,12 +136,14 @@ internal sealed partial class InternalDurableActions
             x.Generation == update.Original.Key.Generation.Value, token);
         var graph = DurableOperationGraphCodec.Decode(baseline.GraphJson);
         var handler = await AdoptionSubmissionActionAsync(db, baseline, (ProviderInput.Workload)current.Subject, "target", token);
-        var original = await AdoptionContextAsync(db, baseline, graph, update.Original, handler, token, historical: true);
+        var dependencySource = submission is null ? null : await ReadSubmitDependencySourceAsync(db, baseline, graph, token);
+        var original = await AdoptionContextAsync(db, baseline, graph, update.Original, handler, token, historical: true,
+            submission: submission, dependencySource: dependencySource);
         return current with { Update = update with { Original = original } };
     }
 
     private async Task<(Loaded Action, string Receipt)> RequireAdoptionReceiptAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        ProviderInput.Workload subject, string role, CancellationToken token, bool historical = false, AdoptedPredecessors? predecessors = null, Guid? terminalCheckpoint = null, PostResponseConfirmation? confirmation = null)
+        ProviderInput.Workload subject, string role, CancellationToken token, bool historical = false, AdoptedPredecessors? predecessors = null, Guid? terminalCheckpoint = null)
     {
         var handler = await AdoptionSubmissionActionAsync(db, source, subject, role, token);
         var contract = handler.Contract.Action;
@@ -156,7 +158,7 @@ internal sealed partial class InternalDurableActions
                 role == "service-account" && historical && predecessors is not null);
         var loaded = canReadTerminal && terminalCheckpoint is { } checkpoint
             ? await LoadTerminalAdoptedActionAsync(db, source, subject, handler, key, row, checkpoint, token, historical, predecessors)
-            : historical ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token, predecessors: predecessors, confirmation: confirmation);
+            : historical ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token, predecessors: predecessors);
         if (loaded.Operation.State != nameof(DurableOperationState.Succeeded))
             throw new InvalidDataException("Adoption predecessor has not confirmed.");
         var receipt = (await TerminalAsync(db, loaded, token)).Receipt!;

@@ -59,31 +59,21 @@ function RuntimeCall([string[]]$Arguments,[int]$Seconds=$CommandTimeoutSeconds) 
     return $result.Output
 }
 function Read-SubmitTimingFields([string]$line) {
-    $timingPattern='^(Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7} (NotEntered|Entered|Prepare|Accept|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
-    $boundary='None|RequireSelect|Accept|PendingProbe|ActionRead|LockedMarker|Handler|Confirmation'
-    $confirmation='None|Setup|Lock|Load|Write|Capture|Commit'
-    $timingPattern=$timingPattern.TrimEnd('$')+"(?: Frontier ($boundary) ($boundary)(?: Confirm ($confirmation) ($confirmation)(?: ([0-9]{1,6}) ([0-9]{1,6}))?)?)?$"
+    $timingPattern='^(Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){6} (NotEntered|Entered|Prepare|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
+    $frontier='None RequireSelect|RequireSelect Accept|Accept Handler|Handler Confirmation|(?:RequireSelect|Accept|Handler|Confirmation) None'
+    $timingPattern=$timingPattern.TrimEnd('$')+"(?: Frontier (?:$frontier))?$"
     if($line.Length -gt 320 -or $line -cnotmatch $timingPattern){return}
     $timingFields=$line -csplit ' '
-    if($timingFields.Count -ge 34 -and ($timingFields[22] -cne 'Deployment' -or $timingFields[32] -ceq $timingFields[33])){return}
-    if($timingFields.Count -ge 37){
-        $ordered=$confirmation -csplit '\|'
-        $last=[Array]::IndexOf($ordered,$timingFields[35])
-        $active=[Array]::IndexOf($ordered,$timingFields[36])
-        if($timingFields[32] -cne 'Handler' -or $timingFields[33] -cne 'Confirmation' -or
-            ($active -ne ($last+1) -and !($active -eq 0 -and $last -gt 0))){return}
-    }
-    if($timingFields.Count -eq 39 -and ($timingFields[36] -cne 'Capture' -or
-        [int]$timingFields[37] -gt 360000 -or [int]$timingFields[38] -gt [int]$timingFields[28])){return}
-    $validTiming=@($timingFields[1..10 + 14..20] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
-        [int]$timingFields[11] -le 65535 -and [int]$timingFields[19] -le [int]$timingFields[17] -and
-        [int]$timingFields[20] -le [int]$timingFields[18] -and
-        [int]$timingFields[24] -le 511 -and [int]$timingFields[25] -le 511 -and
-        [int]$timingFields[26] -le 127 -and [int]$timingFields[27] -le 127 -and
-        ([int]$timingFields[25] -band (-bnot [int]$timingFields[24])) -eq 0 -and
-        ([int]$timingFields[27] -band (-bnot [int]$timingFields[26])) -eq 0 -and
-        [int]$timingFields[28] -le 360000 -and [int]$timingFields[29] -le [int]$timingFields[28] -and
-        (($timingFields[23] -ceq 'Cancelled') -eq ($timingFields[30] -cne 'None'))
+    if($timingFields.Count -eq 33 -and $timingFields[21] -cne 'Deployment'){return}
+    $validTiming=@($timingFields[1..10 + 14..19] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
+        [int]$timingFields[11] -le 65535 -and
+        [int]$timingFields[19] -le [int]$timingFields[18] -and
+        [int]$timingFields[23] -le 511 -and [int]$timingFields[24] -le 511 -and
+        [int]$timingFields[25] -le 63 -and [int]$timingFields[26] -le 63 -and
+        ([int]$timingFields[24] -band (-bnot [int]$timingFields[23])) -eq 0 -and
+        ([int]$timingFields[26] -band (-bnot [int]$timingFields[25])) -eq 0 -and
+        [int]$timingFields[27] -le 360000 -and [int]$timingFields[28] -le [int]$timingFields[27] -and
+        (($timingFields[22] -ceq 'Cancelled') -eq ($timingFields[29] -cne 'None'))
     if($validTiming){return $timingFields}
 }
 
@@ -174,16 +164,15 @@ function Assert-StagedEvidence($staged) {
         $fields=if($timings.Count -eq 1 -and $timings[0].StartsWith($timingPrefix,[StringComparison]::Ordinal)){
             @(Read-SubmitTimingFields $timings[0].Substring($timingPrefix.Length))
         }
-        $category=if($fields.Count -in @(31,34,37,39)){
-            switch -CaseSensitive ($fields[23]){
+        $category=if($fields.Count -in @(30,33)){
+            switch -CaseSensitive ($fields[22]){
                 'Cancelled' {'SubmitCanceled'}
                 'Unavailable' {'SubmitUnavailable'}
                 'Stopped' {'SubmitStopped'}
                 'UnsupportedShape' {'SubmitUnsupported'}
             }
         }
-        if($stage -and $category -and $fields[22] -ceq $stage -and
-            ($fields.Count -lt 37 -or $submitPhase -ceq 'OrdinarySubmit') -and
+        if($stage -and $category -and $fields[21] -ceq $stage -and
             $failures[0] -ceq "Q320 staged failure $submitPhase $category"){
             $record.Add($timings[0])
         }elseif($timings.Count -gt 0 -or !$stage){

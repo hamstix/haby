@@ -33,6 +33,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var publication = new InternalRuntimePublication(contexts, configuration, actions, scenario.Time);
         var submitter = new PostgreSqlWorkloadSubmission(contexts, configuration, actions, new(contexts, configuration, actions, identity.Contract.Action),
             new(publication), services.GetRequiredService<DurableOperationSerialization>(), new(), InternalDeploymentAction.Create);
+        await AdvanceWorkloadFixtureResourcesAsync(services, ordinary);
         var submitted = await submitter.SubmitAsync(ordinary.DeploymentId, ordinary.Generation, "operator", default);
         Assert.True(submitted.Outcome == "submitted", submitted.Outcome + "/" + submitted.Stage + "/" + submitted.Reason);
         var pending = await BatchFacade(services, scenario, actions, create, identity).WaitAsync(ordinary.DeploymentId, ordinary.Generation,
@@ -58,6 +59,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var corrected = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Plan.Id,
             "operator", default, handlers)).Commit;
         update.PendingReadiness = false;
+        await AdvanceWorkloadFixtureResourcesAsync(services, corrected);
         var correctedSubmission = await submitter.SubmitAsync(corrected.DeploymentId, corrected.Generation, "operator", default);
         Assert.True(correctedSubmission.Outcome == "submitted", correctedSubmission.Outcome + "/" + correctedSubmission.Stage + "/" + correctedSubmission.Reason);
         var ready = await BatchFacade(services, scenario, actions, create, identity).WaitAsync(corrected.DeploymentId, corrected.Generation,
@@ -78,5 +80,30 @@ public sealed partial class DurableDeploymentPlanningTests
         var historical = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == ordinary.Generation.Value);
         _ = await InternalGenerationAuthority.RequireStageReadAsync(verify, historical, default);
         Assert.False(await verify.GenerationStageCheckpoints.AnyAsync(x => x.Generation == ordinary.Generation.Value && x.Stage == InitialRetirementCompletion.Stage));
+    }
+    // These catalog tests invoke the internal Submit implementation directly.
+    // Establish the same ResourcesReady boundary the authenticated Execute RPC provides.
+    private static async Task AdvanceWorkloadFixtureResourcesAsync(IServiceProvider services, DurablePlanCommit accepted)
+    {
+        var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        var outputs = services.GetServices<IExternalOperationOutputContract>().ToArray();
+        var codecs = services.GetServices<IProviderConfigurationCodec>().ToArray();
+        var admission = services.GetRequiredService<DurableActionAdmission>();
+        var id = Guid.Parse(accepted.DeploymentId.ToString());
+        var generation = accepted.Generation.Value;
+        DurableAggregateCompletion.ReadinessPreparation prepared;
+        await using (var read = await contexts.CreateDbContextAsync())
+        {
+            var source = await InternalGenerationAuthority.RequireStageAsync(read, accepted, default);
+            if (await DurableAggregateCompletion.ReadAsync(read, source, default, internalResourceStage: true) is not null) return;
+            var metadata = await DurableAggregateCompletion.InspectMetadataAsync(read, id, generation, outputs, codecs, default, admission,
+                internalResourceStage: true);
+            prepared = Assert.IsType<DurableAggregateCompletion.ReadinessPreparation>(await DurableAggregateCompletion.PrepareAsync(read, metadata, default));
+        }
+        await using var write = await contexts.CreateDbContextAsync();
+        await using var transaction = await write.Database.BeginTransactionAsync();
+        Assert.True(await DurableAggregateCompletion.TryAdvanceAsync(write, id, generation, default, outputs, admission, codecs, prepared,
+            internalResourceStage: true));
+        await transaction.CommitAsync();
     }
 }

@@ -188,18 +188,52 @@ public sealed partial class DurableDeploymentPlanningTests
         await verify.DisposeAsync();
         var configuration = ConfigurationPreparation(restarted).Preparation;
         var updateHandler = new UpdateSubmissionFixture(); var identity = new IdentityFixture { Exists = true }; var create = new ConfiguredSubmissionFixture();
+        var removePinAfterResponse = initial && !configured;
+        InternalPlanInputRow? removedPin = null;
+        void RemoveCurrentProviderPin(InternalActionFault point)
+        {
+            if (!removePinAfterResponse || point != InternalActionFault.AfterExternalResult) return;
+            removePinAfterResponse = false;
+            using var writer = contexts.CreateDbContext();
+            var pins = writer.InternalPlanInputs.Where(row => row.PlanId == Guid.Parse(plan.Id.ToString()) && row.Subject == "Workload/api/main");
+            removedPin = pins.AsNoTracking().Single();
+            Assert.Equal(1, pins.ExecuteDelete());
+        }
         var continuation = new InternalDurableActions(contexts, [create, identity, updateHandler], restarted.GetServices<IProviderConfigurationCodec>(),
             restarted.GetServices<IExternalOperationOutputContract>(), restarted.GetRequiredService<DurableActionAdmission>(),
-            restarted.GetRequiredService<DurableOperationSerialization>(), scenario.Time, configurationPreparation: configuration);
+            restarted.GetRequiredService<DurableOperationSerialization>(), scenario.Time, fault: RemoveCurrentProviderPin, configurationPreparation: configuration);
         var publication = new InternalRuntimePublication(contexts, configuration, continuation, scenario.Time);
         var submitter = new PostgreSqlWorkloadSubmission(contexts, configuration, continuation, new(contexts, configuration, continuation, identity.Contract.Action),
             new(publication), restarted.GetRequiredService<DurableOperationSerialization>(), new(), InternalDeploymentAction.Create);
+        await AdvanceWorkloadFixtureResourcesAsync(restarted, accepted);
+        if (removePinAfterResponse)
+        {
+            try
+            {
+                var refused = await submitter.SubmitAsync(accepted.DeploymentId, accepted.Generation, "operator", default);
+                Assert.NotNull(removedPin);
+                await using var catalog = await contexts.CreateDbContextAsync();
+                Assert.False(await catalog.OperationOutputs.AsNoTracking().AnyAsync(row => row.Generation == accepted.Generation.Value));
+                Assert.Equal("stopped", refused.Outcome);
+                Assert.Equal(1, updateHandler.Writes);
+            }
+            finally
+            {
+                if (removedPin is not null)
+                {
+                    await using var restore = await contexts.CreateDbContextAsync();
+                    restore.InternalPlanInputs.Add(removedPin);
+                    await restore.SaveChangesAsync();
+                }
+            }
+        }
         var submitted = await submitter.SubmitAsync(accepted.DeploymentId, accepted.Generation, "operator", default);
         Assert.True(submitted.Outcome == "submitted", submitted.Outcome + "/" + submitted.Stage + "/" + submitted.Reason);
         var completed = await BatchFacade(restarted, scenario, continuation, create, identity).WaitAsync(accepted.DeploymentId, accepted.Generation,
             "public-image-update-complete", "operator", new(MaximumRounds: 1), null, default);
         Assert.True(completed.CurrentReady); Assert.True(completed.CurrentApplied, completed.CompletionReason);
         Assert.Equal(1, updateHandler.Writes); Assert.Equal(0, create.Writes);
+        Assert.Equal(initial && !configured ? 1 : 0, updateHandler.Reads);
         await using var final = await contexts.CreateDbContextAsync();
         Assert.Equal(accepted.Generation.Value, (await final.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         Assert.All(await final.OwnedObjects.AsNoTracking().ToArrayAsync(), x => Assert.Equal(scenario.Commit.Generation.Value, x.Generation));

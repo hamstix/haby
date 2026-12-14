@@ -81,7 +81,7 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
     {
         if (line.Length > PublicationMaximumBytes) return false;
         var parts = line.Split(' ');
-        if (parts.Length is not (31 or 34 or 37 or 39) || parts[0] is not ("Boundary" or "Preflight" or "Recipients" or "Origin" or "RequestLock" or "OwnerLock" or "Write" or "Commit") ||
+        if (parts.Length is not (30 or 33) || parts[0] is not ("Boundary" or "Preflight" or "Recipients" or "Origin" or "RequestLock" or "OwnerLock" or "Write" or "Commit") ||
             parts[13] is not ("CommitUnknown" or "NoAmbiguousCommit")) return false;
         for (var index = 1; index <= 12; index++)
         {
@@ -90,7 +90,7 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
                 !int.TryParse(parts[index], NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value > maximum)
                 return false;
         }
-        Span<int> prefix = stackalloc int[7];
+        Span<int> prefix = stackalloc int[6];
         for (var index = 0; index < prefix.Length; index++)
         {
             var field = parts[14 + index];
@@ -98,43 +98,30 @@ internal sealed class CompositionExceptionDiagnostics(CompositionDiagnosticIdent
                 !int.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out prefix[index]) || prefix[index] > 360000)
                 return false;
         }
-        if (prefix[5] > prefix[3] || prefix[6] > prefix[4] ||
-            parts[21] is not ("NotEntered" or "Entered" or "Prepare" or "Accept" or "Execute" or "ProviderAwait" or "ProviderUnwound" or "BindingRead") ||
-            parts[22] is not ("Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment") ||
-            parts[23] is not ("Cancelled" or "Stopped" or "Unavailable" or "UnsupportedShape" or "NotFound") ||
-            (parts[23] == "Cancelled"
-                ? parts[30] is not ("CallerAndLinked" or "LinkedOnly" or "CallerOnly" or "Unknown")
-                : parts[30] != "None")) return false;
-        if (parts.Length >= 34 && (parts[22] != "Deployment" || parts[31] != "Frontier" ||
-            !IsDeploymentBoundary(parts[32]) || !IsDeploymentBoundary(parts[33]) || parts[32] == parts[33])) return false;
-        if (parts.Length >= 37 && (parts[32] != "Handler" || parts[33] != "Confirmation" || parts[34] != "Confirm" ||
-            !IsConfirmationFrontier(parts[35], parts[36]))) return false;
+        if (prefix[5] > prefix[4] ||
+            parts[20] is not ("NotEntered" or "Entered" or "Prepare" or "Execute" or "ProviderAwait" or "ProviderUnwound" or "BindingRead") ||
+            parts[21] is not ("Inspection" or "Recovery" or "Documents" or "Identity" or "Publication" or "Deployment") ||
+            parts[22] is not ("Cancelled" or "Stopped" or "Unavailable" or "UnsupportedShape" or "NotFound") ||
+            (parts[22] == "Cancelled"
+                ? parts[29] is not ("CallerAndLinked" or "LinkedOnly" or "CallerOnly" or "Unknown")
+                : parts[29] != "None")) return false;
+        if (parts.Length == 33 && (parts[21] != "Deployment" || parts[30] != "Frontier" || !IsDeploymentFrontier(parts[31], parts[32]))) return false;
         Span<int> totals = stackalloc int[6];
         for (var index = 0; index < totals.Length; index++)
         {
-            var field = parts[24 + index];
-            var maximum = index < 2 ? 511 : index < 4 ? 127 : 360000;
+            var field = parts[23 + index];
+            var maximum = index < 2 ? 511 : index < 4 ? 63 : 360000;
             if (field.Length is 0 or > 6 ||
                 !int.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out totals[index]) ||
                 totals[index] > maximum) return false;
         }
-        if (parts.Length == 39 && (parts[36] != "Capture" ||
-            !IsCaptureMilliseconds(parts[37], 360000) || !IsCaptureMilliseconds(parts[38], totals[4]))) return false;
         return (totals[1] & ~totals[0]) == 0 && (totals[3] & ~totals[2]) == 0 && totals[5] <= totals[4];
     }
 
-    private static bool IsCaptureMilliseconds(string value, int maximum) =>
-        value.Length is > 0 and <= 6 &&
-        int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var milliseconds) && milliseconds <= maximum;
-
-    private static bool IsDeploymentBoundary(string value) =>
-        value is "None" or "RequireSelect" or "Accept" or "PendingProbe" or "ActionRead" or "LockedMarker" or "Handler" or "Confirmation";
-
-    private static bool IsConfirmationFrontier(string last, string active) => (last, active) switch
+    private static bool IsDeploymentFrontier(string last, string active) => (last, active) switch
     {
-        ("None", "Setup") or ("Setup", "Lock") or ("Lock", "Load") or ("Load", "Write") or
-        ("Write", "Capture") or ("Capture", "Commit") => true,
-        ("Setup" or "Lock" or "Load" or "Write" or "Capture" or "Commit", "None") => true,
+        ("None", "RequireSelect") or ("RequireSelect", "Accept") or ("Accept", "Handler") or ("Handler", "Confirmation") => true,
+        ("RequireSelect" or "Accept" or "Handler" or "Confirmation", "None") => true,
         _ => false
     };
 
