@@ -2,21 +2,23 @@ using Haby.Domain;
 
 namespace Haby.Application;
 
-public enum AdoptionConfigurationSource { PreviousSource = 1, HabyDelivery = 2 }
-public enum AdoptionObjectAction { Adopt = 1, Create = 2 }
+public enum WorkloadAcquisitionMode { Create = 1, AdoptOrCreate = 2 }
+public enum AdoptionObjectAction { Adopt = 1, Create = 2, Update = 3 }
 public sealed record AdoptionObjectIntent(string Role, AdoptionObjectAction Action);
 public sealed record WorkloadAdoptionMember(string Component, string Workload, Guid Provider, long Configuration,
     string Scope, AdoptionObjectIntent[] Objects);
 
 public sealed class WorkloadAdoptionIntent : IEquatable<WorkloadAdoptionIntent>
 {
-    public AdoptionConfigurationSource Source { get; }
     private readonly WorkloadAdoptionMember[] members;
+    internal bool RequiresDependencies => members.Any(member => member.Objects.Any(item =>
+        item.Action != AdoptionObjectAction.Create || item.Role is not ("deployment" or "service-account")));
+
     public WorkloadAdoptionMember[] Members => members.Select(x => x with { Objects = x.Objects.ToArray() }).ToArray();
 
-    public WorkloadAdoptionIntent(AdoptionConfigurationSource source, WorkloadAdoptionMember[] members)
+    public WorkloadAdoptionIntent(WorkloadAdoptionMember[] members)
     {
-        if (!Enum.IsDefined(source) || members is not { Length: > 0 and <= 32 })
+        if (members is not { Length: > 0 and <= 32 })
             throw new ArgumentException("Invalid Workload adoption selection.");
         foreach (var member in members)
         {
@@ -32,7 +34,6 @@ public sealed class WorkloadAdoptionIntent : IEquatable<WorkloadAdoptionIntent>
         }
         if (members.Select(x => (x.Component, x.Workload)).Distinct().Count() != members.Length)
             throw new ArgumentException("Duplicate Workload adoption member.");
-        Source = source;
         this.members = members.OrderBy(x => x.Component, StringComparer.Ordinal).ThenBy(x => x.Workload, StringComparer.Ordinal)
             .Select(x => x with { Objects = x.Objects.OrderBy(o => o.Role, StringComparer.Ordinal).ToArray() }).ToArray();
     }
@@ -46,34 +47,30 @@ public sealed class WorkloadAdoptionIntent : IEquatable<WorkloadAdoptionIntent>
         throw new InvalidDataException("Missing exact Workload adoption member.");
     }
 
-    public bool Equals(WorkloadAdoptionIntent? other) => other is not null && Source == other.Source &&
+    public bool Equals(WorkloadAdoptionIntent? other) => other is not null &&
         members.Length == other.members.Length && members.Zip(other.members).All(x =>
             x.First.Component == x.Second.Component && x.First.Workload == x.Second.Workload && x.First.Provider == x.Second.Provider &&
             x.First.Configuration == x.Second.Configuration && x.First.Scope == x.Second.Scope &&
             x.First.Objects.SequenceEqual(x.Second.Objects));
     public override bool Equals(object? obj) => obj is WorkloadAdoptionIntent intent && Equals(intent);
-    public override int GetHashCode() => HashCode.Combine(Source, members.Length);
+    public override int GetHashCode() => members.Length;
 }
 
 internal static class WorkloadAdoptionAction
 {
-    internal static IInternalActionHandler Require(IEnumerable<IInternalActionHandler> registrations,
-        AdoptionConfigurationSource source, string role)
+    internal static bool IsDependency(string role) => role != "deployment";
+
+    internal static IInternalActionHandler Require(IEnumerable<IInternalActionHandler> registrations, string role)
     {
-        var exact = registrations.ToArray();
-        if (source == AdoptionConfigurationSource.HabyDelivery)
-        {
-            var runtime = exact.Where(x => x.EstablishesIdentity && x.AdoptionIdentityRole == role).ToArray();
-            if (runtime is [var identity]) return identity;
-            if (runtime.Length > 1) throw new InvalidDataException("Ambiguous adoption identity action.");
-        }
-        var actions = exact.Where(x => x.AdoptionEffectRole == role && (x.AdoptionEffectSource is null || x.AdoptionEffectSource == source)).ToArray();
+        var actions = registrations.Where(x => x.AdoptionEffectRole == role ||
+            x.EstablishesIdentity && x.AdoptionIdentityRole == role).ToArray();
         return actions is [var action] ? action : throw new InvalidDataException("Exact adoption action unavailable.");
     }
 }
 
+internal sealed record ObservedWorkloadAcquisition(WorkloadAdoptionMember Member, DurableActionPayload Proof);
+
 internal interface IInternalWorkloadAdoptionPlanner
 {
-    ValueTask<DurableActionPayload> ObserveAdoptionAsync(InternalActionContext context, AdoptionConfigurationSource source,
-        WorkloadAdoptionMember request, CancellationToken token);
+    ValueTask<ObservedWorkloadAcquisition> ObserveAcquisitionAsync(InternalActionContext context, WorkloadAcquisitionMode mode, CancellationToken token);
 }

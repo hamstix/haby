@@ -40,10 +40,8 @@ public sealed partial class PostgreSqlPairImportTests
         string DeliveryCa, string DeliveryHost, string Namespace, string Image, Func<CancellationToken, Task> RequireNoWorkloads,
         Func<GrpcChannel, GenerationRequest, string, CancellationToken, Task> VerifyDelivery, CancellationToken Token)
     {
-        internal AdoptionSource? Adoption { get; init; }
-        internal string? PreviousImage { get; init; }
-        internal Func<CancellationToken, Task>? VerifyPrevious { get; init; }
-        internal Action<bool>? PendingMigrationReadiness { get; init; }
+        internal bool Adoption { get; init; }
+        internal Action? PendingMigrationReadiness { get; init; }
         internal Func<Uri, string, string[], bool, CancellationToken, Task<JsonDocument>>? OperatorCli { get; init; }
         internal string? OrdinaryUpdateImage { get; init; }
         internal Action<StagedOperatorPhase>? StagedPhase { get; init; }
@@ -99,7 +97,6 @@ public sealed partial class PostgreSqlPairImportTests
                 await issue.RequireExitAsync(0);
             credential = (await File.ReadAllTextAsync(Path.Combine(root, "operator.token"))).TrimEnd();
             DurableCommitSummary? committed = null;
-            JsonNode? successorEnvelope = null;
             JsonNode? ordinaryEnvelope = null;
             ConfigurationAccessReply? grant = null;
             Guid[] completedReceipts = [];
@@ -113,8 +110,8 @@ public sealed partial class PostgreSqlPairImportTests
                     ["--contentRoot=" + root, "--Haby:Port=" + port, "--Haby:Tls:Enabled=false"] :
                     ["--contentRoot=" + root, "--Haby:Port=" + port, "--Haby:Tls:Enabled=true",
                         "--Haby:Tls:CertificatePath=" + cluster.DeliveryCertificate, "--Haby:ListenAddress=0.0.0.0"];
-                if (cluster?.Adoption is { } migrationMode)
-                    hostArguments = [.. hostArguments, .. MigrationHostOptions(migrationMode)];
+                if (cluster?.Adoption == true)
+                    hostArguments = [.. hostArguments, StagedSubmitHostOption()];
                 else if (startup == 1 && cluster?.OrdinaryUpdateImage is not null)
                     hostArguments = [.. hostArguments, StagedSubmitHostOption(), StagedObservationHostOption()];
                 var interruptImport = stagedWorkload && startup == 0 && cluster is null;
@@ -195,16 +192,7 @@ public sealed partial class PostgreSqlPairImportTests
                         }
                         await ConfigureDeferredWorkloadAsync(client, envelope, catalog, environment.Environment.RecordId, deliveryPort, cluster);
                     }
-                    ConfigurePreviousSourceStartupProfile(envelope, cluster?.Adoption);
                     var authored = new EnvelopeRequest { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) };
-                    if (cluster?.Adoption == AdoptionSource.PreviousSource)
-                    {
-                        successorEnvelope = envelope.DeepClone();
-                        successorEnvelope["applicationVersion"] = "migration-successor";
-                        var workload = successorEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!;
-                        workload["image"]!["reference"] = cluster.Image;
-                        workload["configuration"] = JsonNode.Parse("""{"documents":["settings"]}"""u8);
-                    }
                     if (cluster?.OrdinaryUpdateImage is { } ordinaryImage)
                     {
                         ordinaryEnvelope = envelope.DeepClone();
@@ -227,22 +215,8 @@ public sealed partial class PostgreSqlPairImportTests
                         Resource = "service",
                         Input = new() { Format = "sample.reference-input/v1", Json = "{\"Identity\":\"sample-service\"}" }
                     });
-                    if (cluster?.Adoption is { } source)
-                    {
-                        var clusterProvider = await client.GetProviderAsync(new() { Environment = "pilot", Name = "cluster", Revision = 1 }, cancellationToken: cluster.Token);
-                        Assert.Equal(ProviderStatus.Found, clusterProvider.Status);
-                        planRequest.Acquisitions.WorkloadAdoption = new() { Source = source };
-                        var member = new AdoptionWorkloadRequest { Component = "worker", Workload = "main", Scope = cluster.Namespace,
-                            ProviderInstanceId = clusterProvider.Provider.InstanceId, ProviderConfigurationRevision = 1 };
-                        member.Objects.AddRange([
-                            new() { Role = "deployment", Action = AdoptionAction.Adopt },
-                            new() { Role = "service", Action = AdoptionAction.Adopt },
-                            new() { Role = "ingress", Action = AdoptionAction.Adopt },
-                            new() { Role = "service-account", Action = AdoptionAction.Create },
-                            new() { Role = "headless", Action = AdoptionAction.Create }
-                        ]);
-                        planRequest.Acquisitions.WorkloadAdoption.Members.Add(member);
-                    }
+                    if (cluster?.Adoption == true)
+                        planRequest.Acquisitions.Workloads = new() { Mode = Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate };
                     await OperatorHostIntegrationTests.AuthDenied(async () => await new ManifestOperator.ManifestOperatorClient(channel).CreatePlanAsync(planRequest));
                     if (scenario is "incomplete-pair" or "missing-capability")
                     {
@@ -626,7 +600,7 @@ public sealed partial class PostgreSqlPairImportTests
                     else
                     {
                         await cluster.RequireNoWorkloads(cluster.Token);
-                        if (cluster.Adoption is not null)
+                        if (cluster.Adoption)
                         {
                             Assert.Equal("adoption-manager-handoff-required", (await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token)).Reason);
                             await cluster.RequireNoWorkloads(cluster.Token);
@@ -635,7 +609,7 @@ public sealed partial class PostgreSqlPairImportTests
                         var generationArgument = generation.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
                         WorkloadSubmissionReply submitted;
                         if (cli is null)
-                            submitted = cluster.Adoption is null
+                            submitted = !cluster.Adoption
                                 ? await client.SubmitGenerationAsync(generation, cancellationToken: cluster.Token)
                                 : await SubmitMigrationAsync(client, generation, "initial", cluster.Token);
                         else
@@ -658,7 +632,7 @@ public sealed partial class PostgreSqlPairImportTests
                             };
                         }
                         string? observedSubmittedId = null;
-                        if (cluster.Adoption == AdoptionSource.HabyDelivery)
+                        if (cluster.Adoption)
                         {
                             if (DirectMigrationObservation.HasSubmittedHint(submitted))
                             {
@@ -681,12 +655,11 @@ public sealed partial class PostgreSqlPairImportTests
                         var initialWait = new GenerationWaitRequest
                         {
                             DeploymentId = generation.DeploymentId, Generation = generation.Generation,
-                            RequestId = Guid.NewGuid().ToString("N"),
-                            Settings = MigrationWaitSettings(cluster.Adoption, successor: false)
+                            RequestId = Guid.NewGuid().ToString("N")
                         };
                         GenerationReadinessReply ready;
                         if (cli is null)
-                            ready = cluster.Adoption is null
+                            ready = !cluster.Adoption
                                 ? await client.WaitGenerationAsync(initialWait, cancellationToken: cluster.Token)
                                 : await WaitMigrationAsync(client, initialWait, "initial", observedSubmittedId ?? submitted.Progress.SubmittedId, cluster.Token);
                         else
@@ -706,99 +679,17 @@ public sealed partial class PostgreSqlPairImportTests
                                 AppliedGeneration = proof.GetProperty("appliedGeneration"u8).GetInt64()
                             };
                         }
-                        NotePendingMigration(cluster, ready, observedSubmittedId ?? submitted.Progress.SubmittedId, successor: false);
-                        if (cluster.Adoption is not null)
+                        NotePendingMigration(cluster, ready, observedSubmittedId ?? submitted.Progress.SubmittedId);
+                        if (cluster.Adoption)
                             Assert.True(HasExactMigrationCompletion(ready, observedSubmittedId ?? submitted.Progress.SubmittedId, generation.Generation));
                         Assert.True(ready.CurrentReady);
                         Assert.True(ready.RetirementCompleted);
                         Assert.True(ready.CurrentApplied);
                         Assert.Equal(generation.Generation, ready.AppliedGeneration);
-                        if (successorEnvelope is not null)
-                        {
-                            await cluster.VerifyPrevious!(cluster.Token);
-                            await using (var baseline = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
-                            {
-                                Assert.Empty(await baseline.RuntimeIdentityBindings.AsNoTracking().ToArrayAsync(cluster.Token));
-                                Assert.Empty(await baseline.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync(cluster.Token));
-                                Assert.Empty(await baseline.WorkloadConfigurationRecipients.AsNoTracking().ToArrayAsync(cluster.Token));
-                            }
-                            Console.WriteLine("Q331 migration boundary previous-proven");
-                            var receipt = new MigrationSuccessorEvidence();
-                            WorkloadSubmissionReply successorSubmit;
-                            try
-                            {
-                                receipt.Begin(MigrationSuccessorStage.Import);
-                                var next = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(successorEnvelope.ToJsonString()) }, cancellationToken: cluster.Token);
-                                receipt.Reply(next.OutcomeCase);
-                                Assert.Equal(ImportReply.OutcomeOneofCase.Created, next.OutcomeCase);
-                                receipt.Begin(MigrationSuccessorStage.Plan);
-                                var plan = await client.CreatePlanAsync(new()
-                                {
-                                    EnvironmentId = "pilot",
-                                    Reference = next.Created.Revision.Reference,
-                                    Precondition = PlanningPrecondition.ExpectedGeneration,
-                                    ExpectedGeneration = generation.Generation
-                                }, cancellationToken: cluster.Token);
-                                receipt.Reply(plan.Status);
-                                Assert.Equal(PlanningStatus.Planned, plan.Status);
-                                receipt.Begin(MigrationSuccessorStage.Check);
-                                var checkedPlan = await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId }, cancellationToken: cluster.Token);
-                                receipt.Reply(checkedPlan.Status);
-                                Assert.Equal(PlanningStatus.Current, checkedPlan.Status);
-                                receipt.Begin(MigrationSuccessorStage.Commit);
-                                var committedSuccessor = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId }, cancellationToken: cluster.Token);
-                                receipt.Reply(committedSuccessor.Status);
-                                Assert.Equal(CommitStatus.Committed, committedSuccessor.Status);
-                                receipt.Begin(MigrationSuccessorStage.CommitDeployment);
-                                receipt.Compare(committedSuccessor.Commit is not null,
-                                    committedSuccessor.Commit?.DeploymentId == generation.DeploymentId);
-                                Assert.Equal(generation.DeploymentId, committedSuccessor.Commit!.DeploymentId);
-                                receipt.Begin(MigrationSuccessorStage.CommitGeneration);
-                                receipt.Compare(committedSuccessor.Commit is not null,
-                                    committedSuccessor.Commit?.Generation == generation.Generation + 1);
-                                Assert.Equal(generation.Generation + 1, committedSuccessor.Commit!.Generation);
-                                generation = new() { DeploymentId = generation.DeploymentId, Generation = committedSuccessor.Commit.Generation };
-                                receipt.Begin(MigrationSuccessorStage.ExecuteResources);
-                                var executedSuccessor = await client.ExecuteGenerationAsync(generation, cancellationToken: cluster.Token);
-                                var admitted = executedSuccessor.Status == GenerationExecutionStatus.ResourcesReady &&
-                                    Guid.TryParse(executedSuccessor.ExecutionId, out var successorExecutionId) && successorExecutionId != Guid.Empty &&
-                                    executedSuccessor.Progress is { RequiresSeparateWorkloadAdvance: true, ResourcesReady: not null } progress &&
-                                    progress.DeploymentId == generation.DeploymentId && progress.Generation == generation.Generation &&
-                                    progress.DesiredGeneration == generation.Generation && progress.Completed == progress.Total &&
-                                    progress.HasAppliedGeneration && progress.AppliedGeneration == generation.Generation - 1;
-                                receipt.Compare(executedSuccessor.Progress is not null, admitted);
-                                Assert.True(admitted);
-                                receipt.Begin(MigrationSuccessorStage.Submit);
-                                successorSubmit = await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.PreviousSourceSuccessorSubmit,
-                                    () => SubmitSuccessorAsync(client, generation, cluster));
-                                receipt.Reply(successorSubmit);
-                                Assert.Equal("submitted", successorSubmit.Outcome);
-                                if (MigrationSuccessorWaitAdmissionFailure(cluster.SuccessorTiming?.Remaining, cluster.Token) is { } refusal)
-                                {
-                                    receipt.RefuseWaitAdmission(refusal);
-                                    cluster.Token.ThrowIfCancellationRequested();
-                                    throw new InvalidOperationException("Successor Wait admission refused.");
-                                }
-                            }
-                            catch (Exception error)
-                            {
-                                Console.WriteLine("Q331 migration successor-failure " + receipt.Failure(error));
-                                if (child.ReadPublicationTiming() is { } timing)
-                                    Console.WriteLine("Q331 migration publication-timing " + timing);
-                                throw;
-                            }
-                            var migrated = await WaitPreviousSourceSuccessorAsync(client, generation, successorSubmit.Progress,
-                                cluster.SuccessorTiming!.Value, call => child.AtDiagnosticStageAsync(
-                                    CompositionDiagnosticStage.PreviousSourceSuccessorWait, call), child.ReadWaitTiming,
-                                call => child.AtDiagnosticStageAsync(CompositionDiagnosticStage.PreviousSourceRepeatWait, call),
-                                child.ReadPreviousRepeatWaitTiming, cluster.Token);
-                            NotePendingMigration(cluster, migrated, successorSubmit.Progress?.SubmittedId ?? "", successor: true);
-                            Assert.True(HasExactMigrationCompletion(migrated, successorSubmit.Progress?.SubmittedId, generation.Generation));
-                        }
-                        if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-start");
+                        if (cluster.Adoption) Console.WriteLine("Q331 migration boundary delivery-start");
                         cluster.StagedPhase?.Invoke(StagedOperatorPhase.InitialDelivery);
                         await cluster.VerifyDelivery(channel, generation, pair.Password, cluster.Token);
-                        if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary delivery-complete");
+                        if (cluster.Adoption) Console.WriteLine("Q331 migration boundary delivery-complete");
                         await using var applied = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
                         if (ordinaryEnvelope is not null)
                         {
@@ -820,27 +711,15 @@ public sealed partial class PostgreSqlPairImportTests
                         {
                             Assert.Equal(2, await applied.ResourceObservationReceipts.CountAsync(cluster.Token));
                             Assert.Empty(await applied.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync(cluster.Token));
-                            if (successorEnvelope is not null)
-                            {
-                                var recipient = Assert.Single(await applied.WorkloadConfigurationRecipients.AsNoTracking().ToArrayAsync(cluster.Token));
-                                Assert.Equal((Guid.Parse(generation.DeploymentId), generation.Generation, "worker", "main", "settings"),
-                                    (recipient.DeploymentId, recipient.Generation, recipient.Component, recipient.Workload, recipient.Document));
-                                var permission = Assert.Single(await applied.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync(cluster.Token));
-                                var origin = RuntimePublicationCodec.Origin(permission.OriginPayload);
-                                Assert.Equal(recipient.RevisionId, permission.RevisionId);
-                                Assert.Equal("Published", permission.Status);
-                                Assert.Equal((recipient.DeploymentId, recipient.Generation, recipient.Component, recipient.Workload,
-                                        recipient.Document, recipient.CheckpointId, recipient.InputFingerprint),
-                                    (origin.Deployment, origin.Generation, origin.Component, origin.Workload,
-                                        origin.Document, origin.Checkpoint, origin.Fingerprint));
-                            }
-                            else
-                                Assert.Equal(2, await applied.WorkloadConfigurationRecipients.CountAsync(cluster.Token));
-                            if (cluster.Adoption is not null) Console.WriteLine("Q331 migration boundary terminal-checks-complete");
+                            Assert.Equal(2, await applied.WorkloadConfigurationRecipients.CountAsync(cluster.Token));
+                            var deploymentId = Guid.Parse(generation.DeploymentId);
+                            var persisted = await applied.ApplicationDeployments.AsNoTracking().SingleAsync(row => row.Id == deploymentId, cluster.Token);
+                            Assert.Equal(generation.Generation, persisted.AppliedGeneration);
+                            if (cluster.Adoption) Console.WriteLine("Q331 migration boundary terminal-checks-complete");
                         }
                     }
                     await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
-                    if (cluster?.Adoption is not null) Console.WriteLine("Q331 migration boundary composition-stopped");
+                    if (cluster?.Adoption == true) Console.WriteLine("Q331 migration boundary composition-stopped");
                     continue;
                 }
                 if (scenario is "import-failure" or "reference-failure")
@@ -938,7 +817,7 @@ public sealed partial class PostgreSqlPairImportTests
             var bareDeadline = waited.RootElement.GetProperty("outcome"u8).ValueEquals("deadline"u8);
             if (waitCalls == 1) firstBareDeadline = bareDeadline;
             return ReadStagedWait(StagedCliData(waited, "deployment generation wait", bareDeadline ? "deadline" : "observed"), bareDeadline);
-        }, ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token, stagedOrdinary: true,
+        }, ct => client.GetGenerationAsync(generation, cancellationToken: ct).ResponseAsync, token,
             noteDecision: value => decision = value);
         var complete = HasExactMigrationCompletion(applied, submittedProof.SubmittedId, generation.Generation);
         if (!complete)
@@ -951,13 +830,6 @@ public sealed partial class PostgreSqlPairImportTests
         }
         Assert.True(complete);
         return generation;
-    }
-
-    internal static void ConfigurePreviousSourceStartupProfile(JsonNode envelope, AdoptionSource? adoption)
-    {
-        if (adoption == AdoptionSource.PreviousSource)
-            envelope["manifest"]!["spec"]!["components"]!["worker"]!["documents"]!["settings"]!["template"]!
-                ["HabyExampleStartupProfile"] = "previous-source-settings";
     }
 
     private static JsonElement StagedCliData(JsonDocument response, string command, string outcome)
@@ -973,21 +845,6 @@ public sealed partial class PostgreSqlPairImportTests
         !string.IsNullOrEmpty(submittedId) && reply.SubmittedId == submittedId && reply.CurrentReady &&
         reply.RetirementCompleted && reply.CurrentApplied && reply.HasAppliedGeneration && reply.AppliedGeneration == generation;
 
-    private const int PreviousSourceSuccessorWaitMilliseconds = 55000;
-    private const int PreviousSourceMinimumFirstWaitMilliseconds = 42000;
-    // Leave the existing 35s delivery allowance plus 5s for terminal verification and shutdown.
-    private const int AfterSuccessorWaitReserveMilliseconds = 40000;
-
-    internal static MigrationWaitAdmissionFailure? MigrationSuccessorWaitAdmissionFailure(Func<TimeSpan>? remaining, CancellationToken token)
-    {
-        if (token.IsCancellationRequested) return MigrationWaitAdmissionFailure.CallerCancelled;
-        if (remaining is null) return MigrationWaitAdmissionFailure.MissingClock;
-        var available = remaining();
-        if (token.IsCancellationRequested) return MigrationWaitAdmissionFailure.CallerCancelled;
-        return available < TimeSpan.FromMilliseconds(PreviousSourceMinimumFirstWaitMilliseconds + AfterSuccessorWaitReserveMilliseconds + SuccessorWaitTransportMilliseconds)
-            ? MigrationWaitAdmissionFailure.InsufficientTime : null;
-    }
-
     internal const int StagedSubmitMilliseconds = 75000;
     internal static string StagedSubmitHostOption() =>
         FormattableString.Invariant($"--Haby:WorkloadSubmission:RequestMilliseconds={StagedSubmitMilliseconds}");
@@ -995,24 +852,11 @@ public sealed partial class PostgreSqlPairImportTests
     internal static string StagedObservationHostOption() =>
         FormattableString.Invariant($"--Haby:WorkloadObservation:RequestMilliseconds={StagedSuccessorWaitMilliseconds}");
 
-    internal static string[] MigrationHostOptions(AdoptionSource source) => source switch
+    private static void NotePendingMigration(StagedWorkloadCluster cluster, GenerationReadinessReply reply, string submittedId)
     {
-        AdoptionSource.HabyDelivery => ["--Haby:WorkloadSubmission:RequestMilliseconds=75000"],
-        AdoptionSource.PreviousSource => ["--Haby:WorkloadSubmission:RequestMilliseconds=180000",
-            $"--Haby:WorkloadObservation:RequestMilliseconds={PreviousSourceSuccessorWaitMilliseconds}"],
-        _ => throw new ArgumentOutOfRangeException(nameof(source))
-    };
-
-    internal static Haby.Operator.Contracts.GenerationObservationSettings? MigrationWaitSettings(AdoptionSource? source, bool successor) =>
-        source == AdoptionSource.PreviousSource
-            ? new() { RequestMilliseconds = successor ? PreviousSourceSuccessorWaitMilliseconds : 30000 }
-            : null;
-
-    private static void NotePendingMigration(StagedWorkloadCluster cluster, GenerationReadinessReply reply, string submittedId, bool successor)
-    {
-        if (cluster.Adoption is not null && submittedId.Length > 0 && reply.SubmittedId == submittedId && !reply.CurrentReady &&
+        if (cluster.Adoption && submittedId.Length > 0 && reply.SubmittedId == submittedId && !reply.CurrentReady &&
             reply.Members is [{ Outcome: "Pending", Code: "rollout-pending" }])
-            cluster.PendingMigrationReadiness?.Invoke(successor);
+            cluster.PendingMigrationReadiness?.Invoke();
     }
 
     private static async Task<GenerationReadinessReply> WaitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
@@ -1076,26 +920,6 @@ public sealed partial class PostgreSqlPairImportTests
                 "observation-unavailable" ? member.Code : "other";
         }
         return $"return {outcome} {stop} {(reply.CurrentReady ? 1 : 0)} {(reply.RetirementCompleted ? 1 : 0)} {(reply.CurrentApplied ? 1 : 0)} {checkpoint} {memberStatus} {memberCode}";
-    }
-
-    private static async Task<WorkloadSubmissionReply> SubmitSuccessorAsync(ManifestOperator.ManifestOperatorClient client,
-        GenerationRequest generation, StagedWorkloadCluster cluster)
-    {
-        if (cluster.SuccessorTiming is not { } timing)
-            return await SubmitMigrationAsync(client, generation, "successor", cluster.Token);
-
-        var sample = new MigrationSuccessorSubmissionSample(timing.Clock, timing.Remaining);
-        WorkloadSubmissionReply? reply = null;
-        try
-        {
-            reply = await SubmitMigrationAsync(client, generation, "successor", cluster.Token);
-            return reply;
-        }
-        finally
-        {
-            if (sample.Finish(generation, reply) is { } evidence)
-                Console.WriteLine("Q331 migration successor-sample " + evidence);
-        }
     }
 
     private static async Task<WorkloadSubmissionReply> SubmitMigrationAsync(ManifestOperator.ManifestOperatorClient client,
@@ -1190,7 +1014,7 @@ public sealed partial class PostgreSqlPairImportTests
                 ["client"] = new JsonObject { ["totalTimeoutSeconds"] = 30 }
             };
             DurableDeploymentPlanningTests.ApplyPortsAndProbes(placement["spec"]!);
-            if (cluster.Adoption is not null)
+            if (cluster.Adoption)
             {
                 placement["spec"]!["service"] = JsonNode.Parse("""{"enabled":true}"""u8);
                 placement["spec"]!["headlessService"] = JsonNode.Parse("""{"enabled":true}"""u8);
@@ -1214,15 +1038,14 @@ public sealed partial class PostgreSqlPairImportTests
             var worker = envelope["manifest"]!["spec"]!["components"]!["worker"]!;
             worker["documents"]!["other"] = JsonNode.Parse("""{"fileName":"other.json","format":"json","template":{}}"""u8);
             var properties = worker["workloads"]!["main"]!["properties"]!;
-            properties["image"]!["reference"] = cluster.PreviousImage ?? cluster.Image;
-            if (cluster.Adoption is not null)
+            properties["image"]!["reference"] = cluster.Image;
+            if (cluster.Adoption)
             {
                 properties["nameOverride"] = "migration-consumer";
                 properties["routes"] = JsonNode.Parse("""[{"hostLabel":"migration","path":"/","pathType":"Prefix","port":"web"}]"""u8);
             }
             properties["containerName"] = "configured-consumer";
-            if (cluster.Adoption != AdoptionSource.PreviousSource)
-                properties["configuration"] = JsonNode.Parse("""{"documents":["settings","other"]}"""u8);
+            properties["configuration"] = JsonNode.Parse("""{"documents":["settings","other"]}"""u8);
             properties["overrides"] = JsonNode.Parse("""{"minReadySeconds":1,"resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1","memory":"512Mi"}}}"""u8);
         }
     }
@@ -1234,104 +1057,4 @@ internal enum StagedOperatorPhase
 {
     Setup, InitialPlan, InitialResources, InitialSubmit, InitialWait, InitialDelivery, OrdinaryImport,
     OrdinaryChangeSet, OrdinaryPlan, OrdinaryCheck, OrdinaryCommit, OrdinaryExecute, OrdinarySubmit, OrdinaryWait, OrdinaryDelivery, Terminal
-}
-
-internal enum MigrationSuccessorStage { Import, ChangeSet, Plan, Check, Commit, CommitDeployment, CommitGeneration, ExecuteResources, Submit, WaitAdmission }
-internal enum MigrationWaitAdmissionFailure { MissingClock, InsufficientTime, CallerCancelled }
-
-internal sealed class MigrationSuccessorEvidence
-{
-    private MigrationSuccessorStage stage;
-    private string? evidence;
-
-    internal void Begin(MigrationSuccessorStage value)
-    {
-        stage = value;
-        evidence = null;
-    }
-
-    internal void Reply(ImportReply.OutcomeOneofCase status) => Response(status);
-    internal void Reply(PlanningStatus status) => Response(status);
-    internal void Reply(CommitStatus status) => Response(status);
-
-    internal void Reply(WorkloadSubmissionReply reply) => evidence = "response " + (reply.Outcome switch
-    {
-        "submitted" => "Submitted",
-        "stopped" => "Stopped",
-        "cancelled" => "Cancelled",
-        "unavailable" => "Unavailable",
-        "unsupportedShape" => "UnsupportedShape",
-        "notFound" => "NotFound",
-        _ => "Other"
-    });
-
-    internal void Compare(bool present, bool equal) => evidence = "boundary " + (present ? equal ? "Match" : "Different" : "Missing");
-
-    internal void RefuseWaitAdmission(MigrationWaitAdmissionFailure refusal)
-    {
-        stage = MigrationSuccessorStage.WaitAdmission;
-        evidence = refusal switch
-        {
-            MigrationWaitAdmissionFailure.MissingClock => "boundary MissingClock",
-            MigrationWaitAdmissionFailure.CallerCancelled => "boundary CallerCancelled",
-            _ => "boundary InsufficientTime"
-        };
-    }
-
-    private void Response<T>(T status) where T : struct, Enum =>
-        evidence = "response " + (Enum.IsDefined(status) ? status.ToString() : "Other");
-
-    internal string Failure(Exception error) => stage + " " + (evidence ?? (error switch
-    {
-        RpcException { StatusCode: StatusCode.Cancelled } => "no-reply rpc-cancelled",
-        RpcException { StatusCode: StatusCode.DeadlineExceeded } => "no-reply rpc-deadline",
-        RpcException => "no-reply rpc-failed",
-        OperationCanceledException => "no-reply caller-cancelled",
-        _ => "exception Unexpected"
-    }));
-}
-
-internal sealed class MigrationSuccessorSubmissionSample(TimeProvider clock, Func<TimeSpan> remaining)
-{
-    private readonly long started = clock.GetTimestamp();
-    private readonly TimeSpan enteredWith = remaining();
-
-    internal string? Finish(GenerationRequest expected, WorkloadSubmissionReply? reply)
-    {
-        if (reply is not null && reply is not { Outcome: "cancelled", Stage: "Deployment", Reason: "cancelled" })
-            return null;
-
-        var elapsed = Milliseconds(clock.GetElapsedTime(started));
-        var entry = Milliseconds(enteredWith);
-        var exit = Milliseconds(remaining());
-        var evidence = reply is null ? "no-reply unknown unknown unknown" : Describe(expected, reply);
-        return FormattableString.Invariant($"{elapsed} {entry} {exit} {evidence}");
-    }
-
-    private static int Milliseconds(TimeSpan elapsed) => (int)Math.Clamp(elapsed.TotalMilliseconds, 0, 450000);
-
-    private static string Describe(GenerationRequest expected, WorkloadSubmissionReply reply)
-    {
-        var inspection = reply.RequiresInspection ? "inspection" : "no-inspection";
-        if (reply.Progress is not { } progress)
-            return $"absent unknown unknown {inspection}";
-        if (expected.DeploymentId.Length == 0 || expected.Generation <= 0 ||
-            progress.DeploymentId != expected.DeploymentId || progress.Generation != expected.Generation ||
-            progress.DesiredGeneration != expected.Generation || progress.Total != 1 ||
-            progress.Members is not [{ Component: "worker", Workload: "main" } member])
-            return $"unbound unknown unknown {inspection}";
-
-        var checkpoint = NonemptyId(progress.SubmittedId) ? "present" : progress.SubmittedId.Length == 0 ? "absent" : "unknown";
-        var state = member.Submission switch
-        {
-            "notAttempted" when member.OperationId.Length == 0 && progress.Completed == 0 && checkpoint == "absent" => "not-attempted",
-            "confirmed" when member.OperationId.Length > 0 && progress.Completed == 1 => "confirmed",
-            "pending" when member.OperationId.Length > 0 && progress.Completed == 0 && checkpoint == "absent" => "pending",
-            "uncertain" when member.OperationId.Length > 0 && progress.Completed == 0 && checkpoint == "absent" => "uncertain",
-            _ => "unknown"
-        };
-        return $"bound {checkpoint} {state} {inspection}";
-    }
-
-    private static bool NonemptyId(string id) => Guid.TryParseExact(id, "D", out var value) && value != Guid.Empty;
 }

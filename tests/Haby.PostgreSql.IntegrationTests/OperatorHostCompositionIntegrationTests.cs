@@ -149,9 +149,7 @@ public sealed partial class OperatorHostIntegrationTests
         internal int? DiagnosticExitCode { get; private set; }
         private readonly string? _stagePath;
         private readonly string? _publicationPath;
-        private readonly string? _waitPath;
         private readonly string? _stagedRepeatWaitPath;
-        private readonly string? _previousRepeatWaitPath;
         internal CompositionProcess(string binary, string connection, string working, string[] args, bool retainDiagnostics = false)
         {
             var start = new ProcessStartInfo("dotnet")
@@ -192,9 +190,7 @@ public sealed partial class OperatorHostIntegrationTests
                 var recordsPath = Path.Combine(output, "composition-" + id + ".exceptions.jsonl");
                 start.Environment["HABY_TEST_COMPOSITION_RECORDS"] = recordsPath;
                 _publicationPath = recordsPath + ".publication";
-                _waitPath = recordsPath + ".wait";
                 _stagedRepeatWaitPath = recordsPath + ".staged-repeat-wait";
-                _previousRepeatWaitPath = recordsPath + ".previous-repeat-wait";
             }
             _process = Process.Start(start)!;
             _error = _process.StandardError.ReadToEndAsync();
@@ -213,15 +209,6 @@ public sealed partial class OperatorHostIntegrationTests
         }
         internal string? ReadPublicationTiming() => ReadDiagnostic(_publicationPath,
             CompositionExceptionDiagnostics.PublicationMaximumBytes, CompositionExceptionDiagnostics.IsPublicationTiming);
-        internal string? ReadWaitTiming() => ReadDiagnostic(_waitPath,
-            CompositionExceptionDiagnostics.WaitMaximumBytes, CompositionExceptionDiagnostics.IsWaitTiming);
-
-        internal string? ReadPreviousRepeatWaitTiming(string requestId)
-        {
-            var record = ReadDiagnostic(_previousRepeatWaitPath, CompositionExceptionDiagnostics.PreviousRepeatMaximumBytes,
-                line => CompositionExceptionDiagnostics.PreviousRepeatTiming(line, requestId) is not null);
-            return record is null ? null : CompositionExceptionDiagnostics.PreviousRepeatTiming(record, requestId);
-        }
 
         internal async Task<(T Reply, string? Timing)> ObserveStagedRepeatWaitAsync<T>(Func<Task<T>> call)
         {

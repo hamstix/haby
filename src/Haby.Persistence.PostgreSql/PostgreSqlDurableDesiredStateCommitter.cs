@@ -292,12 +292,11 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                 }
                 else
                 {
-                    if (adopting)
-                    {
-                        if (graph.AdoptionProof.Count == 0) return new DurableCommitResult.PlanInputUnavailable();
-                        var observed = await planner.CaptureAdoptionAsync(context, inputs, manifestRow.ApplicationVersion, handlers ?? [], cancellationToken);
-                        if (!observed.SequenceEqual(graph.AdoptionProof)) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
-                    }
+                    // Admission validates the sealed proof against the exact catalog inputs.
+                    // Live object identity is checked before any Kubernetes action.
+                    if (inputs.Acquisitions.WorkloadAdoption is { } adoption &&
+                        graph.AdoptionProof.Count != adoption.Members.Length)
+                        return new DurableCommitResult.PlanInputUnavailable();
                     var inventory = await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, replaced is null ? actual : null, selected, cancellationToken);
                     if (graph.Retirement is null || !InitialRetirementAuthority.Same(inventory, graph.Retirement)) return new DurableCommitResult.PlanInputUnavailable();
                 }

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Haby.Operator.Contracts;
 
 namespace Haby.Cli;
@@ -10,9 +11,11 @@ internal sealed record CliPlan(string PlanId, string EnvironmentRecordId, string
     public CliWorkloadReview? WorkloadDescription { get; init; }
     public bool RequiresSeparateWorkloadAdvance { get; init; }
     public CliCorrectivePlan? Correction { get; init; }
+    public CliWorkloadAcquisition[]? WorkloadAcquisitions { get; init; }
     public CliReusedResource[] ReusedResources { get; init; } = [];
     public CliReusedResource[] RetainedResources { get; init; } = [];
 }
+internal sealed record CliWorkloadAcquisition(string Format, JsonElement Preview);
 internal sealed record CliReusedResource(string ResourceId, string ManagementId, long SourceGeneration, bool Reintroduced);
 internal sealed record CliPlannedOperation(string OperationId, string ResourceId, string ActionContract, string[] Dependencies)
 { public string? TargetName { get; init; } }
@@ -85,9 +88,33 @@ internal static partial class PlanningPresentation
             ReusedResources = Reuse(plan.ReusedResources),
             RetainedResources = Reuse(plan.RetainedResources),
             Correction = Correction(plan.Correction),
+            WorkloadAcquisitions = WorkloadAcquisitions(plan.WorkloadAdoption),
             RequiresSeparateWorkloadAdvance = plan.RequiresSeparateWorkloadAdvance
         })
     { ConfigurationErrorCodes = reply.ConfigurationErrorCodes.ToArray() };
+
+    private static CliWorkloadAcquisition[]? WorkloadAcquisitions(IReadOnlyCollection<AcquisitionPayload> payloads)
+    {
+        if (payloads.Count == 0) return null;
+        if (payloads.Count > 32) throw new InvalidDataException("Too many Workload acquisition previews.");
+        return payloads.Select(payload =>
+        {
+            if (payload.Format is not { Length: > 0 and <= 128 } || payload.Format.Any(char.IsControl) ||
+                payload.Json is not { Length: > 0 and <= 32768 })
+                throw new InvalidDataException("Invalid Workload acquisition preview.");
+            try
+            {
+                using var document = JsonDocument.Parse(payload.Json);
+                if (document.RootElement.ValueKind != JsonValueKind.Object)
+                    throw new InvalidDataException("Invalid Workload acquisition preview.");
+                return new CliWorkloadAcquisition(payload.Format, document.RootElement.Clone());
+            }
+            catch (JsonException)
+            {
+                throw new InvalidDataException("Invalid Workload acquisition preview.");
+            }
+        }).ToArray();
+    }
 
     internal static CliReusedResource[] Reuse(IEnumerable<ReusedResourceSummary> reuse) =>
         reuse.Select(r => new CliReusedResource(r.ResourceId, r.ManagementId, r.SourceGeneration, r.Reintroduced)).ToArray();
@@ -157,11 +184,16 @@ internal sealed partial class CliTextPresenter
             foreach (var resource in plan.RetainedResources)
                 _output.WriteLine($"Retain Resource: {resource.ResourceId}; management: {resource.ManagementId}; original generation: {resource.SourceGeneration}; no external deletion or drift check");
             PrintWorkloadReview(plan.WorkloadDescription);
+            if (plan.WorkloadAcquisitions is { } acquisitions)
+                foreach (var acquisition in acquisitions)
+                    _output.WriteLine($"Workload acquisition ({acquisition.Format}): {acquisition.Preview}");
             if (plan.Correction is { } correction) PrintCorrection(correction);
             if (plan.RequiresSeparateWorkloadAdvance)
                 _output.WriteLine("Execute proves ResourcesReady. Workload advance requires a separate authorized Submit for this exact generation.");
             foreach (var provider in plan.ProviderInputs) PrintProviderInput(provider);
-            _output.WriteLine("Intended work only; no Provider preflight, proof of absence or execution guarantee. Commit validation still applies.");
+            _output.WriteLine(plan.WorkloadAcquisitions is null
+                ? "Intended work only; no Provider preflight, proof of absence or execution guarantee. Commit validation still applies."
+                : "Plan-time observations do not guarantee execution. Commit and execution validation still apply.");
             if (plan.IntendedWork.Action is { } action)
                 _output.WriteLine($"Intended action: Create; Resource: {action.ResourceId}; type: {action.ResourceType}; target: {action.Target.Name}");
             else if (plan.IntendedWork.Status == "operationGraph")

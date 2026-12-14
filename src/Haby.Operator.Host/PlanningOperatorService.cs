@@ -7,13 +7,6 @@ namespace Haby.Operator.Host;
 
 public sealed partial class ManifestOperatorService
 {
-    private static WorkloadAdoptionIntent? Adoption(WorkloadAdoptionRequest? request) => request is null ? null :
-        new((AdoptionConfigurationSource)request.Source, request.Members.Select(x =>
-            new WorkloadAdoptionMember(x.Component, x.Workload,
-                Guid.TryParseExact(x.ProviderInstanceId, "D", out var provider) ? provider : throw new ArgumentException("Invalid Provider."),
-                x.ProviderConfigurationRevision, x.Scope, x.Objects.Select(o =>
-                    new AdoptionObjectIntent(o.Role, (AdoptionObjectAction)o.Action)).ToArray())).ToArray());
-
     private static DurableActionPayload? Payload(AcquisitionPayload? value) => value is null ? null : new(value.Format, value.Json);
 
     public override async Task<PlanningReply> CreatePlan(CreatePlanRequest request, ServerCallContext context)
@@ -46,15 +39,23 @@ public sealed partial class ManifestOperatorService
             }
             else return Result(PlanningStatus.InvalidRequest);
             ResourceAcquisitionIntent? acquisitions = null;
+            Haby.Application.WorkloadAcquisitionMode? workloadMode = null;
             if (request.Acquisitions is { } supplied)
             {
                 if (correction is not null ||
                     supplied.Provisions.Count + supplied.References.Count > 256 ||
                     supplied.Imports.Count > 256 || supplied.ProtectedInputs.Count > 256) return Result(PlanningStatus.InvalidRequest);
+                workloadMode = supplied.Workloads?.Mode switch
+                {
+                    null => null,
+                    Haby.Operator.Contracts.WorkloadAcquisitionMode.Create => Haby.Application.WorkloadAcquisitionMode.Create,
+                    Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate => Haby.Application.WorkloadAcquisitionMode.AdoptOrCreate,
+                    _ => throw new ArgumentException("Invalid Workload acquisition mode.")
+                };
                 acquisitions = new(supplied.Provisions.Select(x => new ResourceAcquisitionRequest(ManifestLocalId.Create(x), ResourceAcquisitionMode.Provision))
                     .Concat(supplied.References.Select(x => new ResourceAcquisitionRequest(ManifestLocalId.Create(x.Resource),
                         ResourceAcquisitionMode.Reference, Payload(x.Input))
-                    { SharingRequest = Payload(x.SharingRequest) })), Adoption(supplied.WorkloadAdoption));
+                    { SharingRequest = Payload(x.SharingRequest) })));
                 var members = acquisitions.Resources.Select(x => x.Resource).ToHashSet();
                 var protectedInputs = new Dictionary<ManifestLocalId, Google.Protobuf.ByteString>();
                 foreach (var input in supplied.ProtectedInputs)
@@ -102,8 +103,10 @@ public sealed partial class ManifestOperatorService
                     finally { if (bytes is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
                 }
             }
+            if (workloadMode is not null && acquisitions is { Resources.Count: 0 } && groups.Count == 0)
+                acquisitions = null;
             var result = await deploymentAdmission.CreateDirectPlanAsync(environment, revision, precondition, acquisitions, groups, management,
-                correction, Actor, token);
+                correction, Actor, token, workloadMode);
             return await PlanReplyAsync(result, token);
         }
         catch (Exception error) when (error is ArgumentException or InvalidDataException)

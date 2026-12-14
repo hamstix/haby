@@ -41,10 +41,34 @@ public sealed class PreparationTests
         Assert.Empty(i.Target.NodeSelector); Assert.Empty(i.Target.ImagePullSecrets);
         Assert.Empty(i.Target.Ports); Assert.Equal(new Probes(null, null, null), i.Target.Probes);
     }
+    [Fact]
+    public void Declared_pod_inputs_roundtrip_without_referencing_live_values_or_other_objects()
+    {
+        var workload = Resolve("""
+            {"image":{"reference":"registry.example/app:v1"},
+             "env":{"MODE":{"value":"ordinary"},"PASSWORD":{"secretKey":{"name":"existing-secret","key":"password"}}},
+             "volumes":{"settings":{"configMap":{"name":"existing-settings"}}},
+             "mounts":[{"volume":"settings","mountPath":"/etc/app"}]}
+            """);
+        var intent = DeploymentIntents.Prepare(workload, Guid.NewGuid(), Guid.NewGuid(), 1, Guid.NewGuid());
+        var encoded = DeploymentIntents.Encode(intent);
+        var reloaded = DeploymentIntents.Decode(encoded);
+        Assert.Equal(encoded, DeploymentIntents.Encode(reloaded));
+        var body = DeploymentObjects.Read(DeploymentObjects.Create(reloaded));
+        var pod = body["spec"]!["template"]!["spec"]!;
+        var main = pod["containers"]![0]!;
+        Assert.Contains(main["env"]!.AsArray(), entry => (string?)entry!["value"] == "ordinary");
+        Assert.Contains(main["env"]!.AsArray(), entry => (string?)entry!["valueFrom"]?["secretKeyRef"]?["name"] == "existing-secret");
+        Assert.Equal("existing-settings", (string?)pod["volumes"]![0]!["configMap"]!["name"]);
+        Assert.Equal("/etc/app", (string?)main["volumeMounts"]![0]!["mountPath"]);
+        DeploymentObjects.Matches(body, reloaded.Target);
+        main["env"]!.AsArray().Add(new JsonObject { ["name"] = "FOREIGN", ["value"] = "unchanged" });
+        DeploymentObjects.Matches(body, reloaded.Target);
+        main["volumeMounts"]![0]!["readOnly"] = false;
+        Assert.Throws<WorkloadContractException>(() => DeploymentObjects.Matches(body, reloaded.Target));
+    }
+
     [Theory]
-    [InlineData("\"env\":{\"MODE\":{\"value\":\"requested\"}}")]
-    [InlineData("\"volumes\":{\"data\":{\"secret\":{\"name\":\"settings\"}}}")]
-    [InlineData("\"volumes\":{\"data\":{\"configMap\":{\"name\":\"settings\"}}},\"mounts\":[{\"volume\":\"data\",\"mountPath\":\"/data\"}]")]
     [InlineData("\"ports\":{\"http\":{\"containerPort\":8080}},\"routes\":[{\"hostLabel\":\"orders\",\"path\":\"/\",\"port\":\"http\"}]")]
     [InlineData("\"configuration\":{\"documents\":[\"settings\"]}")]
     public void Unsupported_requested_fields_refuse_before_any_adapter_can_execute(string extra)

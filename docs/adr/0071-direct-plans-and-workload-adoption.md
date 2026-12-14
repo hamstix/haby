@@ -223,6 +223,12 @@ section 13 only before actual or uncertain external mutations.
 
 ## Transition and evidence
 
+After direct Plans (#380), deliver direct target-state adoption (#382) before
+execution simplification (#381), then Provider authoring guidance (#383) and
+block qualification (#384). Preserve the pre-adoption measurements and repeat
+the equivalent paths after #382 and before #381 to distinguish adoption changes
+from execution simplification.
+
 Use one alpha contract. No legacy facades or parallel catalog model. Document
 any fresh catalog requirement before rollout. Never reset data automatically.
 Removing Haby metadata cannot undo external effects.

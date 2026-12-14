@@ -162,7 +162,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var actions = await PrepareRollout(services, scenario, deployment, identity, configured: false); await SubmitRollout(actions, scenario, deployment);
         var receiptIdentity = new CompositionDiagnosticIdentity("unknown", "unknown", "unknown", "unknown", "unknown", "unknown");
         var receipts = new List<string>();
-        var recorder = new CompositionExceptionDiagnostics(receiptIdentity, () => CompositionDiagnosticStage.PreviousSourceSuccessorWait,
+        var recorder = new CompositionExceptionDiagnostics(receiptIdentity, () => CompositionDiagnosticStage.SuccessorWait,
             _ => { }, writeWait: receipts.Add);
         using var loggerFactory = LoggerFactory.Create(logging => logging.SetMinimumLevel(LogLevel.Debug).AddProvider(recorder));
         var facade = new PostgreSqlOperatorRolloutObservation(services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),

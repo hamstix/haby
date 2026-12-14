@@ -1262,25 +1262,27 @@ if($IsLinux){
             'nodes-refused'='node-query'; 'nodes-stalled'='node-query'
             'nodes-malformed'='node-response-decode'; 'node-not-ready'='node-ready-condition'
         }
-        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','staged-missing-operator-update','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-previous','migration-decision-valid','migration-decision-hostile','migration-decision-stale','migration-decision-wrong-phase','migration-decision-cadence-bound','migration-decision-duplicate','migration-decision-unbound','migration-successor-refused','migration-successor-wait-admission','migration-successor-wait-admission-invalid','migration-successor-wait-admission-missing-submit','migration-successor-wait-admission-repeated-submit','migration-successor-wait-admission-wait','migration-successor-wait-admission-delivery','migration-successor-cancelled','migration-successor-no-reply','migration-successor-ambiguous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order'))){
-            $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;HarnessStarted=$false}
+        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','staged-missing-operator-update','migration-old-image-unready','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order'))){
+            $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;HarnessStarted=$false;DirectStarted=$false;UnexpectedImagePreparation=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
                 if($file -ceq 'chmod'){$state.Private=$arguments[1];return $result}
                 if($file -ceq 'dotnet'){
                     $result.Output='synthetic-sdk/harness'
                     if($arguments[0] -cin @('run','publish')){$state.HarnessStarted=$true}
-                    if($arguments[0] -ceq 'run' -and ('--mixed-adoption-direct' -cin $arguments -or '--mixed-adoption-previous' -cin $arguments)){
-                        $expectedSeconds=if('--mixed-adoption-previous' -cin $arguments){500}else{240}
-                        if($seconds -ne $expectedSeconds){throw 'Migration child bound changed'}
-                        $result.Output=if('--mixed-adoption-direct' -cin $arguments){
-                            'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'
-                        }else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
+                    if($arguments[0] -ceq 'run' -and '--mixed-adoption-direct' -cin $arguments){
+                        if($seconds -ne 240){throw 'Migration child bound changed'}
+                        $state.DirectStarted=$true
+                        $result.Output='PASS mixed direct target adoption, old-to-new rollout, same Deployment UID, authorized delivery and persisted Applied'
                         if($operation -cne 'migration-missing-receipt'){$result.Output+="`nPASS staged owned catalog cleanup"}
                         if($operation -ceq 'migration-child-failure'){
                             $result.ExitCode=23
                             $result.Output+="`nQ243 staged budget Functional Failed 31000 119000 209000 None"
                             $result.Output+="`nQ243 staged budget Functional Failed protected-phase-sentinel"
+                        }
+                        if($operation -ceq 'migration-old-image-unready'){
+                            $result.ExitCode=23
+                            $result.Output+="`nQ331 migration pod old ImagePull"
                         }
                         if($operation -ceq 'migration-repeated-cleanup'){$result.Output+="`nPASS staged owned catalog cleanup"}
                         if($operation -ceq 'migration-child-failure'){$result.Output+="`nQ331 migration submit initial cancelled Identity cancelled"}
@@ -1293,7 +1295,6 @@ if($IsLinux){
                         elseif($operation -ceq 'migration-direct'){$result.Output+="`nQ331 migration submit initial cancelled Deployment cancelled`nQ331 migration submit continuation submitted none none"}
                         else{$result.Output+="`nQ331 migration submit initial submitted none none"}
                         if($operation -ceq 'migration-repeated-cleanup'){$result.Output+="`nQ331 migration submit initial stopped Identity protected-duplicate-sentinel"}
-                        if('--mixed-adoption-previous' -cin $arguments -and $operation -cnotin @('migration-successor-cancelled','migration-successor-no-reply','migration-successor-wait-admission-missing-submit','migration-decision-unbound')){$result.Output+="`nQ331 migration submit successor submitted none none"}
                         if($operation -cin @('migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply')){
                             $result.ExitCode=23
                             $result.Output+="`nQ331 migration wait initial entry"
@@ -1305,40 +1306,6 @@ if($IsLinux){
                                 $result.Output+="`nQ331 migration pod initial WaitingCrashLoopExitOne Marker AccessDenied`nQ331 migration pod initial protected-pod-sentinel"
                             }
                         }
-                        if($operation -cin @('migration-successor-refused','migration-successor-wait-admission','migration-successor-wait-admission-invalid','migration-successor-wait-admission-missing-submit','migration-successor-wait-admission-repeated-submit','migration-successor-wait-admission-wait','migration-successor-wait-admission-delivery','migration-successor-cancelled','migration-successor-no-reply','migration-successor-ambiguous')){
-                            $result.ExitCode=23
-                            $result.Output+="`nQ331 migration boundary previous-proven"
-                            if($operation -ceq 'migration-successor-refused'){$result.Output+="`nQ331 migration successor-failure CommitGeneration boundary Different"}
-                            if($operation -ceq 'migration-successor-wait-admission'){$result.Output+="`nQ331 migration successor-failure WaitAdmission boundary InsufficientTime"}
-                            if($operation -ceq 'migration-successor-wait-admission-invalid'){$result.Output+="`nQ331 migration successor-failure WaitAdmission boundary protected-wait-admission-sentinel"}
-                            if($operation -cin @('migration-successor-wait-admission-missing-submit','migration-successor-wait-admission-repeated-submit','migration-successor-wait-admission-wait','migration-successor-wait-admission-delivery')){
-                                if($operation -ceq 'migration-successor-wait-admission-repeated-submit'){$result.Output+="`nQ331 migration submit successor submitted none none"}
-                                $result.Output+="`nQ331 migration successor-failure WaitAdmission boundary InsufficientTime"
-                                if($operation -ceq 'migration-successor-wait-admission-wait'){
-                                    $result.Output+="`nQ331 migration wait successor entry`nQ331 migration wait successor return observed Complete 1 1 1 match Ready ready"
-                                }
-                                if($operation -ceq 'migration-successor-wait-admission-delivery'){$result.Output+="`nQ331 migration boundary delivery-start`nQ331 migration boundary delivery-complete"}
-                            }
-                            if($operation -ceq 'migration-successor-cancelled'){
-                                $result.Output+="`nQ331 migration successor-failure Submit response Cancelled"
-                                $result.Output+="`nQ331 migration submit successor cancelled Publication cancelled"
-                                $result.Output+="`nQ331 migration successor-sample 180000 400000 220000 bound absent pending inspection"
-                                $result.Output+="`nQ331 migration publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly"
-                            }
-                            if($operation -ceq 'migration-successor-no-reply'){
-                                $result.Output+="`nQ331 migration submit successor no-reply none rpc-cancelled"
-                                $result.Output+="`nQ331 migration successor-failure Submit no-reply rpc-cancelled"
-                                $result.Output+="`nQ331 migration successor-sample 70000 70000 0 no-reply unknown unknown unknown"
-                            }
-                            if($operation -ceq 'migration-successor-ambiguous'){
-                                $result.Output+="`nQ331 migration successor-failure Plan response UnsupportedShape"
-                                $result.Output+="`nQ331 migration successor-failure Plan response protected-successor-sentinel"
-                                $result.Output+="`nQ331 migration successor-sample 180000 400000 220000 bound absent pending inspection"
-                                $result.Output+="`nQ331 migration publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly"
-                                $result.Output+="`nQ331 migration successor-sample protected-successor-sentinel"
-                                $result.Output+="`nQ331 migration publication-timing protected-publication-sentinel"
-                            }
-                        }
                         if('--mixed-adoption-direct' -cin $arguments -and $operation -cin @('migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit')){
                             $result.ExitCode=switch -CaseSensitive ($operation){
                                 'migration-direct-peer-stop' {130}
@@ -1346,25 +1313,7 @@ if($IsLinux){
                                 default {1}
                             }
                         }
-                        if($operation -cin @('migration-decision-valid','migration-decision-hostile','migration-decision-stale','migration-decision-wrong-phase','migration-decision-cadence-bound','migration-decision-duplicate','migration-decision-unbound')){
-                            $result.ExitCode=23
-                            $result.Output+="`nQ331 migration boundary previous-proven"
-                            $result.Output+="`nQ331 migration wait successor entry`nQ331 migration wait successor return deadline none 0 0 0 missing none none"
-                            if($operation -ceq 'migration-decision-hostile'){$result.Output+="`nQ331 migration wait-decision CheckpointBudgetInspectReturned 0 Budget Inspect 445001-protected-decision-sentinel"}
-                            elseif($operation -ceq 'migration-decision-stale'){$result.Output+="`nQ331 migration wait-decision ReplyRejected 1 Budget Inspect 25000"}
-                            elseif($operation -ceq 'migration-decision-wrong-phase'){$result.Output+="`nQ331 migration wait-decision CheckpointBudgetInspectInvoked 1 Budget Cadence 1000"}
-                            elseif($operation -ceq 'migration-decision-cadence-bound'){$result.Output+="`nQ331 migration wait-decision CadenceBudget 1 Budget Cadence 1001"}
-                            else{$result.Output+="`nQ331 migration wait-decision CheckpointBudgetInspectInvoked 1 Budget Inspect 25000"}
-                            if($operation -ceq 'migration-decision-duplicate'){$result.Output+="`nQ331 migration wait-decision CheckpointMismatch 0"}
-                        }
-                        if($operation -ceq 'migration-previous'){
-                            $result.Output+="`nQ331 migration wait initial entry`nQ331 migration wait initial return observed Complete 1 1 1 match Ready ready"
-                            $result.Output+="`nQ331 migration boundary previous-proven`nQ331 migration wait successor entry`nQ331 migration wait successor return observed Complete 1 1 1 match Ready ready"
-                        }
                         if($result.ExitCode -eq 0){
-                            if('--mixed-adoption-previous' -cin $arguments -and $operation -cne 'migration-previous'){
-                                $result.Output+="`nQ331 migration boundary previous-proven"
-                            }
                             if('--mixed-adoption-direct' -cin $arguments -and $operation -ceq 'migration-direct-out-of-order'){
                                 $result.Output+="`nQ331 migration boundary delivery-complete`nQ331 migration boundary delivery-start`nQ331 migration boundary terminal-checks-complete`nQ331 migration boundary composition-stopped"
                             }else{
@@ -1396,6 +1345,10 @@ if($IsLinux){
                     '--version' {$result.Output='synthetic-runtime'}
                     'run' {$state.Name=$arguments[[Array]::IndexOf($arguments,'--name')+1]}
                     'exec' {
+                        if('ctr' -cin $arguments){
+                            $state.UnexpectedImagePreparation=$true
+                            throw 'Direct image acquisition belongs to Kubernetes'
+                        }
                         if('nodes' -cin $arguments){
                             switch -CaseSensitive ($operation){
                                 'nodes-refused' {$result.ExitCode=1; $result.Output='protected-node-sentinel'}
@@ -1433,7 +1386,10 @@ if($IsLinux){
                 return $result
             }.GetNewClosure()
             $evidence=Join-Path $fixture ($operation+'.txt');$caught=$false
-            $migration=if($operation -cin @('migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply')){@{AdoptionMigration='direct'}}elseif($operation -cin @('migration-decision-valid','migration-decision-hostile','migration-decision-stale','migration-decision-wrong-phase','migration-decision-cadence-bound','migration-decision-duplicate','migration-decision-unbound','migration-previous','migration-successor-refused','migration-successor-wait-admission','migration-successor-wait-admission-invalid','migration-successor-wait-admission-missing-submit','migration-successor-wait-admission-repeated-submit','migration-successor-wait-admission-wait','migration-successor-wait-admission-delivery','migration-successor-cancelled','migration-successor-no-reply','migration-successor-ambiguous','migration-missing-receipt','migration-repeated-cleanup','migration-oversized')){@{AdoptionMigration='previous'}}else{@{}}
+            $migration=if($operation.StartsWith('migration-', [StringComparison]::Ordinal) -and
+                $operation -cnotin @('migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order')){
+                @{AdoptionMigration='direct'}
+            }else{@{}}
             if($readinessFailures.Contains($operation)){$migration.ReadinessTimeoutSeconds=1}
             try{& (Join-Path $fixture 'scripts/run-kubernetes-qualification.ps1') -Runtime docker -ConfiguredDeployment -CommandRunner $runner -EvidencePath $evidence @migration|Out-Null}catch{$caught=$true}
             $lines=@(Get-Content -LiteralPath $evidence)
@@ -1456,7 +1412,18 @@ if($IsLinux){
                 'Copy failure: operation=copy-server-ca' -cnotin $lines -or 'Copy native exit: 17' -cnotin $lines)){
                 throw 'Standalone migration ran downstream after a failed prerequisite'
             }
-            if($caught -ne ($operation -cnotin @('none','migration-direct','migration-observed','migration-previous')) -or !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private) -or $lines -match 'protected-.*-sentinel'){throw 'Configured bridge or cleanup control failed'}
+            if($state.UnexpectedImagePreparation -or (Test-Path -LiteralPath (Join-Path $state.Private 'migration-old-image'))){
+                throw 'Standalone image preparation escaped the pod'
+            }
+            if($operation.StartsWith('staged-', [StringComparison]::Ordinal) -and $state.DirectStarted){
+                throw 'Failed Staged child launched the unrelated Direct contour'
+            }
+            if($operation -ceq 'migration-old-image-unready' -and (
+                'Migration direct pod old ImagePull' -cnotin $lines -or 'Harness: PASS' -cin $lines -or
+                'PASS migration-direct-owned-catalog-cleanup' -cnotin $lines)){
+                throw 'Old-image readiness failure evidence differed'
+            }
+            if($caught -ne ($operation -cnotin @('none','migration-direct','migration-observed')) -or !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private) -or $lines -match 'protected-.*-sentinel'){throw 'Configured bridge or cleanup control failed'}
             if($operation -cin @('inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address') -and
                 ('Stage: harness-start' -cin $lines -or ('Copy failure: operation='+$operation) -cnotin $lines)){throw 'Configured primary failure lost'}
             if($operation -ceq 'harness-failure' -and ('Diagnostic workload: configured C07 failed' -cnotin $lines -or
@@ -1475,16 +1442,16 @@ if($IsLinux){
                 throw 'Staged failure phase/category was not retained'
             }
             if($operation -ceq 'none' -and ('Q320 staged ordinary CLI image update applied and delivery verified' -cnotin $lines -or 'Stage: staged-acquisition-completed' -cnotin $lines -or 'Harness: PASS' -cnotin $lines -or
-                'Stage: migration-direct-completed' -cnotin $lines -or 'Stage: migration-previous-completed' -cnotin $lines)){throw 'Staged or migration success not verified'}
+                'Stage: migration-direct-completed' -cnotin $lines)){throw 'Staged or migration success not verified'}
             if($operation -cin @('migration-direct-fails-clean','migration-direct-out-of-order') -and (
-                'Stage: migration-direct-failed' -cnotin $lines -or 'Stage: migration-previous-completed' -cnotin $lines -or
-                'Harness: PASS' -cin $lines)){throw 'Independent previous proof was lost or replaced failed direct proof'}
+                'Stage: migration-direct-failed' -cnotin $lines -or
+                'Harness: PASS' -cin $lines)){throw 'Failed direct migration earned gate credit'}
             if($operation -cin @('migration-direct-peer-stop','migration-direct-unknown-exit') -and (
-                'Stage: migration-direct-failed' -cnotin $lines -or 'Stage: migration-previous-start' -cin $lines -or
+                'Stage: migration-direct-failed' -cnotin $lines -or
                 'Harness: PASS' -cin $lines)){throw 'Migration continued after peer stop or unknown exit'}
             if($operation -ceq 'migration-missing-receipt' -and ('Harness: PASS' -cin $lines -or
-                'Migration previous submit initial: invalid' -cnotin $lines)){throw 'Missing migration cleanup or invalid Submit evidence misreported'}
-            if($operation -cin @('migration-direct','migration-previous') -and ('Harness: PASS' -cnotin $lines -or
+                'Migration direct submit initial: invalid' -cnotin $lines)){throw 'Missing migration cleanup or invalid Submit evidence misreported'}
+            if($operation -cin @('migration-direct') -and ('Harness: PASS' -cnotin $lines -or
                 'Stage: staged-acquisition-start' -cin $lines -or ('PASS '+$operation+'-owned-catalog-cleanup') -cnotin $lines)){throw 'Scoped migration mode did not verify its own execution and cleanup'}
             if($operation -ceq 'migration-child-failure' -and (
                 'Migration direct exit: 23' -cnotin $lines -or
@@ -1492,15 +1459,14 @@ if($IsLinux){
                 'Migration direct budget Functional Failed 31000 119000 209000 None' -cnotin $lines -or
                 'PASS migration-direct-owned-catalog-cleanup' -cnotin $lines -or
                 'Failure: stage=harness; reason=migration-direct; category=RuntimeException' -cnotin $lines -or
-                'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied' -cin $lines -or
-                'Stage: migration-previous-start' -cin $lines)){throw 'Nonzero migration lost bounded failure/cleanup receipts or earned gate credit'}
+                'PASS mixed direct target adoption, old-to-new rollout, same Deployment UID, authorized delivery and persisted Applied' -cin $lines)){throw 'Nonzero migration lost bounded failure/cleanup receipts or earned gate credit'}
             if($operation -ceq 'migration-repeated-cleanup' -and (
-                'Migration previous catalog-cleanup: repeated' -cnotin $lines -or
-                'Migration previous submit initial: repeated' -cnotin $lines -or
-                'Migration previous submit initial submitted none none' -cin $lines -or
-                'PASS migration-previous-owned-catalog-cleanup' -cin $lines -or
+                'Migration direct catalog-cleanup: repeated' -cnotin $lines -or
+                'Migration direct submit initial: repeated' -cnotin $lines -or
+                'Migration direct submit initial submitted none none' -cin $lines -or
+                'PASS migration-direct-owned-catalog-cleanup' -cin $lines -or
                 'Harness: PASS' -cin $lines)){throw 'Repeated migration cleanup reported success'}
-            if($operation -ceq 'migration-oversized' -and ('Migration previous evidence: unavailable' -cnotin $lines -or
+            if($operation -ceq 'migration-oversized' -and ('Migration direct evidence: unavailable' -cnotin $lines -or
                 'Harness: PASS' -cin $lines)){throw 'Oversized migration evidence reported success'}
             if($operation -cin @('migration-observed','migration-observation-refused')){
                 $status=if($operation -ceq 'migration-observed'){'confirmed'}else{'refused'}
@@ -1531,68 +1497,6 @@ if($IsLinux){
                     'Migration direct pod initial: invalid' -cnotin $lines -or 'Migration direct pod initial WaitingCrashLoopExitOne Marker AccessDenied' -cin $lines)){
                     throw 'Ambiguous migration Wait or Pod evidence earned a result'
                 }
-            }
-            $decisionLines=@($lines -cmatch '^Migration previous wait-decision')
-            if($operation -cin @('migration-decision-valid','migration-decision-hostile','migration-decision-stale','migration-decision-wrong-phase','migration-decision-cadence-bound','migration-decision-duplicate','migration-decision-unbound')){
-                $expectedDecision=if($operation -ceq 'migration-decision-valid'){'Migration previous wait-decision CheckpointBudgetInspectInvoked 1 Budget Inspect 25000'}
-                    else{'Migration previous wait-decision: invalid'}
-                if($decisionLines.Count -ne 1 -or $decisionLines[0] -cne $expectedDecision){
-                    throw 'Closed PreviousSource Wait continuation receipt differed'
-                }
-            }elseif($decisionLines.Count){throw 'Unrelated migration emitted a Wait continuation decision'}
-            $successorReceipt=switch -CaseSensitive ($operation){
-                'migration-successor-refused' {'Migration previous successor-failure CommitGeneration boundary Different'}
-                'migration-successor-wait-admission' {'Migration previous successor-failure WaitAdmission boundary InsufficientTime'}
-                'migration-successor-wait-admission-invalid' {'Migration previous successor-failure: invalid'}
-                {$_ -cin @('migration-successor-wait-admission-missing-submit','migration-successor-wait-admission-repeated-submit','migration-successor-wait-admission-wait','migration-successor-wait-admission-delivery')} {'Migration previous successor-failure: invalid'}
-                'migration-successor-cancelled' {'Migration previous successor-failure Submit response Cancelled'}
-                'migration-successor-no-reply' {'Migration previous successor-failure Submit no-reply rpc-cancelled'}
-                'migration-successor-ambiguous' {'Migration previous successor-failure: invalid'}
-            }
-            $successorLines=@($lines -cmatch '^Migration previous successor-failure')
-            if($successorReceipt){
-                if($successorLines.Count -ne 1 -or $successorLines[0] -cne $successorReceipt -or 'Harness: PASS' -cin $lines -or
-                    'PASS migration-previous-owned-catalog-cleanup' -cnotin $lines){
-                    throw 'Closed successor failure receipt or cleanup differed'
-                }
-            }elseif($successorLines.Count){throw 'Unrelated migration outcome emitted a successor failure'}
-            if($operation -cin @('migration-successor-wait-admission','migration-successor-wait-admission-invalid','migration-successor-wait-admission-missing-submit','migration-successor-wait-admission-repeated-submit','migration-successor-wait-admission-wait','migration-successor-wait-admission-delivery') -and (
-                $lines -cmatch '^Migration previous wait successor (entry|return|no-reply)' -or
-                $lines -cmatch '^Migration previous boundary (delivery|terminal-checks|composition-stopped)' -or
-                $lines -cmatch 'protected-wait-admission-sentinel')){
-                throw 'Pre-Wait admission must suppress Wait and delivery and redact invalid evidence'
-            }
-            if($operation -ceq 'migration-successor-wait-admission' -and 'Migration previous submit successor submitted none none' -cnotin $lines){
-                throw 'Valid pre-Wait admission must retain the successful successor Submit'
-            }
-            $sampleReceipt=switch -CaseSensitive ($operation){
-                'migration-successor-cancelled' {'Migration previous successor-sample 180000 400000 220000 bound absent pending inspection'}
-                'migration-successor-no-reply' {'Migration previous successor-sample 70000 70000 0 no-reply unknown unknown unknown'}
-                'migration-successor-ambiguous' {'Migration previous successor-sample: invalid'}
-            }
-            $sampleLines=@($lines -cmatch '^Migration previous successor-sample')
-            if($sampleReceipt){
-                if($sampleLines.Count -ne 1 -or $sampleLines[0] -cne $sampleReceipt){
-                    throw 'Closed successor submission sample differs'
-                }
-            }elseif($sampleLines.Count){throw 'Unrelated migration outcome emitted a successor submission sample'}
-            $timingReceipt=switch -CaseSensitive ($operation){
-                'migration-successor-cancelled' {'Migration previous publication-timing OwnerLock 64021 10 5 31 6 400 8 0 0 56 1 3 NoAmbiguousCommit 200 50 219 12000 50000 11111 22222 BindingRead Publication Cancelled 503 503 127 127 66000 5000 LinkedOnly'}
-                'migration-successor-ambiguous' {'Migration previous publication-timing: invalid'}
-            }
-            $timingLines=@($lines -cmatch '^Migration previous publication-timing')
-            if($timingReceipt){
-                if($timingLines.Count -ne 1 -or $timingLines[0] -cne $timingReceipt){throw 'Publication timing receipt differed'}
-            }elseif($timingLines.Count){throw 'Unrelated migration emitted Publication timing'}
-            if($operation -ceq 'migration-previous' -and (
-                'Migration previous wait initial return observed Complete 1 1 1 match Ready ready' -cnotin $lines -or
-                'Migration previous wait successor return observed Complete 1 1 1 match Ready ready' -cnotin $lines -or
-                'Migration previous boundary previous-proven' -cnotin $lines -or 'Migration previous boundary delivery-complete' -cnotin $lines -or
-                'Migration previous boundary terminal-checks-complete' -cnotin $lines -or 'Migration previous boundary composition-stopped' -cnotin $lines)){
-                throw 'Previous-source Wait or terminal evidence missing'
-            }
-            if($operation -ceq 'migration-previous' -and 'Migration previous submit successor submitted none none' -cnotin $lines){
-                throw 'Previous-source successor Submit evidence missing'
             }
             Write-Output ('PASS configured bridge '+$operation+' (synthetic; no registry/image operation)')
         }

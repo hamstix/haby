@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Text.Json.Serialization;
 using Haby.Domain;
 using Haby.Configuration.Contracts;
 
@@ -12,6 +13,10 @@ public abstract record WorkloadImage
 }
 public sealed record ContainerPort(int Number, string Protocol);
 public sealed record ObjectKey(string Name, string Key, bool Optional);
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+[JsonDerivedType(typeof(EnvironmentValue.Literal), "literal")]
+[JsonDerivedType(typeof(EnvironmentValue.ConfigMap), "config-map")]
+[JsonDerivedType(typeof(EnvironmentValue.Secret), "secret")]
 public abstract record EnvironmentValue
 {
     private EnvironmentValue() { }

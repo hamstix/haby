@@ -1,5 +1,5 @@
-using System.Text.Json.Nodes;
 using Grpc.Core;
+using k8s.Models;
 using Haby.Operator.Contracts;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql.IntegrationTests;
@@ -8,7 +8,7 @@ internal static class DirectMigrationObservationControls
 {
     internal static async Task Run()
     {
-        await PreviousSourceSuccessorWaitControls.Run();
+        await StagedSuccessorWaitControls.Run();
         await Check("observed", calls: 1, match: true);
         await Check("missing-first-hint", first: x => x.Progress = null);
         await Check("earlier-stage", first: x => x.Stage = "Identity");
@@ -45,33 +45,12 @@ internal static class DirectMigrationObservationControls
             throw new InvalidOperationException("Migration Wait multiple-member fallback differs.");
         Console.WriteLine("PASS configured migration Wait producer controls: 3 deterministic cases");
         CheckMigrationCompletion();
-        CheckSuccessorFailureEvidence();
-        CheckSuccessorSubmissionSample();
-        CheckPreviousSourceLifecycle();
-        CheckPreviousSourceStartupProfile();
+        CheckOldImageReadiness();
         CheckPureStagedLifecycle();
         CheckPublicationTiming();
         CheckSubmissionPrefixTiming();
         CheckSubmissionTerminalTiming();
         await CheckCaptureBudgetTimingAsync();
-    }
-
-    private static void CheckPreviousSourceStartupProfile()
-    {
-        var baseline = JsonNode.Parse("""
-            {"manifest":{"spec":{"components":{"worker":{"documents":{"settings":{"template":{"Existing":true}},"other":{"template":{}}}}}}}}
-            """u8)!;
-        var expected = baseline.DeepClone();
-        expected["manifest"]!["spec"]!["components"]!["worker"]!["documents"]!["settings"]!["template"]!
-            ["HabyExampleStartupProfile"] = "previous-source-settings";
-        foreach (var adoption in new AdoptionSource?[] { null, AdoptionSource.HabyDelivery, AdoptionSource.PreviousSource })
-        {
-            var envelope = baseline.DeepClone();
-            PostgreSqlPairImportTests.ConfigurePreviousSourceStartupProfile(envelope, adoption);
-            Require(JsonNode.DeepEquals(envelope, adoption == AdoptionSource.PreviousSource ? expected : baseline),
-                "startup profile is authored only for PreviousSource, preserving other declarations");
-        }
-        Console.WriteLine("PASS configured PreviousSource settings marker, with Direct and Staged defaults unchanged");
     }
 
     private static readonly SubmissionTimingFailure CancelledPublication =
@@ -103,6 +82,52 @@ internal static class DirectMigrationObservationControls
         if (PostgreSqlPairImportTests.HasExactMigrationCompletion(reply, null, generation))
             throw new InvalidOperationException("Migration completion accepted an absent expected checkpoint.");
         Console.WriteLine("PASS configured migration exact submitted generation, readiness, retirement and Applied");
+    }
+
+    private static void CheckOldImageReadiness()
+    {
+        V1Deployment Fresh()
+        {
+            var deployment = MigrationBaseline.DeploymentTarget();
+            deployment.Metadata.NamespaceProperty = "fixture";
+            deployment.Metadata.Uid = "original";
+            deployment.Metadata.Generation = 2;
+            deployment.Status = new() { ObservedGeneration = 2, UpdatedReplicas = 1, ReadyReplicas = 1, AvailableReplicas = 1 };
+            return deployment;
+        }
+        var original = Fresh();
+        var container = original.Spec.Template.Spec.Containers.Single();
+        if (container.Image != MigrationBaseline.OldImage || container.ImagePullPolicy != "IfNotPresent")
+            throw new InvalidOperationException("Old image must be acquired by Kubernetes under its pinned reference.");
+        var baseline = new MigrationBaseline(original, new(), new());
+        if (!baseline.IsReady(Fresh())) throw new InvalidOperationException("Exact old-image readiness was refused.");
+        foreach (Action<V1Deployment> change in new Action<V1Deployment>[]
+        {
+            value => value.Status.ObservedGeneration--,
+            value => value.Status.UpdatedReplicas = 0,
+            value => value.Status.ReadyReplicas = 0,
+            value => value.Status.AvailableReplicas = 0
+        })
+        {
+            var current = Fresh();
+            change(current);
+            if (baseline.IsReady(current)) throw new InvalidOperationException("Pending or stale old-image rollout was accepted.");
+        }
+        foreach (Action<V1Deployment> change in new Action<V1Deployment>[]
+        {
+            value => value.Metadata.Uid = "foreign",
+            value => value.Metadata.Generation++,
+            value => value.Spec.Replicas = 0,
+            value => value.Spec.Template.Spec.Containers[0].Image = "fixture.invalid/other:exact"
+        })
+        {
+            var current = Fresh();
+            change(current);
+            try { _ = baseline.IsReady(current); }
+            catch (InvalidDataException) { continue; }
+            throw new InvalidOperationException("Changed old-image Deployment was accepted.");
+        }
+        Console.WriteLine("PASS configured Direct old-image readiness, exact generation and UID");
     }
 
     private static void CheckPublicationTiming()
@@ -397,203 +422,9 @@ internal static class DirectMigrationObservationControls
         Console.WriteLine("PASS configured pure Staged: Submit 75s, functional 265s, cooperative 315s, launcher 320s");
     }
 
-    private static void CheckPreviousSourceLifecycle()
-    {
-        foreach (var previous in new[] { false, true })
-        {
-            var clock = new MigrationPodSnapshotControls.ManualClock();
-            var records = new List<string>();
-            using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, profile: previous ? ConfiguredLifecycle.Profile.PreviousSource : ConfiguredLifecycle.Profile.Standard);
-            var functional = previous ? 445 : 150;
-            var overall = previous ? 495 : 240;
-            Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(functional) &&
-                lifetime.Remaining == TimeSpan.FromSeconds(overall), "initial limits");
-
-            clock.Advance(TimeSpan.FromSeconds(functional - 2));
-            using var delivery = lifetime.Start(ConfiguredLifecycle.Kind.Delivery);
-            Require(delivery.Remaining == TimeSpan.FromSeconds(2), "delivery nested under Functional");
-            clock.Advance(TimeSpan.FromSeconds(2));
-            Require(lifetime.Functional.Token.IsCancellationRequested && delivery.Token.IsCancellationRequested &&
-                !lifetime.Token.IsCancellationRequested && delivery.Cause == "Functional", "Functional expiry");
-
-            using var cleanup = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
-            Require(cleanup.Remaining == TimeSpan.FromSeconds(20) && !cleanup.Token.IsCancellationRequested,
-                "independent namespace cleanup");
-            clock.Advance(TimeSpan.FromSeconds(20));
-            Require(cleanup.Token.IsCancellationRequested && !lifetime.Token.IsCancellationRequested, "namespace cap");
-            clock.Advance(TimeSpan.FromSeconds(overall - functional - 20));
-            Require(lifetime.Token.IsCancellationRequested && lifetime.Remaining == TimeSpan.Zero, "outer expiry");
-            Require(records.Contains($"Q243 configured budget Overall Start 0 {overall * 1000} {overall * 1000} None"),
-                "untruncated startup evidence");
-        }
-
-        // Match the observed successor entry. The existing per-RPC request
-        // timer wins first only in the extended fixture; there is no renewal.
-        foreach (var previous in new[] { false, true })
-        {
-            var clock = new MigrationPodSnapshotControls.ManualClock();
-            using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, profile: previous ? ConfiguredLifecycle.Profile.PreviousSource : ConfiguredLifecycle.Profile.Standard);
-            clock.Advance(TimeSpan.FromMilliseconds(previous ? 112_846 : 85_870));
-            using var request = new CancellationTokenSource(TimeSpan.FromSeconds(previous ? 180 : 75), clock);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);
-            var cancellationMilliseconds = previous ? 180_000 : 64_130;
-            clock.Advance(TimeSpan.FromMilliseconds(cancellationMilliseconds - 1));
-            Require(!linked.IsCancellationRequested, "request alive until first bound");
-            clock.Advance(TimeSpan.FromMilliseconds(1));
-            Require(linked.IsCancellationRequested && request.IsCancellationRequested == previous &&
-                lifetime.Functional.Token.IsCancellationRequested != previous, "existing request deadline ordering");
-        }
-        var admissionClock = new MigrationPodSnapshotControls.ManualClock();
-        using var admissionLifetime = new ConfiguredLifecycle(clock: admissionClock, report: _ => { }, profile: ConfiguredLifecycle.Profile.PreviousSource);
-        TimeSpan Remaining() => admissionLifetime.Functional.Remaining;
-        admissionClock.Advance(TimeSpan.FromMilliseconds(112_846 + 180_000 + 5_000));
-        Require(Remaining() == TimeSpan.FromMilliseconds(147_154) &&
-            PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
-            "observed successor entry plus full Submit and 5-second transport retains 63.154 seconds beyond the admission floor");
-        admissionClock.Advance(TimeSpan.FromMilliseconds(63_153));
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
-            "successor Wait above reserve threshold");
-        admissionClock.Advance(TimeSpan.FromMilliseconds(1));
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
-            "successor Wait exactly at reserve threshold");
-        admissionClock.Advance(TimeSpan.FromMilliseconds(1));
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) ==
-            MigrationWaitAdmissionFailure.InsufficientTime, "successor Wait below reserve threshold");
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(null, default) ==
-            MigrationWaitAdmissionFailure.MissingClock, "successor Wait missing budget");
-        using var cancelled = new CancellationTokenSource();
-        cancelled.Cancel();
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(
-            () => throw new InvalidOperationException("Cancelled admission sampled the clock."), cancelled.Token) ==
-            MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller already cancelled");
-        using var cancelsDuringSample = new CancellationTokenSource();
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(() =>
-            { cancelsDuringSample.Cancel(); return TimeSpan.FromSeconds(84); }, cancelsDuringSample.Token) ==
-            MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller cancelled during budget sample");
-        Console.WriteLine("PASS configured PreviousSource lifecycle, successor Wait reserve and unchanged direct limits");
-
-    }
-
     private static void Require(bool condition, string fact)
     {
         if (!condition) throw new InvalidOperationException("Configured lifecycle differed: " + fact);
-    }
-
-    private static void CheckSuccessorSubmissionSample()
-    {
-        const string sentinel = "protected-successor-progress";
-        var generation = new GenerationRequest { DeploymentId = sentinel, Generation = 2 };
-        var original = new WorkloadSubmissionReply
-        {
-            Outcome = "cancelled",
-            Stage = "Deployment",
-            Reason = "cancelled",
-            RequiresInspection = true,
-            Progress = new() { DeploymentId = sentinel, Generation = 2, DesiredGeneration = 2, Total = 1 }
-        };
-        original.Progress.Members.Add(new WorkloadSubmissionMember
-        {
-            Component = "worker",
-            Workload = "main",
-            Submission = "notAttempted"
-        });
-
-        Verify("bound absent not-attempted inspection");
-        Verify("bound present confirmed inspection", reply =>
-        {
-            reply.Progress.Completed = 1;
-            reply.Progress.SubmittedId = "913b70b7-c4bb-4a56-8969-b2be9176c890";
-            reply.Progress.Members[0].Submission = "confirmed";
-            reply.Progress.Members[0].OperationId = sentinel;
-        });
-        Verify("bound absent pending inspection", reply =>
-        {
-            reply.Progress.Members[0].Submission = "pending";
-            reply.Progress.Members[0].OperationId = sentinel;
-        });
-        Verify("bound absent uncertain inspection", reply =>
-        {
-            reply.Progress.Members[0].Submission = "uncertain";
-            reply.Progress.Members[0].OperationId = sentinel;
-        });
-        Verify("unbound unknown unknown inspection", reply => reply.Progress.DeploymentId = "foreign");
-        Verify("unbound unknown unknown inspection", reply => reply.Progress.Generation--);
-        Verify("unbound unknown unknown inspection", reply => reply.Progress.DesiredGeneration++);
-        Verify("unbound unknown unknown inspection", reply => reply.Progress.Members.Add(reply.Progress.Members[0].Clone()));
-        Verify("unbound unknown unknown inspection", reply => reply.Progress.Members[0].Workload = sentinel);
-        Verify("absent unknown unknown inspection", reply => reply.Progress = null);
-        Verify("bound unknown unknown inspection", reply =>
-        {
-            reply.Progress.SubmittedId = sentinel;
-            reply.Progress.Members[0].Submission = sentinel;
-        });
-        Verify("bound absent unknown inspection", reply => reply.Progress.Members[0].OperationId = sentinel);
-        Verify(null, reply => reply.Outcome = "submitted");
-        Verify(null, reply => reply.Stage = "Identity");
-        Verify("no-reply unknown unknown unknown", noReply: true);
-        Console.WriteLine("PASS configured migration successor submission samples: 15 deterministic cases");
-
-        void Verify(string? expected, Action<WorkloadSubmissionReply>? mutate = null, bool noReply = false)
-        {
-            var clock = new MigrationPodSnapshotControls.ManualClock();
-            using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { });
-            clock.Advance(TimeSpan.FromSeconds(70));
-            var sample = new MigrationSuccessorSubmissionSample(clock, () => lifetime.Functional.Remaining);
-            clock.Advance(TimeSpan.FromSeconds(75));
-            var reply = original.Clone();
-            mutate?.Invoke(reply);
-            var expectedReply = reply.Clone();
-            var actual = sample.Finish(generation, noReply ? null : reply);
-            if (actual != (expected is null ? null : "75000 80000 5000 " + expected) || !reply.Equals(expectedReply))
-                throw new InvalidOperationException("Successor submission sample differs or changed the reply.");
-        }
-    }
-
-    private static void CheckSuccessorFailureEvidence()
-    {
-        const string privateText = "protected-successor-sentinel";
-        var receipt = new MigrationSuccessorEvidence();
-        var assertion = new InvalidOperationException(privateText);
-
-        receipt.Begin(MigrationSuccessorStage.Import);
-        receipt.Reply(ImportReply.OutcomeOneofCase.VersionContentConflict);
-        Require("Import response VersionContentConflict", assertion);
-        receipt.Begin(MigrationSuccessorStage.Plan);
-        receipt.Reply(PlanningStatus.UnsupportedShape);
-        Require("Plan response UnsupportedShape", assertion);
-        receipt.Begin(MigrationSuccessorStage.Check);
-        receipt.Reply((PlanningStatus)123456);
-        Require("Check response Other", assertion);
-        receipt.Begin(MigrationSuccessorStage.Commit);
-        receipt.Reply(CommitStatus.PlanStale);
-        Require("Commit response PlanStale", assertion);
-        receipt.Begin(MigrationSuccessorStage.CommitDeployment);
-        receipt.Compare(false, false);
-        Require("CommitDeployment boundary Missing", assertion);
-        receipt.Begin(MigrationSuccessorStage.CommitGeneration);
-        receipt.Compare(true, false);
-        Require("CommitGeneration boundary Different", assertion);
-        receipt.Begin(MigrationSuccessorStage.Submit);
-        Require("Submit no-reply rpc-cancelled", new RpcException(new(StatusCode.Cancelled, privateText)));
-        Require("Submit no-reply rpc-deadline", new RpcException(new(StatusCode.DeadlineExceeded, privateText)));
-        Require("Submit no-reply rpc-failed", new RpcException(new(StatusCode.Unavailable, privateText)));
-        Require("Submit no-reply caller-cancelled", new OperationCanceledException(privateText));
-        Require("Submit exception Unexpected", assertion);
-        receipt.Reply(new WorkloadSubmissionReply { Outcome = privateText });
-        Require("Submit response Other", assertion);
-        receipt.RefuseWaitAdmission(MigrationWaitAdmissionFailure.MissingClock);
-        Require("WaitAdmission boundary MissingClock", assertion);
-        receipt.RefuseWaitAdmission(MigrationWaitAdmissionFailure.InsufficientTime);
-        Require("WaitAdmission boundary InsufficientTime", assertion);
-        receipt.RefuseWaitAdmission(MigrationWaitAdmissionFailure.CallerCancelled);
-        Require("WaitAdmission boundary CallerCancelled", assertion);
-        Console.WriteLine("PASS configured migration successor failure controls: 15 deterministic cases");
-
-        void Require(string expected, Exception error)
-        {
-            if (receipt.Failure(error) != expected)
-                throw new InvalidOperationException("Migration successor failure evidence differed.");
-        }
     }
 
     private static async Task Check(string name, Action<GenerationRequest>? request = null, Action<WorkloadSubmissionReply>? first = null,

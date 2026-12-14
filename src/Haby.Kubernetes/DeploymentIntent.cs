@@ -18,16 +18,17 @@ public sealed record DeploymentProjection(string Container, string Image, int Re
     string? MaxSurge, string? MaxUnavailable, int MinReadySeconds, int ProgressDeadlineSeconds,
     ImmutableSortedDictionary<string, string> NodeSelector, ImmutableArray<string> ImagePullSecrets, ImmutableSortedDictionary<string, ContainerPort> Ports, Probes Probes, DeploymentRuntime? Runtime = null, ResourceRequirements? Resources = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdoptedSelector = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdoptedAccount = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdoptedAccount = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DeploymentPodInputs? PodInputs = null);
 public sealed record DeploymentRuntime(string ServiceAccount, string ServiceAccountUid, string Audience, string Bootstrap);
 public sealed record DeploymentIntent(int Format, KubernetesBinding Binding, string Component, string Workload,
     string Placement, int PlacementRevision, string Namespace, string Name, Guid Owner, Guid ManagedWorkload,
     long TargetGeneration, Guid Operation, DeploymentProjection Target, string? ExpectedUid,
     DeploymentProjection? LastConfirmed,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? TakeoverOperation = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ActivatesAdoptedDelivery = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RemovedSelectedDocument = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AddedSelectedDocument = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AddedSelectedDocument = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool AdoptsObject = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ImmutableSortedDictionary<string, string>? CreateSelector = null);
 public enum ConfirmationSource { Response = 1, Observation = 2 }
 public sealed record DeploymentReceipt(int Format, KubernetesBinding Binding, string Namespace, string Name,
     Guid Owner, Guid ManagedWorkload, long TargetGeneration, Guid Operation, string Uid, long KubernetesGeneration,
@@ -50,9 +51,10 @@ public static class DeploymentIntents
         PrepareWithSelection(workload, owner, managedWorkload, generation, operation, previous, runtime, null);
 
     internal static DeploymentIntent PrepareWithSelection(EffectiveWorkload workload, Guid owner, Guid managedWorkload,
-        long generation, Guid operation, DeploymentReceipt? previous, DeploymentRuntime? runtime, CorrectiveSelectionDelta? selection)
+        long generation, Guid operation, DeploymentReceipt? previous, DeploymentRuntime? runtime, CorrectiveSelectionDelta? selection,
+        KubernetesAdoptionProof? acquisition = null, bool retainedDependencies = false)
     {
-        ValidatePreparation(workload);
+        ValidatePreparation(workload, acquisition is not null || retainedDependencies);
         Need(workload.Declaration.Documents.IsEmpty == (runtime is null), "runtime-preparation-required");
         if (runtime is not null)
         {
@@ -68,8 +70,8 @@ public static class DeploymentIntents
         var target = ProjectionFor(workload) with
         {
             Runtime = runtime,
-            AdoptedSelector = previous?.Projection.AdoptedSelector,
-            AdoptedAccount = previous?.Projection.AdoptedAccount
+            AdoptedSelector = previous?.Projection.AdoptedSelector ?? acquisition?.Target.Selector,
+            AdoptedAccount = previous?.Projection.AdoptedAccount ?? (acquisition?.Target.Selector is null ? null : acquisition.Target.Account)
         };
         if (previous is not null)
         {
@@ -81,7 +83,7 @@ public static class DeploymentIntents
         var intent = new DeploymentIntent(4, binding, workload.Input.Component.Value, workload.Input.Id.Value,
             p.Declaration.Reference.Name.Value, p.Declaration.Reference.Revision, obj.Namespace, obj.Name, owner,
             managedWorkload, generation, operation, target, previous?.Uid, previous?.Projection, RemovedSelectedDocument: selection?.Removed,
-            AddedSelectedDocument: selection?.Added);
+            AddedSelectedDocument: selection?.Added, CreateSelector: acquisition?.SelectorLabels);
         Validate(intent); return intent;
     }
 
@@ -99,22 +101,23 @@ public static class DeploymentIntents
         string? Bound(RolloutBound? b) => b is null ? null : b.Value.ToString(CultureInfo.InvariantCulture) + (b.Percent ? "%" : "");
         return new DeploymentProjection(d.ContainerName, workload.ImageReference, s.Replicas ?? 1, strategy.Type,
             Bound(strategy.MaxSurge), Bound(strategy.MaxUnavailable), s.MinReadySeconds ?? 0, s.RolloutSeconds ?? 600,
-            p.Declaration.NodeSelector.ToImmutableSortedDictionary(StringComparer.Ordinal), p.Declaration.ImagePullSecrets.Order(StringComparer.Ordinal).ToImmutableArray(), workload.Ports.ToImmutableSortedDictionary(StringComparer.Ordinal), workload.Probes, Resources: s.Resources);
+            p.Declaration.NodeSelector.ToImmutableSortedDictionary(StringComparer.Ordinal), p.Declaration.ImagePullSecrets.Order(StringComparer.Ordinal).ToImmutableArray(), workload.Ports.ToImmutableSortedDictionary(StringComparer.Ordinal), workload.Probes, Resources: s.Resources,
+            PodInputs: DeploymentPodInputs.From(d));
     }
 
     // Validates every supported effective field while deliberately granting no write intent.
-    internal static void ValidatePreparation(EffectiveWorkload workload)
+    internal static void ValidatePreparation(EffectiveWorkload workload, bool acquiredDependencies = false)
     {
         var d = workload.Declaration; var s = workload.Settings; var p = workload.Placement;
         Projection(ProjectionFor(workload));
-        Need(d.Environment.Count == 0 && d.Volumes.Count == 0 && d.Mounts.IsEmpty &&
-            d.Routes.IsEmpty &&
-            s.Service != true && s.HeadlessService != true && s.Ingress?.Enabled != true,
-            "unsupported-fields");
-        Need(workload.Objects.Length == (d.Documents.IsEmpty ? 1 : 2), "unsupported-objects");
+        if (!acquiredDependencies)
+        {
+            Need(d.Routes.IsEmpty && s.Service != true && s.HeadlessService != true && s.Ingress?.Enabled != true, "unsupported-fields");
+            Need(workload.Objects.Length == (d.Documents.IsEmpty ? 1 : 2), "unsupported-objects");
+        }
         if (!d.Documents.IsEmpty)
         {
-            var account = workload.Objects[1];
+            var account = workload.Objects.Single(x => x.Kind == "ServiceAccount");
             Need(account.Group == "" && account.Kind == "ServiceAccount" && account.Provider == workload.Provider.Instance &&
                 account.Namespace == p.Declaration.Namespace, "unsupported-objects");
         }
@@ -148,30 +151,30 @@ public static class DeploymentIntents
         Binding(i.Binding); Name(i.Namespace); Name(i.Name); Name(i.Component); Name(i.Workload); Name(i.Placement);
         Need(i.Namespace.Length <= 63 && !i.Namespace.Contains('.'), "namespace");
         Projection(i.Target); Need((i.ExpectedUid is null) == (i.LastConfirmed is null), "intent-update-pair");
-        Need(i.Target.AdoptedSelector is null || i.ExpectedUid is not null, "adopted-uid");
-        if (i.TakeoverOperation is not null)
-            Need(i.TakeoverOperation != Guid.Empty && i.TakeoverOperation != i.Operation && i.TargetGeneration == 1 &&
-                i.Target.AdoptedSelector is not null && i.LastConfirmed is { Runtime: null }, "adoption-transition");
-        if (i.ActivatesAdoptedDelivery)
-            Need(i.TakeoverOperation is null && i.TargetGeneration == 2 && i.ExpectedUid is not null &&
-                i.Target is { AdoptedSelector: not null, Runtime: not null } &&
-                i.LastConfirmed is { AdoptedSelector: not null, Runtime: null } &&
-                i.Target.Image != i.LastConfirmed.Image &&
-                JsonSerializer.Serialize(i.Target with { Image = i.LastConfirmed.Image, Runtime = null }, KernelJson.Default.DeploymentProjection) ==
-                JsonSerializer.Serialize(i.LastConfirmed, KernelJson.Default.DeploymentProjection), "adopted-delivery-transition");
+        if (i.CreateSelector is { } selector)
+            Need(i.ExpectedUid is null && selector is { Count: > 0 and <= 64 } &&
+                selector.Keys.All(key => !Reserved.Contains(key)) &&
+                KubernetesAdoptionPlanning.SelectorHash(selector) == i.Target.AdoptedSelector, "create-selector");
+        else
+            Need(i.Target.AdoptedSelector is null || i.ExpectedUid is not null, "adopted-uid");
+        if (i.AdoptsObject)
+            Need(i.Target.AdoptedSelector is not null &&
+                i.LastConfirmed is { Runtime: null } &&
+                (i.Target.Runtime is not null || i.Target.AdoptedAccount == i.LastConfirmed.AdoptedAccount), "adoption-transition");
         if ((i.RemovedSelectedDocument ?? i.AddedSelectedDocument) is { } changedDocument)
         {
             Name(changedDocument);
             Need(i.RemovedSelectedDocument is null || i.AddedSelectedDocument is null, "immutable-runtime-identity");
-            Need(i.TakeoverOperation is null && !i.ActivatesAdoptedDelivery && i.Target.AdoptedSelector is null &&
-                i.LastConfirmed is { AdoptedSelector: null, Runtime: not null } && i.Target.Runtime is not null, "immutable-runtime-identity");
+            Need(i.LastConfirmed?.Runtime is not null && i.Target.Runtime is not null, "immutable-runtime-identity");
         }
         if (i.LastConfirmed is not null)
         {
-            Text(i.ExpectedUid!, 128); Projection(i.LastConfirmed, i.TakeoverOperation is not null);
+            Text(i.ExpectedUid!, 128); Projection(i.LastConfirmed, i.AdoptsObject);
+            Need(JsonNode.DeepEquals(DeploymentPodInputs.Declaration(i.LastConfirmed.PodInputs),
+                DeploymentPodInputs.Declaration(i.Target.PodInputs)), "immutable-pod-inputs");
             Need(i.LastConfirmed.Container == i.Target.Container && i.LastConfirmed.AdoptedSelector == i.Target.AdoptedSelector &&
-                (i.TakeoverOperation is not null || i.LastConfirmed.AdoptedAccount == i.Target.AdoptedAccount), "immutable-container");
-            Need(i.TakeoverOperation is not null || i.ActivatesAdoptedDelivery || (i.LastConfirmed.Runtime is null) == (i.Target.Runtime is null), "immutable-runtime-mode");
+                (i.AdoptsObject || i.LastConfirmed.AdoptedAccount == i.Target.AdoptedAccount), "immutable-container");
+            Need(i.AdoptsObject || (i.LastConfirmed.Runtime is null) == (i.Target.Runtime is null), "immutable-runtime-mode");
             if (i.LastConfirmed.Runtime is { } prior && i.Target.Runtime is { } next)
             {
                 var oldBootstrap = RuntimeBootstrapCodec.Decode(prior.Bootstrap);
@@ -212,7 +215,10 @@ public static class DeploymentIntents
         DeploymentResources.Validate(p.Resources);
         Name(p.Container); Text(p.Image, 512); Need(!p.Image.Any(char.IsWhiteSpace), "image");
         // Reuse the current portable image/container grammar; a reloaded intent cannot bypass it.
-        var declaration = KubernetesContract.DecodeWorkload(Encoding.UTF8.GetBytes(DeploymentPortsAndProbes.Declaration(p).ToJsonString()));
+        var shape = DeploymentPortsAndProbes.Declaration(p);
+        foreach (var (name, value) in DeploymentPodInputs.Declaration(p.PodInputs))
+            shape[name] = value!.DeepClone();
+        var declaration = KubernetesContract.DecodeWorkload(Encoding.UTF8.GetBytes(shape.ToJsonString()));
         KubernetesContract.ValidateReferences(declaration.Ports, declaration.Probes, declaration.Routes);
         Need(p.Replicas >= (adoptionBaseline ? 0 : 1) && p.Replicas <= 10000 && p.MinReadySeconds is >= 0 and <= 3600 && p.ProgressDeadlineSeconds <= 86400 && p.ProgressDeadlineSeconds > p.MinReadySeconds &&
             (p.Strategy == "Recreate" && p.MaxSurge is null && p.MaxUnavailable is null ||

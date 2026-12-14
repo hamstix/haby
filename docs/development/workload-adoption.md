@@ -1,5 +1,14 @@
 # Workload adoption implementation and independent review cards
 
+> Historical cards for #328–331. The commands and PreviousSource steps below
+> describe the superseded workflow. Use [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md)
+> and the [operator guide](alpha-operator-local.md) for the current direct Plan.
+> Supply the complete target manifest and set `workloads.mode` to `adopt-or-create`
+> in the acquisition JSON. Run `plan create`, optionally `plan check`, then
+> `plan commit` by Plan ID. The normal generation execution, submission and
+> Wait operations apply the declared target and expose its result. Selected
+> configuration documents use ordinary authorized delivery.
+
 Authority: [ADR-066](../adr/0066-workload-adoption-and-explicit-resource-authority.md),
 ADRs 026/033/035/049/050/051/053/061/062/064/065, current CONTRIBUTING and ROADMAP P3.
 Tracking: [#327](https://github.com/hamstix/haby/issues/327). Slices: [A / #328](https://github.com/hamstix/haby/issues/328), [B / #329](https://github.com/hamstix/haby/issues/329), [C / #330](https://github.com/hamstix/haby/issues/330), [D / #331](https://github.com/hamstix/haby/issues/331). These are implementation tasks, not claims of completed behavior.
@@ -299,7 +308,7 @@ with a 42-second minimum for the first successor Wait and a 35-second minimum
 for repeats. The cadence and checkpoint read may spend only the time above the
 repeat minimum and both reserves. A useful repeat needs at least 77 seconds
 after checking the checkpoint, while a full 55-second request needs 97 seconds.
-The repeat minimum reflects local Wait measurements of roughly 31вЂ“37 seconds
+The repeat minimum reflects local Wait measurements of roughly 31РІР‚вЂњ37 seconds
 and does not predict hosted completion. The scenario requires readiness, retirement and
 Applied before verifying authorized delivery. Direct and the production Host
 default use the existing 30-second Wait limit.

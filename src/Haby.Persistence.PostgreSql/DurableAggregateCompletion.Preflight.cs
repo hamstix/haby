@@ -191,13 +191,13 @@ internal static partial class DurableAggregateCompletion
                 Dictionary<DurableOperationKey, ResourceObservationReceipt>? observations =
                     purpose == EvidencePurpose.InternalResourceStage && !referenceHistory &&
                     source.Row.Generation == generation &&
-                    source.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource &&
+                    source.Inputs.Acquisitions.WorkloadDependencies is not null &&
                     InternalResourceStage.IsInitialObservedAcquisition(source.Inputs, source.Graph) &&
                     db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel == IsolationLevel.RepeatableRead
                     ? new() : null;
                 var capturedInputs = confirmationInputs?.Inputs ?? (snapshotProviderInputs && purpose == EvidencePurpose.InternalResourceStage &&
                     source.Row.Generation == generation &&
-                    source.Inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource &&
+                    source.Inputs.Acquisitions.WorkloadDependencies is not null &&
                     InternalResourceStage.IsInitialObservedAcquisition(source.Inputs, source.Graph)
                     ? await CaptureProviderValidationInputsAsync(db, source.Row, source.Inputs, token) : null);
                 var ids = source.Nodes.Select(x => x.Id.Value).ToArray();

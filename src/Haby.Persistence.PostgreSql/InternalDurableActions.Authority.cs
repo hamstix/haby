@@ -85,8 +85,6 @@ internal sealed partial class InternalDurableActions
         context = await UpdateContextAsync(db, source, context, handler, token);
         if (handler is IInternalReadinessHandler && handler.UpdatesObject)
             context = await RetainedDeploymentDependenciesAsync(db, context, token);
-        if (handler.RetainsIdentityFromRole is { } retainedRole)
-            context = await RetainedIdentityContextAsync(db, stageGraph, context, retainedRole, token);
         return (await RuntimeContextAsync(db, source, context, handler, token, completedRead), handler);
     }
 

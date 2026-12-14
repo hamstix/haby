@@ -184,13 +184,13 @@ internal static class StagedAcquisitionCases
         }
     }
 
-    internal static async Task Run(Kubernetes admin, Uri endpoint, string directory, ConfiguredLifecycle lifetime, AdoptionSource? adoption = null)
+    internal static async Task Run(Kubernetes admin, Uri endpoint, string directory, ConfiguredLifecycle lifetime, bool adoption = false)
     {
         var token = lifetime.Functional.Token;
         var hostAddress = IPAddress.Parse((await File.ReadAllTextAsync(Path.Combine(directory, "pod-host-address"), token)).Trim());
         var image = (await File.ReadAllTextAsync(Path.Combine(directory, "consumer-image"), token)).Trim();
         if (image.Length == 0) throw new InvalidDataException("Staged consumer image missing.");
-        var ordinaryUpdateImage = adoption is null ? ConfiguredDeploymentUpdateTarget.ImageReference(image) : null;
+        var ordinaryUpdateImage = !adoption ? ConfiguredDeploymentUpdateTarget.ImageReference(image) : null;
         string? appliedDeploymentUid = null;
         var name = "haby325-" + Guid.NewGuid().ToString("N")[..12];
         using var rootKey = RSA.Create(2048);
@@ -218,45 +218,49 @@ internal static class StagedAcquisitionCases
         }, cancellationToken: token);
         if (owned.Metadata.Uid is not { Length: > 0 }) throw new InvalidDataException("Staged namespace UID missing.");
         MigrationBaseline? baseline = null;
-        bool? pendingMigrationSuccessor = null;
+        var pendingMigration = false;
         var postgres = new PostgreSqlFixture();
         Exception? primary = null;
         var stagedPhase = StagedOperatorPhase.Setup;
         try
         {
-            if (adoption is { } source)
-                baseline = await MigrationBaseline.CreateAsync(admin, name, source, token);
+            if (adoption)
+                baseline = await MigrationBaseline.CreateAsync(admin, name, token);
             await postgres.InitializeAsync();
             var scenario = new PostgreSqlPairImportTests(postgres);
             await scenario.InitializeAsync();
             try
             {
+                if (baseline is not null)
+                {
+                    try { await baseline.WaitUntilReadyAsync(admin, name, token); }
+                    catch (TimeoutException)
+                    {
+                        await ReportMigrationPodAsync(baseline, predecessor: true);
+                        throw;
+                    }
+                }
                 await scenario.RunStagedWorkloadAsync(new(endpoint.AbsoluteUri, directory, certificate, root.ExportCertificatePem(),
                     hostAddress.ToString(), name, image, RequireNoWorkloadsAsync, VerifyDeliveryAsync, token)
                 {
                     Adoption = adoption,
-                    PreviousImage = adoption == AdoptionSource.PreviousSource ? MigrationBaseline.OldImage : null,
-                    VerifyPrevious = baseline is null ? null : ct => baseline.RequirePreviousAsync(admin, name, ct),
-                    PendingMigrationReadiness = successor => pendingMigrationSuccessor ??= successor,
-                    OperatorCli = adoption is null ? RunOperatorCli : null,
+                    PendingMigrationReadiness = () => pendingMigration = true,
+                    OperatorCli = !adoption ? RunOperatorCli : null,
                     OrdinaryUpdateImage = ordinaryUpdateImage,
-                    StagedPhase = adoption is null ? phase => stagedPhase = phase : null,
+                    StagedPhase = !adoption ? phase => stagedPhase = phase : null,
                     SuccessorTiming = (lifetime.Clock, () => lifetime.Functional.Remaining)
                 });
             }
             finally { await scenario.DisposeAsync(); }
             lifetime.Functional.Complete();
-            Console.WriteLine(adoption switch
-            {
-                AdoptionSource.HabyDelivery => "PASS mixed direct adoption stage, real delivery, unchanged identities and Applied",
-                AdoptionSource.PreviousSource => "PASS mixed previous-source adoption, authenticated same-UID successor and Applied",
-                _ => "PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
-            });
+            Console.WriteLine(adoption
+                ? "PASS mixed direct target adoption, old-to-new rollout, same Deployment UID, authorized delivery and persisted Applied"
+                : "PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied");
         }
         catch (Exception error)
         {
             primary = error;
-            if (adoption is null)
+            if (!adoption)
             {
                 var category = error switch
                 {
@@ -271,21 +275,8 @@ internal static class StagedAcquisitionCases
                 if (stagedPhase is StagedOperatorPhase.InitialSubmit or StagedOperatorPhase.OrdinarySubmit && error is CliRefusedException refusedSubmit)
                     Console.WriteLine("Q320 staged submit-stage " + refusedSubmit.Stage);
             }
-            if (baseline is not null && pendingMigrationSuccessor is { } successor)
-            {
-                var previousInitial = adoption == AdoptionSource.PreviousSource && !successor;
-                var selector = "app=" + baseline.Deployment.Metadata.Name;
-                var state = await MigrationPodSnapshot.CaptureAsync(lifetime, baseline.Deployment,
-                    previousInitial ? MigrationBaseline.OldImage : image, previousInitial,
-                    ct => admin.AppsV1.ListNamespacedReplicaSetAsync(name, labelSelector: selector,
-                        limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
-                    ct => admin.CoreV1.ListNamespacedPodAsync(name, labelSelector: selector,
-                        limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
-                    (pod, ct) => admin.CoreV1.ReadNamespacedPodLogAsync(pod.Metadata.Name, name,
-                        container: "configured-consumer", previous: true, limitBytes: MigrationPodSnapshot.PreviousLogLimit, cancellationToken: ct),
-                    (pod, ct) => admin.CoreV1.ReadNamespacedPodAsync(pod.Metadata.Name, name, cancellationToken: ct));
-                Console.WriteLine($"Q331 migration pod {(successor ? "successor" : "initial")} {state}");
-            }
+            if (baseline is not null && pendingMigration)
+                await ReportMigrationPodAsync(baseline, predecessor: false);
             throw;
         }
         finally
@@ -294,10 +285,25 @@ internal static class StagedAcquisitionCases
             catch (Exception error) { throw ConfiguredLifecycle.Combine(primary, [error]); }
         }
 
+        async Task ReportMigrationPodAsync(MigrationBaseline migration, bool predecessor)
+        {
+            var selector = "app=" + migration.Deployment.Metadata.Name;
+            var state = await MigrationPodSnapshot.CaptureAsync(lifetime, migration.Deployment,
+                predecessor ? MigrationBaseline.OldImage : image, predecessor,
+                ct => admin.AppsV1.ListNamespacedReplicaSetAsync(name, labelSelector: selector,
+                    limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
+                ct => admin.CoreV1.ListNamespacedPodAsync(name, labelSelector: selector,
+                    limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
+                predecessor ? null : (pod, ct) => admin.CoreV1.ReadNamespacedPodLogAsync(pod.Metadata.Name, name,
+                    container: "configured-consumer", previous: true, limitBytes: MigrationPodSnapshot.PreviousLogLimit, cancellationToken: ct),
+                predecessor ? null : (pod, ct) => admin.CoreV1.ReadNamespacedPodAsync(pod.Metadata.Name, name, cancellationToken: ct));
+            Console.WriteLine(predecessor ? $"Q331 migration pod old {state}" : $"Q331 migration pod initial {state}");
+        }
+
         async Task VerifyDeliveryAsync(GrpcChannel channel, GenerationRequest generation, string expectedPassword, CancellationToken cancellation)
         {
             var deployment = (await admin.AppsV1.ListNamespacedDeploymentAsync(name, cancellationToken: cancellation)).Items.Single();
-            if (baseline is not null) await baseline.RequireRetainedAsync(admin, name, deployment, cancellation);
+            if (baseline is not null) await baseline.RequireRetainedAsync(admin, name, deployment, image, cancellation);
             var pod = (await admin.CoreV1.ListNamespacedPodAsync(name, cancellationToken: cancellation)).Items
                 .Single(x => x.Metadata.DeletionTimestamp is null);
             var controller = ConfiguredFreshDelivery.Controller(pod.Metadata, "ReplicaSet") ?? throw new InvalidDataException("Staged Pod owner missing.");
@@ -318,8 +324,6 @@ internal static class StagedAcquisitionCases
             }
             var container = pod.Spec.Containers.Single(x => x.Image == expectedImage);
             var bootstrap = RuntimeBootstrapCodec.Decode(container.Env.Single(x => x.Name == RuntimeBootstrap.Variable).Value);
-            if (adoption == AdoptionSource.PreviousSource && (bootstrap.Documents.Count != 1 || !bootstrap.Documents.ContainsKey("settings")))
-                throw new InvalidDataException("Previous-source successor startup documents differ from the selected settings.");
             var audience = pod.Spec.Volumes.Where(x => x.Projected is not null).SelectMany(x => x.Projected.Sources)
                 .Select(x => x.ServiceAccountToken).Single(x => x?.Path == "token").Audience;
             var bound = await admin.CoreV1.CreateNamespacedServiceAccountTokenAsync(new Authenticationv1TokenRequest

@@ -8,7 +8,7 @@ internal sealed record InternalActionContext(DurableOperationKey Key, DurablePla
     ProviderInput Subject, ExactProviderResolution Provider, PreparedProviderConfiguration Configuration,
     string ApplicationVersion, Guid Marker, Guid ManagedIdentity, PlacementDeclaration? Placement, Guid InstallationId = default,
     InternalPreparedRuntime? Runtime = null, InternalUpdatePreparation? Update = null, DurableActionPayload? Adoption = null, IReadOnlyDictionary<string, string>? AdoptionReceipts = null,
-    WorkloadAdoptionMember? RetainedAdoption = null, string? RetainedIdentityReceipt = null);
+    WorkloadAdoptionMember? RetainedAdoption = null);
 internal sealed record InternalUpdatePreparation(InternalActionContext Original, DurableActionPayload Delta, string Intent, string Receipt,
     InternalCorrectiveUpdateOrigin? Correction = null, InternalWorkloadReplacementOrigin? Replacement = null);
 internal sealed record InternalWorkloadReplacementOrigin(long ReplacedDesiredGeneration);
@@ -30,11 +30,9 @@ internal interface IInternalActionHandler
     bool EstablishesIdentity => false;
     bool RequiresInstallationIdentity => EstablishesIdentity || RequiresRuntimePublication;
     bool RequiresRuntimePublication => false;
-    string? RetainsIdentityFromRole => null;
     bool UpdatesObject => false;
     string? AdoptionEffectRole => null;
     string? AdoptionIdentityRole => null;
-    AdoptionConfigurationSource? AdoptionEffectSource => null;
     InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt) => null;
     InternalIdentityConfirmation? IdentityConfirmation(InternalActionContext context, string payload, string receipt) => null;
     // Pure preparation admission is distinct from permission to create an executable intent.

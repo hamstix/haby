@@ -13,11 +13,11 @@ internal static partial class WorkloadUpdateInputs
     // Only explicitly admitted adapter-owned declarations may differ. Layout
     // origins are derived from these declarations, not independently selected inputs.
     internal static bool Same(DurablePlanningInputs previous, DurablePlanningInputs target,
-        ProviderInput.Workload? deliveryTransition = null, bool correctiveSettings = false)
+        bool correctiveSettings = false)
     {
         if (!SameProviders(previous, target)) return false;
-        return Semantic(Snapshot(previous), deliveryTransition, correctiveSettings) ==
-            Semantic(Snapshot(target), deliveryTransition, correctiveSettings);
+        return Semantic(Snapshot(previous), correctiveSettings) ==
+            Semantic(Snapshot(target), correctiveSettings);
     }
 
     private static bool SameProviders(DurablePlanningInputs previous, DurablePlanningInputs target)
@@ -41,7 +41,7 @@ internal static partial class WorkloadUpdateInputs
     internal static CorrectiveSelectionDelta? CaptureSelectionDelta(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         if (!SameProviders(previous, target) || !previous.Acquisitions.Equals(target.Acquisitions) ||
-            previous.Acquisitions.WorkloadAdoption is not null)
+            previous.Acquisitions.WorkloadDependencies is not null)
             throw InvalidDocumentDelta();
 
         var before = Snapshot(previous);
@@ -95,7 +95,7 @@ internal static partial class WorkloadUpdateInputs
     internal static CorrectiveDocumentDelta? CaptureDocumentDelta(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         if (!SameProviders(previous, target) || !previous.Acquisitions.Equals(target.Acquisitions) ||
-            previous.Acquisitions.WorkloadAdoption is not null)
+            previous.Acquisitions.WorkloadDependencies is not null)
             throw InvalidDocumentDelta();
 
         var original = previous.Configuration!;
@@ -173,7 +173,7 @@ internal static partial class WorkloadUpdateInputs
 
     private static InvalidDataException InvalidDocumentDelta() => new("Unsupported corrective delta refused.");
 
-    private static string Semantic(JsonObject root, ProviderInput.Workload? deliveryTransition, bool correctiveSettings)
+    private static string Semantic(JsonObject root, bool correctiveSettings)
     {
         var manifest = root["manifest"]!;
         foreach (var component in manifest["spec"]!["components"]!.AsObject())
@@ -189,9 +189,6 @@ internal static partial class WorkloadUpdateInputs
                         overrides.Remove("rolloutSeconds");
                         if (overrides.Count == 0) properties.Remove("overrides");
                     }
-                    if (deliveryTransition is not null && component.Key == deliveryTransition.Component.Value &&
-                        workload.Key == deliveryTransition.Id.Value)
-                        properties.Remove("configuration");
                 }
         // Preserve renderer/formatter/default pins and expanded layouts: selected
         // implementation or effective configuration changes are meaningful inputs.
