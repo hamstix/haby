@@ -130,7 +130,7 @@ internal static class ConfiguredDeploymentCases
                     var committed = await client.CommitPlanAsync(new PlanRequest { PlanId = plan.Plan.PlanId }, cancellationToken: token);
                     if (committed.Status != CommitStatus.Committed) throw new InvalidOperationException("Operator qualification acceptance refused.");
                     await admission.StopAsync(token);
-                    return new DurablePlanCommit(null, DeploymentPlanId.Parse(committed.Commit.PlanId),
+                    return new DurablePlanCommit(DeploymentPlanId.Parse(committed.Commit.PlanId),
                         ApplicationDeploymentId.Parse(committed.Commit.DeploymentId), DeploymentGeneration.Create(committed.Commit.Generation),
                         DateTimeOffset.Parse(committed.Commit.CommittedAtUtc), committed.Commit.TechnicalActorId);
                 });

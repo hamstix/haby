@@ -420,7 +420,7 @@ internal static class ConfiguredCorrectiveCases
                 if (addition is { } add)
                 {
                     var execution = Guid.Parse(executed.RootElement.GetProperty("data"u8).GetProperty("executionId"u8).GetString()!);
-                    var commit = new DurablePlanCommit(null, DeploymentPlanId.Parse(planId),
+                    var commit = new DurablePlanCommit(DeploymentPlanId.Parse(planId),
                         ApplicationDeploymentId.Parse(original.DeploymentId), DeploymentGeneration.Create(acceptedGeneration),
                         DateTimeOffset.Parse(acceptedCommit.GetProperty("committedAtUtc"u8).GetString()!, CultureInfo.InvariantCulture),
                         acceptedCommit.GetProperty("technicalActorId"u8).GetString()!);

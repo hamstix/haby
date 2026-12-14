@@ -44,7 +44,7 @@ internal static class ConfiguredCorrectiveSubmitProof
         await using var catalog = await contexts.CreateDbContextAsync(token);
         await using var snapshot = await catalog.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         var source = await catalog.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(row =>
-            row.DeploymentId == deployment && row.Generation == generation && row.ChangeSetId == null &&
+            row.DeploymentId == deployment && row.Generation == generation &&
             row.PlanId == plan && row.InternalEffects, token);
         if (source is null) return new(ReadState.Unavailable, Evidence.Unknown, Evidence.Unknown);
         var checkpoints = await catalog.GenerationStageCheckpoints.AsNoTracking().Where(row =>

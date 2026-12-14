@@ -89,7 +89,6 @@ internal static class ConfiguredDeploymentUpdateCases
             using var committed = await cli(environment, "committed", ["plan", "commit", planId]);
             var acceptedCommit = committed.RootElement.GetProperty("data"u8).GetProperty("commit"u8);
             var accepted = new DurablePlanCommit(
-                null,
                 DeploymentPlanId.Parse(acceptedCommit.GetProperty("planId"u8).GetString()!),
                 ApplicationDeploymentId.Parse(acceptedCommit.GetProperty("deploymentId"u8).GetString()!),
                 DeploymentGeneration.Create(acceptedCommit.GetProperty("generation"u8).GetInt64()),
