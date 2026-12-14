@@ -318,6 +318,11 @@ because its containing Component defines that relationship structurally.
 
 ## Parameters
 
+The following describes the existing declaration subset.
+[ADR-070](../adr/0070-application-parameters.md) specifies the planned object
+kind, Component defaults, JSON projections and restricted substitutions.
+Declaration support alone does not imply executable parameter resolution.
+
 Parameter definitions use the closed `string`, `boolean`, `integer` and
 `number` alternatives from ADR-019. `type` is required. `description` is
 optional and has at most 2048 Unicode scalar values. `default` and
