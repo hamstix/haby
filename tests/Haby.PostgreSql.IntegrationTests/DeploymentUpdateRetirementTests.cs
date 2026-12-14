@@ -75,11 +75,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var (scenario, envelope) = await AppliedUpdateBaseline(interruption != "mixed", configured, multiple: interruption == "missing-workload");
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
-        var change = await UpdateChange(services, scenario, await ImportUpdate(services, envelope));
-        var registrations = services.GetServices<IInternalActionHandler>().ToArray();
-        var plan = (await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateInternalPlanAsync(change.Id, "tester", default, registrations)).Plan!;
-        var accepted = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
-            .CommitInternalAsync(change.Id, plan.Id, "tester", default, registrations)).Commit;
+        var (plan, accepted) = await AcceptDirectUpdate(services, scenario, await ImportUpdate(services, envelope));
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var configuration = ConfigurationPreparation(services).Preparation;
         var update = new UpdateSubmissionFixture(); var create = new ConfiguredSubmissionFixture(); var identity = new IdentityFixture { Exists = true };

@@ -30,7 +30,7 @@ internal sealed partial class InternalDurableActions(
     {
         var at = clock.GetUtcNow(); return at.AddTicks(-(at.Ticks % TimeSpan.TicksPerMicrosecond));
     }
-    internal ValueTask<DurableOperationKey> AcceptAsync(DurableChangeSetCommit accepted, ProviderInput subject,
+    internal ValueTask<DurableOperationKey> AcceptAsync(DurablePlanCommit accepted, ProviderInput subject,
         string action, string request, CancellationToken token) => serialization.RunAsync(
             new(accepted.DeploymentId, accepted.Generation, OperationId.Create("effect-" + request)),
             () => AcceptCoreAsync(accepted, subject, action, request, null, token), token);
@@ -39,7 +39,7 @@ internal sealed partial class InternalDurableActions(
         serialization.RunDeploymentAsync(deployment, call, token);
 
     // Caller owns the deployment gate. Catalog locks/uniqueness remain mandatory.
-    internal async ValueTask<DurableOperationKey> AcceptCoreAsync(DurableChangeSetCommit accepted, ProviderInput subject,
+    internal async ValueTask<DurableOperationKey> AcceptCoreAsync(DurablePlanCommit accepted, ProviderInput subject,
         string action, string request, string? actor, CancellationToken token)
     {
         if (actor is not null) PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);

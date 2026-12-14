@@ -119,7 +119,7 @@ internal sealed partial class InternalDurableActions
 
     private static bool SameConfirmationSource(DeploymentGenerationRow original, DeploymentGenerationRow fresh) =>
         original.DeploymentId == fresh.DeploymentId && original.Generation == fresh.Generation && original.PlanId == fresh.PlanId &&
-        original.ChangeSetId == fresh.ChangeSetId && original.Fingerprint == fresh.Fingerprint && original.GraphJson == fresh.GraphJson &&
+        original.Fingerprint == fresh.Fingerprint && original.GraphJson == fresh.GraphJson &&
         original.ConfigurationJson == fresh.ConfigurationJson && original.ProviderInputsJson == fresh.ProviderInputsJson &&
         original.EnvironmentRecordId == fresh.EnvironmentRecordId && original.ApplicationRecordId == fresh.ApplicationRecordId;
 

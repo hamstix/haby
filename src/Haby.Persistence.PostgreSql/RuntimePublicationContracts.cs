@@ -8,12 +8,12 @@ namespace Haby.Persistence.PostgreSql;
 
 internal enum RuntimePublicationOperation { PublishPermission, RevokePermission, RevokeBinding }
 internal enum RuntimePublicationOutcome { Published, Revoked, Unchanged, PreconditionFailed, BindingRevoked }
-internal sealed record RuntimePublicationOrigin(Guid Deployment, long Generation, Guid Plan, Guid ChangeSet,
+internal sealed record RuntimePublicationOrigin(Guid Deployment, long Generation, Guid Plan,
     DateTimeOffset CommittedAt, string CommitActor, Guid Environment, Guid Application, Guid ManagedWorkload,
     string Component, string Workload, string Document, string Fingerprint, Guid Checkpoint,
     long IdentityGeneration, string IdentityOperation, int Version = 1)
 {
-    internal DurableChangeSetCommit Accepted => new(DeploymentChangeSetId.Parse(ChangeSet.ToString()), DeploymentPlanId.Parse(Plan.ToString()),
+    internal DurablePlanCommit Accepted => new(DeploymentPlanId.Parse(Plan.ToString()),
         ApplicationDeploymentId.Parse(Deployment.ToString()), DeploymentGeneration.Create(Generation), CommittedAt, CommitActor);
 }
 internal sealed record RuntimePublicationRequest(string Key, RuntimePublicationOperation Operation, Guid Binding,

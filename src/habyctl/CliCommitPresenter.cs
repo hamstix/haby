@@ -2,10 +2,10 @@ using Haby.Operator.Contracts;
 
 namespace Haby.Cli;
 
-internal sealed record CliCommit(string ChangeSetId, string PlanId, string DeploymentId, long Generation,
+internal sealed record CliCommit(string PlanId, string DeploymentId, long Generation,
     string CommittedAtUtc, string TechnicalActorId);
 internal sealed record CliDesiredGeneration(string DeploymentId, long Generation, string DesiredPresence,
-    string ChangeSetId, string PlanId, string AcceptedAtUtc, string TechnicalActorId,
+    string PlanId, string AcceptedAtUtc, string TechnicalActorId,
     string EnvironmentRecordId, string EnvironmentId, CliReference Reference, CliProviderInput[] ProviderInputs, CliPlannedOperation[] Operations)
 {
     public CliWorkloadReview? WorkloadDescription { get; init; }
@@ -13,8 +13,12 @@ internal sealed record CliDesiredGeneration(string DeploymentId, long Generation
     public CliReusedResource[] RetainedResources { get; init; } = [];
 }
 internal sealed record CliCommitData(string StateMeaning, CliCommit? Commit,
-    CliDesiredGeneration? DesiredGeneration, long? ActualGeneration, CliGenerationProgress? Progress)
-{ public CliWorkloadStage? WorkloadStage { get; init; } public CliSubmissionProgress? WorkloadSubmission { get; init; } }
+    CliDesiredGeneration? DesiredGeneration, CliGenerationProgress? Progress)
+{
+    public CliWorkloadStage? WorkloadStage { get; init; }
+    public CliSubmissionProgress? WorkloadSubmission { get; init; }
+    public string? StaleReason { get; init; }
+}
 internal sealed record CliWorkloadStage(string Submission, long? AppliedGeneration);
 
 internal static class CommitPresentation
@@ -24,12 +28,8 @@ internal static class CommitPresentation
         CommitStatus.Committed => "committed",
         CommitStatus.Found => "found",
         CommitStatus.InvalidRequest => "invalidRequest",
-        CommitStatus.ChangeSetNotFound => "changeSetNotFound",
         CommitStatus.PlanNotFound => "planNotFound",
-        CommitStatus.PlanDoesNotBelongToChangeSet => "planDoesNotBelongToChangeSet",
-        CommitStatus.Closed => "closed",
         CommitStatus.Expired => "expired",
-        CommitStatus.ChangeSetStale => "changeSetStale",
         CommitStatus.ExecutionInProgress => "executionInProgress",
         CommitStatus.PlanStale => "planStale",
         CommitStatus.PlanInputUnavailable => "planInputUnavailable",
@@ -49,17 +49,29 @@ internal static class CommitPresentation
         return reply.Status is CommitStatus.Committed or CommitStatus.Found ? CliApplication.Success : CliApplication.Rejected;
     }
 
+    private static string? StaleReason(CommitReply reply) => (reply.Status, reply.StaleReason) switch
+    {
+        (CommitStatus.PlanStale, CommitPlanStaleReason.DeploymentPreconditionChanged) => "deploymentPreconditionChanged",
+        (CommitStatus.PlanStale, CommitPlanStaleReason.FrozenInputsChanged) => "frozenInputsChanged",
+        (not CommitStatus.PlanStale, CommitPlanStaleReason.Unspecified) => null,
+        _ => throw new InvalidDataException("Invalid stale Plan reason.")
+    };
+
     internal static CliCommitData Data(CommitReply reply) => new("desiredStateOnly",
-        reply.Commit is not { } c ? null : new(c.ChangeSetId, c.PlanId, c.DeploymentId, c.Generation,
+        reply.Commit is not { } c ? null : new(c.PlanId, c.DeploymentId, c.Generation,
             c.CommittedAtUtc, c.TechnicalActorId),
         reply.DesiredGeneration is not { } g ? null : new(g.DeploymentId, g.Generation,
             g.DesiredPresence == "Present" ? "present" : throw new InvalidDataException("Unsupported desired presence."),
-            g.ChangeSetId, g.PlanId, g.AcceptedAtUtc, g.TechnicalActorId, g.EnvironmentRecordId, g.EnvironmentId,
+            g.PlanId, g.AcceptedAtUtc, g.TechnicalActorId, g.EnvironmentRecordId, g.EnvironmentId,
             g.Reference is { } r ? new(r.ApplicationRecordId, r.RevisionNumber) : throw new InvalidDataException("Missing revision."),
             PlanningPresentation.ProviderInputs(g.ProviderInputs), PlanningPresentation.Operations(g.Operations))
         { WorkloadDescription = PlanningPresentation.WorkloadReview(g.WorkloadDescription), ReusedResources = PlanningPresentation.Reuse(g.ReusedResources), RetainedResources = PlanningPresentation.Reuse(g.RetainedResources) },
-        reply.HasActualGeneration ? reply.ActualGeneration : null, GenerationPresentation.Progress(reply.Progress))
-    { WorkloadSubmission = SubmissionPresentation.Progress(reply.WorkloadSubmission), WorkloadStage = reply.WorkloadStage is { } stage ? new(stage.Submission, stage.HasAppliedGeneration ? stage.AppliedGeneration : null) : null };
+        GenerationPresentation.Progress(reply.Progress))
+    {
+        StaleReason = StaleReason(reply),
+        WorkloadSubmission = SubmissionPresentation.Progress(reply.WorkloadSubmission),
+        WorkloadStage = reply.WorkloadStage is { } stage ? new(stage.Submission, stage.HasAppliedGeneration ? stage.AppliedGeneration : null) : null
+    };
 }
 
 internal sealed partial class CliJsonPresenter
@@ -83,14 +95,14 @@ internal sealed partial class CliTextPresenter
         if (data.Commit is { } c)
         {
             _output.WriteLine($"Desired state accepted: deployment {c.DeploymentId}; generation {c.Generation}");
-            _output.WriteLine($"ChangeSet: {c.ChangeSetId}; original Plan: {c.PlanId}");
+            _output.WriteLine($"Original Plan: {c.PlanId}");
             _output.WriteLine($"Committed UTC: {c.CommittedAtUtc}; technical actor: {c.TechnicalActorId}");
             _output.WriteLine("Commit records Pending work. This snapshot does not confirm applied infrastructure.");
         }
         if (data.DesiredGeneration is { } g)
         {
             _output.WriteLine($"Desired generation: {g.DeploymentId} {g.Generation}; presence: {g.DesiredPresence}");
-            _output.WriteLine($"ChangeSet: {g.ChangeSetId}; original Plan: {g.PlanId}");
+            _output.WriteLine($"Original Plan: {g.PlanId}");
             _output.WriteLine($"Environment: {g.EnvironmentId}; record: {g.EnvironmentRecordId}");
             _output.WriteLine($"Revision: {g.Reference.ApplicationRecordId} {g.Reference.RevisionNumber}");
             foreach (var node in g.Operations)
@@ -108,7 +120,7 @@ internal sealed partial class CliTextPresenter
             _output.WriteLine($"Workload submission: {stage.Submission}; AppliedGeneration: {stage.AppliedGeneration?.ToString() ?? "none"}. Readiness is not established by this snapshot; submission does not establish readiness.");
         PrintSubmissionProgress(data.WorkloadSubmission);
         PrintProgress(data.Progress);
-        if (data.ActualGeneration is { } actual) _output.WriteLine($"Actual desired generation: {actual}");
+        if (data.StaleReason is { } reason) _output.WriteLine($"Stale Plan reason: {reason}");
         return exit;
     }
 }

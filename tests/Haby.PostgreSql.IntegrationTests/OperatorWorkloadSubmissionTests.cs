@@ -14,6 +14,317 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class DurableDeploymentPlanningTests
 {
+    [Fact]
+    public Task Initial_direct_Workload_Plan_authorizes_exact_generation_publication_and_retirement() =>
+        CheckDirectWorkloadAsync(successor: false);
+
+    [Fact]
+    public Task Successor_direct_Workload_Plan_retains_exact_UID_and_predecessor_completion() =>
+        CheckDirectWorkloadAsync(successor: true);
+
+    [Fact]
+    public Task Corrective_direct_Workload_Plan_preserves_confirmed_UID_and_retires_incomplete_predecessor() =>
+        CheckDirectWorkloadAsync(successor: true, corrective: true);
+
+    [Fact]
+    public Task Applied_Workload_replacement_keeps_generation_one_proof_while_advancing_two_to_three() =>
+        CheckDirectWorkloadAsync(successor: true, replaceApplied: true);
+
+    private async Task CheckDirectWorkloadAsync(bool successor, bool corrective = false, bool replaceApplied = false)
+    {
+        var deployment = new ConfiguredSubmissionFixture { Pending = corrective, ProgressDeadlineExceeded = corrective };
+        var identity = new IdentityFixture();
+        var update = new UpdateSubmissionFixture();
+        IInternalActionHandler[] handlers = [deployment, identity, update];
+        System.Text.Json.Nodes.JsonNode? envelope = null;
+        await InternalScenarioAsync(initialOnly: true, configureManifest: e =>
+        {
+            ConfiguredDocuments(e);
+            envelope = e.DeepClone();
+        }, acceptGeneration: async (services, environment, revision) =>
+        {
+            var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            await using var catalog = await factory.CreateDbContextAsync();
+            var connection = catalog.Database.GetConnectionString()!;
+            await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection,
+                "--Haby:Tls:Enabled=false", "--Haby:Port=0"], registrations => registrations.AddSingleton<InternalDurableActions>(p => new(
+                    p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), handlers,
+                    p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(),
+                    p.GetRequiredService<DurableActionAdmission>(), p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
+                    configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>())));
+            await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+            var client = OperatorTestCredentials.Client(channel);
+            var planner = host.Services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, revision,
+                new DeploymentPrecondition.ExpectedAbsence(), "planner", handlers, default)).Plan);
+            Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new PlanRequest { PlanId = plan.Id.ToString() })).Status);
+            var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(host.Services.GetRequiredService<IDurableDesiredStateCommitter>());
+            var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id,
+                "committer", default, handlers)).Commit;
+
+            Assert.Equal(plan.Id, accepted.PlanId);
+            var target = new GenerationRequest { DeploymentId = accepted.DeploymentId.ToString(), Generation = accepted.Generation.Value };
+            await using (var read = await factory.CreateDbContextAsync())
+            {
+                var unrelated = accepted with { PlanId = DeploymentPlanId.New() };
+                await Assert.ThrowsAsync<InvalidDataException>(() => InternalGenerationAuthority.RequireStageAsync(read, unrelated, default));
+                Assert.Empty(await read.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync());
+            }
+            var early = await client.SubmitGenerationAsync(target);
+            Assert.Equal("execution-not-admitted", early.Reason);
+            Assert.Equal(0, deployment.Writes);
+            Assert.Equal(0, identity.Writes);
+            var execution = await client.ExecuteGenerationAsync(target);
+            Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
+            Assert.NotNull(execution.Progress.ResourcesReady);
+            Assert.False(execution.Progress.HasAppliedGeneration);
+            var submitted = await client.SubmitGenerationAsync(target);
+            Assert.Equal("submitted", submitted.Outcome);
+            Assert.Equal(target.DeploymentId, submitted.Progress.DeploymentId);
+            Assert.Equal(target.Generation, submitted.Progress.Generation);
+            Assert.NotEmpty(submitted.Progress.SubmittedId);
+            Assert.False(submitted.Progress.HasAppliedGeneration);
+            Assert.Equal("available", Assert.Single(submitted.Progress.Members).RuntimeAuthority);
+            var waited = await client.WaitGenerationAsync(new()
+            {
+                DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "direct-plan-applied",
+                Settings = new() { MaximumRounds = 1 }
+            });
+            Assert.Equal(!corrective, waited.CurrentApplied);
+            Assert.Equal(!corrective, waited.RetirementCompleted);
+            if (corrective) Assert.Equal("progress-deadline", Assert.Single(waited.Members).Code);
+            Assert.Equal(1, deployment.Writes);
+            Assert.Equal(1, identity.Writes);
+
+            await using var verify = await factory.CreateDbContextAsync();
+            Assert.Equal(corrective ? null : (long?)target.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+            var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync();
+            Assert.Equal(Guid.Parse(plan.Id.ToString()), source.PlanId);
+            var proof = corrective ? null : await InitialRetirementCompletion.RequireProofAsync(verify, source, default);
+            if (proof is not null)
+            {
+                Assert.Equal(source.PlanId, proof.Plan);
+                Assert.NotEmpty(proof.Publications);
+            }
+
+            if (!successor) return accepted;
+
+            var pending = accepted;
+            if (replaceApplied)
+            {
+                var provisionalEnvelope = envelope!.DeepClone();
+                provisionalEnvelope["applicationVersion"] = "unused-direct-successor";
+                provisionalEnvelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =
+                    "registry.example/app:unused";
+                var provisional = await client.ImportAsync(new()
+                { OriginalEnvelope = Google.Protobuf.ByteString.CopyFromUtf8(provisionalEnvelope.ToJsonString()) });
+                Assert.Equal(ImportReply.OutcomeOneofCase.Created, provisional.OutcomeCase);
+                var input = provisional.Created.Revision.Reference;
+                var proposed = await planner.CreateDirectPlanAsync(environment,
+                    ManifestRevisionRef.Create(ApplicationRecordId.Parse(input.ApplicationRecordId), ManifestRevisionNumber.Create(input.RevisionNumber)),
+                    new DeploymentPrecondition.ExpectedGeneration(accepted.Generation), "planner", handlers, default);
+                var unused = Assert.IsType<DurablePlan>(proposed.Plan);
+                pending = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(unused.Id,
+                    "pending", default, handlers)).Commit;
+                Assert.Equal(2, pending.Generation.Value);
+            }
+            envelope!["applicationVersion"] = "direct-successor";
+            envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =
+                "registry.example/app:v2";
+            var imported = await client.ImportAsync(new()
+            { OriginalEnvelope = Google.Protobuf.ByteString.CopyFromUtf8(envelope.ToJsonString()) });
+            Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+            var revised = imported.Created.Revision.Reference;
+            var nextRevision = ManifestRevisionRef.Create(ApplicationRecordId.Parse(revised.ApplicationRecordId),
+                ManifestRevisionNumber.Create(revised.RevisionNumber));
+            var nextPlan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, nextRevision,
+                new DeploymentPrecondition.ExpectedGeneration(pending.Generation), "planner", handlers, default,
+                corrective ? accepted.DeploymentId : null)).Plan);
+            if (corrective)
+            {
+                var original = Assert.IsType<CorrectiveInventory>(nextPlan.Graph.Correction).Document;
+                Assert.Equal(source.PlanId, original.OriginalPlan);
+                Assert.Null(original.LastApplied);
+            }
+            else
+            {
+                var baseline = Assert.IsType<WorkloadUpdateInventory>(nextPlan.Graph.WorkloadUpdate).Document;
+                Assert.Equal(source.PlanId, baseline.Plan);
+                Assert.Equal(proof!.Id, baseline.Completion);
+                Assert.Equal(accepted.Generation.Value, baseline.BaselineGeneration);
+                Assert.Equal(replaceApplied ? 2L : null, baseline.ReplacedDesiredGeneration);
+                Assert.Equal(replaceApplied ? 3 : 2, baseline.TargetGeneration);
+            }
+            Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new PlanRequest { PlanId = nextPlan.Id.ToString() })).Status);
+            var next = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(nextPlan.Id,
+                "committer", default, handlers)).Commit;
+            Assert.Equal(accepted.DeploymentId, next.DeploymentId);
+            if (replaceApplied)
+            {
+                Assert.Equal(3, next.Generation.Value);
+                await using var before = await factory.CreateDbContextAsync();
+                var owner = await before.ApplicationDeployments.AsNoTracking().SingleAsync();
+                Assert.Equal(1, owner.AppliedGeneration);
+                Assert.Equal(3, owner.DesiredGeneration);
+                var link = Assert.Single(await before.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().ToArrayAsync());
+                Assert.Equal(2, link.Generation);
+                Assert.Equal(3, link.SuccessorGeneration);
+                Assert.Equal(pending, Assert.IsType<DurableCommitResult.Committed>(
+                    await committer.CommitDirectPlanAsync(pending.PlanId, "inert-replay", default, handlers)).Commit);
+                Assert.NotEqual(GenerationExecutionStatus.ResourcesReady, (await client.ExecuteGenerationAsync(new()
+                { DeploymentId = pending.DeploymentId.ToString(), Generation = pending.Generation.Value })).Status);
+            }
+            var nextTarget = new GenerationRequest { DeploymentId = next.DeploymentId.ToString(), Generation = next.Generation.Value };
+            Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await client.ExecuteGenerationAsync(nextTarget)).Status);
+            var nextSubmitted = await client.SubmitGenerationAsync(nextTarget);
+            Assert.True(nextSubmitted.Outcome == "submitted", $"{nextSubmitted.Outcome}/{nextSubmitted.Stage}/{nextSubmitted.Reason}");
+            Assert.False(nextSubmitted.Progress.AppliedGeneration == nextTarget.Generation);
+            var nextWait = await client.WaitGenerationAsync(new()
+            {
+                DeploymentId = nextTarget.DeploymentId, Generation = nextTarget.Generation, RequestId = "direct-successor-applied",
+                Settings = new() { MaximumRounds = 1 }
+            });
+            Assert.True(nextWait.CurrentApplied && nextWait.RetirementCompleted, $"{nextWait.Outcome}/{nextWait.CompletionReason}");
+            Assert.Equal(1, deployment.Writes);
+            Assert.Equal(1, identity.Writes);
+            Assert.Equal(1, update.Writes);
+            await using var completed = await factory.CreateDbContextAsync();
+            var facts = await completed.OperationOutputs.AsNoTracking().Where(x => x.Generation == nextTarget.Generation).ToArrayAsync();
+            var receipt = DeploymentIntents.DecodeReceipt(Assert.Single(facts).Payload);
+            Assert.Equal("deployment-uid", receipt.Uid);
+            Assert.Equal("registry.example/app:v2", receipt.Projection.Image);
+            Assert.Equal(nextTarget.Generation, (await completed.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+            var nextSource = await completed.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == nextTarget.Generation);
+            Assert.Equal(Guid.Parse(nextPlan.Id.ToString()), (await InitialRetirementCompletion.RequireProofAsync(completed, nextSource, default)).Plan);
+            if (corrective)
+            {
+                Assert.False(await completed.GenerationStageCheckpoints.AsNoTracking().AnyAsync(x =>
+                    x.Generation == target.Generation && x.Stage == InitialRetirementCompletion.Stage));
+                Assert.Equal(source.PlanId, (await InternalGenerationAuthority.RequireStageReadAsync(completed, source, default)).PlanId);
+            }
+            else Assert.Equal(proof!.Id, (await InitialRetirementCompletion.RequireProofAsync(completed, source, default)).Id);
+            if (replaceApplied)
+            {
+                Assert.False(await completed.DurableOperationAttempts.AnyAsync(x => x.Generation == pending.Generation.Value));
+                Assert.False(await completed.GenerationStageCheckpoints.AnyAsync(x => x.Generation == pending.Generation.Value));
+            }
+
+            return next;
+
+        });
+    }
+
+    [Theory]
+    [InlineData("unused")]
+    [InlineData("active")]
+    [InlineData("submitted")]
+    [InlineData("uncertain")]
+    public async Task Replace_unused_direct_Workload_generation_fences_original_control_plane(string state)
+    {
+        var deployment = new ConfiguredSubmissionFixture { LoseResponse = state == "uncertain" };
+        IInternalActionHandler[] handlers = [deployment, new IdentityFixture()];
+        System.Text.Json.Nodes.JsonNode? envelope = null;
+        await InternalScenarioAsync(initialOnly: true, configureManifest: e => envelope = e.DeepClone(),
+            acceptGeneration: async (services, environment, revision) =>
+        {
+            var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            await using var catalog = await factory.CreateDbContextAsync();
+            var connection = catalog.Database.GetConnectionString()!;
+            await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection,
+                "--Haby:Tls:Enabled=false", "--Haby:Port=0"], registrations => registrations.AddSingleton<InternalDurableActions>(p => new(
+                    p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), handlers,
+                    p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(),
+                    p.GetRequiredService<DurableActionAdmission>(), p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
+                    configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>())));
+            await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+            var client = OperatorTestCredentials.Client(channel);
+            var planner = host.Services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(host.Services.GetRequiredService<IDurableDesiredStateCommitter>());
+            var originalPlan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, revision,
+                new DeploymentPrecondition.ExpectedAbsence(), "planner", handlers, default)).Plan);
+            var original = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(originalPlan.Id,
+                "original", default, handlers)).Commit;
+            var oldTarget = new GenerationRequest { DeploymentId = original.DeploymentId.ToString(), Generation = original.Generation.Value };
+            envelope!["applicationVersion"] = "unused-replacement";
+            envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =
+                "registry.example/app:replacement";
+            var imported = await client.ImportAsync(new()
+            { OriginalEnvelope = Google.Protobuf.ByteString.CopyFromUtf8(envelope.ToJsonString()) });
+            var revised = imported.Created.Revision.Reference;
+            var nextRevision = ManifestRevisionRef.Create(ApplicationRecordId.Parse(revised.ApplicationRecordId),
+                ManifestRevisionNumber.Create(revised.RevisionNumber));
+            var expected = new DeploymentPrecondition.ExpectedGeneration(original.Generation);
+            var proposal = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, nextRevision,
+                expected, "planner", handlers, default)).Plan);
+            Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new PlanRequest { PlanId = proposal.Id.ToString() })).Status);
+            if (state != "unused")
+            {
+                Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await client.ExecuteGenerationAsync(oldTarget)).Status);
+                if (state == "submitted") Assert.Equal("submitted", (await client.SubmitGenerationAsync(oldTarget)).Outcome);
+                if (state == "uncertain") Assert.Equal("stopped", (await client.SubmitGenerationAsync(oldTarget)).Outcome);
+                var refusal = await committer.CommitDirectPlanAsync(proposal.Id, "replacement", default, handlers);
+                if (state is "active" or "uncertain") Assert.IsType<DurableCommitResult.ExecutionInProgress>(refusal);
+                else Assert.IsType<DurableCommitResult.PlanStale>(refusal);
+                await using var unchanged = await factory.CreateDbContextAsync();
+                Assert.Empty(await unchanged.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().ToArrayAsync());
+                Assert.Equal(1, (await unchanged.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
+                Assert.Equal(state is "submitted" or "uncertain" ? 1 : 0, deployment.Writes);
+                if (state == "uncertain")
+                    Assert.Contains(await unchanged.DurableOperationAttempts.AsNoTracking().ToArrayAsync(),
+                        x => x.Generation == oldTarget.Generation && x.DispatchedAt != null && x.Outcome == nameof(DurableAttemptOutcome.Uncertain));
+                return original;
+            }
+
+            var replacement = Assert.IsType<DurableCommitResult.Committed>(
+                await committer.CommitDirectPlanAsync(proposal.Id, "replacement", default, handlers)).Commit;
+            Assert.Equal(original.DeploymentId, replacement.DeploymentId);
+            Assert.Equal(2, replacement.Generation.Value);
+            Assert.Equal(original, Assert.IsType<DurableCommitResult.Committed>(
+                await committer.CommitDirectPlanAsync(originalPlan.Id, "inert-replay", default, handlers)).Commit);
+            await using (var pending = await factory.CreateDbContextAsync())
+            {
+                var link = await pending.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().SingleAsync();
+                Assert.Equal(1, link.Generation);
+                Assert.Equal(2, link.SuccessorGeneration);
+                Assert.Null((await pending.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                Assert.Empty(await pending.DurableOperationAttempts.AsNoTracking().ToArrayAsync());
+            }
+            Assert.NotEqual(GenerationExecutionStatus.ResourcesReady, (await client.ExecuteGenerationAsync(oldTarget)).Status);
+            Assert.NotEqual("submitted", (await client.SubmitGenerationAsync(oldTarget)).Outcome);
+            var oldWait = await client.WaitGenerationAsync(new()
+            {
+                DeploymentId = oldTarget.DeploymentId, Generation = oldTarget.Generation, RequestId = "old-fenced",
+                Settings = new() { MaximumRounds = 1 }
+            });
+            Assert.False(oldWait.CurrentApplied);
+            var oldResume = await client.ResumeGenerationAsync(new()
+            {
+                DeploymentId = oldTarget.DeploymentId, Generation = oldTarget.Generation, RequestId = "old-resume-fenced",
+                Members = { new GenerationResumeMember { Subject = "Workload/api/main", ExpectedAttemptId = Guid.NewGuid().ToString() } }
+            });
+            Assert.False(oldResume.CurrentApplied);
+            Assert.NotEqual("resumed", oldResume.Outcome);
+            Assert.Equal(0, deployment.Writes);
+
+            var target = new GenerationRequest { DeploymentId = replacement.DeploymentId.ToString(), Generation = replacement.Generation.Value };
+            Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await client.ExecuteGenerationAsync(target)).Status);
+            Assert.Equal("submitted", (await client.SubmitGenerationAsync(target)).Outcome);
+            var applied = await client.WaitGenerationAsync(new()
+            {
+                DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "replacement-ready",
+                Settings = new() { MaximumRounds = 1 }
+            });
+            Assert.True(applied.CurrentApplied && applied.RetirementCompleted, $"{applied.Outcome}/{applied.CompletionReason}");
+            await using var verify = await factory.CreateDbContextAsync();
+            Assert.Equal(2, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+            Assert.False(await verify.GenerationStageCheckpoints.AnyAsync(x => x.Generation == 1));
+            Assert.Equal(1, deployment.Writes);
+            return replacement;
+        });
+    }
+
     [Theory]
     [InlineData(true, true, false, false)]
     [InlineData(false, true, true, false)]
@@ -43,7 +354,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 }, resourcesJson: """{"requests":{"cpu":"250m","memory":"128Mi"},"limits":{"cpu":"1","memory":"512Mi"}}""",
                 acceptGeneration: async (services, environment, reference) =>
                 {
-                    DurableChangeSetCommit? accepted = null;
+                    DurablePlanCommit? accepted = null;
                     await HostFailureDiagnostics.RunAsync(async defer =>
                     {
                         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -69,22 +380,20 @@ public sealed partial class DurableDeploymentPlanningTests
                         var channel = GrpcChannel.ForAddress(host.Urls.Single());
                         defer(() => { channel.Dispose(); return ValueTask.CompletedTask; });
                         var client = OperatorTestCredentials.Client(channel);
-                        var changeRequest = new CreateChangeSetRequest
+                        var planRequest = new CreatePlanRequest
                         {
                             EnvironmentId = environmentKey,
                             Reference = new() { ApplicationRecordId = reference.ApplicationRecordId.ToString(), RevisionNumber = reference.RevisionNumber.Value },
                             Precondition = baseline is null ? PlanningPrecondition.ExpectedAbsence : PlanningPrecondition.ExpectedGeneration
                         };
-                        if (baseline is not null) changeRequest.ExpectedGeneration = baseline.Value;
-                        diagnostic.At(SubmissionCheckpoint.ChangeSet);
-                        var change = (await client.CreateChangeSetAsync(changeRequest)).ChangeSet;
+                        if (baseline is not null) planRequest.ExpectedGeneration = baseline.Value;
                         diagnostic.At(SubmissionCheckpoint.Plan);
-                        var plan = await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = change.ChangeSetId });
+                        var plan = await client.CreatePlanAsync(planRequest);
                         diagnostic.At(SubmissionCheckpoint.PlanStatus);
                         Assert.Equal(PlanningStatus.Planned, plan.Status);
                         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new PlanRequest { PlanId = plan.Plan.PlanId })).Status);
                         diagnostic.At(SubmissionCheckpoint.Commit);
-                        var commit = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId });
+                        var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
                         diagnostic.At(SubmissionCheckpoint.CommitStatus);
                         Assert.Equal(CommitStatus.Committed, commit.Status);
                         var request = new GenerationRequest { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation };
@@ -194,7 +503,7 @@ public sealed partial class DurableDeploymentPlanningTests
                             Assert.Equal("partial", firstProgress);
                             diagnostic.At(SubmissionCheckpoint.RevokePrepare);
                             var permissions = await host.Services.GetRequiredService<InternalRuntimePublication>().PreparationRequestsAsync(
-                                new(DeploymentChangeSetId.Parse(commit.Commit.ChangeSetId), DeploymentPlanId.Parse(commit.Commit.PlanId), ApplicationDeploymentId.Parse(request.DeploymentId),
+                                new(DeploymentPlanId.Parse(commit.Commit.PlanId), ApplicationDeploymentId.Parse(request.DeploymentId),
                                     DeploymentGeneration.Create(request.Generation), DateTimeOffset.Parse(commit.Commit.CommittedAtUtc), commit.Commit.TechnicalActorId), "test-revoke", default);
                             diagnostic.At(SubmissionCheckpoint.RevokeRead);
                             var original = (await host.Services.GetRequiredService<InternalRuntimePublication>().ReadAsync(permissions[0].Key, default))!;
@@ -338,7 +647,7 @@ public sealed partial class DurableDeploymentPlanningTests
                             }
                         }, () => HostFailurePhase.Catalog, () => null, diagnostic.Record);
                         diagnostic.At(SubmissionCheckpoint.ReturnCommit);
-                        accepted = new DurableChangeSetCommit(DeploymentChangeSetId.Parse(commit.Commit.ChangeSetId), DeploymentPlanId.Parse(commit.Commit.PlanId),
+                        accepted = new DurablePlanCommit( DeploymentPlanId.Parse(commit.Commit.PlanId),
                             ApplicationDeploymentId.Parse(request.DeploymentId), DeploymentGeneration.Create(request.Generation), DateTimeOffset.Parse(commit.Commit.CommittedAtUtc), commit.Commit.TechnicalActorId);
                     }, () => HostFailurePhase.Catalog, () => null, diagnostic.Record);
                     diagnostic.At(SubmissionCheckpoint.ScenarioCleanup);
@@ -378,14 +687,13 @@ public sealed partial class DurableDeploymentPlanningTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);
-            var change = (await client.CreateChangeSetAsync(new CreateChangeSetRequest
+            var plan = await client.CreatePlanAsync(new CreatePlanRequest
             {
                 EnvironmentId = environmentKey,
                 Reference = new() { ApplicationRecordId = reference.ApplicationRecordId.ToString(), RevisionNumber = reference.RevisionNumber.Value },
                 Precondition = PlanningPrecondition.ExpectedAbsence
-            })).ChangeSet;
-            var plan = await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = change.ChangeSetId });
-            var commit = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId });
+            });
+            var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
             Assert.Equal(CommitStatus.Committed, commit.Status);
             var request = new GenerationRequest { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation };
             if (!corrupt)
@@ -440,7 +748,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().Where(x => x.Stage == "WorkloadsSubmitted").ToArrayAsync());
                 Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
             }
-            return new(DeploymentChangeSetId.Parse(commit.Commit.ChangeSetId), DeploymentPlanId.Parse(commit.Commit.PlanId), ApplicationDeploymentId.Parse(request.DeploymentId),
+            return new(DeploymentPlanId.Parse(commit.Commit.PlanId), ApplicationDeploymentId.Parse(request.DeploymentId),
                 DeploymentGeneration.Create(request.Generation), DateTimeOffset.Parse(commit.Commit.CommittedAtUtc), commit.Commit.TechnicalActorId);
         });
     }

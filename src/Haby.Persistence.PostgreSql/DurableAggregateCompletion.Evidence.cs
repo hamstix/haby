@@ -15,8 +15,7 @@ internal static partial class DurableAggregateCompletion
         graph.ValidateReferences(inputs);
         if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != source.Fingerprint)
             throw new InvalidDataException("Resource management inputs differ from accepted Plan.");
-        var commit = await db.ChangeSetCommits.AsNoTracking().SingleOrDefaultAsync(x => x.ChangeSetId == source.ChangeSetId &&
-            x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.PlanId == source.PlanId, token)
+        var commit = await db.DeploymentPlanCommits.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.PlanId == source.PlanId, token)
             ?? throw new InvalidDataException("Missing Resource management acceptance.");
         return requests.Select(x =>
         {

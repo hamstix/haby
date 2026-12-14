@@ -24,14 +24,25 @@ roles. Decide separately how previous test resources are handled. Current-build
 restart and backup/restore retain graph, inputs, attempts and recovery decisions.
 See [the graph design](104-durable-operation-graph.md).
 
+Before upgrading to [direct Plans](../adr/0071-direct-plans-and-workload-adoption.md),
+stop the old Host and back up the catalog. The retirement migration refuses legacy
+ChangeSet and ImportRequest history, Plan closure records and legacy protected
+credential stages, including orphan stages, before dropping their tables or links.
+If it refuses, keep the backup and use the original build to inspect it. Explicitly
+initialize a separately named empty catalog for the new build. Migration can
+preserve Plan and acceptance state in a direct-only catalog that uses the current
+durable input and proof format. Catalogs created by unpublished intermediate
+builds with the retired proof fields require a separate fresh catalog. Both the
+upgrade and a fresh catalog initialization leave external resources untouched.
+
 The operator host and `habyctl` are an internal alpha interface for a single
 Haby instance. The host listens only on IPv4 loopback with HTTP/2. TLS is
-enabled by default and can be explicitly disabled for local debugging. It
-has no application authentication or authorization and is unsuitable for broad
-or remote exposure. Its protobuf contract may change before M4. It validates,
+enabled by default and can be explicitly disabled for local debugging. Administrative
+RPCs require an operator credential with the required authority, including on loopback.
+This interface is intended for local use. Its protobuf contract may change before M4. It validates,
 imports, reads immutable manifest revisions and previews one supported database
 Resource against hypothetical request metadata. It also creates and reads durable
-ChangeSets and Plans, checks exact planning inputs, closes Plans and explicitly
+Plans, checks exact planning inputs and explicitly
 commits desired state with Pending work. Explicit operation execution supports
 standalone database creation or the accepted five-step database/login pair.
 Manual assignment after uncertainty remains standalone database-create only.
@@ -55,8 +66,8 @@ is requested.
 ### Alpha JSON result envelope
 
 Every result from `manifest validate`, `manifest import`, `manifest revision get`,
-`manifest revision preview`, `changeset create|get`, `plan create|get|check|close`,
-`changeset commit`, `changeset commit get`, `deployment generation get`,
+`manifest revision preview`, `plan create|get|check|commit`,
+`deployment generation get`,
 `operation execute|get`, `operation recovery inspect|assign-existing`, `config view` and `config current-context` emits one
 complete JSON object and one newline to stdout with these ordered fields:
 
@@ -123,7 +134,7 @@ contexts:
 The `environmentId` is the logical EnvironmentId from ADR-016: a registry-local,
 unique lowercase kebab-case key of at most 64 ASCII characters, such as `pilot`.
 It is not the persisted UUIDv7 EnvironmentRecordId or a display name. The server
-resolves it to an existing persisted Environment for `changeset create`; it never
+resolves it to an existing persisted Environment for `plan create`; it never
 creates one or selects a default. Manifest RPCs do not receive this context field. The configuration supports redacted instance `token` or `tokenFile` credentials.
 HTTPS endpoints may be remote; HTTP requires loopback or explicit instance
 `allowInsecureHttp: true` for an isolated contour. No user information, path,
@@ -375,7 +386,7 @@ The CLI reads at most 16 KiB, accepts UTF-8 with or without a BOM, and rejects
 unknown fields, including any secret or connection string. The server validates
 the typed context again. A successful result says it **would create one database**
 with the selected alias and exact metadata. It is hypothetical, cannot be
-applied, and creates no ChangeSet, Plan, deployment, generation or target
+applied, and creates no Plan, deployment, generation or target
 database. This context is never saved as authoritative Provider state; the
 later active pilot requires server-owned
 durable inputs and a separately accepted Plan.
@@ -404,10 +415,9 @@ above, plus an operator-prepared Environment and exact Provider configuration:
 Use the single `postgresql.database/v1alpha1` Resource envelope shown above, with
 no Components, exports or Parameters and only a valid literal database `name`.
 An unsupported declaration returns `unsupportedShape`. Create intent explicitly
-with `--expected-absence`; generation preconditions and unspecified preconditions
-are rejected by the server. Every planning command requires a selected context;
-`HABY_OPERATOR_URL` alone is insufficient. For ID-based reads/checks/closure, the
-context selects the registry; returned records retain their own Environment.
+with `--expected-absence`. Select a context for each planning command.
+`HABY_OPERATOR_URL` alone does not select one. The context selects the registry
+for ID-based reads and checks, and records retain their own Environment.
 
 With `config.yaml` selecting the prepared `pilot` Environment, run the published
 executable (PowerShell, from the repository root):
@@ -416,23 +426,16 @@ executable (PowerShell, from the repository root):
 $cli = (Resolve-Path .\.artifacts\aot\win-x64\habyctl.exe).Path
 $import = & $cli manifest import .\manifest-envelope.json --config .\config.yaml -o json | ConvertFrom-Json
 $reference = $import.data.revision.reference
-$change = & $cli changeset create $reference.applicationRecordId $reference.revisionNumber --expected-absence --config .\config.yaml -o json | ConvertFrom-Json
-$changeId = $change.data.changeSet.changeSetId
-& $cli changeset get $changeId --config .\config.yaml
-$planned = & $cli plan create $changeId --config .\config.yaml -o json | ConvertFrom-Json
+$planned = & $cli plan create $reference.applicationRecordId $reference.revisionNumber --expected-absence --config .\config.yaml -o json | ConvertFrom-Json
 $planId = $planned.data.plan.planId
 & $cli plan get $planId --config .\config.yaml
 & $cli plan check $planId --config .\config.yaml -o json
-& $cli plan close $planId --config .\config.yaml
-& $cli plan get $planId --config .\config.yaml -o json
-& $cli plan check $planId --config .\config.yaml # closed; expected exit 1
 ```
 
-Check each exit code before using a result in automation. `changeset create` and
-`plan create` create new immutable identities on each successful call. To recreate
-a stale Plan, call `plan create` again with the same ChangeSet ID. A changed alias
-makes the old Plan `planStale`; the new Plan pins the new exact revision. It never
-rewrites the old Plan. A stale ChangeSet instead requires new intent.
+Check each exit code before using a result in automation. Each successful
+`plan create` produces an immutable Plan. To replace a stale Plan, propose
+the exact revision and current precondition again. A changed alias makes an
+old Plan stale, and the next Plan pins the newly resolved exact revision.
 
 `plan create` and `plan get` include server-owned `intendedWork` alongside the
 Plan identity, fingerprint, current status, Environment and exact pinned Provider
@@ -455,7 +458,7 @@ the `postgres_demo_db` example; actual IDs and timestamps are also printed):
 
 ```text
 current
-Plan: <plan-id>; ChangeSet: <change-set-id>
+Plan: <plan-id>
 Environment: pilot; record: <environment-record-id>
 Revision: <application-record-id> 1
 Provider: postgresql.primary -> <provider-instance-id> revision 1; implementation: haby.postgresql.database/v1alpha1
@@ -470,9 +473,8 @@ The corresponding JSON fragment under `data.plan` is:
 ```
 
 A description read contacts no Provider, resolves no secrets and changes no catalog
-state. Intended work is independent from the current-state check: stale, expired
-and closed Plans may still describe their original action without becoming
-committable. Missing revision input, decoding/identity/version failures,
+state. A saved stale or expired Plan can still describe its original action.
+Commit still checks current inputs and expiry. Missing revision input, decoding/identity/version failures,
 unsupported shapes and inconsistent pinned inputs return bounded description statuses `revisionNotFound`, `inputCorrupt`,
 `unsupportedShape` or `pinnedInputMismatch`, with no action, raw payload or exception.
 The available Plan identity and current status remain visible. A CLI talking to an
@@ -492,68 +494,38 @@ restore trusted backups. A cross-cutting integrity policy for import, planning,
 commit and execution is a separate decision; this slice adds no checksum or
 migration and does not mark legacy revisions unavailable for lacking a checksum.
 
-A Plan expires 24 hours after creation, with its expiry persisted at creation.
-`plan get` returns its immutable snapshot plus its current evaluated status,
-including closed or expired records (exit 0 when the record exists).
-`plan check` returns exit 0 only for `current`; closed, expired, stale and unavailable
-inputs are typed rejections (exit 1). Existing precedence is expiry before closure,
-then ChangeSet staleness, then exact-input comparison. `plan close` is idempotent:
-`closed` and `alreadyClosed` succeed; a missing Plan is rejected. Closure never
-accepts desired state, changes generations, queues operations or invokes a Provider.
+A Plan expires 24 hours after creation. `plan get` returns the immutable
+snapshot while it exists. `plan check` returns exit 0 only for `current`.
+Expired, stale and unavailable inputs are typed refusals. The Host
+automatically removes expired, unaccepted Plans and their private candidates.
 
-Both text and JSON expose exact revision, Environment record/key (Plan), Provider
-instance/configuration revision/implementation, fingerprint, creation/expiry and
-closure metadata. JSON uses the versioned envelope with `data.changeSet` or
-`data.plan` and source-generated DTO metadata. Actors are always the Host's
-`haby-alpha-operator-host`, never a caller-provided human identity. Ordinary output
-contains no Provider payload, SecretRef material, credential or driver error.
-Malformed canonical IDs return `invalidRequest`; missing Environment, revision,
-ChangeSet, Plan or alias and unsupported inputs remain typed results. An unknown
-server status is a safe local error. Execution is a separate explicit command below;
-recovery is a separate explicit workflow below.
+Text and JSON expose the exact revision, Environment record and key, pinned
+Provider configuration and implementation, fingerprint, creation and expiry.
+JSON uses the versioned envelope with `data.plan`. The authenticated server
+assigns the technical actor. Output excludes Provider payloads, protected
+material and driver errors. An unknown server status is a safe local error.
 
 ### Explicit desired-state acceptance
 
-With the same prepared Environment, sealed Provider configuration revision and alias,
-create a ChangeSet and a current Plan as above. Keep the Plan open if accepting it;
-`plan close` is an alternative to commit, not a prerequisite. Run:
+With the same prepared Environment, sealed Provider configuration revision
+and alias, create and check a Plan as above. Commit its exact Plan ID:
 
 ```powershell
-$accepted = & $cli changeset commit $changeId --plan $planId --config .\config.yaml -o json | ConvertFrom-Json
-& $cli changeset commit get $changeId --config .\config.yaml
+$accepted = & $cli plan commit $planId --config .\config.yaml -o json | ConvertFrom-Json
 $deploymentId = $accepted.data.commit.deploymentId
 & $cli deployment generation get $deploymentId 1 --config .\config.yaml -o json
 ```
 
-Check the exit code before consuming each response. Both ChangeSet and Plan IDs
-are required. The CLI never chooses a latest Plan or replans. The IDs address
-stored records in the selected registry; the context's Environment does not
-reassign or authorize access to those records. All three commands require a
-selected context, just like durable planning.
+Commit atomically accepts a desired generation and its Pending work. It
+leaves Applied unset for a first generation and performs no Provider
+mutation. Execute the desired generation separately.
 
-A successful commit atomically persists exactly one desired generation `1`, one
-immutable ChangeSetCommit and one Pending Create operation. It leaves
-AppliedGeneration absent and performs no Provider contact, secret-material read,
-execution attempt or dispatch. The target database has not been created.
-Execution is a separate explicit step below. Generation `2`, updates,
-removal, bootstrap and background work remain outside this surface.
-No schema migration is needed for these adapters.
-
-If the response is lost, repeat the **same ChangeSet ID**, or read it with
-`changeset commit get`. Retry returns the original commit, including its original
-Plan ID, time and server technical actor, even if another Plan ID is supplied or
-inputs have since changed. It creates no second generation, commit or operation.
-IDs must still be canonical UUIDv7 values. Do not create a new ChangeSet to retry
-a committed one. Competing ExpectedAbsence ChangeSets for one deployment have one
-winner; the loser receives `changeSetStale`, with `actualGeneration` when known.
-
-Before a first acceptance, wrong-ChangeSet Plans, closed/expired Plans, unavailable
-inputs, stale inputs and unsupported pilot shapes/preconditions remain typed
-rejections. `changeSetStale` requires new intent; `planStale` permits a new Plan
-for still-valid intent. Rejections leave no partial desired state. Public creation
-already rejects unsupported shapes/preconditions before an executable Plan exists.
-`commitNotFound` and `generationNotFound` are typed read outcomes; malformed or
-missing IDs or a non-positive generation return `invalidRequest` at the API boundary.
+If the response is lost, repeat `plan commit` for the **same Plan ID**.
+Replay returns its original acceptance, including the generation, actor and
+timestamp. It creates no second generation or operation. Competing
+ExpectedAbsence Plans can coexist before Commit. When one commits, the
+other becomes stale. A stale Plan requires a fresh Plan with a matching
+precondition. Acceptance refusals leave no partial desired state.
 
 JSON uses `data.stateMeaning: "desiredStateOnly"`, `data.commit` or
 `data.desiredGeneration`. The generation contains its exact immutable revision,
@@ -569,7 +541,7 @@ The Host explicitly composes the implemented PostgreSQL `Plaintext` SecretStore
 mode under [ADR-006](../adr/0006-secret-storage-and-encryption.md). Secret payloads
 are recoverable by readers of the corresponding database rows and backups.
 Restrict catalog access, protect backup copies and use this profile only when
-that exposure is accepted. `EnvelopeEncrypted` is not implemented by this Host.
+that exposure is accepted. The planned installation-wide `MasterKey` mode is tracked in [#386](https://github.com/hamstix/haby/issues/386). This Host does not implement it yet.
 Secret creation and safe metadata discovery are documented in
 [named administrative secrets](named-administrative-secrets.md). Named Provider
 declarations and immutable revisions are available through
@@ -736,8 +708,8 @@ integration project as described in [the PostgreSQL test guide](postgresql-integ
 `OperatorHostIntegrationTests.Durable_planning_survives_Host_restart_pins_alias_inputs_and_never_contacts_Provider`
 creates a disposable catalog, seeds accepted records through existing APIs, calls
 the generated client, disposes the Host and starts a fresh instance over that
-catalog, then executes all six planning commands through the native binary. A TCP trap
-proves planning never connects to the Provider; independent catalog reads assert
+catalog, then exercises the direct planning commands through the native binary.
+A TCP trap proves planning never connects to the Provider. Independent catalog reads assert
 no desired generations, commits, operations, attempts, recovery decisions or target
 database. Setup alone uses a deterministic preflight double for the offline fixture;
 the production Host and planner are unchanged. Normal operator setup still requires
@@ -750,7 +722,7 @@ second Plan and changed alias, and rereads identical commit/generation snapshots
 through a fresh TLS Host. Its Host catalog role is denied SELECT on secret_payloads;
 independent assertions require exactly one generation/commit/Pending operation,
 absent AppliedGeneration, zero attempts/dispatch and no target database or Provider
-TCP contact. The native sequence imports, creates intent and Plan, commits, then
+TCP contact. The native sequence imports, creates a Plan, commits, then
 reads/retries through a fresh Host. Both Windows/Linux AOT loopback gates exercise
 all three commands in text and JSON; Linux PostgreSQL CI requires the full native
 persistence sequence. These tests use disposable catalogs, never personal databases.

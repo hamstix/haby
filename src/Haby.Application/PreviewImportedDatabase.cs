@@ -53,9 +53,9 @@ public sealed class PreviewImportedDatabase(IManifestRevisionQuery revisions, IC
             alias => selected.GetValueOrDefault(alias), capability);
         return resolution switch
         {
-            CheckpointPlanningResolution.Blocked { Error: PlanChangeSetResult.ProviderAliasNotResolved missing } =>
+            CheckpointPlanningResolution.Blocked { Error: CheckpointPlanResult.ProviderAliasNotResolved missing } =>
                 new PreviewDatabaseResult.AliasNotResolved(missing.Alias.Value),
-            CheckpointPlanningResolution.Blocked { Error: PlanChangeSetResult.ProviderCapabilityMismatch mismatch } =>
+            CheckpointPlanningResolution.Blocked { Error: CheckpointPlanResult.ProviderCapabilityMismatch mismatch } =>
                 new PreviewDatabaseResult.CapabilityMismatch(mismatch.Alias.Value),
             CheckpointPlanningResolution.Resolved { Providers: { Count: 1 } providers } =>
                 new PreviewDatabaseResult.WouldCreate(environmentId, entry.Key.Value, name.Value,

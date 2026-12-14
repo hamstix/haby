@@ -55,7 +55,6 @@ internal sealed partial class CliApplication(
             parent.Subcommands.Add(Commands.Providers.ResourceNamingCommands.Create(commands));
             parent.Subcommands.Add(Commands.Secrets.SecretCommands.Create(commands));
             parent.Subcommands.Add(Commands.Environments.EnvironmentCommands.Create(commands));
-            parent.Subcommands.Add(Commands.Planning.PlanningCommands.ChangeSet(commands));
             parent.Subcommands.Add(Commands.Planning.PlanningCommands.Plan(commands));
             parent.Subcommands.Add(Commands.Planning.CommitCommands.Deployment(commands));
             parent.Subcommands.Add(Commands.Operations.OperationCommands.Create(commands));

@@ -29,10 +29,9 @@ public sealed partial class DurableDeploymentPlanningTests
         var catalog = new ManifestContractCatalog([PostgreSqlDatabaseContract.Definition], [KubernetesContract.Definition], [], []);
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), catalog, setup.Time).ExecuteAsync(Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester"));
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(setup.Environment, imported.ManifestRevisionRef.ApplicationRecordId,
-            imported.ManifestRevisionRef, new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-        Assert.Equal(DurablePlanStatus.UnsupportedShape, (await planner.CreatePlanAsync(change.Id, "tester", default)).Status);
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        Assert.Equal(DurablePlanStatus.UnsupportedShape, (await planner.CreateDirectPlanAsync(setup.Environment, imported.ManifestRevisionRef,
+            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Status);
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Empty(await verify.DurablePlans.AsNoTracking().ToListAsync());
         Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToListAsync());

@@ -113,7 +113,6 @@ public sealed partial class HostFailureDiagnosticsTests
             x => x.DesiredGeneration.DeploymentId = Guid.NewGuid().ToString(),
             x => x.DesiredGeneration.Generation++,
             x => x.DesiredGeneration.PlanId = "foreign-plan",
-            x => x.DesiredGeneration.ChangeSetId = "foreign-change",
             x => x.DesiredGeneration.Reference.RevisionNumber++,
             x => x.DesiredGeneration.TechnicalActorId = "different-principal",
             x => x.DesiredGeneration.WorkloadDescription.Status = "unavailable",
@@ -182,7 +181,7 @@ public sealed partial class HostFailureDiagnosticsTests
     }
 
     private static DurableCommitSummary ContinuationCommit() => new()
-    { DeploymentId = "11111111-1111-1111-1111-111111111111", Generation = 2, ChangeSetId = "change", PlanId = "plan", TechnicalActorId = "same-principal" };
+    { DeploymentId = "11111111-1111-1111-1111-111111111111", Generation = 2, PlanId = "plan", TechnicalActorId = "same-principal" };
     private static RevisionReference ContinuationRevision() => new() { ApplicationRecordId = "22222222-2222-2222-2222-222222222222", RevisionNumber = 2 };
     private static CommitReply ContinuationProgress(DurableCommitSummary accepted, RevisionReference revision)
     {
@@ -194,7 +193,6 @@ public sealed partial class HostFailureDiagnosticsTests
             {
                 DeploymentId = accepted.DeploymentId,
                 Generation = 2,
-                ChangeSetId = accepted.ChangeSetId,
                 PlanId = accepted.PlanId,
                 TechnicalActorId = accepted.TechnicalActorId,
                 EnvironmentId = "pilot",

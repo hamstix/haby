@@ -16,11 +16,11 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
     IEnumerable<IProviderConfigurationCodec> codecs, DurableActionAdmission admission, DurableOperationSerialization serialization,
     IEnumerable<IDurableResourceReuseVerifier>? reuseVerifiers = null)
 {
-    internal ValueTask<WorkloadConfigurationPreparation> PrepareAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token) =>
+    internal ValueTask<WorkloadConfigurationPreparation> PrepareAsync(DurablePlanCommit accepted, string actor, CancellationToken token) =>
         serialization.RunDeploymentAsync(accepted.DeploymentId, () => PrepareCoreAsync(accepted, actor, token), token);
 
     // Submission already owns the same singleton deployment gate.
-    internal async ValueTask<WorkloadConfigurationPreparation> PrepareCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token,
+    internal async ValueTask<WorkloadConfigurationPreparation> PrepareCoreAsync(DurablePlanCommit accepted, string actor, CancellationToken token,
         PublicationFailureTiming? timing = null)
     {
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);
@@ -136,7 +136,7 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
                 ConfigurationDocumentRevisionId.Parse(x.RevisionId.ToString()))).ToArray();
     }
 
-    internal sealed class Authority(InternalWorkloadConfiguration owner, DurableChangeSetCommit accepted, ResourceReuseValidationResult? verification = null)
+    internal sealed class Authority(InternalWorkloadConfiguration owner, DurablePlanCommit accepted, ResourceReuseValidationResult? verification = null)
     {
         internal async Task<(ResourcesReadyCheckpoint Proof, ProviderInput.Workload[] Recipients)> RequireAsync(
             ManifestCatalogDbContext db, DeploymentGenerationRow source, ConfigurationDocumentTarget target, CancellationToken token,

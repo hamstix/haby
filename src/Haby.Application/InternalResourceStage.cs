@@ -29,7 +29,7 @@ internal static class InternalResourceStage
         acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain) &&
         acquisitions.Resources.All(x => x.Mode switch
         {
-            ResourceAcquisitionMode.ImportUseAndRetain => x.ImportRequestId is not null,
+            ResourceAcquisitionMode.ImportUseAndRetain => x.ImportGroupId is not null,
             ResourceAcquisitionMode.Reference => true,
             _ => false
         });

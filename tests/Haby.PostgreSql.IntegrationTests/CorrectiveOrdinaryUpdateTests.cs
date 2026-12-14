@@ -20,10 +20,9 @@ public sealed partial class DurableDeploymentPlanningTests
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
         envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:ordinary-bad";
         var ordinaryRevision = await ImportUpdate(services, envelope, "ordinary-bad-before-correction");
-        var ordinaryChange = await UpdateChange(services, scenario, ordinaryRevision);
-        var ordinaryPlan = await planner.CreateOperatorPlanAsync(ordinaryChange.Id, "operator", default, handlers);
+        var ordinaryPlan = await ProposeUpdate(services, scenario, ordinaryRevision, DeploymentAdmissionMode.Operator, "operator");
         Assert.Equal(DurablePlanStatus.Planned, ordinaryPlan.Status);
-        var ordinary = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitOperatorAsync(ordinaryChange.Id, ordinaryPlan.Plan!.Id,
+        var ordinary = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(ordinaryPlan.Plan!.Id,
             "operator", default, handlers)).Commit;
         var configuration = ConfigurationPreparation(services).Preparation;
         var create = new ConfiguredSubmissionFixture(); var identity = new IdentityFixture { Exists = true };
@@ -49,14 +48,14 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:ordinary-corrected";
         var fixedRevision = await ImportUpdate(services, envelope, "correction-of-ordinary");
-        var change = (await planner.CreateCorrectiveChangeSetAsync(scenario.Environment, fixedRevision.ApplicationRecordId, fixedRevision,
-            new(ordinary.DeploymentId, ordinary.Generation), Guid.CreateVersion7(), "operator", default)).ChangeSet!;
-        var plan = await planner.CreateOperatorPlanAsync(change.Id, "operator", default, handlers);
+        var plan = await planner.CreateDirectPlanAsync(scenario.Environment, fixedRevision,
+                new DeploymentPrecondition.ExpectedGeneration(ordinary.Generation), "operator", handlers, default,
+                correctiveDeployment: ordinary.DeploymentId);
         Assert.Equal(DurablePlanStatus.Planned, plan.Status);
         Assert.Equal(scenario.Commit.Generation.Value, plan.Plan!.Graph.Correction!.Document.LastApplied);
         Assert.Equal(originalProof, plan.Plan.Graph.Correction.Document.ResourceProof);
         Assert.Equal("ConfirmedOwned", Assert.Single(plan.Plan.Graph.Correction.Document.Members).State);
-        var corrected = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitOperatorAsync(change.Id, plan.Plan.Id,
+        var corrected = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Plan.Id,
             "operator", default, handlers)).Commit;
         update.PendingReadiness = false;
         var correctedSubmission = await submitter.SubmitAsync(corrected.DeploymentId, corrected.Generation, "operator", default);

@@ -76,20 +76,19 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
 internal sealed class InternalAcceptedGenerationBuilder(PostgreSqlDurableDeploymentPlanner planner,
     PostgreSqlDurableDesiredStateCommitter committer, IReadOnlyList<IInternalActionHandler>? handlers = null)
 {
-    internal async ValueTask<DurableChangeSetCommit> AcceptForEffectAsync(EnvironmentRecordId environment,
+    internal async ValueTask<DurablePlanCommit> AcceptForEffectAsync(EnvironmentRecordId environment,
         ApplicationRecordId application, ManifestRevisionRef revision, DeploymentGeneration expected, string actor, CancellationToken token)
         => await AcceptForEffectAsync(environment, application, revision, new DeploymentPrecondition.ExpectedGeneration(expected), actor, token);
 
-    internal async ValueTask<DurableChangeSetCommit> AcceptForEffectAsync(EnvironmentRecordId environment,
+    internal async ValueTask<DurablePlanCommit> AcceptForEffectAsync(EnvironmentRecordId environment,
         ApplicationRecordId application, ManifestRevisionRef revision, DeploymentPrecondition precondition, string actor, CancellationToken token,
         ResourceAcquisitionIntent? acquisitions = null)
     {
-        var change = acquisitions is null ? await planner.CreateChangeSetAsync(environment, application, revision, precondition, actor, token) :
-            await planner.CreateAcquisitionChangeSetAsync(environment, application, revision, acquisitions, actor, token, precondition);
-        if (change.ChangeSet is null) throw new InvalidDataException("Internal ChangeSet refused.");
-        var plan = await planner.CreateInternalPlanAsync(change.ChangeSet.Id, actor, token, handlers);
+        if (revision.ApplicationRecordId != application) throw new InvalidDataException("Internal application revision differs.");
+        var plan = await planner.CreateDirectPlanAsync(environment, revision, precondition, actor, handlers ?? [], token,
+            requestedAcquisitions: acquisitions, mode: DeploymentAdmissionMode.Internal);
         if (plan.Plan is null) throw new InvalidDataException("Internal Plan refused.");
-        var commit = await committer.CommitInternalAsync(change.ChangeSet.Id, plan.Plan.Id, actor, token, handlers);
+        var commit = await committer.CommitDirectPlanAsync(plan.Plan.Id, actor, token, handlers, internalComposition: true);
         return commit is DurableCommitResult.Committed accepted ? accepted.Commit : throw new InvalidDataException("Internal Commit refused.");
     }
 }

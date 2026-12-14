@@ -77,7 +77,7 @@ public sealed partial class ApplicationGenerationTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var plan = await IndependentPlan(client, await ImportUpdate(client, IndependentEnvelope(scenario, 2, "pair_stop_" + Guid.NewGuid().ToString("N"))), 1, host.Urls.Single(), 5);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         var runner = host.Services.GetRequiredService<DurableGenerationRunner>();
         try { _ = await runner.RunAsync(scenario.Commit.DeploymentId, DeploymentGeneration.Create(2), source.Token); }
         catch (OperationCanceledException) when (cancellation && source.IsCancellationRequested) { }
@@ -119,7 +119,7 @@ public sealed partial class ApplicationGenerationTests
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var database = "pair_evidence_" + Guid.NewGuid().ToString("N");
         var plan = await IndependentPlan(client, await ImportUpdate(client, IndependentEnvelope(scenario, 2, database)), 1, host.Urls.Single(), 5);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         if (fault == "old-output")
         {
             await Sql(scenario.Connection, "SET session_replication_role = replica; DELETE FROM operation_outputs WHERE operation_id = 'app-login-access'");
@@ -139,8 +139,8 @@ public sealed partial class ApplicationGenerationTests
                 _ => "UPDATE operation_outputs SET payload = jsonb_set(payload::jsonb, '{password}', (SELECT payload::jsonb->'password' FROM operation_outputs WHERE operation_id = 'app-login-access'))::text WHERE operation_id = 'login-b-access'"
             }));
             var revision = await ImportUpdate(client, IndependentEnvelope(scenario, 3, database));
-            var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 });
-            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Status);
+            var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 };
+            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(proposal)).Status);
             await using var verify = Context(scenario.Connection);
             Assert.Equal(2, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
             Assert.Equal(10, await verify.DurableOperationAttempts.CountAsync());
@@ -169,7 +169,7 @@ public sealed partial class ApplicationGenerationTests
                 scenario.Plan.Inputs.Providers.RequireUniformResourceProvider().Instance, owner.EnvironmentRecordId, owner.ApplicationRecordId, ManifestLocalId.Create("foreign-owner"),
                 PostgreSqlApplicationLoginAction.RoleReservationNamespace, name), default));
         }
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         for (var repeat = 0; repeat < 2; repeat++) Assert.Equal(GenerationExecutionStatus.Failed,
             (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
         Assert.Equal(identity, await ExternalIdentity(scenario));

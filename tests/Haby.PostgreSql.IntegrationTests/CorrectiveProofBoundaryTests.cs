@@ -26,9 +26,9 @@ public sealed partial class DurableDeploymentPlanningTests
         var revision = await ImportUpdate(services, envelope, "proof-checked");
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        var change = (await planner.CreateCorrectiveChangeSetAsync(scenario.Environment, revision.ApplicationRecordId, revision,
-            new(scenario.Commit.DeploymentId, scenario.Commit.Generation), Guid.CreateVersion7(), "operator", default)).ChangeSet!;
-        var plan = (await planner.CreateOperatorPlanAsync(change.Id, "operator", default, handlers)).Plan!;
+        var plan = (await planner.CreateDirectPlanAsync(scenario.Environment, revision,
+                new DeploymentPrecondition.ExpectedGeneration(scenario.Commit.Generation), "operator", handlers, default,
+                correctiveDeployment: scenario.Commit.DeploymentId)).Plan!;
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         Guid fakeId; string forgedGraph; string forgedFingerprint;
         await using (var arrange = await contexts.CreateDbContextAsync())
@@ -50,7 +50,7 @@ public sealed partial class DurableDeploymentPlanningTests
             { Acquisitions = plan.Graph.Acquisitions, Import = plan.Graph.Import, ObservationGroups = plan.Graph.ObservationGroups }.WithCorrection(new(document));
             forgedGraph = DurableOperationGraphCodec.Encode(graph); forgedFingerprint = DurableOperationGraphCodec.Fingerprint(original.Inputs(), graph);
             fakeId = Guid.CreateVersion7();
-            arrange.DurablePlans.Add(new() { Id = fakeId, ChangeSetId = original.ChangeSetId, InternalEffects = true,
+            arrange.DurablePlans.Add(new() { Id = fakeId, DirectExpectedGeneration = original.DirectExpectedGeneration, InternalEffects = true,
                 EnvironmentRecordId = original.EnvironmentRecordId, EnvironmentKey = original.EnvironmentKey, ApplicationRecordId = original.ApplicationRecordId,
                 RevisionNumber = original.RevisionNumber, SnapshotFormatVersion = original.SnapshotFormatVersion, ProviderInputsJson = original.ProviderInputsJson,
                 GraphJson = forgedGraph, ConfigurationJson = original.ConfigurationJson, Fingerprint = forgedFingerprint,
@@ -63,13 +63,13 @@ public sealed partial class DurableDeploymentPlanningTests
         var fake = DeploymentPlanId.Parse(fakeId.ToString());
         Assert.Equal(DurablePlanCurrentStatus.PlanStale, await planner.CheckOperatorPlanAsync(fake, handlers, default));
         var committer = (PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>();
-        Assert.IsType<DurableCommitResult.PlanStale>(await committer.CommitOperatorAsync(change.Id, fake, "operator", default, handlers));
+        Assert.IsType<DurableCommitResult.PlanStale>(await committer.CommitDirectPlanAsync(fake, "operator", default, handlers));
         await using (var verify = await contexts.CreateDbContextAsync())
         {
             Assert.Equal(scenario.Commit.Generation.Value, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
             Assert.Equal(2, await verify.DeploymentGenerations.CountAsync());
         }
-        var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitOperatorAsync(change.Id, plan.Id, "operator", default, handlers)).Commit;
+        var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "operator", default, handlers)).Commit;
         await using var history = await contexts.CreateDbContextAsync();
         var source = await InternalGenerationAuthority.RequireStageReadAsync(history, accepted, default);
         var forged = (DeploymentGenerationRow)history.Entry(source).CurrentValues.ToObject();

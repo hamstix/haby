@@ -1,5 +1,11 @@
 # Add one independent database/application-login pair
 
+> **Historical planning examples.** The current Host and CLI use direct Plans
+> under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
+> [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
+> and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
+> for current commands and request shapes.
+
 The subsequent [#170 retained-pair slice](170-retained-independent-pair.md) admits
 removing and compatibly returning both Resources of an independent pair while
 another original pair remains active. Last-pair removal and deletion remain unsupported.

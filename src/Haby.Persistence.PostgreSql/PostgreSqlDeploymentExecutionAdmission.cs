@@ -20,7 +20,13 @@ internal sealed class PostgreSqlDeploymentExecutionAdmission(
         await DurableAggregateCompletion.LockAsync(db, id, token);
         var existing = await db.DeploymentExecutions.AsNoTracking().SingleOrDefaultAsync(
             row => row.DeploymentId == id && row.Generation == generation.Value, token);
-        if (existing is not null) return new(DeploymentExecutionAdmissionStatus.Existing, existing.Id, existing.ReleasedAt == null);
+        if (existing is not null)
+        {
+            if (await db.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().AnyAsync(x =>
+                x.DeploymentId == id && x.Generation == generation.Value, token))
+                return new(DeploymentExecutionAdmissionStatus.Unavailable);
+            return new(DeploymentExecutionAdmissionStatus.Existing, existing.Id, existing.ReleasedAt == null);
+        }
         if (await HasActiveAsync(db, id, token)) return new(DeploymentExecutionAdmissionStatus.Conflict);
         var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(row => row.Id == id, token);
         if (eligible is null || owner is null || owner.DesiredGeneration != generation.Value || owner.AppliedGeneration != eligible.Value.Applied)
@@ -89,18 +95,16 @@ internal sealed class PostgreSqlDeploymentExecutionAdmission(
     private static Task<bool> MatchesAcceptedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token) =>
         (from desired in db.DeploymentGenerations.AsNoTracking()
          join plan in db.DurablePlans.AsNoTracking() on desired.PlanId equals plan.Id
-         join accepted in db.ChangeSetCommits.AsNoTracking() on desired.ChangeSetId equals accepted.ChangeSetId
-         join change in db.DurableChangeSets.AsNoTracking() on accepted.ChangeSetId equals change.Id
+         join accepted in db.DeploymentPlanCommits.AsNoTracking() on plan.Id equals accepted.PlanId
          where desired.DeploymentId == source.DeploymentId && desired.Generation == source.Generation &&
-             desired.Fingerprint == source.Fingerprint && desired.PlanId == source.PlanId && desired.ChangeSetId == source.ChangeSetId &&
-             plan.ChangeSetId == change.Id && plan.Fingerprint == desired.Fingerprint && plan.InternalEffects == desired.InternalEffects &&
-             plan.EnvironmentRecordId == desired.EnvironmentRecordId && plan.ApplicationRecordId == desired.ApplicationRecordId &&
-             plan.RevisionNumber == desired.RevisionNumber && plan.GraphJson == desired.GraphJson &&
-             plan.ProviderInputsJson == desired.ProviderInputsJson && plan.ConfigurationJson == desired.ConfigurationJson &&
-             accepted.PlanId == plan.Id && accepted.DeploymentId == desired.DeploymentId &&
-             accepted.Generation == desired.Generation && accepted.CommittedAt == desired.AcceptedAt && accepted.ActorId == desired.ActorId &&
-             change.EnvironmentRecordId == desired.EnvironmentRecordId && change.ApplicationRecordId == desired.ApplicationRecordId &&
-             change.RevisionNumber == desired.RevisionNumber
+             desired.PlanId == source.PlanId && desired.Fingerprint == source.Fingerprint && plan.InternalEffects == desired.InternalEffects &&
+             (!desired.InternalEffects || plan.DirectExpectedGeneration == desired.Generation - 1) &&
+             plan.Fingerprint == desired.Fingerprint && plan.SnapshotFormatVersion == desired.SnapshotFormatVersion &&
+             plan.EnvironmentKey == desired.EnvironmentKey && plan.EnvironmentRecordId == desired.EnvironmentRecordId &&
+             plan.ApplicationRecordId == desired.ApplicationRecordId && plan.RevisionNumber == desired.RevisionNumber &&
+             plan.GraphJson == desired.GraphJson && plan.ProviderInputsJson == desired.ProviderInputsJson &&
+             plan.ConfigurationJson == desired.ConfigurationJson && accepted.DeploymentId == desired.DeploymentId &&
+             accepted.Generation == desired.Generation && accepted.CommittedAt == desired.AcceptedAt && accepted.ActorId == desired.ActorId
          select desired.DeploymentId).AnyAsync(token);
 
     public async ValueTask<DeploymentExecutionContinuation?> FindAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,

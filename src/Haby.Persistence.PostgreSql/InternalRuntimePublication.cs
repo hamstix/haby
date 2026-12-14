@@ -33,14 +33,14 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
             row.ChangedBy, row.ChangedAt, row.LastRequest);
     }
 
-    internal async Task<RuntimePublicationRequest[]> PreparationRequestsAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
+    internal async Task<RuntimePublicationRequest[]> PreparationRequestsAsync(DurablePlanCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
     {
         try { return await PreparationRequestsCoreAsync(accepted, actor, token, timing); }
         catch (Exception error) when (error is Npgsql.NpgsqlException or DbUpdateException)
         { throw new IOException("Runtime publication storage unavailable."); }
     }
 
-    private async Task<RuntimePublicationRequest[]> PreparationRequestsCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
+    private async Task<RuntimePublicationRequest[]> PreparationRequestsCoreAsync(DurablePlanCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
     {
         timing?.Enter(PublicationTimingStage.Preflight);
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);
@@ -83,7 +83,7 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
         var inventory = await db.OwnedObjects.AsNoTracking().SingleAsync(x => x.ManagedWorkloadId == managed.Id && x.Role == binding.Role, token);
         var proof = await DurableAggregateCompletion.ReadAsync(db, source, token, true)
             ?? throw new InvalidDataException("Runtime publication checkpoint unavailable.");
-        return new(source.DeploymentId, source.Generation, source.PlanId, source.ChangeSetId, source.AcceptedAt, source.ActorId,
+        return new(source.DeploymentId, source.Generation, source.PlanId, source.AcceptedAt, source.ActorId,
             source.EnvironmentRecordId, source.ApplicationRecordId, managed.Id, recipient.Workload.Component.Value,
             recipient.Workload.Id.Value, recipient.Document.Value, source.Fingerprint, proof.Id, inventory.Generation, inventory.OperationId);
     }

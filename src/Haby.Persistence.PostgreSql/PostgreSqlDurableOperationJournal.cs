@@ -126,13 +126,13 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         var inputs = gen.Inputs();
         var graph = DurableOperationGraphCodec.Decode(gen.GraphJson);
         var executionStage = ScopedWorkloadExecution(gen, graph);
-        if (gen.InternalEffects && !InternalResourceStage.IsInitialWithResources(inputs, graph) && !executionStage) return null;
+        var directSuccessor = await context.Set<UnusedWorkloadSupersessionRow>().AsNoTracking()
+            .Where(x => x.DeploymentId == id && x.Generation == generation.Value)
+            .Select(x => (long?)x.SuccessorGeneration).SingleOrDefaultAsync(cancellationToken);
+        if (gen.InternalEffects && !InternalResourceStage.IsInitialWithResources(inputs, graph) && !executionStage && directSuccessor is null) return null;
         var owner = await context.ApplicationDeployments.AsNoTracking().SingleAsync(r => r.Id == id, cancellationToken);
-        var supersededBy = await (from audit in context.ImportSupersessions.AsNoTracking()
-                                  join successor in context.OperatorImportRequestRecords.AsNoTracking() on audit.SuccessorRequest equals successor.Id
-                                  where successor.ExpectedDeployment == id && successor.ExpectedGeneration == generation.Value && audit.Deployment == id
-                                  select (long?)audit.Generation).SingleOrDefaultAsync(cancellationToken);
-        var checkpoint = await DurableAggregateCompletion.ReadAsync(context, gen, cancellationToken, internalResourceStage: gen.InternalEffects);
+        var supersededBy = directSuccessor;
+        var checkpoint = directSuccessor is null ? await DurableAggregateCompletion.ReadAsync(context, gen, cancellationToken, internalResourceStage: gen.InternalEffects) : null;
         if (owner.AppliedGeneration >= generation.Value && checkpoint is null && supersededBy is null)
             throw new InvalidDataException("Applied generation has no Resource checkpoint.");
         var operations = new List<DurableOperation>();

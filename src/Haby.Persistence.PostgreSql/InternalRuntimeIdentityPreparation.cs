@@ -14,18 +14,18 @@ internal sealed class InternalRuntimeIdentityPreparation(IDbContextFactory<Manif
     InternalWorkloadConfiguration configuration, InternalDurableActions actions, string identityAction)
 {
     internal string ActionContract => identityAction;
-    internal async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareAsync(DurableChangeSetCommit accepted, CancellationToken token) =>
+    internal async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareAsync(DurablePlanCommit accepted, CancellationToken token) =>
         await actions.SerializeDeploymentAsync(accepted.DeploymentId, () => new ValueTask<IReadOnlyList<PreparedRuntimeIdentity>>(
             PrepareWithAsync(accepted, (subject, action, request, ct) => actions.AcceptCoreAsync(accepted, subject, action, request, null, ct),
                 (key, ct) => actions.ExecuteCoreAsync(key, false, ct), token)), token);
 
     // Only the server submission owner calls this while holding its deployment gate.
-    internal Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token,
+    internal Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareCoreAsync(DurablePlanCommit accepted, string actor, CancellationToken token,
         PublicationFailureTiming? timing = null) =>
         PrepareWithAsync(accepted, (subject, action, request, ct) => actions.AcceptCoreAsync(accepted, subject, action, request, actor, ct),
             (key, ct) => actions.ExecuteCoreAsync(key, false, ct, actor, timing), token, timing);
 
-    private async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareWithAsync(DurableChangeSetCommit accepted,
+    private async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareWithAsync(DurablePlanCommit accepted,
         Func<ProviderInput.Workload, string, string, CancellationToken, ValueTask<DurableOperationKey>> accept,
         Func<DurableOperationKey, CancellationToken, ValueTask<InternalActionResult>> execute, CancellationToken token,
         PublicationFailureTiming? timing = null)

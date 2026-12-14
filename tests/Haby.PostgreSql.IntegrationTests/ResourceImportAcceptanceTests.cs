@@ -20,7 +20,7 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
     public async Task Entire_import_pair_credential_outputs_and_receipt_commit_once_or_remain_unusable()
     {
         var connection = await CreateDatabaseAsync("import_acceptance_");
-        DurableChangeSetCommit commit;
+        DurablePlanCommit commit;
         DurablePlan plan;
         ProtectedCredentialReference staged;
         ManagedResourceKey owner;
@@ -42,7 +42,6 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
                     [], [], [new(PostgreSqlConnectionRendering.Renderer)]), TimeProvider.System)
                 .ExecuteAsync(PostgreSqlPairPlanningTests.Bytes(envelope), "tester")).ManifestRevisionRef;
             owner = new(environment, revision.ApplicationRecordId, ManifestLocalId.Create("app-login"));
-            staged = (await arrange.GetRequiredService<IProtectedApplicationCredentialIntake>().StageAsync(Guid.NewGuid(), owner, password, default)).Reference!;
             var admin = new SecretRef(SecretId.New(), SecretVersionId.New());
             await arrange.GetRequiredService<ISecretStore>().CreateAsync(new(new SecretOwner.Environment(environment), SecretPurpose.ProviderAdministrator),
                 admin, [1], default);
@@ -52,16 +51,18 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
             await providers.AddRevisionAsync(environment, instance, ProviderConfigurationRevisionNumber.Create(1), configuration, default);
             Assert.Equal(ProviderAliasChangeOutcome.Changed, (await arrange.GetRequiredService<IProviderAliasStore>().ChangeAsync(environment,
                 ProviderAlias.Create("postgresql.primary"), null, new(instance, ProviderConfigurationRevisionNumber.Create(1)), "tester", default)).Outcome);
-            var intent = new ResourceImportIntent([new(ManifestLocalId.Create("db"), PostgreSqlImportContracts.Encode(input)),
-                new(owner.ResourceLocalId, PostgreSqlImportContracts.Encode(input), staged)]);
-            var planner = arrange.GetRequiredService<IDurableDeploymentPlanner>();
-            var change = (await planner.CreateImportChangeSetAsync(environment, revision.ApplicationRecordId, revision, intent, "tester", default)).ChangeSet!;
-            var result = await planner.CreatePlanAsync(change.Id, "tester", default);
+            var group = new PreparedResourceImportGroup(Guid.CreateVersion7(), environment, revision, owner.ResourceLocalId,
+                new([new(ManifestLocalId.Create("db"), PostgreSqlImportContracts.Encode(input)),
+                     new(owner.ResourceLocalId, PostgreSqlImportContracts.Encode(input))]));
+            var planner = arrange.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var result = await planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
+                "tester", [], default, preparedImports: [(group, password)], mode: DeploymentAdmissionMode.ResourceOnly);
             Assert.Equal(DurablePlanStatus.Planned, result.Status);
-            plan = result.Plan!;
+            plan = Assert.IsType<DurablePlan>(result.Plan);
+            staged = plan.Inputs.Acquisitions.Resource(owner.ResourceLocalId).Credential!;
             Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Id, default));
-            commit = Assert.IsType<DurableCommitResult.Committed>(await arrange.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+            commit = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)arrange
+                .GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
         }
         var confirmations = new List<ObservationOperationConfirmation>();
         await using (var dispatch = Services(connection))

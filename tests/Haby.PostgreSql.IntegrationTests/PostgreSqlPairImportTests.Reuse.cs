@@ -183,7 +183,7 @@ public sealed partial class PostgreSqlPairImportTests
         return setup;
     }
 
-    private static async Task<DurableChangeSetCommit> Reuse(Setup setup)
+    private static async Task<DurablePlanCommit> Reuse(Setup setup)
     {
         await using var services = Services(setup.Connection);
         var envelope = Declaration(setup.Plan.Inputs.Providers.Declaration.ApplicationId.Value);
@@ -191,16 +191,15 @@ public sealed partial class PostgreSqlPairImportTests
         var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(services.GetRequiredService<IManifestImportStore>(),
             new([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [], [], [new(PostgreSqlConnectionRendering.Renderer)]), TimeProvider.System)
             .ExecuteAsync(PostgreSqlPairPlanningTests.Bytes(envelope), "tester")).ManifestRevisionRef;
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(setup.Owner.EnvironmentRecordId, revision.ApplicationRecordId, revision,
-            new DeploymentPrecondition.ExpectedGeneration(setup.Commit.Generation), "tester", default)).ChangeSet!;
-        var planned = await planner.CreatePlanAsync(change.Id, "tester", default);
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var planned = await planner.CreateDirectPlanAsync(setup.Owner.EnvironmentRecordId, revision,
+            new DeploymentPrecondition.ExpectedGeneration(setup.Commit.Generation), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly);
         Assert.Equal(DurablePlanStatus.Planned, planned.Status);
         Assert.Empty(planned.Plan!.Graph.Nodes);
         Assert.Equal(2, planned.Plan.Graph.ReusedResources.Count);
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(planned.Plan.Id, default));
-        return Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-            .CommitAsync(change.Id, planned.Plan.Id, "tester", default)).Commit;
+        return Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
+            .CommitDirectPlanAsync(planned.Plan.Id, "tester", default)).Commit;
     }
 
     private static async Task AssertOriginalReceipt(Setup setup)

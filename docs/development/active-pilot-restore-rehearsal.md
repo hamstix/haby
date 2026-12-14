@@ -1,5 +1,11 @@
 # Single-instance active-pilot catalog restore rehearsal
 
+> **Historical planning examples.** The current Host and CLI use direct Plans
+> under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
+> [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
+> and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
+> for current commands and request shapes.
+
 For the current Host, first complete [operator credential setup](150-operator-access-tokens.md).
 All administrative calls now require operator-admin; older rehearsal evidence below
 records its original slice. Historical audit is preserved; new audit uses the verified

@@ -27,13 +27,13 @@ public sealed partial class OperatorHostIntegrationTests
         using var channel = Channel(host, scenario.Certificate);
         var client = OperatorTestCredentials.Client(channel);
         var imported = await client.ImportAsync(new EnvelopeRequest { OriginalEnvelope = ByteString.CopyFrom(Envelope("unsupported-saved-plan")) });
-        var change = await client.CreateChangeSetAsync(new CreateChangeSetRequest
+        var proposal = new CreatePlanRequest
         {
             EnvironmentId = "pilot",
             Reference = imported.Created.Revision.Reference,
             Precondition = PlanningPrecondition.ExpectedAbsence
-        });
-        var plan = await client.CreatePlanAsync(new ChangeSetRequest { ChangeSetId = change.ChangeSet.ChangeSetId });
+        };
+        var plan = await client.CreatePlanAsync(proposal);
         Assert.Equal(PlanningStatus.Planned, plan.Status);
         var request = new PlanRequest { PlanId = plan.Plan.PlanId };
         // Only this disposable fixture bypasses the immutable-row guard to model unreadable storage.

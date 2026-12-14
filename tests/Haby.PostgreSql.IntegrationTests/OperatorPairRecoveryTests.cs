@@ -31,10 +31,10 @@ public sealed partial class OperatorHostIntegrationTests
                 var envelope = PostgreSqlPairPlanningTests.Example();
                 envelope["manifest"]!["spec"]!["resources"]!["db"]!["properties"]!["name"] = scenario.Database;
                 var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFrom(PostgreSqlPairPlanningTests.Bytes(envelope)) });
-                var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = imported.Created.Revision.Reference, Precondition = PlanningPrecondition.ExpectedAbsence });
-                var plan = (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Plan;
+                var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = imported.Created.Revision.Reference, Precondition = PlanningPrecondition.ExpectedAbsence };
+                var plan = (await client.CreatePlanAsync(proposal)).Plan;
                 Assert.Equal(5, plan.Operations.Count);
-                var accepted = await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId });
+                var accepted = await client.CommitPlanAsync(new() { PlanId = plan.PlanId });
                 request = new()
                 {
                     DeploymentId = accepted.Commit.DeploymentId,

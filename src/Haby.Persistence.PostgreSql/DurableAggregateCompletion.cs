@@ -162,7 +162,7 @@ internal static partial class DurableAggregateCompletion
         var execution = ExecutionHistoryScope(source, inputs, graph, internalResourceStage, referenceHistory);
         if (execution?.ResourceHistory is { } history)
         {
-            if (history.PlanId != source.PlanId || history.ChangeSetId != source.ChangeSetId || history.Evidence != row.EvidenceJson ||
+            if (history.PlanId != source.PlanId || history.Evidence != row.EvidenceJson ||
                 !await HasCurrentHistoryDependenciesAsync(context, source, inputs, graph, history.Proof, token))
                 throw new InvalidDataException("Execution Resource history or its current dependencies differ.");
             return history.Proof;
@@ -175,7 +175,7 @@ internal static partial class DurableAggregateCompletion
                 proof.InputFingerprint, proof.ConfirmedAt, expected)
         { ManagementGrants = Array.AsReadOnly(await BuildManagementGrantsAsync(context, source, inputs, graph, expected, token)) }) != row.EvidenceJson)
             throw new InvalidDataException("Resource checkpoint evidence mismatch.");
-        if (execution is not null) execution.ResourceHistory = new(source.PlanId, source.ChangeSetId, row.EvidenceJson, proof);
+        if (execution is not null) execution.ResourceHistory = new(source.PlanId, row.EvidenceJson, proof);
         return proof;
     }
 

@@ -10,8 +10,8 @@ internal sealed partial class InternalDurableActions
 {
     private sealed record ObservationCall(SubmittedSet Set, GenerationObservationRecordRow Request, RolloutResult? Replay, int Offset, bool PublicWait = false, CancellationToken LifecycleToken = default, bool UpdateWait = false);
     private sealed record ReadReservation(Guid? Id, bool Expired, bool Recovery, string? Refusal = null);
-    private static DurableOperationKey RolloutKey(DurableChangeSetCommit accepted) => new(accepted.DeploymentId, accepted.Generation, OperationId.Create("rollout"));
-    internal async ValueTask<RolloutResult> ObserveRolloutAsync(DurableChangeSetCommit accepted, string request,
+    private static DurableOperationKey RolloutKey(DurablePlanCommit accepted) => new(accepted.DeploymentId, accepted.Generation, OperationId.Create("rollout"));
+    internal async ValueTask<RolloutResult> ObserveRolloutAsync(DurablePlanCommit accepted, string request,
         RolloutOptions options, CancellationToken token)
     {
         options.Validate(); _ = OperationId.Create(request);
@@ -21,13 +21,13 @@ internal sealed partial class InternalDurableActions
         return await serialization.RunAsync(RolloutKey(accepted), () => ObserveRolloutCoreAsync(accepted, request, options, started, token, bounded.Token), bounded.Token);
     }
     // Trusted public composition supplies the original total-budget timestamp and token.
-    internal ValueTask<RolloutResult> ObserveOperatorRolloutAsync(DurableChangeSetCommit accepted, string request, string actor,
+    internal ValueTask<RolloutResult> ObserveOperatorRolloutAsync(DurablePlanCommit accepted, string request, string actor,
         RolloutOptions options, long started, TimeSpan totalBudget, CancellationToken callerToken, CancellationToken token,
         BatchMemberObservation? batch = null, WaitFailureTiming? timing = null) =>
         serialization.RunAsync(RolloutKey(accepted), () => ObserveRolloutCoreAsync(accepted, request, options, started,
             callerToken, token, actor, true, totalBudget, batch, timing: timing), token);
 
-    private async ValueTask<ObservationCall> BeginObservationCallAsync(DurableChangeSetCommit accepted, string request,
+    private async ValueTask<ObservationCall> BeginObservationCallAsync(DurablePlanCommit accepted, string request,
         RolloutOptions? options, RolloutResume[]? resumes, string actor, CancellationToken token, bool publicRequest = false, BatchReadBudget? batch = null, bool updateWait = false, RecipientObservationOptions? recipientOptions = null)
     {
         await using var db = await contexts.CreateDbContextAsync(token);
@@ -91,7 +91,7 @@ internal sealed partial class InternalDurableActions
         }).ToArray();
         return new(set.Checkpoint is not null && members.All(x => x.Observation.Outcome == RolloutOutcome.Ready), set.Checkpoint, ready, stop, members);
     }
-    private async ValueTask<RolloutResult> ObserveRolloutCoreAsync(DurableChangeSetCommit accepted, string request,
+    private async ValueTask<RolloutResult> ObserveRolloutCoreAsync(DurablePlanCommit accepted, string request,
         RolloutOptions options, long started, CancellationToken callerToken, CancellationToken callToken,
         string actor = "observer", bool publicRequest = false, TimeSpan? totalBudget = null, BatchMemberObservation? batch = null, bool updateWait = false, RecipientObservationOptions? recipientOptions = null,
         WaitFailureTiming? timing = null)
@@ -418,14 +418,14 @@ internal sealed partial class InternalDurableActions
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.FinishedAt, Now()).SetProperty(x => x.Payload, payload), token) != 1)
             throw new InvalidDataException("Observation request already closed.");
     }
-    internal ValueTask<RolloutResult> ResumeRolloutAsync(DurableChangeSetCommit accepted, string request, string actor,
+    internal ValueTask<RolloutResult> ResumeRolloutAsync(DurablePlanCommit accepted, string request, string actor,
         IReadOnlyList<RolloutResume> members, CancellationToken token) => ResumeRolloutAsync(accepted, request, actor, members, token, false);
 
-    internal ValueTask<RolloutResult> ResumeOperatorRolloutAsync(DurableChangeSetCommit accepted, string request, string actor,
+    internal ValueTask<RolloutResult> ResumeOperatorRolloutAsync(DurablePlanCommit accepted, string request, string actor,
         IReadOnlyList<RolloutResume> members, long started, TimeSpan totalBudget, CancellationToken token) =>
         ResumeRolloutAsync(accepted, request, actor, members, token, true, started, totalBudget);
 
-    private ValueTask<RolloutResult> ResumeRolloutAsync(DurableChangeSetCommit accepted, string request, string actor,
+    private ValueTask<RolloutResult> ResumeRolloutAsync(DurablePlanCommit accepted, string request, string actor,
         IReadOnlyList<RolloutResume> members, CancellationToken token, bool publicRequest, long started = 0, TimeSpan totalBudget = default)
     {
         _ = OperationId.Create(request);

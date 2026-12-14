@@ -78,8 +78,8 @@ public sealed class PostgreSqlImportAdmission(ResourceTypeId type) : IDurableAct
         }
         else
         {
-            if (resource is null || inputs.Acquisitions.Resource(resource).ImportRequestId is not { } request) return null;
-            var members = inputs.Acquisitions.Resources.Where(x => x.ImportRequestId == request).ToArray();
+            if (resource is null || inputs.Acquisitions.Resource(resource).ImportGroupId is not { } request) return null;
+            var members = inputs.Acquisitions.Resources.Where(x => x.ImportGroupId == request).ToArray();
             if (members.Length != 2 || members.Any(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain || x.Input is null)) return null;
             requests = members.Select(x => new ResourceImportRequest(x.Resource, x.Input!, x.Credential)).ToArray();
         }

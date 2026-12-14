@@ -35,13 +35,13 @@ public abstract partial class ApplicationLoginScenario
     }
     private protected static async Task<DurablePlanSummary> UpdatePlan(ManifestOperator.ManifestOperatorClient client, RevisionReference revision, long expected, string? endpoint = null, int created = 0, bool added = false)
     {
-        var native = endpoint is null ? null : await NativeReuseCommand(endpoint, "changeset", "create", revision.ApplicationRecordId, revision.RevisionNumber.ToString(), "--expected-generation", expected.ToString());
-        var change = native is { } nativeChange ? await client.GetChangeSetAsync(new() { ChangeSetId = nativeChange.GetProperty("data"u8).GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()! }) : await client.CreateChangeSetAsync(new()
-        { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = expected });
-        Assert.Equal(native is null ? PlanningStatus.Created : PlanningStatus.Found, change.Status);
-        Assert.Equal(expected, change.ChangeSet.ExpectedGeneration);
-        var nativePlan = endpoint is null ? null : await NativeReuseCommand(endpoint, "plan", "create", change.ChangeSet.ChangeSetId);
-        var planned = nativePlan is { } p ? await client.GetPlanAsync(new() { PlanId = p.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()! }) : await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        var nativePlan = endpoint is null ? null : await NativeReuseCommand(endpoint, "plan", "create",
+            revision.ApplicationRecordId, revision.RevisionNumber.ToString(), "--expected-generation", expected.ToString());
+        var planned = nativePlan is { } p ? await client.GetPlanAsync(new() { PlanId = p.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()! })
+            : await client.CreatePlanAsync(new() { EnvironmentId = "pilot", Reference = revision,
+                Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = expected });
+        Assert.Equal(PlanningPrecondition.ExpectedGeneration, planned.Plan.Precondition);
+        Assert.Equal(expected, planned.Plan.ExpectedGeneration);
         Assert.NotNull(planned.Plan);
         Assert.Equal(created, planned.Plan.Operations.Count); Assert.Equal(added ? 3 : 2, planned.Plan.ReusedResources.Count);
         Assert.All(planned.Plan.ReusedResources, x => Assert.Equal(x.ResourceId == "extra" ? 2 : 1, x.SourceGeneration));
@@ -117,8 +117,8 @@ public sealed partial class ApplicationGenerationTests
         string external;
         string login;
         CommitReply? secondReceipt = null;
-        CommitDesiredStateRequest? secondCommit = null;
-        CommitReply? noopReceipt = null; CommitDesiredStateRequest? noopCommit = null;
+        PlanRequest? secondCommit = null;
+        CommitReply? noopReceipt = null; PlanRequest? noopCommit = null;
         await using (var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]))
         {
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
@@ -155,10 +155,10 @@ public sealed partial class ApplicationGenerationTests
                 Assert.Equal(history, await ReuseHistory(scenario.Connection));
             }
             var plan = await UpdatePlan(client, revision, 1, host.Urls.Single());
-            _ = await NativeReuseCommand(host.Urls.Single(), "changeset", "commit", plan.ChangeSetId, "--plan", plan.PlanId);
-            var committed = await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId });
+            _ = await NativeReuseCommand(host.Urls.Single(), "plan", "commit", plan.PlanId);
+            var committed = await client.CommitPlanAsync(new() { PlanId = plan.PlanId });
             secondReceipt = committed;
-            secondCommit = new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId };
+            secondCommit = new() { PlanId = plan.PlanId };
             Assert.Equal(CommitStatus.Committed, committed.Status); Assert.Equal(2, committed.Commit.Generation);
             var progress = await client.GetGenerationAsync(new() { DeploymentId = committed.Commit.DeploymentId, Generation = 2 });
             if (configurationOnly)
@@ -188,8 +188,8 @@ public sealed partial class ApplicationGenerationTests
                     var revision = configurationOnly ? await SelectConfigurationRevision(client, scenario, 3) :
                         await ImportUpdate(client, changedComponents ? ComponentEnvelope(scenario, 3) : UpdateEnvelope(scenario, 3, 220));
                     var plan = await UpdatePlan(client, revision, 2, host.Urls.Single());
-                    _ = await NativeReuseCommand(host.Urls.Single(), "changeset", "commit", plan.ChangeSetId, "--plan", plan.PlanId);
-                    Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+                    _ = await NativeReuseCommand(host.Urls.Single(), "plan", "commit", plan.PlanId);
+                    Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
                 }
                 var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation };
                 var nativeExecute = await NativeReuseCommand(host.Urls.Single(), "deployment", "generation", "execute", request.DeploymentId, generation.ToString());
@@ -246,14 +246,14 @@ public sealed partial class ApplicationGenerationTests
                 await using var data = new NpgsqlConnection(login); await data.OpenAsync();
                 Assert.Equal("retained-v1", await new NpgsqlCommand("SELECT value FROM app.reuse_probe WHERE id = 158", data).ExecuteScalarAsync());
             }
-            // A new ChangeSet with the same complete effective state is a no-op; its own receipt is immutable.
+            // A new Plan with the same complete effective state is a no-op; its own receipt is immutable.
             var revision3 = configurationOnly ? SameRevision(scenario) : await ImportUpdate(client, changedComponents ? ComponentEnvelope(scenario, 3) : UpdateEnvelope(scenario, 3, 220));
-            Assert.Equal(secondReceipt, await client.CommitDesiredStateAsync(secondCommit!));
+            Assert.Equal(secondReceipt, await client.CommitPlanAsync(secondCommit!));
             var noop = await UpdatePlan(client, revision3, 3);
-            var receipt = await client.CommitDesiredStateAsync(new() { ChangeSetId = noop.ChangeSetId, PlanId = noop.PlanId });
-            noopReceipt = receipt; noopCommit = new() { ChangeSetId = noop.ChangeSetId, PlanId = noop.PlanId };
+            var receipt = await client.CommitPlanAsync(new() { PlanId = noop.PlanId });
+            noopReceipt = receipt; noopCommit = new() { PlanId = noop.PlanId };
             Assert.Equal(3, receipt.Commit.Generation);
-            Assert.Equal(receipt, await client.CommitDesiredStateAsync(new() { ChangeSetId = noop.ChangeSetId, PlanId = noop.PlanId }));
+            Assert.Equal(receipt, await client.CommitPlanAsync(new() { PlanId = noop.PlanId }));
             await using (var verify = Context(scenario.Connection)) Assert.Equal(3, await verify.DeploymentGenerations.CountAsync());
             Assert.Equal(history, await ReuseHistory(scenario.Connection));
             await host.StopAsync();
@@ -270,8 +270,8 @@ public sealed partial class ApplicationGenerationTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
             foreach (var item in grants) _ = await ReceivedConnection(channel, item.Document, item.Grant, item.Timeout);
-            Assert.Equal(secondReceipt, await client.CommitDesiredStateAsync(secondCommit!));
-            Assert.Equal(noopReceipt, await client.CommitDesiredStateAsync(noopCommit!));
+            Assert.Equal(secondReceipt, await client.CommitPlanAsync(secondCommit!));
+            Assert.Equal(noopReceipt, await client.CommitPlanAsync(noopCommit!));
             for (var generation = 2; generation <= 3; generation++) Assert.Equal(GenerationExecutionStatus.Succeeded,
                 (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation })).Status);
             Assert.Equal(history, await ReuseHistory(restored));

@@ -1,6 +1,9 @@
 using System.Text;
 using System.Text.Json.Nodes;
+using Grpc.Net.Client;
 using Haby.Application;
+using Haby.Operator.Contracts;
+using Haby.Operator.Host;
 using Haby.Domain;
 using Haby.Kubernetes;
 using Haby.Kubernetes.Contracts;
@@ -138,7 +141,7 @@ public sealed partial class PostgreSqlPairImportTests
         var pair = await ExistingPair();
         var setup = await AcceptedPair(pair);
         var fixture = DurableDeploymentPlanningTests.ImportedWorkloadHandlers();
-        DurableChangeSetCommit update;
+        DurablePlanCommit update;
         await using (var services = WorkloadServices(setup.Connection))
         {
             await ArrangeWorkloadProvider(services, setup.Owner.EnvironmentRecordId);
@@ -182,6 +185,148 @@ public sealed partial class PostgreSqlPairImportTests
         Assert.Equal(1, fixture.UpdateWrites());
     }
 
+    [Fact]
+    public async Task Direct_protected_Workload_requires_Resource_confirmation_and_explicit_Workload_advance()
+    {
+        var pair = await ExistingPair();
+        var (catalog, environment, seedRevision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
+        await using var services = WorkloadServices(catalog);
+        await ArrangeWorkloadProvider(services, environment);
+        var seed = await services.GetRequiredService<IManifestRevisionQuery>().FindAsync(seedRevision, default);
+        var envelope = WorkloadDeclaration(seed!.Declaration.ApplicationId.Value);
+        envelope["applicationVersion"] = "direct-protected-workload";
+        var contracts = new ManifestContractCatalog([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition],
+            [KubernetesContract.Definition], [], [new(PostgreSqlConnectionRendering.Renderer)]);
+        var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
+            services.GetRequiredService<IManifestImportStore>(), contracts, TimeProvider.System).ExecuteAsync(
+                Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester")).ManifestRevisionRef;
+        var fixture = DurableDeploymentPlanningTests.ImportedWorkloadHandlers();
+        IInternalActionHandler[] handlers = [fixture.Create, fixture.Identity, fixture.Update];
+        await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + catalog,
+            "--Haby:Tls:Enabled=false", "--Haby:Port=0"], registrations => registrations.AddSingleton<InternalDurableActions>(p => new(
+                p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), handlers,
+                p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(),
+                p.GetRequiredService<DurableActionAdmission>(), p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
+                configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>(), reuseVerifiers: p.GetServices<IDurableResourceReuseVerifier>())));
+        await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+        using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+        var client = OperatorTestCredentials.Client(channel);
+        var names = PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
+        var request = new CreatePlanRequest
+        {
+            EnvironmentId = "pilot",
+            Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
+            Precondition = PlanningPrecondition.ExpectedAbsence,
+            Acquisitions = new()
+            {
+                Imports = { new PlanImportGroup
+                {
+                    Resources = { "db", "app-login" }, Input = new() { Format = names.Format, Json = names.Json },
+                    Credential = new() { Slot = "application-password", InputName = "database-login" }
+                } }
+            }
+        };
+        Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(request)).Status);
+        request.Acquisitions.ProtectedInputs.Add(new PlanProtectedInput { Name = "database-login", Material = Google.Protobuf.ByteString.CopyFromUtf8(pair.Password) });
+        PlanningReply planned;
+        try { planned = await client.CreatePlanAsync(request); }
+        finally { request.Acquisitions.ProtectedInputs.Clear(); }
+        Assert.Equal(PlanningStatus.Planned, planned.Status);
+        Assert.Equal(request.Reference, planned.Plan.Reference);
+        Assert.False(planned.ToString().Contains(pair.Password, StringComparison.Ordinal), "Plan review disclosed private input.");
+        var plan = new PlanRequest { PlanId = planned.Plan.PlanId };
+        Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(plan)).Status);
+        var accepted = await client.CommitPlanAsync(plan);
+        Assert.Equal(CommitStatus.Committed, accepted.Status);
+        Assert.Equal(plan.PlanId, accepted.Commit.PlanId);
+        Assert.Equal(accepted.Commit, (await client.CommitPlanAsync(plan)).Commit);
+        var target = new GenerationRequest { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation };
+        var factory = host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using (var before = await factory.CreateDbContextAsync())
+        {
+            Assert.Empty(await before.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
+            Assert.False(await before.Secrets.AnyAsync(x => x.Purpose == nameof(SecretPurpose.ApplicationLogin)));
+        }
+        var refused = await client.SubmitGenerationAsync(target);
+        Assert.Equal("execution-not-admitted", refused.Reason);
+        var execution = await client.ExecuteGenerationAsync(target);
+        Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
+        Assert.NotNull(execution.Progress.ResourcesReady);
+        Assert.False(execution.Progress.HasAppliedGeneration);
+        Assert.Equal(0, fixture.CreateWrites());
+        await using (var stopped = await factory.CreateDbContextAsync())
+        {
+            var receipt = await stopped.ResourceObservationReceipts.AsNoTracking().SingleAsync();
+            Assert.Equal(target.Generation, receipt.Generation);
+            Assert.Equal(receipt.Id, (await stopped.ProtectedApplicationCredentials.AsNoTracking().Select(x => x.ConfirmedReceipt).SingleAsync()));
+            Assert.Empty(await stopped.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync());
+            Assert.False(await stopped.ActionIntents.AnyAsync());
+        }
+        var submitted = await client.SubmitGenerationAsync(target);
+        Assert.Equal("submitted", submitted.Outcome);
+        Assert.NotEmpty(submitted.Progress.SubmittedId);
+        Assert.Equal("available", Assert.Single(submitted.Progress.Members).RuntimeAuthority);
+        var waited = await client.WaitGenerationAsync(new()
+        {
+            DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "direct-protected-ready",
+            Settings = new() { MaximumRounds = 1 }
+        });
+        Assert.True(waited.CurrentApplied);
+        Assert.True(waited.RetirementCompleted);
+        Assert.Equal(1, fixture.CreateWrites());
+        await using var done = await factory.CreateDbContextAsync();
+        Assert.Equal(target.Generation, (await done.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+        var generation = await done.DeploymentGenerations.AsNoTracking().SingleAsync();
+        Assert.Equal(Guid.Parse(plan.PlanId), generation.PlanId);
+        var proof = await InitialRetirementCompletion.RequireProofAsync(done, generation, default);
+        Assert.Equal(generation.PlanId, proof.Plan);
+        Assert.Equal(submitted.Progress.SubmittedId, proof.Submitted.ToString());
+        Assert.NotEmpty(proof.Publications);
+        var deploymentReceipt = await done.OperationOutputs.AsNoTracking().SingleAsync(x =>
+            x.DeploymentId == generation.DeploymentId && x.Generation == target.Generation && x.Contract == fixture.Create.Contract.OutputContract);
+        Assert.Equal("deployment-uid", DeploymentIntents.DecodeReceipt(deploymentReceipt.Payload).Uid);
+
+        envelope["applicationVersion"] = "direct-protected-workload-update";
+        envelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
+        var successor = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
+            services.GetRequiredService<IManifestImportStore>(), contracts, TimeProvider.System).ExecuteAsync(
+                Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester")).ManifestRevisionRef;
+        var update = await client.CreatePlanAsync(new()
+        {
+            EnvironmentId = "pilot",
+            Reference = new() { ApplicationRecordId = successor.ApplicationRecordId.ToString(), RevisionNumber = successor.RevisionNumber.Value },
+            Precondition = PlanningPrecondition.ExpectedGeneration,
+            ExpectedGeneration = target.Generation
+        });
+        Assert.Equal(PlanningStatus.Planned, update.Status);
+        var updatePlan = new PlanRequest { PlanId = update.Plan.PlanId };
+        Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(updatePlan)).Status);
+        var acceptedUpdate = await client.CommitPlanAsync(updatePlan);
+        Assert.Equal(CommitStatus.Committed, acceptedUpdate.Status);
+        Assert.Equal(target.DeploymentId, acceptedUpdate.Commit.DeploymentId);
+        Assert.Equal(target.Generation + 1, acceptedUpdate.Commit.Generation);
+        var next = new GenerationRequest { DeploymentId = acceptedUpdate.Commit.DeploymentId, Generation = acceptedUpdate.Commit.Generation };
+        Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await client.ExecuteGenerationAsync(next)).Status);
+        var submittedUpdate = await client.SubmitGenerationAsync(next);
+        Assert.Equal("submitted", submittedUpdate.Outcome);
+        Assert.NotEmpty(submittedUpdate.Progress.SubmittedId);
+        var appliedUpdate = await client.WaitGenerationAsync(new()
+        {
+            DeploymentId = next.DeploymentId, Generation = next.Generation, RequestId = "direct-protected-update-ready",
+            Settings = new() { MaximumRounds = 1 }
+        });
+        Assert.True(appliedUpdate.CurrentApplied);
+        Assert.True(appliedUpdate.RetirementCompleted);
+        Assert.Equal(1, fixture.CreateWrites());
+        Assert.Equal(1, fixture.UpdateWrites());
+        await using var verify = await factory.CreateDbContextAsync();
+        Assert.Equal(next.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+        Assert.Equal(target.Generation, (await verify.ResourceObservationReceipts.AsNoTracking().SingleAsync()).Generation);
+        var updateReceipt = await verify.OperationOutputs.AsNoTracking().SingleAsync(x =>
+            x.DeploymentId == generation.DeploymentId && x.Generation == next.Generation && x.Contract == fixture.Update.Contract.OutputContract);
+        Assert.Equal("deployment-uid", DeploymentIntents.DecodeReceipt(updateReceipt.Payload).Uid);
+    }
+
     private sealed class UnexpectedHistoricalReuse(DurableActionAdmissionKey key) : IDurableResourceReuseVerifier
     {
         public DurableActionAdmissionKey Key => key;
@@ -196,9 +341,11 @@ public sealed partial class PostgreSqlPairImportTests
     private Task OwnedPassword(Pair pair, string value) => Sql(Control(),
         $"ALTER ROLE \"{pair.Login}\" PASSWORD '{value.Replace("'", "''", StringComparison.Ordinal)}'");
 
-    private static JsonObject WorkloadDeclaration(Setup setup)
+    private static JsonObject WorkloadDeclaration(Setup setup) => WorkloadDeclaration(setup.Plan.Inputs.Providers.Declaration.ApplicationId.Value);
+
+    private static JsonObject WorkloadDeclaration(string application)
     {
-        var envelope = Declaration(setup.Plan.Inputs.Providers.Declaration.ApplicationId.Value);
+        var envelope = Declaration(application);
         envelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"] = JsonNode.Parse("""
             {"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary",
               "properties":{"image":{"reference":"registry.example/app:v1"},"configuration":{"documents":["settings"]}}}}
@@ -241,11 +388,11 @@ public sealed partial class PostgreSqlPairImportTests
         var key = new PlacementRevisionKey(environment, alias, placement.Name, placement.Revision);
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         await new PostgreSqlPlacementRevisionStore(factory, codec).CompareAndCreateAsync(key, placement, new("tester", TimeProvider.System.GetUtcNow()), default);
-        await new PostgreSqlPlacementSelectionStore(factory, codec).ApplyAsync(PlacementSelectionTarget.Create("environment", "", "", ""), key,
+        await new PostgreSqlPlacementSelectionStore(factory, codec).ApplyAsync(Haby.Application.PlacementSelectionTarget.Create("environment", "", "", ""), key,
             new PlacementSelectionPrecondition.ExpectedAbsence(), new("tester", TimeProvider.System.GetUtcNow(), null), default);
     }
 
-    private static async Task<DurableChangeSetCommit> AcceptWorkload(ServiceProvider services, Setup setup, JsonObject envelope, long previous)
+    private static async Task<DurablePlanCommit> AcceptWorkload(ServiceProvider services, Setup setup, JsonObject envelope, long previous)
     {
         envelope["applicationVersion"] = "workload-" + (previous + 1);
         var catalog = new ManifestContractCatalog([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition],
@@ -253,15 +400,14 @@ public sealed partial class PostgreSqlPairImportTests
         var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(services.GetRequiredService<IManifestImportStore>(), catalog, TimeProvider.System)
             .ExecuteAsync(Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester")).ManifestRevisionRef;
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(setup.Owner.EnvironmentRecordId, revision.ApplicationRecordId, revision,
-            new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(previous)), "tester", default)).ChangeSet!;
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        var plan = await planner.CreateInternalPlanAsync(change.Id, "tester", default, handlers);
+        var plan = await planner.CreateDirectPlanAsync(setup.Owner.EnvironmentRecordId, revision,
+            new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(previous)), "tester", handlers, default, mode: DeploymentAdmissionMode.Internal);
         Assert.Equal(DurablePlanStatus.Planned, plan.Status);
         Assert.Empty(plan.Plan!.Graph.Nodes);
         Assert.Equal(2, plan.Plan.Graph.ReusedResources.Count);
         return Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
-            .CommitInternalAsync(change.Id, plan.Plan.Id, "tester", default, handlers)).Commit;
+            .CommitDirectPlanAsync(plan.Plan.Id, "tester", default, handlers, internalComposition: true)).Commit;
     }
 
     private static InternalDurableActions WorkloadActions(ServiceProvider services, DurableDeploymentPlanningTests.ImportedWorkloadFixture fixture,
@@ -271,7 +417,7 @@ public sealed partial class PostgreSqlPairImportTests
             services.GetRequiredService<DurableOperationSerialization>(), services.GetRequiredService<TimeProvider>(), fault, configuration, reuseVerifiers: services.GetServices<IDurableResourceReuseVerifier>());
 
     private static async Task PrepareWorkload(ServiceProvider services, InternalWorkloadConfiguration configuration, InternalDurableActions actions,
-        DurableDeploymentPlanningTests.ImportedWorkloadFixture fixture, DurableChangeSetCommit accepted)
+        DurableDeploymentPlanningTests.ImportedWorkloadFixture fixture, DurablePlanCommit accepted)
     {
         Assert.Null((await configuration.PrepareAsync(accepted, "tester", default)).Failure);
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();

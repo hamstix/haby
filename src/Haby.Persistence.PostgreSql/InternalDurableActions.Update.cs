@@ -27,7 +27,7 @@ internal sealed partial class InternalDurableActions
         return context with { RetainedIdentityReceipt = saved.Receipt };
     }
 
-    internal async Task<PreparedRuntimeIdentity?> ObserveRetainedIdentityAsync(DurableChangeSetCommit accepted, ProviderInput.Workload subject,
+    internal async Task<PreparedRuntimeIdentity?> ObserveRetainedIdentityAsync(DurablePlanCommit accepted, ProviderInput.Workload subject,
         CancellationToken token, PublicationFailureTiming? timing = null)
     {
         Loaded original;
@@ -109,7 +109,15 @@ internal sealed partial class InternalDurableActions
             context = context with { RetainedAdoption = request };
         }
         if (original.ActionContract == handler.Contract.Action) prior = await UpdateContextAsync(db, baseline, prior, handler, token, remaining - 1);
-        return context with { ManagedIdentity = member.ManagedIdentity, Update = new(prior, member.Delta, original.Payload, output.Payload) };
+        InternalWorkloadReplacementOrigin? replacement = null;
+        if (inventory.ReplacedDesiredGeneration is { } replaced)
+        {
+            var plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == source.PlanId, token);
+            if (plan is null || !await UnusedWorkloadReplacement.IsAcceptedAsync(db, source, plan, token))
+                throw new InvalidDataException("Update replacement provenance mismatch.");
+            replacement = new(replaced);
+        }
+        return context with { ManagedIdentity = member.ManagedIdentity, Update = new(prior, member.Delta, original.Payload, output.Payload, Replacement: replacement) };
     }
 
     private static async Task<InternalActionContext> CorrectiveUpdateContextAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,

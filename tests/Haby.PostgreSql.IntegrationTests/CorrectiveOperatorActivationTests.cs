@@ -111,7 +111,7 @@ public sealed partial class DurableDeploymentPlanningTests
             envelope = e.DeepClone();
         }, acceptGeneration: async (setup, environment, reference) =>
         {
-            DurableChangeSetCommit? accepted = null;
+            DurablePlanCommit? accepted = null;
             await HostFailureDiagnostics.RunAsync(async defer =>
             {
                 var factory = setup.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -132,14 +132,13 @@ public sealed partial class DurableDeploymentPlanningTests
                     originalManifest = reference;
                     profileToken = (await SelectProfile(firstClient, key, 1, null)).ConcurrencyToken;
                 }
-                var change = (await firstClient.CreateChangeSetAsync(new() { EnvironmentId = key,
+                var plan = await firstClient.CreatePlanAsync(new() { EnvironmentId = key,
                     Reference = new() { ApplicationRecordId = reference.ApplicationRecordId.ToString(), RevisionNumber = reference.RevisionNumber.Value },
-                    Precondition = PlanningPrecondition.ExpectedAbsence })).ChangeSet;
-                var plan = await firstClient.CreatePlanAsync(new() { ChangeSetId = change.ChangeSetId });
+                    Precondition = PlanningPrecondition.ExpectedAbsence });
                 Assert.Equal(PlanningStatus.Planned, plan.Status);
-                var committed = await firstClient.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId });
+                var committed = await firstClient.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
                 Assert.Equal(CommitStatus.Committed, committed.Status);
-                accepted = new(DeploymentChangeSetId.Parse(committed.Commit.ChangeSetId), DeploymentPlanId.Parse(committed.Commit.PlanId),
+                accepted = new(DeploymentPlanId.Parse(committed.Commit.PlanId),
                     ApplicationDeploymentId.Parse(committed.Commit.DeploymentId), DeploymentGeneration.Create(committed.Commit.Generation),
                     DateTimeOffset.Parse(committed.Commit.CommittedAtUtc), committed.Commit.TechnicalActorId);
             }, () => HostFailurePhase.Catalog, () => null);
@@ -196,12 +195,12 @@ public sealed partial class DurableDeploymentPlanningTests
             var channel = GrpcChannel.ForAddress(host.Urls.Single());
             defer(() => { channel.Dispose(); return ValueTask.CompletedTask; });
             var raw = new ManifestOperator.ManifestOperatorClient(channel);
-            var request = new CreateCorrectiveChangeSetRequest { EnvironmentId = environmentKey,
+            var request = new CreatePlanRequest { EnvironmentId = environmentKey,
                 Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
-                DeploymentId = scenario.Commit.DeploymentId.ToString(), ExpectedIncompleteDesiredGeneration = scenario.Commit.Generation.Value,
-                RequestId = Guid.CreateVersion7().ToString() };
+                CorrectiveDeploymentId = scenario.Commit.DeploymentId.ToString(), ExpectedGeneration = scenario.Commit.Generation.Value,
+                Precondition = PlanningPrecondition.ExpectedGeneration };
             foreach (var forbidden in new[] { new Metadata(), new Metadata { { "authorization", "Bearer " + ConfigurationDeliveryCredential.Create(Guid.CreateVersion7()) } } })
-                Assert.Equal(StatusCode.Unauthenticated, (await Assert.ThrowsAsync<RpcException>(async () => await raw.CreateCorrectiveChangeSetAsync(request, forbidden))).StatusCode);
+                Assert.Equal(StatusCode.Unauthenticated, (await Assert.ThrowsAsync<RpcException>(async () => await raw.CreatePlanAsync(request, forbidden))).StatusCode);
             var client = OperatorTestCredentials.Client(channel);
             (DurablePlanningInputs Before, DurablePlanningInputs After)? compared = null;
             string? targetProfileToken = null;
@@ -209,22 +208,13 @@ public sealed partial class DurableDeploymentPlanningTests
             {
                 Assert.False(string.IsNullOrEmpty(profileToken));
                 targetProfileToken = (await SelectProfile(client, environmentKey, 2, profileToken)).ConcurrencyToken;
-                var ordinary = await client.CreateChangeSetAsync(new()
-                {
-                    EnvironmentId = environmentKey, Reference = request.Reference,
-                    Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = request.ExpectedIncompleteDesiredGeneration
-                });
-                Assert.Equal(PlanningStatus.Created, ordinary.Status);
-                Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(new()
-                { ChangeSetId = ordinary.ChangeSet.ChangeSetId })).Status);
+                var ordinary = request.Clone();
+                ordinary.ClearCorrectiveDeploymentId();
+                Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(ordinary)).Status);
                 deployment.ObserveCorrectionCapture = (before, after) => compared = (before, after);
             }
 
-            var correction = await client.CreateCorrectiveChangeSetAsync(request);
-            Assert.Equal(PlanningStatus.Created, correction.Status);
-            var change = correction.ChangeSet;
-            Assert.NotNull(change);
-            var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSetId });
+            var plan = await client.CreatePlanAsync(request);
             if (profileOnly)
             {
                 Assert.True(compared.HasValue, $"Corrective Plan returned {plan.Status} before exact adapter comparison.");
@@ -319,8 +309,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.False(string.IsNullOrEmpty(targetProfileToken));
                 await SelectProfile(client, environmentKey, 3, targetProfileToken);
                 Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
-                Assert.Equal(CommitStatus.PlanStale, (await client.CommitDesiredStateAsync(new()
-                { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId })).Status);
+                Assert.Equal(CommitStatus.PlanStale, (await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
                 await using var catalog = await contexts.CreateDbContextAsync();
                 Assert.Single(await catalog.DeploymentGenerations.AsNoTracking().ToArrayAsync());
                 Assert.Equal(1, deployment.Writes);
@@ -328,7 +317,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 return;
             }
 
-            var commit = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = plan.Plan.PlanId });
+            var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
             Assert.Equal(CommitStatus.Committed, commit.Status);
             var accepted = new GenerationRequest { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation };
             Assert.Equal(scenario.Commit.Generation.Value + 1, accepted.Generation);
@@ -347,7 +336,7 @@ public sealed partial class DurableDeploymentPlanningTests
             DeliverRuntimeConfigurationRequest? unpublished = null;
             if (addSelection)
             {
-                var committed = new DurableChangeSetCommit(DeploymentChangeSetId.Parse(commit.Commit.ChangeSetId),
+                var committed = new DurablePlanCommit(
                     DeploymentPlanId.Parse(commit.Commit.PlanId), ApplicationDeploymentId.Parse(accepted.DeploymentId),
                     DeploymentGeneration.Create(accepted.Generation), DateTimeOffset.Parse(commit.Commit.CommittedAtUtc),
                     commit.Commit.TechnicalActorId);

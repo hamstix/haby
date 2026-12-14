@@ -182,7 +182,7 @@ advisories again in CI. No WSLc library package is used.
 The integration-test assembly contains a private `.proto`, generated client and
 server, and an ephemeral Kestrel host bound to an OS-assigned loopback HTTP/2
 port. The client sends the original UTF-8 envelope and calls Import,
-CreateChangeSet, Plan, CommitDesiredState and ExecuteCommittedGeneration
+Plan, CommitDesiredState and ExecuteCommittedGeneration
 separately. The test queries `pg_database` through an independent Npgsql
 connection before and after execution. The existing CI `postgresql-integration`
 job and Windows WSLc helper run this same test project. No production server or

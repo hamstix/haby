@@ -27,12 +27,10 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
     internal DbSet<ProviderRevisionSecretRefRow> ProviderRevisionSecretRefs => Set<ProviderRevisionSecretRefRow>();
     internal DbSet<ProviderAliasRow> ProviderAliases => Set<ProviderAliasRow>();
     internal DbSet<ProviderAliasAuditRow> ProviderAliasAudits => Set<ProviderAliasAuditRow>();
-    internal DbSet<DurableChangeSetRow> DurableChangeSets => Set<DurableChangeSetRow>();
     internal DbSet<DurablePlanRow> DurablePlans => Set<DurablePlanRow>();
-    internal DbSet<DurablePlanClosureRow> DurablePlanClosures => Set<DurablePlanClosureRow>();
     internal DbSet<ApplicationDeploymentRow> ApplicationDeployments => Set<ApplicationDeploymentRow>();
     internal DbSet<DeploymentGenerationRow> DeploymentGenerations => Set<DeploymentGenerationRow>();
-    internal DbSet<ChangeSetCommitRow> ChangeSetCommits => Set<ChangeSetCommitRow>();
+    internal DbSet<DeploymentPlanCommitRow> DeploymentPlanCommits => Set<DeploymentPlanCommitRow>();
     internal DbSet<DurableOperationRow> DurableOperations => Set<DurableOperationRow>();
     internal DbSet<DurableOperationAttemptRow> DurableOperationAttempts =>
         Set<DurableOperationAttemptRow>();
@@ -53,9 +51,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
         ConfigureResourceManagement(modelBuilder);
         ConfigureApplicationCredentials(modelBuilder);
         ConfigureResourceIdentityClaims(modelBuilder);
-        ConfigureOperatorImportRequests(modelBuilder);
         ConfigureProtectedCredentialOwners(modelBuilder);
-        ConfigureImportSupersessions(modelBuilder);
         ConfigureResourceManagementHeads(modelBuilder);
         ConfigureOperatorAccess(modelBuilder);
         ConfigureConfigurationAccess(modelBuilder);
@@ -289,36 +285,16 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
             entity.HasOne<EnvironmentRow>().WithMany().HasForeignKey(row => row.EnvironmentRecordId)
                 .OnDelete(DeleteBehavior.Restrict);
         });
-        modelBuilder.Entity<DurableChangeSetRow>(entity =>
-        {
-            entity.ToTable("deployment_change_sets", t => t.HasCheckConstraint("CK_deployment_change_sets_precondition",
-                "(expected_absence AND expected_generation IS NULL) OR (NOT expected_absence AND expected_generation > 0 AND expected_generation IS NOT NULL)"));
-            entity.HasKey(row => row.Id);
-            entity.Property(row => row.Id).HasColumnName("id");
-            entity.Property(row => row.EnvironmentRecordId).HasColumnName("environment_record_id");
-            entity.Property(row => row.ApplicationRecordId).HasColumnName("application_record_id");
-            entity.Property(row => row.RevisionNumber).HasColumnName("revision_number");
-            entity.Property(row => row.ImportIntentJson).HasColumnName("import_intent_json");
-            entity.Property(row => row.CorrectiveIntentJson).HasColumnName("corrective_intent_json");
-            entity.Property(row => row.AcquisitionIntentJson).HasColumnName("acquisition_intent_json");
-            entity.Property(row => row.ExpectedAbsence).HasColumnName("expected_absence");
-            entity.Property(row => row.ExpectedGeneration).HasColumnName("expected_generation");
-            entity.Property(row => row.CreatedAt).HasColumnName("created_at");
-            entity.Property(row => row.ActorId).HasColumnName("actor_id").HasMaxLength(256).IsRequired();
-            entity.HasOne<EnvironmentRow>().WithMany().HasForeignKey(row => row.EnvironmentRecordId).OnDelete(DeleteBehavior.Restrict);
-            entity.HasOne<ApplicationRow>().WithMany().HasForeignKey(row => row.ApplicationRecordId).OnDelete(DeleteBehavior.Restrict);
-            entity.HasOne<ManifestRevisionRow>().WithMany()
-                .HasForeignKey(row => new { row.ApplicationRecordId, row.RevisionNumber })
-                .HasPrincipalKey(row => new { row.ApplicationRecordId, row.LocalRevisionNumber })
-                .OnDelete(DeleteBehavior.Restrict);
-        });
         modelBuilder.Entity<DurablePlanRow>(entity =>
         {
-            entity.ToTable("deployment_plans");
+            entity.ToTable("deployment_plans", table => table.HasCheckConstraint("CK_deployment_plans_proposal_source",
+                "direct_expected_generation IS NOT NULL AND direct_expected_generation >= 0"));
             entity.Property(row => row.InternalEffects).HasColumnName("internal_effects").HasDefaultValue(false);
             entity.HasKey(row => row.Id);
+            entity.HasIndex(row => new { row.ExpiresAt, row.Id });
             entity.Property(row => row.Id).HasColumnName("id");
-            entity.Property(row => row.ChangeSetId).HasColumnName("change_set_id");
+            entity.Property(row => row.DirectExpectedGeneration).HasColumnName("direct_expected_generation");
+            entity.Property(row => row.DirectReplacementFingerprint).HasColumnName("direct_replacement_fingerprint").HasMaxLength(67);
             entity.Property(row => row.EnvironmentRecordId).HasColumnName("environment_record_id");
             entity.Property(row => row.EnvironmentKey).HasColumnName("environment_key").HasMaxLength(64).IsRequired();
             entity.Property(row => row.ApplicationRecordId).HasColumnName("application_record_id");
@@ -331,17 +307,6 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
             entity.Property(row => row.CreatedAt).HasColumnName("created_at");
             entity.Property(row => row.ExpiresAt).HasColumnName("expires_at");
             entity.Property(row => row.ActorId).HasColumnName("actor_id").HasMaxLength(256).IsRequired();
-            entity.HasOne<DurableChangeSetRow>().WithMany().HasForeignKey(row => row.ChangeSetId).OnDelete(DeleteBehavior.Restrict);
-        });
-        modelBuilder.Entity<DurablePlanClosureRow>(entity =>
-        {
-            entity.ToTable("deployment_plan_closures");
-            entity.HasKey(row => row.PlanId);
-            entity.Property(row => row.PlanId).HasColumnName("plan_id");
-            entity.Property(row => row.ClosedAt).HasColumnName("closed_at");
-            entity.Property(row => row.ActorId).HasColumnName("actor_id").HasMaxLength(256).IsRequired();
-            entity.HasOne<DurablePlanRow>().WithOne().HasForeignKey<DurablePlanClosureRow>(row => row.PlanId)
-                .OnDelete(DeleteBehavior.Restrict);
         });
         modelBuilder.Entity<ApplicationDeploymentRow>(entity =>
         {
@@ -367,7 +332,6 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
             entity.Property(row => row.Generation).HasColumnName("generation");
             entity.Property(row => row.Presence).HasColumnName("presence").HasMaxLength(16).IsRequired();
             entity.Property(row => row.PlanId).HasColumnName("plan_id");
-            entity.Property(row => row.ChangeSetId).HasColumnName("change_set_id");
             entity.Property(row => row.ApplicationRecordId).HasColumnName("application_record_id");
             entity.Property(row => row.RevisionNumber).HasColumnName("revision_number");
             entity.Property(row => row.EnvironmentRecordId).HasColumnName("environment_record_id");
@@ -380,22 +344,32 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
             entity.Property(row => row.ActorId).HasColumnName("actor_id").HasMaxLength(256).IsRequired();
             entity.HasOne<ApplicationDeploymentRow>().WithMany().HasForeignKey(row => row.DeploymentId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne<DurablePlanRow>().WithMany().HasForeignKey(row => row.PlanId).OnDelete(DeleteBehavior.Restrict);
-            entity.HasOne<DurableChangeSetRow>().WithMany().HasForeignKey(row => row.ChangeSetId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne<ManifestRevisionRow>().WithMany().HasForeignKey(row => new { row.ApplicationRecordId, row.RevisionNumber })
                 .HasPrincipalKey(row => new { row.ApplicationRecordId, row.LocalRevisionNumber }).OnDelete(DeleteBehavior.Restrict);
         });
-        modelBuilder.Entity<ChangeSetCommitRow>(entity =>
+        modelBuilder.Entity<UnusedWorkloadSupersessionRow>(entity =>
         {
-            entity.ToTable("change_set_commits", table => table.HasCheckConstraint("CK_change_set_commits_first", "generation > 0"));
-            entity.HasKey(row => row.ChangeSetId);
-            entity.Property(row => row.ChangeSetId).HasColumnName("change_set_id");
+            entity.ToTable("unused_workload_supersessions", table => table.HasCheckConstraint(
+                "CK_unused_workload_supersessions_successor", "successor_generation = generation + 1"));
+            entity.HasKey(row => new { row.DeploymentId, row.Generation });
+            entity.Property(row => row.DeploymentId).HasColumnName("deployment_id");
+            entity.Property(row => row.Generation).HasColumnName("generation");
+            entity.Property(row => row.SuccessorGeneration).HasColumnName("successor_generation");
+            entity.HasOne<DeploymentGenerationRow>().WithMany().HasForeignKey(row => new { row.DeploymentId, row.Generation })
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne<DeploymentGenerationRow>().WithMany().HasForeignKey(row => new { row.DeploymentId, Generation = row.SuccessorGeneration })
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+        modelBuilder.Entity<DeploymentPlanCommitRow>(entity =>
+        {
+            entity.ToTable("deployment_plan_commits", table => table.HasCheckConstraint("CK_deployment_plan_commits_first", "generation > 0"));
+            entity.HasKey(row => row.PlanId);
             entity.Property(row => row.PlanId).HasColumnName("plan_id");
             entity.Property(row => row.DeploymentId).HasColumnName("deployment_id");
             entity.Property(row => row.Generation).HasColumnName("generation");
             entity.Property(row => row.CommittedAt).HasColumnName("committed_at");
             entity.Property(row => row.ActorId).HasColumnName("actor_id").HasMaxLength(256).IsRequired();
-            entity.HasOne<DurableChangeSetRow>().WithOne().HasForeignKey<ChangeSetCommitRow>(row => row.ChangeSetId).OnDelete(DeleteBehavior.Restrict);
-            entity.HasOne<DurablePlanRow>().WithMany().HasForeignKey(row => row.PlanId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne<DurablePlanRow>().WithOne().HasForeignKey<DeploymentPlanCommitRow>(row => row.PlanId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne<DeploymentGenerationRow>().WithMany().HasForeignKey(row => new { row.DeploymentId, row.Generation })
                 .OnDelete(DeleteBehavior.Restrict);
         });
@@ -551,7 +525,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
     }
 }
 
-internal sealed class DurableChangeSetRow
+internal class DeploymentPlanningProposal
 {
     public string? CorrectiveIntentJson { get; set; }
     public string? ImportIntentJson { get; set; }
@@ -570,7 +544,8 @@ internal sealed class DurablePlanRow
 {
     public bool InternalEffects { get; set; }
     public Guid Id { get; set; }
-    public Guid ChangeSetId { get; set; }
+    public long? DirectExpectedGeneration { get; set; }
+    public string? DirectReplacementFingerprint { get; set; }
     public Guid EnvironmentRecordId { get; set; }
     public required string EnvironmentKey { get; set; }
     public Guid ApplicationRecordId { get; set; }
@@ -582,13 +557,6 @@ internal sealed class DurablePlanRow
     public required string ProviderInputsJson { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset ExpiresAt { get; set; }
-    public required string ActorId { get; set; }
-}
-
-internal sealed class DurablePlanClosureRow
-{
-    public Guid PlanId { get; set; }
-    public DateTimeOffset ClosedAt { get; set; }
     public required string ActorId { get; set; }
 }
 
@@ -610,7 +578,6 @@ internal sealed class DeploymentGenerationRow
     public long Generation { get; set; }
     public required string Presence { get; set; }
     public Guid PlanId { get; set; }
-    public Guid ChangeSetId { get; set; }
     public Guid ApplicationRecordId { get; set; }
     public long RevisionNumber { get; set; }
     public Guid EnvironmentRecordId { get; set; }
@@ -623,9 +590,15 @@ internal sealed class DeploymentGenerationRow
     public required string ActorId { get; set; }
 }
 
-internal sealed class ChangeSetCommitRow
+internal sealed class UnusedWorkloadSupersessionRow
 {
-    public Guid ChangeSetId { get; set; }
+    public Guid DeploymentId { get; set; }
+    public long Generation { get; set; }
+    public long SuccessorGeneration { get; set; }
+}
+
+internal sealed class DeploymentPlanCommitRow
+{
     public Guid PlanId { get; set; }
     public Guid DeploymentId { get; set; }
     public long Generation { get; set; }

@@ -53,18 +53,18 @@ public sealed class ManifestCatalogMigrationInitializer(IDbContextFactory<Manife
             throw new InvalidOperationException("Superseded Resource provenance requires an explicitly initialized fresh catalog; external resources remain unchanged.");
         var credentialBaseLength = Array.FindIndex(expected, x => x.EndsWith("_ConfirmResourceImportCredentials", StringComparison.Ordinal)) + 1;
         if (applied.Length >= importBaseLength && applied.Length < credentialBaseLength &&
-            (await context.DurableChangeSets.AsNoTracking().AnyAsync(x => x.ImportIntentJson != null, cancellationToken) ||
+            (await context.Database.SqlQuery<bool>($"""SELECT EXISTS (SELECT 1 FROM deployment_change_sets WHERE import_intent_json IS NOT NULL) AS "Value" """).SingleAsync(cancellationToken) ||
              await context.ResourceManagement.AsNoTracking().AnyAsync(x => x.Origin == Haby.Application.ResourceOrigin.Imported, cancellationToken)))
             throw new InvalidOperationException("Superseded import inputs require an explicitly initialized fresh catalog; external resources remain unchanged.");
         var observationBaseLength = Array.FindIndex(expected, x => x.EndsWith("_ResourceObservationKernel", StringComparison.Ordinal)) + 1;
         if (applied.Length > 0 && applied.Length < observationBaseLength &&
-            (await context.DurableChangeSets.AsNoTracking().AnyAsync(cancellationToken) ||
+            (await context.Database.SqlQuery<bool>($"""SELECT EXISTS (SELECT 1 FROM deployment_change_sets) AS "Value" """).SingleAsync(cancellationToken) ||
              await context.DurablePlans.AsNoTracking().AnyAsync(cancellationToken) ||
              await context.DeploymentGenerations.AsNoTracking().AnyAsync(cancellationToken)))
             throw new InvalidOperationException("Superseded acquisition history requires an explicitly initialized fresh catalog; external resources remain unchanged.");
         var sharingBaseLength = Array.FindIndex(expected, x => x.EndsWith("_ReferenceSharingAssociations", StringComparison.Ordinal)) + 1;
         if (applied.Length > 0 && applied.Length < sharingBaseLength &&
-            (await context.DurableChangeSets.AsNoTracking().AnyAsync(cancellationToken) ||
+            (await context.Database.SqlQuery<bool>($"""SELECT EXISTS (SELECT 1 FROM deployment_change_sets) AS "Value" """).SingleAsync(cancellationToken) ||
              await context.DurablePlans.AsNoTracking().AnyAsync(cancellationToken) ||
              await context.DeploymentGenerations.AsNoTracking().AnyAsync(cancellationToken)))
             throw new InvalidOperationException("Superseded Reference authorization requires an explicitly initialized fresh catalog; external resources remain unchanged.");

@@ -2,8 +2,8 @@
 
 `InMemoryDesiredStateStore` implements the one-Application, one-Environment
 `DeployRevision` path from ADR-016. A caller imports a manifest with
-`ImportApplicationManifest`, creates a ChangeSet for its exact
-`ManifestRevisionRef`, plans that ChangeSet, then commits the Plan. Import and
+`ImportApplicationManifest`, creates a Plan for its exact
+`ManifestRevisionRef`, then commits by Plan ID. Import and
 planning do not create an ApplicationDeployment. Commit accepts desired state
 atomically and records an immutable generation snapshot; it does not call a
 Provider or advance `AppliedGeneration`.
@@ -11,9 +11,9 @@ Provider or advance `AppliedGeneration`.
 The caller supplies an explicit `EnvironmentRecordId` and either
 `ExpectedAbsence` or `ExpectedGeneration`. The fake Environment catalog maps
 Provider aliases to exact Provider instance, configuration revision and
-implementation identities. Planning captures those results. Apply checks the
-ChangeSet precondition before comparing the current exact planning inputs to
-the Plan. A completed ChangeSet returns its original commit on retry.
+implementation identities. Planning captures those results. Commit checks the
+Plan precondition before comparing the current exact planning inputs to the
+saved Plan. Repeating an accepted Plan's Commit returns its original receipt.
 
 This checkpoint cannot yet resolve cross-Application export Bindings or
 parameter definitions and assignments. Such declarations return the typed

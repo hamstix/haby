@@ -31,9 +31,9 @@ To select literal names explicitly, import `{"mode":"exact"}` as another exact
 revision. No-policy bootstrap also freezes canonical exact mode.
 
 Import the ordinary portable Application declaration containing
-`properties.name = orders`. Continue the existing manifest import -> changeset
-create -> plan create/get/check -> changeset commit -> explicit generation execute
-path. `plan get --output json` includes `targetName` for saved database/login
+`properties.name = orders`. After manifest import, create a Plan for the exact revision with
+`--expected-absence`. Review it with `plan get` and `plan check`, commit by Plan ID
+with `plan commit`, then execute the accepted generation explicitly. `plan get --output json` includes `targetName` for saved database/login
 creation operations; it previews intended names, not observed external objects.
 The older request-supplied Provider preview is an exact-mode hypothetical only;
 it does not resolve persisted Environment naming selections. Use durable `plan get`

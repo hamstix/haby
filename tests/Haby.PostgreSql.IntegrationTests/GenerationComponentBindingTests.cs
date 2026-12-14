@@ -107,7 +107,7 @@ public sealed partial class ApplicationGenerationTests
             await using var command = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", removedLock, transaction);
             command.Parameters.AddWithValue($"haby-configuration:{Guid.Parse(scenario.Owner.EnvironmentRecordId.ToString()):N}:component:{DocumentRequest(scenario).ApplicationId}:worker");
             await command.ExecuteNonQueryAsync();
-            Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId }).ResponseAsync.WaitAsync(TimeSpan.FromSeconds(10))).Status);
+            Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId }).ResponseAsync.WaitAsync(TimeSpan.FromSeconds(10))).Status);
             await transaction.CommitAsync();
         }
         Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
@@ -123,7 +123,7 @@ public sealed partial class ApplicationGenerationTests
         Assert.Empty(snapshot.Layouts.Single(x => x.Component.Value == "worker").Documents);
         Assert.Equal("settings", Assert.Single(snapshot.Layouts.Single(x => x.Component.Value == "renamed").Documents).Definition.Id.Value);
         Assert.Equal(2, Assert.Single(snapshot.Layouts.Single(x => x.Component.Value == "renamed").Documents).Origin.Profile!.Revision);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = next.ChangeSetId, PlanId = next.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = next.PlanId })).Status);
         Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 3 })).Status);
         Assert.Equal(new[] { "api", "renamed" }, (await client.MaterializeApplicationConfigurationAsync(BatchRequest(scenario))).Items.Select(x => x.Target.ComponentId));
         Assert.Equal(history, await ReuseHistory(scenario.Connection));
@@ -133,7 +133,7 @@ public sealed partial class ApplicationGenerationTests
         async Task Stale(DurablePlanSummary stale)
         {
             Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = stale.PlanId })).Status);
-            Assert.Equal(CommitStatus.PlanStale, (await client.CommitDesiredStateAsync(new() { ChangeSetId = stale.ChangeSetId, PlanId = stale.PlanId })).Status);
+            Assert.Equal(CommitStatus.PlanStale, (await client.CommitPlanAsync(new() { PlanId = stale.PlanId })).Status);
             await using var verify = Context(scenario.Connection); Assert.Equal(1, await verify.DeploymentGenerations.CountAsync());
         }
     }
@@ -150,7 +150,7 @@ public sealed partial class ApplicationGenerationTests
         var history = await ReuseHistory(scenario.Connection);
         var envelope = UpdateEnvelope(scenario, 2); envelope["manifest"]!["spec"]!["components"]!.AsObject().Clear();
         var plan = await UpdatePlan(client, await ImportUpdate(client, envelope), 1);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
         var batch = await client.MaterializeApplicationConfigurationAsync(BatchRequest(scenario));
         Assert.Equal(Haby.Operator.Contracts.ConfigurationApplicationStatus.Succeeded, batch.Status); Assert.Empty(batch.Items); Assert.Equal(0, batch.SelectedCount);
@@ -210,14 +210,14 @@ public sealed partial class ApplicationGenerationTests
         else
         {
             Assert.NotNull(imported.Created);
-            var change = await client.CreateChangeSetAsync(new()
+            var proposal = new CreatePlanRequest()
             {
                 EnvironmentId = "pilot",
                 Reference = imported.Created.Revision.Reference,
                 Precondition = PlanningPrecondition.ExpectedGeneration,
                 ExpectedGeneration = 1
-            });
-            var result = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+            };
+            var result = await client.CreatePlanAsync(proposal);
             Assert.Contains(result.Status, new[] { PlanningStatus.ConfigurationRefused, PlanningStatus.UnsupportedShape }); Assert.Null(result.Plan);
         }
         Assert.Equal(history, await ReuseHistory(scenario.Connection));

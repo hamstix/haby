@@ -104,30 +104,28 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
         await using (var reuse = Services(connection, boundary))
         {
             var next = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await Import(reuse, "v2")).ManifestRevisionRef;
-            var planner = reuse.GetRequiredService<IDurableDeploymentPlanner>();
-            var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, next,
-                new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)), "tester", default)).ChangeSet!;
-            var result = await planner.CreatePlanAsync(change.Id, "tester", default);
+            var planner = reuse.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var result = await planner.CreateDirectPlanAsync(environment, next,
+            new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly);
             Assert.Equal(DurablePlanStatus.Planned, result.Status);
             Assert.Empty(result.Plan!.Graph.Nodes);
             Assert.Single(result.Plan.Graph.ReusedResources);
-            Assert.IsType<DurableCommitResult.Committed>(await reuse.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, result.Plan.Id, "tester", default));
+            Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)reuse.GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(result.Plan.Id, "tester", default));
         }
         await using (var restart = Services(connection, boundary))
         {
             Assert.Null((await restart.GetRequiredService<DurableGenerationRunner>().RunAsync(committed.DeploymentId, DeploymentGeneration.Create(2), default)).StopOutcome);
             var next = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await Import(restart, "v3", "{\"changed\":true}")).ManifestRevisionRef;
-            var planner = restart.GetRequiredService<IDurableDeploymentPlanner>();
-            var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, next,
-                new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(2)), "tester", default)).ChangeSet!;
-            Assert.Equal(DurablePlanStatus.UnsupportedShape, (await planner.CreatePlanAsync(change.Id, "tester", default)).Status);
+            var planner = restart.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            Assert.Equal(DurablePlanStatus.UnsupportedShape, (await planner.CreateDirectPlanAsync(environment, next,
+                    new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(2)), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Status);
         }
         Assert.Equal(1, boundary.Observations);
     }
 
-    private static async Task<(DurableChangeSetCommit Commit, ManifestRevisionRef Revision, EnvironmentRecordId Environment)> PrepareImportAsync(string connection, Boundary boundary)
+    private static async Task<(DurablePlanCommit Commit, ManifestRevisionRef Revision, EnvironmentRecordId Environment)> PrepareImportAsync(string connection, Boundary boundary)
     {
-        DurableChangeSetCommit committed;
+        DurablePlanCommit committed;
         ManifestRevisionRef revision;
         EnvironmentRecordId environment;
         await using (var arrange = Services(connection, boundary))
@@ -144,22 +142,28 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
         }
         await using (var act = Services(connection, boundary))
         {
-            var planner = act.GetRequiredService<IDurableDeploymentPlanner>();
+            var planner = act.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            ValueTask<DurablePlanResult> Propose(ResourceImportIntent input) =>
+                planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default,
+                    preparedImports: [(new(Guid.CreateVersion7(), environment, revision, null, input)
+                    { Credentialless = true, CredentiallessInputFormat = "sample.import-input/v1" }, null)],
+                    mode: DeploymentAdmissionMode.ResourceOnly);
             var invalid = new ResourceImportIntent([new(ManifestLocalId.Create("other"), new("sample.import-input/v1", "{}"))]);
-            Assert.Equal(DurableChangeSetCreateStatus.ImportNotSupported, (await planner.CreateImportChangeSetAsync(environment,
-                revision.ApplicationRecordId, revision, invalid, "tester", default)).Status);
+            Assert.Equal(DurablePlanStatus.InvalidInput, (await Propose(invalid)).Status);
             var invalidPayload = new ResourceImportIntent([new(Resource, new("sample.import-input/v1", "{\"Identity\":\"external-42\",\"unknown\":true}"))]);
-            var invalidChange = (await planner.CreateImportChangeSetAsync(environment, revision.ApplicationRecordId, revision, invalidPayload, "tester", default)).ChangeSet!;
-            Assert.Equal(DurablePlanStatus.UnsupportedShape, (await planner.CreatePlanAsync(invalidChange.Id, "tester", default)).Status);
+            Assert.Equal(DurablePlanStatus.UnsupportedShape, (await Propose(invalidPayload)).Status);
             var intent = new ResourceImportIntent([new(Resource, new("sample.import-input/v1", "{\"Identity\":\"external-42\"}"))]);
-            var change = (await planner.CreateImportChangeSetAsync(environment, revision.ApplicationRecordId, revision, intent, "tester", default)).ChangeSet!;
-            var planned = await planner.CreatePlanAsync(change.Id, "tester", default);
+            var planned = await Propose(intent);
             Assert.Equal(DurablePlanStatus.Planned, planned.Status);
-            Assert.Equal(intent, planned.Plan!.Inputs.Import);
+            var frozenImport = planned.Plan!.Inputs.Acquisitions.Resource(Resource);
+            Assert.Equal(ResourceAcquisitionMode.ImportUseAndRetain, frozenImport.Mode);
+            Assert.Equal(Assert.Single(intent.Resources).Input, frozenImport.Input);
+            Assert.NotNull(frozenImport.ImportGroupId);
+            Assert.Null(frozenImport.Credential);
             Assert.Equal(ImportKey, Assert.Single(planned.Plan.Inputs.Configuration!.RenderPins).ProducerAction);
             Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(planned.Plan.Id, default));
-            committed = Assert.IsType<DurableCommitResult.Committed>(await act.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(change.Id, planned.Plan.Id, "tester", default)).Commit;
+            committed = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)act.GetRequiredService<IDurableDesiredStateCommitter>())
+                .CommitDirectPlanAsync(planned.Plan.Id, "tester", default)).Commit;
             Assert.Equal(0, boundary.Observations);
         }
         return (committed, revision, environment);
@@ -212,10 +216,9 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
             await using (var restart = Services(connection, boundary))
             {
                 var next = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await Import(restart, "v2")).ManifestRevisionRef;
-                var planner = restart.GetRequiredService<IDurableDeploymentPlanner>();
-                var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, next,
-                    new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)), "tester", default)).ChangeSet!;
-                Assert.Equal(DurablePlanStatus.PlanInputUnavailable, (await planner.CreatePlanAsync(change.Id, "tester", default)).Status);
+                var planner = restart.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+                Assert.Equal(DurablePlanStatus.PlanInputUnavailable, (await planner.CreateDirectPlanAsync(environment, next,
+                    new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Status);
             }
             await using var verify = Services(connection, boundary);
             await using var verification = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
@@ -273,13 +276,13 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
             catch (JsonException) { return null; }
         }
         public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) =>
-            inputs.Import?.Resources.SingleOrDefault(x => x.Resource == resourceId) is { } request && Decode(request.Input)?.Identity == "external-42";
+            inputs.Acquisitions.Resource(resourceId) is { Mode: ResourceAcquisitionMode.ImportUseAndRetain, Input: { } input } && Decode(input)?.Identity == "external-42";
         public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs)
         {
             var provider = inputs.Providers.Resource(resourceId);
             return [new(OperationId.Create("verify-existing"), resourceId, Key,
                 new(provider.Environment, provider.Instance, provider.Configuration, provider.Implementation.Value),
-                inputs.Import!.Resources.Single(x => x.Resource == resourceId).Input, [])
+                inputs.Acquisitions.Resource(resourceId).Input!, [])
                 { RequiresExternalOutput = true, RequiredOutput = Receipt }];
         }
         public bool Supports(DurableOperationNode node) => node.Action == Key && Decode(node.Input)?.Identity == "external-42";

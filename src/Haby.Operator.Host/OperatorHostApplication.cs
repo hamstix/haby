@@ -273,6 +273,7 @@ public static class OperatorHostApplication
             p.GetRequiredService<ILogger<PostgreSqlOperatorRolloutObservation>>()));
         builder.Services.AddSingleton<IProviderAliasResolver, PostgreSqlProviderAliasResolver>();
         builder.Services.AddPostgreSqlDurableDesiredStateCommitter();
+        builder.Services.AddHostedService<DirectPlanExpiryService>();
         // Explicit pilot storage choice under ADR-006: database rows and backups contain recoverable secrets.
         builder.Services.AddPostgreSqlPlaintextSecretStore();
         builder.Services.AddPostgreSqlProviderConfigurationStore();
@@ -292,7 +293,6 @@ public static class OperatorHostApplication
         builder.Services.AddPostgreSqlApplicationAccess();
         builder.Services.AddPostgreSqlResourceObservationAcceptance();
         builder.Services.AddPostgreSqlExistingPairImport();
-        builder.Services.AddPostgreSqlOperatorImportRequests();
         builder.Services.AddPostgreSqlDatabaseRecoveryJournal();
         builder.Services.AddPostgreSqlDatabaseRecovery();
         builder.Services.AddSingleton<PostgreSqlOperationRecoveryAdapter>();

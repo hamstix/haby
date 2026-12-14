@@ -30,7 +30,7 @@ internal sealed partial class InternalDurableActions
         foreach (var recipient in selected)
         {
             var revision = Guid.Parse(recipient.Revision.ToString());
-            var origin = new RuntimePublicationOrigin(source.DeploymentId, source.Generation, source.PlanId, source.ChangeSetId, source.AcceptedAt,
+            var origin = new RuntimePublicationOrigin(source.DeploymentId, source.Generation, source.PlanId, source.AcceptedAt,
                 source.ActorId, source.EnvironmentRecordId, source.ApplicationRecordId, managed.Id, subject.Component.Value, subject.Id.Value,
                 recipient.Document.Value, source.Fingerprint, checkpoint.Id, identity.Generation, identity.OperationId);
             var key = InternalRuntimePublicationPreparation.Key(origin, revision);

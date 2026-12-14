@@ -14,8 +14,6 @@ public sealed partial class ManifestCatalogDbContext
         // The synchronous branch performs synchronous queries and never waits on asynchronous I/O.
         ValidateGeneratedWritesAsync(false, default).GetAwaiter().GetResult();
         var result = base.SaveChanges(acceptAllChangesOnSuccess);
-        _authorizedSupersessions.Clear();
-        _supersessionTransaction = null;
         identityTransaction?.Commit();
         return result;
     }
@@ -30,8 +28,6 @@ public sealed partial class ManifestCatalogDbContext
         ValidateInternalActionWrites();
         await ValidateGeneratedWritesAsync(true, cancellationToken);
         var result = await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
-        _authorizedSupersessions.Clear();
-        _supersessionTransaction = null;
         if (identityTransaction is not null) await identityTransaction.CommitAsync(cancellationToken);
         return result;
     }
@@ -42,7 +38,8 @@ public sealed partial class ManifestCatalogDbContext
         await ValidateSharedCredentialWritesAsync(asynchronous, cancellationToken);
         await ValidateDocumentSharedUsesAsync(asynchronous, cancellationToken);
         await ValidateImportAuthorityWritesAsync(asynchronous, cancellationToken);
-        await ValidateOperatorImportRequestWritesAsync(asynchronous, cancellationToken);
+        if (ChangeTracker.Entries<DirectPlanImportGroupRow>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
+            throw new InvalidOperationException("Direct Plan import groups are immutable.");
         if (ChangeTracker.Entries<ResourceObservationReceiptRow>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
             throw new InvalidOperationException("Import receipts are immutable.");
         foreach (var entry in ChangeTracker.Entries<ProtectedApplicationCredentialRow>().Where(e => e.State is EntityState.Modified or EntityState.Deleted))
@@ -64,8 +61,6 @@ public sealed partial class ManifestCatalogDbContext
         }
         if (ChangeTracker.Entries<ResourceManagementRow>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
             throw new InvalidOperationException("Resource management provenance and authority are immutable.");
-        if (ChangeTracker.Entries<DurableChangeSetRow>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
-            throw new InvalidOperationException("ChangeSet intent is immutable.");
         if (ChangeTracker.Entries<PlacementRevisionRow>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
             throw new InvalidOperationException("Placement revisions are immutable.");
         if (ChangeTracker.Entries<ResourceNamingPolicyRow>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))

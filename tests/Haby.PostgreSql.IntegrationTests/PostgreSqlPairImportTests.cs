@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -8,6 +9,7 @@ using Haby.Manifest;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
@@ -52,12 +54,10 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
             Assert.Contains("=UC/postgres", observed.SchemaAcl);
             Assert.False(observed.AdministratorTls);
             Assert.False(observed.ApplicationTls);
-            using var material = Material(pair.Password);
-            Assert.Equal(new(ProtectedCredentialStageStatus.Existing, setup.Staged), await restart.GetRequiredService<IProtectedApplicationCredentialIntake>()
-                .StageAsync(setup.Request, setup.Owner, material, default));
-            using var changed = Material(Guid.NewGuid().ToString());
-            Assert.Equal(ProtectedCredentialStageStatus.Conflict, (await restart.GetRequiredService<IProtectedApplicationCredentialIntake>()
-                .StageAsync(setup.Request, setup.Owner, changed, default)).Status);
+            var committer = (PostgreSqlDurableDesiredStateCommitter)restart.GetRequiredService<IDurableDesiredStateCommitter>();
+            var replay = Assert.IsType<DurableCommitResult.Committed>(await committer
+                .CommitDirectPlanAsync(setup.Plan.Id, "restart-replay", default)).Commit;
+            Assert.Equal(setup.Commit, replay);
             await DeliveredConnection(restart, setup, pair);
         }
         await using (var verify = Services(setup.Connection))
@@ -91,7 +91,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
     {
         public override string ToString() => "[Owned existing pair]";
     }
-    private sealed record Setup(string Connection, DurableChangeSetCommit Commit, DurablePlan Plan, ManagedResourceKey Owner,
+    private sealed record Setup(string Connection, DurablePlanCommit Commit, DurablePlan Plan, ManagedResourceKey Owner,
         ProtectedCredentialReference Staged, Guid Request)
     {
         public DurableOperationKey Key => new(Commit.DeploymentId, Commit.Generation, OperationId.Create("app-login-access"));
@@ -128,7 +128,31 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
     }
 
     private async Task<Setup> Prepare(Pair pair, PostgreSqlTransportMode mode, PostgreSqlProviderTransport? transport = null,
-        string? password = null, string? existingCatalog = null, bool operatorRequest = false)
+        string? password = null, string? existingCatalog = null)
+    {
+        var (catalog, environment, revision) = await PrepareCatalog(mode, transport, existingCatalog);
+        await using var services = Services(catalog, transport: transport);
+        var owner = new ManagedResourceKey(environment, revision.ApplicationRecordId, ManifestLocalId.Create("app-login"));
+        var request = Guid.NewGuid();
+        using var material = Material(password ?? pair.Password);
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var prepared = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(request, environment, revision,
+            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))) { CredentialSlot = "application-password" }, default);
+        Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
+        var binding = Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
+        var result = await planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
+            "tester", [], default, preparedImports: [(binding, material)], mode: DeploymentAdmissionMode.ResourceOnly);
+        Assert.Equal(DurablePlanStatus.Planned, result.Status);
+        var plan = Assert.IsType<DurablePlan>(result.Plan);
+        Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Id, default));
+        var commitResult = await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
+            .CommitDirectPlanAsync(plan.Id, "tester", default);
+        var accepted = Assert.IsType<DurableCommitResult.Committed>(commitResult).Commit;
+        return new(catalog, accepted, plan, owner, plan.Inputs.Acquisitions.Resource(owner.ResourceLocalId).Credential!, request);
+    }
+
+    private async Task<(string Catalog, EnvironmentRecordId Environment, ManifestRevisionRef Revision)> PrepareCatalog(
+        PostgreSqlTransportMode mode, PostgreSqlProviderTransport? transport, string? existingCatalog)
     {
         var catalog = existingCatalog;
         if (catalog is null)
@@ -162,35 +186,211 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(services.GetRequiredService<IManifestImportStore>(),
             new([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [], [], [new(PostgreSqlConnectionRendering.Renderer)]), TimeProvider.System)
             .ExecuteAsync(PostgreSqlPairPlanningTests.Bytes(envelope), "tester")).ManifestRevisionRef;
-        var owner = new ManagedResourceKey(environment, revision.ApplicationRecordId, ManifestLocalId.Create("app-login"));
-        var request = Guid.NewGuid();
-        using var material = Material(password ?? pair.Password);
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        ProtectedCredentialReference staged;
-        DeploymentChangeSet change;
-        if (operatorRequest)
+        return (catalog, environment, revision);
+    }
+
+    [Fact]
+    public async Task Private_direct_plan_candidates_coexist_without_exclusive_or_application_authority()
+    {
+        var pair = await ExistingPair();
+        var (catalog, environment, revision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
+        var clock = new CandidateClock(DateTimeOffset.UtcNow.AddDays(-2));
+        await using var services = Services(catalog, configure: registrations => registrations.AddSingleton<TimeProvider>(clock));
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var preparer = services.GetRequiredService<PrepareResourceImport>();
+        var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        var names = PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
+        var selected = new[] { ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login") };
+        using var material = Material(pair.Password);
+        async Task<PreparedResourceImportGroup> PrepareBinding()
         {
-            var prepared = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(request, environment, revision,
-                PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))), default);
+            var prepared = await preparer.ExecuteAsync(new(Guid.NewGuid(), environment, revision, names)
+            { SelectedResources = selected }, default);
             Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
-            var created = await services.GetRequiredService<OperatorImportRequests>().CreateAsync(prepared.Binding!, material, "original-operator", default);
-            Assert.Equal(OperatorImportRequestStatus.Created, created.Status);
-            change = (await planner.FindChangeSetAsync(created.Request!.ChangeSetId!, default))!;
-            staged = change.Import!.Resources.Single(x => x.Resource == owner.ResourceLocalId).Credential!;
+            return Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
         }
-        else
+        ValueTask<DurablePlanResult> Propose(PreparedResourceImportGroup binding) =>
+            planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
+                "planner", [], default, preparedImports: [(binding, material)]);
+
+        var firstBinding = await PrepareBinding();
+        var first = Assert.IsType<DurablePlan>((await Propose(firstBinding)).Plan);
+        var second = Assert.IsType<DurablePlan>((await Propose(await PrepareBinding())).Plan);
+        Assert.Equal(DurablePlanStatus.PlanInputUnavailable, (await Propose(firstBinding)).Status);
+        Assert.NotEqual(first.Id, second.Id);
+        await using var read = await factory.CreateDbContextAsync();
+        Assert.Equal(2, await read.ProtectedApplicationCredentials.CountAsync());
+        Assert.Equal(2, await read.DurablePlans.CountAsync());
+        Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(first.Id, default));
+        Assert.Empty(await read.ProtectedCredentialOwners.AsNoTracking().ToArrayAsync());
+
+        Assert.Empty(await read.DeploymentPlanCommits.AsNoTracking().ToArrayAsync());
+        Assert.Empty(await read.ApplicationDeployments.AsNoTracking().ToArrayAsync());
+        Assert.Empty(await read.Secrets.AsNoTracking().Where(x => x.Purpose == nameof(SecretPurpose.ApplicationLogin)).ToArrayAsync());
+
+        var reference = Assert.Single(first.Inputs.Acquisitions.Resources, x => x.Credential is not null);
+        var credential = reference.Credential!;
+        var owner = new ManagedResourceKey(environment, revision.ApplicationRecordId, reference.Resource);
+        var intake = services.GetRequiredService<IProtectedApplicationCredentialIntake>();
+        Assert.Null(await intake.ResolveStagedAsync(credential, owner, default));
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var winner = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(first.Id, "winner", default)).Commit;
+        Assert.IsType<DurableCommitResult.PlanStale>(await committer.CommitDirectPlanAsync(second.Id, "loser", default));
+        await using var reloaded = Services(catalog);
+        var replay = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(reloaded.GetRequiredService<IDurableDesiredStateCommitter>());
+        Assert.Equal(winner, Assert.IsType<DurableCommitResult.Committed>(await replay.CommitDirectPlanAsync(first.Id, "different-actor", default)).Commit);
+        var claimed = Assert.Single(await read.ProtectedCredentialOwners.AsNoTracking().ToArrayAsync());
+        Assert.Equal(credential.Id, claimed.Stage);
+        Assert.Single(await read.DeploymentPlanCommits.AsNoTracking().ToArrayAsync());
+        Assert.Empty(await read.Secrets.AsNoTracking().Where(x => x.Purpose == nameof(SecretPurpose.ApplicationLogin)).ToArrayAsync());
+        clock.Now = DateTimeOffset.UtcNow;
+        Assert.Equal(1, await planner.CollectExpiredDirectPlansAsync(default));
+        Assert.Null(await planner.FindPlanAsync(second.Id, default));
+        Assert.NotNull(await planner.FindPlanAsync(first.Id, default));
+        Assert.Equal(credential.Id, await read.ProtectedApplicationCredentials.Select(x => x.Id).SingleAsync());
+
+        var completed = await reloaded.GetRequiredService<DurableGenerationRunner>().RunAsync(winner.DeploymentId, winner.Generation, default);
+        Assert.Null(completed.StopOutcome);
+        Assert.Equal(winner.Generation.Value, completed.Progress!.AppliedGeneration);
+        Assert.Single(await read.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
+        Assert.Single(await read.Secrets.AsNoTracking().Where(x => x.Purpose == nameof(SecretPurpose.ApplicationLogin)).ToArrayAsync());
+        await DeliveredConnection(reloaded, new(catalog, winner, first, owner, credential, firstBinding.GroupId), pair);
+        var serverLog = await fixture.ReadServerLogsAsync();
+        Assert.False(serverLog.Contains(pair.Password, StringComparison.Ordinal), "Private candidate material appeared in server logs.");
+    }
+
+    [Fact]
+    public async Task Direct_Plan_persists_two_disjoint_protected_groups_and_rolls_back_overlap()
+    {
+        var left = await ExistingPair();
+        var right = await ExistingPair();
+        var (catalog, environment, seedRevision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
+        await using var services = Services(catalog);
+        var seed = await services.GetRequiredService<IManifestRevisionQuery>().FindAsync(seedRevision, default);
+        var envelope = Declaration(seed!.Declaration.ApplicationId.Value);
+        envelope["applicationVersion"] = "two-protected-groups";
+        var resources = envelope["manifest"]!["spec"]!["resources"]!;
+        resources["right-db"] = resources["db"]!.DeepClone();
+        resources["right-db"]!["properties"]!["name"] = "right";
+        resources["right-login"] = resources["app-login"]!.DeepClone();
+        resources["right-login"]!["properties"]!["databaseRef"] = "right-db";
+        var contracts = new ManifestContractCatalog([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition],
+            [], [], [new(PostgreSqlConnectionRendering.Renderer)]);
+        var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
+            services.GetRequiredService<IManifestImportStore>(), contracts, TimeProvider.System).ExecuteAsync(
+                Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester")).ManifestRevisionRef;
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var preparer = services.GetRequiredService<PrepareResourceImport>();
+        async Task<PreparedResourceImportGroup> PreparePair(Pair pair, string database, string login)
         {
-            staged = (await services.GetRequiredService<IProtectedApplicationCredentialIntake>().StageAsync(request, owner, material, default)).Reference!;
-            var intent = new ResourceImportIntent([new(ManifestLocalId.Create("db"), PostgreSqlImportContracts.Encode(pair.Input)),
-                new(owner.ResourceLocalId, PostgreSqlImportContracts.Encode(pair.Input), staged)]);
-            change = (await planner.CreateImportChangeSetAsync(environment, revision.ApplicationRecordId, revision, intent, "tester", default)).ChangeSet!;
+            var prepared = await preparer.ExecuteAsync(new(Guid.NewGuid(), environment, revision,
+                PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))) { CredentialSlot = "application-password",
+                SelectedResources = [ManifestLocalId.Create(database), ManifestLocalId.Create(login)] }, default);
+            Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
+            return Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
         }
-        var planned = await planner.CreatePlanAsync(change.Id, "tester", default);
-        Assert.Equal(DurablePlanStatus.Planned, planned.Status);
-        Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(planned.Plan!.Id, default));
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-            .CommitAsync(change.Id, planned.Plan.Id, "tester", default)).Commit;
-        return new(catalog, commit, planned.Plan, owner, staged, request);
+        var first = await PreparePair(left, "db", "app-login");
+        var second = await PreparePair(right, "right-db", "right-login");
+        using var leftMaterial = Material(left.Password);
+        using var rightMaterial = Material(right.Password);
+        Task<DurablePlanResult> Propose(params (PreparedResourceImportGroup, SecretMaterial?)[] groups) =>
+            planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(), "planner",
+                [], default, preparedImports: groups).AsTask();
+        Assert.Equal(DurablePlanStatus.InvalidInput, (await Propose((first, leftMaterial),
+            (first with { GroupId = Guid.NewGuid() }, rightMaterial))).Status);
+        var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using var verify = await factory.CreateDbContextAsync();
+        Assert.Empty(await verify.DurablePlans.AsNoTracking().ToArrayAsync());
+        Assert.Empty(await verify.DirectPlanImportGroups.AsNoTracking().ToArrayAsync());
+        Assert.Empty(await verify.ProtectedApplicationCredentials.AsNoTracking().Select(x => x.Id).ToArrayAsync());
+
+        var result = await Propose((first, leftMaterial), (second, rightMaterial));
+        Assert.Equal(DurablePlanStatus.Planned, result.Status);
+        var plan = Assert.IsType<DurablePlan>(result.Plan);
+        Assert.Equal(2, plan.Graph.ObservationGroups.Count);
+        Assert.Equal(2, await verify.DirectPlanImportGroups.CountAsync());
+        Assert.Equal(2, await verify.ProtectedApplicationCredentials.CountAsync());
+        Assert.Empty(await verify.ProtectedCredentialOwners.AsNoTracking().ToArrayAsync());
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "committer", default)).Commit;
+        Assert.Equal(2, await verify.ProtectedCredentialOwners.CountAsync());
+        var ready = await services.GetRequiredService<DurableGenerationRunner>().RunAsync(accepted.DeploymentId, accepted.Generation, default);
+        Assert.Null(ready.StopOutcome);
+        Assert.Equal(accepted.Generation.Value, ready.Progress!.AppliedGeneration);
+        Assert.Equal(2, await verify.ResourceObservationReceipts.CountAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Private_Plan_transaction_fault_preserves_exact_candidate_atomicity(bool afterCommit)
+    {
+        var pair = await ExistingPair();
+        var (catalog, environment, revision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
+        await using var inspect = Services(catalog);
+        var prepared = await inspect.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(Guid.NewGuid(), environment, revision,
+            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))) { CredentialSlot = "application-password" }, default);
+        var binding = Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
+        var fault = new CandidateTransactionFault(binding.GroupId, afterCommit);
+        await using var act = Services(catalog, configure: services => services.AddSingleton<IDbContextFactory<ManifestCatalogDbContext>>(
+            new CandidateFaultContextFactory(catalog, fault)));
+        using var material = Material(pair.Password);
+        await Assert.ThrowsAsync<IOException>(() => act.GetRequiredService<PostgreSqlDurableDeploymentPlanner>()
+            .CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(), "planner", [], default,
+                preparedImports: [(binding, material)], mode: DeploymentAdmissionMode.ResourceOnly).AsTask());
+
+        var exactPlan = Assert.IsType<Guid>(fault.PlanId);
+        await using var restarted = Services(catalog);
+        await using var db = await restarted.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        Assert.Equal(afterCommit ? 1 : 0, await db.DurablePlans.CountAsync());
+        Assert.Equal(afterCommit ? 1 : 0, await db.DirectPlanImportGroups.CountAsync(x => x.Plan == exactPlan && x.Group == binding.GroupId));
+        Assert.Equal(afterCommit ? 1 : 0, await db.ProtectedApplicationCredentials.CountAsync(x => x.CandidatePlan == exactPlan && x.Request == binding.GroupId));
+        Assert.Empty(await db.ProtectedCredentialOwners.ToArrayAsync());
+        Assert.Empty(await db.ApplicationDeployments.ToArrayAsync());
+        Assert.Empty(await db.OperationOutputs.ToArrayAsync());
+        Assert.Empty(await db.ResourceObservationReceipts.ToArrayAsync());
+        Assert.False(await db.Secrets.AnyAsync(x => x.Purpose == nameof(SecretPurpose.ApplicationLogin)));
+    }
+
+    private sealed class CandidateFaultContextFactory(string connection, IInterceptor fault)
+        : IDbContextFactory<ManifestCatalogDbContext>
+    {
+        public ManifestCatalogDbContext CreateDbContext() =>
+            new(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(connection).AddInterceptors(fault).Options);
+    }
+
+    private sealed class CandidateTransactionFault(Guid group, bool afterCommit) : DbTransactionInterceptor
+    {
+        public Guid? PlanId { get; private set; }
+
+        private bool Capture(DbContext? context)
+        {
+            if (PlanId is not null || context is null) return false;
+            var candidate = context.ChangeTracker.Entries<ProtectedApplicationCredentialRow>()
+                .Select(x => x.Entity).SingleOrDefault(x => x.Request == group);
+            PlanId = candidate?.CandidatePlan;
+            return PlanId is not null;
+        }
+
+        public override ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction, TransactionEventData eventData,
+            InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            if (!afterCommit && Capture(eventData.Context)) throw new IOException("Injected candidate transaction failure.");
+            return ValueTask.FromResult(result);
+        }
+
+        public override Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (afterCommit && Capture(eventData.Context)) throw new IOException("Injected lost candidate Plan response.");
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class CandidateClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     private static JsonObject Declaration(string application)
@@ -309,7 +509,6 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
             .AddPostgreSqlProviderConfigurationCodec().AddPostgreSqlProviderRevisionPreflight().AddPostgreSqlDurableDesiredStateCommitter()
             .AddPostgreSqlDurableOperationJournal().AddPostgreSqlDurableOperationExecution().AddPostgreSqlResourceObservationAcceptance()
             .AddPostgreSqlExistingPairImport();
-        services.AddPostgreSqlOperatorImportRequests();
         if (hooks is not null) services.AddSingleton(hooks);
         if (transport is not null) services.AddSingleton(transport);
         configure?.Invoke(services);

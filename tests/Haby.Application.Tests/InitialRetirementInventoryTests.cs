@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Haby.Application;
 using Xunit;
 
@@ -19,6 +20,18 @@ public sealed class InitialRetirementInventoryTests
         Assert.Equal(hash, inventory.Fingerprint); Assert.Equal(encoded, DurableOperationGraphCodec.Encode(graph));
         Assert.Equal(hash, DurableOperationGraphCodec.Decode(encoded).Retirement!.Fingerprint);
         Assert.NotEqual(encoded, DurableOperationGraphCodec.Encode(new([])));
+
+        var prior = new InitialRetirementHistory(1, Guid.NewGuid(), 1, "v6:" + new string('A', 64),
+            Guid.NewGuid(), new string('B', 64));
+        var resourceBaseline = new InitialRetirementInventory(Valid() with { Shape = "ResourceBaseline", PriorApplied = 1, History = [prior] });
+        var baselineGraph = DurableOperationGraphCodec.Encode(new DurableOperationGraph([]).WithRetirement(resourceBaseline));
+        Assert.Equal(resourceBaseline.Fingerprint, DurableOperationGraphCodec.Decode(baselineGraph).Retirement!.Fingerprint);
+        var retired = JsonNode.Parse(baselineGraph)!;
+        var saved = retired["Retirement"]!["History"]![0]!.AsObject();
+        Assert.False(saved.ContainsKey("ChangeSet"));
+        Assert.Equal(prior.Plan, saved["Plan"]!.GetValue<Guid>());
+        saved["ChangeSet"] = null;
+        Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(retired.ToJsonString()));
     }
 
     [Theory]

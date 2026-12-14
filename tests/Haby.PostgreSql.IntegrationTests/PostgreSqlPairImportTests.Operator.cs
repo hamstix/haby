@@ -20,7 +20,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
-using ImportStatus = Haby.Operator.Contracts.ResourceImportRequestStatus;
 
 namespace Haby.PostgreSql.IntegrationTests;
 
@@ -47,12 +46,14 @@ public sealed partial class PostgreSqlPairImportTests
         var configPath = Path.Combine(directory, "cli.yaml");
         var inputPath = Path.Combine(directory, "names.json");
         await File.WriteAllBytesAsync(certificatePath, certificate.Export(X509ContentType.Pfx, "test-only"));
-        await File.WriteAllTextAsync(inputPath, """{"format":"haby.postgresql.import-names/v1","input":INPUT}""".Replace("INPUT",
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)).Json, StringComparison.Ordinal));
+        var pairInput = PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
+        await File.WriteAllTextAsync(inputPath, $$$"""
+            {"imports":[{"resources":["db","app-login"],"input":{"format":"{{{pairInput.Format}}}","input":{{{pairInput.Json}}}},
+            "credential":{"slot":"application-password","inputName":"application-password"}}]}
+            """);
         var catalogName = "import_operator_" + Guid.NewGuid().ToString("N"); databases.Add(catalogName);
         await Sql(Control(), $"CREATE DATABASE \"{catalogName}\"");
         var catalog = new NpgsqlConnectionStringBuilder(Control()) { Database = catalogName }.ConnectionString;
-        EnvironmentRecordId environment;
         var native = Environment.GetEnvironmentVariable("HABY_AOT_CLI_PATH");
         var required = Environment.GetEnvironmentVariable("HABY_AOT_CLI_REQUIRED") == "1";
         if (required) Assert.False(string.IsNullOrWhiteSpace(native), "The hosted rehearsal requires the published Native AOT CLI.");
@@ -61,8 +62,7 @@ public sealed partial class PostgreSqlPairImportTests
         var binary = isolated ? native ?? Environment.GetEnvironmentVariable("HABY_IMPORT_REHEARSAL_CLI_PATH") : null;
         if (binary is not null) Assert.True(Path.IsPathFullyQualified(binary) && File.Exists(binary), "Published rehearsal CLI is missing.");
         var transport = isolated ? null : new PostgreSqlProviderTransport(tls.RootFile);
-        var firstId = Guid.NewGuid(); var correctedId = Guid.NewGuid();
-        var lose = new LosePublicImportResponse(firstId);
+        var lose = new LosePublicImportResponse();
         using var roots = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
         if (isolated) roots.Open(OpenFlags.ReadWrite);
         var ownedRoots = new List<X509Certificate2>();
@@ -75,58 +75,80 @@ public sealed partial class PostgreSqlPairImportTests
                 Assert.Empty(roots.Certificates.Find(X509FindType.FindByThumbprint, root.Thumbprint, false));
                 roots.Add(root); ownedRoots.Add(root);
             }
-            environment = await SeedPublicImportProvider(catalog, transport);
+            await SeedPublicImportProvider(catalog, transport);
             var applicationName = "public-import-" + Guid.NewGuid().ToString("N")[..12];
             RevisionReference reference;
-            ResourceImportRequestReply original;
             var rejected = Guid.NewGuid().ToString("N");
+            string oldPlanId;
+            string committedPlanId;
+            CommitReply accepted;
             await VerificationLogging();
             await using (var host = await StartPublicImportHost(catalog, certificatePath, transport, lose))
             {
                 using var channel = PublicImportChannel(host, publicCa, isolated);
                 var anonymous = new ManifestOperator.ManifestOperatorClient(channel);
-                await OperatorHostIntegrationTests.AuthDenied(async () => await anonymous.GetResourceImportRequestAsync(new() { RequestId = firstId.ToString() }));
-                await OperatorHostIntegrationTests.AuthDenied(async () => await anonymous.CreateResourceImportChangeSetAsync(new()
-                { RequestId = firstId.ToString(), CredentialMaterial = ByteString.CopyFromUtf8(rejected) }));
+                var missing = new PlanRequest { PlanId = Guid.CreateVersion7().ToString() };
+                await OperatorHostIntegrationTests.AuthDenied(async () => await anonymous.GetPlanAsync(missing));
+                await OperatorHostIntegrationTests.AuthDenied(async () => await anonymous.CreatePlanAsync(new()));
                 var client = OperatorTestCredentials.Client(channel);
-                Assert.Equal(ImportStatus.NotFound, (await client.GetResourceImportRequestAsync(new() { RequestId = firstId.ToString() })).Status);
+                Assert.Equal(PlanningStatus.PlanNotFound, (await client.GetPlanAsync(missing)).Status);
                 var envelope = Declaration(applicationName);
                 envelope["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!["use"]!["options"]!["sslMode"] = "verify-full";
                 var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFrom(PostgreSqlPairPlanningTests.Bytes(envelope)) });
-                Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase); reference = imported.Created.Revision.Reference;
-                original = await CreatePublic(host, client, firstId, rejected, null, lost: true);
-                Assert.True(lose.Thrown); Assert.Equal(ImportStatus.Created, original.Status);
-                var replay = await CreatePublic(host, client, firstId, rejected, null, lost: false);
-                Assert.Equal(original.Request, replay.Request);
+                Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+                reference = imported.Created.Revision.Reference;
+                var original = await PlanPublic(host, client, rejected);
+                oldPlanId = original.Plan.PlanId;
+                long? expected = null;
+                if (postCommit)
+                {
+                    var wrong = await client.CommitPlanAsync(new() { PlanId = oldPlanId });
+                    Assert.Equal(CommitStatus.Committed, wrong.Status);
+                    Assert.Equal(1, wrong.Commit.Generation);
+                    Assert.Equal(GenerationExecutionStatus.Failed, (await ExecutePublic(host, client, wrong.Commit, false)).Status);
+                    expected = wrong.Commit.Generation;
+                }
+                var corrected = await PlanPublic(host, client, pair.Password, expected);
+                committedPlanId = corrected.Plan.PlanId;
+                Assert.NotEqual(oldPlanId, committedPlanId);
+                lose.PlanId = committedPlanId;
+                if (binary is null)
+                    Assert.Equal(StatusCode.Unavailable, (await Assert.ThrowsAsync<RpcException>(
+                        async () => await client.CommitPlanAsync(new() { PlanId = committedPlanId }))).StatusCode);
+                else
+                    using (await Cli(host, ["plan", "commit", committedPlanId], null, 3)) { }
+                Assert.True(lose.Thrown);
+                accepted = await client.CommitPlanAsync(new() { PlanId = committedPlanId });
+                Assert.Equal(CommitStatus.Committed, accepted.Status);
+                Assert.Equal(postCommit ? 2 : 1, accepted.Commit.Generation);
             }
             await using (var host = await StartPublicImportHost(catalog, certificatePath, transport))
             {
                 using var channel = PublicImportChannel(host, publicCa, isolated);
                 var client = OperatorTestCredentials.Client(channel);
-                Assert.Equal(original.Request, (await client.GetResourceImportRequestAsync(new() { RequestId = firstId.ToString() })).Request);
-                var oldPlan = await PlanPublic(host, client, original.Request.ChangeSetId);
-                ResourceImportCorrection correction;
+                Assert.Equal(reference, (await client.GetPlanAsync(new() { PlanId = oldPlanId })).Plan.Reference);
+                if (binary is not null)
+                    using (await Cli(host, ["plan", "commit", committedPlanId], null, 0)) { }
+                var commit = await client.CommitPlanAsync(new() { PlanId = committedPlanId });
+                Assert.Equal(accepted.Commit, commit.Commit);
+                Assert.Equal(GenerationExecutionStatus.Succeeded, (await ExecutePublic(host, client, commit.Commit, true)).Status);
                 if (postCommit)
                 {
-                    var oldCommit = await CommitPublic(host, client, original.Request.ChangeSetId, oldPlan.Plan.PlanId);
-                    Assert.Equal(1, oldCommit.Commit.Generation);
-                    Assert.Equal(GenerationExecutionStatus.Failed, (await ExecutePublic(host, client, oldCommit.Commit, false)).Status);
-                    correction = new() { PreviousRequestId = firstId.ToString(), Reason = ResourceImportCorrectionReason.CredentialRejected,
-                        Committed = new() { DeploymentId = oldCommit.Commit.DeploymentId, Generation = 1 } };
+                    var inert = await client.CommitPlanAsync(new() { PlanId = oldPlanId });
+                    Assert.Equal(1, inert.Commit.Generation);
+                    Assert.Equal(commit.Commit.DeploymentId, inert.Commit.DeploymentId);
+                    var superseded = new GenerationRequest { DeploymentId = inert.Commit.DeploymentId, Generation = inert.Commit.Generation };
+                    Assert.Equal(GenerationExecutionStatus.NotFound, (await client.ExecuteGenerationAsync(superseded)).Status);
+                    var old = await client.GetGenerationAsync(superseded);
+                    Assert.Equal(CommitStatus.Found, old.Status);
+                    Assert.Equal(commit.Commit.Generation, old.Progress.DesiredGeneration);
+                    Assert.Equal(commit.Commit.Generation, old.Progress.SupersededByGeneration);
                 }
-                else correction = new() { PreviousRequestId = firstId.ToString(), Reason = ResourceImportCorrectionReason.CredentialRejected, ExpectedAbsence = true };
-                var candidate = await CreatePublic(host, client, correctedId, pair.Password, correction, lost: false);
-                Assert.Equal(ImportStatus.Created, candidate.Status);
-                var plan = await PlanPublic(host, client, candidate.Request.ChangeSetId);
-                var commit = await CommitPublic(host, client, candidate.Request.ChangeSetId, plan.Plan.PlanId);
-                Assert.Equal(postCommit ? 2 : 1, commit.Commit.Generation);
-                Assert.Equal(GenerationExecutionStatus.Succeeded, (await ExecutePublic(host, client, commit.Commit, true)).Status);
-                var old = await client.GetResourceImportRequestAsync(new() { RequestId = firstId.ToString() });
-                Assert.Equal(ImportStatus.Superseded, old.Status); Assert.Equal(correctedId.ToString(), old.Request.SupersededByRequestId);
-                Assert.Equal(ImportStatus.Conflict, (await SendCreate(client, correctedId, rejected, correction)).Status);
-                var confirmedCorrection = new ResourceImportCorrection { PreviousRequestId = correctedId.ToString(), Reason = ResourceImportCorrectionReason.ExplicitRetry,
-                    Committed = new() { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation } };
-                Assert.Equal(ImportStatus.Conflict, (await SendCreate(client, Guid.NewGuid(), pair.Password, confirmedCorrection)).Status);
+                var unchanged = DirectImportPlan(reference, pair);
+                unchanged.Precondition = PlanningPrecondition.ExpectedGeneration;
+                unchanged.ExpectedGeneration = commit.Commit.Generation;
+                try { Assert.NotEqual(PlanningStatus.Planned, (await client.CreatePlanAsync(unchanged)).Status); }
+                finally { unchanged.Acquisitions.ProtectedInputs.Clear(); }
                 var selection = new ConfigurationDocumentRequest { Environment = "pilot", ApplicationId = applicationName, ComponentId = "worker", DocumentId = "settings", Generation = commit.Commit.Generation };
                 var document = await client.MaterializeConfigurationAsync(selection);
                 Assert.Equal(Haby.Operator.Contracts.ConfigurationDocumentStatus.Created, document.Status);
@@ -147,9 +169,25 @@ public sealed partial class PostgreSqlPairImportTests
                 }
                 finally { connection.Password = null; }
                 await using var verify = await host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
-                Assert.Equal(2, await verify.OperatorImportRequestRecords.CountAsync());
-                Assert.Equal(2, await verify.ProtectedApplicationCredentials.CountAsync());
-                Assert.Single(await verify.ImportSupersessions.AsNoTracking().ToArrayAsync());
+
+                Assert.Equal(2, await verify.DurablePlans.CountAsync());
+                var confirmedCredential = Assert.Single(await verify.ProtectedApplicationCredentials.AsNoTracking()
+                    .Where(x => x.ConfirmedReceipt != null).Select(x => new { x.Request, x.ConfirmedReceipt }).ToArrayAsync());
+                Assert.Equal(confirmedCredential.Request, (await verify.ProtectedCredentialOwners.AsNoTracking().SingleAsync()).Request);
+                Assert.Equal(postCommit ? 2 : 1, await verify.DeploymentPlanCommits.CountAsync());
+                var oldPlanGuid = Guid.Parse(oldPlanId);
+                var acceptedPlanGuid = Guid.Parse(committedPlanId);
+                var deployGuid = Guid.Parse(commit.Commit.DeploymentId);
+                Assert.Equal(acceptedPlanGuid, await verify.ProtectedApplicationCredentials.AsNoTracking()
+                    .Where(x => x.Request == confirmedCredential.Request).Select(x => x.CandidatePlan).SingleAsync());
+                Assert.Equal(!postCommit, await verify.ProtectedApplicationCredentials.AnyAsync(x => x.CandidatePlan == oldPlanGuid));
+                if (postCommit)
+                {
+                    Assert.Single(await verify.Set<UnusedWorkloadSupersessionRow>().AsNoTracking()
+                        .Where(x => x.DeploymentId == deployGuid && x.Generation == 1 && x.SuccessorGeneration == 2).ToArrayAsync());
+                    Assert.Equal(2, await verify.DurableOperations.CountAsync(x => x.DeploymentId == deployGuid && x.Generation == 1));
+                    Assert.False(await verify.OperationOutputs.AnyAsync(x => x.DeploymentId == deployGuid && x.Generation == 1));
+                }
                 Assert.Single(await verify.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
                 Assert.Equal(commit.Commit.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
                 var receipt = await host.Services.GetRequiredService<IResourceObservationAcceptance>().FindAsync(new(ApplicationDeploymentId.Parse(commit.Commit.DeploymentId),
@@ -167,60 +205,37 @@ public sealed partial class PostgreSqlPairImportTests
                 @"(?:statement:|execute[^:]*:)\s*(?:CREATE|ALTER|GRANT|REVOKE|DROP|TRUNCATE|INSERT|UPDATE|DELETE)\b",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase), "Public import verification dispatched an external mutation.");
 
-            async Task<ResourceImportRequestReply> SendCreate(ManifestOperator.ManifestOperatorClient client, Guid id, string password, ResourceImportCorrection? correction)
-            {
-                var bytes = Encoding.UTF8.GetBytes(password);
-                var request = new CreateResourceImportChangeSetRequest { RequestId = id.ToString(), EnvironmentRecordId = environment.ToString(), Reference = reference,
-                    InputFormat = PostgreSqlImportPreparer.NamesFormat, InputJson = ByteString.CopyFromUtf8(PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)).Json),
-                    CredentialMaterial = ByteString.CopyFrom(bytes), Correction = correction };
-                try { return await client.CreateResourceImportChangeSetAsync(request); }
-                finally { Array.Clear(bytes); request.CredentialMaterial = ByteString.Empty; }
-            }
-            async Task<ResourceImportRequestReply> CreatePublic(WebApplication host, ManifestOperator.ManifestOperatorClient client, Guid id, string password,
-                ResourceImportCorrection? correction, bool lost)
-            {
-                if (binary is null)
-                {
-                    if (lost) Assert.Equal(StatusCode.Unavailable, (await Assert.ThrowsAsync<RpcException>(() => SendCreate(client, id, password, correction))).StatusCode);
-                    else return await SendCreate(client, id, password, correction);
-                }
-                else
-                {
-                    var arguments = new List<string> { "changeset", "import", "create", reference.ApplicationRecordId, reference.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                        "--input", inputPath, "--environment", "pilot", "--request-id", id.ToString(), "--password-stdin" };
-                    if (correction is not null)
-                    {
-                        arguments.AddRange(["--corrects-request", correction.PreviousRequestId, "--correction-reason", "credential-rejected"]);
-                        if (correction.ExpectedAbsence) arguments.Add("--expected-uncommitted");
-                        else arguments.AddRange(["--expected-deployment", correction.Committed.DeploymentId, "--expected-generation", correction.Committed.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
-                    }
-                    using var result = await Cli(host, arguments, password, lost ? 3 : 0);
-                    Assert.Equal(id.ToString(), result.RootElement.GetProperty("data"u8).GetProperty("requestId"u8).GetString());
-                    if (lost) Assert.Equal("uncertain", result.RootElement.GetProperty("outcome"u8).GetString());
-                    using var get = await Cli(host, ["changeset", "import", "get", id.ToString()], null, 0);
-                    Assert.Equal(id.ToString(), get.RootElement.GetProperty("data"u8).GetProperty("requestId"u8).GetString());
-                }
-                return await client.GetResourceImportRequestAsync(new() { RequestId = id.ToString() });
-            }
-            async Task<PlanningReply> PlanPublic(WebApplication host, ManifestOperator.ManifestOperatorClient client, string change)
+            async Task<PlanningReply> PlanPublic(WebApplication host, ManifestOperator.ManifestOperatorClient client,
+                string password, long? expected = null)
             {
                 PlanningReply plan;
                 if (binary is not null)
                 {
-                    using var result = await Cli(host, ["plan", "create", change], null, 0);
+                    var precondition = expected is { } desired
+                        ? new[] { "--expected-generation", desired.ToString(System.Globalization.CultureInfo.InvariantCulture) }
+                        : new[] { "--expected-absence" };
+                    using var result = await Cli(host, ["plan", "create", reference.ApplicationRecordId,
+                        reference.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture), "--environment", "pilot",
+                        "--acquisitions", inputPath, "--stdin", .. precondition], password, 0);
                     plan = await client.GetPlanAsync(new() { PlanId = result.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()! });
                     using var check = await Cli(host, ["plan", "check", plan.Plan.PlanId], null, 0);
                 }
-                else plan = await client.CreatePlanAsync(new() { ChangeSetId = change });
-                Assert.True(plan.Status is PlanningStatus.Planned or PlanningStatus.Current);
+                else
+                {
+                    var request = DirectImportPlan(reference, pair);
+                    request.Acquisitions.ProtectedInputs[0].Material = ByteString.CopyFromUtf8(password);
+                    if (expected is { } desired)
+                    {
+                        request.Precondition = PlanningPrecondition.ExpectedGeneration;
+                        request.ExpectedGeneration = desired;
+                    }
+                    try { plan = await client.CreatePlanAsync(request); }
+                    finally { request.Acquisitions.ProtectedInputs.Clear(); }
+                    Assert.Equal(PlanningStatus.Planned, plan.Status);
+                }
+                Assert.NotNull(plan.Plan);
                 Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
                 return plan;
-            }
-            async Task<CommitReply> CommitPublic(WebApplication host, ManifestOperator.ManifestOperatorClient client, string change, string plan)
-            {
-                if (binary is not null) { using var result = await Cli(host, ["changeset", "commit", change, "--plan", plan], null, 0); }
-                else Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = change, PlanId = plan })).Status);
-                return await client.GetCommitAsync(new() { ChangeSetId = change });
             }
             async Task<GenerationExecutionReply> ExecutePublic(WebApplication host, ManifestOperator.ManifestOperatorClient client, DurableCommitSummary commit, bool success)
             {
@@ -314,13 +329,15 @@ public sealed partial class PostgreSqlPairImportTests
         return GrpcChannel.ForAddress(host.Urls.Single(), new GrpcChannelOptions { HttpHandler = handler });
     }
 
-    private sealed class LosePublicImportResponse(Guid request) : Interceptor
+    private sealed class LosePublicImportResponse : Interceptor
     {
         internal bool Thrown;
+        internal string? PlanId;
         public override async Task<TResponse> UnaryServerHandler<TRequest, TResponse>(TRequest message, ServerCallContext context, UnaryServerMethod<TRequest, TResponse> continuation)
         {
             var response = await continuation(message, context);
-            if (!Thrown && message is CreateResourceImportChangeSetRequest create && create.RequestId == request.ToString())
+            if (!Thrown && message is PlanRequest commit && commit.PlanId == PlanId &&
+                context.Method.EndsWith("/CommitPlan", StringComparison.Ordinal) && response is CommitReply { Status: CommitStatus.Committed })
             { Thrown = true; throw new RpcException(new Status(StatusCode.Unavailable, "Injected lost import response.")); }
             return response;
         }

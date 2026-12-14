@@ -120,9 +120,7 @@ public sealed partial class OperatorHostIntegrationTests
                 role = PostgreSqlPairResourceAdmission.RoleName(new(EnvironmentRecordId.Parse(environment.RecordId), ApplicationRecordId.Parse(revision.ApplicationRecordId), ManifestLocalId.Create("app-login")));
                 if (native.Available)
                 {
-                    var changeJson = await native.Run(["changeset", "create", revision.ApplicationRecordId, revision.RevisionNumber.ToString(), "--expected-absence"]);
-                    var changeId = changeJson.GetProperty("data"u8).GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()!;
-                    var planned = await native.Run(["plan", "create", changeId]);
+                    var planned = await native.Run(["plan", "create", "operator.pair", "--version", "v1", "--expected-absence"]);
                     var planId = planned.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()!;
                     plan = (await client.GetPlanAsync(new() { PlanId = planId })).Plan;
                     Assert.Equal("operationGraph", planned.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("intendedWork"u8).GetProperty("status"u8).GetString());
@@ -133,15 +131,14 @@ public sealed partial class OperatorHostIntegrationTests
                         Assert.Contains($"Operation: {node.OperationId}; Resource: {node.ResourceId}; action: {node.ActionContract}; dependencies: {string.Join(", ", node.Dependencies)}", native.LastText);
                     var checkedPlan = await native.Run(["plan", "check", planId], outcome: "current");
                     AssertNativeGraph(checkedPlan.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("operations"u8), plan);
-                    var accepted = await native.Run(["changeset", "commit", changeId, "--plan", planId]);
+                    var accepted = await native.Run(["plan", "commit", planId]);
                     AssertNativeGraph(accepted.GetProperty("data"u8).GetProperty("desiredGeneration"u8).GetProperty("operations"u8), plan);
-                    commit = (await client.GetCommitAsync(new() { ChangeSetId = changeId })).Commit;
+                    commit = (await client.CommitPlanAsync(new() { PlanId = planId })).Commit;
                 }
                 else
                 {
-                    var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedAbsence });
-                    plan = (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Plan;
-                    commit = (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Commit;
+                    plan = (await client.CreatePlanAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedAbsence })).Plan;
+                    commit = (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Commit;
                 }
                 // An assignment changed after commit affects only future planning.
                 var pinnedGeneration = (await host.Services.GetRequiredService<IDurableDesiredStateCommitter>().FindGenerationAsync(

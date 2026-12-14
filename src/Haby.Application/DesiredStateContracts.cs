@@ -24,7 +24,7 @@ public interface ICheckpointProviderCapability
 }
 
 /// <summary>One exact member. Other Applications are unaffected.</summary>
-public sealed record DeploymentChangeSetMember(ApplicationRecordId ApplicationRecordId,
+public sealed record DeploymentPlanMember(ApplicationRecordId ApplicationRecordId,
     ManifestRevisionRef ManifestRevisionRef, DeploymentPrecondition Precondition);
 
 public abstract record DeploymentPrecondition
@@ -32,15 +32,6 @@ public abstract record DeploymentPrecondition
     private DeploymentPrecondition() { }
     public sealed record ExpectedAbsence : DeploymentPrecondition;
     public sealed record ExpectedGeneration(DeploymentGeneration Generation) : DeploymentPrecondition;
-}
-
-/// <summary>Immutable intent for one Application in one explicit Environment.</summary>
-public sealed record DeploymentChangeSet(DeploymentChangeSetId Id, EnvironmentRecordId EnvironmentRecordId,
-    DeploymentChangeSetMember Member, DateTimeOffset CreatedAt, string ActorId)
-{
-    public CorrectiveChangeSetIntent? Correction { get; init; }
-    public ResourceImportIntent? Import { get; init; }
-    public ResourceAcquisitionIntent? Acquisitions { get; init; }
 }
 
 /// <summary>Exact typed inputs captured by planning, with no live alias pointer.</summary>
@@ -75,8 +66,8 @@ public sealed class DeploymentPlanningInputs : IEquatable<DeploymentPlanningInpu
     }
 }
 
-public sealed record DeploymentPlan(DeploymentPlanId Id, DeploymentChangeSetId ChangeSetId,
-    EnvironmentRecordId EnvironmentRecordId, DeploymentChangeSetMember Member,
+public sealed record DeploymentPlan(DeploymentPlanId Id,
+    EnvironmentRecordId EnvironmentRecordId, DeploymentPlanMember Member,
     IReadOnlyList<ApplicationRecordId> DependencyOrder, DeploymentPlanningInputs Inputs,
     string PlanningFingerprint, DateTimeOffset CreatedAt, string ActorId);
 
@@ -89,41 +80,32 @@ public sealed record ApplicationDeployment(ApplicationDeploymentId Id, Environme
 /// <summary>Historical accepted desired state; Provider inputs are copied from its Plan.</summary>
 public sealed record ApplicationDeploymentGeneration(ApplicationDeploymentId DeploymentId,
     DeploymentGeneration Generation, DesiredPresence Presence, ManifestRevisionRef ManifestRevisionRef,
-    DeploymentPlanningInputs Inputs, DeploymentPlanId PlanId, DeploymentChangeSetId ChangeSetId,
+    DeploymentPlanningInputs Inputs, DeploymentPlanId PlanId,
     DateTimeOffset AcceptedAt, string ActorId);
 
-public sealed record ChangeSetCommit(DeploymentChangeSetId ChangeSetId, DeploymentPlanId PlanId,
+public sealed record CheckpointPlanCommit(DeploymentPlanId PlanId,
     DeploymentGeneration Generation, DateTimeOffset CommittedAt, string ActorId, bool NoOp);
 
-public abstract record CreateChangeSetResult
+public abstract record CheckpointPlanResult
 {
-    private CreateChangeSetResult() { }
-    public sealed record Created(DeploymentChangeSet ChangeSet) : CreateChangeSetResult;
-    public sealed record RevisionNotFound : CreateChangeSetResult;
-    public sealed record RevisionNotOwnedByApplication : CreateChangeSetResult;
-    public sealed record EnvironmentNotFound : CreateChangeSetResult;
-}
-
-public abstract record PlanChangeSetResult
-{
-    private PlanChangeSetResult() { }
-    public sealed record Planned(DeploymentPlan Plan) : PlanChangeSetResult;
-    public sealed record ChangeSetNotFound : PlanChangeSetResult;
-    public sealed record AlreadyCommitted(ChangeSetCommit Commit) : PlanChangeSetResult;
-    public sealed record ChangeSetStale(DeploymentChangeSetMember Member, DeploymentGeneration? ActualGeneration) : PlanChangeSetResult;
-    public sealed record ProviderAliasNotResolved(ProviderAlias Alias) : PlanChangeSetResult;
-    public sealed record ProviderCapabilityMismatch(ProviderAlias Alias) : PlanChangeSetResult;
+    private CheckpointPlanResult() { }
+    public sealed record Planned(DeploymentPlan Plan) : CheckpointPlanResult;
+    public sealed record AlreadyCommitted(CheckpointPlanCommit Commit) : CheckpointPlanResult;
+    public sealed record PreconditionChanged(DeploymentGeneration? ActualGeneration) : CheckpointPlanResult;
+    public sealed record RevisionNotFound : CheckpointPlanResult;
+    public sealed record RevisionNotOwnedByApplication : CheckpointPlanResult;
+    public sealed record EnvironmentNotFound : CheckpointPlanResult;
+    public sealed record ProviderAliasNotResolved(ProviderAlias Alias) : CheckpointPlanResult;
+    public sealed record ProviderCapabilityMismatch(ProviderAlias Alias) : CheckpointPlanResult;
     /// <summary>A dependency outside this checkpoint's one-Application resolver; no public error code is assigned.</summary>
-    public sealed record UnsupportedDependency : PlanChangeSetResult;
+    public sealed record UnsupportedDependency : CheckpointPlanResult;
 }
 
 public abstract record CommitDesiredStateResult
 {
     private CommitDesiredStateResult() { }
-    public sealed record Committed(ChangeSetCommit Commit) : CommitDesiredStateResult;
-    public sealed record ChangeSetNotFound : CommitDesiredStateResult;
+    public sealed record Committed(CheckpointPlanCommit Commit) : CommitDesiredStateResult;
     public sealed record PlanNotFound : CommitDesiredStateResult;
-    public sealed record PlanDoesNotBelongToChangeSet : CommitDesiredStateResult;
-    public sealed record ChangeSetStale(DeploymentChangeSetMember Member, DeploymentGeneration? ActualGeneration) : CommitDesiredStateResult;
+    public sealed record PreconditionChanged(DeploymentGeneration? ActualGeneration) : CommitDesiredStateResult;
     public sealed record PlanStale : CommitDesiredStateResult;
 }

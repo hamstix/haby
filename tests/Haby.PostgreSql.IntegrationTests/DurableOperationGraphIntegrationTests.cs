@@ -12,7 +12,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class ExactActionAdmissionTests
 {
-    private async Task<(string Connection, DurablePlan Plan, DurableChangeSetCommit Commit)> GraphCase(QueueBoundary boundary, Func<string, DurablePlan, Task>? beforeCommit = null)
+    private async Task<(string Connection, DurablePlan Plan, DurablePlanCommit Commit)> GraphCase(QueueBoundary boundary, Func<string, DurablePlan, Task>? beforeCommit = null)
     {
         var database = "graph_" + Guid.NewGuid().ToString("N");
         await using (var admin = new NpgsqlConnection(fixture.ConnectionString))
@@ -38,17 +38,16 @@ public sealed partial class ExactActionAdmissionTests
             """);
         var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), catalog, TimeProvider.System).ExecuteAsync(payload, "tester")).ManifestRevisionRef;
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, revision,
-            new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-        var plan = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, revision,
+            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Id, default));
         Assert.Equal(0, boundary.Calls);
         // Planning code can change after calculation; Commit accepts the exact saved graph.
         boundary.PlannedName = "changed-planner";
         if (beforeCommit is not null) await beforeCommit(connection, plan);
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-            .CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+        var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
         Assert.Equal(0, boundary.Calls);
         return (connection, plan, commit);
     }
@@ -169,15 +168,15 @@ public sealed partial class ExactActionAdmissionTests
         {
             Assert.Equal(0, await context.ApplicationDeployments.AsNoTracking().CountAsync());
             Assert.Equal(0, await context.DeploymentGenerations.AsNoTracking().CountAsync());
-            Assert.Equal(0, await context.ChangeSetCommits.AsNoTracking().CountAsync());
+            Assert.Equal(0, await context.DeploymentPlanCommits.AsNoTracking().CountAsync());
             Assert.Equal(0, await context.DurableOperations.AsNoTracking().CountAsync());
             Assert.Equal(1, await context.DurablePlans.AsNoTracking().CountAsync());
         }
         Assert.Equal(0, boundary.Calls);
         await GraphSql(connection, "ALTER TABLE durable_create_operations DROP CONSTRAINT test_reject_pending");
         await using var act = Services(connection, boundary);
-        var committed = Assert.IsType<DurableCommitResult.Committed>(await act.GetRequiredService<IDurableDesiredStateCommitter>()
-            .CommitAsync(plan.ChangeSetId, plan.Id, "tester", default)).Commit;
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(act.GetRequiredService<IDurableDesiredStateCommitter>());
+        var committed = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
         Assert.Equal(3, (await act.GetRequiredService<DurableGenerationRunner>().RunAsync(committed.DeploymentId, committed.Generation, default)).Progress!.Completed);
         await AssertGraphCatalog(connection, 3, 1, 3);
     }

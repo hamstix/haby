@@ -10,7 +10,8 @@ internal sealed record InternalActionContext(DurableOperationKey Key, DurablePla
     InternalPreparedRuntime? Runtime = null, InternalUpdatePreparation? Update = null, DurableActionPayload? Adoption = null, IReadOnlyDictionary<string, string>? AdoptionReceipts = null,
     WorkloadAdoptionMember? RetainedAdoption = null, string? RetainedIdentityReceipt = null);
 internal sealed record InternalUpdatePreparation(InternalActionContext Original, DurableActionPayload Delta, string Intent, string Receipt,
-    InternalCorrectiveUpdateOrigin? Correction = null);
+    InternalCorrectiveUpdateOrigin? Correction = null, InternalWorkloadReplacementOrigin? Replacement = null);
+internal sealed record InternalWorkloadReplacementOrigin(long ReplacedDesiredGeneration);
 // Catalog-derived origin for a confirmed member of an explicitly superseded incomplete
 // generation. This is never accepted from an RPC or substituted for the original receipt.
 internal sealed record InternalCorrectiveUpdateOrigin(long ExpectedDesired, string InventoryFingerprint, string ConfirmedIdentity,

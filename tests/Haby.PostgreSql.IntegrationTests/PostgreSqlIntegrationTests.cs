@@ -175,18 +175,15 @@ public sealed class PostgreSqlIntegrationTests(HostPostgreSqlFixture fixture) : 
         Assert.False(await Exists(name));
         Assert.False(await Exists(invalidName));
 
-        var change = await client.CreateChangeSetAsync(new ChangeSetRequest
+        var plan = await client.PlanAsync(new PlanRequest
         {
             Application = imported.Application,
             Revision = imported.Revision
         });
-        Assert.Equal("Created", change.Outcome);
-        var plan = await client.PlanAsync(new PlanRequest { ChangeSet = change.ChangeSet });
         Assert.Equal("Planned", plan.Outcome);
         Assert.False(await Exists(name));
         var commit = await client.CommitDesiredStateAsync(new CommitRequest
         {
-            ChangeSet = change.ChangeSet,
             Plan = plan.Plan
         });
         Assert.Equal("Committed", commit.Outcome);
@@ -207,7 +204,6 @@ public sealed class PostgreSqlIntegrationTests(HostPostgreSqlFixture fixture) : 
         Assert.Equal(imported.Revision, equivalent.Revision);
         var repeatedCommit = await client.CommitDesiredStateAsync(new CommitRequest
         {
-            ChangeSet = change.ChangeSet,
             Plan = plan.Plan
         });
         Assert.Equal(commit.Generation, repeatedCommit.Generation);
@@ -236,17 +232,14 @@ public sealed class PostgreSqlIntegrationTests(HostPostgreSqlFixture fixture) : 
             OriginalEnvelope = ByteString.CopyFrom(conflictEnvelope)
         });
         Assert.Equal("Created", conflictImport.Outcome);
-        var conflictChange = await client.CreateChangeSetAsync(new ChangeSetRequest
+        var conflictPlan = await client.PlanAsync(new PlanRequest
         {
             Application = conflictImport.Application,
             Revision = conflictImport.Revision
         });
-        Assert.Equal("Created", conflictChange.Outcome);
-        var conflictPlan = await client.PlanAsync(new PlanRequest { ChangeSet = conflictChange.ChangeSet });
         Assert.Equal("Planned", conflictPlan.Outcome);
         var conflictCommit = await client.CommitDesiredStateAsync(new CommitRequest
         {
-            ChangeSet = conflictChange.ChangeSet,
             Plan = conflictPlan.Plan
         });
         Assert.Equal("Committed", conflictCommit.Outcome);
@@ -275,12 +268,11 @@ public sealed class PostgreSqlIntegrationTests(HostPostgreSqlFixture fixture) : 
         desired.SetProviderAlias(environment.RecordId, ProviderAlias.Create("main"),
             new ProviderResolution("provider", 1, PostgreSqlDatabaseProvisioner.ImplementationId));
         Assert.False(await Exists(name));
-        var change = Assert.IsType<CreateChangeSetResult.Created>(desired.CreateChangeSet(environment.RecordId,
+        var plan = Assert.IsType<CheckpointPlanResult.Planned>(desired.Plan(environment.RecordId,
             imported.ManifestRevisionRef.ApplicationRecordId, imported.ManifestRevisionRef,
-            new DeploymentPrecondition.ExpectedAbsence(), "actor")).ChangeSet;
-        var plan = Assert.IsType<PlanChangeSetResult.Planned>(desired.Plan(change.Id, "actor")).Plan;
+            new DeploymentPrecondition.ExpectedAbsence(), "actor")).Plan;
         Assert.False(await Exists(name));
-        Assert.IsType<CommitDesiredStateResult.Committed>(desired.Commit(change.Id, plan.Id, "actor"));
+        Assert.IsType<CommitDesiredStateResult.Committed>(desired.Commit(plan.Id, "actor"));
         Assert.False(await Exists(name));
         var generation = Assert.Single(desired.Generations);
         desired.SetProviderAlias(environment.RecordId, ProviderAlias.Create("main"),
@@ -293,12 +285,11 @@ public sealed class PostgreSqlIntegrationTests(HostPostgreSqlFixture fixture) : 
         var equivalent = Assert.IsType<ImportApplicationManifestResult.Succeeded>(
             await import.ExecuteAsync(Payload(name), "actor"));
         Assert.Equal(ImportApplicationManifestResult.ImportDisposition.ExistingEquivalent, equivalent.Disposition);
-        var retryChange = Assert.IsType<CreateChangeSetResult.Created>(desired.CreateChangeSet(environment.RecordId,
+        var retryPlan = Assert.IsType<CheckpointPlanResult.Planned>(desired.Plan(environment.RecordId,
             imported.ManifestRevisionRef.ApplicationRecordId, imported.ManifestRevisionRef,
-            new DeploymentPrecondition.ExpectedGeneration(generation.Generation), "actor")).ChangeSet;
-        var retryPlan = Assert.IsType<PlanChangeSetResult.Planned>(desired.Plan(retryChange.Id, "actor")).Plan;
+            new DeploymentPrecondition.ExpectedGeneration(generation.Generation), "actor")).Plan;
         var retryCommit = Assert.IsType<CommitDesiredStateResult.Committed>(
-            desired.Commit(retryChange.Id, retryPlan.Id, "actor"));
+            desired.Commit(retryPlan.Id, "actor"));
         Assert.True(retryCommit.Commit.NoOp);
         Assert.Equal(CheckpointExecutionState.Succeeded, (await executor.ExecuteAsync(generation)).State);
         Assert.Equal(1, Assert.Single(desired.Deployments).AppliedGeneration?.Value);

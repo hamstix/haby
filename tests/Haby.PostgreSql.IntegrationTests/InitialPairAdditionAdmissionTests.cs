@@ -29,13 +29,13 @@ public sealed partial class OperatorHostIntegrationTests
         using var channel = Channel(host, scenario.Certificate); var client = OperatorTestCredentials.Client(channel);
         var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFrom(PostgreSqlPairPlanningTests.Bytes(envelope)) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
-        var change = await client.CreateChangeSetAsync(new()
+        var proposal = new CreatePlanRequest()
         {
             EnvironmentId = "pilot", Reference = imported.Created.Revision.Reference,
             Precondition = PlanningPrecondition.ExpectedAbsence
-        });
-        Assert.Equal(PlanningStatus.Created, change.Status);
-        var planned = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        };
+
+        var planned = await client.CreatePlanAsync(proposal);
         Assert.Equal(PlanningStatus.PlanInputUnavailable, planned.Status); Assert.Null(planned.Plan);
 
         await using (var verify = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(scenario.Connection).Options))

@@ -112,16 +112,16 @@ public sealed partial class OperatorHostIntegrationTests
             request.Precondition = PlanningPrecondition.ExpectedGeneration;
             request.ExpectedGeneration = baseline.Generation;
             var before = await ReferenceSnapshot(connection);
-            var changed = request.Clone(); changed.Acquisitions.Resources[0].Input.Json = "{\"Identity\":\"another-service\"}";
-            Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreateChangeSetAsync(changed)).Status);
+            var changed = request.Clone(); changed.Acquisitions.References[0].Input.Json = "{\"Identity\":\"another-service\"}";
+            Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(changed)).Status);
             Assert.Equal(before, await ReferenceSnapshot(connection));
             var initial = request.Clone(); initial.Precondition = PlanningPrecondition.ExpectedAbsence; initial.ClearExpectedGeneration();
-            Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreateChangeSetAsync(initial)).Status);
+            Assert.Equal(PlanningStatus.PlanStale, (await client.CreatePlanAsync(initial)).Status);
             var fresh = envelope.DeepClone();
             fresh["manifest"]!["metadata"]!["id"] = "initial-reference-workload";
             var freshRevision = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(fresh.ToJsonString()) });
             Assert.Equal(ImportReply.OutcomeOneofCase.Created, freshRevision.OutcomeCase);
-            Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreateChangeSetAsync(ReferenceChange(freshRevision.Created.Revision.Reference))).Status);
+            Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreatePlanAsync(ReferenceChange(freshRevision.Created.Revision.Reference))).Status);
             foreach (var fault in new[] { "removal", "provider" })
             {
                 var refusedEnvelope = envelope.DeepClone();
@@ -135,19 +135,17 @@ public sealed partial class OperatorHostIntegrationTests
                 var refusedRevision = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(refusedEnvelope.ToJsonString()) });
                 Assert.Equal(ImportReply.OutcomeOneofCase.Created, refusedRevision.OutcomeCase);
                 var refusal = ReferenceChange(refusedRevision.Created.Revision.Reference);
-                if (fault == "removal") refusal.Acquisitions.Resources.RemoveAt(1);
+                if (fault == "removal") refusal.Acquisitions.References.RemoveAt(1);
                 refusal.Precondition = PlanningPrecondition.ExpectedGeneration;
                 refusal.ExpectedGeneration = baseline.Generation;
-                Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreateChangeSetAsync(refusal)).Status);
+                Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(refusal)).Status);
             }
             Assert.Equal(before, await ReferenceSnapshot(connection));
             diagnostic.At(PublicReferenceCheckpoint.PlanCommit);
-            var change = await client.CreateChangeSetAsync(request);
-            Assert.Equal(PlanningStatus.Created, change.Status);
-            var planned = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+            var planned = await client.CreatePlanAsync(request);
             Assert.Equal(PlanningStatus.Planned, planned.Status);
             Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = planned.Plan.PlanId })).Status);
-            var committed = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = planned.Plan.PlanId });
+            var committed = await client.CommitPlanAsync(new() { PlanId = planned.Plan.PlanId });
             Assert.Equal(CommitStatus.Committed, committed.Status);
             long attempts, outputs;
             await using (var read = ReferenceReadContext(connection))

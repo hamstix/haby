@@ -241,7 +241,7 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
         DurablePlanningInputs inputs, PreparedProviderConfiguration configuration)
     {
         if (inputs.Acquisitions.Resource(resource) is not
-            { Mode: ResourceAcquisitionMode.ImportUseAndRetain, ImportRequestId: not null, ManagementCapability: { } capability } ||
+            { Mode: ResourceAcquisitionMode.ImportUseAndRetain, ImportGroupId: not null, ManagementCapability: { } capability } ||
             declaration.DeletionPolicy != ResourceDeletionPolicy.Retain) return false;
         var pin = inputs.Providers.Resource(resource);
         return registry.SupportsManagement(AdmissionKey(declaration.Type, provider, inputs, resource), capability, resource, declaration,
@@ -405,9 +405,11 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
         return expected.Equals(graph);
     }
 
-    public bool Supports(DurableOperationGraph graph) => graph.Nodes.All(n =>
+    public bool Supports(DurableOperationGraph graph) => graph.Nodes.All(Supports);
+
+    internal bool Supports(DurableOperationNode n) =>
         (n.Action.Admission.Mode == ResourceAcquisitionMode.Provision ||
          n.Action.Admission.Mode is ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Reference && n.RequiresExternalOutput && !GeneratedCredentialContracts.IsProducer(n)) &&
         registry.MatchesEvidence(n) && registry.Find(n.Action)?.Supports(n) == true &&
-        (n.Action.Admission.Mode != ResourceAcquisitionMode.Reference || registry.Find(n.Action) is IReadOnlyResourceObservationHandler));
+        (n.Action.Admission.Mode != ResourceAcquisitionMode.Reference || registry.Find(n.Action) is IReadOnlyResourceObservationHandler);
 }

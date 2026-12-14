@@ -19,7 +19,6 @@ internal sealed class CheckpointTestState
     private readonly InMemoryManifestImportStore _revisions = new();
     private readonly InMemoryPostgreSqlConfigurationCatalog _configurations = new();
     private readonly Dictionary<string, ManifestRevisionRef> _revisionHandles = [];
-    private readonly Dictionary<string, DeploymentChangeSetId> _changeHandles = [];
     private readonly Dictionary<string, DeploymentPlanId> _planHandles = [];
     private readonly Dictionary<string, ApplicationDeploymentGeneration> _generationHandles = [];
     private readonly PostgreSqlDatabaseProvisioner _provider;
@@ -66,29 +65,17 @@ internal sealed class CheckpointTestState
         };
     }
 
-    public ChangeSetReply CreateChangeSet(ChangeSetRequest request, CancellationToken cancellationToken)
+    public PlanReply Plan(PlanRequest request, CancellationToken cancellationToken)
     {
         if (!_revisionHandles.TryGetValue(request.Revision, out var revision) ||
             request.Application != revision.ApplicationRecordId.ToString() || request.ExpectedGeneration < 0)
-            return new ChangeSetReply { Outcome = "InvalidReference" };
+            return new PlanReply { Outcome = "InvalidReference" };
         DeploymentPrecondition precondition = request.ExpectedGeneration == 0
             ? new DeploymentPrecondition.ExpectedAbsence()
             : new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(request.ExpectedGeneration));
-        var result = _desired.CreateChangeSet(_environment, revision.ApplicationRecordId, revision,
+        var result = _desired.Plan(_environment, revision.ApplicationRecordId, revision,
             precondition, "checkpoint-client", cancellationToken);
-        if (result is not CreateChangeSetResult.Created created)
-            return new ChangeSetReply { Outcome = result.GetType().Name };
-        var handle = created.ChangeSet.Id.ToString();
-        _changeHandles[handle] = created.ChangeSet.Id;
-        return new ChangeSetReply { Outcome = "Created", ChangeSet = handle };
-    }
-
-    public PlanReply Plan(PlanRequest request, CancellationToken cancellationToken)
-    {
-        if (!_changeHandles.TryGetValue(request.ChangeSet, out var changeSet))
-            return new PlanReply { Outcome = "InvalidReference" };
-        var result = _desired.Plan(changeSet, "checkpoint-client", cancellationToken);
-        if (result is not PlanChangeSetResult.Planned planned)
+        if (result is not CheckpointPlanResult.Planned planned)
             return new PlanReply { Outcome = result.GetType().Name };
         var handle = planned.Plan.Id.ToString();
         _planHandles[handle] = planned.Plan.Id;
@@ -97,10 +84,9 @@ internal sealed class CheckpointTestState
 
     public CommitReply Commit(CommitRequest request, CancellationToken cancellationToken)
     {
-        if (!_changeHandles.TryGetValue(request.ChangeSet, out var changeSet) ||
-            !_planHandles.TryGetValue(request.Plan, out var plan))
+        if (!_planHandles.TryGetValue(request.Plan, out var plan))
             return new CommitReply { Outcome = "InvalidReference" };
-        var result = _desired.Commit(changeSet, plan, "checkpoint-client", cancellationToken);
+        var result = _desired.Commit(plan, "checkpoint-client", cancellationToken);
         if (result is not CommitDesiredStateResult.Committed committed)
             return new CommitReply { Outcome = result.GetType().Name };
         var committedPlan = _desired.Plans.Single(item => item.Id == committed.Commit.PlanId);
@@ -145,8 +131,6 @@ internal sealed class CheckpointService(CheckpointTestState state) : Checkpoint.
 {
     public override async Task<ImportReply> Import(ImportRequest request, ServerCallContext context) =>
         await state.Import(request.OriginalEnvelope.ToByteArray(), context.CancellationToken);
-    public override Task<ChangeSetReply> CreateChangeSet(ChangeSetRequest request, ServerCallContext context) =>
-        Task.FromResult(state.CreateChangeSet(request, context.CancellationToken));
     public override Task<PlanReply> Plan(PlanRequest request, ServerCallContext context) =>
         Task.FromResult(state.Plan(request, context.CancellationToken));
     public override Task<CommitReply> CommitDesiredState(CommitRequest request, ServerCallContext context) =>

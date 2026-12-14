@@ -22,7 +22,7 @@ using UpdateState = ConfiguredDeploymentUpdateDiagnostics.State;
 internal static class ConfiguredDeploymentUpdateCases
 {
     private sealed class LostUpdateResponse : IOException;
-    internal static async Task Run(Kubernetes admin, ServiceProvider services, DurableChangeSetCommit baseline, JsonNode envelope,
+    internal static async Task Run(Kubernetes admin, ServiceProvider services, DurablePlanCommit baseline, JsonNode envelope,
         string image, IInternalActionHandler identity, IInternalActionHandler create, InternalWorkloadConfiguration configuration,
         ConcurrentQueue<Guid> requests, CancellationToken token, ConfiguredLifecycle lifetime,
         Func<string, string, string[], Task<JsonDocument>> cli, bool focusedUpdate = false)
@@ -75,31 +75,27 @@ internal static class ConfiguredDeploymentUpdateCases
                 environment = (await db.Environments.AsNoTracking().SingleAsync(x => x.Id == owner.EnvironmentRecordId, token)).EnvironmentId;
             }
 
-            using var change = await cli(environment, "created", ["changeset", "create", revision.ApplicationRecordId.ToString(),
+            using var planned = await cli(environment, "planned", ["plan", "create", revision.ApplicationRecordId.ToString(),
                 revision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--expected-generation",
                 baseline.Generation.Value.ToString(CultureInfo.InvariantCulture)]);
-            var changeScope = change.RootElement.GetProperty("data"u8).GetProperty("changeSet"u8);
-            var changeId = changeScope.GetProperty("changeSetId"u8).GetString()!;
             Console.WriteLine("Q243 configured update-plan completed");
-            using var planned = await cli(environment, "planned", ["plan", "create", changeId]);
             var plan = planned.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
             var planId = plan.GetProperty("planId"u8).GetString()!;
             using var checkedPlan = await cli(environment, "current", ["plan", "check", planId]);
-            Check(changeScope.GetProperty("expectedGeneration"u8).GetInt64() == baseline.Generation.Value &&
+            Check(plan.GetProperty("expectedGeneration"u8).GetInt64() == baseline.Generation.Value &&
                 !plan.TryGetProperty("correction"u8, out _) &&
                 checkedPlan.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString() == planId,
                 "U01-public-image-update-plan-and-current-check");
-            using var committed = await cli(environment, "committed", ["changeset", "commit", changeId, "--plan", planId]);
+            using var committed = await cli(environment, "committed", ["plan", "commit", planId]);
             var acceptedCommit = committed.RootElement.GetProperty("data"u8).GetProperty("commit"u8);
-            var accepted = new DurableChangeSetCommit(
-                DeploymentChangeSetId.Parse(acceptedCommit.GetProperty("changeSetId"u8).GetString()!),
+            var accepted = new DurablePlanCommit(
                 DeploymentPlanId.Parse(acceptedCommit.GetProperty("planId"u8).GetString()!),
                 ApplicationDeploymentId.Parse(acceptedCommit.GetProperty("deploymentId"u8).GetString()!),
                 DeploymentGeneration.Create(acceptedCommit.GetProperty("generation"u8).GetInt64()),
                 acceptedCommit.GetProperty("committedAtUtc"u8).GetDateTimeOffset(),
                 acceptedCommit.GetProperty("technicalActorId"u8).GetString()!);
             if (accepted.DeploymentId != baseline.DeploymentId || accepted.Generation.Value != baseline.Generation.Value + 1 ||
-                accepted.ChangeSetId.ToString() != changeId || accepted.PlanId.ToString() != planId)
+                accepted.PlanId.ToString() != planId)
                 throw new InvalidOperationException("Public ordinary image update accepted a different generation.");
             // Prevent the injected fixture template from producing an intermediate rollout.
             var beforeForeign = await admin.AppsV1.ReadNamespacedDeploymentAsync(previous.Name, previous.Namespace, cancellationToken: token);
@@ -259,7 +255,7 @@ internal static class ConfiguredDeploymentUpdateCases
         }
     }
 
-    private static async Task DiagnoseUnconfirmed(Kubernetes admin, InternalDurableActions actions, DurableChangeSetCommit accepted,
+    private static async Task DiagnoseUnconfirmed(Kubernetes admin, InternalDurableActions actions, DurablePlanCommit accepted,
         ProviderInput.Workload subject, DeploymentIntent intent, PatchEvidence wire, CancellationToken token)
     {
         // Supplemental read-only diagnostics never replace the recovery result or its failure.
