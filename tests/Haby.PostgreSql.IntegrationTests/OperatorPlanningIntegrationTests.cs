@@ -306,14 +306,18 @@ public sealed partial class OperatorHostIntegrationTests
                 Assert.DoesNotContain("unrelated-secret-sentinel", text);
                 return text;
             }
-            using var historical = JsonDocument.Parse(await Run(1, "plan", "get", original.PlanId, "-o", "json"));
+            using var historical = JsonDocument.Parse(await Run(0, "plan", "get", original.PlanId, "-o", "json"));
             Assert.Equal("planStale", historical.RootElement.GetProperty("outcome"u8).GetString());
             var historicalPlan = historical.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
+            Assert.Equal(original.PlanId, historicalPlan.GetProperty("planId"u8).GetString());
+            Assert.Equal(original.Fingerprint, historicalPlan.GetProperty("fingerprint"u8).GetString());
             var historicalProvider = historicalPlan.GetProperty("providerInputs"u8).EnumerateArray().Single(x => x.GetProperty("resourceId"u8).GetString() == "db");
             Assert.Equal(original.ProviderInputs.Single().ProviderInstanceId, historicalProvider.GetProperty("providerInstanceId"u8).GetString());
             Assert.Equal(1, historicalProvider.GetProperty("configurationRevision"u8).GetInt64());
             Assert.Equal("sample_db", historicalPlan.GetProperty("intendedWork"u8).GetProperty("action"u8)
                 .GetProperty("target"u8).GetProperty("name"u8).GetString());
+            using var staleCheck = JsonDocument.Parse(await Run(1, "plan", "check", original.PlanId, "-o", "json"));
+            Assert.Equal("planStale", staleCheck.RootElement.GetProperty("outcome"u8).GetString());
             var planned = await Run(0, "plan", "create", reference.ApplicationRecordId,
                 reference.RevisionNumber.ToString(), "--expected-absence", "-o", "json");
             using var planJson = JsonDocument.Parse(planned);

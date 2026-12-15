@@ -16,6 +16,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
 using ProviderSelector = Haby.Operator.Contracts.ProviderSelector;
+using SecretMetadata = Haby.Operator.Contracts.SecretMetadata;
 
 namespace Haby.PostgreSql.IntegrationTests;
 
@@ -77,6 +78,12 @@ public sealed partial class PostgreSqlPairImportTests
     {
         var managedImport = scenario == "managed-import";
         var stagedWorkload = managedImport || scenario == "staged-workload";
+        await using var planningBackend = cluster is null && stagedWorkload ? new WorkloadPlanAbsenceFixture() : null;
+        if (planningBackend is not null)
+        {
+            planningBackend.ExpectMissing("/apis/apps/v1/namespaces/test/deployments/transition-consumer-worker-main");
+            await planningBackend.StartAsync();
+        }
         var capability = "sample.fixture-management/v1";
         var binary = Environment.GetEnvironmentVariable("HABY_COMPOSITION_SAMPLE_PATH");
         Assert.True(Path.IsPathFullyQualified(binary!) && File.Exists(binary), "Published nonfriend composition sample required.");
@@ -180,17 +187,22 @@ public sealed partial class PostgreSqlPairImportTests
                     envelope["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!["service"] = JsonNode.Parse("""
                         {"target":{"kind":"local-resource","resourceRef":"service"},"options":{"label":"combined"},"documentProjections":[{"documentRef":"settings","path":"/Service","rendererRef":"sample.access-json/v1"}]}
                         """u8);
-                    if (scenario == "missing-capability") envelope["manifest"]!["spec"]!["resources"]!["service"]!["type"] = "sample.import/v1";
+                    if (scenario == "missing-capability")
+                    {
+                        envelope["manifest"]!["spec"]!["resources"]!["service"]!["type"] = "sample.import/v1";
+                        Assert.True(envelope["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!.AsObject().Remove("service"));
+                    }
                     if (stagedWorkload)
                     {
+                        SecretMetadata? clusterToken = null;
                         if (cluster is null)
-                            await Secret("cluster-token", "ProviderAdministrator", "fixture-token");
+                            clusterToken = await Secret("cluster-token", "ProviderAdministrator", "fixture-token");
                         else
                         {
                             await Secret("cluster-certificate", "ProviderAdministrator", await File.ReadAllTextAsync(Path.Combine(cluster.CredentialsDirectory, "admin.crt"), cluster.Token));
                             await Secret("cluster-key", "ProviderAdministrator", await File.ReadAllTextAsync(Path.Combine(cluster.CredentialsDirectory, "admin.key"), cluster.Token));
                         }
-                        await ConfigureDeferredWorkloadAsync(client, envelope, catalog, environment.Environment.RecordId, deliveryPort, cluster);
+                        await ConfigureDeferredWorkloadAsync(client, envelope, catalog, environment.Environment.RecordId, deliveryPort, cluster, planningBackend, clusterToken);
                     }
                     var authored = new EnvelopeRequest { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) };
                     if (cluster?.OrdinaryUpdateImage is { } ordinaryImage)
@@ -469,7 +481,12 @@ public sealed partial class PostgreSqlPairImportTests
                     }
                     grant = await client.CreateConfigurationAccessAsync(new() { Selector = new() { Environment = "pilot", ApplicationId = "transition-consumer", ComponentId = "worker", DocumentId = "settings" } });
                     Assert.Equal(ConfigurationAccessStatus.Created, grant.Status);
-                    async Task Secret(string name, string purpose, string material) => Assert.Equal(SecretStatus.Created, (await client.CreateSecretAsync(new() { Environment = "pilot", Name = name, Purpose = purpose, RequestId = Guid.NewGuid().ToString(), Material = ByteString.CopyFromUtf8(material) })).Status);
+                    async Task<SecretMetadata> Secret(string name, string purpose, string material)
+                    {
+                        var created = await client.CreateSecretAsync(new() { Environment = "pilot", Name = name, Purpose = purpose, RequestId = Guid.NewGuid().ToString(), Material = ByteString.CopyFromUtf8(material) });
+                        Assert.Equal(SecretStatus.Created, created.Status);
+                        return created.Secret;
+                    }
                     async Task<DurableCommitSummary> Confirm(PlanningReply plan)
                     {
                         Assert.Equal(stagedWorkload, plan.Plan.RequiresSeparateWorkloadAdvance);
@@ -558,9 +575,14 @@ public sealed partial class PostgreSqlPairImportTests
                     }
                     if (cluster is null)
                     {
+                        GenerationStageCheckpointRow checkpoint;
+                        (Guid AttemptId, DateTimeOffset? DispatchedAt, DateTimeOffset? FinishedAt, string? Outcome)[] retainedAttempts;
+                        (Guid Id, string Fingerprint)[] retainedReceipts;
                         await using (var proofStore = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
                         {
-                            var checkpoint = await proofStore.GenerationStageCheckpoints.AsNoTracking().SingleAsync();
+                            checkpoint = await proofStore.GenerationStageCheckpoints.AsNoTracking().SingleAsync();
+                            retainedAttempts = await ReadAttemptsAsync(proofStore);
+                            retainedReceipts = await ReadReceiptsAsync(proofStore);
                             var stale = "v1:" + new string('0', 64);
                             Assert.NotEqual(checkpoint.InputFingerprint, stale);
                             var row = proofStore.GenerationStageCheckpoints.Where(x => x.Id == checkpoint.Id);
@@ -589,13 +611,35 @@ public sealed partial class PostgreSqlPairImportTests
                         Assert.Equal("Revoked", (await client.RevokeSharedCredentialUseAsync(scope)).Status);
                         var refused = await client.SubmitGenerationAsync(generation);
                         Assert.Equal("stopped", refused.Outcome);
-                        Assert.Equal("input-unavailable", refused.Reason);
+                        Assert.Equal("resource-reuse-unavailable", refused.Reason);
                         Assert.Equal("Documents", refused.Stage);
+                        var deliveryAfterRevocation = await client.CreateConfigurationAccessAsync(new()
+                        {
+                            Selector = new() { Environment = "pilot", ApplicationId = "transition-consumer", ComponentId = "worker", DocumentId = "settings" }
+                        });
+                        Assert.NotEqual(ConfigurationAccessStatus.Created, deliveryAfterRevocation.Status);
+                        Assert.Null(deliveryAfterRevocation.Grant);
                         await using var revoked = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
                         Assert.Empty(await revoked.ActionIntents.AsNoTracking().ToArrayAsync());
                         Assert.Equal(2, await revoked.ResourceObservationReceipts.CountAsync());
-                        Assert.Single(await revoked.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
+                        var after = await revoked.GenerationStageCheckpoints.AsNoTracking().SingleAsync();
                         Assert.Null((await revoked.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                        Assert.Equal(retainedAttempts, await ReadAttemptsAsync(revoked));
+                        Assert.Equal(retainedReceipts, await ReadReceiptsAsync(revoked));
+                        Assert.Equal((checkpoint.Id, checkpoint.Stage, checkpoint.InputFingerprint, checkpoint.EvidenceFingerprint),
+                            (after.Id, after.Stage, after.InputFingerprint, after.EvidenceFingerprint));
+                        Assert.Empty(await revoked.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync());
+                        Assert.Empty(await revoked.ConfigurationAccess.AsNoTracking().ToArrayAsync());
+
+                        static async Task<(Guid, DateTimeOffset?, DateTimeOffset?, string?)[]> ReadAttemptsAsync(ManifestCatalogDbContext db) =>
+                            (await db.DurableOperationAttempts.AsNoTracking().OrderBy(row => row.AttemptId)
+                                .Select(row => new { row.AttemptId, row.DispatchedAt, row.FinishedAt, row.Outcome }).ToArrayAsync())
+                                .Select(row => (row.AttemptId, row.DispatchedAt, row.FinishedAt, row.Outcome)).ToArray();
+
+                        static async Task<(Guid, string)[]> ReadReceiptsAsync(ManifestCatalogDbContext db) =>
+                            (await db.ResourceObservationReceipts.AsNoTracking().OrderBy(row => row.Id)
+                                .Select(row => new { row.Id, row.Fingerprint }).ToArrayAsync())
+                                .Select(row => (row.Id, row.Fingerprint)).ToArray();
                     }
                     else
                     {
@@ -747,6 +791,7 @@ public sealed partial class PostgreSqlPairImportTests
                 Assert.Equal("synthetic-shared-material", json.RootElement.GetProperty("Service"u8).GetProperty("credential"u8).GetString());
                 await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
             }
+            planningBackend?.AssertReads(managedImport ? 4 : 2);
             Assert.True(before == await Snapshot(pair), "Transition mutated existing PostgreSQL state.");
             Assert.True(await PasswordUnchanged(passwordGuard, pair), "Transition changed existing password verifier.");
         }
@@ -966,7 +1011,8 @@ public sealed partial class PostgreSqlPairImportTests
     }
 
     private static async Task ConfigureDeferredWorkloadAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope,
-        string catalog, string environment, int deliveryPort, StagedWorkloadCluster? cluster)
+        string catalog, string environment, int deliveryPort, StagedWorkloadCluster? cluster,
+        WorkloadPlanAbsenceFixture? planningBackend, SecretMetadata? clusterToken)
     {
         var declaration = JsonNode.Parse("""
             {"apiVersion":"haby.dev/v1alpha1","kind":"Provider","metadata":{"name":"cluster","environment":"pilot"},"spec":{
@@ -983,6 +1029,13 @@ public sealed partial class PostgreSqlPairImportTests
                 {"client-certificate":{"secretName":"cluster-certificate","version":1},"client-private-key":{"secretName":"cluster-key","version":1}}
                 """u8);
         }
+        var environmentId = EnvironmentRecordId.Parse(environment);
+        if (planningBackend is not null)
+        {
+            Assert.Equal(environment, clusterToken!.EnvironmentRecordId);
+            var secret = new SecretRef(SecretId.Parse(clusterToken.SecretId), SecretVersionId.Parse(Assert.Single(clusterToken.Versions).VersionId));
+            planningBackend.ConfigureDeclaration(declaration["spec"]!["properties"]!, environmentId, secret);
+        }
         var provider = await client.ApplyProviderAsync(new() { Declaration = ByteString.CopyFromUtf8(declaration.ToJsonString()) });
         Assert.Equal(ProviderStatus.Created, provider.Status);
         if (cluster is not null)
@@ -994,9 +1047,10 @@ public sealed partial class PostgreSqlPairImportTests
         else
         {
             // Administrative fixture pin only for the case without a cluster.
-            await using var setup = WorkloadServices(catalog);
+            await using var setup = WorkloadServices(catalog,
+                kubernetesProbe: planningBackend is null ? null : planningBackend.CheckFixtureConfigurationAsync);
             var alias = await setup.GetRequiredService<IProviderAliasStore>().ChangeAsync(
-                EnvironmentRecordId.Parse(environment), ProviderAlias.Create("kubernetes.primary"), null,
+                environmentId, ProviderAlias.Create("kubernetes.primary"), null,
                 new(ProviderInstanceId.Parse(provider.Provider.InstanceId), ProviderConfigurationRevisionNumber.Create(1)),
                 "fixture", default);
             Assert.Equal(ProviderAliasChangeOutcome.Changed, alias.Outcome);

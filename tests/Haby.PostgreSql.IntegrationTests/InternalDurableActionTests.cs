@@ -107,7 +107,9 @@ public sealed partial class DurableDeploymentPlanningTests
         if (invalidSecondWorkload)
         {
             var invalid = envelope["manifest"]!["spec"]!["components"]!["api"]!.DeepClone();
-            invalid["workloads"]!["main"]!["properties"]!["env"] = JsonNode.Parse("{\"FEATURE\":{\"value\":\"on\"}}"u8);
+            var properties = invalid["workloads"]!["main"]!["properties"]!;
+            properties["ports"] = JsonNode.Parse("""{"http":{"containerPort":8080}}"""u8);
+            properties["routes"] = JsonNode.Parse("""[{"hostLabel":"invalid","path":"/","port":"http"}]"""u8);
             envelope["manifest"]!["spec"]!["components"]!["invalid"] = invalid;
         }
         configureManifest?.Invoke(envelope);

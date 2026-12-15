@@ -165,21 +165,23 @@ internal static partial class InternalGenerationAuthority
         var initialResources = InternalResourceStage.IsInitialWithResources(inputs, graph);
         var initial = (InternalResourceStage.IsEmpty(inputs, graph) || initialResources) && priorApplied is null &&
             (directInitial || directProtected);
-        var directResourceBaseline = direct && graph.Baseline is { } referenceBaseline &&
-            plan!.DirectExpectedGeneration == referenceBaseline.Generation && referenceBaseline.Generation == row.Generation - 1 &&
+        var inheritedImports = inputs.Acquisitions.Resources.Count > 0 &&
+            inputs.Acquisitions.Resources.All(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain);
+        var resourceBaseline = plan is not null && graph.Baseline is { } previous &&
+            plan.DirectExpectedGeneration == previous.Generation && previous.Generation == row.Generation - 1 &&
             retirement is { Shape: "ResourceBaseline" } && update is null && correction is null &&
-            (inputs.Acquisitions.Resources.All(x => x.Mode == ResourceAcquisitionMode.Reference) ||
-                inputs.Acquisitions.Resources.All(x => x.Mode == ResourceAcquisitionMode.Provision));
+            (inheritedImports || direct && (inputs.Acquisitions.Resources.All(x => x.Mode == ResourceAcquisitionMode.Reference) ||
+                inputs.Acquisitions.Resources.All(x => x.Mode == ResourceAcquisitionMode.Provision)));
         var mixed = graph.Baseline is not null && priorApplied is not null && priorApplied == graph.Baseline.Generation &&
             priorApplied < row.Generation && graph.Nodes.Count == 0 && graph.RetainedResources.Count == 0 &&
             graph.ReusedResources.Count == inputs.Configuration!.Manifest.Spec.Resources.Count && graph.ReusedResources.Count > 0 &&
-            directResourceBaseline;
+            resourceBaseline;
         if ((!initial && !mixed && update is null && correction is null) || !row.InternalEffects || row.Presence != nameof(DesiredPresence.Present) || owner is null || (readOnly ? owner.DesiredGeneration < row.Generation : owner.DesiredGeneration != row.Generation) ||
             owner.EnvironmentRecordId != row.EnvironmentRecordId || owner.ApplicationRecordId != row.ApplicationRecordId ||
             plan is null || !plan.InternalEffects || plan.EnvironmentRecordId != row.EnvironmentRecordId ||
             plan.ApplicationRecordId != row.ApplicationRecordId || plan.RevisionNumber != row.RevisionNumber || plan.EnvironmentKey != row.EnvironmentKey ||
             plan.SnapshotFormatVersion != row.SnapshotFormatVersion || plan.Fingerprint != row.Fingerprint || plan.ProviderInputsJson != row.ProviderInputsJson || plan.ConfigurationJson != row.ConfigurationJson || plan.GraphJson != row.GraphJson ||
-            !directInitial && !directProtected && !directUpdate && !directCorrection && !directResourceBaseline ||
+            !directInitial && !directProtected && !directUpdate && !directCorrection && !resourceBaseline ||
             commit is null || commit.PlanId != row.PlanId || commit.DeploymentId != row.DeploymentId || commit.Generation != row.Generation ||
             commit.PlanId != Guid.Parse(accepted.PlanId.ToString()) ||
             commit.ActorId != accepted.ActorId || commit.CommittedAt != accepted.CommittedAt || row.AcceptedAt != commit.CommittedAt || row.ActorId != commit.ActorId)
@@ -189,7 +191,9 @@ internal static partial class InternalGenerationAuthority
         var revision = await db.Revisions.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationRecordId == row.ApplicationRecordId && x.LocalRevisionNumber == row.RevisionNumber, token)
             ?? throw new InvalidDataException("Accepted declaration unavailable.");
         var manifest = NormalizedSnapshotCodec.Decode(revision.Snapshot, revision.InputApiVersion, revision.NormalizedModelVersion, revision.ApplicationId, revision.SnapshotFormatVersion);
-        if (!manifest.Equals(inputs.Configuration!.Manifest) || mixed && !await ResourceContinuity.ValidateAsync(db, deployment, graph, token, referenceHistory) ||
+        if (!manifest.Equals(inputs.Configuration!.Manifest) ||
+            mixed && !await ResourceContinuity.ValidateAsync(db, deployment, graph, token, referenceHistory,
+                inheritedImports ? inputs.Acquisitions.Resources : null) ||
             initial && await db.CurrentResourceManagement.AsNoTracking().AnyAsync(x => x.Environment == row.EnvironmentRecordId && x.Application == row.ApplicationRecordId &&
                 (!initialResources || x.Deployment != row.DeploymentId || x.SourceGeneration != row.Generation ||
                     !manifest.Spec.Resources.Keys.Select(resource => resource.Value).Contains(x.Resource)), token))

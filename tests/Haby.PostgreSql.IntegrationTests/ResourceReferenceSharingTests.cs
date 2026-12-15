@@ -2,8 +2,6 @@ using Haby.Application;
 using Haby.Domain;
 using Haby.Persistence.PostgreSql;
 using Npgsql;
-using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -323,32 +321,9 @@ public sealed partial class ResourceReferenceKernelTests
     }
 
     [Fact]
-    public async Task Prior_reference_catalog_history_refuses_sharing_migration_without_reset_or_authority_backfill()
-    {
-        var connection = await CreateDatabaseAsync("reference_share_history_"); var boundary = new Boundary();
-        var item = await PrepareAsync(connection, boundary, mixed: false);
-        string[] applied; string graph;
-        await using (var services = Services(connection, boundary))
-        await using (var db = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-        {
-            graph = (await db.DeploymentGenerations.AsNoTracking().SingleAsync()).GraphJson;
-            await db.GetService<IMigrator>().MigrateAsync("20261123070805_ResourceObservationKernel");
-            applied = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
-        }
-        await using (var services = Services(connection, boundary))
-        {
-            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
-            Assert.Contains("fresh catalog", error.Message);
-        }
-        await using (var services = Services(connection, boundary))
-        await using (var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-        {
-            Assert.Equal(applied, (await verify.Database.GetAppliedMigrationsAsync()).ToArray());
-            Assert.Equal(graph, (await verify.DeploymentGenerations.AsNoTracking().SingleAsync()).GraphJson);
-            Assert.Equal(1, await verify.DurablePlans.CountAsync());
-            Assert.Empty(await verify.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
-        }
-    }
+    public Task Prior_reference_catalog_history_refuses_sharing_migration_without_reset_or_authority_backfill() =>
+        AssertLegacyResourceHistoryRefusedAsync(ResourceAcquisitionMode.Reference, "20261123070805_ResourceObservationKernel",
+            "Superseded Reference authorization requires an explicitly initialized fresh catalog; external resources remain unchanged.");
 
     private static async Task AssertSharedPublicationAsync(string connection, Boundary boundary, int count)
     {

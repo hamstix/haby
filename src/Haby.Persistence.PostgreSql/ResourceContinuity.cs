@@ -281,7 +281,8 @@ internal static class ResourceContinuity
     }
 
     internal static async Task<bool> ValidateAsync(ManifestCatalogDbContext db, Guid deployment,
-        DurableOperationGraph graph, CancellationToken token, bool referenceHistory = false)
+        DurableOperationGraph graph, CancellationToken token, bool referenceHistory = false,
+        IReadOnlyList<ResourceAcquisitionRequest>? inheritedImports = null)
     {
         if (graph.Baseline is not { } baseline || Guid.Parse(baseline.Deployment.ToString()) != deployment) return false;
         var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == deployment, token);
@@ -290,6 +291,12 @@ internal static class ResourceContinuity
             x.DeploymentId == deployment && x.Generation == baseline.Generation, token);
         if (previous?.Fingerprint != baseline.Fingerprint) return false;
         var accepted = previous.InternalEffects ? InternalResourceStage.Project(Inputs(previous)) : Inputs(previous);
+        // An imported baseline is already Applied Resource-only history. The
+        // successor inherits its exact acquisitions and bindings without new imports.
+        if (inheritedImports is not null && (previous.InternalEffects ||
+            accepted.Configuration!.Manifest.Spec.Components.Values.Any(x => x.Workloads.Count > 0) ||
+            !accepted.Acquisitions.Resources.SequenceEqual(inheritedImports)))
+            return false;
 
         var previousGraph = DurableOperationGraphCodec.Decode(previous.GraphJson);
         var inventory = accepted.Configuration!.Manifest.Spec.Resources.Keys.Concat(previousGraph.RetainedResources.Select(x => x.Resource)).ToHashSet();

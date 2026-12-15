@@ -340,3 +340,31 @@ current-build real dump/restore test repeats the same slot after restore and
 checks unchanged material and audit. Fast guard tests remain infrastructure-free.
 The [internal contract](108-generated-credential-slots.md) describes typed scope,
 commit cancellation, retained unused material and the fresh-catalog requirement.
+
+## Protected Import replay denials
+
+The additive Import test's `replay-negatives` case prepares one real catalog
+and authenticated public Host. Four separate requests then omit a group, omit
+a member, omit the requested Reference, or alter a retained binding. Each
+uses newly constructed protected inputs, must refuse, and independently
+checks the exact saved Plan, credentials, generations and operation state,
+plus the unchanged imported database and login. The success, partial and
+competing Commit cases still prepare independent catalogs.
+
+| Prior discovery case | Replacement case |
+| --- | --- |
+| `omit-group` `adab20dda8f4d89ed24b49f3b4e55a4c0495403cc6f315f8b43cb9dfb80c5afb` | `2d6ba2b9d8c0d03b9a06208bc878255d031e906db2bcb7872e984becc7d27e95` |
+| `omit-member` `2a97ec7acb93fbb8f69afb2ef43866ba52ecb715167ef3f1a06855eafd68da12` | `2d6ba2b9d8c0d03b9a06208bc878255d031e906db2bcb7872e984becc7d27e95` |
+| `omit-reference` `cfd0852f8550b3d917c85604e40d919bacb7dc789d540c5278e8a9ccee450838` | `2d6ba2b9d8c0d03b9a06208bc878255d031e906db2bcb7872e984becc7d27e95` |
+| `extra-retained` `84eeb1b79e62da1be4250c7227da4828a961a11ebf7b814dfa863757aa6f3f85` | `2d6ba2b9d8c0d03b9a06208bc878255d031e906db2bcb7872e984becc7d27e95` |
+
+## UPDATE recipient retirement
+
+The configured `multiple-old-pods` case keeps the previous generation Applied
+and retirement blocked as old recipients drop from two to one. It verifies
+retirement and Applied once the last recipient is gone, including stable proofs
+on repeated Wait and no second Workload write. It covers the earlier
+`old-pod` case `dd47583b5c6f0688b47c1165a10c79ce758c437efefd230789e2ac8f4035af91`
+under retained case `5a35610fcc954f54b9883bed554cccb9b40a1e12d2c1a1cc17204353d2afd40c`.
+Readiness, concurrent Wait, cancellation, revocation and interrupted-retirement
+cases retain their independent databases and fault boundaries.

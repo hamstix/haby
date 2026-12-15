@@ -321,23 +321,30 @@ public sealed partial class DurableDeploymentPlanningTests
     private static async Task VerifyLegacyWorkloadCutoverAsync(IDbContextFactory<ManifestCatalogDbContext> contexts, Guid plan)
     {
         await using var catalog = await contexts.CreateDbContextAsync();
+        const string predecessor = "20261214064833_RetireStandalonePlanningLinks";
+        const string cutover = "20261214122000_RequireDirectWorkloadAcquisition";
         var migrations = catalog.Database.GetMigrations().ToArray();
-        Assert.EndsWith("_RequireDirectWorkloadAcquisition", migrations[^1]);
+        var cutoverIndex = Array.IndexOf(migrations, cutover);
+        Assert.True(cutoverIndex > 0);
+        var beforeCutover = migrations[..cutoverIndex];
+        Assert.Equal(predecessor, beforeCutover[^1]);
         var migrator = catalog.GetService<IMigrator>();
-        await migrator.MigrateAsync(migrations[^2]);
+        await migrator.MigrateAsync(predecessor);
+        Assert.Equal(beforeCutover, await catalog.Database.GetAppliedMigrationsAsync());
         var current = await catalog.DurablePlans.AsNoTracking().Where(row => row.Id == plan).Select(row => row.GraphJson).SingleAsync();
         var graph = JsonNode.Parse(current)!.AsObject();
         var acquisitions = JsonNode.Parse(graph["Acquisitions"]!.GetValue<string>())!.AsObject();
         acquisitions["WorkloadAdoption"]!.AsObject()["Source"] = 1;
         graph["Acquisitions"] = acquisitions.ToJsonString();
         var retired = graph.ToJsonString();
-        await migrator.MigrateAsync();
-        Assert.Equal(migrations, await catalog.Database.GetAppliedMigrationsAsync());
+        await migrator.MigrateAsync(cutover);
+        Assert.Equal(migrations[..(cutoverIndex + 1)], await catalog.Database.GetAppliedMigrationsAsync());
         Assert.Equal(current, await catalog.DurablePlans.AsNoTracking().Where(row => row.Id == plan).Select(row => row.GraphJson).SingleAsync());
 
         // Recreate the historical row only in this test-owned catalog. Leave
         // the immutable records and triggers enabled throughout the exercise.
-        await migrator.MigrateAsync(migrations[^2]);
+        await migrator.MigrateAsync(predecessor);
+        Assert.Equal(beforeCutover, await catalog.Database.GetAppliedMigrationsAsync());
         var old = Guid.NewGuid();
         await catalog.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO deployment_plans
@@ -345,9 +352,11 @@ public sealed partial class DurableDeploymentPlanningTests
                 to_jsonb(p) || jsonb_build_object('id', {old}, 'graph_json', {retired}::text))).*
             FROM deployment_plans p WHERE p.id = {plan}
             """);
-        var refusal = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync());
-        Assert.Contains("explicitly initialized fresh catalog", refusal.MessageText, StringComparison.Ordinal);
-        Assert.Equal(migrations[..^1], await catalog.Database.GetAppliedMigrationsAsync());
+        var refusal = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(cutover));
+        Assert.Equal(PostgresErrorCodes.RaiseException, refusal.SqlState);
+        Assert.Equal("Retired Workload adoption proof requires an explicitly initialized fresh catalog; external resources remain unchanged.", refusal.MessageText);
+        Assert.Equal(beforeCutover, await catalog.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(current, await catalog.DurablePlans.AsNoTracking().Where(row => row.Id == plan).Select(row => row.GraphJson).SingleAsync());
         Assert.Equal(retired, await catalog.DurablePlans.AsNoTracking().Where(row => row.Id == old).Select(row => row.GraphJson).SingleAsync());
     }
 
@@ -443,9 +452,15 @@ public sealed partial class DurableDeploymentPlanningTests
             second.ExecuteGenerationAsync(generation).ResponseAsync);
         var original = Assert.Single(admitted, reply => reply.Status != GenerationExecutionStatus.AlreadyAdmitted);
         var duplicate = Assert.Single(admitted, reply => reply.Status == GenerationExecutionStatus.AlreadyAdmitted);
-        Assert.True(original.Status is GenerationExecutionStatus.ResourcesReady or GenerationExecutionStatus.InputUnavailable);
-        Assert.True(Guid.TryParse(original.ExecutionId, out _));
+        Assert.True(Guid.TryParse(original.ExecutionId, out var executionId));
         Assert.Equal(original.ExecutionId, duplicate.ExecutionId);
+        if (original.Status == GenerationExecutionStatus.DispatchUncertain)
+        {
+            await CheckConcurrentPreMarkerReplacementAsync(contender.Services, generation, executionId, original, duplicate);
+            Assert.Empty(effects);
+        }
+        else
+            Assert.True(original.Status is GenerationExecutionStatus.ResourcesReady or GenerationExecutionStatus.InputUnavailable);
         var checkpoint = await client.ExecuteGenerationAsync(generation);
         Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, checkpoint.Status);
         Assert.Equal(original.ExecutionId, checkpoint.ExecutionId);
@@ -1074,6 +1089,92 @@ public sealed partial class DurableDeploymentPlanningTests
                 await Release.Task.WaitAsync(token);
             }
             return result;
+        }
+    }
+
+    private static async Task CheckConcurrentPreMarkerReplacementAsync(IServiceProvider services, GenerationRequest generation, Guid executionId,
+        GenerationExecutionReply original, GenerationExecutionReply duplicate)
+    {
+        Assert.True(original.HasStopOutcome);
+        Assert.Equal(OperationStatus.DispatchUncertain, original.StopOutcome);
+        Assert.True(original.HasStoppedOperationId);
+        Assert.False(string.IsNullOrEmpty(original.StoppedOperationId));
+        Assert.Equal(generation.DeploymentId, original.Progress.DeploymentId);
+        Assert.Equal(generation.Generation, original.Progress.Generation);
+        Assert.Null(original.Progress.ResourcesReady);
+        Assert.False(original.Progress.HasAppliedGeneration);
+        Assert.False(duplicate.HasStopOutcome);
+        Assert.False(duplicate.HasStoppedOperationId);
+        Assert.Equal(generation.DeploymentId, duplicate.Progress.DeploymentId);
+        Assert.Equal(generation.Generation, duplicate.Progress.Generation);
+        Assert.Equal(2, duplicate.Progress.Completed);
+        Assert.Equal(2, duplicate.Progress.Total);
+        Assert.NotNull(duplicate.Progress.ResourcesReady);
+        Assert.False(duplicate.Progress.HasAppliedGeneration);
+
+        var deployment = Guid.Parse(generation.DeploymentId);
+        var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using var verify = await factory.CreateDbContextAsync();
+        var claim = await verify.DeploymentExecutions.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment &&
+            x.Generation == generation.Generation);
+        Assert.Equal(executionId, claim.Id);
+        Assert.Null(claim.ReleasedAt);
+        var checkpoint = await verify.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment &&
+            x.Generation == generation.Generation);
+        Assert.Equal("ResourcesReady", checkpoint.Stage);
+        Assert.Equal(checkpoint.Id, Guid.Parse(duplicate.Progress.ResourcesReady.CheckpointId));
+        Assert.Equal(checkpoint.FormatVersion, duplicate.Progress.ResourcesReady.FormatVersion);
+        Assert.Equal(checkpoint.InputFingerprint, duplicate.Progress.ResourcesReady.InputFingerprint);
+        Assert.False(await verify.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation.Generation));
+
+        var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == generation.Generation);
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        Assert.Equal(2, graph.ObservationGroups.Count);
+        Assert.Equal(2, duplicate.Progress.Nodes.Count);
+        var operations = await verify.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == deployment &&
+            x.Generation == generation.Generation).ToArrayAsync();
+        var attempts = await verify.DurableOperationAttempts.AsNoTracking().Where(x => x.DeploymentId == deployment &&
+            x.Generation == generation.Generation).OrderBy(x => x.AttemptNumber).ToArrayAsync();
+        var receipts = await verify.ResourceObservationReceipts.AsNoTracking().Where(x => x.Deployment == deployment &&
+            x.Generation == generation.Generation).ToArrayAsync();
+        Assert.Equal(2, operations.Length);
+        Assert.Equal(2, receipts.Length);
+        Assert.Equal(3, attempts.Length);
+        Assert.Contains(graph.ObservationGroups, group => group.Operations.Any(operation => operation.Value == original.StoppedOperationId));
+        foreach (var group in graph.ObservationGroups)
+        {
+            Assert.Equal(ResourceAcquisitionMode.Reference, group.Mode);
+            var operationId = Assert.Single(group.Operations).Value;
+            var journal = Assert.Single(operations, row => row.OperationId == operationId);
+            Assert.Equal("Succeeded", journal.State);
+            var reported = Assert.Single(duplicate.Progress.Nodes, row => row.Operation.Key.OperationId == operationId);
+            Assert.Equal(OperationState.Succeeded, reported.Operation.State);
+            var history = attempts.Where(row => row.OperationId == operationId).ToArray();
+            if (operationId == original.StoppedOperationId)
+            {
+                Assert.Equal(2, history.Length);
+                var displaced = history[0];
+                Assert.Equal(1, displaced.AttemptNumber);
+                Assert.Equal("AbandonedBeforeDispatch", displaced.Outcome);
+                Assert.Null(displaced.DispatchedAt);
+                Assert.NotNull(displaced.FinishedAt);
+            }
+            else
+                Assert.Single(history);
+            var accepted = history[^1];
+            Assert.Equal(history.Length, accepted.AttemptNumber);
+            Assert.Equal("Succeeded", accepted.Outcome);
+            Assert.NotNull(accepted.DispatchedAt);
+            Assert.NotNull(accepted.FinishedAt);
+            Assert.Equal(accepted.AttemptId, journal.CurrentAttemptId);
+            Assert.Equal(accepted.DispatchedAt, journal.DispatchedAt);
+            var receipt = Assert.Single(receipts, row => row.Group == group.Id);
+            var document = ResourceObservationReceiptIntegrity.Decode(receipt.Document);
+            Assert.Equal(group.Id, document.Group);
+            Assert.Equal((int)ResourceAcquisitionMode.Reference, document.Mode);
+            var member = Assert.Single(document.Operations);
+            Assert.Equal(operationId, member.Operation);
+            Assert.Equal(accepted.AttemptId, member.Attempt);
         }
     }
 

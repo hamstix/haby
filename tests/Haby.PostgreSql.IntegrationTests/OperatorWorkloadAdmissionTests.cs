@@ -39,7 +39,11 @@ public sealed partial class OperatorHostIntegrationTests
     [InlineData("later-subject", true)]
     public async Task Operator_Workload_shapes_refuse_before_acceptance_despite_unknown_authority_fields(string fault, bool initial)
     {
+        await using var kubernetes = fault == "later-subject" && initial ? new WorkloadPlanAbsenceFixture() : null;
+        if (kubernetes is not null) await kubernetes.StartAsync();
         await Assert.ThrowsAsync<AdmissionCheckedException>(() => new DurableDeploymentPlanningTests(fixture).InternalScenarioAsync(initialOnly: initial,
+            suppliedConfiguration: kubernetes is null ? null : kubernetes.ConfigureAsync,
+            actualKubernetesProbe: kubernetes is null ? null : kubernetes.CheckFixtureBindingAsync,
             invalidSecondWorkload: fault == "later-subject", configureManifest: envelope =>
             {
                 var spec = envelope["manifest"]!["spec"]!;
@@ -56,6 +60,13 @@ public sealed partial class OperatorHostIntegrationTests
                 await using (var read = await factory.CreateDbContextAsync())
                 {
                     connection = read.Database.GetConnectionString()!;
+                    if (kubernetes is not null)
+                    {
+                        var application = Guid.Parse(reference.ApplicationRecordId.ToString());
+                        var name = await read.Applications.AsNoTracking().Where(x => x.Id == application).Select(x => x.ApplicationId).SingleAsync();
+                        kubernetes.ExpectMissing($"/apis/apps/v1/namespaces/test/deployments/{name}-api-main");
+                        kubernetes.ExpectMissing($"/apis/apps/v1/namespaces/test/deployments/{name}-invalid-main");
+                    }
                     baseline = await read.ApplicationDeployments.Select(x => (long?)x.DesiredGeneration).SingleOrDefaultAsync();
                 }
                 await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
@@ -77,12 +88,28 @@ public sealed partial class OperatorHostIntegrationTests
                     wire.WriteTag(92, Google.Protobuf.WireFormat.WireType.LengthDelimited); wire.WriteString("forged-internal-receipt");
                     wire.WriteTag(93, Google.Protobuf.WireFormat.WireType.LengthDelimited); wire.WriteString("operator-admin");
                 }
-                Assert.Equal(fault == "initial-resource" ? PlanningStatus.AliasNotResolved : PlanningStatus.UnsupportedShape,
-                    (await client.CreatePlanAsync(CreatePlanRequest.Parser.ParseFrom(bytes.ToArray()))).Status);
+                var reply = await client.CreatePlanAsync(CreatePlanRequest.Parser.ParseFrom(bytes.ToArray()));
                 await using var verify = await factory.CreateDbContextAsync();
                 Assert.Equal(initial ? 0 : 1, await verify.DeploymentGenerations.CountAsync());
                 Assert.Empty(await verify.ActionIntents.AsNoTracking().ToArrayAsync());
                 Assert.Empty(await verify.WorkloadConfigurationRecipients.AsNoTracking().ToArrayAsync());
+                if (kubernetes is not null)
+                {
+                    kubernetes.AssertReads(1);
+                    Assert.Null(reply.Plan);
+                    Assert.Empty(await verify.DurablePlans.AsNoTracking().ToArrayAsync());
+                    Assert.Empty(await verify.DeploymentPlanCommits.AsNoTracking().ToArrayAsync());
+                    Assert.Empty(await verify.ApplicationDeployments.AsNoTracking().ToArrayAsync());
+                    Assert.Empty(await verify.DeploymentExecutions.AsNoTracking().ToArrayAsync());
+                    Assert.Empty(await verify.DurableOperations.AsNoTracking().ToArrayAsync());
+                    Assert.Empty(await verify.DurableOperationAttempts.AsNoTracking().ToArrayAsync());
+                    Assert.Empty(await verify.OperationOutputs.AsNoTracking().ToArrayAsync());
+                    Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
+                    // Both target reads precede rejection of the later Route during preparation.
+                    Assert.Equal(PlanningStatus.PlanInputUnavailable, reply.Status);
+                }
+                else
+                    Assert.Equal(fault == "initial-resource" ? PlanningStatus.AliasNotResolved : PlanningStatus.UnsupportedShape, reply.Status);
                 throw new AdmissionCheckedException();
             }));
     }
@@ -93,12 +120,21 @@ public sealed partial class OperatorHostIntegrationTests
     [InlineData("expired")]
     public async Task Operator_Workload_Check_and_Commit_revalidate_saved_support_and_freshness(string fault)
     {
+        await using var kubernetes = new WorkloadPlanAbsenceFixture();
+        await kubernetes.StartAsync();
         await Assert.ThrowsAsync<AdmissionCheckedException>(() => new DurableDeploymentPlanningTests(fixture).InternalScenarioAsync(initialOnly: true,
+            suppliedConfiguration: kubernetes.ConfigureAsync, actualKubernetesProbe: kubernetes.CheckFixtureBindingAsync,
             acceptGeneration: async (services, environment, reference) =>
             {
                 var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
                 string connection;
-                await using (var read = await factory.CreateDbContextAsync()) connection = read.Database.GetConnectionString()!;
+                await using (var read = await factory.CreateDbContextAsync())
+                {
+                    connection = read.Database.GetConnectionString()!;
+                    var application = Guid.Parse(reference.ApplicationRecordId.ToString());
+                    var name = await read.Applications.AsNoTracking().Where(x => x.Id == application).Select(x => x.ApplicationId).SingleAsync();
+                    kubernetes.ExpectMissing($"/apis/apps/v1/namespaces/test/deployments/{name}-api-main");
+                }
                 var args = new[] { "--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0" };
                 await using var host = OperatorHostApplication.Build(args);
                 await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
@@ -112,6 +148,7 @@ public sealed partial class OperatorHostIntegrationTests
                 };
                 var plan = await client.CreatePlanAsync(request);
                 Assert.Equal(PlanningStatus.Planned, plan.Status);
+                kubernetes.AssertReads(1);
                 if (fault == "placement")
                 {
                     var codec = new Haby.Kubernetes.Contracts.KubernetesPlacementCodec();
@@ -146,6 +183,7 @@ public sealed partial class OperatorHostIntegrationTests
                 Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
                 throw new AdmissionCheckedException();
             }));
+        kubernetes.AssertReads(1);
     }
 
     private sealed class AdmissionCheckedException : Exception;
@@ -163,24 +201,37 @@ public sealed partial class OperatorHostIntegrationTests
         await diagnostic.RunAsync(async releaseRoot =>
         {
             diagnostic.At(WorkloadAdmissionCheckpoint.TrapBuild);
-            var trap = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            var kubernetes = initial ? new WorkloadPlanAbsenceFixture() : null;
+            var trap = initial ? null : new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
             diagnostic.At(WorkloadAdmissionCheckpoint.TrapStart);
-            releaseRoot(() => { trap.Dispose(); return ValueTask.CompletedTask; });
-            trap.Start();
+            if (kubernetes is not null)
+            {
+                releaseRoot(kubernetes.DisposeAsync);
+                await kubernetes.StartAsync();
+            }
+            else
+            {
+                releaseRoot(() => { trap!.Dispose(); return ValueTask.CompletedTask; });
+                trap!.Start();
+            }
             diagnostic.At(WorkloadAdmissionCheckpoint.TrapAccept);
-            var contact = trap.AcceptTcpClientAsync();
+            var contact = trap?.AcceptTcpClientAsync();
             diagnostic.At(WorkloadAdmissionCheckpoint.ScenarioSetup);
             EnvironmentRecordId? fixtureEnvironment = null;
             Haby.Kubernetes.KubernetesProviderConfiguration? fixtureConfiguration = null;
+            ManifestOperator.ManifestOperatorClient? restartedClient = null;
+            var secretTrap = initial ? null : new AdmissionSecretTrap();
             var scenario = await new DurableDeploymentPlanningTests(fixture).InternalScenarioAsync(initialOnly: initial, suppliedConfiguration: async (secrets, environment) =>
             {
+                if (kubernetes is not null) return await kubernetes.ConfigureAsync(secrets, environment);
                 var secret = new SecretRef(SecretId.New(), SecretVersionId.New());
                 await secrets.CreateAsync(new(new SecretOwner.Environment(environment), SecretPurpose.ProviderAdministrator), secret, "operator-workload-no-effects-sentinel"u8.ToArray(), default);
                 fixtureEnvironment = environment;
-                fixtureConfiguration = new Haby.Kubernetes.KubernetesProviderConfiguration(new Uri("https://127.0.0.1:" + ((System.Net.IPEndPoint)trap.LocalEndpoint).Port), null, secret, null, null);
+                fixtureConfiguration = new Haby.Kubernetes.KubernetesProviderConfiguration(new Uri("https://127.0.0.1:" + ((System.Net.IPEndPoint)trap!.LocalEndpoint).Port), null, secret, null, null);
                 return fixtureConfiguration;
-            }, actualKubernetesProbe: async (secrets, environment, _, configuration, token) =>
+            }, actualKubernetesProbe: async (secrets, environment, binding, configuration, token) =>
             {
+                if (kubernetes is not null) return await kubernetes.CheckFixtureBindingAsync(secrets, environment, binding, configuration, token);
                 // Setup-only deterministic double for this invocation, not production preflight evidence.
                 token.ThrowIfCancellationRequested();
                 var expectedEnvironment = fixtureEnvironment;
@@ -224,11 +275,21 @@ public sealed partial class OperatorHostIntegrationTests
                     var read = await factory.CreateDbContextAsync();
                     releaseConnection(read.DisposeAsync);
                     connection = read.Database.GetConnectionString()!;
+                    if (kubernetes is not null)
+                    {
+                        var application = Guid.Parse(reference.ApplicationRecordId.ToString());
+                        var name = await read.Applications.AsNoTracking().Where(x => x.Id == application).Select(x => x.ApplicationId).SingleAsync();
+                        kubernetes.ExpectMissing($"/apis/apps/v1/namespaces/test/deployments/{name}-api-main");
+                        kubernetes.ExpectMissing($"/api/v1/namespaces/test/serviceaccounts/{name}-api-main-runtime");
+                    }
                 });
-                    var secretTrap = new AdmissionSecretTrap();
+                    void AddSecretTrap(IServiceCollection services)
+                    {
+                        if (secretTrap is not null) services.AddSingleton<ISecretStore>(secretTrap);
+                    }
                     diagnostic.At(WorkloadAdmissionCheckpoint.HostBuild);
                     var host = OperatorHostApplication.Build([
-                    "--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"], s => s.AddSingleton<ISecretStore>(secretTrap));
+                    "--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"], AddSecretTrap);
                     releaseAdmission(host.DisposeAsync);
                     diagnostic.At(WorkloadAdmissionCheckpoint.HostStart);
                     await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
@@ -270,7 +331,7 @@ public sealed partial class OperatorHostIntegrationTests
                     diagnostic.At(WorkloadAdmissionCheckpoint.DescriptionItems);
                     Assert.Single(plan.Plan.WorkloadDescription.Items);
                     diagnostic.At(WorkloadAdmissionCheckpoint.DescriptionRedaction);
-                    Assert.DoesNotContain("operator-workload-no-effects-sentinel", plan.ToString());
+                    Assert.DoesNotContain(initial ? "fixture-token" : "operator-workload-no-effects-sentinel", plan.ToString());
                     var key = new PlanRequest { PlanId = plan.Plan.PlanId };
                     diagnostic.At(WorkloadAdmissionCheckpoint.PlanMembership);
                     Assert.Equal(CommitStatus.PlanNotFound, (await client.CommitPlanAsync(new() { PlanId = Guid.CreateVersion7().ToString() })).Status);
@@ -315,24 +376,19 @@ public sealed partial class OperatorHostIntegrationTests
                             .Where(x => x.Id == id).Select(x => x.ActorId).SingleAsync());
                     }
                     var generationRequest = new GenerationRequest { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation };
-                    if (!initial)
-                    {
-                        diagnostic.At(WorkloadAdmissionCheckpoint.ExecutionGuard);
-                        Assert.NotEqual(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(generationRequest)).Status);
-                    }
                     diagnostic.At(WorkloadAdmissionCheckpoint.NoProgress);
                     Assert.Null((await client.GetGenerationAsync(generationRequest)).Progress);
                     diagnostic.At(WorkloadAdmissionCheckpoint.HostStop);
                     await host.StopAsync();
                     diagnostic.At(WorkloadAdmissionCheckpoint.RestartBuild);
-                    var restarted = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"], s => s.AddSingleton<ISecretStore>(secretTrap));
-                    releaseAdmission(restarted.DisposeAsync);
+                    var restarted = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"], AddSecretTrap);
+                    releaseRoot(restarted.DisposeAsync);
                     diagnostic.At(WorkloadAdmissionCheckpoint.RestartStart);
                     await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
                     diagnostic.At(WorkloadAdmissionCheckpoint.RestartChannel);
                     var freshChannel = GrpcChannel.ForAddress(restarted.Urls.Single());
-                    releaseAdmission(() => { freshChannel.Dispose(); return ValueTask.CompletedTask; });
-                    client = OperatorTestCredentials.Client(freshChannel);
+                    releaseRoot(() => { freshChannel.Dispose(); return ValueTask.CompletedTask; });
+                    restartedClient = client = OperatorTestCredentials.Client(freshChannel);
                     diagnostic.At(WorkloadAdmissionCheckpoint.GenerationRead);
                     var readBack = await client.GetGenerationAsync(generationRequest);
                     diagnostic.At(WorkloadAdmissionCheckpoint.GenerationIdentity);
@@ -361,7 +417,8 @@ public sealed partial class OperatorHostIntegrationTests
                     diagnostic.At(WorkloadAdmissionCheckpoint.ReceiptPresent);
                     Assert.NotNull(saved);
                     diagnostic.At(WorkloadAdmissionCheckpoint.SecretReads);
-                    Assert.Equal(0, secretTrap.Reads);
+                    if (secretTrap is not null) Assert.Equal(0, secretTrap.Reads);
+                    kubernetes?.AssertReads(binary is null ? 2 : 4);
                 });
                 diagnostic.At(WorkloadAdmissionCheckpoint.ScenarioSetup);
                 return saved!;
@@ -375,33 +432,76 @@ public sealed partial class OperatorHostIntegrationTests
             var verify = await verifyServices.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
             releaseRoot(verify.DisposeAsync);
             diagnostic.At(WorkloadAdmissionCheckpoint.NoProviderContact);
-            Assert.False(contact.IsCompleted, "Plan/Commit/Get contacted the Kubernetes boundary.");
+            if (contact is not null) Assert.False(contact.IsCompleted, "Plan/Commit/Get contacted the Kubernetes boundary.");
             diagnostic.At(WorkloadAdmissionCheckpoint.DeploymentRead);
             var owner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
             diagnostic.At(WorkloadAdmissionCheckpoint.DesiredGeneration);
             Assert.Equal(initial ? 1 : 2, owner.DesiredGeneration);
             diagnostic.At(WorkloadAdmissionCheckpoint.AppliedGeneration);
             Assert.Equal(initial ? (long?)null : 1, owner.AppliedGeneration);
-            diagnostic.At(WorkloadAdmissionCheckpoint.NoActionIntents);
-            Assert.Empty(await verify.ActionIntents.AsNoTracking().ToArrayAsync());
-            diagnostic.At(WorkloadAdmissionCheckpoint.NoRecipients);
-            Assert.Empty(await verify.WorkloadConfigurationRecipients.AsNoTracking().ToArrayAsync());
-            diagnostic.At(WorkloadAdmissionCheckpoint.NoDocuments);
-            Assert.Empty(await verify.ConfigurationDocuments.AsNoTracking().ToArrayAsync());
-            diagnostic.At(WorkloadAdmissionCheckpoint.NoIdentities);
-            Assert.Empty(await verify.RuntimeIdentityBindings.AsNoTracking().ToArrayAsync());
-            diagnostic.At(WorkloadAdmissionCheckpoint.NoPermissions);
-            Assert.Empty(await verify.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync());
-            diagnostic.At(WorkloadAdmissionCheckpoint.NoManagedWorkloads);
-            Assert.Empty(await verify.ManagedWorkloads.AsNoTracking().ToArrayAsync());
+            await AssertNoWorkloadEffectsAsync(verify);
             diagnostic.At(WorkloadAdmissionCheckpoint.TargetIdentity);
             var target = Guid.Parse(scenario.Commit.DeploymentId.ToString());
+            var generation = scenario.Commit.Generation.Value;
             diagnostic.At(WorkloadAdmissionCheckpoint.NoOperations);
-            Assert.Empty(await verify.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == target && x.Generation == scenario.Commit.Generation.Value).ToArrayAsync());
+            Assert.False(await verify.DurableOperations.AnyAsync(x => x.DeploymentId == target && x.Generation == generation));
+            Assert.False(await verify.DeploymentExecutions.AnyAsync(x => x.DeploymentId == target && x.Generation == generation));
+            Assert.False(await verify.DurableOperationAttempts.AnyAsync(x => x.DeploymentId == target && x.Generation == generation));
             diagnostic.At(WorkloadAdmissionCheckpoint.NoCheckpoints);
-            Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().Where(x => x.DeploymentId == target && x.Generation == scenario.Commit.Generation.Value).ToArrayAsync());
+            Assert.False(await verify.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == target && x.Generation == generation));
             diagnostic.At(WorkloadAdmissionCheckpoint.NoJournalProgress);
             Assert.Null(await verifyServices.GetRequiredService<IDurableOperationJournal>().ProgressAsync(scenario.Commit.DeploymentId, scenario.Commit.Generation, default));
+
+            if (!initial)
+            {
+                diagnostic.At(WorkloadAdmissionCheckpoint.ExecutionGuard);
+                var executed = await restartedClient!.ExecuteGenerationAsync(new()
+                {
+                    DeploymentId = scenario.Commit.DeploymentId.ToString(),
+                    Generation = generation
+                });
+                Assert.Equal(GenerationExecutionStatus.ResourcesReady, executed.Status);
+                Assert.True(Guid.TryParse(executed.ExecutionId, out var executionId) && executionId != Guid.Empty);
+                var progress = Assert.IsType<GenerationProgress>(executed.Progress);
+                Assert.Equal(scenario.Commit.DeploymentId.ToString(), progress.DeploymentId);
+                Assert.Equal(generation, progress.Generation);
+                Assert.Equal(generation, progress.DesiredGeneration);
+                Assert.Equal(owner.AppliedGeneration, progress.AppliedGeneration);
+                Assert.True(progress.RequiresSeparateWorkloadAdvance);
+                Assert.Equal(0, progress.Total);
+                var ready = Assert.IsType<ResourceStageCheckpointSummary>(progress.ResourcesReady);
+
+                await using var after = await verifyServices.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+                Assert.Equal(executionId, (await after.DeploymentExecutions.AsNoTracking().SingleAsync(x => x.DeploymentId == target && x.Generation == generation)).Id);
+                var checkpoint = await after.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == target && x.Generation == generation);
+                Assert.Equal("ResourcesReady", checkpoint.Stage);
+                Assert.Equal(ready.CheckpointId, checkpoint.Id.ToString());
+                Assert.Equal(ready.InputFingerprint, checkpoint.InputFingerprint);
+                Assert.Equal(owner.AppliedGeneration, (await after.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == target)).AppliedGeneration);
+                Assert.False(await after.DurableOperations.AnyAsync(x => x.DeploymentId == target && x.Generation == generation));
+                Assert.False(await after.DurableOperationAttempts.AnyAsync(x => x.DeploymentId == target && x.Generation == generation));
+                await AssertNoWorkloadEffectsAsync(after);
+                Assert.Equal(0, secretTrap!.Reads);
+                Assert.False(contact!.IsCompleted, "Resource execution contacted the Kubernetes boundary.");
+                diagnostic.At(WorkloadAdmissionCheckpoint.PublicConfigurationGuard);
+                await DurableDeploymentPlanningTests.PublicConfigurationRefusesAsync(scenario);
+            }
+
+            async Task AssertNoWorkloadEffectsAsync(ManifestCatalogDbContext catalog)
+            {
+                diagnostic.At(WorkloadAdmissionCheckpoint.NoActionIntents);
+                Assert.False(await catalog.ActionIntents.AnyAsync());
+                diagnostic.At(WorkloadAdmissionCheckpoint.NoRecipients);
+                Assert.False(await catalog.WorkloadConfigurationRecipients.AnyAsync());
+                diagnostic.At(WorkloadAdmissionCheckpoint.NoDocuments);
+                Assert.False(await catalog.ConfigurationDocuments.AnyAsync());
+                diagnostic.At(WorkloadAdmissionCheckpoint.NoIdentities);
+                Assert.False(await catalog.RuntimeIdentityBindings.AnyAsync());
+                diagnostic.At(WorkloadAdmissionCheckpoint.NoPermissions);
+                Assert.False(await catalog.RuntimeConfigurationPermissions.AnyAsync());
+                diagnostic.At(WorkloadAdmissionCheckpoint.NoManagedWorkloads);
+                Assert.False(await catalog.ManagedWorkloads.AnyAsync());
+            }
         });
     }
 

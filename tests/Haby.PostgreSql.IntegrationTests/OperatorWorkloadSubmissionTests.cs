@@ -338,9 +338,20 @@ public sealed partial class DurableDeploymentPlanningTests
             var deployment = new ConfiguredSubmissionFixture { LoseResponse = lost };
             var identity = new IdentityFixture();
             var mixedRecipients = initial && configured && !lost && !concurrent;
+            await using var kubernetes = initial ? new WorkloadPlanAbsenceFixture() : null;
+            if (kubernetes is not null) await kubernetes.StartAsync();
             var scenario = await InternalScenarioAsync(initialOnly: initial,
+                suppliedConfiguration: kubernetes is null ? null : kubernetes.ConfigureAsync,
+                actualKubernetesProbe: kubernetes is null ? null : kubernetes.CheckFixtureBindingAsync,
                 configureManifest: e =>
                 {
+                    if (kubernetes is not null)
+                    {
+                        var name = e["manifest"]!["metadata"]!["id"]!.GetValue<string>();
+                        kubernetes.ExpectMissing($"/apis/apps/v1/namespaces/test/deployments/{name}-api-main");
+                        if (configured) kubernetes.ExpectMissing($"/api/v1/namespaces/test/serviceaccounts/{name}-api-main-runtime");
+                        if (mixedRecipients) kubernetes.ExpectMissing($"/apis/apps/v1/namespaces/test/deployments/{name}-api-z-plain");
+                    }
                     if (configured) ConfiguredDocuments(e, secondDocument: true);
                     PortsAndProbes(e);
                     if (!initial) e["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["overrides"] =
@@ -392,6 +403,7 @@ public sealed partial class DurableDeploymentPlanningTests
                         diagnostic.At(SubmissionCheckpoint.PlanStatus);
                         Assert.Equal(PlanningStatus.Planned, plan.Status);
                         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new PlanRequest { PlanId = plan.Plan.PlanId })).Status);
+                        kubernetes?.AssertReads(2);
                         diagnostic.At(SubmissionCheckpoint.Commit);
                         var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
                         diagnostic.At(SubmissionCheckpoint.CommitStatus);
@@ -655,6 +667,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 });
             diagnostic.At(SubmissionCheckpoint.CommitPresent);
             Assert.NotNull(scenario.Commit);
+            kubernetes?.AssertReads(2);
         }, () => HostFailurePhase.Catalog, () => null, diagnostic.Record);
     }
     [Theory]
