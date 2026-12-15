@@ -19,6 +19,7 @@ using k8s.Models;
 using Npgsql;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using InitialDocumentDiagnostics = ConfiguredCorrectiveDiagnostics.InitialDocument;
 
 internal static class ConfiguredCorrectiveCases
 {
@@ -287,63 +288,81 @@ internal static class ConfiguredCorrectiveCases
         { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.ResourceProof); throw new InvalidOperationException("Actual initial Resource stage did not confirm without Applied."); }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.BadSubmitWait);
-        var originalDatabaseOid = await ReadDatabaseOid();
-        if ((await client.SubmitGenerationAsync(originalRequest, cancellationToken: token)).Outcome != "submitted")
-        { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadSubmit); throw new InvalidOperationException("Configured bad-image submission refused."); }
-        // Observe the successful old Pod directly. No operator Wait enters retirement or sets Applied.
-        var failed = documentOnly ? null : await client.WaitGenerationAsync(new()
-        {
-            DeploymentId = original.DeploymentId,
-            Generation = original.Generation,
-            RequestId = "configured-bad-image-pending",
-            Settings = new() { MaximumRounds = 1 }
-        }, cancellationToken: token);
-        var id = Guid.Parse(original.DeploymentId);
+        var initialDocument = documentOnly ? new InitialDocumentDiagnostics(token) : null;
+        uint originalDatabaseOid;
+        Guid id;
         DeploymentReceipt previous;
         string resourceProof;
-        await using (var db = await contexts.CreateDbContextAsync(token))
-        {
-            if (failed is { CurrentReady: true } or { CurrentApplied: true } ||
-                (await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == id, token)).AppliedGeneration is not null)
-            { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadWait); throw new InvalidOperationException("Bad-image first installation unexpectedly completed."); }
-            var action = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == id && x.Generation == original.Generation &&
-                x.ActionContract == InternalDeploymentAction.Create, token);
-            previous = DeploymentIntents.DecodeReceipt((await db.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == id &&
-                x.Generation == original.Generation && x.OperationId == action.OperationId, token)).Payload);
-            resourceProof = (await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == id &&
-                x.Generation == original.Generation && x.Stage == ResourcesReadyCheckpoint.Stage, token)).EvidenceJson;
-        }
-        var before = await admin.AppsV1.ReadNamespacedDeploymentAsync(previous.Name, previous.Namespace, cancellationToken: token);
-        if (!MatchesRolloutProjection(before, previous, InitialReplicas, InitialMinReadySeconds, InitialRolloutSeconds, requireReady: false))
-        { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadWait); throw new InvalidOperationException("Configured corrective initial rollout projection differs."); }
         string? originalRevision = null;
         string? removedRevision = null;
         DeliverRuntimeConfigurationRequest? addedRequest = null;
         Metadata? priorHeaders = null;
-        if (documentOnly)
+        try
         {
-            var priorDelivery = await RuntimeDelivery(previous);
-            originalRevision = priorDelivery.Request.RevisionId;
-            if (addition is not null)
+            initialDocument?.Enter(InitialDocumentDiagnostics.Step.DatabaseOid);
+            originalDatabaseOid = await ReadDatabaseOid();
+            initialDocument?.Enter(InitialDocumentDiagnostics.Step.Submit);
+            var initialSubmission = await client.SubmitGenerationAsync(originalRequest, cancellationToken: token);
+            initialDocument?.SubmitReply(initialSubmission.Outcome);
+            if (initialSubmission.Outcome != "submitted")
+            { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadSubmit); throw new InvalidOperationException("Configured bad-image submission refused."); }
+            // Observe the successful old Pod directly. No operator Wait enters retirement or sets Applied.
+            var failed = documentOnly ? null : await client.WaitGenerationAsync(new()
             {
-                var oldBootstrap = RuntimeBootstrapCodec.Decode(previous.Projection.Runtime!.Bootstrap);
-                if (!oldBootstrap.Documents.Keys.SequenceEqual(["settings"]) || oldBootstrap.Documents["settings"] != originalRevision)
-                    throw new InvalidOperationException("Configured original addition selection differs.");
-                priorHeaders = priorDelivery.Headers;
-            }
-            await RequireLiteral(priorDelivery.Request, priorDelivery.Headers, PreviousLiteral, literalProperty);
-            if (selectionOnly)
+                DeploymentId = original.DeploymentId,
+                Generation = original.Generation,
+                RequestId = "configured-bad-image-pending",
+                Settings = new() { MaximumRounds = 1 }
+            }, cancellationToken: token);
+            initialDocument?.Enter(InitialDocumentDiagnostics.Step.DurableReadback);
+            id = Guid.Parse(original.DeploymentId);
+            await using (var db = await contexts.CreateDbContextAsync(token))
             {
-                var oldBootstrap = RuntimeBootstrapCodec.Decode(previous.Projection.Runtime!.Bootstrap);
-                if (!oldBootstrap.Documents.Keys.SequenceEqual(["other", "settings"]))
-                    throw new InvalidOperationException("Configured original selection differs.");
-                removedRevision = oldBootstrap.Documents["other"];
-                var old = await runtime!.DeliverRuntimeAsync(new() { BindingId = oldBootstrap.BindingId, RevisionId = removedRevision },
-                    priorDelivery.Headers, cancellationToken: token);
-                using var json = JsonDocument.Parse(old.Json.Memory);
-                if (old.RevisionId != removedRevision || json.RootElement.ValueKind != JsonValueKind.Object || json.RootElement.EnumerateObject().Any())
-                    throw new InvalidOperationException("Configured old removed document delivery differs.");
+                if (failed is { CurrentReady: true } or { CurrentApplied: true } ||
+                    (await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == id, token)).AppliedGeneration is not null)
+                { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadWait); throw new InvalidOperationException("Bad-image first installation unexpectedly completed."); }
+                var action = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == id && x.Generation == original.Generation &&
+                    x.ActionContract == InternalDeploymentAction.Create, token);
+                previous = DeploymentIntents.DecodeReceipt((await db.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == id &&
+                    x.Generation == original.Generation && x.OperationId == action.OperationId, token)).Payload);
+                resourceProof = (await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == id &&
+                    x.Generation == original.Generation && x.Stage == ResourcesReadyCheckpoint.Stage, token)).EvidenceJson;
             }
+            initialDocument?.Enter(InitialDocumentDiagnostics.Step.DeploymentReadback);
+            var before = await admin.AppsV1.ReadNamespacedDeploymentAsync(previous.Name, previous.Namespace, cancellationToken: token);
+            if (!MatchesRolloutProjection(before, previous, InitialReplicas, InitialMinReadySeconds, InitialRolloutSeconds, requireReady: false))
+            { diagnostics.Reject(ConfiguredCorrectiveDiagnostics.Result.BadWait); throw new InvalidOperationException("Configured corrective initial rollout projection differs."); }
+            if (documentOnly)
+            {
+                var priorDelivery = await RuntimeDelivery(previous, initialDocument);
+                initialDocument?.Enter(InitialDocumentDiagnostics.Step.Delivery);
+                originalRevision = priorDelivery.Request.RevisionId;
+                if (addition is not null)
+                {
+                    var oldBootstrap = RuntimeBootstrapCodec.Decode(previous.Projection.Runtime!.Bootstrap);
+                    if (!oldBootstrap.Documents.Keys.SequenceEqual(["settings"]) || oldBootstrap.Documents["settings"] != originalRevision)
+                        throw new InvalidOperationException("Configured original addition selection differs.");
+                    priorHeaders = priorDelivery.Headers;
+                }
+                await RequireLiteral(priorDelivery.Request, priorDelivery.Headers, PreviousLiteral, literalProperty);
+                if (selectionOnly)
+                {
+                    var oldBootstrap = RuntimeBootstrapCodec.Decode(previous.Projection.Runtime!.Bootstrap);
+                    if (!oldBootstrap.Documents.Keys.SequenceEqual(["other", "settings"]))
+                        throw new InvalidOperationException("Configured original selection differs.");
+                    removedRevision = oldBootstrap.Documents["other"];
+                    var old = await runtime!.DeliverRuntimeAsync(new() { BindingId = oldBootstrap.BindingId, RevisionId = removedRevision },
+                        priorDelivery.Headers, cancellationToken: token);
+                    using var json = JsonDocument.Parse(old.Json.Memory);
+                    if (old.RevisionId != removedRevision || json.RootElement.ValueKind != JsonValueKind.Object || json.RootElement.EnumerateObject().Any())
+                        throw new InvalidOperationException("Configured old removed document delivery differs.");
+                }
+            }
+        }
+        catch (Exception error) when (initialDocument is not null)
+        {
+            initialDocument.Failed(error);
+            throw;
         }
         diagnostics.Complete();
         diagnostics.Enter(ConfiguredCorrectiveDiagnostics.Phase.CorrectivePlanCommit);
@@ -616,13 +635,16 @@ internal static class ConfiguredCorrectiveCases
         }
         return receipt;
 
-        async Task<(DeliverRuntimeConfigurationRequest Request, Metadata Headers)> RuntimeDelivery(DeploymentReceipt deployment)
+        async Task<(DeliverRuntimeConfigurationRequest Request, Metadata Headers)> RuntimeDelivery(DeploymentReceipt deployment,
+            InitialDocumentDiagnostics? initial = null)
         {
+            initial?.Enter(InitialDocumentDiagnostics.Step.RecipientBootstrap);
             var prepared = deployment.Projection.Runtime ?? throw new InvalidOperationException("Configured document runtime missing.");
             var bootstrap = RuntimeBootstrapCodec.Decode(prepared.Bootstrap);
             var selector = $"{DeploymentIntents.OwnerKey}={deployment.Owner:N},{DeploymentIntents.ManagedKey}={deployment.ManagedWorkload:N}";
             using var wait = CancellationTokenSource.CreateLinkedTokenSource(token);
             wait.CancelAfter(TimeSpan.FromSeconds(30));
+            initial?.Enter(InitialDocumentDiagnostics.Step.ReadyPod, wait.Token);
             while (true)
             {
                 var sets = await admin.AppsV1.ListNamespacedReplicaSetAsync(deployment.Namespace, labelSelector: selector, limit: 32, cancellationToken: wait.Token);
@@ -640,6 +662,7 @@ internal static class ConfiguredCorrectiveCases
                     x.Status?.Conditions?.Any(y => y.Type == "Ready" && y.Status == "True") == true);
                 if (pod is not null)
                 {
+                    initial?.Enter(InitialDocumentDiagnostics.Step.PodToken, wait.Token);
                     var issued = await admin.CoreV1.CreateNamespacedServiceAccountTokenAsync(new Authenticationv1TokenRequest
                     {
                         Spec = new()

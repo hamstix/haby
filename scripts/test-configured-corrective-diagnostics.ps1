@@ -37,12 +37,46 @@ foreach($line in $lines){
     if($line -cmatch '^CASE ([A-Za-z0-9]+)$'){$name=$Matches[1];$cases[$name]=[Collections.Generic.List[string]]::new()}
     elseif($name){$cases[$name].Add($line)}else{throw 'Unexpected corrective control output.'}
 }
-if($cases.Count -ne 26){throw 'Missing corrective wait producer scenario.'}
+if($cases.Count -ne 32){throw 'Missing corrective diagnostic producer scenario.'}
 foreach($key in $cases.Keys){
-    $records=$cases[$key];$parsed=Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`n"+($records -join "`n")) 'protected-stderr'
+    $records=$cases[$key]
+    $isDocument=$key.StartsWith('document',[StringComparison]::Ordinal)
+    $parsed=Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`n"+($records -join "`n")) 'protected-stderr' -ConfiguredDocument:$isDocument
     if($records.Count -gt 3 -or $parsed.Status -cne 'valid' -or $parsed.HasFailure -ne ($key -cnotin @('success','multiple','empty','adapter')) -or
         ($parsed.Records -join "`n").Contains('protected')){throw 'Corrective producer privacy/count/failure semantics changed.'}
 }
+$initialDocumentFailures=@{
+    documentOid='DatabaseOid NoReply InvalidOperation'
+    documentSubmit='Submit Stopped InvalidOperation'
+    documentUnknown='Submit Other RpcUnavailable'
+    documentRecipient='ReadyPod Submitted RecipientCanceled'
+    documentOuter='PodToken Submitted OuterCanceled'
+    documentDelivery='Delivery Submitted RpcPermissionDenied'
+}
+foreach($entry in $initialDocumentFailures.GetEnumerator()){
+    $lines=$cases[$entry.Key]
+    $expected=$entry.Value.Split(' ')
+    $pattern='^Q243 configured corrective InitialFailure '+$expected[0]+' [0-9]+ [0-9]+ '+$expected[1]+' '+$expected[2]+'$'
+    if($lines.Count -ne 2 -or $lines[0] -cnotmatch $pattern -or $lines[1] -cne 'Q243 configured corrective BadSubmitWait Failed'){throw 'Initial Document producer lost closed classification or phase order.'}
+}
+$initial='Q243 configured corrective InitialFailure PodToken 30001 1 Submitted RecipientCanceled'
+$initialFailed='Q243 configured corrective BadSubmitWait Failed'
+$initialEvidence="Q243 configured entry start`n$initial`n$initialFailed"
+if((Read-QualificationWorkloadEvidence configured $initialEvidence '').Status -cne 'invalid' -or
+    (Read-QualificationWorkloadEvidence configured $initialEvidence '' -ConfiguredDocument -FocusedConfiguredUpdate).Status -cne 'invalid'){throw 'Initial Document diagnostic accepted in another contour.'}
+foreach($invalidInitial in @(
+    $initial.Replace('PodToken','protected-step'),
+    $initial.Replace('30001 1','30001 30002'),
+    $initial.Replace('30001 1','3600001 1'),
+    $initial.Replace('30001 1','30001 -1'),
+    $initial.Replace('Submitted','NoReply'),
+    $initial.Replace('Submitted','protected-reply'),
+    $initial.Replace('RecipientCanceled','protected-failure'),
+    $initial.Replace('PodToken','Delivery'),
+    "$initial`n$initial")){
+    if((Read-QualificationWorkloadEvidence configured "Q243 configured entry start`n$invalidInitial`n$initialFailed" '' -ConfiguredDocument).Status -cne 'invalid'){throw 'Invalid initial Document diagnostic accepted.'}
+}
+if((Read-QualificationWorkloadEvidence configured "Q243 configured entry start`n$initial`nQ243 configured corrective BadSubmitWait Complete" '' -ConfiguredDocument).Status -cne 'invalid'){throw 'Initial Document failure accepted without matching phase failure.'}
 if(($cases['success'] -join "`n") -cne "Q243 configured corrective Submitted`nQ243 configured corrective Wait true true true applied Ready ready LastAdapter unknown"){throw 'Repeated updates were emitted or latest reply lost.'}
 if('Q243 configured corrective Failure LinkedCanceled PollDelay' -cnotin $cases['local'] -or
     'Q243 configured corrective Wait false false false not-ready Pending rollout-pending LastAdapter unknown' -cnotin $cases['local'] -or

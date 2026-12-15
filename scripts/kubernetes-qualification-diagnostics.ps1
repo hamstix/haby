@@ -423,7 +423,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
         'runtime-mount-drift','runtime-mount-collision','runtime-token-injection','ports-shape','port-shape','port-identity',
         'port-drift','probe-drift','removed-resource-present','removed-port-present','removed-probe-present',
         'removed-node-selector-present','removed-pull-secret-present','operation-marker','unknown')
-    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k04Rejection=-1;$k28Snapshot=$false;$handoffs=$false;$correctiveDocument=$false
+    $records=[Collections.Generic.List[string]]::new();$entry=$false;$hasFailure=$false;$k04Rejection=-1;$k28Snapshot=$false;$handoffs=$false;$correctiveDocument=$false;$correctiveInitialFailure=-1
     foreach($line in (($Output+"`n"+$ErrorOutput) -split "`r?`n")){
         if($line -cin $passes){$records.Add($line)}
         elseif($line.StartsWith('Q243 ',[StringComparison]::Ordinal)){
@@ -435,6 +435,20 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                 if($parts[3] -ceq 'document'){
                     if($parts.Count -ne 5 -or $parts[4] -cne 'verified' -or $correctiveDocument -or !$ConfiguredDocument -or $FocusedConfiguredUpdate){return $invalid}
                     $correctiveDocument=$true
+                }elseif($parts[3] -ceq 'InitialFailure'){
+                    if(!$ConfiguredDocument -or $FocusedConfiguredUpdate -or $correctiveInitialFailure -ge 0 -or $parts.Count -ne 9 -or
+                        $parts[4] -cnotin @('DatabaseOid','Submit','DurableReadback','DeploymentReadback','RecipientBootstrap','ReadyPod','PodToken','Delivery') -or
+                        $parts[5] -cnotmatch '\A(0|[1-9][0-9]{0,6})\z' -or $parts[6] -cnotmatch '\A(0|[1-9][0-9]{0,6})\z' -or
+                        [long]$parts[5] -gt 3600000 -or [long]$parts[6] -gt [long]$parts[5] -or
+                        $parts[7] -cnotin @('NoReply','Submitted','Stopped','NotFound','UnsupportedShape','InvalidRequest','Canceled','Unavailable','Other') -or
+                        $parts[8] -cnotin @('OuterCanceled','RecipientCanceled','Canceled','Database','KubernetesApi','Http','Json','InvalidData','InvalidOperation','Other',
+                            'RpcOK','RpcCancelled','RpcUnknown','RpcInvalidArgument','RpcDeadlineExceeded','RpcNotFound','RpcAlreadyExists','RpcPermissionDenied',
+                            'RpcResourceExhausted','RpcFailedPrecondition','RpcAborted','RpcOutOfRange','RpcUnimplemented','RpcInternal','RpcUnavailable','RpcDataLoss','RpcUnauthenticated','RpcOther') -or
+                        ($parts[4] -ceq 'DatabaseOid' -and $parts[7] -cne 'NoReply') -or
+                        ($parts[4] -cnotin @('DatabaseOid','Submit') -and $parts[7] -cne 'Submitted') -or
+                        ($parts[8] -ceq 'RecipientCanceled' -and $parts[4] -cnotin @('ReadyPod','PodToken'))){return $invalid}
+                    $correctiveInitialFailure=$records.Count
+                    $hasFailure=$true
                 }elseif($parts[3] -ceq 'Submitted'){
                     if($parts.Count -ne 4){return $invalid}
                 }elseif($parts[3] -ceq 'Wait'){
@@ -671,6 +685,8 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
     }
     if($k04Rejection -ge 0 -and ($records.Count -le $k04Rejection+1 -or
         $records[$k04Rejection+1] -cne 'Diagnostic workload: kernel K04 failed')){return $invalid}
+    if($correctiveInitialFailure -ge 0 -and ($records.Count -le $correctiveInitialFailure+1 -or
+        $records[$correctiveInitialFailure+1] -cne 'Diagnostic workload: configured corrective BadSubmitWait Failed')){return $invalid}
     if(!$entry){return [pscustomobject]@{Status='missing';Records=@()}}
     return [pscustomobject]@{Status='valid';Records=@($records.ToArray());HasFailure=$hasFailure}
 }
