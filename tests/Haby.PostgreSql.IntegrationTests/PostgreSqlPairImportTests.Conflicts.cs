@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Haby.Application;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql;
@@ -79,21 +80,60 @@ public sealed partial class PostgreSqlPairImportTests
             if (fault == "permission") await Sql(database, "REVOKE CREATE ON SCHEMA public FROM PUBLIC");
             if (fault == "owner") await Sql(Control(), $"ALTER DATABASE \"{pair.Database}\" OWNER TO postgres");
             var before = await Snapshot(pair);
-            var candidate = fault == "identity" ? pair with { Input = pair.Input with { DatabaseOid = pair.Input.DatabaseOid + 1 } } : pair;
-            var setup = await Prepare(candidate, PostgreSqlTransportMode.Disable);
+            var setup = await Prepare(pair, PostgreSqlTransportMode.Disable);
+            var retained = fault == "identity" ? await ReplaceOwnedDatabaseIdentity(pair) : null;
+            var replacementBefore = retained is null ? before : await Snapshot(pair);
+            if (retained is not null)
+            {
+                var original = JsonNode.Parse(before)!;
+                var replacement = JsonNode.Parse(replacementBefore)!;
+                Assert.NotEqual(original[0]![0]!.GetValue<string>(), replacement[0]![0]!.GetValue<string>());
+                replacement[0]![0] = original[0]![0]!.DeepClone();
+                Assert.True(JsonNode.DeepEquals(original, replacement), "Only the physical database OID may change.");
+            }
             await using (var services = Services(setup.Connection))
             {
                 var result = await services.GetRequiredService<DurableGenerationRunner>().RunAsync(setup.Commit.DeploymentId, setup.Commit.Generation, default);
                 Assert.Equal(DurableExecutionOutcome.Failed, result.StopOutcome);
                 Assert.All(result.Progress!.Nodes, x => Assert.Equal(DurableOperationReason.Conflict, x.Operation.Reason));
+                if (retained is not null) Assert.Null(result.Progress.AppliedGeneration);
             }
             await AssertNoUsableCredential(setup);
-            Assert.True(before == await Snapshot(pair), "Refused import repaired or mutated the unsupported external state.");
+            Assert.True(replacementBefore == await Snapshot(pair), "Refused import repaired or mutated the unsupported external state.");
+            if (retained is not null)
+                Assert.True(before == await Snapshot(retained), "Refused import changed the retained original database.");
             Assert.True(await PasswordUnchanged(passwordGuard, pair), "Refused import changed the existing password verifier.");
             if (fault == "role") await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" NOCREATEDB");
             if (fault == "permission") await Sql(database, "GRANT CREATE ON SCHEMA public TO PUBLIC");
             if (fault == "owner") await Sql(Control(), $"ALTER DATABASE \"{pair.Database}\" OWNER TO \"{pair.Login}\"");
         }
+    }
+
+    private async Task<Pair> ReplaceOwnedDatabaseIdentity(Pair pair)
+    {
+        Assert.Contains(pair.Database, databases);
+        Assert.Contains(pair.Login, roles);
+        var retained = pair with { Database = pair.Database + "_retained" };
+        await using (var control = new Npgsql.NpgsqlConnection(Control()))
+        {
+            await control.OpenAsync();
+            await using var verify = new Npgsql.NpgsqlCommand("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_database
+                    WHERE datname = $1 AND oid = $2 AND NOT datistemplate
+                      AND pg_catalog.pg_get_userbyid(datdba) = $3
+                ) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = $4)
+                """, control);
+            verify.Parameters.AddWithValue(pair.Database);
+            verify.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Oid, pair.Input.DatabaseOid);
+            verify.Parameters.AddWithValue(pair.Login);
+            verify.Parameters.AddWithValue(retained.Database);
+            Assert.True(await verify.ExecuteScalarAsync() is true, "Expected the original owned database and an unused retained name.");
+        }
+        await Sql(Control(), $"ALTER DATABASE \"{pair.Database}\" RENAME TO \"{retained.Database}\"");
+        databases.Add(retained.Database);
+        await Sql(Control(), $"CREATE DATABASE \"{pair.Database}\" OWNER \"{pair.Login}\" TEMPLATE \"{retained.Database}\"");
+        return retained;
     }
 
     private sealed class BothVerified : IPostgreSqlImportFaultHooks

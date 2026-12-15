@@ -27,10 +27,7 @@ public sealed partial class PostgreSqlPairImportTests
     [InlineData("success")]
     [InlineData("partial")]
     [InlineData("correction")]
-    [InlineData("omit-group")]
-    [InlineData("omit-member")]
-    [InlineData("omit-reference")]
-    [InlineData("extra-retained")]
+    [InlineData("replay-negatives")]
     public async Task Public_mixed_baseline_adds_two_protected_Import_groups_atomically_and_preserves_authority(string scenario)
     {
         var binary = Environment.GetEnvironmentVariable("HABY_COMPOSITION_SAMPLE_PATH");
@@ -129,7 +126,7 @@ public sealed partial class PostgreSqlPairImportTests
                     Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = committed.DeploymentId, Generation = committed.Generation })).Status);
                     Assert.Equal(Haby.Operator.Contracts.ConfigurationApplicationStatus.Succeeded, (await client.MaterializeApplicationConfigurationAsync(new() { Environment = "pilot", ApplicationId = "transition-consumer" })).Status);
                     var retainedGeneration = committed.Generation; retainedApplied = retainedGeneration;
-                    var replayScenario = scenario is "omit-group" or "omit-member" or "omit-reference" or "extra-retained";
+                    var replayScenario = scenario == "replay-negatives";
                     envelope["applicationVersion"] = "v3";
                     if (replayScenario)
                     {
@@ -214,27 +211,62 @@ public sealed partial class PostgreSqlPairImportTests
                     var planKey = new PlanRequest { PlanId = proposed.Plan.PlanId };
                     if (replayScenario)
                     {
-                        var altered = Request();
-                        switch (scenario)
+                        var unchanged = await ReadReplayState();
+                        foreach (var variant in new[] { "omit-group", "omit-member", "omit-reference", "extra-retained" })
                         {
-                            case "omit-group":
-                                altered.Acquisitions.Imports.RemoveAt(1);
-                                altered.Acquisitions.ProtectedInputs.RemoveAt(1);
-                                break;
-                            case "omit-member":
-                                altered.Acquisitions.Imports[1].Resources.Remove("audit-proof");
-                                break;
-                            case "omit-reference":
-                                altered.Acquisitions.References.Clear();
-                                break;
-                            case "extra-retained":
-                                var changedRetained = referenceRequest.Acquisitions.References[0].Clone();
-                                changedRetained.Input.Json = "{\"Identity\":\"different-identity\"}";
-                                altered.Acquisitions.References.Add(changedRetained);
-                                break;
+                            var altered = Request();
+                            switch (variant)
+                            {
+                                case "omit-group":
+                                    altered.Acquisitions.Imports.RemoveAt(1);
+                                    altered.Acquisitions.ProtectedInputs.RemoveAt(1);
+                                    break;
+                                case "omit-member":
+                                    altered.Acquisitions.Imports[1].Resources.Remove("audit-proof");
+                                    break;
+                                case "omit-reference":
+                                    altered.Acquisitions.References.Clear();
+                                    break;
+                                case "extra-retained":
+                                    var changedRetained = referenceRequest.Acquisitions.References[0].Clone();
+                                    changedRetained.Input.Json = "{\"Identity\":\"different-identity\"}";
+                                    altered.Acquisitions.References.Add(changedRetained);
+                                    break;
+                            }
+                            var denied = await Create(altered);
+                            Assert.True(denied.Status != PlanningStatus.Planned && denied.Plan is null,
+                                $"Replay {variant} must refuse without a Plan, received {denied.Status}.");
+                            Assert.True(proposed.Plan.Equals((await client.GetPlanAsync(planKey)).Plan),
+                                $"Replay {variant} changed the saved proposal.");
+                            Assert.True(unchanged == await ReadReplayState(), $"Replay {variant} changed durable state.");
+                            Assert.True(before == await Snapshot(pair), $"Replay {variant} changed the imported pair.");
                         }
-                        Assert.NotEqual(PlanningStatus.Planned, (await Create(altered)).Status);
-                        Assert.Equal(proposed.Plan, (await client.GetPlanAsync(planKey)).Plan);
+
+                        async Task<string> ReadReplayState()
+                        {
+                            await using var saved = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>()
+                                .UseNpgsql(catalog).Options);
+                            return JsonSerializer.Serialize(new
+                            {
+                                Proposals = await saved.DurablePlans.AsNoTracking().OrderBy(x => x.Id).ToArrayAsync(),
+                                Groups = await saved.DirectPlanImportGroups.AsNoTracking().OrderBy(x => x.Plan).ThenBy(x => x.Group).ToArrayAsync(),
+                                Credentials = await saved.ProtectedApplicationCredentials.AsNoTracking().OrderBy(x => x.Id).Select(x =>
+                                    new { x.Id, x.Request, x.CandidatePlan, x.Environment, x.Application, x.Resource, x.Secret, x.Version, x.ConfirmedReceipt }).ToArrayAsync(),
+                                MaterialDigests = await saved.Database.SqlQueryRaw<string>(
+                                    """SELECT encode(sha256(material), 'hex') AS "Value" FROM protected_application_credentials ORDER BY id""").ToArrayAsync(),
+                                CredentialOwners = await saved.ProtectedCredentialOwners.AsNoTracking().OrderBy(x => x.Stage).ToArrayAsync(),
+                                Owner = await saved.ApplicationDeployments.AsNoTracking().SingleAsync(),
+                                Generations = await saved.DeploymentGenerations.AsNoTracking().OrderBy(x => x.Generation).ToArrayAsync(),
+                                Commits = await saved.DeploymentPlanCommits.AsNoTracking().OrderBy(x => x.Generation).ToArrayAsync(),
+                                Claims = await saved.DeploymentExecutions.AsNoTracking().OrderBy(x => x.Generation).ToArrayAsync(),
+                                Operations = await saved.DurableOperations.AsNoTracking().OrderBy(x => x.Generation).ThenBy(x => x.OperationId).ToArrayAsync(),
+                                Attempts = await saved.DurableOperationAttempts.AsNoTracking().OrderBy(x => x.AttemptId).ToArrayAsync(),
+                                Receipts = await saved.ResourceObservationReceipts.AsNoTracking().OrderBy(x => x.Id).ToArrayAsync(),
+                                Management = await saved.ResourceManagement.AsNoTracking().OrderBy(x => x.Id).ToArrayAsync(),
+                                Outputs = await saved.OperationOutputs.AsNoTracking().OrderBy(x => x.Generation).ThenBy(x => x.OperationId)
+                                    .ThenBy(x => x.Contract).ThenBy(x => x.Key).ToArrayAsync()
+                            });
+                        }
                         await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
                         break;
                     }

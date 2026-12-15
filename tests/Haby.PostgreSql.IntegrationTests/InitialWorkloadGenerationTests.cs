@@ -153,19 +153,26 @@ public sealed partial class DurableDeploymentPlanningTests
     {
         foreach (var invalid in new[] { false, true })
         {
-            await Assert.ThrowsAsync<InvalidDataException>(() => InternalScenarioAsync(initialOnly: true, invalidSecondWorkload: invalid,
+            var refused = await Assert.ThrowsAsync<InvalidDataException>(() => InternalScenarioAsync(initialOnly: true, invalidSecondWorkload: invalid,
                 acceptGeneration: async (services, environment, revision) =>
                 {
                     var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-                    Assert.Equal(DurablePlanStatus.UnsupportedShape, (await planner.CreateDirectPlanAsync(environment, revision,
-                        new DeploymentPrecondition.ExpectedAbsence(), "refuse", invalid ? services.GetServices<IInternalActionHandler>().ToArray() : [],
-                        default, mode: DeploymentAdmissionMode.Internal)).Status);
+                    var result = await planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
+                        "refuse", invalid ? services.GetServices<IInternalActionHandler>().ToArray() : [], default, mode: DeploymentAdmissionMode.Internal);
+                    Assert.Equal(DurablePlanStatus.UnsupportedShape, result.Status);
+                    Assert.Null(result.Plan);
                     await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+                    Assert.False(await verify.DurablePlans.AnyAsync());
+                    Assert.False(await verify.DeploymentPlanCommits.AnyAsync());
+                    Assert.False(await verify.DeploymentExecutions.AnyAsync());
+                    Assert.False(await verify.ActionIntents.AnyAsync());
+                    Assert.False(await verify.DurableOperationAttempts.AnyAsync());
                     Assert.Empty(await verify.ApplicationDeployments.AsNoTracking().ToArrayAsync());
                     Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
                     Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
                     throw new InvalidDataException("Expected refusal observed.");
                 }));
+            Assert.Equal("Expected refusal observed.", refused.Message);
         }
     }
 

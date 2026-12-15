@@ -35,8 +35,7 @@ public sealed class OperatorHostConfigurationTests
             .GetField("handlers", fields)!.GetValue(origins));
         Assert.Equal(new[]
         {
-            "haby.kubernetes.adopt-deployment/v1", "haby.kubernetes.adopt-ingress/v1", "haby.kubernetes.adopt-service/v1",
-            "haby.kubernetes.adoption-account-activate/v1", "haby.kubernetes.adoption-account-create/v1",
+            "haby.kubernetes.adopt-ingress/v1", "haby.kubernetes.adopt-service/v1",
             "haby.kubernetes.runtime-identity-create/v1"
         }, handlers.Select(handler => handler.Contract.Action).Order(StringComparer.Ordinal));
 

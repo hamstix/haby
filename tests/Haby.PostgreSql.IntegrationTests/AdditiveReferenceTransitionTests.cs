@@ -133,8 +133,16 @@ public sealed partial class ResourceReferenceKernelTests
             requestedAcquisitions: new(requests), mode: DeploymentAdmissionMode.ResourceOnly);
         if (fault is "existing-input" or "missing-capability")
         {
-            Assert.Equal(DurablePlanStatus.ReferenceNotSupported, result.Status);
+            Assert.Equal(fault == "existing-input" ? DurablePlanStatus.UnsupportedShape : DurablePlanStatus.ReferenceNotSupported, result.Status);
             Assert.Null(result.Plan);
+            await using var catalog = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+            Assert.Equal(Guid.Parse(baseline.Commit.PlanId.ToString()), (await catalog.DurablePlans.AsNoTracking().SingleAsync()).Id);
+            Assert.Equal(1, (await catalog.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
+            var retained = await catalog.ResourceManagement.AsNoTracking().SingleAsync();
+            Assert.Equal(Guid.Parse(baseline.Commit.DeploymentId.ToString()), retained.Deployment);
+            Assert.Equal(1, retained.SourceGeneration);
+            Assert.Equal(ResourceOrigin.Imported, retained.Origin);
+            Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, retained.Authority);
         }
         else
         {
@@ -181,10 +189,16 @@ public sealed partial class ResourceReferenceKernelTests
     public async Task Additive_Reference_intake_refuses_changed_removed_or_renamed_existing_Resources(string fault)
     {
         var (connection, boundary, baseline, revision, _) = await AdditiveTransitionAsync(fault);
+        var requests = new List<ResourceAcquisitionRequest>
+        {
+            new(ManifestLocalId.Create("added"), ResourceAcquisitionMode.Reference, Payload("added-service"))
+        };
+        if (fault == "renamed")
+            requests.Add(new(ManifestLocalId.Create("renamed"), ResourceAcquisitionMode.Reference, Payload("shared-service")));
         await using var services = Services(connection, boundary);
         var result = await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateDirectPlanAsync(baseline.Environment,
             revision, new DeploymentPrecondition.ExpectedGeneration(baseline.Commit.Generation), "tester", [], default,
-            requestedAcquisitions: new([new(ManifestLocalId.Create("added"), ResourceAcquisitionMode.Reference, Payload("added-service"))]),
+            requestedAcquisitions: new(requests),
             mode: DeploymentAdmissionMode.ResourceOnly);
         Assert.Equal(DurablePlanStatus.UnsupportedShape, result.Status);
         Assert.Null(result.Plan);

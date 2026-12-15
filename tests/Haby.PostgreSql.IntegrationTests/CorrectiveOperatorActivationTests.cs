@@ -60,6 +60,8 @@ public sealed partial class DurableDeploymentPlanningTests
         JsonNode? envelope = null;
         ManifestRevisionRef? originalManifest = null;
         string? profileToken = null;
+        await using var kubernetes = new WorkloadPlanAbsenceFixture();
+        await kubernetes.StartAsync();
 
         async Task<ProfileAssignmentState> SelectProfile(ManifestOperator.ManifestOperatorClient client, string environment,
             int version, string? expectedToken)
@@ -102,7 +104,9 @@ public sealed partial class DurableDeploymentPlanningTests
             return reply.Assignment;
         }
 
-        var scenario = await InternalScenarioAsync(combinedInitial: true, configureManifest: e =>
+        var scenario = await InternalScenarioAsync(combinedInitial: true,
+            suppliedConfiguration: kubernetes.ConfigureAsync,
+            actualKubernetesProbe: kubernetes.CheckFixtureBindingAsync, configureManifest: e =>
         {
             ConfiguredDocuments(e, secondDocument: selectionOnly || addSelection);
             if (addSelection)
@@ -120,6 +124,10 @@ public sealed partial class DurableDeploymentPlanningTests
                 {
                     connection = read.Database.GetConnectionString()!;
                     key = (await read.Environments.AsNoTracking().SingleAsync(x => x.Id == Guid.Parse(environment.ToString()))).EnvironmentId;
+                    var application = Guid.Parse(reference.ApplicationRecordId.ToString());
+                    var name = await read.Applications.AsNoTracking().Where(x => x.Id == application).Select(x => x.ApplicationId).SingleAsync();
+                    kubernetes.ExpectMissing($"/apis/apps/v1/namespaces/test/deployments/{name}-api-main");
+                    kubernetes.ExpectMissing($"/api/v1/namespaces/test/serviceaccounts/{name}-api-main-runtime");
                 }
                 var firstHost = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
                 defer(firstHost.DisposeAsync);
@@ -181,6 +189,7 @@ public sealed partial class DurableDeploymentPlanningTests
                     collection.AddSingleton<IInternalActionHandler>(deployment);
                     collection.AddSingleton<IInternalActionHandler>(identity);
                     collection.AddSingleton<IInternalActionHandler>(update);
+                    collection.AddSingleton<IInternalActionHandler>(p => new InternalDeploymentAction(p.GetRequiredService<ISecretStore>(), adoption: true));
                 }
 
                 collection.AddSingleton<InternalDurableActions>(p => new(
@@ -309,9 +318,15 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.False(string.IsNullOrEmpty(targetProfileToken));
                 await SelectProfile(client, environmentKey, 3, targetProfileToken);
                 Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
-                Assert.Equal(CommitStatus.PlanStale, (await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
+                var refused = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
+                Assert.Equal(CommitStatus.PlanStale, refused.Status);
+                Assert.Equal(CommitPlanStaleReason.FrozenInputsChanged, refused.StaleReason);
                 await using var catalog = await contexts.CreateDbContextAsync();
                 Assert.Single(await catalog.DeploymentGenerations.AsNoTracking().ToArrayAsync());
+                Assert.False(await catalog.DeploymentPlanCommits.AnyAsync(x => x.PlanId == Guid.Parse(plan.Plan.PlanId)));
+                var owner = await catalog.ApplicationDeployments.AsNoTracking().SingleAsync();
+                Assert.Equal(scenario.Commit.Generation.Value, owner.DesiredGeneration);
+                Assert.Null(owner.AppliedGeneration);
                 Assert.Equal(1, deployment.Writes);
                 Assert.Equal(0, update.Writes);
                 return;
@@ -521,5 +536,6 @@ public sealed partial class DurableDeploymentPlanningTests
                 }
             }
         }, () => HostFailurePhase.Catalog, () => null);
+        kubernetes.AssertReads(1);
     }
 }

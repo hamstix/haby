@@ -35,6 +35,7 @@ public sealed partial class OperatorHostIntegrationTests
         {
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);
+            await commands.WaitForInitialPlanExpiryReadAsync();
             var validationCommands = commands.Count;
             foreach (var declaration in new[] { source, Node(false) })
             {
@@ -329,6 +330,27 @@ public sealed partial class OperatorHostIntegrationTests
         internal int SecretReads { get; private set; }
         private int _count;
         internal int Count => _count;
+        private readonly TaskCompletionSource<bool> _initialPlanExpiryRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal async Task WaitForInitialPlanExpiryReadAsync()
+        {
+            // The fresh catalog's startup Plan sweep is outside the Profile validation under test.
+            Assert.True(await _initialPlanExpiryRead.Task.WaitAsync(TimeSpan.FromSeconds(15)),
+                "Expected an empty initial Plan expiry scan for the new Profile catalog.");
+        }
+
+        public override ValueTask<System.Data.Common.DbDataReader> ReaderExecutedAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandExecutedEventData eventData,
+            System.Data.Common.DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.CommandSource == Microsoft.EntityFrameworkCore.Diagnostics.CommandSource.FromSqlQuery &&
+                command.CommandText.Contains("SELECT p.id AS \"Value\" FROM deployment_plans p", StringComparison.Ordinal) &&
+                command.CommandText.Contains("p.expires_at <= statement_timestamp()", StringComparison.Ordinal) &&
+                command.CommandText.Contains("FOR UPDATE OF p SKIP LOCKED", StringComparison.Ordinal))
+                _initialPlanExpiryRead.TrySetResult(!result.HasRows);
+            return ValueTask.FromResult(result);
+        }
+
         public override System.Data.Common.DbCommand CommandInitialized(Microsoft.EntityFrameworkCore.Diagnostics.CommandEndEventData eventData,
             System.Data.Common.DbCommand result)
         {
