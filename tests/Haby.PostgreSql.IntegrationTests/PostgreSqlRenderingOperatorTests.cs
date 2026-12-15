@@ -64,13 +64,13 @@ public sealed partial class ApplicationConfigurationTests
         options["options"] = JsonNode.Parse("{\"timeout\":2e2}"u8);
         var imported = (await client.ImportAsync(new() { OriginalEnvelope = Bytes(node) })).Created!;
         Assert.NotNull(imported);
-        var change = (await client.CreateChangeSetAsync(new()
+        var proposal = new CreatePlanRequest
         {
             EnvironmentId = "pilot",
             Precondition = PlanningPrecondition.ExpectedAbsence,
             Reference = imported.Revision.Reference
-        })).ChangeSet;
-        var planned = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSetId });
+        };
+        var planned = await client.CreatePlanAsync(proposal);
         Assert.Equal(PlanningStatus.Planned, planned.Status);
         var saved = (await host.Services.GetRequiredService<IDurableDeploymentPlanner>().FindPlanAsync(DeploymentPlanId.Parse(planned.Plan.PlanId), default))!;
         Assert.Equal(2, saved.Inputs.Configuration!.RenderPins.Count);
@@ -93,7 +93,7 @@ public sealed partial class ApplicationConfigurationTests
             assignment["spec"]!["decisions"]![0]!["profileRef"]!["revision"] = profile["metadata"]!["revision"]!.DeepClone();
             Assert.Equal(ProfileAssignmentStatus.Updated, (await client.ApplyProfileAssignmentAsync(new()
             { Environment = "pilot", Payload = Bytes(assignment), ExpectedConcurrencyToken = prior.ConcurrencyToken })).Status);
-            string changeId = change.ChangeSetId;
+            var replacement = proposal.Clone();
             if (mode == "incompatible")
             {
                 node["applicationVersion"] = "2";
@@ -103,14 +103,13 @@ public sealed partial class ApplicationConfigurationTests
                     binding["target"]!["resourceRef"] = "db"; binding["options"] = new JsonObject();
                 }
                 var next = (await client.ImportAsync(new() { OriginalEnvelope = Bytes(node) })).Created!;
-                changeId = (await client.CreateChangeSetAsync(new()
-                { EnvironmentId = "pilot", Precondition = PlanningPrecondition.ExpectedAbsence, Reference = next.Revision.Reference })).ChangeSet.ChangeSetId;
+                replacement.Reference = next.Revision.Reference;
             }
-            var refused = await client.CreatePlanAsync(new() { ChangeSetId = changeId });
+            var refused = await client.CreatePlanAsync(replacement);
             Assert.Equal(PlanningStatus.ConfigurationRefused, refused.Status); Assert.Null(refused.Plan);
             Assert.Contains(mode == "invalid-layer" ? "render.options.invalid" : mode == "unknown-renderer" ? "render.renderer.unknown" : "render.output.incompatible", refused.ConfigurationErrorCodes);
             Assert.DoesNotContain("unavailable.connection", refused.ToString()); Assert.DoesNotContain("options", refused.ToString().Replace("render.options.invalid", "", StringComparison.Ordinal));
-            await NativeRendererOutcome(host.Urls.Single(), "configurationRefused", refused.ConfigurationErrorCodes.Single(), "plan", "create", changeId);
+            await NativeRendererOutcome(host.Urls.Single(), "configurationRefused", refused.ConfigurationErrorCodes.Single(), "plan", "create", replacement.Reference.ApplicationRecordId, replacement.Reference.RevisionNumber.ToString(), "--expected-absence");
         }
         await using var verify = Context(scenario.Connection);
         Assert.Empty(await verify.OperationOutputs.AsNoTracking().ToArrayAsync());

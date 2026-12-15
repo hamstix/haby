@@ -33,6 +33,7 @@ public sealed partial class OperatorHostIntegrationTests
             string? credential = null;
             RevisionReference? revision = null;
             DurableCommitSummary? committed = null;
+            string? executionId = null;
             ConfigurationAccessReply? grant = null;
             string? provider = null;
             for (var startup = 0; startup < 2; startup++)
@@ -74,9 +75,9 @@ public sealed partial class OperatorHostIntegrationTests
                     var client = OperatorTestCredentials.Client(channel, credential!);
                     diagnostic.At(PublicReferenceCheckpoint.Authentication);
                     var anonymous = new ManifestOperator.ManifestOperatorClient(channel);
-                    await AuthDenied(async () => await anonymous.CreateChangeSetAsync(new()));
+                    await AuthDenied(async () => await anonymous.CreatePlanAsync(new()));
                     var deliveryOnly = OperatorTestCredentials.Client(channel, ConfigurationDeliveryCredential.Create(Guid.CreateVersion7()));
-                    await AuthDenied(async () => await deliveryOnly.CreateChangeSetAsync(new()));
+                    await AuthDenied(async () => await deliveryOnly.CreatePlanAsync(new()));
                     if (startup == 0)
                     {
                         diagnostic.At(PublicReferenceCheckpoint.Setup);
@@ -106,7 +107,7 @@ public sealed partial class OperatorHostIntegrationTests
                         diagnostic.At(PublicReferenceCheckpoint.InvalidIntake);
                         await InvalidReferenceRequests(client, connection, revision);
                         diagnostic.At(PublicReferenceCheckpoint.ConsumerConfirmation);
-                        committed = await ConfirmReference(client, revision);
+                        (committed, executionId) = await ConfirmReference(client, revision);
                         Assert.Equal(ConfigurationApplicationStatus.Succeeded, (await client.MaterializeApplicationConfigurationAsync(new()
                         { Environment = "pilot", ApplicationId = "reference-consumer" })).Status);
                         grant = await client.CreateConfigurationAccessAsync(new()
@@ -124,8 +125,14 @@ public sealed partial class OperatorHostIntegrationTests
                     diagnostic.At(PublicReferenceCheckpoint.Reuse);
                     Assert.NotNull(committed);
                     var before = await ReferenceSnapshot(connection);
-                    Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new()
-                    { DeploymentId = committed.DeploymentId, Generation = committed.Generation })).Status);
+                    var replay = await client.ExecuteGenerationAsync(new()
+                    { DeploymentId = committed.DeploymentId, Generation = committed.Generation });
+                    Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, replay.Status);
+                    Assert.Equal(executionId, replay.ExecutionId);
+                    Assert.Equal(committed.DeploymentId, replay.Progress.DeploymentId);
+                    Assert.Equal(committed.Generation, replay.Progress.Generation);
+                    Assert.Equal(committed.Generation, replay.Progress.AppliedGeneration);
+                    Assert.Equal(replay.Progress.Total, replay.Progress.Completed);
                     Assert.Equal(before, await ReferenceSnapshot(connection));
                     diagnostic.At(PublicReferenceCheckpoint.Delivery);
                     var delivery = new ConfigurationDelivery.ConfigurationDeliveryClient(channel);
@@ -151,7 +158,9 @@ public sealed partial class OperatorHostIntegrationTests
                         var closed = ReferenceChange(revision!);
                         closed.Precondition = PlanningPrecondition.ExpectedGeneration;
                         closed.ExpectedGeneration = committed.Generation;
-                        Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreateChangeSetAsync(closed)).Status);
+                        var unchanged = await client.CreatePlanAsync(closed);
+                        Assert.Equal(PlanningStatus.Planned, unchanged.Status);
+                        Assert.Equal(committed.Generation, (await client.CommitPlanAsync(new() { PlanId = unchanged.Plan.PlanId })).Commit.Generation);
                         diagnostic.At(PublicReferenceCheckpoint.Preparation);
                         await ReferenceWorkloadPreparation(client, connection, committed, diagnostic);
                         diagnostic.At(PublicReferenceCheckpoint.Revocation);
@@ -203,64 +212,68 @@ public sealed partial class OperatorHostIntegrationTests
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
         return imported.Created.Revision.Reference;
     }
-    private static CreateChangeSetRequest ReferenceChange(RevisionReference revision)
+    private static CreatePlanRequest ReferenceChange(RevisionReference revision)
     {
-        var request = new CreateChangeSetRequest { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedAbsence, Acquisitions = new() };
-        foreach (var resource in new[] { "left", "right" }) request.Acquisitions.Resources.Add(new ResourceAcquisitionMember()
+        var request = new CreatePlanRequest { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedAbsence, Acquisitions = new() };
+        foreach (var resource in new[] { "left", "right" }) request.Acquisitions.References.Add(new PlanReference()
         {
             Resource = resource,
-            Mode = AcquisitionMode.Reference,
             Input = new() { Format = "sample.reference-input/v1", Json = "{\"Identity\":\"sample-service\"}" },
             SharingRequest = new() { Format = "sample.sharing/v1", Json = "{\"Identity\":\"sample-service\"}" }
         });
         return request;
     }
-    private static async Task<DurableCommitSummary> ConfirmReference(ManifestOperator.ManifestOperatorClient client, RevisionReference revision)
+    private static async Task<(DurableCommitSummary Commit, string ExecutionId)> ConfirmReference(
+        ManifestOperator.ManifestOperatorClient client, RevisionReference revision)
     {
-        var change = await client.CreateChangeSetAsync(ReferenceChange(revision));
-        Assert.Equal(PlanningStatus.Created, change.Status);
-        var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        var plan = await client.CreatePlanAsync(ReferenceChange(revision));
         Assert.Equal(PlanningStatus.Planned, plan.Status);
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
-        var commit = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = plan.Plan.PlanId });
+        var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
         Assert.Equal(CommitStatus.Committed, commit.Status);
-        Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new()
-        { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation })).Status);
-        return commit.Commit;
+        var executed = await client.ExecuteGenerationAsync(new()
+        { DeploymentId = commit.Commit.DeploymentId, Generation = commit.Commit.Generation });
+        Assert.Equal(GenerationExecutionStatus.Succeeded, executed.Status);
+        Assert.False(string.IsNullOrEmpty(executed.ExecutionId));
+        Assert.Equal(commit.Commit.Generation, executed.Progress.AppliedGeneration);
+        return (commit.Commit, executed.ExecutionId);
     }
     private static async Task InvalidReferenceRequests(ManifestOperator.ManifestOperatorClient client, string connection, RevisionReference revision)
     {
         var before = await ReferenceSnapshot(connection);
-        foreach (var fault in new[] { "missing-mode", "unknown-mode", "import", "unbound-import", "missing-resource", "duplicate", "empty", "schema", "format", "member-bound", "encoded-aggregate-bound", "aggregate-bound" })
+        foreach (var fault in new[] { "missing-reference-input", "import", "unbound-import", "missing-resource", "duplicate", "empty", "schema", "format", "member-bound", "encoded-aggregate-bound", "aggregate-bound" })
         {
             var request = ReferenceChange(revision);
-            var member = request.Acquisitions.Resources[0];
+            var member = request.Acquisitions.References[0];
             switch (fault)
             {
-                case "missing-mode": member.Mode = AcquisitionMode.Unspecified; break;
-                case "unknown-mode": member.Mode = (AcquisitionMode)99; break;
-                case "import": member.Mode = AcquisitionMode.ImportUseAndRetain; break;
+                case "missing-reference-input": member.Input = null; break;
+                case "import":
+                    request.Acquisitions.Imports.Add(new PlanImportGroup { Resources = { member.Resource } });
+                    break;
                 case "unbound-import":
-                    member.Mode = AcquisitionMode.ImportUseAndRetain; member.Input = null; member.SharingRequest = null;
-                    member.ImportRequestId = Guid.NewGuid().ToString(); break;
-                case "missing-resource": request.Acquisitions.Resources.RemoveAt(0); break;
-                case "duplicate": request.Acquisitions.Resources.Add(member.Clone()); break;
-                case "empty": request.Acquisitions.Resources.Clear(); break;
+                    request.Acquisitions.References.RemoveAt(0);
+                    request.Acquisitions.Imports.Add(new PlanImportGroup { Resources = { member.Resource }, Input = member.Input,
+                        Credential = new() { Slot = "application-password", InputName = "missing" } });
+                    break;
+                case "missing-resource": request.Acquisitions.References.RemoveAt(0); break;
+                case "duplicate": request.Acquisitions.References.Add(member.Clone()); break;
+                case "empty": request.Acquisitions.References.Clear(); break;
                 case "schema": member.Input.Json = "{\"Identity\":\"wrong\"}"; break;
                 case "format": member.Input.Format = "unsupported/v1"; break;
                 case "member-bound": member.Input.Json = new string('x', 65537); break;
                 case "encoded-aggregate-bound":
-                    foreach (var item in request.Acquisitions.Resources)
+                    foreach (var item in request.Acquisitions.References)
                     { item.Input.Json = new string('\u20ac', 65536); item.SharingRequest.Json = new string('\u0001', 65536); }
                     break;
                 case "aggregate-bound":
-                    request.Acquisitions.Resources.Clear();
-                    for (var i = 0; i < 24; i++) { var item = member.Clone(); item.Resource = "resource-" + i; item.Input.Json = new string('x', 60000); request.Acquisitions.Resources.Add(item); }
+                    request.Acquisitions.References.Clear();
+                    for (var i = 0; i < 24; i++) { var item = member.Clone(); item.Resource = "resource-" + i; item.Input.Json = new string('x', 60000); request.Acquisitions.References.Add(item); }
                     break;
             }
             if (fault == "aggregate-bound")
-                Assert.Equal(StatusCode.ResourceExhausted, (await Assert.ThrowsAsync<RpcException>(async () => await client.CreateChangeSetAsync(request))).StatusCode);
-            else Assert.Equal(fault == "unbound-import" ? PlanningStatus.ImportNotSupported : PlanningStatus.InvalidRequest, (await client.CreateChangeSetAsync(request)).Status);
+                Assert.Equal(StatusCode.ResourceExhausted, (await Assert.ThrowsAsync<RpcException>(async () => await client.CreatePlanAsync(request))).StatusCode);
+            else Assert.Equal(fault is "schema" or "format" ? PlanningStatus.UnsupportedShape : PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(request)).Status);
             Assert.Equal(before, await ReferenceSnapshot(connection));
         }
         var stock = await client.ImportAsync(new()
@@ -270,39 +283,37 @@ public sealed partial class OperatorHostIntegrationTests
         });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, stock.OutcomeCase);
         var unsupported = ReferenceChange(stock.Created.Revision.Reference);
-        unsupported.Acquisitions.Resources.Clear();
-        unsupported.Acquisitions.Resources.Add(new ResourceAcquisitionMember
+        unsupported.Acquisitions.References.Clear();
+        unsupported.Acquisitions.References.Add(new PlanReference
         {
             Resource = "db",
-            Mode = AcquisitionMode.Reference,
             Input = new() { Format = "sample.reference-input/v1", Json = "{\"Identity\":\"sample-service\"}" }
         });
-        Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreateChangeSetAsync(unsupported)).Status);
+        Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreatePlanAsync(unsupported)).Status);
         Assert.Equal(before, await ReferenceSnapshot(connection));
         var empty = ReferenceEnvelope("empty-acquisition");
         empty["manifest"]!["spec"]!["resources"] = new JsonObject();
         empty["manifest"]!["spec"]!["components"] = new JsonObject();
         var emptyRevision = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(empty.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, emptyRevision.OutcomeCase);
-        var emptySet = await client.CreateChangeSetAsync(new()
+        var emptySet = await client.CreatePlanAsync(new()
         {
             EnvironmentId = "pilot",
             Reference = emptyRevision.Created.Revision.Reference,
             Precondition = PlanningPrecondition.ExpectedAbsence,
             Acquisitions = new()
         });
-        Assert.Equal(PlanningStatus.Created, emptySet.Status);
+        Assert.Equal(PlanningStatus.UnsupportedShape, emptySet.Status);
         var provision = ReferenceChange(revision); provision.Acquisitions = null;
-        var legacy = await client.CreateChangeSetAsync(provision);
-        Assert.Equal(PlanningStatus.Created, legacy.Status);
-        Assert.Equal(PlanningStatus.ProviderCapabilityMismatch, (await client.CreatePlanAsync(new() { ChangeSetId = legacy.ChangeSet.ChangeSetId })).Status);
+        var legacy = await client.CreatePlanAsync(provision);
+        Assert.Equal(PlanningStatus.ProviderCapabilityMismatch, legacy.Status);
     }
     private static ManifestCatalogDbContext ReferenceReadContext(string connection) => new(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(connection).Options);
     private static async Task<string> ReferenceSnapshot(string connection)
     {
         await using var db = ReferenceReadContext(connection);
-        return string.Join(':', await db.DurableChangeSets.CountAsync(), await db.DurableOperationAttempts.CountAsync(),
+        return string.Join(':', await db.DurablePlans.CountAsync(), await db.DurableOperationAttempts.CountAsync(),
             await db.OperationOutputs.CountAsync(), await db.ResourceManagement.CountAsync(), await db.GeneratedCredentialSlots.CountAsync(),
-            await db.OperatorImportRequestRecords.CountAsync(), await db.ProtectedApplicationCredentials.CountAsync(), await db.ProtectedCredentialOwners.CountAsync());
+            await db.ProtectedApplicationCredentials.CountAsync(), await db.ProtectedCredentialOwners.CountAsync());
     }
 }

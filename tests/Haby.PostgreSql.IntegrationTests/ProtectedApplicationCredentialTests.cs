@@ -1,4 +1,3 @@
-using System.Text;
 using Haby.Application;
 using Haby.Domain;
 using Haby.Persistence.PostgreSql;
@@ -40,55 +39,6 @@ public sealed class ProtectedApplicationCredentialTests(CatalogServerFixture fix
             Assert.Empty(await db.ProtectedApplicationCredentials.AsNoTracking().ToArrayAsync());
         }
     }
-    [Fact]
-    public async Task Private_staging_survives_restart_and_conflicts_without_publishing_a_credential()
-    {
-        var connection = await CreateDatabaseAsync("protected_import_");
-        ManagedResourceKey owner;
-        await using (var arrange = Services(connection))
-        {
-            await arrange.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
-            var environment = await arrange.GetRequiredService<ISecretStore>().CreateEnvironmentAsync(EnvironmentId.Create("pilot"), default);
-            await using var db = await arrange.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
-            var app = new ApplicationRow { Id = Guid.CreateVersion7(), ApplicationId = "existing-app" };
-            db.Applications.Add(app);
-            await db.SaveChangesAsync();
-            owner = new(environment, ApplicationRecordId.Parse(app.Id.ToString()), ManifestLocalId.Create("login"));
-        }
-        var request = Guid.NewGuid();
-        ProtectedCredentialReference reference;
-        using var material = new SecretMaterial(Encoding.UTF8.GetBytes(Guid.NewGuid().ToString() + "; existing password"));
-        await using (var act = Services(connection))
-        {
-            var staged = await act.GetRequiredService<IProtectedApplicationCredentialIntake>().StageAsync(request, owner, material, default);
-            Assert.Equal(ProtectedCredentialStageStatus.Staged, staged.Status);
-            reference = Assert.IsType<ProtectedCredentialReference>(staged.Reference);
-        }
-        await using (var restart = Services(connection))
-        {
-            var intake = restart.GetRequiredService<IProtectedApplicationCredentialIntake>();
-            Assert.Equal(new(ProtectedCredentialStageStatus.Existing, reference), await intake.StageAsync(request, owner, material, default));
-            Assert.Equal(ProtectedCredentialStageStatus.Conflict, (await intake.StageAsync(Guid.NewGuid(), owner, material, default)).Status);
-            Assert.Equal(ProtectedCredentialStageStatus.Conflict, (await intake.StageAsync(request, owner with { ResourceLocalId = ManifestLocalId.Create("other") }, material, default)).Status);
-            using var changed = new SecretMaterial(Encoding.UTF8.GetBytes(Guid.NewGuid().ToString()));
-            Assert.Equal(ProtectedCredentialStageStatus.Conflict, (await intake.StageAsync(request, owner, changed, default)).Status);
-            using var resolved = await intake.ResolveStagedAsync(reference, owner, default);
-            Assert.NotNull(resolved);
-            Assert.Null(await restart.GetRequiredService<IApplicationCredentialReader>().FindAsync(owner, reference.Reference, default));
-            using var unavailable = await restart.GetRequiredService<ISecretStore>().ResolveAsync(new(new SecretOwner.Resource(owner), SecretPurpose.ApplicationLogin), reference.Reference, default);
-            Assert.Null(unavailable);
-        }
-        await using (var verify = Services(connection))
-        await using (var db = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-        {
-            Assert.Single(await db.ProtectedApplicationCredentials.AsNoTracking().Select(x => x.Id).ToArrayAsync());
-            Assert.Empty(await db.Secrets.AsNoTracking().ToArrayAsync());
-            Assert.Empty(await db.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync());
-            Assert.Empty(await db.OperationOutputs.AsNoTracking().ToArrayAsync());
-            Assert.Empty(await db.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
-        }
-    }
-
     private static ServiceProvider Services(string connection) => new ServiceCollection()
         .AddPostgreSqlManifestCatalog(connection).AddPostgreSqlPlaintextSecretStore()
         .AddPostgreSqlProviderConfigurationStore().AddSingleton<IProviderConfigurationCodec, SampleConfigurationCodec>().BuildServiceProvider();

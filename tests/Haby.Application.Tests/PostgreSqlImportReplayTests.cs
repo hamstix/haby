@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Haby.Domain;
 using Haby.Manifest;
 using Haby.PostgreSql;
@@ -35,37 +34,31 @@ public sealed class PostgreSqlImportReplayTests
     }
 
     [Theory]
-    [InlineData("same", true)]
-    [InlineData("changed-name", false)]
-    [InlineData("client-oid", false)]
-    [InlineData("duplicate-name", false)]
-    [InlineData("prepared-input", false)]
-    [InlineData("mixed-pins", false)]
-    public void Replay_compares_closed_names_to_one_trusted_prepared_pair_without_provider_io(string change, bool expected)
+    [InlineData("client-oid")]
+    [InlineData("duplicate-name")]
+    [InlineData("prepared-input")]
+    public async Task Preparation_refuses_client_oid_duplicate_names_and_prepared_inputs(string invalid)
     {
-        var environment = EnvironmentRecordId.New();
-        var revision = ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1));
-        var names = new PostgreSqlImportNames("legacy_db", "legacy_login", "public");
-        var pair = new PostgreSqlExistingPairInput("db", "login", names.DatabaseName, 40, names.LoginName, 41, names.Schema, 42, 42);
-        var prepared = new PostgreSqlPreparedImportInput(pair, environment.ToString(), ProviderInstanceId.New().ToString(), 1,
-            PostgreSqlDatabaseCheckpointCapability.ImplementationId);
-        var payload = Encode(prepared);
-        var binding = new OperatorImportRequestBinding(Guid.NewGuid(), environment, revision, ManifestLocalId.Create("login"),
-            new([new(ManifestLocalId.Create("db"), payload), new(ManifestLocalId.Create("login"), change == "mixed-pins" ? Encode(prepared with { ProviderRevision = 2 }) : payload)]));
-        var input = PostgreSqlImportPreparer.Encode(names);
-        input = change switch
+        var candidate = Assert.IsType<ManifestCandidateResult.Valid>(ManifestCandidatePipeline.Prepare("""
+            {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"sample"},
+              "spec":{"resources":{"db":{"type":"postgresql.database/v1alpha1","providerRef":"main","properties":{"name":"derived_db"}},
+              "login":{"type":"postgresql.application-login/v1alpha1","providerRef":"main","properties":{"databaseRef":"db","schema":"public","privilegePolicy":"database-owner/v1"}}}}}}
+            """u8.ToArray(), new([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [], [], [])));
+        var names = PostgreSqlImportPreparer.Encode(new("legacy_db", "legacy_login", "public"));
+        var input = invalid switch
         {
-            "changed-name" => PostgreSqlImportPreparer.Encode(names with { DatabaseName = "different_db" }),
-            "client-oid" => input with { Json = input.Json[..^1] + ",\"databaseOid\":40}" },
-            "duplicate-name" => input with { Json = input.Json[..^1] + ",\"databaseName\":\"legacy_db\"}" },
-            "prepared-input" => payload,
-            _ => input
+            "client-oid" => names with { Json = names.Json[..^1] + ",\"databaseOid\":40}" },
+            "duplicate-name" => names with { Json = names.Json[..^1] + ",\"databaseName\":\"legacy_db\"}" },
+            "prepared-input" => new DurableActionPayload(PostgreSqlImportPreparer.PreparedFormat, names.Json),
+            _ => throw new ArgumentOutOfRangeException(nameof(invalid))
         };
-        // Pure replay does not require either I/O dependency to be available.
-        var adapter = new PostgreSqlImportPreparer(null!, null!);
-        Assert.Equal(expected, adapter.MatchesPreparedRequest(new(binding.RequestId, environment, revision, input), binding));
-    }
+        var provider = new NoProvider();
+        var result = await new PostgreSqlImportPreparer(provider, null!).PrepareAsync(new(Guid.NewGuid(), EnvironmentRecordId.New(),
+            ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1)), input),
+            candidate.Candidate.Declaration.Spec, default);
 
-    private static DurableActionPayload Encode(PostgreSqlPreparedImportInput input) => new(PostgreSqlImportPreparer.PreparedFormat,
-        JsonSerializer.Serialize(input, PostgreSqlImportPreparationJsonContext.Default.PostgreSqlPreparedImportInput));
+        Assert.Equal(ResourceImportPreparationStatus.InvalidInput, result.Status);
+        Assert.Null(result.Binding);
+        Assert.Equal(0, provider.Reads);
+    }
 }

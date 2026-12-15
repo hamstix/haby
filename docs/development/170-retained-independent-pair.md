@@ -1,5 +1,11 @@
 # Retain and reintroduce an independent database/login pair
 
+> **Historical planning examples.** The current Host and CLI use direct Plans
+> under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
+> [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
+> and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
+> for current commands and request shapes.
+
 Issue #170 extends [ADR-045](../adr/0045-application-generation-updates-and-resource-continuity.md)
 to the complete independent `database-owner/v1` pair added by
 [#168](168-independent-database-login-pair.md). Install/apply pair A at generation 1,

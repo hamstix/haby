@@ -1,5 +1,7 @@
 # ADR-062: Existing external Resource import and use-and-retain attachment
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Direct protected Plan input replaces staged ImportRequest and specialized correction. Retain confirmation, evidence and authority rules.
+
 - Status: Accepted
 - Date: 2026-11-18
 - Delivery: Not implemented by this decision; release after TLS #261 and before public CLI composition/NuGet and lower-priority feature work

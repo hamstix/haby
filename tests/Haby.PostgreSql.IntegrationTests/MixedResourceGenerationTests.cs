@@ -67,8 +67,8 @@ public sealed partial class ApplicationGenerationTests
                 var plan = await UpdatePlan(client, revision, 1, host.Urls.Single(), created: 1);
                 Assert.Equal("extra", Assert.Single(plan.Operations).ResourceId);
                 Assert.Null(await DatabaseOid(added));
-                _ = await NativeReuseCommand(host.Urls.Single(), "changeset", "commit", plan.ChangeSetId, "--plan", plan.PlanId);
-                Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+                _ = await NativeReuseCommand(host.Urls.Single(), "plan", "commit", plan.PlanId);
+                Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
                 Assert.Null(await DatabaseOid(added));
                 await using (var verify = Context(scenario.Connection))
                 {
@@ -93,8 +93,8 @@ public sealed partial class ApplicationGenerationTests
                         Assert.Equal(absent ? 1 : 0, plan.RetainedResources.Count);
                         if (absent) Assert.Equal(2, Assert.Single(plan.RetainedResources).SourceGeneration);
                         Assert.All(plan.ReusedResources, r => Assert.Equal(retain && generation == 5 && r.ResourceId == "extra", r.Reintroduced));
-                        _ = await NativeReuseCommand(host.Urls.Single(), "changeset", "commit", plan.ChangeSetId, "--plan", plan.PlanId);
-                        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+                        _ = await NativeReuseCommand(host.Urls.Single(), "plan", "commit", plan.PlanId);
+                        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
                     }
                     var native = await NativeReuseCommand(host.Urls.Single(), "deployment", "generation", "execute", scenario.Commit.DeploymentId.ToString(), generation.ToString());
                     if (native is { } json)
@@ -105,8 +105,9 @@ public sealed partial class ApplicationGenerationTests
                         Assert.Equal(generation == 2 ? 1 : 0, json.GetProperty("data"u8).GetProperty("progress"u8).GetProperty("total"u8).GetInt32());
                         Assert.Equal(generation == 2 || retain && generation < 5 ? 2 : 3, json.GetProperty("data"u8).GetProperty("progress"u8).GetProperty("reusedResources"u8).GetInt32());
                     }
-                    var executed = await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation });
-                    Assert.Equal(GenerationExecutionStatus.Succeeded, executed.Status); Assert.Equal(generation, executed.Progress.AppliedGeneration);
+                    var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation };
+                    var executed = await client.ExecuteGenerationAsync(request);
+                    AssertAppliedExecution(request, executed, native);
                     Assert.Equal(generation == 2 ? 1 : 0, executed.Progress.Total);
                     var oid = await DatabaseOid(added); Assert.NotNull(oid); addedOid ??= oid; Assert.Equal(addedOid, oid);
                     if (generation == 2)
@@ -131,7 +132,7 @@ public sealed partial class ApplicationGenerationTests
                 var same = MixedEnvelope(scenario, last, added);
                 same["manifest"]!["spec"]!["components"] = ComponentEnvelope(scenario, 3)["manifest"]!["spec"]!["components"]!.DeepClone();
                 var noop = await UpdatePlan(client, await ImportUpdate(client, same), last, added: true);
-                var receipt = await client.CommitDesiredStateAsync(new() { ChangeSetId = noop.ChangeSetId, PlanId = noop.PlanId });
+                var receipt = await client.CommitPlanAsync(new() { PlanId = noop.PlanId });
                 Assert.Equal(CommitStatus.Committed, receipt.Status); Assert.Equal(last, receipt.Commit.Generation);
                 await using var verify = Context(scenario.Connection);
                 Assert.Equal(last, await verify.DeploymentGenerations.CountAsync());
@@ -170,8 +171,11 @@ public sealed partial class ApplicationGenerationTests
             await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + restored, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
-            for (var generation = 2; generation <= last; generation++) Assert.Equal(GenerationExecutionStatus.Succeeded,
-                (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation })).Status);
+            for (var generation = 2; generation <= last; generation++)
+            {
+                var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation };
+                AssertAppliedExecution(request, await client.ExecuteGenerationAsync(request), restored: true);
+            }
             foreach (var item in retained)
             {
                 var delivered = await new Haby.Configuration.Contracts.ConfigurationDelivery.ConfigurationDeliveryClient(channel)

@@ -83,15 +83,9 @@ public sealed class DurablePlannerGuardTests
         // These dependencies are deliberately unavailable: argument guards must run before I/O.
         var planner = new PostgreSqlDurableDeploymentPlanner(null!, null!, null!, [], null!, TimeProvider.System);
         await Assert.ThrowsAsync<ArgumentNullException>(async () =>
-            await planner.FindChangeSetAsync(null!, default));
-        await Assert.ThrowsAsync<ArgumentNullException>(async () =>
             await planner.FindPlanAsync(null!, default));
         await Assert.ThrowsAsync<ArgumentNullException>(async () =>
-            await planner.ClosePlanAsync(null!, "actor", default));
-        await Assert.ThrowsAsync<ArgumentNullException>(async () =>
             await planner.CheckPlanAsync(null!, default));
-        await Assert.ThrowsAsync<ArgumentException>(async () =>
-            await planner.ClosePlanAsync(DeploymentPlanId.New(), "invalid\nactor", default));
     }
 
     [Fact]

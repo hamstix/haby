@@ -40,14 +40,14 @@ public sealed partial class ApplicationGenerationTests
             if (hasStandalone) envelope["manifest"]!["spec"]!["resources"]!["extra"] =
                 MixedEnvelope(scenario, generation, standalone)["manifest"]!["spec"]!["resources"]!["extra"]!.DeepClone();
             var revision = await ImportUpdate(client, envelope); lastRevision = revision;
-            var change = await client.CreateChangeSetAsync(new()
+            var proposal = new CreatePlanRequest()
             {
                 EnvironmentId = "pilot",
                 Reference = revision,
                 Precondition = PlanningPrecondition.ExpectedGeneration,
                 ExpectedGeneration = generation - 1
-            });
-            var planned = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+            };
+            var planned = await client.CreatePlanAsync(proposal);
             Assert.Equal(PlanningStatus.Planned, planned.Status); var plan = planned.Plan;
             Assert.Equal(generation == 2 ? 1 : generation == 3 ? 5 : 0, plan.Operations.Count);
             Assert.Equal(generation == 2 ? 2 : generation == 3 ? 3 : 2 + (hasPair ? 2 : 0) + (hasStandalone ? 1 : 0), plan.ReusedResources.Count);
@@ -57,9 +57,9 @@ public sealed partial class ApplicationGenerationTests
             if (generation == 7) Assert.All(plan.ReusedResources.Where(r => r.SourceGeneration == 3), r => Assert.True(r.Reintroduced));
             if (generation == 8) Assert.True(plan.ReusedResources.Single(r => r.ResourceId == "extra").Reintroduced);
             Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.PlanId })).Status);
-            var request = new CommitDesiredStateRequest { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId };
-            var accepted = await client.CommitDesiredStateAsync(request); Assert.Equal(CommitStatus.Committed, accepted.Status);
-            Assert.Equal(accepted.Commit, (await client.CommitDesiredStateAsync(request)).Commit);
+            var request = new PlanRequest { PlanId = plan.PlanId };
+            var accepted = await client.CommitPlanAsync(request); Assert.Equal(CommitStatus.Committed, accepted.Status);
+            Assert.Equal(accepted.Commit, (await client.CommitPlanAsync(request)).Commit);
             await using (var verify = Context(scenario.Connection))
             {
                 var deployment = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
@@ -78,16 +78,16 @@ public sealed partial class ApplicationGenerationTests
             if (generation >= 3) Assert.Equal(history, await ReuseHistory(scenario.Connection));
             await using (var verify = Context(scenario.Connection)) Assert.Equal(generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         }
-        var noopChange = await client.CreateChangeSetAsync(new()
+        var noopReply = await client.CreatePlanAsync(new()
         {
             EnvironmentId = "pilot",
             Reference = lastRevision,
             Precondition = PlanningPrecondition.ExpectedGeneration,
             ExpectedGeneration = 8
         });
-        var noop = (await client.CreatePlanAsync(new() { ChangeSetId = noopChange.ChangeSet.ChangeSetId })).Plan;
+        var noop = noopReply.Plan;
         Assert.Empty(noop.Operations);
-        Assert.Equal(8, (await client.CommitDesiredStateAsync(new() { ChangeSetId = noop.ChangeSetId, PlanId = noop.PlanId })).Commit.Generation);
+        Assert.Equal(8, (await client.CommitPlanAsync(new() { PlanId = noop.PlanId })).Commit.Generation);
         Assert.Equal(history, await ReuseHistory(scenario.Connection)); await ProbeExisting();
         await using (var verify = Context(scenario.Connection))
         { Assert.Equal(8, await verify.DeploymentGenerations.CountAsync()); Assert.Equal(11, await verify.DurableOperationAttempts.CountAsync()); Assert.Equal(5, await verify.ResourceManagement.CountAsync()); }

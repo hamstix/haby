@@ -15,8 +15,7 @@ internal static partial class DurableAggregateCompletion
         graph.ValidateReferences(inputs);
         if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != source.Fingerprint)
             throw new InvalidDataException("Resource management inputs differ from accepted Plan.");
-        var commit = await db.ChangeSetCommits.AsNoTracking().SingleOrDefaultAsync(x => x.ChangeSetId == source.ChangeSetId &&
-            x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.PlanId == source.PlanId, token)
+        var commit = await db.DeploymentPlanCommits.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.PlanId == source.PlanId, token)
             ?? throw new InvalidDataException("Missing Resource management acceptance.");
         return requests.Select(x =>
         {
@@ -67,23 +66,20 @@ internal static partial class DurableAggregateCompletion
                 var attempt = await db.DurableOperationAttempts.AsNoTracking().SingleOrDefaultAsync(x => x.AttemptId == attemptId && x.DeploymentId == source.DeploymentId && x.Generation == generation && x.OperationId == node.Id.Value && x.AttemptNumber == operation.AttemptNumber, token);
                 if (attempt?.FinishedAt is null || operation.DispatchedAt != attempt.DispatchedAt || operation.FinalizedAt != attempt.FinishedAt ||
                     (GeneratedCredentialContracts.IsProducer(node) ? attempt.DispatchedAt is not null : attempt.DispatchedAt is null)) return null;
+                var outputs = await db.OperationOutputs.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == generation && x.OperationId == node.Id.Value)
+                    .OrderBy(x => x.Contract).ThenBy(x => x.Key).ToArrayAsync(token);
                 Guid? recovery = null;
                 if (attempt.Outcome != nameof(DurableAttemptOutcome.Succeeded))
                 {
-                    var decision = await db.PostgreSqlDatabaseRecoveryDecisions.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == generation && x.OperationId == node.Id.Value && x.AttemptId == attemptId, token);
-                    if (attempt.Outcome != nameof(DurableAttemptOutcome.Uncertain) || decision is null || !decision.Acknowledged ||
-                        decision.AttemptNumber != operation.AttemptNumber || decision.AttemptOutcome != attempt.Outcome ||
-                        decision.OperationState != nameof(DurableOperationState.Succeeded) || decision.Reason != nameof(PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase) ||
-                        original.Nodes.Count != 1 || original.Baseline is not null || node.Dependencies.Count != 0 || node.OutputReferences.Count != 0) return null;
+                    var decision = await ProvisionRecoveryEvidence.ReadAcceptedAsync(db, operation, attempt, original, node, outputs, token);
+                    if (decision is null) return null;
                     recovery = decision.Id;
                 }
-                var outputs = await db.OperationOutputs.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == generation && x.OperationId == node.Id.Value)
-                    .OrderBy(x => x.Contract).ThenBy(x => x.Key).ToArrayAsync(token);
-                if (recovery is not null && outputs.Length != 0) return null;
-                if (recovery is null && node.RequiresExternalOutput && outputs.Length != 1) return null;
-                if (recovery is null && node.RequiredOutput is { } required &&
+                var outputlessRecovery = recovery is not null && outputs.Length == 0;
+                if (!outputlessRecovery && node.RequiresExternalOutput && outputs.Length != 1) return null;
+                if (!outputlessRecovery && node.RequiredOutput is { } required &&
                     (outputs[0].Contract != required.Contract || outputs[0].Key != required.Key)) return null;
-                if (contracts is not null && recovery is null && !GeneratedCredentialContracts.IsProducer(node))
+                if (contracts is not null && !outputlessRecovery && !GeneratedCredentialContracts.IsProducer(node))
                 {
                     var validators = contracts.Where(x => x.Producer == node.Action).ToArray();
                     if (validators.Length > 1 || validators.Length == 1 && (node.RequiredOutput != validators[0].Identity || outputs.Length != 1 || !validators[0].Validate(node, new(outputs[0].Contract, outputs[0].Key, outputs[0].Payload))) ||
@@ -133,7 +129,7 @@ internal static partial class DurableAggregateCompletion
         var exact = inputs.Providers.Resource(node.ResourceId);
         var providerId = Guid.Parse(exact.Instance.ToString());
         var useBoundedInputs = !publication && source.Generation == 1 && source.InternalEffects &&
-            inputs.Acquisitions.WorkloadAdoption?.Source == AdoptionConfigurationSource.PreviousSource &&
+            inputs.Acquisitions.WorkloadDependencies is not null &&
             graph.WorkloadUpdate is null && graph.Correction is null;
         ProviderInstanceRow? instance;
         ProviderConfigurationRevisionRow? revision;

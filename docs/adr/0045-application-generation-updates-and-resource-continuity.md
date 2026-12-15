@@ -1,5 +1,7 @@
 # ADR-045: Application generation updates and Resource continuity
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). An unfinished desired generation is also eligible under the bounded no-mutation replacement rule in section 13.
+
 - Status: Accepted
 - Date: 2026-11-08
 - Scope: Expanded P2 sequential Application updates before Workload implementation

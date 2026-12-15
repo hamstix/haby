@@ -1,6 +1,6 @@
 # ADR-019: Typed parameters and effective value resolution
 
-- Status: Accepted
+- Status: Partially superseded by [ADR-070](0070-application-parameters.md). Retain scalar constraints, exact values and assignment ownership. Use ADR-070 for types, substitutions, precedence and consumption.
 - Date: 2026-10-13
 
 ## Context

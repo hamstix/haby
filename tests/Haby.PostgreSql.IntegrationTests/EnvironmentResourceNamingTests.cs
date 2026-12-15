@@ -100,23 +100,23 @@ public sealed partial class ApplicationGenerationTests(HostPostgreSqlFixture ser
                 _ = await NativeReuseCommand(host.Urls.Single(), "manifest", "import", manifestFile);
                 var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFrom(bytes) });
                 var revision = imported.Created?.Revision.Reference ?? imported.ExistingEquivalent.Revision.Reference;
-                var nativeChange = await NativeReuseCommand(host.Urls.Single(), "changeset", "create", revision.ApplicationRecordId, revision.RevisionNumber.ToString(), "--expected-absence");
-                var change = nativeChange is { } c ? await client.GetChangeSetAsync(new() { ChangeSetId = c.GetProperty("data"u8).GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()! }) :
-                    await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedAbsence });
-                var nativePlan = await NativeReuseCommand(host.Urls.Single(), "plan", "create", change.ChangeSet.ChangeSetId);
+                var nativePlan = await NativeReuseCommand(host.Urls.Single(), "plan", "create", revision.ApplicationRecordId,
+                    revision.RevisionNumber.ToString(), "--expected-absence");
                 var plan = nativePlan is { } p ? await client.GetPlanAsync(new() { PlanId = p.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()! }) :
-                    await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+                    await client.CreatePlanAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedAbsence });
                 Assert.NotNull(plan.Plan);
                 using var plannedNaming = JsonDocument.Parse(JsonDocument.Parse(plan.Plan.ProviderInputs.Single(x => x.ResourceId == "db").NamingJson).RootElement.GetProperty("snapshot"u8).GetString()!);
                 Assert.Equal(prefix, plannedNaming.RootElement.GetProperty("policy"u8).GetProperty("prefix"u8).GetString());
                 Assert.Equal(1, plannedNaming.RootElement.GetProperty("reference"u8).GetProperty("revision"u8).GetInt64());
                 Assert.Equal(2, plan.Plan.ProviderInputs.Count);
                 _ = await NativeReuseCommand(host.Urls.Single(), "plan", "check", plan.Plan.PlanId);
-                _ = await NativeReuseCommand(host.Urls.Single(), "changeset", "commit", change.ChangeSet.ChangeSetId, "--plan", plan.Plan.PlanId);
-                var commit = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = plan.Plan.PlanId });
+                _ = await NativeReuseCommand(host.Urls.Single(), "plan", "commit", plan.Plan.PlanId);
+                var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
                 Assert.Equal(CommitStatus.Committed, commit.Status);
                 var saved = await host.Services.GetRequiredService<IDurableDeploymentPlanner>().FindPlanAsync(DeploymentPlanId.Parse(plan.Plan.PlanId), default);
-                var receipt = (await host.Services.GetRequiredService<IDurableDesiredStateCommitter>().FindCommitAsync(DeploymentChangeSetId.Parse(change.ChangeSet.ChangeSetId), default))!;
+                var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(host.Services.GetRequiredService<IDurableDesiredStateCommitter>());
+                var receipt = Assert.IsType<DurableCommitResult.Committed>(
+                    await committer.CommitDirectPlanAsync(DeploymentPlanId.Parse(plan.Plan.PlanId), "retry", default)).Commit;
                 var scenario = new Scenario(catalog.Connection, prefix + logical, receipt, saved!) { DeclaredDatabase = logical };
                 Assert.Equal(scenario.Database, plan.Plan.Operations.Single(o => o.OperationId == "db-create").TargetName);
                 Assert.Equal(scenario.Role, plan.Plan.Operations.Single(o => o.OperationId == "app-login-create").TargetName);
@@ -147,8 +147,9 @@ public sealed partial class ApplicationGenerationTests(HostPostgreSqlFixture ser
                 using var acceptedNaming = JsonDocument.Parse(JsonDocument.Parse(pending.DesiredGeneration.ProviderInputs.Single(x => x.ResourceId == "db").NamingJson).RootElement.GetProperty("snapshot"u8).GetString()!);
                 Assert.Equal(1, acceptedNaming.RootElement.GetProperty("reference"u8).GetProperty("revision"u8).GetInt64());
                 Assert.Equal(scenario.Plan.Inputs.Providers.Resource(ManifestLocalId.Create("db")).ResourceNaming().Policy.Prefix, acceptedNaming.RootElement.GetProperty("policy"u8).GetProperty("prefix"u8).GetString());
-                _ = await NativeReuseCommand(host.Urls.Single(), "deployment", "generation", "execute", scenario.Commit.DeploymentId.ToString(), "1");
-                Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 1 })).Status);
+                var native = await NativeReuseCommand(host.Urls.Single(), "deployment", "generation", "execute", scenario.Commit.DeploymentId.ToString(), "1");
+                var exact = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 1 };
+                AssertAppliedExecution(exact, await client.ExecuteGenerationAsync(exact), native);
                 _ = await NativeReuseCommand(host.Urls.Single(), "configuration", "materialize", DocumentRequest(scenario).ApplicationId, "--all", "--generation", "1");
                 var document = await client.MaterializeConfigurationAsync(DocumentRequest(scenario, exact: true));
                 ConfigurationAccessReply grant;
@@ -175,8 +176,8 @@ public sealed partial class ApplicationGenerationTests(HostPostgreSqlFixture ser
                     await using var insert = new NpgsqlCommand("INSERT INTO app.naming_sentinel VALUES (175, $1)", runtime); insert.Parameters.AddWithValue("original-" + index); await insert.ExecuteNonQueryAsync();
                 }
                 var history = await ReuseHistory(scenario.Connection); var identity = await ExternalIdentity(scenario);
-                var changed = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = SameRevision(scenario), Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 1 });
-                Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(new() { ChangeSetId = changed.ChangeSet.ChangeSetId })).Status);
+                var changed = await client.CreatePlanAsync(new() { EnvironmentId = "pilot", Reference = SameRevision(scenario), Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 1 });
+                Assert.Equal(PlanningStatus.UnsupportedShape, changed.Status);
                 Assert.Equal(history, await ReuseHistory(scenario.Connection)); Assert.Equal(identity, await ExternalIdentity(scenario));
                 // Return to the original policy. Its new selection token is a significant input,
                 // while compatibility still requires unchanged original physical names.
@@ -191,7 +192,7 @@ public sealed partial class ApplicationGenerationTests(HostPostgreSqlFixture ser
                     ExpectedToken = current.Token
                 })).Status);
                 var update = await UpdatePlan(client, SameRevision(scenario), 1, host.Urls.Single());
-                Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = update.ChangeSetId, PlanId = update.PlanId })).Status);
+                Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = update.PlanId })).Status);
                 Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
                 var selector = DocumentRequest(scenario, exact: true); selector.Generation = 2;
                 var nextDocument = await client.MaterializeConfigurationAsync(selector); var nextGrant = await client.CreateConfigurationAccessAsync(new() { Selector = selector });

@@ -63,26 +63,21 @@ internal interface IRegistryClient : IDisposable
     Task<ListEnvironmentsReply> ListEnvironmentsAsync(ListEnvironmentsRequest request, CancellationToken cancellationToken);
     Task<RecoveryReply> InspectOperationRecoveryAsync(OperationRequest request, CancellationToken cancellationToken);
     Task<RecoveryReply> AssignExistingOperationAsync(AssignExistingOperationRequest request, CancellationToken cancellationToken);
+    Task<ProvisionRecoveryReply> InspectProvisionRecoveryAsync(OperationRequest request, CancellationToken cancellationToken);
+    Task<ProvisionRecoveryReply> AcceptProvisionRecoveryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken);
+    Task<ProvisionRecoveryReply> AuthorizeProvisionRetryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken);
     Task<OperationReply> ExecuteOperationAsync(OperationRequest request, CancellationToken cancellationToken);
     Task<OperationReply> GetOperationAsync(OperationRequest request, CancellationToken cancellationToken);
-    Task<CommitReply> CommitDesiredStateAsync(CommitDesiredStateRequest request, CancellationToken cancellationToken);
-    Task<CommitReply> GetCommitAsync(ChangeSetRequest request, CancellationToken cancellationToken);
     Task<WorkloadSubmissionReply> SubmitGenerationAsync(GenerationRequest request, CancellationToken token);
     Task<GenerationReadinessReply> WaitGenerationAsync(GenerationWaitRequest request, CancellationToken token);
     Task<GenerationBatchReadinessReply> WaitGenerationBatchAsync(GenerationBatchWaitRequest request, CancellationToken token);
     Task<GenerationReadinessReply> ResumeGenerationAsync(GenerationResumeRequest request, CancellationToken token);
     Task<GenerationExecutionReply> ExecuteGenerationAsync(GenerationRequest request, CancellationToken cancellationToken);
     Task<CommitReply> GetGenerationAsync(GenerationRequest request, CancellationToken cancellationToken);
-    Task<PlanningReply> CreateChangeSetAsync(CreateChangeSetRequest request, CancellationToken cancellationToken);
-    Task<PlanningReply> CreateCorrectiveChangeSetAsync(CreateCorrectiveChangeSetRequest request, CancellationToken token);
-    Task<ResourceImportRequestReply> CreateResourceImportChangeSetAsync(CreateResourceImportChangeSetRequest request, CancellationToken token);
-    Task<ResourceImportRequestReply> StageResourceImportAsync(CreateResourceImportChangeSetRequest request, CancellationToken token);
-    Task<ResourceImportRequestReply> GetResourceImportRequestAsync(ResourceImportRequestKey request, CancellationToken token);
-    Task<PlanningReply> GetChangeSetAsync(ChangeSetRequest request, CancellationToken cancellationToken);
-    Task<PlanningReply> CreatePlanAsync(ChangeSetRequest request, CancellationToken cancellationToken);
+    Task<PlanningReply> CreatePlanAsync(CreatePlanRequest request, CancellationToken cancellationToken);
+    Task<CommitReply> CommitPlanAsync(PlanRequest request, CancellationToken cancellationToken);
     Task<PlanningReply> GetPlanAsync(PlanRequest request, CancellationToken cancellationToken);
     Task<PlanningReply> CheckPlanAsync(PlanRequest request, CancellationToken cancellationToken);
-    Task<PlanningReply> ClosePlanAsync(PlanRequest request, CancellationToken cancellationToken);
     Task<ValidateReply> ValidateAsync(EnvelopeRequest request, CancellationToken cancellationToken);
     Task<ImportReply> ImportAsync(EnvelopeRequest request, CancellationToken cancellationToken);
     Task<GetRevisionReply> GetRevisionAsync(GetRevisionRequest request, CancellationToken cancellationToken);
@@ -112,12 +107,6 @@ internal sealed class GrpcRegistryClientFactory : IRegistryClientFactory
 
 internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? configurationChannel = null, string? credential = null) : IRegistryClient
 {
-    public async Task<ResourceImportRequestReply> CreateResourceImportChangeSetAsync(CreateResourceImportChangeSetRequest request, CancellationToken token) =>
-        await _client.CreateResourceImportChangeSetAsync(request, headers, cancellationToken: token);
-    public async Task<ResourceImportRequestReply> StageResourceImportAsync(CreateResourceImportChangeSetRequest request, CancellationToken token) =>
-        await _client.StageResourceImportAsync(request, headers, cancellationToken: token);
-    public async Task<ResourceImportRequestReply> GetResourceImportRequestAsync(ResourceImportRequestKey request, CancellationToken token) =>
-        await _client.GetResourceImportRequestAsync(request, headers, cancellationToken: token);
     public async Task<ListProfilesReply> ListProfilesAsync(ListProfilesRequest request, CancellationToken token) => await _client.ListProfilesAsync(request, headers, cancellationToken: token);
     public async Task<ListProfileRevisionsReply> ListProfileRevisionsAsync(ListProfileRevisionsRequest request, CancellationToken token) => await _client.ListProfileRevisionsAsync(request, headers, cancellationToken: token);
     private readonly Grpc.Core.Metadata? headers = credential is null ? null : new() { { "authorization", "Bearer " + credential } };
@@ -168,6 +157,12 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
 
     public async Task<RecoveryReply> AssignExistingOperationAsync(AssignExistingOperationRequest request, CancellationToken cancellationToken) =>
         await _client.AssignExistingOperationAsync(request, headers, cancellationToken: cancellationToken);
+    public async Task<ProvisionRecoveryReply> InspectProvisionRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) =>
+        await _client.InspectProvisionRecoveryAsync(request, headers, cancellationToken: cancellationToken);
+    public async Task<ProvisionRecoveryReply> AcceptProvisionRecoveryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken) =>
+        await _client.AcceptProvisionRecoveryAsync(request, headers, cancellationToken: cancellationToken);
+    public async Task<ProvisionRecoveryReply> AuthorizeProvisionRetryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken) =>
+        await _client.AuthorizeProvisionRetryAsync(request, headers, cancellationToken: cancellationToken);
 
     public async Task<ValidateReply> ValidateAsync(EnvelopeRequest request, CancellationToken cancellationToken) =>
         await _client.ValidateAsync(request, headers, cancellationToken: cancellationToken);
@@ -181,15 +176,9 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
     public async Task<PreviewDatabaseReply> PreviewDatabaseAsync(PreviewDatabaseRequest request, CancellationToken cancellationToken) =>
         await _client.PreviewDatabaseAsync(request, headers, cancellationToken: cancellationToken);
 
-    public async Task<PlanningReply> CreateChangeSetAsync(CreateChangeSetRequest request, CancellationToken cancellationToken) =>
-        await _client.CreateChangeSetAsync(request, headers, cancellationToken: cancellationToken);
-    public async Task<PlanningReply> CreateCorrectiveChangeSetAsync(CreateCorrectiveChangeSetRequest request, CancellationToken token) =>
-        await _client.CreateCorrectiveChangeSetAsync(request, headers, cancellationToken: token);
 
-    public async Task<PlanningReply> GetChangeSetAsync(ChangeSetRequest request, CancellationToken cancellationToken) =>
-        await _client.GetChangeSetAsync(request, headers, cancellationToken: cancellationToken);
 
-    public async Task<PlanningReply> CreatePlanAsync(ChangeSetRequest request, CancellationToken cancellationToken) =>
+    public async Task<PlanningReply> CreatePlanAsync(CreatePlanRequest request, CancellationToken cancellationToken) =>
         await _client.CreatePlanAsync(request, headers, cancellationToken: cancellationToken);
 
     public async Task<PlanningReply> GetPlanAsync(PlanRequest request, CancellationToken cancellationToken) =>
@@ -198,14 +187,10 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
     public async Task<PlanningReply> CheckPlanAsync(PlanRequest request, CancellationToken cancellationToken) =>
         await _client.CheckPlanAsync(request, headers, cancellationToken: cancellationToken);
 
-    public async Task<PlanningReply> ClosePlanAsync(PlanRequest request, CancellationToken cancellationToken) =>
-        await _client.ClosePlanAsync(request, headers, cancellationToken: cancellationToken);
+    public async Task<CommitReply> CommitPlanAsync(PlanRequest request, CancellationToken cancellationToken) =>
+        await _client.CommitPlanAsync(request, headers, cancellationToken: cancellationToken);
 
-    public async Task<CommitReply> CommitDesiredStateAsync(CommitDesiredStateRequest request, CancellationToken cancellationToken) =>
-        await _client.CommitDesiredStateAsync(request, headers, cancellationToken: cancellationToken);
 
-    public async Task<CommitReply> GetCommitAsync(ChangeSetRequest request, CancellationToken cancellationToken) =>
-        await _client.GetCommitAsync(request, headers, cancellationToken: cancellationToken);
 
     public async Task<GenerationReadinessReply> WaitGenerationAsync(GenerationWaitRequest request, CancellationToken token) =>
         await _client.WaitGenerationAsync(request, headers, cancellationToken: token);

@@ -79,7 +79,7 @@ public sealed partial class ExactActionAdmissionTests
         var renderer = new QueueDocumentRenderer { Inconsistent = inconsistent };
         var catalog = new ConfigurationRenderingCatalog([new QueueRenderDefinition()], [renderer], QueueFormatting(), [new QueueNeverFormatter()]);
         var boundary = new QueueBoundary { ExternalEvidence = true };
-        DurableChangeSetCommit commit;
+        DurablePlanCommit commit;
         await using (var services = Services(connection, boundary, rendering: catalog))
         {
             await services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
@@ -111,12 +111,13 @@ public sealed partial class ExactActionAdmissionTests
                     GeneratedCredentialSlot.ApplicationPassword), GeneratedCredentialSlot.RandomPasswordV1, default);
                 Assert.Equal(GeneratedCredentialOutcome.Created, generated.Outcome); boundary.DeliveryCredential = generated.Reference!;
             }
-            var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-            var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, revision, new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-            var planned = await planner.CreatePlanAsync(change.Id, "tester", default);
+            var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+            var planned = await planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
+                "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly);
             Assert.Equal(DurablePlanStatus.Planned, planned.Status);
             var plan = planned.Plan!;
-            commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+            commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
             Assert.Equal(2, (await services.GetRequiredService<DurableGenerationRunner>().RunAsync(commit.DeploymentId, commit.Generation, default)).Progress!.Completed);
         }
         await using var act = Services(connection, boundary, rendering: catalog);

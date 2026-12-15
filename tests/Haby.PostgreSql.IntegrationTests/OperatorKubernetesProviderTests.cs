@@ -96,7 +96,6 @@ public sealed partial class OperatorHostIntegrationTests
             Assert.Same(codec, declaration.Codec);
             var handler = restarted.Services.GetRequiredService<ProviderPreflightRegistry>().Find(declaration.Key);
             Assert.IsType<KubernetesPreflightHandler>(handler); Assert.Same(codec, Assert.Single(handler.Readers));
-            Assert.Empty(restarted.Services.GetServices<IInternalActionHandler>());
             var store = restarted.Services.GetRequiredService<IProviderConfigurationStore>();
             var pinned = await store.FindRevisionAsync<KubernetesProviderConfiguration>(environment, ProviderInstanceId.Parse(instance), ProviderConfigurationRevisionNumber.Create(1), default);
             Assert.Equal("https://127.0.0.1:1/", pinned!.Configuration.Endpoint.AbsoluteUri);
@@ -123,6 +122,9 @@ public sealed partial class OperatorHostIntegrationTests
         await using var final = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(connection).Options);
         Assert.Equal(2, await final.ProviderConfigurationRevisions.CountAsync());
         Assert.Equal(2, await final.ProviderAliasAudits.CountAsync());
+        Assert.False(await final.DurableOperations.AnyAsync());
+        Assert.False(await final.ActionIntents.AnyAsync());
+        Assert.False(await final.DurableOperationAttempts.AnyAsync());
         Assert.Single(await final.ProviderConfigurationRevisions.AsNoTracking().Where(r => r.ConfirmedPreviousRevision == 1).ToArrayAsync());
     }
 

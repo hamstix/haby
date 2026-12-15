@@ -26,11 +26,13 @@ internal static class InternalResourceStage
             graph.Nodes.Select(x => x.ResourceId.Value), []);
 
     internal static bool SupportsProtectedAcquisition(ResourceAcquisitionIntent acquisitions) =>
-        acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain) &&
+        (acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain) ||
+            acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Reference) &&
+            acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Provision)) &&
         acquisitions.Resources.All(x => x.Mode switch
         {
-            ResourceAcquisitionMode.ImportUseAndRetain => x.ImportRequestId is not null,
-            ResourceAcquisitionMode.Reference => true,
+            ResourceAcquisitionMode.ImportUseAndRetain => x.ImportGroupId is not null,
+            ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Provision => true,
             _ => false
         });
 

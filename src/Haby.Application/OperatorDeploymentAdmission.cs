@@ -5,9 +5,15 @@ namespace Haby.Application;
 /// <summary>Server admission of supported desired state. Never executes accepted work.</summary>
 public interface IOperatorDeploymentAdmission
 {
-    ValueTask<DurablePlanResult> CreatePlanAsync(DeploymentChangeSetId changeSet, string actor, CancellationToken token);
+    ValueTask<DurablePlan?> FindPlanAsync(DeploymentPlanId plan, CancellationToken token);
+    ValueTask<DurablePlanResult> CreateDirectPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
+        DeploymentPrecondition precondition, ResourceAcquisitionIntent? acquisitions,
+        IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
+        IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
+        ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
+        WorkloadAcquisitionMode? workloadMode = null);
+    ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token);
     ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId plan, CancellationToken token);
-    ValueTask<DurableCommitResult> CommitAsync(DeploymentChangeSetId changeSet, DeploymentPlanId plan, string actor, CancellationToken token);
     ValueTask<OperatorGenerationStage?> ReadStageAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token);
 }
 

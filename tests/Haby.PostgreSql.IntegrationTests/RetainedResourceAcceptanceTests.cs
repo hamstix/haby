@@ -29,7 +29,7 @@ public sealed partial class ApplicationGenerationTests
         var history = await ReuseHistory(scenario.Connection);
         var removed = await RetentionPlan(scenario, client, name, baseline + 1, baseline, pair, false);
         var declared = await RetentionPlan(scenario, client, name, baseline + 2, baseline, pair, true);
-        Assert.NotEqual(removed.ChangeSetId, declared.ChangeSetId);
+        Assert.NotEqual(removed.PlanId, declared.PlanId);
         // Existing-deployment commits serialize within a Host. Use another Host to test the shared catalog lock.
         await using var peerHost = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(peerHost);
@@ -39,8 +39,8 @@ public sealed partial class ApplicationGenerationTests
         await using var blocker = new NpgsqlConnection(scenario.Connection); await blocker.OpenAsync(); await using var tx = await blocker.BeginTransactionAsync();
         await using (var hold = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", blocker, tx))
         { hold.Parameters.AddWithValue(lockKey); await hold.ExecuteNonQueryAsync(); }
-        var one = client.CommitDesiredStateAsync(new() { ChangeSetId = removed.ChangeSetId, PlanId = removed.PlanId }).ResponseAsync;
-        var two = peer.CommitDesiredStateAsync(new() { ChangeSetId = declared.ChangeSetId, PlanId = declared.PlanId }).ResponseAsync;
+        var one = client.CommitPlanAsync(new() { PlanId = removed.PlanId }).ResponseAsync;
+        var two = peer.CommitPlanAsync(new() { PlanId = declared.PlanId }).ResponseAsync;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         await using (var observer = new NpgsqlConnection(scenario.Connection))
         {
@@ -54,7 +54,7 @@ public sealed partial class ApplicationGenerationTests
         }
         await tx.CommitAsync();
         var results = await Task.WhenAll(one, two);
-        var winner = Assert.Single(results, x => x.Status == CommitStatus.Committed); Assert.Single(results, x => x.Status == CommitStatus.ChangeSetStale);
+        var winner = Assert.Single(results, x => x.Status == CommitStatus.Committed); Assert.Single(results, x => x.Status == CommitStatus.PlanStale);
         await using var verify = Context(scenario.Connection);
         var saved = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == baseline + 1);
         var graph = DurableOperationGraphCodec.Decode(saved.GraphJson);
@@ -83,16 +83,17 @@ public sealed partial class ApplicationGenerationTests
         await EstablishRetained(scenario, client, name, baseline, pair);
         var plan = await RetentionPlan(scenario, client, name, baseline + 1, baseline, pair, reintroduce);
         var history = await ReuseHistory(scenario.Connection);
-        var committer = host.Services.GetRequiredService<IDurableDesiredStateCommitter>();
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(host.Services.GetRequiredService<IDurableDesiredStateCommitter>());
         cancelBefore.Enabled = true;
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await committer.CommitAsync(DeploymentChangeSetId.Parse(plan.ChangeSetId), DeploymentPlanId.Parse(plan.PlanId), "tester", before.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await committer.CommitDirectPlanAsync(DeploymentPlanId.Parse(plan.PlanId), "tester", before.Token));
         await using (var verify = Context(scenario.Connection))
         { Assert.Equal(baseline, await verify.DeploymentGenerations.CountAsync()); Assert.Equal(baseline, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration); }
         cancelBefore.Enabled = false; cancelAfter.Enabled = true;
-        var result = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitAsync(DeploymentChangeSetId.Parse(plan.ChangeSetId), DeploymentPlanId.Parse(plan.PlanId), "tester", after.Token));
+        var result = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(DeploymentPlanId.Parse(plan.PlanId), "tester", after.Token));
         Assert.True(after.IsCancellationRequested); Assert.Equal(baseline + 1, result.Commit.Generation.Value);
-        var saved = (await committer.FindCommitAsync(result.Commit.ChangeSetId, default))!;
-        Assert.Equal(saved, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitAsync(result.Commit.ChangeSetId, result.Commit.PlanId, "retry", default)).Commit);
+        var replay = Assert.IsType<DurableCommitResult.Committed>(
+            await committer.CommitDirectPlanAsync(result.Commit.PlanId, "retry", default)).Commit;
+        Assert.Equal(result.Commit, replay);
         Assert.Equal(history, await ReuseHistory(scenario.Connection));
         await using (var verify = Context(scenario.Connection))
         {
@@ -118,7 +119,7 @@ public sealed partial class ApplicationGenerationTests
             using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
             await EstablishRetained(scenario, client, name, pair: pair);
             var noop = await RetentionPlan(scenario, client, name, 3, 3, pair, false);
-            Assert.Equal(3, (await client.CommitDesiredStateAsync(new() { ChangeSetId = noop.ChangeSetId, PlanId = noop.PlanId })).Commit.Generation);
+            Assert.Equal(3, (await client.CommitPlanAsync(new() { PlanId = noop.PlanId })).Commit.Generation);
             history = await ReuseHistory(scenario.Connection);
             await using var verify = Context(scenario.Connection); Assert.Equal(3, await verify.DeploymentGenerations.CountAsync());
             await host.StopAsync();
@@ -137,7 +138,7 @@ public sealed partial class ApplicationGenerationTests
             Assert.Equal(pair ? 2 : 1, retained.Count); Assert.All(retained, r => Assert.Equal(2, r.SourceGeneration));
             var plan = await RetentionPlan(scenario, client, name, 4, 3, pair, true, host.Urls.Single());
             Assert.All(plan.ReusedResources.Where(x => x.SourceGeneration == 2), r => Assert.True(r.Reintroduced));
-            Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+            Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
             Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 4 })).Status);
             Assert.Equal(history, await ReuseHistory(restored)); Assert.Equal(oid, await DatabaseOid(name));
             await host.StopAsync();

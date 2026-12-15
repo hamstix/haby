@@ -92,17 +92,22 @@ if((Read-QualificationWorkloadEvidence configured "Q243 configured entry start`n
     throw 'Corrective Submit proof missing prior failure binding.'
 }
 
-$documentBudget=$entry+"Q243 configured budget Overall Start 0 260000 260000 None"
-$parsed=Read-QualificationWorkloadEvidence configured $documentBudget '' -ConfiguredDocument
-if($parsed.Status -cne 'valid' -or 'Diagnostic workload: configured budget Overall Start 0 260000 260000 None' -cnotin $parsed.Records){
-    throw 'Document cooperative budget receipt lost.'
+foreach($vector in @('355000 355000','355000 0','0 355000','0 0')){
+    $budget="Overall Start 0 $vector None"
+    $record=$entry+"Q243 configured budget $budget"
+    $parsed=Read-QualificationWorkloadEvidence configured $record '' -ConfiguredDocument
+    if($parsed.Status -cne 'valid' -or "Diagnostic workload: configured budget $budget" -cnotin $parsed.Records){
+        throw 'Document cooperative budget receipt lost.'
+    }
 }
-if((Read-QualificationWorkloadEvidence configured $documentBudget '').Status -cne 'invalid'){
-    throw 'Document budget accepted without Document routing.'
-}
-foreach($vector in @('260001 260000','260000 260001')){
+foreach($vector in @('355001 0','0 355001')){
     if((Read-QualificationWorkloadEvidence configured ($entry+"Q243 configured budget Overall Start 0 $vector None") '' -ConfiguredDocument).Status -cne 'invalid'){
         throw 'Over-cap Document budget accepted.'
+    }
+}
+foreach($vector in @('240001 0','0 240001','355000 0','0 355000')){
+    if((Read-QualificationWorkloadEvidence configured ($entry+"Q243 configured budget Overall Start 0 $vector None") '').Status -cne 'invalid'){
+        throw 'Document budget accepted without Document routing.'
     }
 }
 
@@ -114,14 +119,13 @@ $assignment=$launcher.Find({
         $node.Left.Extent.Text -ceq '$harnessSeconds'
 },$true)
 if($null -eq $assignment){throw 'Launcher budget selection missing.'}
-$select=[scriptblock]::Create('param($ConfiguredDeployment,$ConfiguredDocument,$AdoptionMigration,$StagedAcquisition,$previousMigrationHarnessSeconds,$stagedHarnessSeconds)'+
+$select=[scriptblock]::Create('param($ConfiguredDeployment,$ConfiguredDocument,$AdoptionMigration,$StagedAcquisition,$stagedHarnessSeconds)'+
     [Environment]::NewLine+$assignment.Right.Extent.Text)
-if((& $select $true $true '' $false 500 320) -ne 270 -or
-    (& $select $true $false '' $false 500 320) -ne 240 -or
-    (& $select $true $false 'direct' $false 500 320) -ne 240 -or
-    (& $select $true $false 'previous' $false 500 320) -ne 500 -or
-    (& $select $true $false '' $true 500 320) -ne 320 -or
-    (& $select $false $false '' $false 500 320) -ne 180){
+if((& $select $true $true '' $false 320) -ne 365 -or
+    (& $select $true $false '' $false 320) -ne 240 -or
+    (& $select $true $false 'direct' $false 320) -ne 240 -or
+    (& $select $true $false '' $true 320) -ne 320 -or
+    (& $select $false $false '' $false 320) -ne 180){
     throw 'Launcher budget selection escaped Document scope.'
 }
 'PASS Document-only remaining bounds and launcher routing'

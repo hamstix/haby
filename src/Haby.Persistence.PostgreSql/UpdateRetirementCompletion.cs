@@ -44,7 +44,7 @@ internal static partial class UpdateRetirementCompletion
         var proof = JsonSerializer.Deserialize(row.EvidenceJson, InitialCompletionMetadata.Default.InitialCompletionProof)
             ?? throw new InvalidDataException("Update completion missing.");
         if (proof.Version != 1 || proof.Id != row.Id || proof.Deployment != source.DeploymentId || proof.Generation != source.Generation ||
-            proof.Plan != source.PlanId || proof.ChangeSet != source.ChangeSetId || proof.InputFingerprint != source.Fingerprint ||
+            proof.Plan != source.PlanId || proof.InputFingerprint != source.Fingerprint ||
             proof.InventoryHash != inventory.Fingerprint || proof.PriorApplied != inventory.PriorApplied ||
             proof.At != row.ConfirmedAt || proof.FreshReady.Submitted != proof.Submitted ||
             proof.Recipients is null || !proof.Recipients.Select(x => x.Subject).SequenceEqual(InitialRetirementCompletion.CompletionTargets(source).Select(x => x.Subject)) ||

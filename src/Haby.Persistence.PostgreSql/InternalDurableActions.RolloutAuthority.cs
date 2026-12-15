@@ -30,8 +30,8 @@ internal sealed partial class InternalDurableActions
         catalog.WaitReadinessReceipts = validations;
         var baseline = await catalog.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
             row.DeploymentId == target.DeploymentId && row.Generation == update.Document.BaselineGeneration, token);
-        if (baseline.Inputs().Acquisitions.WorkloadAdoption?.Source != AdoptionConfigurationSource.PreviousSource ||
-            baseline.PlanId != update.Document.Plan || baseline.ChangeSetId != update.Document.ChangeSet ||
+        if (baseline.Inputs().Acquisitions.WorkloadDependencies is null ||
+            baseline.PlanId != update.Document.Plan ||
             baseline.Fingerprint != update.Document.Fingerprint || baseline.EnvironmentRecordId != target.EnvironmentRecordId ||
             baseline.ApplicationRecordId != target.ApplicationRecordId)
             throw new InvalidDataException("Wait Reference baseline differs.");
@@ -191,9 +191,15 @@ internal sealed partial class InternalDurableActions
     private Task<SubmittedSet> CaptureSubmittedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token, bool completedRead = false) =>
         InspectSubmittedAsync(db, source, true, token, completedRead);
 
-    private async Task<SubmittedSet> InspectSubmittedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, bool persist, CancellationToken token, bool completedRead = false)
+    private Task<SubmittedSet> CaptureWaitSubmittedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        WaitSubmissionProof? proof, CancellationToken token) =>
+        InspectSubmittedAsync(db, source, true, token, completedRead: true, waitProof: proof);
+
+    private async Task<SubmittedSet> InspectSubmittedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, bool persist, CancellationToken token,
+        bool completedRead = false, WaitSubmissionProof? waitProof = null, WorkloadSubmitInvocation? submission = null, Loaded? provisional = null)
     {
-        source = await InternalGenerationAuthority.RequireStageReadAsync(db, source, token);
+        source = submission is null ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) :
+            await submission.RequireSourceAsync(db, token);
         var targets = Targets(source); var confirmed = new List<SubmittedMember>();
         var intents = await SubmittedIntentsAsync(db, source, token);
         foreach (var subject in targets)
@@ -202,8 +208,15 @@ internal sealed partial class InternalDurableActions
             if (candidate is null) continue;
             var key = new DurableOperationKey(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
                 DeploymentGeneration.Create(source.Generation), OperationId.Create(candidate.OperationId));
-            var loaded = completedRead ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token);
-            if (loaded.Operation.State != nameof(DurableOperationState.Succeeded)) continue;
+            Loaded? loaded;
+            if (submission is not null)
+                loaded = await ReadSubmitTargetAsync(db, submission, source, key, candidate, provisional, token);
+            else
+            {
+                loaded = waitProof is not null ? await RebindWaitSubmittedActionAsync(db, source, key, candidate, waitProof, token) : null;
+                loaded ??= completedRead ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token);
+            }
+            if (loaded is null || loaded.Operation.State != nameof(DurableOperationState.Succeeded)) continue;
             var result = await TerminalAsync(db, loaded, token); // Catalog-only proof; no terminal replay I/O.
             var observation = await db.ActionObservations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
                 x.Generation == source.Generation && x.OperationId == candidate.OperationId && x.Confirmed, token);
@@ -254,6 +267,73 @@ internal sealed partial class InternalDurableActions
         }
         return new(source, targets, confirmed.ToArray(), checkpoint);
     }
+    private sealed record WaitSubmissionProof(DeploymentGenerationRow Source, Loaded Target,
+        OwnedObjectRow[] Objects, WaitDependency[] Dependencies, RuntimeIdentityBindingRow? Binding);
+
+    private async Task<WaitSubmissionProof?> CaptureWaitProofAsync(DurablePlanCommit accepted, string? replayRequest, CancellationToken token)
+    {
+        if (accepted.Generation.Value != 1) return null;
+        var id = Guid.Parse(accepted.DeploymentId.ToString());
+        // Dispose the snapshot before taking the write lock. Even a one-connection
+        // pool must be able to advance a Wait call.
+        await using var catalog = await contexts.CreateDbContextAsync(token);
+        await using var tx = await catalog.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
+        await catalog.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY", token);
+        // An early read cannot decide the result of a later locked check.
+        try
+        {
+            var source = await catalog.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(row =>
+                row.DeploymentId == id && row.Generation == accepted.Generation.Value, token);
+            if (source is null || source.PlanId.ToString() != accepted.PlanId.ToString() ||
+                source.ActorId != accepted.ActorId || source.AcceptedAt != accepted.CommittedAt ||
+                DurableOperationGraphCodec.Decode(source.GraphJson).Acquisitions.WorkloadDependencies is not { Members: [var member] } ||
+                !IsDirectConfirmationRoster(member) || Targets(source) is not [var subject])
+                return null;
+            if (replayRequest is not null && await catalog.ObservationRecords.AsNoTracking().AnyAsync(row => row.DeploymentId == id &&
+                row.Generation == source.Generation && row.Kind == "Request" && row.Request == replayRequest, token))
+                return null;
+            var intent = SelectSubmittedAction(await SubmittedIntentsAsync(catalog, source, token), subject);
+            if (intent is null) return null;
+            var key = new DurableOperationKey(accepted.DeploymentId, accepted.Generation, OperationId.Create(intent.OperationId));
+            var dependencies = new ResourceObservationReceiptIntegrity.WaitReadinessCapture(tx.TransactionId, id);
+            catalog.WaitReadinessReceipts = dependencies;
+            var target = await LoadReadAsync(catalog, key, token);
+            if (target.Operation.State != nameof(DurableOperationState.Succeeded)) return null;
+            var objects = await WaitOwnedObjectsAsync(catalog, intent.ManagedIdentity, token);
+            return new(source, target, objects, await ReadWaitDependenciesAsync(catalog, id,
+                dependencies.Dependencies.Concat(objects.Select(row => (row.Generation, row.OperationId))).Distinct(), token),
+                await WaitIdentityBindingAsync(catalog, intent.ManagedIdentity, token));
+        }
+        catch (InvalidDataException) { return null; }
+    }
+
+    private async Task<Loaded?> RebindWaitSubmittedActionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        DurableOperationKey key, DurableActionIntentRow intent, WaitSubmissionProof proof, CancellationToken token)
+    {
+        if (!SameConfirmationSource(source, proof.Source) || source.ActorId != proof.Source.ActorId ||
+            source.AcceptedAt != proof.Source.AcceptedAt || !SameConfirmationIntent(intent, proof.Target.Intent))
+            return null;
+        var current = await ReadActionStateAsync(db, key, token);
+        var observed = proof.Target.Operation;
+        if (current.State != observed.State || current.CurrentAttemptId != observed.CurrentAttemptId ||
+            current.AttemptNumber != observed.AttemptNumber || current.DispatchedAt != observed.DispatchedAt ||
+            current.FinalizedAt != observed.FinalizedAt || current.ReasonCode != observed.ReasonCode)
+            return null;
+        await RefuseUnboundHistoryAsync(db, source.DeploymentId, token);
+        if (!(await WaitOwnedObjectsAsync(db, intent.ManagedIdentity, token)).Select(WaitObjectIdentity).SequenceEqual(proof.Objects.Select(WaitObjectIdentity)) ||
+            WaitBindingIdentity(await WaitIdentityBindingAsync(db, intent.ManagedIdentity, token)) != WaitBindingIdentity(proof.Binding) ||
+            !(await ReadWaitDependenciesAsync(db, source.DeploymentId,
+                proof.Dependencies.Select(row => (row.Generation, row.Operation)), token)).SequenceEqual(proof.Dependencies))
+            return null;
+        var target = await RefreshBoundActionContextAsync(db, source, proof.Target with { Intent = intent, Operation = current },
+            proof.Target.Context.AdoptionReceipts, token, completedRead: true);
+        var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, source.DeploymentId, source.Generation,
+            resourceOutputs, typedCodecs, token, resourceAdmission, internalResourceStage: true, completedRead: true);
+        if (metadata is null || !await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token))
+            throw new InvalidDataException("Current Resource evidence metadata unavailable.");
+        return target;
+    }
+
     private static async Task<GenerationObservationRecordRow?> ReadExpiryAsync(ManifestCatalogDbContext db, GenerationObservationAttemptRow latest,
         DeploymentGenerationRow source, string subject, CancellationToken token)
     {

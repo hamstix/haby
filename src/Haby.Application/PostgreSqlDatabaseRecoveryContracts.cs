@@ -61,5 +61,5 @@ public interface IPostgreSqlDatabaseRecoveryJournal
     ValueTask<PostgreSqlDatabaseRecoveryAudit?> FindDecisionAsync(DurableOperationKey key,
         Guid attemptId, CancellationToken cancellationToken);
     ValueTask<PostgreSqlDatabaseAssignmentResult> TryAssignAsync(AssignExistingPostgreSqlDatabase command,
-        DateTimeOffset at, CancellationToken cancellationToken);
+        DateTimeOffset at, CancellationToken cancellationToken, string? observedTarget = null);
 }

@@ -39,7 +39,7 @@ public sealed partial class ExactActionAdmissionTests
         Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync()); Assert.Equal(0, boundary.Calls);
     }
 
-    private async Task<(string Connection, DurableChangeSetCommit Commit, DurablePlan Plan)> QueueUpdate(QueueBoundary boundary, bool mixed)
+    private async Task<(string Connection, DurablePlanCommit Commit, DurablePlan Plan)> QueueUpdate(QueueBoundary boundary, bool mixed)
     {
         var original = await GraphCase(boundary);
         await using var services = Services(original.Connection, boundary);
@@ -53,11 +53,12 @@ public sealed partial class ExactActionAdmissionTests
         var catalog = new ManifestContractCatalog([new ResourceTypeDefinition(QueueContract, "{\"type\":\"object\"}")], [], [], []);
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), catalog, TimeProvider.System).ExecuteAsync(System.Text.Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester"));
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(original.Plan.Inputs.Environment, imported.ManifestRevisionRef.ApplicationRecordId,
-            imported.ManifestRevisionRef, new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(1)), "tester", default)).ChangeSet!;
-        var plan = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(original.Plan.Inputs.Environment, imported.ManifestRevisionRef,
+            new DeploymentPrecondition.ExpectedGeneration(original.Commit.Generation), "tester", [], default,
+            mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
         return (original.Connection, commit, plan);
     }
 

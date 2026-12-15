@@ -30,7 +30,7 @@ public sealed partial class ApplicationGenerationTests
             ? "UPDATE resource_management SET id = '00000000-0000-0000-0000-000000000158' WHERE resource_local_id = 'app-login'"
             : "DELETE FROM operation_outputs WHERE operation_id = 'app-login-access'"));
         var history = await ReuseHistory(scenario.Connection);
-        var result = await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId });
+        var result = await client.CommitPlanAsync(new() { PlanId = plan.PlanId });
         // Both mutations invalidate the saved checkpoint before the later stale-plan comparison.
         Assert.Equal(CommitStatus.PlanInputUnavailable, result.Status);
         Assert.Equal(history, await ReuseHistory(scenario.Connection));
@@ -89,10 +89,10 @@ public sealed partial class ApplicationGenerationTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host); using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var probe = await PrepareRefusalProbe(scenario, client, channel);
         var revision = await ImportUpdate(client, envelope);
-        var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 1 });
-        var result = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 1 };
+        var result = await client.CreatePlanAsync(proposal);
         Assert.Equal(PlanningStatus.UnsupportedShape, result.Status); Assert.Null(result.Plan);
-        Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Status);
+        Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(proposal)).Status);
         await VerifyRefusalProbe(scenario, channel, probe);
         Assert.Equal(history, await ReuseHistory(scenario.Connection));
         await using (var verify = Context(scenario.Connection))
@@ -104,7 +104,7 @@ public sealed partial class ApplicationGenerationTests
         await using var restarted = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
         using var restartedChannel = GrpcChannel.ForAddress(restarted.Urls.Single());
-        Assert.Equal(PlanningStatus.UnsupportedShape, (await OperatorTestCredentials.Client(restartedChannel).CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Status);
+        Assert.Equal(PlanningStatus.UnsupportedShape, (await OperatorTestCredentials.Client(restartedChannel).CreatePlanAsync(proposal)).Status);
         await VerifyRefusalProbe(scenario, restartedChannel, probe);
         await restarted.StopAsync();
     }
@@ -147,7 +147,7 @@ public sealed partial class ApplicationGenerationTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host); using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var revision = await ImportUpdate(client, UpdateEnvelope(scenario, 2));
         DurablePlanSummary? plan = afterCommit ? await UpdatePlan(client, revision, 1) : null;
-        if (plan is not null) Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        if (plan is not null) Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
         {
             "missing-management" => "DELETE FROM resource_management WHERE resource_local_id = 'app-login'",
@@ -172,8 +172,8 @@ public sealed partial class ApplicationGenerationTests
         }
         else
         {
-            var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 1 });
-            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Status);
+            var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 1 };
+            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(proposal)).Status);
         }
         Assert.Equal(history, await ReuseHistory(scenario.Connection));
         await using var verify = Context(scenario.Connection); var owner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
@@ -194,7 +194,7 @@ public sealed partial class ApplicationGenerationTests
         var revision = await ImportUpdate(client, pair ? IndependentEnvelope(scenario, 2, "pair_race_" + Guid.NewGuid().ToString("N")) : mixed ? MixedEnvelope(scenario, 2, "mixed_race_" + Guid.NewGuid().ToString("N")) : UpdateEnvelope(scenario, 2));
         var first = pair ? await IndependentPlan(client, revision, 1, host.Urls.Single(), 5) : await UpdatePlan(client, revision, 1, created: mixed ? 1 : 0);
         var second = pair ? await IndependentPlan(client, revision, 1, host.Urls.Single(), 5) : await UpdatePlan(client, revision, 1, created: mixed ? 1 : 0);
-        Assert.NotEqual(first.ChangeSetId, second.ChangeSetId);
+        Assert.NotEqual(first.PlanId, second.PlanId);
         // Existing-deployment commits serialize within a Host. Use another Host to test the shared catalog lock.
         await using var peerHost = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(peerHost);
@@ -204,8 +204,8 @@ public sealed partial class ApplicationGenerationTests
         await using var blocker = new NpgsqlConnection(scenario.Connection); await blocker.OpenAsync(); await using var tx = await blocker.BeginTransactionAsync();
         await using (var hold = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", blocker, tx))
         { hold.Parameters.AddWithValue(lockKey); await hold.ExecuteNonQueryAsync(); }
-        var one = client.CommitDesiredStateAsync(new() { ChangeSetId = first.ChangeSetId, PlanId = first.PlanId }).ResponseAsync;
-        var two = peer.CommitDesiredStateAsync(new() { ChangeSetId = second.ChangeSetId, PlanId = second.PlanId }).ResponseAsync;
+        var one = client.CommitPlanAsync(new() { PlanId = first.PlanId }).ResponseAsync;
+        var two = peer.CommitPlanAsync(new() { PlanId = second.PlanId }).ResponseAsync;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         await using (var observer = new NpgsqlConnection(scenario.Connection))
         {
@@ -220,9 +220,9 @@ public sealed partial class ApplicationGenerationTests
         }
         await tx.CommitAsync();
         var results = await Task.WhenAll(one, two);
-        Assert.Single(results, x => x.Status == CommitStatus.Committed); Assert.Single(results, x => x.Status == CommitStatus.ChangeSetStale);
+        Assert.Single(results, x => x.Status == CommitStatus.Committed); Assert.Single(results, x => x.Status == CommitStatus.PlanStale);
         await using var verify = Context(scenario.Connection);
-        Assert.Equal(2, await verify.DeploymentGenerations.CountAsync()); Assert.Equal(2, await verify.ChangeSetCommits.CountAsync());
+        Assert.Equal(2, await verify.DeploymentGenerations.CountAsync()); Assert.Equal(2, await verify.DeploymentPlanCommits.CountAsync());
         var owner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync(); Assert.Equal(2, owner.DesiredGeneration); Assert.Equal(1, owner.AppliedGeneration);
         if (!mixed && !pair) Assert.Equal(history, await ReuseHistory(scenario.Connection));
         Assert.Equal(pair ? 10 : mixed ? 6 : 5, await verify.DurableOperations.CountAsync());

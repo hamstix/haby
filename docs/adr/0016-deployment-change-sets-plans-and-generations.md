@@ -1,5 +1,7 @@
 # ADR-016: Deployment change sets, plans and generations
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Use independent immutable Plans, no explicit close, and one Commit result per PlanId. Multi-Application ChangeSets are retired.
+
 - Status: Accepted
 - Date: 2026-09-23
 

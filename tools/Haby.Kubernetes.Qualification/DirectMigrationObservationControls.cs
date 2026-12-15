@@ -1,5 +1,5 @@
-using System.Text.Json.Nodes;
 using Grpc.Core;
+using k8s.Models;
 using Haby.Operator.Contracts;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql.IntegrationTests;
@@ -8,7 +8,7 @@ internal static class DirectMigrationObservationControls
 {
     internal static async Task Run()
     {
-        await PreviousSourceSuccessorWaitControls.Run();
+        await StagedSuccessorWaitControls.Run();
         await Check("observed", calls: 1, match: true);
         await Check("missing-first-hint", first: x => x.Progress = null);
         await Check("earlier-stage", first: x => x.Stage = "Identity");
@@ -45,33 +45,11 @@ internal static class DirectMigrationObservationControls
             throw new InvalidOperationException("Migration Wait multiple-member fallback differs.");
         Console.WriteLine("PASS configured migration Wait producer controls: 3 deterministic cases");
         CheckMigrationCompletion();
-        CheckSuccessorFailureEvidence();
-        CheckSuccessorSubmissionSample();
-        CheckPreviousSourceLifecycle();
-        CheckPreviousSourceStartupProfile();
+        CheckOldImageReadiness();
         CheckPureStagedLifecycle();
         CheckPublicationTiming();
         CheckSubmissionPrefixTiming();
         CheckSubmissionTerminalTiming();
-        await CheckCaptureBudgetTimingAsync();
-    }
-
-    private static void CheckPreviousSourceStartupProfile()
-    {
-        var baseline = JsonNode.Parse("""
-            {"manifest":{"spec":{"components":{"worker":{"documents":{"settings":{"template":{"Existing":true}},"other":{"template":{}}}}}}}}
-            """u8)!;
-        var expected = baseline.DeepClone();
-        expected["manifest"]!["spec"]!["components"]!["worker"]!["documents"]!["settings"]!["template"]!
-            ["HabyExampleStartupProfile"] = "previous-source-settings";
-        foreach (var adoption in new AdoptionSource?[] { null, AdoptionSource.HabyDelivery, AdoptionSource.PreviousSource })
-        {
-            var envelope = baseline.DeepClone();
-            PostgreSqlPairImportTests.ConfigurePreviousSourceStartupProfile(envelope, adoption);
-            Require(JsonNode.DeepEquals(envelope, adoption == AdoptionSource.PreviousSource ? expected : baseline),
-                "startup profile is authored only for PreviousSource, preserving other declarations");
-        }
-        Console.WriteLine("PASS configured PreviousSource settings marker, with Direct and Staged defaults unchanged");
     }
 
     private static readonly SubmissionTimingFailure CancelledPublication =
@@ -103,6 +81,52 @@ internal static class DirectMigrationObservationControls
         if (PostgreSqlPairImportTests.HasExactMigrationCompletion(reply, null, generation))
             throw new InvalidOperationException("Migration completion accepted an absent expected checkpoint.");
         Console.WriteLine("PASS configured migration exact submitted generation, readiness, retirement and Applied");
+    }
+
+    private static void CheckOldImageReadiness()
+    {
+        V1Deployment Fresh()
+        {
+            var deployment = MigrationBaseline.DeploymentTarget();
+            deployment.Metadata.NamespaceProperty = "fixture";
+            deployment.Metadata.Uid = "original";
+            deployment.Metadata.Generation = 2;
+            deployment.Status = new() { ObservedGeneration = 2, UpdatedReplicas = 1, ReadyReplicas = 1, AvailableReplicas = 1 };
+            return deployment;
+        }
+        var original = Fresh();
+        var container = original.Spec.Template.Spec.Containers.Single();
+        if (container.Image != MigrationBaseline.OldImage || container.ImagePullPolicy != "IfNotPresent")
+            throw new InvalidOperationException("Old image must be acquired by Kubernetes under its pinned reference.");
+        var baseline = new MigrationBaseline(original, new(), new());
+        if (!baseline.IsReady(Fresh())) throw new InvalidOperationException("Exact old-image readiness was refused.");
+        foreach (Action<V1Deployment> change in new Action<V1Deployment>[]
+        {
+            value => value.Status.ObservedGeneration--,
+            value => value.Status.UpdatedReplicas = 0,
+            value => value.Status.ReadyReplicas = 0,
+            value => value.Status.AvailableReplicas = 0
+        })
+        {
+            var current = Fresh();
+            change(current);
+            if (baseline.IsReady(current)) throw new InvalidOperationException("Pending or stale old-image rollout was accepted.");
+        }
+        foreach (Action<V1Deployment> change in new Action<V1Deployment>[]
+        {
+            value => value.Metadata.Uid = "foreign",
+            value => value.Metadata.Generation++,
+            value => value.Spec.Replicas = 0,
+            value => value.Spec.Template.Spec.Containers[0].Image = "fixture.invalid/other:exact"
+        })
+        {
+            var current = Fresh();
+            change(current);
+            try { _ = baseline.IsReady(current); }
+            catch (InvalidDataException) { continue; }
+            throw new InvalidOperationException("Changed old-image Deployment was accepted.");
+        }
+        Console.WriteLine("PASS configured Direct old-image readiness, exact generation and UID");
     }
 
     private static void CheckPublicationTiming()
@@ -145,7 +169,7 @@ internal static class DirectMigrationObservationControls
         repeated.CompleteRequest();
         repeated.Enter(PublicationTimingStage.OwnerLock);
         repeatedClock.Advance(TimeSpan.FromMilliseconds(42));
-        if (repeated.Receipt(repeated.FailureStage, CancelledPublication, SubmissionCancellationSample.LinkedOnly) != "OwnerLock 0 0 0 0 0 72 0 5 0 0 1 0 NoAmbiguousCommit 0 0 0 0 0 0 0 NotEntered Publication Cancelled 80 80 0 0 77 0 LinkedOnly")
+        if (repeated.Receipt(repeated.FailureStage, CancelledPublication, SubmissionCancellationSample.LinkedOnly) != "OwnerLock 0 0 0 0 0 72 0 5 0 0 1 0 NoAmbiguousCommit 0 0 0 0 0 0 NotEntered Publication Cancelled 80 80 0 0 77 0 LinkedOnly")
             throw new InvalidOperationException("Publication aggregate or completed prefix differed.");
         repeatedClock.Advance(TimeSpan.FromDays(42));
         repeated.Enter(PublicationTimingStage.Origin);
@@ -165,12 +189,7 @@ internal static class DirectMigrationObservationControls
             clock.Advance(TimeSpan.FromMilliseconds(10 + (int)phase));
         }
 
-        using (timing.Measure(SubmissionPrefixTimingStage.Documents))
-        {
-            clock.Advance(TimeSpan.FromMilliseconds(5));
-            using (timing.Measure(SubmissionPrefixTimingStage.DocumentReuseProbe)) clock.Advance(TimeSpan.FromMilliseconds(21));
-            using (timing.Measure(SubmissionPrefixTimingStage.DocumentReuseProbe)) clock.Advance(TimeSpan.FromMilliseconds(6));
-        }
+        using (timing.Measure(SubmissionPrefixTimingStage.Documents)) clock.Advance(TimeSpan.FromMilliseconds(32));
 
         using (timing.Measure(SubmissionPrefixTimingStage.Identity))
         {
@@ -184,7 +203,7 @@ internal static class DirectMigrationObservationControls
         timing.Enter(PublicationTimingStage.Preflight);
         clock.Advance(TimeSpan.FromMilliseconds(20));
         var receipt = timing.Receipt(timing.FailureStage, CancelledPublication, SubmissionCancellationSample.LinkedOnly);
-        if (receipt != "Preflight 95 20 0 0 0 0 0 0 0 0 0 0 NoAmbiguousCommit 10 11 12 32 30 27 15 ProviderUnwound Publication Cancelled 1 1 127 127 115 0 LinkedOnly")
+        if (receipt != "Preflight 95 20 0 0 0 0 0 0 0 0 0 0 NoAmbiguousCommit 10 11 12 32 30 15 ProviderUnwound Publication Cancelled 1 1 63 63 115 0 LinkedOnly")
             throw new InvalidOperationException("Submission prefix totals or nested provider durations differed.");
 
         using (timing.Measure(SubmissionPrefixTimingStage.Identity)) clock.Advance(TimeSpan.FromDays(42));
@@ -223,7 +242,7 @@ internal static class DirectMigrationObservationControls
         using (timing.Measure(SubmissionPrefixTimingStage.IdentityProvider))
         {
             var entered = timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Split(' ');
-            if (entered[21] != "ProviderAwait" || entered[26] != "80" || entered[27] != "0")
+            if (entered[20] != "ProviderAwait" || entered[25] != "48" || entered[26] != "0")
                 throw new InvalidOperationException("Active provider could not be distinguished from absent provider.");
         }
 
@@ -234,10 +253,10 @@ internal static class DirectMigrationObservationControls
         clock.Advance(TimeSpan.FromMilliseconds(17));
         timing.Pause();
         var result = timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Split(' ');
-        if (absent[21] != "NotEntered" || absent[26] != "0" || result[0] != "Boundary" ||
-            result[9] != "11" || result[10] != "17" || result[18] != "0" || result[20] != "0" ||
-            result[21] != "ProviderUnwound" || result[24] != "384" || result[25] != "384" ||
-            result[26] != "80" || result[27] != "80" || result[28] != "35" || result[29] != "7" ||
+        if (absent[20] != "NotEntered" || absent[25] != "0" || result[0] != "Boundary" ||
+            result[9] != "11" || result[10] != "17" || result[18] != "0" || result[19] != "0" ||
+            result[20] != "ProviderUnwound" || result[23] != "384" || result[24] != "384" ||
+            result[25] != "48" || result[26] != "48" || result[27] != "35" || result[28] != "7" ||
             PublicationFailureTiming.SampleCancellation(terminal, true, true) != SubmissionCancellationSample.CallerAndLinked ||
             PublicationFailureTiming.SampleCancellation(terminal, false, true) != SubmissionCancellationSample.LinkedOnly ||
             PublicationFailureTiming.SampleCancellation(terminal, true, false) != SubmissionCancellationSample.CallerOnly ||
@@ -248,7 +267,6 @@ internal static class DirectMigrationObservationControls
         var boundaries = new[]
         {
             SubmissionDeploymentBoundary.RequireSelect, SubmissionDeploymentBoundary.Accept,
-            SubmissionDeploymentBoundary.PendingProbe, SubmissionDeploymentBoundary.LockedMarker,
             SubmissionDeploymentBoundary.Handler, SubmissionDeploymentBoundary.Confirmation
         };
         var last = SubmissionDeploymentBoundary.None;
@@ -275,99 +293,7 @@ internal static class DirectMigrationObservationControls
             throw new InvalidOperationException("The next subject inherited the previous subject's completed frontier.");
         if (timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Contains("Frontier", StringComparison.Ordinal))
             throw new InvalidOperationException("Non-Deployment outcome exposed the Deployment frontier.");
-        timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
-        timing.CompleteDeployment();
-        timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
-        var lastConfirmation = SubmissionConfirmationBoundary.None;
-        foreach (var phase in new[] { SubmissionConfirmationBoundary.Setup, SubmissionConfirmationBoundary.Lock,
-                     SubmissionConfirmationBoundary.Load, SubmissionConfirmationBoundary.Write,
-                     SubmissionConfirmationBoundary.Capture, SubmissionConfirmationBoundary.Commit })
-        {
-            timing.EnterConfirmation(phase);
-            var active = timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly);
-            if (!active.EndsWith($" Frontier Handler Confirmation Confirm {lastConfirmation} {phase}", StringComparison.Ordinal))
-                throw new InvalidOperationException("Confirmation interruption lost the active boundary.");
-            timing.CompleteConfirmation();
-            var returned = timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly);
-            if (!returned.EndsWith($" Frontier Handler Confirmation Confirm {phase} None", StringComparison.Ordinal))
-                throw new InvalidOperationException("Confirmation return did not record the completed boundary.");
-            lastConfirmation = phase;
-        }
-        timing.CompleteDeployment();
-        if (timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly).Contains(" Confirm ", StringComparison.Ordinal))
-            throw new InvalidOperationException("A completed confirmation published an active confirmation suffix.");
-        timing.BeginDeploymentSubject();
-        timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
-        timing.CompleteDeployment();
-        timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
-        timing.EnterConfirmation(SubmissionConfirmationBoundary.Setup);
-        if (!timing.Receipt(null, deploymentFailure, SubmissionCancellationSample.LinkedOnly)
-            .EndsWith(" Frontier Handler Confirmation Confirm None Setup", StringComparison.Ordinal) ||
-            timing.Receipt(null, terminal, SubmissionCancellationSample.LinkedOnly).Contains(" Confirm ", StringComparison.Ordinal))
-            throw new InvalidOperationException("Confirmation diagnostics escaped the exact Deployment subject.");
         Console.WriteLine("PASS configured bounded typed terminal timing and cancellation controls");
-    }
-
-    private static async Task CheckCaptureBudgetTimingAsync()
-    {
-        var clock = new MigrationPodSnapshotControls.ManualClock();
-        var deployment = Haby.Domain.ApplicationDeploymentId.New();
-        var serialize = new Haby.Application.DurableOperationSerialization();
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var held = serialize.RunDeploymentAsync(deployment, async () =>
-        {
-            await release.Task;
-            return true;
-        }, default);
-        var armedAt = clock.GetTimestamp();
-        var candidate = serialize.RunDeploymentAsync(deployment, () =>
-        {
-            var timing = new PublicationFailureTiming(clock, armedAt);
-            var failure = new SubmissionTimingFailure(SubmissionFailureStage.Deployment, SubmissionFailureOutcome.Cancelled);
-            timing.BeginDeploymentSubject();
-            timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
-            timing.CompleteDeployment();
-            timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
-            timing.EnterConfirmation(SubmissionConfirmationBoundary.Write);
-            timing.CompleteConfirmation();
-            clock.Advance(TimeSpan.FromSeconds(29));
-            timing.EnterConfirmation(SubmissionConfirmationBoundary.Capture);
-            var incomplete = timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly);
-            if (!incomplete.EndsWith(" Confirm Write Capture", StringComparison.Ordinal))
-                throw new InvalidOperationException("Capture emitted timing before the typed failure.");
-            clock.Advance(TimeSpan.FromSeconds(4));
-            timing.MarkCaptureFailureObserved();
-            timing.Enter(PublicationTimingStage.Closure);
-            clock.Advance(TimeSpan.FromSeconds(9));
-            timing.Pause();
-            var fields = timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly).Split(' ');
-            if (fields.Length != 39 || fields[10] != "9000" || fields[28] != "42000" ||
-                fields[37] != "46000" || fields[38] != "4000")
-                throw new InvalidOperationException("Capture timing mixed serialized admission, unwind, or closure.");
-            timing.CompleteConfirmation();
-            timing.EnterConfirmation(SubmissionConfirmationBoundary.Commit);
-            if (!timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly)
-                .EndsWith(" Confirm Capture Commit", StringComparison.Ordinal))
-                throw new InvalidOperationException("Capture timing escaped its active phase.");
-            timing.BeginDeploymentSubject();
-            timing.EnterDeployment(SubmissionDeploymentBoundary.Handler);
-            timing.CompleteDeployment();
-            timing.EnterDeployment(SubmissionDeploymentBoundary.Confirmation);
-            timing.EnterConfirmation(SubmissionConfirmationBoundary.Write);
-            timing.CompleteConfirmation();
-            timing.EnterConfirmation(SubmissionConfirmationBoundary.Capture);
-            if (!timing.Receipt(null, failure, SubmissionCancellationSample.LinkedOnly)
-                .EndsWith(" Confirm Write Capture", StringComparison.Ordinal))
-                throw new InvalidOperationException("A new subject inherited a previous typed failure sample.");
-            return ValueTask.FromResult(true);
-        }, default);
-        if (candidate.IsCompleted)
-            throw new InvalidOperationException("Capture timing control did not wait for serialized admission.");
-        clock.Advance(TimeSpan.FromSeconds(17));
-        release.SetResult();
-        await held;
-        await candidate;
-        Console.WriteLine("PASS configured Capture timing includes serialized admission and excludes failure closure");
     }
 
     private static void CheckPureStagedLifecycle()
@@ -397,203 +323,9 @@ internal static class DirectMigrationObservationControls
         Console.WriteLine("PASS configured pure Staged: Submit 75s, functional 265s, cooperative 315s, launcher 320s");
     }
 
-    private static void CheckPreviousSourceLifecycle()
-    {
-        foreach (var previous in new[] { false, true })
-        {
-            var clock = new MigrationPodSnapshotControls.ManualClock();
-            var records = new List<string>();
-            using var lifetime = new ConfiguredLifecycle(clock: clock, report: records.Add, profile: previous ? ConfiguredLifecycle.Profile.PreviousSource : ConfiguredLifecycle.Profile.Standard);
-            var functional = previous ? 445 : 150;
-            var overall = previous ? 495 : 240;
-            Require(lifetime.Functional.Remaining == TimeSpan.FromSeconds(functional) &&
-                lifetime.Remaining == TimeSpan.FromSeconds(overall), "initial limits");
-
-            clock.Advance(TimeSpan.FromSeconds(functional - 2));
-            using var delivery = lifetime.Start(ConfiguredLifecycle.Kind.Delivery);
-            Require(delivery.Remaining == TimeSpan.FromSeconds(2), "delivery nested under Functional");
-            clock.Advance(TimeSpan.FromSeconds(2));
-            Require(lifetime.Functional.Token.IsCancellationRequested && delivery.Token.IsCancellationRequested &&
-                !lifetime.Token.IsCancellationRequested && delivery.Cause == "Functional", "Functional expiry");
-
-            using var cleanup = lifetime.Start(ConfiguredLifecycle.Kind.NamespaceCleanup);
-            Require(cleanup.Remaining == TimeSpan.FromSeconds(20) && !cleanup.Token.IsCancellationRequested,
-                "independent namespace cleanup");
-            clock.Advance(TimeSpan.FromSeconds(20));
-            Require(cleanup.Token.IsCancellationRequested && !lifetime.Token.IsCancellationRequested, "namespace cap");
-            clock.Advance(TimeSpan.FromSeconds(overall - functional - 20));
-            Require(lifetime.Token.IsCancellationRequested && lifetime.Remaining == TimeSpan.Zero, "outer expiry");
-            Require(records.Contains($"Q243 configured budget Overall Start 0 {overall * 1000} {overall * 1000} None"),
-                "untruncated startup evidence");
-        }
-
-        // Match the observed successor entry. The existing per-RPC request
-        // timer wins first only in the extended fixture; there is no renewal.
-        foreach (var previous in new[] { false, true })
-        {
-            var clock = new MigrationPodSnapshotControls.ManualClock();
-            using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { }, profile: previous ? ConfiguredLifecycle.Profile.PreviousSource : ConfiguredLifecycle.Profile.Standard);
-            clock.Advance(TimeSpan.FromMilliseconds(previous ? 112_846 : 85_870));
-            using var request = new CancellationTokenSource(TimeSpan.FromSeconds(previous ? 180 : 75), clock);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Functional.Token, request.Token);
-            var cancellationMilliseconds = previous ? 180_000 : 64_130;
-            clock.Advance(TimeSpan.FromMilliseconds(cancellationMilliseconds - 1));
-            Require(!linked.IsCancellationRequested, "request alive until first bound");
-            clock.Advance(TimeSpan.FromMilliseconds(1));
-            Require(linked.IsCancellationRequested && request.IsCancellationRequested == previous &&
-                lifetime.Functional.Token.IsCancellationRequested != previous, "existing request deadline ordering");
-        }
-        var admissionClock = new MigrationPodSnapshotControls.ManualClock();
-        using var admissionLifetime = new ConfiguredLifecycle(clock: admissionClock, report: _ => { }, profile: ConfiguredLifecycle.Profile.PreviousSource);
-        TimeSpan Remaining() => admissionLifetime.Functional.Remaining;
-        admissionClock.Advance(TimeSpan.FromMilliseconds(112_846 + 180_000 + 5_000));
-        Require(Remaining() == TimeSpan.FromMilliseconds(147_154) &&
-            PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
-            "observed successor entry plus full Submit and 5-second transport retains 63.154 seconds beyond the admission floor");
-        admissionClock.Advance(TimeSpan.FromMilliseconds(63_153));
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
-            "successor Wait above reserve threshold");
-        admissionClock.Advance(TimeSpan.FromMilliseconds(1));
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) is null,
-            "successor Wait exactly at reserve threshold");
-        admissionClock.Advance(TimeSpan.FromMilliseconds(1));
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(Remaining, admissionLifetime.Functional.Token) ==
-            MigrationWaitAdmissionFailure.InsufficientTime, "successor Wait below reserve threshold");
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(null, default) ==
-            MigrationWaitAdmissionFailure.MissingClock, "successor Wait missing budget");
-        using var cancelled = new CancellationTokenSource();
-        cancelled.Cancel();
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(
-            () => throw new InvalidOperationException("Cancelled admission sampled the clock."), cancelled.Token) ==
-            MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller already cancelled");
-        using var cancelsDuringSample = new CancellationTokenSource();
-        Require(PostgreSqlPairImportTests.MigrationSuccessorWaitAdmissionFailure(() =>
-            { cancelsDuringSample.Cancel(); return TimeSpan.FromSeconds(84); }, cancelsDuringSample.Token) ==
-            MigrationWaitAdmissionFailure.CallerCancelled, "successor Wait caller cancelled during budget sample");
-        Console.WriteLine("PASS configured PreviousSource lifecycle, successor Wait reserve and unchanged direct limits");
-
-    }
-
     private static void Require(bool condition, string fact)
     {
         if (!condition) throw new InvalidOperationException("Configured lifecycle differed: " + fact);
-    }
-
-    private static void CheckSuccessorSubmissionSample()
-    {
-        const string sentinel = "protected-successor-progress";
-        var generation = new GenerationRequest { DeploymentId = sentinel, Generation = 2 };
-        var original = new WorkloadSubmissionReply
-        {
-            Outcome = "cancelled",
-            Stage = "Deployment",
-            Reason = "cancelled",
-            RequiresInspection = true,
-            Progress = new() { DeploymentId = sentinel, Generation = 2, DesiredGeneration = 2, Total = 1 }
-        };
-        original.Progress.Members.Add(new WorkloadSubmissionMember
-        {
-            Component = "worker",
-            Workload = "main",
-            Submission = "notAttempted"
-        });
-
-        Verify("bound absent not-attempted inspection");
-        Verify("bound present confirmed inspection", reply =>
-        {
-            reply.Progress.Completed = 1;
-            reply.Progress.SubmittedId = "913b70b7-c4bb-4a56-8969-b2be9176c890";
-            reply.Progress.Members[0].Submission = "confirmed";
-            reply.Progress.Members[0].OperationId = sentinel;
-        });
-        Verify("bound absent pending inspection", reply =>
-        {
-            reply.Progress.Members[0].Submission = "pending";
-            reply.Progress.Members[0].OperationId = sentinel;
-        });
-        Verify("bound absent uncertain inspection", reply =>
-        {
-            reply.Progress.Members[0].Submission = "uncertain";
-            reply.Progress.Members[0].OperationId = sentinel;
-        });
-        Verify("unbound unknown unknown inspection", reply => reply.Progress.DeploymentId = "foreign");
-        Verify("unbound unknown unknown inspection", reply => reply.Progress.Generation--);
-        Verify("unbound unknown unknown inspection", reply => reply.Progress.DesiredGeneration++);
-        Verify("unbound unknown unknown inspection", reply => reply.Progress.Members.Add(reply.Progress.Members[0].Clone()));
-        Verify("unbound unknown unknown inspection", reply => reply.Progress.Members[0].Workload = sentinel);
-        Verify("absent unknown unknown inspection", reply => reply.Progress = null);
-        Verify("bound unknown unknown inspection", reply =>
-        {
-            reply.Progress.SubmittedId = sentinel;
-            reply.Progress.Members[0].Submission = sentinel;
-        });
-        Verify("bound absent unknown inspection", reply => reply.Progress.Members[0].OperationId = sentinel);
-        Verify(null, reply => reply.Outcome = "submitted");
-        Verify(null, reply => reply.Stage = "Identity");
-        Verify("no-reply unknown unknown unknown", noReply: true);
-        Console.WriteLine("PASS configured migration successor submission samples: 15 deterministic cases");
-
-        void Verify(string? expected, Action<WorkloadSubmissionReply>? mutate = null, bool noReply = false)
-        {
-            var clock = new MigrationPodSnapshotControls.ManualClock();
-            using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { });
-            clock.Advance(TimeSpan.FromSeconds(70));
-            var sample = new MigrationSuccessorSubmissionSample(clock, () => lifetime.Functional.Remaining);
-            clock.Advance(TimeSpan.FromSeconds(75));
-            var reply = original.Clone();
-            mutate?.Invoke(reply);
-            var expectedReply = reply.Clone();
-            var actual = sample.Finish(generation, noReply ? null : reply);
-            if (actual != (expected is null ? null : "75000 80000 5000 " + expected) || !reply.Equals(expectedReply))
-                throw new InvalidOperationException("Successor submission sample differs or changed the reply.");
-        }
-    }
-
-    private static void CheckSuccessorFailureEvidence()
-    {
-        const string privateText = "protected-successor-sentinel";
-        var receipt = new MigrationSuccessorEvidence();
-        var assertion = new InvalidOperationException(privateText);
-
-        receipt.Begin(MigrationSuccessorStage.Import);
-        receipt.Reply(ImportReply.OutcomeOneofCase.VersionContentConflict);
-        Require("Import response VersionContentConflict", assertion);
-        receipt.Begin(MigrationSuccessorStage.Plan);
-        receipt.Reply(PlanningStatus.UnsupportedShape);
-        Require("Plan response UnsupportedShape", assertion);
-        receipt.Begin(MigrationSuccessorStage.Check);
-        receipt.Reply((PlanningStatus)123456);
-        Require("Check response Other", assertion);
-        receipt.Begin(MigrationSuccessorStage.Commit);
-        receipt.Reply(CommitStatus.PlanStale);
-        Require("Commit response PlanStale", assertion);
-        receipt.Begin(MigrationSuccessorStage.CommitDeployment);
-        receipt.Compare(false, false);
-        Require("CommitDeployment boundary Missing", assertion);
-        receipt.Begin(MigrationSuccessorStage.CommitGeneration);
-        receipt.Compare(true, false);
-        Require("CommitGeneration boundary Different", assertion);
-        receipt.Begin(MigrationSuccessorStage.Submit);
-        Require("Submit no-reply rpc-cancelled", new RpcException(new(StatusCode.Cancelled, privateText)));
-        Require("Submit no-reply rpc-deadline", new RpcException(new(StatusCode.DeadlineExceeded, privateText)));
-        Require("Submit no-reply rpc-failed", new RpcException(new(StatusCode.Unavailable, privateText)));
-        Require("Submit no-reply caller-cancelled", new OperationCanceledException(privateText));
-        Require("Submit exception Unexpected", assertion);
-        receipt.Reply(new WorkloadSubmissionReply { Outcome = privateText });
-        Require("Submit response Other", assertion);
-        receipt.RefuseWaitAdmission(MigrationWaitAdmissionFailure.MissingClock);
-        Require("WaitAdmission boundary MissingClock", assertion);
-        receipt.RefuseWaitAdmission(MigrationWaitAdmissionFailure.InsufficientTime);
-        Require("WaitAdmission boundary InsufficientTime", assertion);
-        receipt.RefuseWaitAdmission(MigrationWaitAdmissionFailure.CallerCancelled);
-        Require("WaitAdmission boundary CallerCancelled", assertion);
-        Console.WriteLine("PASS configured migration successor failure controls: 15 deterministic cases");
-
-        void Require(string expected, Exception error)
-        {
-            if (receipt.Failure(error) != expected)
-                throw new InvalidOperationException("Migration successor failure evidence differed.");
-        }
     }
 
     private static async Task Check(string name, Action<GenerationRequest>? request = null, Action<WorkloadSubmissionReply>? first = null,

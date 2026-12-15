@@ -120,9 +120,7 @@ public sealed partial class OperatorHostIntegrationTests
                 role = PostgreSqlPairResourceAdmission.RoleName(new(EnvironmentRecordId.Parse(environment.RecordId), ApplicationRecordId.Parse(revision.ApplicationRecordId), ManifestLocalId.Create("app-login")));
                 if (native.Available)
                 {
-                    var changeJson = await native.Run(["changeset", "create", revision.ApplicationRecordId, revision.RevisionNumber.ToString(), "--expected-absence"]);
-                    var changeId = changeJson.GetProperty("data"u8).GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()!;
-                    var planned = await native.Run(["plan", "create", changeId]);
+                    var planned = await native.Run(["plan", "create", "operator.pair", "--version", "v1", "--expected-absence"]);
                     var planId = planned.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()!;
                     plan = (await client.GetPlanAsync(new() { PlanId = planId })).Plan;
                     Assert.Equal("operationGraph", planned.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("intendedWork"u8).GetProperty("status"u8).GetString());
@@ -133,15 +131,14 @@ public sealed partial class OperatorHostIntegrationTests
                         Assert.Contains($"Operation: {node.OperationId}; Resource: {node.ResourceId}; action: {node.ActionContract}; dependencies: {string.Join(", ", node.Dependencies)}", native.LastText);
                     var checkedPlan = await native.Run(["plan", "check", planId], outcome: "current");
                     AssertNativeGraph(checkedPlan.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("operations"u8), plan);
-                    var accepted = await native.Run(["changeset", "commit", changeId, "--plan", planId]);
+                    var accepted = await native.Run(["plan", "commit", planId]);
                     AssertNativeGraph(accepted.GetProperty("data"u8).GetProperty("desiredGeneration"u8).GetProperty("operations"u8), plan);
-                    commit = (await client.GetCommitAsync(new() { ChangeSetId = changeId })).Commit;
+                    commit = (await client.CommitPlanAsync(new() { PlanId = planId })).Commit;
                 }
                 else
                 {
-                    var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedAbsence });
-                    plan = (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Plan;
-                    commit = (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Commit;
+                    plan = (await client.CreatePlanAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedAbsence })).Plan;
+                    commit = (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Commit;
                 }
                 // An assignment changed after commit affects only future planning.
                 var pinnedGeneration = (await host.Services.GetRequiredService<IDurableDesiredStateCommitter>().FindGenerationAsync(
@@ -215,11 +212,12 @@ public sealed partial class OperatorHostIntegrationTests
                     if (mode == "retry")
                     {
                         var stopped = await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 });
-                        Assert.Equal(GenerationExecutionStatus.RetryableFailure, stopped.Status);
-                        Assert.Equal(OperationStatus.RetryableFailure, stopped.StopOutcome);
+                        await AssertPairAdmission(connection, commit, stopped);
                         Assert.Equal(1, stopped.Progress.Completed);
                         Assert.False(stopped.Progress.HasAppliedGeneration);
-                        Assert.Equal(Ordered(plan)[1].OperationId, stopped.StoppedOperationId);
+                        Assert.Equal(Ordered(plan)[1].OperationId, stopped.Progress.StoppedOperationId);
+                        var failed = Assert.Single(stopped.Progress.Nodes, n => n.Operation.Key.OperationId == stopped.Progress.StoppedOperationId);
+                        Assert.Equal(OperationAttemptOutcome.FailedBeforeDispatch, failed.LastAttemptOutcome);
                         Assert.Equal(3, stopped.Progress.Nodes.Count(n => n.Operation.State == OperationState.Pending));
                         Assert.Equal(2, stopped.Progress.Nodes.Sum(n => n.Operation.AttemptNumber));
                         var read = await client.GetGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 });
@@ -237,8 +235,15 @@ public sealed partial class OperatorHostIntegrationTests
                         if (native.Available) await native.Run(OperationArgs("execute", first), expectedExit: 2, outcome: "handlerUnavailable");
                         if (generationExecution)
                         {
-                            Assert.Equal(GenerationExecutionStatus.HandlerUnavailable, (await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 })).Status);
-                            if (native.Available) await native.Run(["deployment", "generation", "execute", commit.DeploymentId, "1"], expectedExit: 2, outcome: "handlerUnavailable");
+                            var admitted = await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 });
+                            await AssertPairAdmission(connection, commit, admitted);
+                            Assert.Equal(0, admitted.Progress.Completed);
+                            Assert.False(admitted.Progress.HasAppliedGeneration);
+                            if (native.Available)
+                            {
+                                var replay = await native.Run(["deployment", "generation", "execute", commit.DeploymentId, "1"], outcome: "alreadyAdmitted");
+                                Assert.Equal(admitted.ExecutionId, replay.GetProperty("data"u8).GetProperty("executionId"u8).GetString());
+                            }
                         }
                         await AssertPairCatalog(connection, 0, 0, 0, 0, applied: false);
                         await AssertPairExternalAbsent(target, role);
@@ -287,13 +292,14 @@ public sealed partial class OperatorHostIntegrationTests
                     Assert.Equal(mode != "uncertain", before.Progress.HasAppliedGeneration);
                     if (generationExecution)
                     {
-                        var expectedGeneration = mode != "uncertain" ? GenerationExecutionStatus.Succeeded : GenerationExecutionStatus.NeedsAttention;
-                        Assert.Equal(expectedGeneration, (await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 })).Status);
+                        var admitted = await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 });
+                        await AssertPairAdmission(connection, commit, admitted);
+                        Assert.Equal(before.Progress, admitted.Progress);
                         if (native.Available)
                         {
                             await native.Run(["deployment", "generation", "get", commit.DeploymentId, "1"]);
-                            await native.Run(["deployment", "generation", "execute", commit.DeploymentId, "1"], expectedExit: mode != "uncertain" ? 0 : 1,
-                                outcome: mode != "uncertain" ? "succeeded" : "needsAttention");
+                            var replay = await native.Run(["deployment", "generation", "execute", commit.DeploymentId, "1"], outcome: "alreadyAdmitted");
+                            Assert.Equal(admitted.ExecutionId, replay.GetProperty("data"u8).GetProperty("executionId"u8).GetString());
                         }
                         Assert.Equal(before, await client.GetGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 }));
                     }
@@ -373,12 +379,15 @@ public sealed partial class OperatorHostIntegrationTests
         var snapshot = await client.GetGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 });
         if (generationExecution)
         {
+            // The earlier exact-operation invocation has already admitted this generation.
+            var request = new GenerationRequest { DeploymentId = commit.DeploymentId, Generation = 1 };
             if (native.Available)
-                await native.Run(["deployment", "generation", "execute", commit.DeploymentId, "1"], expectedExit: uncertain ? 1 : 0,
-                    outcome: uncertain ? "needsAttention" : "succeeded");
-            else Assert.Equal(uncertain ? GenerationExecutionStatus.NeedsAttention : GenerationExecutionStatus.Succeeded,
-                (await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 })).Status);
-            var after = await client.GetGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 });
+            {
+                var accepted = await native.Run(["deployment", "generation", "execute", commit.DeploymentId, "1"], outcome: "alreadyAdmitted");
+                Assert.Equal(await PairExecutionId(connection, commit), accepted.GetProperty("data"u8).GetProperty("executionId"u8).GetString());
+            }
+            else await AssertPairAdmission(connection, commit, await client.ExecuteGenerationAsync(request));
+            var after = await client.GetGenerationAsync(request);
             Assert.Equal(snapshot.DesiredGeneration, after.DesiredGeneration);
             Assert.Equal(uncertain ? 4 : 5, after.Progress.Completed);
             Assert.Equal(!uncertain, after.Progress.HasAppliedGeneration);
@@ -401,11 +410,31 @@ public sealed partial class OperatorHostIntegrationTests
         {
             var history = await PairHistory(client, plan, commit);
             var identities = await PairIdentities(connection);
-            Assert.Equal(uncertain ? GenerationExecutionStatus.NeedsAttention : GenerationExecutionStatus.Succeeded,
-                (await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 })).Status);
+            var repeated = await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = 1 });
+            await AssertPairAdmission(connection, commit, repeated);
+            Assert.Equal(uncertain ? 4 : 5, repeated.Progress.Completed);
+            Assert.Equal(!uncertain, repeated.Progress.HasAppliedGeneration);
             Assert.Equal(history, await PairHistory(client, plan, commit));
             Assert.True(identities == await PairIdentities(connection), "Repeat changed retained output/material identities.");
         }
+    }
+
+    private static async Task<string> PairExecutionId(string connection, DurableCommitSummary commit)
+    {
+        await using var verify = PairContext(connection);
+        var claim = await verify.DeploymentExecutions.AsNoTracking().SingleAsync(row =>
+            row.DeploymentId == Guid.Parse(commit.DeploymentId) && row.Generation == commit.Generation);
+        return claim.Id.ToString();
+    }
+
+    private static async Task AssertPairAdmission(string connection, DurableCommitSummary commit, GenerationExecutionReply reply)
+    {
+        Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, reply.Status);
+        Assert.Equal(await PairExecutionId(connection, commit), reply.ExecutionId);
+        Assert.False(reply.HasStopOutcome);
+        Assert.False(reply.HasStoppedOperationId);
+        Assert.Equal(commit.DeploymentId, reply.Progress.DeploymentId);
+        Assert.Equal(commit.Generation, reply.Progress.Generation);
     }
 
     private static async Task<string> PairSnapshot(string connection)

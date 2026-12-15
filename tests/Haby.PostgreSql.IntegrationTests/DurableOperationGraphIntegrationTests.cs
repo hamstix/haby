@@ -12,7 +12,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class ExactActionAdmissionTests
 {
-    private async Task<(string Connection, DurablePlan Plan, DurableChangeSetCommit Commit)> GraphCase(QueueBoundary boundary, Func<string, DurablePlan, Task>? beforeCommit = null)
+    private async Task<(string Connection, DurablePlan Plan, DurablePlanCommit Commit)> GraphCase(QueueBoundary boundary, Func<string, DurablePlan, Task>? beforeCommit = null)
     {
         var database = "graph_" + Guid.NewGuid().ToString("N");
         await using (var admin = new NpgsqlConnection(fixture.ConnectionString))
@@ -38,17 +38,16 @@ public sealed partial class ExactActionAdmissionTests
             """);
         var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), catalog, TimeProvider.System).ExecuteAsync(payload, "tester")).ManifestRevisionRef;
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, revision,
-            new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-        var plan = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, revision,
+            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Id, default));
         Assert.Equal(0, boundary.Calls);
         // Planning code can change after calculation; Commit accepts the exact saved graph.
         boundary.PlannedName = "changed-planner";
         if (beforeCommit is not null) await beforeCommit(connection, plan);
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-            .CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+        var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
         Assert.Equal(0, boundary.Calls);
         return (connection, plan, commit);
     }
@@ -94,6 +93,7 @@ public sealed partial class ExactActionAdmissionTests
                 Assert.Equal(mode == "cancel", stopped.Canceled);
             }
         }
+        if (mode == "retry") await RequireExactProgressRosterAsync(scenario.Connection, id, gen);
         Assert.Equal(mode == "uncertain" ? 2 : 1, boundary.Calls);
         Assert.DoesNotContain(boundary.Effects, e => e.StartsWith("30-independent", StringComparison.Ordinal));
         await AssertGraphCatalog(scenario.Connection, 1, null, mode is "uncertain" or "crash" ? 2 : 1);
@@ -148,6 +148,76 @@ public sealed partial class ExactActionAdmissionTests
         await AssertGraphCatalog(scenario.Connection, 3, 1, 3);
     }
 
+    private static async Task RequireExactProgressRosterAsync(string connection,
+        ApplicationDeploymentId deployment, DeploymentGeneration generation)
+    {
+        await using var composition = Services(connection, new QueueBoundary(), installed: false, codec: false);
+        var runner = composition.GetRequiredService<DurableGenerationRunner>();
+        var contexts = composition.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        var before = (await runner.ProgressAsync(deployment, generation, default))!;
+        var confirmed = before.Nodes.Single(node => node.Operation.Key.OperationId.Value == "10-first");
+        Assert.Equal(DurableAttemptOutcome.Succeeded, confirmed.LastAttemptOutcome);
+
+        await using (var arrange = await contexts.CreateDbContextAsync())
+        {
+            var pending = await arrange.DurableOperations.AsNoTracking().SingleAsync(row => row.OperationId == "30-independent");
+            await GraphSql(connection, """
+                ALTER TABLE durable_create_operations DISABLE TRIGGER USER;
+                DELETE FROM durable_create_operations WHERE operation_id = '30-independent';
+                ALTER TABLE durable_create_operations ENABLE TRIGGER USER;
+                """);
+            try
+            {
+                await Assert.ThrowsAsync<InvalidDataException>(() => runner.ProgressAsync(deployment, generation, default).AsTask());
+            }
+            finally
+            {
+                arrange.DurableOperations.Add(pending);
+                await arrange.SaveChangesAsync();
+            }
+        }
+
+        // Break and restore original Resource provenance in this owned fixture.
+        await GraphSql(connection, """
+            ALTER TABLE resource_management DISABLE TRIGGER USER;
+            UPDATE resource_management SET origin = 'Referenced', authority = 'ConsumptionOnly';
+            ALTER TABLE resource_management ENABLE TRIGGER USER;
+            """);
+        try
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(() => runner.ProgressAsync(deployment, generation, default).AsTask());
+        }
+        finally
+        {
+            await GraphSql(connection, """
+                ALTER TABLE resource_management DISABLE TRIGGER USER;
+                UPDATE resource_management SET origin = 'Provisioned', authority = 'Provisioned';
+                ALTER TABLE resource_management ENABLE TRIGGER USER;
+                """);
+        }
+
+        // The current attempt must belong to this operation and generation.
+        var attempt = confirmed.Operation.AttemptId!.Value;
+        await GraphSql(connection, "ALTER TABLE durable_create_operations DISABLE TRIGGER USER");
+        try
+        {
+            await GraphSql(connection, """
+                UPDATE durable_create_operations SET current_attempt_id = 'ffffffff-ffff-ffff-ffff-ffffffffffff' WHERE operation_id = '10-first';
+                """);
+            await Assert.ThrowsAsync<InvalidDataException>(() => runner.ProgressAsync(deployment, generation, default).AsTask());
+        }
+        finally
+        {
+            await GraphSql(connection, $"""
+                UPDATE durable_create_operations SET current_attempt_id = '{attempt:D}' WHERE operation_id = '10-first';
+                """);
+            await GraphSql(connection, "ALTER TABLE durable_create_operations ENABLE TRIGGER USER");
+        }
+        var restored = (await runner.ProgressAsync(deployment, generation, default))!;
+        Assert.Equal(before.Nodes.Select(node => node.Operation.Key), restored.Nodes.Select(node => node.Operation.Key));
+        Assert.Equal(before.Nodes.Select(node => node.LastAttemptOutcome), restored.Nodes.Select(node => node.LastAttemptOutcome));
+    }
+
     private static async Task GraphSql(string connection, string sql)
     {
         await using var database = new NpgsqlConnection(connection); await database.OpenAsync();
@@ -169,15 +239,15 @@ public sealed partial class ExactActionAdmissionTests
         {
             Assert.Equal(0, await context.ApplicationDeployments.AsNoTracking().CountAsync());
             Assert.Equal(0, await context.DeploymentGenerations.AsNoTracking().CountAsync());
-            Assert.Equal(0, await context.ChangeSetCommits.AsNoTracking().CountAsync());
+            Assert.Equal(0, await context.DeploymentPlanCommits.AsNoTracking().CountAsync());
             Assert.Equal(0, await context.DurableOperations.AsNoTracking().CountAsync());
             Assert.Equal(1, await context.DurablePlans.AsNoTracking().CountAsync());
         }
         Assert.Equal(0, boundary.Calls);
         await GraphSql(connection, "ALTER TABLE durable_create_operations DROP CONSTRAINT test_reject_pending");
         await using var act = Services(connection, boundary);
-        var committed = Assert.IsType<DurableCommitResult.Committed>(await act.GetRequiredService<IDurableDesiredStateCommitter>()
-            .CommitAsync(plan.ChangeSetId, plan.Id, "tester", default)).Commit;
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(act.GetRequiredService<IDurableDesiredStateCommitter>());
+        var committed = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
         Assert.Equal(3, (await act.GetRequiredService<DurableGenerationRunner>().RunAsync(committed.DeploymentId, committed.Generation, default)).Progress!.Completed);
         await AssertGraphCatalog(connection, 3, 1, 3);
     }

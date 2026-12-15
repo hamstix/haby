@@ -25,7 +25,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var pause = new PauseCorrectiveOwnerLock();
         await using var stale = Services(scenario.Connection, scenario.Time, internalActions: true, commandInterceptor: pause);
         var old = ConfiguredActions(stale, deployment, identity).ExecuteAsync(pending, default).AsTask();
-        DurableChangeSetCommit accepted;
+        DurablePlanCommit accepted;
         try
         {
             await pause.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -55,7 +55,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         deployment.BeforeRead = async token => { entered.TrySetResult(); await release.Task.WaitAsync(token); };
         var old = initial.ObserveRolloutAsync(scenario.Commit, "inflight-old-read", OneRound, default).AsTask();
-        DurableChangeSetCommit accepted;
+        DurablePlanCommit accepted;
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -105,7 +105,7 @@ public sealed partial class DurableDeploymentPlanningTests
             }
         }
         var old = OldAcceptanceAsync();
-        DurableChangeSetCommit accepted;
+        DurablePlanCommit accepted;
         try
         {
             await pause.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -139,42 +139,43 @@ public sealed partial class DurableDeploymentPlanningTests
         var revision = await ImportUpdate(services, envelope, "competing-correction");
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        async Task<(DeploymentChangeSet Change, DurablePlan Plan)> CaptureAsync()
+        async Task<DurablePlan> CaptureAsync()
         {
-            var change = (await planner.CreateCorrectiveChangeSetAsync(scenario.Environment, revision.ApplicationRecordId, revision,
-                new(scenario.Commit.DeploymentId, scenario.Commit.Generation), Guid.CreateVersion7(), "operator", default)).ChangeSet!;
-            var plan = await planner.CreateOperatorPlanAsync(change.Id, "operator", default, handlers);
-            Assert.Equal(DurablePlanStatus.Planned, plan.Status); return (change, plan.Plan!);
+            var plan = await planner.CreateDirectPlanAsync(scenario.Environment, revision,
+                new DeploymentPrecondition.ExpectedGeneration(scenario.Commit.Generation), "operator", handlers, default,
+                correctiveDeployment: scenario.Commit.DeploymentId);
+            Assert.Equal(DurablePlanStatus.Planned, plan.Status); return plan.Plan!;
         }
         var first = await CaptureAsync(); var second = await CaptureAsync();
         await using var a = InternalServices(scenario.Connection, scenario.Time);
         await using var b = InternalServices(scenario.Connection, scenario.Time);
         var outcomes = await Task.WhenAll(
-            ((PostgreSqlDurableDesiredStateCommitter)a.GetRequiredService<IDurableDesiredStateCommitter>()).CommitOperatorAsync(first.Change.Id, first.Plan.Id, "operator", default, handlers).AsTask(),
-            ((PostgreSqlDurableDesiredStateCommitter)b.GetRequiredService<IDurableDesiredStateCommitter>()).CommitOperatorAsync(second.Change.Id, second.Plan.Id, "operator", default, handlers).AsTask());
+            ((PostgreSqlDurableDesiredStateCommitter)a.GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(first.Id, "operator", default, handlers).AsTask(),
+            ((PostgreSqlDurableDesiredStateCommitter)b.GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(second.Id, "operator", default, handlers).AsTask());
         var winner = Assert.Single(outcomes.OfType<DurableCommitResult.Committed>()).Commit;
-        Assert.IsType<DurableCommitResult.ChangeSetStale>(Assert.Single(outcomes, x => x is not DurableCommitResult.Committed));
+        Assert.Equal(PlanCommitStaleReason.DeploymentPreconditionChanged,
+            Assert.IsType<DurableCommitResult.PlanStale>(Assert.Single(outcomes, x => x is not DurableCommitResult.Committed)).Reason);
         Assert.Equal(scenario.Commit.Generation.Value + 1, winner.Generation.Value); Assert.Equal(0, deployment.Writes);
         await using var read = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Equal(2, await read.DeploymentGenerations.CountAsync());
-        Assert.Equal(1, await read.ChangeSetCommits.CountAsync(x => x.ChangeSetId == Guid.Parse(first.Change.Id.ToString()) || x.ChangeSetId == Guid.Parse(second.Change.Id.ToString())));
+        Assert.Equal(1, await read.DeploymentPlanCommits.CountAsync(x => x.PlanId == Guid.Parse(first.Id.ToString()) || x.PlanId == Guid.Parse(second.Id.ToString())));
         var owner = await read.ApplicationDeployments.AsNoTracking().SingleAsync(); Assert.Equal(winner.Generation.Value, owner.DesiredGeneration); Assert.Null(owner.AppliedGeneration);
         var original = await read.DurableOperations.AsNoTracking().SingleAsync(x => x.OperationId == pending.OperationId.Value && x.Generation == scenario.Commit.Generation.Value);
         Assert.Equal("Pending", original.State); Assert.Equal(0, original.AttemptNumber); Assert.Null(original.DispatchedAt);
     }
 
-    private static async Task<DurableChangeSetCommit> AcceptFenceCorrectionAsync(ServiceProvider services, InternalScenario scenario, JsonNode envelope)
+    private static async Task<DurablePlanCommit> AcceptFenceCorrectionAsync(ServiceProvider services, InternalScenario scenario, JsonNode envelope)
     {
         envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:fenced-correction";
         var revision = await ImportUpdate(services, envelope, "fenced-correction");
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        var change = (await planner.CreateCorrectiveChangeSetAsync(scenario.Environment, revision.ApplicationRecordId, revision,
-            new(scenario.Commit.DeploymentId, scenario.Commit.Generation), Guid.CreateVersion7(), "operator", default)).ChangeSet!;
-        var plan = await planner.CreateOperatorPlanAsync(change.Id, "operator", default, handlers);
+        var plan = await planner.CreateDirectPlanAsync(scenario.Environment, revision,
+                new DeploymentPrecondition.ExpectedGeneration(scenario.Commit.Generation), "operator", handlers, default,
+                correctiveDeployment: scenario.Commit.DeploymentId);
         Assert.Equal(DurablePlanStatus.Planned, plan.Status);
         return Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
-            .CommitOperatorAsync(change.Id, plan.Plan!.Id, "operator", default, handlers)).Commit;
+            .CommitDirectPlanAsync(plan.Plan!.Id, "operator", default, handlers)).Commit;
     }
 
     private sealed class PauseCorrectiveOwnerLock : DbCommandInterceptor

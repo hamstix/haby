@@ -29,15 +29,39 @@ public sealed class CliCommandTests
     }
 
     [Fact]
-    public async Task Import_correction_cannot_ignore_committed_flags_when_expected_uncommitted_is_selected()
+    public async Task Corrective_plan_requires_an_exact_incomplete_generation_before_client_creation()
     {
         var factory = new FakeFactory(); using var output = new StringWriter(); using var error = new StringWriter();
         var cli = new CliApplication(new Endpoint("http://localhost"), factory, output, error, configEnvironment: new MissingConfig());
-        Assert.Equal(CliApplication.UsageError, await cli.RunAsync(["changeset", "import", "create", "019a2b70-1234-7123-8123-123456789abc", "1",
-            "--input", "unused.json", "--environment-record-id", "019a2b70-1234-7123-8123-123456789abc",
-            "--corrects-request", Guid.NewGuid().ToString(), "--correction-reason", "explicit-retry", "--expected-uncommitted",
-            "--expected-deployment", "019a2b70-1234-7123-8123-123456789abc", "--expected-generation", "0"]));
+        Assert.Equal(CliApplication.UsageError, await cli.RunAsync(["plan", "create", "019a2b70-1234-7123-8123-123456789abc", "1",
+            "--corrective-deployment", "019a2b70-1234-7123-8123-123456789abc", "--expected-absence"]));
         Assert.Equal(0, factory.Created);
+    }
+
+    [Fact]
+    public async Task Provision_retry_passes_exact_provider_observation_to_the_API_without_executing()
+    {
+        var factory = new FakeFactory();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var cli = new CliApplication(new Endpoint("http://localhost"), factory, output, error, configEnvironment: new MissingConfig());
+        const string deployment = "019a2b70-1234-7123-8123-123456789abc";
+        const string environment = "019a2b70-1235-7123-8123-123456789abc";
+        const string attempt = "019a2b70-1236-7123-8123-123456789abc";
+        var stamp = new string('a', 64);
+        Assert.Equal(0, await cli.RunAsync(["operation", "retry", deployment, "7", "account-create",
+            "--environment-record-id", environment, "--expected-attempt-id", attempt, "--observation-id", stamp, "-o", "json"]));
+        var sent = Assert.IsType<ProvisionRecoveryDecisionRequest>(factory.Client.ProvisionDecision);
+        Assert.Equal(new OperationRequest { DeploymentId = deployment, Generation = 7, OperationId = "account-create" }, sent.Key);
+        Assert.Equal(environment, sent.EnvironmentRecordId);
+        Assert.Equal(attempt, sent.ExpectedAttemptId);
+        Assert.Equal(stamp, sent.ObservationId);
+        Assert.Equal(ProvisionDecisionBasis.RetryAuthorized, sent.Basis);
+        Assert.Equal(1, factory.Created);
+        using var reply = JsonDocument.Parse(output.ToString());
+        Assert.Equal("operation retry", reply.RootElement.GetProperty("command").GetString());
+        Assert.Equal("retryAuthorized", reply.RootElement.GetProperty("data").GetProperty("receipt").GetProperty("basis").GetString());
+        Assert.Empty(error.ToString());
     }
 
     [Theory]
@@ -49,7 +73,7 @@ public sealed class CliCommandTests
     {
         var factory = new FakeFactory(); using var output = new StringWriter(); using var error = new StringWriter();
         var cli = new CliApplication(new Endpoint(null), factory, output, error);
-        var args = new[] { "changeset", "create", "019a2b70-1234-7123-8123-123456789abc", "1" }.Concat(flags.Split(' ', StringSplitOptions.RemoveEmptyEntries)).ToArray();
+        var args = new[] { "plan", "create", "019a2b70-1234-7123-8123-123456789abc", "1" }.Concat(flags.Split(' ', StringSplitOptions.RemoveEmptyEntries)).ToArray();
         Assert.Equal(CliApplication.UsageError, await cli.RunAsync(args)); Assert.Equal(0, factory.Created);
     }
 
@@ -83,9 +107,6 @@ public sealed class CliCommandTests
 
     private sealed class FakeClient : IRegistryClient
     {
-        public Task<ResourceImportRequestReply> StageResourceImportAsync(CreateResourceImportChangeSetRequest request, CancellationToken token) => throw new NotSupportedException();
-        public Task<ResourceImportRequestReply> CreateResourceImportChangeSetAsync(CreateResourceImportChangeSetRequest request, CancellationToken token) => throw new NotSupportedException();
-        public Task<ResourceImportRequestReply> GetResourceImportRequestAsync(ResourceImportRequestKey request, CancellationToken token) => throw new NotSupportedException();
         public Task<GenerationReadinessReply> WaitGenerationAsync(GenerationWaitRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<GenerationBatchReadinessReply> WaitGenerationBatchAsync(GenerationBatchWaitRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<GenerationReadinessReply> ResumeGenerationAsync(GenerationResumeRequest request, CancellationToken token) => throw new NotSupportedException();
@@ -158,22 +179,14 @@ public sealed class CliCommandTests
         public ImportReply? ImportResult { get; set; }
         public GetRevisionReply? GetResult { get; set; }
         public PreviewDatabaseReply? PreviewResult { get; set; }
-        public Task<PlanningReply> CreateCorrectiveChangeSetAsync(CreateCorrectiveChangeSetRequest request, CancellationToken token) => throw new NotSupportedException();
-        public Task<PlanningReply> CreateChangeSetAsync(CreateChangeSetRequest request, CancellationToken cancellationToken) =>
-            throw new NotImplementedException();
-        public Task<PlanningReply> GetChangeSetAsync(ChangeSetRequest request, CancellationToken cancellationToken) =>
-            throw new NotImplementedException();
-        public Task<PlanningReply> CreatePlanAsync(ChangeSetRequest request, CancellationToken cancellationToken) =>
+        public Task<CommitReply> CommitPlanAsync(PlanRequest request, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<PlanningReply> CreatePlanAsync(CreatePlanRequest request, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
         public Task<PlanningReply> GetPlanAsync(PlanRequest request, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
         public Task<PlanningReply> CheckPlanAsync(PlanRequest request, CancellationToken cancellationToken) =>
-            throw new NotImplementedException();
-        public Task<PlanningReply> ClosePlanAsync(PlanRequest request, CancellationToken cancellationToken) =>
-            throw new NotImplementedException();
-        public Task<CommitReply> CommitDesiredStateAsync(CommitDesiredStateRequest request, CancellationToken cancellationToken) =>
-            throw new NotImplementedException();
-        public Task<CommitReply> GetCommitAsync(ChangeSetRequest request, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
         public Task<WorkloadSubmissionReply> SubmitGenerationAsync(GenerationRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<GenerationExecutionReply> ExecuteGenerationAsync(GenerationRequest request, CancellationToken cancellationToken) => throw new NotImplementedException();
@@ -185,6 +198,18 @@ public sealed class CliCommandTests
             throw new NotImplementedException();
         public Task<RecoveryReply> InspectOperationRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<RecoveryReply> AssignExistingOperationAsync(AssignExistingOperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<ProvisionRecoveryReply> InspectProvisionRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<ProvisionRecoveryReply> AcceptProvisionRecoveryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public ProvisionRecoveryDecisionRequest? ProvisionDecision { get; private set; }
+        public Task<ProvisionRecoveryReply> AuthorizeProvisionRetryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken)
+        {
+            ProvisionDecision = request;
+            return Task.FromResult(new ProvisionRecoveryReply
+            {
+                Status = ProvisionRecoveryOutcome.Recorded,
+                Receipt = new() { Key = request.Key, AttemptId = request.ExpectedAttemptId, Basis = request.Basis }
+            });
+        }
         public Task<EnvironmentReply> CreateEnvironmentAsync(EnvironmentNameRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<EnvironmentReply> GetEnvironmentAsync(EnvironmentNameRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ListEnvironmentsReply> ListEnvironmentsAsync(ListEnvironmentsRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();

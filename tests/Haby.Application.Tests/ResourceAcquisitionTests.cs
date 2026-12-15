@@ -83,8 +83,8 @@ public sealed class ResourceAcquisitionTests
         var firstRequest = Guid.NewGuid(); var secondRequest = Guid.NewGuid();
         var a = Node(First, ResourceAcquisitionMode.ImportUseAndRetain, "first-import");
         var b = Node(Second, ResourceAcquisitionMode.ImportUseAndRetain, "second-import");
-        var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain, Input) { ImportRequestId = firstRequest },
-            new(Second, ResourceAcquisitionMode.ImportUseAndRetain, Input) { ImportRequestId = secondRequest }]);
+        var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain, Input) { ImportGroupId = firstRequest },
+            new(Second, ResourceAcquisitionMode.ImportUseAndRetain, Input) { ImportGroupId = secondRequest }]);
         var graph = new DurableOperationGraph([a, b]) { Acquisitions = intent };
         Assert.Equal(2, graph.ObservationGroups.Count);
         Assert.Equal(graph, DurableOperationGraphCodec.Decode(DurableOperationGraphCodec.Encode(graph)));
@@ -93,7 +93,7 @@ public sealed class ResourceAcquisitionTests
             Acquisitions = intent,
             ObservationGroups = [new("mixed", ResourceAcquisitionMode.ImportUseAndRetain, [a.Id, b.Id])]
         }));
-        var coupled = new ResourceAcquisitionIntent(intent.Resources.Select(x => x with { ImportRequestId = firstRequest }));
+        var coupled = new ResourceAcquisitionIntent(intent.Resources.Select(x => x with { ImportGroupId = firstRequest }));
         Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Encode(new([a, b])
         {
             Acquisitions = coupled,
@@ -105,10 +105,13 @@ public sealed class ResourceAcquisitionTests
     public void Opaque_import_request_survives_codec_and_cannot_authorize_other_acquisition_modes()
     {
         var request = Guid.NewGuid();
-        var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain) { ImportRequestId = request }]);
-        Assert.Equal(intent, ResourceAcquisitionIntentCodec.Decode(ResourceAcquisitionIntentCodec.Encode(intent)));
-        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Reference, Input) { ImportRequestId = request }]));
-        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain) { ImportRequestId = Guid.Empty }]));
+        var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain) { ImportGroupId = request }]);
+        var encoded = ResourceAcquisitionIntentCodec.Encode(intent);
+        Assert.Contains($"\"ImportRequestId\":\"{request:D}\"", encoded, StringComparison.Ordinal);
+        Assert.DoesNotContain("ImportGroupId", encoded, StringComparison.Ordinal);
+        Assert.Equal(intent, ResourceAcquisitionIntentCodec.Decode(encoded));
+        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Reference, Input) { ImportGroupId = request }]));
+        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain) { ImportGroupId = Guid.Empty }]));
         var capability = OperationContractId.Create("sample.fixture-management/v1");
         var managed = new ResourceAcquisitionIntent(intent.Resources.Select(x => x with { ManagementCapability = capability }));
         Assert.NotEqual(intent, managed);
@@ -133,7 +136,7 @@ public sealed class ResourceAcquisitionTests
         var deletion = Assert.IsType<ManifestCandidateResult.Valid>(candidate).Candidate.Declaration.Spec.Resources[First];
         Assert.Equal(ResourceDeletionPolicy.Delete, deletion.DeletionPolicy);
         var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain)
-        { ImportRequestId = Guid.NewGuid(), ManagementCapability = fixture.Capability }]);
+        { ImportGroupId = Guid.NewGuid(), ManagementCapability = fixture.Capability }]);
         var inputs = Inputs with { Acquisitions = intent };
         var retained = inputs.Providers.Declaration.Spec.Resources[First];
         var admission = new DurableActionAdmission(new DurableActionRegistry([fixture], [], managementCapabilities: [fixture]));

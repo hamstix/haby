@@ -31,8 +31,7 @@ public sealed partial class ExactActionAdmissionTests(PostgreSqlFixture fixture)
         var connection = new NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Database = name }.ConnectionString;
         var boundary = new QueueBoundary();
         DurablePlan plan;
-        DeploymentChangeSet change;
-        DurableChangeSetCommit committed;
+        DurablePlanCommit committed;
         await using (var services = Services(connection, boundary))
         {
             await services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
@@ -60,27 +59,26 @@ public sealed partial class ExactActionAdmissionTests(PostgreSqlFixture fixture)
             var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
                 services.GetRequiredService<IManifestImportStore>(), catalog, TimeProvider.System).ExecuteAsync(payload, "tester"))
                 .ManifestRevisionRef;
-            var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-            change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, revision,
-                new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-            plan = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
-            Assert.NotNull(plan);
+            var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, revision,
+                new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
             Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Id, default));
             Assert.Equal(0, boundary.Calls);
         }
         await using (var missing = Services(connection, boundary, installed: false))
         {
-            var planner = missing.GetRequiredService<IDurableDeploymentPlanner>();
+            var planner = missing.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
             Assert.Equal(plan, await planner.FindPlanAsync(plan.Id, default));
-            Assert.Equal(DurablePlanStatus.ProviderCapabilityMismatch, (await planner.CreatePlanAsync(change.Id, "tester", default)).Status);
+            Assert.Equal(DurablePlanStatus.ProviderCapabilityMismatch, (await planner.CreateDirectPlanAsync(plan.Inputs.Environment, plan.Inputs.Revision,
+                new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Status);
             Assert.Equal(DurablePlanCurrentStatus.PlanInputUnavailable, await planner.CheckPlanAsync(plan.Id, default));
-            Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await missing.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(change.Id, plan.Id, "tester", default));
+            Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(missing.GetRequiredService<IDurableDesiredStateCommitter>())
+                .CommitDirectPlanAsync(plan.Id, "tester", default));
         }
         await using (var restored = Services(connection, boundary))
         {
-            committed = Assert.IsType<DurableCommitResult.Committed>(await restored.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+            committed = Assert.IsType<DurableCommitResult.Committed>(await Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(restored.GetRequiredService<IDurableDesiredStateCommitter>())
+                .CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
             Assert.Equal(plan.Inputs, (await restored.GetRequiredService<IDurableDesiredStateCommitter>()
                 .FindGenerationAsync(committed.DeploymentId, committed.Generation, default))!.Inputs);
         }

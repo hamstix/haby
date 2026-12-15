@@ -1,5 +1,13 @@
 # Initial downstream Reference admission (275-E)
 
+> **Historical planning examples.** The current Host and CLI use direct Plans
+> under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
+> [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
+> and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
+> for current commands and request shapes. The
+> [Provider authoring guide](provider-authoring.md) starts with a credentialless
+> Reference and covers the current public registration and verification path.
+
 The existing authenticated operator API admits an initial Reference Resource stage
 with configuration-only Components and local Bindings. It uses the shared
 ChangeSet -> Plan -> Commit -> Execute pipeline and ordinary confirmed outputs.

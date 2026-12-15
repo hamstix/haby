@@ -43,8 +43,7 @@ public class PostgreSqlCheckpointTests
         var fixture = await Fixture.Create(new RecordingProvisioner());
         fixture.Desired.SetProviderAlias(fixture.Environment.RecordId, ProviderAlias.Create("main"),
             new ProviderResolution("provider", 1, "other"));
-        var change = fixture.ChangeSet();
-        Assert.IsType<PlanChangeSetResult.ProviderCapabilityMismatch>(fixture.Desired.Plan(change.Id, "actor"));
+        Assert.IsType<CheckpointPlanResult.ProviderCapabilityMismatch>(fixture.Propose());
         Assert.Empty(fixture.Desired.Generations);
     }
 
@@ -191,14 +190,13 @@ public class PostgreSqlCheckpointTests
             return new Fixture(desired, environment, new PostgreSqlCheckpointExecutor(desired, revisions, fake),
                 imported.ManifestRevisionRef);
         }
-        public DeploymentChangeSet ChangeSet() => Assert.IsType<CreateChangeSetResult.Created>(
-            Desired.CreateChangeSet(Environment.RecordId, _revision.ApplicationRecordId, _revision,
-                new DeploymentPrecondition.ExpectedAbsence(), "actor")).ChangeSet;
+        public CheckpointPlanResult Propose() => Desired.Plan(Environment.RecordId, _revision.ApplicationRecordId, _revision,
+            new DeploymentPrecondition.ExpectedAbsence(), "actor");
+
         public ApplicationDeploymentGeneration Commit()
         {
-            var change = ChangeSet();
-            var plan = Assert.IsType<PlanChangeSetResult.Planned>(Desired.Plan(change.Id, "actor")).Plan;
-            Assert.IsType<CommitDesiredStateResult.Committed>(Desired.Commit(change.Id, plan.Id, "actor"));
+            var plan = Assert.IsType<CheckpointPlanResult.Planned>(Propose()).Plan;
+            Assert.IsType<CommitDesiredStateResult.Committed>(Desired.Commit(plan.Id, "actor"));
             return Assert.Single(Desired.Generations);
         }
     }

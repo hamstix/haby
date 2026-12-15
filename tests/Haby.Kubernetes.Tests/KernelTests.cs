@@ -52,8 +52,7 @@ public sealed class KernelTests
         {
             ExpectedUid = "saved-uid",
             LastConfirmed = projection,
-            Target = projection,
-            TakeoverOperation = Guid.NewGuid()
+            Target = projection
         };
         var live = Object(original);
         live["spec"]!["selector"] = new JsonObject { ["matchLabels"] = new JsonObject { ["app"] = "installed" } };
@@ -75,7 +74,6 @@ public sealed class KernelTests
             if (deletion) metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z";
             else metadata["ownerReferences"] = JsonNode.Parse(
                 """[{"apiVersion":"apps/v1","kind":"Deployment","name":"foreign","uid":"foreign-uid","controller":true}]"""u8);
-            metadata["annotations"]![OperationKey] = action.TakeoverOperation!.Value.ToString("N");
             var patchApi = new FakeApi((request, _) => request.Method == HttpMethod.Get ? Reply(200, changed) : Reply(500));
             var write = await Kernel(action, patchApi).ExecuteAsync(action);
             Assert.Equal(KernelOutcome.Conflict, write.Outcome);

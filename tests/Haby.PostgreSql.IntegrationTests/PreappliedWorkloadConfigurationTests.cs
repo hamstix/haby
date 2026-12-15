@@ -175,9 +175,8 @@ public sealed partial class DurableDeploymentPlanningTests
             {
                 await AssignPreparationProfile(services, environment, true);
                 var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-                var change = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, revision,
-                    new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-                var planned = await planner.CreateInternalPlanAsync(change.Id, "tester", default, services.GetServices<IInternalActionHandler>().ToArray());
+                var planned = await planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
+                    "tester", services.GetServices<IInternalActionHandler>().ToArray(), default, mode: DeploymentAdmissionMode.Internal);
                 Assert.Equal(DurablePlanStatus.ConfigurationRefused, planned.Status);
                 Assert.Contains(planned.ConfigurationReport!.Diagnostics, d => d.Code == "profile.secret-reference.unavailable");
                 await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();

@@ -1,5 +1,14 @@
 # Workload adoption implementation and independent review cards
 
+> Historical cards for #328–331. The commands and PreviousSource steps below
+> describe the superseded workflow. Use [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md)
+> and the [operator guide](alpha-operator-local.md) for the current direct Plan.
+> Supply the complete target manifest and set `workloads.mode` to `adopt-or-create`
+> in the acquisition JSON. Run `plan create`, optionally `plan check`, then
+> `plan commit` by Plan ID. The normal generation execution, submission and
+> Wait operations apply the declared target and expose its result. Selected
+> configuration documents use ordinary authorized delivery.
+
 Authority: [ADR-066](../adr/0066-workload-adoption-and-explicit-resource-authority.md),
 ADRs 026/033/035/049/050/051/053/061/062/064/065, current CONTRIBUTING and ROADMAP P3.
 Tracking: [#327](https://github.com/hamstix/haby/issues/327). Slices: [A / #328](https://github.com/hamstix/haby/issues/328), [B / #329](https://github.com/hamstix/haby/issues/329), [C / #330](https://github.com/hamstix/haby/issues/330), [D / #331](https://github.com/hamstix/haby/issues/331). These are implementation tasks, not claims of completed behavior.
@@ -104,8 +113,8 @@ planner, and unsupported runtime admission staying closed.
 
 ### Preview an adoption Plan
 
-Use the generated operator `CreateChangeSet` API with ExpectedAbsence and the full
-stored Application revision. Put the installation request in
+Call the generated operator `CreatePlan` API with the Environment, ExpectedAbsence
+and the full stored Application revision. Put the installation request in
 `acquisitions.workload_adoption`. Select `PreviousSource` or `HabyDelivery`
 explicitly and give every Workload member its Component, Workload, exact Provider
 instance and configuration revision, and the namespace from its selected Placement.
@@ -132,7 +141,7 @@ reserved ownership or bootstrap fields refuse. No raw object bodies enter the Pl
 The PreviousSource preview requires the existing image and does not request Haby
 bootstrap or configuration delivery.
 
-A preview creates only immutable ChangeSet and Plan evidence. Executable adoption
+A preview saves immutable Plan evidence. Executable adoption
 requires the exact adapter actions and a fresh matching baseline at Commit.
 The adoption fields and individual action receipts use existing Plan and journal
 storage. No catalog migration or reset is required.
@@ -233,21 +242,18 @@ startup, readiness/retirement, no bypass via legacy mode and honest runtime evid
 
 ### Running the generated API sequence
 
-1. Use the authenticated `ManifestOperator.Import` RPC for the complete Application
-   envelope. For protected imports, stage the typed import request with
-   `StageResourceImport` in the same Environment for that exact revision. Retain the
-   request ID. Keep the existing database and login available.
-2. Call `CreateChangeSet` with expected absence, the full revision reference,
-   exact Resource acquisition members and typed Workload adoption membership.
+1. Use the authenticated `ManifestOperator.Import` RPC for the complete
+   Application envelope. Keep the existing database and login available.
+2. Call `CreatePlan` with expected absence, the full revision reference,
+   exact Resource acquisition groups and typed Workload adoption membership.
    Choose `HabyDelivery` or `PreviousSource` explicitly. The supported two-stage
    successor starts with no Haby documents selected on the PreviousSource
    Workload. Its component may already declare the documents it will select
-   at transition. A Reference uses its registered input contract.
-   Management authority, if required, is a separate
-   typed selection on the relevant import member.
-3. Call `CreatePlan`, read the expected identities and rollout preview, then call
-   `CheckPlan`. Change the Plan if meaningful baseline state has drifted before
-   authorization. Call `CommitDesiredState` with that exact ChangeSet and Plan.
+   at transition. Reference uses its registered input contract. Management
+   authority requires a separate typed selection for the relevant Import member.
+3. Read the expected identities and rollout preview, then call `CheckPlan`.
+   Create a new Plan if the relevant baseline has drifted before authorization.
+   Call `CommitPlan` with the exact current Plan ID.
 4. Call `ExecuteGeneration` for the committed deployment and generation. Verify
    `ResourcesReady` and that the generation is awaiting Workload advance. Stop the
    previous Workload manager and keep its configuration source serving existing
@@ -260,8 +266,8 @@ startup, readiness/retirement, no bypass via legacy mode and honest runtime evid
    the account receives no Haby configuration permission.
 6. For the PreviousSource successor, import the complete new revision with an
    updated image and selected startup documents. Keep the exact Resource,
-   Placement, Workload and unrelated settings. Create an ordinary ChangeSet
-   with the exact current Applied generation, then Plan, Check and Commit.
+   Placement, Workload and unrelated settings. Create a Plan with the exact
+   current Applied generation, then Check and Commit by Plan ID.
    Submit and wait for the successor. The Host confirms the existing account
    and activates delivery for the selected documents before dispatching the
    same-UID target. Leave the old source available until all affected clients
@@ -270,8 +276,8 @@ startup, readiness/retirement, no bypass via legacy mode and honest runtime evid
 The CLI can inspect a Plan with `habyctl plan get <plan-id>` and check it with
 `habyctl plan check <plan-id>`. Use the generated API for typed acquisition
 membership and the explicit handoff. The ordinary successor uses
-`habyctl changeset create <application-record-id> <revision-number> --expected-generation <generation>`
-and the existing Plan and Commit commands. The #320 operator rehearsal and CLI
+`habyctl plan create <application-record-id> <revision-number> --expected-generation <generation>`,
+then `plan check` and `plan commit` by Plan ID. The #320 operator rehearsal and CLI
 integration remain separate.
 
 Existing Deployment rollout strategy, readiness, scheduling capacity and
@@ -302,7 +308,7 @@ with a 42-second minimum for the first successor Wait and a 35-second minimum
 for repeats. The cadence and checkpoint read may spend only the time above the
 repeat minimum and both reserves. A useful repeat needs at least 77 seconds
 after checking the checkpoint, while a full 55-second request needs 97 seconds.
-The repeat minimum reflects local Wait measurements of roughly 31–37 seconds
+The repeat minimum reflects local Wait measurements of roughly 31РІР‚вЂњ37 seconds
 and does not predict hosted completion. The scenario requires readiness, retirement and
 Applied before verifying authorized delivery. Direct and the production Host
 default use the existing 30-second Wait limit.

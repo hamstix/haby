@@ -28,26 +28,18 @@ public sealed record DurablePlanningInputs(EnvironmentRecordId Environment, Envi
     }
 }
 
-/// <summary>A Plan is immutable; closure is stored separately from its original record.</summary>
-public sealed record DurablePlan(DeploymentPlanId Id, DeploymentChangeSetId ChangeSetId,
+/// <summary>A Plan is an immutable proposal for one deployment.</summary>
+public sealed record DurablePlan(DeploymentPlanId Id,
     DurablePlanningInputs Inputs, string Fingerprint, DateTimeOffset CreatedAt,
-    DateTimeOffset ExpiresAt, string ActorId, DateTimeOffset? ClosedAt, string? ClosedByActorId)
+    DateTimeOffset ExpiresAt, string ActorId)
 {
     public DurableOperationGraph Graph { get; init; } = null!;
+    public DeploymentPrecondition? Precondition { get; init; }
 }
-
-public enum DurableChangeSetCreateStatus
-{
-    Created, EnvironmentNotFound, RevisionNotFound, RevisionNotOwnedByApplication,
-    ExpectedGenerationUnsupported, ImportNotSupported, InvalidInput, ReferenceNotSupported,
-    AliasNotResolved, ProviderRevisionUnavailable, ProviderCapabilityMismatch, UnsupportedShape
-}
-
-public sealed record DurableChangeSetCreateResult(DurableChangeSetCreateStatus Status, DeploymentChangeSet? ChangeSet = null);
 
 public enum DurablePlanStatus
 {
-    Planned, ChangeSetNotFound, ChangeSetStale, RevisionNotFound, AliasNotResolved,
+    Planned, InvalidInput, EnvironmentNotFound, PlanStale, RevisionNotFound, AliasNotResolved,
     ProviderRevisionUnavailable, ProviderCapabilityMismatch, UnsupportedShape, ConfigurationRefused, PlanInputUnavailable, ImportNotSupported, ReferenceNotSupported
 }
 
@@ -56,66 +48,38 @@ public sealed record DurablePlanResult(DurablePlanStatus Status, DurablePlan? Pl
     internal WorkloadUpdateRefusal? UpdateRefusal { get; init; }
 }
 
-public enum DurablePlanCloseStatus { Closed, AlreadyClosed, PlanNotFound }
 public enum DurablePlanCurrentStatus
 {
-    Current, PlanNotFound, Closed, Expired, ChangeSetStale, PlanStale, PlanInputUnavailable
+    Current, PlanNotFound, Expired, PlanStale, PlanInputUnavailable
 }
 
 public interface IDurableDeploymentPlanner
 {
-    /// <summary>Explicit acquisition intake. Additive transitions declare only new Resources and retain
-    /// server-derived baseline inputs. Import declarations reference separately protected requests,
-    /// never caller-selected prepared inputs or credential references.</summary>
-    ValueTask<DurableChangeSetCreateResult> CreateAcquisitionChangeSetAsync(EnvironmentRecordId environment,
-        ApplicationRecordId application, ManifestRevisionRef revision, DeploymentPrecondition precondition,
-        ResourceAcquisitionIntent acquisitions, string actor, CancellationToken token) =>
-        ValueTask.FromResult(new DurableChangeSetCreateResult(DurableChangeSetCreateStatus.ReferenceNotSupported));
-
-    ValueTask<DurableChangeSetCreateResult> CreateImportChangeSetAsync(EnvironmentRecordId environment,
-        ApplicationRecordId application, ManifestRevisionRef revision, ResourceImportIntent intent,
-        string actorId, CancellationToken cancellationToken) =>
-        ValueTask.FromResult(new DurableChangeSetCreateResult(DurableChangeSetCreateStatus.ImportNotSupported));
-
-    ValueTask<DurableChangeSetCreateResult> CreateCorrectiveChangeSetAsync(EnvironmentRecordId environment,
-        ApplicationRecordId application, ManifestRevisionRef revision, CorrectiveChangeSetIntent correction, Guid requestId,
-        string actor, CancellationToken token) => ValueTask.FromResult(new DurableChangeSetCreateResult(DurableChangeSetCreateStatus.UnsupportedShape));
-
-    ValueTask<DurableChangeSetCreateResult> CreateChangeSetAsync(EnvironmentRecordId environment,
-        ApplicationRecordId application, ManifestRevisionRef revision, DeploymentPrecondition precondition,
-        string actorId, CancellationToken cancellationToken);
-    ValueTask<DurablePlanResult> CreatePlanAsync(DeploymentChangeSetId changeSetId, string actorId,
-        CancellationToken cancellationToken);
-    ValueTask<DeploymentChangeSet?> FindChangeSetAsync(DeploymentChangeSetId id, CancellationToken cancellationToken);
     ValueTask<DurablePlan?> FindPlanAsync(DeploymentPlanId id, CancellationToken cancellationToken);
-    ValueTask<DurablePlanCloseStatus> ClosePlanAsync(DeploymentPlanId id, string actorId,
-        CancellationToken cancellationToken);
     ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId id, CancellationToken cancellationToken);
 }
 
 /// <summary>An immutable desired generation and its exact non-secret Plan inputs.</summary>
 public sealed record DurableDesiredGeneration(ApplicationDeploymentId DeploymentId,
     DeploymentGeneration Generation, DesiredPresence Presence, DurablePlanningInputs Inputs, DeploymentPlanId PlanId,
-    DeploymentChangeSetId ChangeSetId, DateTimeOffset AcceptedAt, string ActorId)
+    DateTimeOffset AcceptedAt, string ActorId)
 {
     public DurableOperationGraph Graph { get; init; } = null!;
 }
 
-public sealed record DurableChangeSetCommit(DeploymentChangeSetId ChangeSetId, DeploymentPlanId PlanId,
+public sealed record DurablePlanCommit(DeploymentPlanId PlanId,
     ApplicationDeploymentId DeploymentId, DeploymentGeneration Generation, DateTimeOffset CommittedAt,
     string ActorId);
+
+public enum PlanCommitStaleReason { DeploymentPreconditionChanged, FrozenInputsChanged }
 
 public abstract record DurableCommitResult
 {
     private DurableCommitResult() { }
-    public sealed record Committed(DurableChangeSetCommit Commit) : DurableCommitResult;
-    public sealed record ChangeSetNotFound : DurableCommitResult;
+    public sealed record Committed(DurablePlanCommit Commit) : DurableCommitResult;
     public sealed record PlanNotFound : DurableCommitResult;
-    public sealed record PlanDoesNotBelongToChangeSet : DurableCommitResult;
-    public sealed record Closed : DurableCommitResult;
     public sealed record Expired : DurableCommitResult;
-    public sealed record ChangeSetStale(DeploymentGeneration? ActualGeneration) : DurableCommitResult;
-    public sealed record PlanStale : DurableCommitResult;
+    public sealed record PlanStale(PlanCommitStaleReason Reason) : DurableCommitResult;
     public sealed record ExecutionInProgress : DurableCommitResult;
     public sealed record PlanInputUnavailable : DurableCommitResult;
     public sealed record UnsupportedPrecondition : DurableCommitResult;
@@ -125,10 +89,6 @@ public abstract record DurableCommitResult
 /// <summary>Internal durable desired-state boundary; it does not execute Providers.</summary>
 public interface IDurableDesiredStateCommitter
 {
-    ValueTask<DurableCommitResult> CommitAsync(DeploymentChangeSetId changeSetId,
-        DeploymentPlanId planId, string actorId, CancellationToken cancellationToken);
-    ValueTask<DurableChangeSetCommit?> FindCommitAsync(DeploymentChangeSetId changeSetId,
-        CancellationToken cancellationToken);
     ValueTask<DurableDesiredGeneration?> FindGenerationAsync(ApplicationDeploymentId deploymentId,
         DeploymentGeneration generation, CancellationToken cancellationToken);
 }

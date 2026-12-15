@@ -1,23 +1,21 @@
+using System.Text.Json;
 using Haby.Operator.Contracts;
 
 namespace Haby.Cli;
 
-internal sealed record CliChangeSet(string ChangeSetId, string EnvironmentRecordId, CliReference Reference,
-    string Precondition, string CreatedAtUtc, string TechnicalActorId)
+internal sealed record CliPlan(string PlanId, string EnvironmentRecordId, string EnvironmentId,
+    CliReference Reference, CliProviderInput[] ProviderInputs, string Fingerprint, string CreatedAtUtc, string ExpiresAtUtc,
+    string TechnicalActorId, CliPlanDescription IntendedWork, CliPlannedOperation[] Operations)
 {
     public long? ExpectedGeneration { get; init; }
-    public CliCorrectionIntent? Correction { get; init; }
-}
-internal sealed record CliPlan(string PlanId, string ChangeSetId, string EnvironmentRecordId, string EnvironmentId,
-    CliReference Reference, CliProviderInput[] ProviderInputs, string Fingerprint, string CreatedAtUtc, string ExpiresAtUtc,
-    string TechnicalActorId, string? ClosedAtUtc, string? ClosedByTechnicalActorId, CliPlanDescription IntendedWork, CliPlannedOperation[] Operations)
-{
     public CliWorkloadReview? WorkloadDescription { get; init; }
     public bool RequiresSeparateWorkloadAdvance { get; init; }
     public CliCorrectivePlan? Correction { get; init; }
+    public CliWorkloadAcquisition[]? WorkloadAcquisitions { get; init; }
     public CliReusedResource[] ReusedResources { get; init; } = [];
     public CliReusedResource[] RetainedResources { get; init; } = [];
 }
+internal sealed record CliWorkloadAcquisition(string Format, JsonElement Preview);
 internal sealed record CliReusedResource(string ResourceId, string ManagementId, long SourceGeneration, bool Reintroduced);
 internal sealed record CliPlannedOperation(string OperationId, string ResourceId, string ActionContract, string[] Dependencies)
 { public string? TargetName { get; init; } }
@@ -25,7 +23,7 @@ internal sealed record CliPlanDescription(string Status, CliIntendedAction? Acti
 internal sealed record CliIntendedAction(string Kind, string ResourceId, string ResourceType,
     CliIntendedActionTarget Target);
 internal sealed record CliIntendedActionTarget(string Name);
-internal sealed record CliPlanningData(CliChangeSet? ChangeSet, CliPlan? Plan)
+internal sealed record CliPlanningData(CliPlan? Plan)
 {
     public string[] ConfigurationErrorCodes { get; init; } = [];
 }
@@ -38,15 +36,11 @@ internal static partial class PlanningPresentation
         PlanningStatus.Found => "found",
         PlanningStatus.Planned => "planned",
         PlanningStatus.Current => "current",
-        PlanningStatus.Closed => "closed",
-        PlanningStatus.AlreadyClosed => "alreadyClosed",
         PlanningStatus.InvalidRequest => "invalidRequest",
         PlanningStatus.EnvironmentNotFound => "environmentNotFound",
         PlanningStatus.RevisionNotFound => "revisionNotFound",
         PlanningStatus.RevisionNotOwnedByApplication => "revisionNotOwnedByApplication",
         PlanningStatus.UnsupportedPrecondition => "unsupportedPrecondition",
-        PlanningStatus.ChangeSetNotFound => "changeSetNotFound",
-        PlanningStatus.ChangeSetStale => "changeSetStale",
         PlanningStatus.AliasNotResolved => "aliasNotResolved",
         PlanningStatus.ProviderRevisionUnavailable => "providerRevisionUnavailable",
         PlanningStatus.ProviderCapabilityMismatch => "providerCapabilityMismatch",
@@ -64,7 +58,7 @@ internal static partial class PlanningPresentation
     internal static int Exit(string command, PlanningReply reply)
     {
         _ = Outcome(reply.Status);
-        if (reply.Status == PlanningStatus.ConfigurationRefused && (reply.Plan is not null || reply.ChangeSet is not null))
+        if (reply.Status == PlanningStatus.ConfigurationRefused && reply.Plan is not null)
             throw new InvalidDataException("Configuration refusal contains forbidden content.");
         if (reply.ConfigurationErrorCodes.Count > 100 ||
             reply.Status != PlanningStatus.ConfigurationRefused && reply.ConfigurationErrorCodes.Count != 0 ||
@@ -79,32 +73,48 @@ internal static partial class PlanningPresentation
             throw new InvalidDataException("Invalid configuration refusal metadata.");
         // Reading an existing immutable Plan succeeds even when checking it would reject execution.
         if (command == "plan get" && reply.Plan is not null) return CliApplication.Success;
-        return reply.Status is PlanningStatus.Created or PlanningStatus.Found or PlanningStatus.Planned or PlanningStatus.Current ||
-            command == "plan close" && reply.Status is PlanningStatus.Closed or PlanningStatus.AlreadyClosed
+        return reply.Status is PlanningStatus.Created or PlanningStatus.Found or PlanningStatus.Planned or PlanningStatus.Current
             ? CliApplication.Success : CliApplication.Rejected;
     }
 
     internal static CliPlanningData Data(PlanningReply reply) => new(
-        reply.ChangeSet is not { } change ? null : new CliChangeSet(change.ChangeSetId, change.EnvironmentRecordId,
-            new CliReference(change.Reference.ApplicationRecordId, change.Reference.RevisionNumber),
-            change.Precondition == PlanningPrecondition.ExpectedAbsence ? "expectedAbsence"
-                : change.Precondition == PlanningPrecondition.ExpectedGeneration && change.HasExpectedGeneration && change.ExpectedGeneration > 0 ? "expectedGeneration"
-                : throw new InvalidDataException("Unsupported server precondition."), change.CreatedAtUtc, change.TechnicalActorId)
-        { ExpectedGeneration = change.HasExpectedGeneration ? change.ExpectedGeneration : null, Correction = Correction(change) },
-        reply.Plan is not { } plan ? null : new CliPlan(plan.PlanId, plan.ChangeSetId, plan.EnvironmentRecordId,
+        reply.Plan is not { } plan ? null : new CliPlan(plan.PlanId, plan.EnvironmentRecordId,
             plan.EnvironmentId, new CliReference(plan.Reference.ApplicationRecordId, plan.Reference.RevisionNumber),
             ProviderInputs(plan.ProviderInputs),
-            plan.Fingerprint, plan.CreatedAtUtc, plan.ExpiresAtUtc, plan.TechnicalActorId,
-            plan.HasClosedAtUtc ? plan.ClosedAtUtc : null,
-            plan.HasClosedByTechnicalActorId ? plan.ClosedByTechnicalActorId : null, Description(plan.IntendedWork), Operations(plan.Operations))
+            plan.Fingerprint, plan.CreatedAtUtc, plan.ExpiresAtUtc, plan.TechnicalActorId, Description(plan.IntendedWork), Operations(plan.Operations))
         {
+            ExpectedGeneration = plan.HasExpectedGeneration ? plan.ExpectedGeneration : null,
             WorkloadDescription = WorkloadReview(plan.WorkloadDescription),
             ReusedResources = Reuse(plan.ReusedResources),
             RetainedResources = Reuse(plan.RetainedResources),
             Correction = Correction(plan.Correction),
+            WorkloadAcquisitions = WorkloadAcquisitions(plan.WorkloadAdoption),
             RequiresSeparateWorkloadAdvance = plan.RequiresSeparateWorkloadAdvance
         })
     { ConfigurationErrorCodes = reply.ConfigurationErrorCodes.ToArray() };
+
+    private static CliWorkloadAcquisition[]? WorkloadAcquisitions(IReadOnlyCollection<AcquisitionPayload> payloads)
+    {
+        if (payloads.Count == 0) return null;
+        if (payloads.Count > 32) throw new InvalidDataException("Too many Workload acquisition previews.");
+        return payloads.Select(payload =>
+        {
+            if (payload.Format is not { Length: > 0 and <= 128 } || payload.Format.Any(char.IsControl) ||
+                payload.Json is not { Length: > 0 and <= 32768 })
+                throw new InvalidDataException("Invalid Workload acquisition preview.");
+            try
+            {
+                using var document = JsonDocument.Parse(payload.Json);
+                if (document.RootElement.ValueKind != JsonValueKind.Object)
+                    throw new InvalidDataException("Invalid Workload acquisition preview.");
+                return new CliWorkloadAcquisition(payload.Format, document.RootElement.Clone());
+            }
+            catch (JsonException)
+            {
+                throw new InvalidDataException("Invalid Workload acquisition preview.");
+            }
+        }).ToArray();
+    }
 
     internal static CliReusedResource[] Reuse(IEnumerable<ReusedResourceSummary> reuse) =>
         reuse.Select(r => new CliReusedResource(r.ResourceId, r.ManagementId, r.SourceGeneration, r.Reintroduced)).ToArray();
@@ -162,17 +172,9 @@ internal sealed partial class CliTextPresenter
         var data = PlanningPresentation.Data(reply);
         _output.WriteLine(PlanningPresentation.Outcome(reply.Status));
         foreach (var code in data.ConfigurationErrorCodes) _output.WriteLine(code);
-        if (data.ChangeSet is { } change)
-        {
-            _output.WriteLine($"ChangeSet: {change.ChangeSetId}; Environment record: {change.EnvironmentRecordId}");
-            _output.WriteLine($"Revision: {change.Reference.ApplicationRecordId} {change.Reference.RevisionNumber}; precondition: {change.Precondition}");
-            if (change.Correction is { } intent)
-                _output.WriteLine($"Correction: deployment {intent.DeploymentId}; expected incomplete generation {intent.ExpectedIncompleteDesiredGeneration}.");
-            _output.WriteLine($"Created UTC: {change.CreatedAtUtc}; technical actor: {change.TechnicalActorId}");
-        }
         if (data.Plan is { } plan)
         {
-            _output.WriteLine($"Plan: {plan.PlanId}; ChangeSet: {plan.ChangeSetId}");
+            _output.WriteLine($"Plan: {plan.PlanId}");
             _output.WriteLine($"Environment: {plan.EnvironmentId}; record: {plan.EnvironmentRecordId}");
             _output.WriteLine($"Revision: {plan.Reference.ApplicationRecordId} {plan.Reference.RevisionNumber}");
             foreach (var node in plan.Operations)
@@ -182,11 +184,16 @@ internal sealed partial class CliTextPresenter
             foreach (var resource in plan.RetainedResources)
                 _output.WriteLine($"Retain Resource: {resource.ResourceId}; management: {resource.ManagementId}; original generation: {resource.SourceGeneration}; no external deletion or drift check");
             PrintWorkloadReview(plan.WorkloadDescription);
+            if (plan.WorkloadAcquisitions is { } acquisitions)
+                foreach (var acquisition in acquisitions)
+                    _output.WriteLine($"Workload acquisition ({acquisition.Format}): {acquisition.Preview}");
             if (plan.Correction is { } correction) PrintCorrection(correction);
             if (plan.RequiresSeparateWorkloadAdvance)
                 _output.WriteLine("Execute proves ResourcesReady. Workload advance requires a separate authorized Submit for this exact generation.");
             foreach (var provider in plan.ProviderInputs) PrintProviderInput(provider);
-            _output.WriteLine("Intended work only; no Provider preflight, proof of absence or execution guarantee. Commit validation still applies.");
+            _output.WriteLine(plan.WorkloadAcquisitions is null
+                ? "Intended work only; no Provider preflight, proof of absence or execution guarantee. Commit validation still applies."
+                : "Plan-time observations do not guarantee execution. Commit and execution validation still apply.");
             if (plan.IntendedWork.Action is { } action)
                 _output.WriteLine($"Intended action: Create; Resource: {action.ResourceId}; type: {action.ResourceType}; target: {action.Target.Name}");
             else if (plan.IntendedWork.Status == "operationGraph")
@@ -195,8 +202,6 @@ internal sealed partial class CliTextPresenter
                 _output.WriteLine($"Single-action detail unavailable: {plan.IntendedWork.Status}. Review the operation graph above.");
             _output.WriteLine($"Fingerprint: {plan.Fingerprint}");
             _output.WriteLine($"Created UTC: {plan.CreatedAtUtc}; expires UTC: {plan.ExpiresAtUtc}; technical actor: {plan.TechnicalActorId}");
-            if (plan.ClosedAtUtc is not null)
-                _output.WriteLine($"Closed UTC: {plan.ClosedAtUtc}; technical actor: {plan.ClosedByTechnicalActorId}");
         }
         return exit;
     }

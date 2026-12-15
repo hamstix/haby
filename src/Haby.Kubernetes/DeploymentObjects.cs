@@ -22,6 +22,9 @@ internal static class DeploymentObjects
         var p = i.Target;
         var nodes = new JsonObject(); foreach (var (k, v) in p.NodeSelector) nodes[k] = v;
         var pulls = new JsonArray(); foreach (var name in p.ImagePullSecrets) pulls.Add(new JsonObject { ["name"] = name });
+        JsonObject Selector() => i.CreateSelector is { } labels
+            ? new(labels.Select(pair => KeyValuePair.Create<string, JsonNode?>(pair.Key, JsonValue.Create(pair.Value))))
+            : Labels(i);
         var body = new JsonObject
         {
             ["apiVersion"] = "apps/v1",
@@ -33,28 +36,35 @@ internal static class DeploymentObjects
                 ["minReadySeconds"] = p.MinReadySeconds,
                 ["progressDeadlineSeconds"] = p.ProgressDeadlineSeconds,
                 ["strategy"] = Strategy(p),
-                ["selector"] = new JsonObject { ["matchLabels"] = Labels(i) },
+                ["selector"] = new JsonObject { ["matchLabels"] = Selector() },
                 ["template"] = new JsonObject
                 {
-                    ["metadata"] = new JsonObject { ["labels"] = Labels(i) },
+                    ["metadata"] = new JsonObject { ["labels"] = Selector() },
                     ["spec"] = new JsonObject { ["containers"] = new JsonArray(new JsonObject { ["name"] = p.Container, ["image"] = p.Image }), ["nodeSelector"] = nodes, ["imagePullSecrets"] = pulls },
                 },
             },
         };
-        DeploymentPortsAndProbes.Create(body["spec"]!["template"]!["spec"]!["containers"]![0]!, p);
+        var pod = body["spec"]!["template"]!["spec"]!;
+        var main = pod["containers"]![0]!;
+        DeploymentPortsAndProbes.Create(main, p);
+        if (p.PodInputs is { } inputs) DeploymentPodInputs.Create(pod, main, inputs);
         if (p.Resources is not null)
             body["spec"]!["template"]!["spec"]!["containers"]![0]!["resources"] = DeploymentResources.Json(p.Resources);
         if (p.Runtime is { } runtime)
         {
-            var spec = body["spec"]!["template"]!["spec"]!;
-            spec["serviceAccountName"] = runtime.ServiceAccount;
-            spec["automountServiceAccountToken"] = false;
-            spec["volumes"] = new JsonArray(TokenVolume(runtime));
-            var container = spec["containers"]![0]!;
-            container["env"] = new JsonArray(BootstrapVariable(runtime));
-            container["volumeMounts"] = new JsonArray(TokenMount());
+            pod["serviceAccountName"] = runtime.ServiceAccount;
+            pod["automountServiceAccountToken"] = false;
+            Add(pod, "volumes", TokenVolume(runtime));
+            Add(main, "env", BootstrapVariable(runtime));
+            Add(main, "volumeMounts", TokenMount());
         }
         return KubernetesJson.Deserialize<V1Deployment>(body.ToJsonString());
+
+        static void Add(JsonNode parent, string field, JsonObject item)
+        {
+            if (parent[field] is JsonArray array) array.Add(item);
+            else parent[field] = new JsonArray(item);
+        }
     }
     internal static void Ownership(JsonObject obj, DeploymentIntent i)
     {
@@ -67,23 +77,32 @@ internal static class DeploymentObjects
             Need(At(obj, path) is JsonObject labels && String(labels, OwnerKey) == i.Owner.ToString("N") && String(labels, ManagedKey) == i.ManagedWorkload.ToString("N"), "ownership");
             Need(At(obj, path)?[OperationKey] is null && At(obj, path)?[GenerationKey] is null, "reserved-location");
         }
-        if (i.Target.AdoptedSelector is { } selector)
-        {
-            Need(KubernetesAdoptionOwnership.ActiveWithoutOwner(At(obj, "metadata", "deletionTimestamp") is not null,
-                At(obj, "metadata", "ownerReferences") is not (null or JsonArray { Count: 0 })),
-                "adopted-object-ownership");
-            Need(At(obj, "spec", "selector", "matchExpressions") is null or JsonArray { Count: 0 } &&
-                At(obj, "spec", "selector", "matchLabels") is JsonObject { Count: > 0 and <= 64 }, "selector-drift");
-            var labels = At(obj, "spec", "selector", "matchLabels")!.AsObject()
-                .ToDictionary(x => x.Key, x => x.Value!.GetValue<string>(), StringComparer.Ordinal);
-            var template = At(obj, "spec", "template", "metadata", "labels");
-            Need(KubernetesAdoptionPlanning.SelectorHash(labels) == selector && labels.All(pair => template?[pair.Key]?.GetValue<string>() == pair.Value) &&
-                Reserved.All(key => template?[key] is null), "selector-drift");
-        }
+        if (i.Target.AdoptedSelector is { } selector) RequireAdoptedSelector(obj, selector);
         else Need(JsonNode.DeepEquals(At(obj, "spec", "selector"), new JsonObject { ["matchLabels"] = Labels(i) }), "selector-drift");
         Need(At(obj, "metadata", "annotations", OwnerKey) is null && At(obj, "metadata", "annotations", ManagedKey) is null &&
             Reserved.All(key => At(obj, "spec", "template", "metadata", "annotations", key) is null), "reserved-location");
         Text(String(obj, "metadata", "uid")!, 128); Text(String(obj, "metadata", "resourceVersion")!, 128);
+    }
+    internal static void Unmanaged(JsonObject obj, DeploymentIntent i)
+    {
+        Need(String(obj, "metadata", "namespace") == i.Namespace && String(obj, "metadata", "name") == i.Name, "object-identity");
+        Need(Reserved.All(key => At(obj, "metadata", "labels", key) is null && At(obj, "metadata", "annotations", key) is null &&
+            At(obj, "spec", "template", "metadata", "annotations", key) is null), "reserved-location");
+        RequireAdoptedSelector(obj, i.Target.AdoptedSelector!);
+        Text(String(obj, "metadata", "resourceVersion")!, 128);
+    }
+    private static void RequireAdoptedSelector(JsonObject obj, string selector)
+    {
+        Need(KubernetesAdoptionOwnership.ActiveWithoutOwner(At(obj, "metadata", "deletionTimestamp") is not null,
+            At(obj, "metadata", "ownerReferences") is not (null or JsonArray { Count: 0 })),
+            "adopted-object-ownership");
+        Need(At(obj, "spec", "selector", "matchExpressions") is null or JsonArray { Count: 0 } &&
+            At(obj, "spec", "selector", "matchLabels") is JsonObject { Count: > 0 and <= 64 }, "selector-drift");
+        var labels = At(obj, "spec", "selector", "matchLabels")!.AsObject()
+            .ToDictionary(x => x.Key, x => x.Value!.GetValue<string>(), StringComparer.Ordinal);
+        var template = At(obj, "spec", "template", "metadata", "labels");
+        Need(KubernetesAdoptionPlanning.SelectorHash(labels) == selector && labels.All(pair => template?[pair.Key]?.GetValue<string>() == pair.Value) &&
+            Reserved.All(key => template?[key] is null), "selector-drift");
     }
     internal static void Matches(JsonObject obj, DeploymentProjection p)
     {
@@ -94,6 +113,7 @@ internal static class DeploymentObjects
         Need(found.Length == 1 && String(found[0]!, "image") == p.Image, "container-drift");
         DeploymentResources.Matches(found[0]!, p.Resources);
         DeploymentPortsAndProbes.Matches(found[0]!, p);
+        if (p.PodInputs is { } inputs) DeploymentPodInputs.Matches(At(obj, "spec", "template", "spec")!, found[0]!, inputs);
         Need(Number(At(obj, "spec", "replicas"), 1) == p.Replicas && Number(At(obj, "spec", "minReadySeconds"), 0) == p.MinReadySeconds &&
             Number(At(obj, "spec", "progressDeadlineSeconds"), 600) == p.ProgressDeadlineSeconds, "scalar-drift");
         var strategy = At(obj, "spec", "strategy"); var kind = strategy?["type"]?.GetValue<string>() ?? "RollingUpdate";
@@ -181,14 +201,13 @@ internal static class DeploymentObjects
             Add("test", path + "/value", JsonValue.Create(runtime.Bootstrap));
             Add("replace", path + "/value", JsonValue.Create(next.Bootstrap));
         }
-        if (i.TakeoverOperation is not null || i.ActivatesAdoptedDelivery)
+        if (i.AdoptsObject)
         {
             const string podPath = "/spec/template/spec";
             const string specPath = "/spec/template/spec/containers";
             var pod = At(obj, "spec", "template", "spec")!.AsObject();
             var main = containers[index]!;
-            KubernetesAdoptionPlanning.ValidateBootstrap(target.Runtime is null ? Haby.Application.AdoptionConfigurationSource.PreviousSource :
-                Haby.Application.AdoptionConfigurationSource.HabyDelivery, pod, containers, main);
+            KubernetesAdoptionPlanning.ValidateBootstrap(target.Runtime is not null, pod, containers, main);
             if (old.AdoptedAccount != target.AdoptedAccount)
             {
                 Add("add", podPath + "/serviceAccountName", JsonValue.Create(target.AdoptedAccount));
@@ -209,11 +228,8 @@ internal static class DeploymentObjects
             }
         }
         if (old.Image != target.Image) Add("add", $"/spec/template/spec/containers/{index}/image", JsonValue.Create(target.Image));
-        if (i.TakeoverOperation is null)
-        {
-            DeploymentResources.Patch(containers[index]!, old.Resources, target.Resources, $"/spec/template/spec/containers/{index}/resources", Add);
-            DeploymentPortsAndProbes.Patch(containers[index]!, old, target, $"/spec/template/spec/containers/{index}", Add);
-        }
+        DeploymentResources.Patch(containers[index]!, old.Resources, target.Resources, $"/spec/template/spec/containers/{index}/resources", Add);
+        DeploymentPortsAndProbes.Patch(containers[index]!, old, target, $"/spec/template/spec/containers/{index}", Add);
         if (old.Replicas != target.Replicas) Add("add", "/spec/replicas", JsonValue.Create(target.Replicas));
         if (old.MinReadySeconds != target.MinReadySeconds) Add("add", "/spec/minReadySeconds", JsonValue.Create(target.MinReadySeconds));
         if (old.ProgressDeadlineSeconds != target.ProgressDeadlineSeconds) Add("add", "/spec/progressDeadlineSeconds", JsonValue.Create(target.ProgressDeadlineSeconds));
@@ -247,8 +263,15 @@ internal static class DeploymentObjects
         foreach (var n in remove) Add("remove", $"/spec/template/spec/imagePullSecrets/{n}");
         if (At(obj, "spec", "template", "spec", "imagePullSecrets") is null && target.ImagePullSecrets.Length > 0) Add("add", "/spec/template/spec/imagePullSecrets", new JsonArray());
         foreach (var key in target.ImagePullSecrets.Except(old.ImagePullSecrets, StringComparer.Ordinal)) Add("add", "/spec/template/spec/imagePullSecrets/-", new JsonObject { ["name"] = key });
-        if (At(obj, "metadata", "annotations") is null) Add("add", "/metadata/annotations", new JsonObject());
-        foreach (var (key, value) in Markers(i)) Add("add", "/metadata/annotations/" + Pointer(key), value!.DeepClone());
+        if (i.AdoptsObject) WriteMetadata("labels", Labels(i));
+        WriteMetadata("annotations", Markers(i));
+
+        void WriteMetadata(string name, JsonObject values)
+        {
+            var path = "/metadata/" + name;
+            if (At(obj, "metadata", name) is null) Add("add", path, values);
+            else foreach (var (key, value) in values) Add("add", path + "/" + Pointer(key), value!.DeepClone());
+        }
         return patch;
     }
     internal static bool HasMarkers(JsonObject obj, DeploymentIntent i) => String(obj, "metadata", "annotations", OperationKey) == i.Operation.ToString("N") &&

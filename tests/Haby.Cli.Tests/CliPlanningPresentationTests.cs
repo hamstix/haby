@@ -81,8 +81,6 @@ public sealed class CliPlanningPresentationTests
     [InlineData(PlanningStatus.RevisionNotOwnedByApplication, "revisionNotOwnedByApplication")]
     [InlineData(PlanningStatus.InvalidRequest, "invalidRequest")]
     [InlineData(PlanningStatus.UnsupportedPrecondition, "unsupportedPrecondition")]
-    [InlineData(PlanningStatus.ChangeSetNotFound, "changeSetNotFound")]
-    [InlineData(PlanningStatus.ChangeSetStale, "changeSetStale")]
     [InlineData(PlanningStatus.AliasNotResolved, "aliasNotResolved")]
     [InlineData(PlanningStatus.ProviderRevisionUnavailable, "providerRevisionUnavailable")]
     [InlineData(PlanningStatus.ProviderCapabilityMismatch, "providerCapabilityMismatch")]
@@ -92,7 +90,6 @@ public sealed class CliPlanningPresentationTests
     [InlineData(PlanningStatus.Expired, "expired")]
     [InlineData(PlanningStatus.PlanStale, "planStale")]
     [InlineData(PlanningStatus.PlanInputUnavailable, "planInputUnavailable")]
-    [InlineData(PlanningStatus.Closed, "closed")]
     public void Check_preserves_typed_rejections_and_exit_codes_in_both_formats(PlanningStatus status, string outcome)
     {
         var reply = new PlanningReply { Status = status };
@@ -121,7 +118,6 @@ public sealed class CliPlanningPresentationTests
     }
 
     [Theory]
-    [InlineData(PlanningStatus.Closed)]
     [InlineData(PlanningStatus.Expired)]
     [InlineData(PlanningStatus.PlanStale)]
     public void Reading_existing_Plan_succeeds_while_check_rejects(PlanningStatus status)
@@ -237,7 +233,6 @@ public sealed class CliPlanningPresentationTests
 
     [Theory]
     [InlineData("plan")]
-    [InlineData("change")]
     [InlineData("unknown-code")]
     [InlineData("obsolete-code")]
     [InlineData("wrong-outcome")]
@@ -246,7 +241,6 @@ public sealed class CliPlanningPresentationTests
     {
         var reply = new PlanningReply { Status = PlanningStatus.ConfigurationRefused };
         if (mode == "plan") reply.Plan = new() { TechnicalActorId = "private-value" };
-        if (mode == "change") reply.ChangeSet = new() { TechnicalActorId = "private-value" };
         reply.ConfigurationErrorCodes.Add(mode switch
         {
             "unknown-code" => "private-value",

@@ -26,17 +26,33 @@ public sealed partial class OperatorHostIntegrationTests
         await using var scenario = await ExecutionScenarioAsync();
         OperationRequest request;
         OperationReply before;
+        Guid? admittedExecution = null;
         await using (var host = await StartAsync(scenario.Connection, scenario.CertificatePath))
         {
             using var channel = Channel(host, scenario.Certificate);
             var client = OperatorTestCredentials.Client(channel);
             request = await CommitExecutionAsync(client, scenario.Database);
+            var key = ExecutionKey(request);
+            if (state is OperationState.Pending or OperationState.Preparing)
+            {
+                var operatorAccess = host.Services.GetRequiredService<IOperatorAccessStore>();
+                var grant = await operatorAccess.AuthorizeAsync(OperatorTestCredentials.Credential(host.Urls.Single()), default);
+                Assert.NotNull(grant);
+                var admission = await host.Services.GetRequiredService<IDeploymentExecutionAdmission>().AdmitAsync(
+                    key.DeploymentId, key.Generation, OperatorCredential.Actor(grant.Id), default);
+                Assert.Equal(DeploymentExecutionAdmissionStatus.Admitted, admission.Status);
+                Assert.True(admission.Active);
+                Assert.NotNull(admission.ExecutionId);
+                Assert.NotEqual(Guid.Empty, admission.ExecutionId.Value);
+                admittedExecution = admission.ExecutionId;
+            }
             if (state == OperationState.Succeeded)
                 Assert.Equal(OperationStatus.Succeeded, (await client.ExecuteOperationAsync(request)).Status);
             else if (state != OperationState.Pending)
             {
                 var journal = host.Services.GetRequiredService<IDurableOperationJournal>();
-                var key = ExecutionKey(request);
+                using var scope = admittedExecution is { } execution
+                    ? new DeploymentExecutionScope(key.DeploymentId, key.Generation, execution) : null;
                 var begun = Assert.IsType<DurableBeginAttemptResult.Started>(await journal.TryBeginAttemptAsync(key, DateTimeOffset.UtcNow, default));
                 if (state is OperationState.Dispatching or OperationState.NeedsAttention)
                     Assert.IsType<DurableMarkerResult.Committed>(await journal.TryCommitDispatchMarkerAsync(key, begun.AttemptId, DateTimeOffset.UtcNow, default));
@@ -63,15 +79,44 @@ public sealed partial class OperatorHostIntegrationTests
                 x.DeploymentId == deployment && x.Generation == request.Generation);
         }
         DurableOperationAttempt? originalMarker = null;
-        if (state == OperationState.Dispatching)
+        if (state is OperationState.Dispatching or OperationState.NeedsAttention)
         {
             originalMarker = Assert.Single(await independentJournal.FindAttemptsAsync(keyForInspection, default));
             Assert.Equal(Guid.Parse(Assert.Single(before.Attempts).AttemptId), originalMarker.AttemptId);
             Assert.NotNull(originalMarker.DispatchedAt);
-            Assert.Null(originalMarker.FinishedAt);
-            Assert.Null(originalMarker.Outcome);
+            if (state == OperationState.NeedsAttention)
+            {
+                Assert.Equal(OperationState.NeedsAttention, before.Operation.State);
+                Assert.Equal(OperationReason.UncertainAfterDispatch, before.Operation.Reason);
+                Assert.NotNull(originalMarker.FinishedAt);
+                Assert.Equal(DurableAttemptOutcome.Uncertain, originalMarker.Outcome);
+            }
+            else
+            {
+                Assert.Null(originalMarker.FinishedAt);
+                Assert.Null(originalMarker.Outcome);
+            }
             Assert.Null(await ReadClaimAsync());
             await AssertExecutionCatalog(scenario, exists: false, applied: false, dispatched: 1);
+        }
+
+        var admittedAttempts = admittedExecution.HasValue
+            ? await independentJournal.FindAttemptsAsync(keyForInspection, default) : null;
+        if (admittedExecution is { } executionId)
+        {
+            var claim = await ReadClaimAsync();
+            Assert.NotNull(claim);
+            Assert.Equal(executionId, claim.Id);
+            Assert.Null(claim.ReleasedAt);
+            if (state == OperationState.Pending) Assert.Empty(admittedAttempts!);
+            else
+            {
+                var attempt = Assert.Single(admittedAttempts!);
+                Assert.Equal(Guid.Parse(Assert.Single(before.Attempts).AttemptId), attempt.AttemptId);
+                Assert.Null(attempt.DispatchedAt);
+                Assert.Equal(closedAttempt ? DurableAttemptOutcome.FailedBeforeDispatch : (DurableAttemptOutcome?)null, attempt.Outcome);
+            }
+            await AssertExecutionCatalog(scenario, exists: false, applied: false, dispatched: 0);
         }
 
         var noCalls = new NoActionTarget();
@@ -92,14 +137,14 @@ public sealed partial class OperatorHostIntegrationTests
                 OperationState.Pending or OperationState.Preparing => OperationStatus.HandlerUnavailable,
                 OperationState.Succeeded => OperationStatus.Succeeded,
                 OperationState.Failed => OperationStatus.Failed,
-                OperationState.Dispatching => OperationStatus.Blocked,
-                _ => OperationStatus.NeedsAttention
+                OperationState.Dispatching or OperationState.NeedsAttention => OperationStatus.Blocked,
+                _ => throw new ArgumentOutOfRangeException(nameof(state))
             };
             var results = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => client.ExecuteOperationAsync(request).ResponseAsync));
             Assert.All(results, result => Assert.Equal(expected, result.Status));
             Assert.All(results, result => Assert.Equal((int)expected, (int)OperationReply.Parser.ParseFrom(result.ToByteArray()).Status));
             var after = await client.GetOperationAsync(request);
-            if (state == OperationState.Dispatching)
+            if (state is OperationState.Dispatching or OperationState.NeedsAttention)
             {
                 Assert.Equal(before, after);
                 Assert.All(results, result => Assert.Equal(before.Operation, result.Operation));
@@ -132,6 +177,17 @@ public sealed partial class OperatorHostIntegrationTests
                 }
                 Assert.Equal(after, await client.GetOperationAsync(request));
             }
+            if (admittedExecution is { } retainedExecution)
+            {
+                Assert.All(results, result => Assert.Equal(before.Operation, result.Operation));
+                Assert.Equal(admittedAttempts!, await independentJournal.FindAttemptsAsync(keyForInspection, default));
+                var claim = await ReadClaimAsync();
+                Assert.NotNull(claim);
+                Assert.Equal(retainedExecution, claim.Id);
+                Assert.Null(claim.ReleasedAt);
+                Assert.Equal(0, noCalls.Calls);
+                await AssertExecutionCatalog(scenario, exists: false, applied: false, dispatched: 0);
+            }
         }
         await using (var restored = await StartAsync(scenario.Connection, scenario.CertificatePath))
         {
@@ -145,18 +201,25 @@ public sealed partial class OperatorHostIntegrationTests
                 OperationState.Failed => OperationStatus.Failed,
                 _ => OperationStatus.Succeeded
             }, result.Status);
-            if (state == OperationState.Dispatching)
+            if (state is OperationState.Dispatching or OperationState.NeedsAttention)
             {
                 Assert.Equal(before.Operation, result.Operation);
                 Assert.Equal(before, await client.GetOperationAsync(request));
                 var current = await independentJournal.FindAsync(keyForInspection, default);
                 Assert.NotNull(current);
-                Assert.Equal(DurableOperationState.Dispatching, current.State);
+                Assert.Equal(state == OperationState.Dispatching ? DurableOperationState.Dispatching : DurableOperationState.NeedsAttention,
+                    current.State);
                 Assert.Equal(originalMarker!.AttemptId, current.AttemptId);
                 Assert.Equal(originalMarker, Assert.Single(await independentJournal.FindAttemptsAsync(keyForInspection, default)));
                 var claim = await ReadClaimAsync();
                 Assert.NotNull(claim);
                 Assert.Null(claim.ReleasedAt);
+            }
+            if (admittedExecution is { } restoredExecution)
+            {
+                var claim = await ReadClaimAsync();
+                Assert.NotNull(claim);
+                Assert.Equal(restoredExecution, claim.Id);
             }
         }
         await AssertExecutionCatalog(scenario,

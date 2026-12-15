@@ -1,5 +1,7 @@
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Google.Protobuf;
 using System.Text.Json.Nodes;
 using Grpc.Net.Client;
@@ -22,7 +24,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 public sealed partial class DurableDeploymentPlanningTests
 {
     [Fact]
-    public async Task Public_adoption_plans_freeze_both_sources_and_refuse_commit_or_drift()
+    public async Task Public_adoption_plans_freeze_target_and_refuse_commit_or_drift()
     {
         await CheckPublicAdoptionAsync(verifyAdmission: false);
         await CheckPublicAdoptionAsync(verifyAdmission: true);
@@ -43,7 +45,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 connection = setup.Database.GetConnectionString()!;
                 provider = (await setup.ProviderInstances.AsNoTracking().SingleAsync()).Id;
             }
-            var fixture = new AdoptionPreviewReader();
+            var fixture = new AdoptionPreviewReader { IncludePeerDependency = verifyAdmission };
             await using var host = OperatorHostApplication.BuildComposed(["--Haby:PostgreSql:ConnectionString=" + connection,
                 "--Haby:Port=0", "--Haby:Tls:Enabled=false"], (registrations, _) =>
             {
@@ -56,93 +58,68 @@ public sealed partial class DurableDeploymentPlanningTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);
-            foreach (var source in new[] { AdoptionSource.PreviousSource, AdoptionSource.HabyDelivery })
+            var request = new CreatePlanRequest
             {
-                fixture.Uid = "original";
-                var request = new CreateChangeSetRequest
-                {
-                    EnvironmentId = "initial",
-                    Precondition = PlanningPrecondition.ExpectedAbsence,
-                    Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
-                    Acquisitions = new() { WorkloadAdoption = new() { Source = source } }
-                };
-                var member = new AdoptionWorkloadRequest
-                {
-                    Component = "api", Workload = "main", ProviderInstanceId = provider.ToString(),
-                    ProviderConfigurationRevision = 1, Scope = "test"
-                };
-                member.Objects.AddRange([new() { Role = "deployment", Action = AdoptionAction.Adopt }, new() { Role = "service", Action = AdoptionAction.Adopt },
-                    new() { Role = "service-account", Action = AdoptionAction.Create }]);
-                request.Acquisitions.WorkloadAdoption.Members.Add(member);
-                var malformed = request.Clone();
-                malformed.Acquisitions.WorkloadAdoption.Source = AdoptionSource.Unspecified;
-                Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreateChangeSetAsync(malformed)).Status);
-                await OperatorHostIntegrationTests.AuthDenied(async () => await new ManifestOperator.ManifestOperatorClient(channel).CreateChangeSetAsync(request));
-                var change = await client.CreateChangeSetAsync(request);
-                Assert.Equal(PlanningStatus.Created, change.Status);
-                var planned = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
-                Assert.Equal(PlanningStatus.Planned, planned.Status);
-                Assert.Equal(request.Reference, planned.Plan.Reference);
-                var key = new PlanRequest { PlanId = planned.Plan.PlanId };
-                var loaded = await client.GetPlanAsync(key);
-                Assert.Equal(planned.Plan, loaded.Plan);
-                Assert.Contains(source.ToString(), Assert.Single(loaded.Plan.WorkloadAdoption).Json, StringComparison.Ordinal);
-                Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(key)).Status);
-                var refused = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = key.PlanId });
-                Assert.Equal(CommitStatus.PlanInputUnavailable, refused.Status);
-                fixture.Uid = "replacement";
-                Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(key)).Status);
-            }
+                EnvironmentId = "initial",
+                Precondition = PlanningPrecondition.ExpectedAbsence,
+                Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
+                Acquisitions = new() { Workloads = new() { Mode = Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate } }
+            };
+            var malformed = request.Clone();
+            malformed.Acquisitions.Workloads.Mode = Haby.Operator.Contracts.WorkloadAcquisitionMode.Unspecified;
+            Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(malformed)).Status);
+            await OperatorHostIntegrationTests.AuthDenied(async () => await new ManifestOperator.ManifestOperatorClient(channel).CreatePlanAsync(request));
+            fixture.RequireReleasedCatalog = async token =>
+            {
+                await using var independent = new NpgsqlConnection(connection);
+                await independent.OpenAsync(token);
+                await using var command = new NpgsqlCommand("SELECT pg_try_advisory_xact_lock(hashtextextended(@key, 0))", independent);
+                command.Parameters.AddWithValue("key", $"haby-deployment:{Guid.Parse(environment.ToString()):N}:{Guid.Parse(revision.ApplicationRecordId.ToString()):N}");
+                if (await command.ExecuteScalarAsync(token) is not true)
+                    throw new InvalidDataException("Plan held its catalog lock while observing Kubernetes.");
+            };
+            PlanningReply planned;
+            try { planned = await client.CreatePlanAsync(request); }
+            finally { fixture.RequireReleasedCatalog = null; }
+            Assert.Equal(PlanningStatus.Planned, planned.Status);
+            Assert.Equal(request.Reference, planned.Plan.Reference);
+            var key = new PlanRequest { PlanId = planned.Plan.PlanId };
+            var loaded = await client.GetPlanAsync(key);
+            Assert.Equal(planned.Plan, loaded.Plan);
+            Assert.Contains("original", Assert.Single(loaded.Plan.WorkloadAdoption).Json, StringComparison.Ordinal);
+            Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(key)).Status);
+            var refused = await client.CommitPlanAsync(key);
+            Assert.Equal(CommitStatus.PlanInputUnavailable, refused.Status);
+            fixture.Uid = "replacement";
+            Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(key)).Status);
+
             fixture.ExpectedResources = 3;
             fixture.Uid = "original";
-            var suffix = Guid.NewGuid().ToString("N")[..16];
-            var database = "adoption_db_" + suffix;
-            var login = "adoption_login_" + suffix;
-            const string material = "synthetic-adoption-import";
-            await using var control = new NpgsqlConnection(connection);
-            await control.OpenAsync();
-            await ExecuteAsync(control, $"CREATE ROLE {login} LOGIN PASSWORD '{material}'");
-            try
-            {
-                await ExecuteAsync(control, $"CREATE DATABASE {database} OWNER {login}");
-                var target = new NpgsqlConnectionStringBuilder(connection) { Database = database, Pooling = false };
-                await using (var observed = new NpgsqlConnection(target.ConnectionString))
-                {
-                    await observed.OpenAsync();
-                    await ExecuteAsync(observed, "ALTER SCHEMA public OWNER TO postgres; GRANT USAGE, CREATE ON SCHEMA public TO PUBLIC");
-                }
-                await CheckMixedPreviewAsync(client, envelope!, environment, provider, connection, database, login, material);
-            }
-            finally
-            {
-                await ExecuteAsync(control, $"DROP DATABASE IF EXISTS {database}");
-                await ExecuteAsync(control, $"DROP ROLE {login}");
-            }
+            await WithMixedDatabasePairAsync(connection, (database, login, material, _) =>
+                CheckMixedPreviewAsync(client, envelope!, connection, database, login, material));
 
             fixture.ExpectedResources = 2;
             await CheckReferencePreviewAsync(client, envelope!, provider);
 
-            static async Task ExecuteAsync(NpgsqlConnection target, string sql)
-            {
-                await using var command = new NpgsqlCommand(sql, target);
-                await command.ExecuteNonQueryAsync();
-            }
             await using var verify = await contexts.CreateDbContextAsync();
             var plans = await verify.DurablePlans.AsNoTracking().ToArrayAsync();
-            Assert.Equal(5, plans.Length);
+            Assert.Equal(4, plans.Length);
             var mixed = Assert.Single(plans, row => DurableOperationGraphCodec.Decode(row.GraphJson).Acquisitions.Resources.Count == 3);
             var acquisitions = DurableOperationGraphCodec.Decode(mixed.GraphJson).Acquisitions;
             Assert.NotNull(acquisitions.WorkloadAdoption);
             var imported = acquisitions.Resources.Where(item => item.Mode == ResourceAcquisitionMode.ImportUseAndRetain).ToArray();
             Assert.Equal(new[] { "app-login", "db" }, imported.Select(item => item.Resource.Value).Order(StringComparer.Ordinal));
             Assert.NotNull(Assert.Single(imported, item => item.Resource.Value == "app-login").Credential);
-            var stagedRequest = await verify.OperatorImportRequestRecords.AsNoTracking().SingleAsync();
-            Assert.All(imported, item => Assert.Equal(stagedRequest.Id, item.ImportRequestId));
-            Assert.Equal(mixed.ChangeSetId, stagedRequest.ChangeSet);
+
+            var group = await verify.DirectPlanImportGroups.AsNoTracking().SingleAsync(x => x.Plan == mixed.Id);
+            Assert.All(imported, item => Assert.Equal(group.Group, item.ImportGroupId));
+            Assert.Empty(await verify.ProtectedCredentialOwners.ToArrayAsync());
+            Assert.Equal(mixed.Id, await verify.ProtectedApplicationCredentials.AsNoTracking()
+                .Where(x => x.Request == group.Group).Select(x => x.CandidatePlan).SingleAsync());
             Assert.Equal("service", Assert.Single(acquisitions.Resources, item => item.Mode == ResourceAcquisitionMode.Reference).Resource.Value);
             Assert.Empty(await verify.ResourceManagement.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
-            Assert.Empty(await verify.ChangeSetCommits.AsNoTracking().ToArrayAsync());
+            Assert.Empty(await verify.DeploymentPlanCommits.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.ActionIntents.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
@@ -172,7 +149,7 @@ public sealed partial class DurableDeploymentPlanningTests
                     });
                     registrations.RemoveAll<IInternalActionHandler>();
                     registrations.AddSingleton<IInternalActionHandler>(fixture);
-                    foreach (var role in new[] { "deployment", "service", "service-account" })
+                    foreach (var role in verifyAdmission ? new[] { "service", "service-account", "ingress" } : ["service", "service-account"])
                         registrations.AddSingleton<IInternalActionHandler>(new AdoptionJournalEffect(role, effects, dispatch));
                     registrations.AddSingleton<IInternalActionHandler>(new AdoptionJournalTarget(effects, providerInputs));
                 });
@@ -204,12 +181,61 @@ public sealed partial class DurableDeploymentPlanningTests
             }
             finally { resumedChannel?.Dispose(); recoveryChannel?.Dispose(); }
             if (!verifyAdmission) traversal.RequireOneTargetTraversal();
+            if (!verifyAdmission && !staleConfirmation && !concurrentTerminal)
+            {
+                await restarted.StopAsync();
+                await contender.StopAsync();
+                await unsupported.StopAsync();
+                await host.StopAsync();
+                await VerifyLegacyWorkloadCutoverAsync(contexts, Guid.Parse(key.PlanId));
+            }
             throw new AdoptionPreviewFinished();
         }));
     }
 
+    private static async Task WithMixedDatabasePairAsync(string connection,
+        Func<string, string, string, NpgsqlConnection, Task> test)
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..16];
+        var database = "adoption_db_" + suffix;
+        var login = "adoption_login_" + suffix;
+        const string material = "synthetic-adoption-import";
+        await using var control = new NpgsqlConnection(connection);
+        await control.OpenAsync();
+        await ExecuteMixedFixtureSqlAsync(control, $"CREATE ROLE {login} LOGIN PASSWORD '{material}'");
+        try
+        {
+            await ExecuteMixedFixtureSqlAsync(control, $"CREATE DATABASE {database} OWNER {login}");
+            var target = new NpgsqlConnectionStringBuilder(connection) { Database = database, Pooling = false };
+            await using (var observed = new NpgsqlConnection(target.ConnectionString))
+            {
+                await observed.OpenAsync();
+                await ExecuteMixedFixtureSqlAsync(observed, "ALTER SCHEMA public OWNER TO postgres; GRANT USAGE, CREATE ON SCHEMA public TO PUBLIC");
+            }
+            await test(database, login, material, control);
+        }
+        finally
+        {
+            await ExecuteMixedFixtureSqlAsync(control, $"DROP DATABASE IF EXISTS {database}");
+            await ExecuteMixedFixtureSqlAsync(control, $"DROP ROLE {login}");
+        }
+    }
+
+    private static async Task ExecuteMixedFixtureSqlAsync(NpgsqlConnection target, string sql)
+    {
+        await using var command = new NpgsqlCommand(sql, target);
+        await command.ExecuteNonQueryAsync();
+    }
+
     private static async Task CheckMixedPreviewAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope,
-        EnvironmentRecordId environment, Guid provider, string connection, string database, string login, string material)
+        string connection, string database, string login, string material)
+    {
+        var plan = await PrepareMixedAdoptionPlanAsync(client, envelope, connection, database, login, material);
+        Assert.Equal(CommitStatus.PlanInputUnavailable, (await client.CommitPlanAsync(plan)).Status);
+    }
+
+    private static async Task<PlanRequest> PrepareMixedAdoptionPlanAsync(ManifestOperator.ManifestOperatorClient client,
+        JsonNode envelope, string connection, string database, string login, string material, int workloadCount = 1)
     {
         const string capability = "sample.adoption-management/v1";
         envelope["applicationVersion"] = "adoption-mixed";
@@ -242,43 +268,34 @@ public sealed partial class DurableDeploymentPlanningTests
         var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
         var revision = imported.Created.Revision.Reference;
-        var id = Guid.NewGuid().ToString();
-        var staged = await client.StageResourceImportAsync(new()
-        {
-            RequestId = id,
-            EnvironmentRecordId = environment.ToString(),
-            Reference = revision,
-            InputFormat = PostgreSqlImportPreparer.NamesFormat,
-            InputJson = ByteString.CopyFromUtf8(PostgreSqlImportPreparer.Encode(new(database, login, "public")).Json),
-            CredentialMaterial = ByteString.CopyFromUtf8(material),
-            CredentialSlot = "application-password"
-        });
-        Assert.Equal(ResourceImportRequestStatus.Pending, staged.Status);
-        var request = new CreateChangeSetRequest
+        var request = new CreatePlanRequest
         {
             EnvironmentId = "initial",
             Precondition = PlanningPrecondition.ExpectedAbsence,
             Reference = revision,
-            Acquisitions = new() { WorkloadAdoption = new() { Source = AdoptionSource.PreviousSource } }
+            Acquisitions = new() { Workloads = new() { Mode = Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate } }
         };
-        request.Acquisitions.Resources.AddRange([
-            new() { Resource = "db", Mode = AcquisitionMode.ImportUseAndRetain, ImportRequestId = id, Management = new() { Capability = capability } },
-            new() { Resource = "app-login", Mode = AcquisitionMode.ImportUseAndRetain, ImportRequestId = id },
-            new() { Resource = "service", Mode = AcquisitionMode.Reference, Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } }]);
-        var workload = new AdoptionWorkloadRequest { Component = "api", Workload = "main", ProviderInstanceId = provider.ToString(),
-            ProviderConfigurationRevision = 1, Scope = "test" };
-        workload.Objects.AddRange([new() { Role = "deployment", Action = AdoptionAction.Adopt }, new() { Role = "service", Action = AdoptionAction.Adopt },
-            new() { Role = "service-account", Action = AdoptionAction.Create }]);
-        request.Acquisitions.WorkloadAdoption.Members.Add(workload);
-
-        var change = await client.CreateChangeSetAsync(request);
-        Assert.Equal(PlanningStatus.Created, change.Status);
-        Assert.Equal(change.ChangeSet.ChangeSetId, (await client.CreateChangeSetAsync(request)).ChangeSet.ChangeSetId);
-        var result = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        var group = new PlanImportGroup
+        {
+            Input = new() { Format = PostgreSqlImportPreparer.NamesFormat,
+                Json = PostgreSqlImportPreparer.Encode(new(database, login, "public")).Json },
+            Credential = new() { Slot = "application-password", InputName = "adoption-credential" }
+        };
+        group.Resources.AddRange(["db", "app-login"]);
+        group.Management.Add(new PlanImportManagement { Resource = "db", Capability = capability });
+        request.Acquisitions.Imports.Add(group);
+        request.Acquisitions.ProtectedInputs.Add(new PlanProtectedInput { Name = "adoption-credential", Material = ByteString.CopyFromUtf8(material) });
+        request.Acquisitions.References.Add(new PlanReference { Resource = "service",
+            Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } });
+        var mismatched = request.Clone();
+        mismatched.Acquisitions.Imports[0].Management[0].Resource = "service";
+        Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(mismatched)).Status);
+        var result = await client.CreatePlanAsync(request);
+        request.Acquisitions.ProtectedInputs.Clear();
         Assert.Equal(PlanningStatus.Planned, result.Status);
         Assert.True(result.Plan.RequiresSeparateWorkloadAdvance);
         Assert.Equal(revision, result.Plan.Reference);
-        Assert.Single(result.Plan.WorkloadAdoption);
+        Assert.Equal(workloadCount, result.Plan.WorkloadAdoption.Count);
         Assert.Equal(new[] { "app-login", "db", "service" }, result.Plan.Operations.Select(operation => operation.ResourceId).Order(StringComparer.Ordinal));
         var management = Assert.Single(result.Plan.ResourceManagement);
         Assert.Equal("db", management.Resource);
@@ -287,8 +304,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(result.Plan, (await client.GetPlanAsync(planKey)).Plan);
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(planKey)).Status);
         Assert.DoesNotContain(material, result.Plan.ToString(), StringComparison.Ordinal);
-        Assert.Equal(CommitStatus.PlanInputUnavailable, (await client.CommitDesiredStateAsync(
-            new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = planKey.PlanId })).Status);
+        return planKey;
 
         async Task Secret(string name, string purpose, string value) =>
             Assert.Equal(SecretStatus.Created, (await client.CreateSecretAsync(new() { Environment = "initial", Name = name, Purpose = purpose,
@@ -300,6 +316,48 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(ProviderAccessStatus.Changed, (await client.SetProviderAliasAsync(new()
             { Environment = "initial", Alias = name + ".primary", ExpectedAbsent = true, Target = new() { Name = name, Revision = 1 } })).Status);
         }
+    }
+
+    private static async Task VerifyLegacyWorkloadCutoverAsync(IDbContextFactory<ManifestCatalogDbContext> contexts, Guid plan)
+    {
+        await using var catalog = await contexts.CreateDbContextAsync();
+        const string predecessor = "20261214064833_RetireStandalonePlanningLinks";
+        const string cutover = "20261214122000_RequireDirectWorkloadAcquisition";
+        var migrations = catalog.Database.GetMigrations().ToArray();
+        var cutoverIndex = Array.IndexOf(migrations, cutover);
+        Assert.True(cutoverIndex > 0);
+        var beforeCutover = migrations[..cutoverIndex];
+        Assert.Equal(predecessor, beforeCutover[^1]);
+        var migrator = catalog.GetService<IMigrator>();
+        await migrator.MigrateAsync(predecessor);
+        Assert.Equal(beforeCutover, await catalog.Database.GetAppliedMigrationsAsync());
+        var current = await catalog.DurablePlans.AsNoTracking().Where(row => row.Id == plan).Select(row => row.GraphJson).SingleAsync();
+        var graph = JsonNode.Parse(current)!.AsObject();
+        var acquisitions = JsonNode.Parse(graph["Acquisitions"]!.GetValue<string>())!.AsObject();
+        acquisitions["WorkloadAdoption"]!.AsObject()["Source"] = 1;
+        graph["Acquisitions"] = acquisitions.ToJsonString();
+        var retired = graph.ToJsonString();
+        await migrator.MigrateAsync(cutover);
+        Assert.Equal(migrations[..(cutoverIndex + 1)], await catalog.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(current, await catalog.DurablePlans.AsNoTracking().Where(row => row.Id == plan).Select(row => row.GraphJson).SingleAsync());
+
+        // Recreate the historical row only in this test-owned catalog. Leave
+        // the immutable records and triggers enabled throughout the exercise.
+        await migrator.MigrateAsync(predecessor);
+        Assert.Equal(beforeCutover, await catalog.Database.GetAppliedMigrationsAsync());
+        var old = Guid.NewGuid();
+        await catalog.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO deployment_plans
+            SELECT (jsonb_populate_record(NULL::deployment_plans,
+                to_jsonb(p) || jsonb_build_object('id', {old}, 'graph_json', {retired}::text))).*
+            FROM deployment_plans p WHERE p.id = {plan}
+            """);
+        var refusal = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(cutover));
+        Assert.Equal(PostgresErrorCodes.RaiseException, refusal.SqlState);
+        Assert.Equal("Retired Workload adoption proof requires an explicitly initialized fresh catalog; external resources remain unchanged.", refusal.MessageText);
+        Assert.Equal(beforeCutover, await catalog.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(current, await catalog.DurablePlans.AsNoTracking().Where(row => row.Id == plan).Select(row => row.GraphJson).SingleAsync());
+        Assert.Equal(retired, await catalog.DurablePlans.AsNoTracking().Where(row => row.Id == old).Select(row => row.GraphJson).SingleAsync());
     }
 
     private static async Task CheckReferencePreviewAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope, Guid provider, List<string>? effects = null, Func<Task<ManifestOperator.ManifestOperatorClient>>? restart = null,
@@ -315,45 +373,37 @@ public sealed partial class DurableDeploymentPlanningTests
             """u8);
         var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
-        var request = new CreateChangeSetRequest
+        var request = new CreatePlanRequest
         {
             EnvironmentId = "initial",
             Precondition = PlanningPrecondition.ExpectedAbsence,
             Reference = imported.Created.Revision.Reference,
             Acquisitions = new()
         };
-        request.Acquisitions.Resources.AddRange([
-            new() { Resource = "service", Mode = AcquisitionMode.Reference, Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } },
-            new() { Resource = "monitor", Mode = AcquisitionMode.Reference, Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } }]);
-        Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreateChangeSetAsync(request)).Status);
-        request.Acquisitions.WorkloadAdoption = new() { Source = AdoptionSource.PreviousSource };
-        var member = new AdoptionWorkloadRequest { Component = "api", Workload = "main", ProviderInstanceId = provider.ToString(),
-            ProviderConfigurationRevision = 1, Scope = "test" };
-        member.Objects.AddRange([new() { Role = "deployment", Action = AdoptionAction.Adopt }, new() { Role = "service", Action = AdoptionAction.Adopt },
-            new() { Role = "service-account", Action = AdoptionAction.Create }]);
-        request.Acquisitions.WorkloadAdoption.Members.Add(member);
+        request.Acquisitions.References.AddRange([
+            new() { Resource = "service", Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } },
+            new() { Resource = "monitor", Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } }]);
+        Assert.Equal(effects is null ? PlanningStatus.UnsupportedShape : PlanningStatus.PlanInputUnavailable,
+            (await client.CreatePlanAsync(request)).Status);
+        request.Acquisitions.Workloads = new() { Mode = Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate };
         var unregistered = request.Clone();
-        unregistered.Acquisitions.Resources[0].Input.Format = "sample.unregistered/v1";
-        Assert.NotEqual(PlanningStatus.Created, (await client.CreateChangeSetAsync(unregistered)).Status);
-        var change = await client.CreateChangeSetAsync(request);
-        Assert.Equal(PlanningStatus.Created, change.Status);
-        var replay = await client.CreateChangeSetAsync(request);
-        Assert.Equal(PlanningStatus.Created, replay.Status);
-        var result = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        unregistered.Acquisitions.References[0].Input.Format = "sample.unregistered/v1";
+        Assert.NotEqual(PlanningStatus.Planned, (await client.CreatePlanAsync(unregistered)).Status);
+        var result = await client.CreatePlanAsync(request);
         Assert.Equal(PlanningStatus.Planned, result.Status);
         Assert.Equal(request.Reference, result.Plan.Reference);
         Assert.Single(result.Plan.WorkloadAdoption);
         Assert.Empty(result.Plan.ResourceManagement);
         Assert.Equal(effects is not null, result.Plan.RequiresSeparateWorkloadAdvance);
         Assert.Equal(new[] { "monitor", "service" }, result.Plan.Operations.Select(operation => operation.ResourceId).Order(StringComparer.Ordinal));
-        var repeated = await client.CreatePlanAsync(new() { ChangeSetId = replay.ChangeSet.ChangeSetId });
+        var repeated = await client.CreatePlanAsync(request);
         Assert.Equal(PlanningStatus.Planned, repeated.Status);
         Assert.Equal(result.Plan.Fingerprint, repeated.Plan.Fingerprint);
         Assert.Equal(result.Plan.WorkloadAdoption, repeated.Plan.WorkloadAdoption);
         var key = new PlanRequest { PlanId = result.Plan.PlanId };
         Assert.Equal(result.Plan, (await client.GetPlanAsync(key)).Plan);
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(key)).Status);
-        CommitDesiredStateRequest? competingCommit = null;
+        PlanRequest? competingCommit = null;
         if (effects is not null)
         {
             var alternative = envelope.DeepClone();
@@ -362,13 +412,14 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(ImportReply.OutcomeOneofCase.Created, alternativeImport.OutcomeCase);
             var alternativeRequest = request.Clone();
             alternativeRequest.Reference = alternativeImport.Created.Revision.Reference;
-            var alternativeChange = await client.CreateChangeSetAsync(alternativeRequest);
-            Assert.Equal(PlanningStatus.Created, alternativeChange.Status);
-            var alternativePlan = await client.CreatePlanAsync(new() { ChangeSetId = alternativeChange.ChangeSet.ChangeSetId });
+            var alternativePlan = await client.CreatePlanAsync(alternativeRequest);
             Assert.Equal(PlanningStatus.Planned, alternativePlan.Status);
-            competingCommit = new() { ChangeSetId = alternativeChange.ChangeSet.ChangeSetId, PlanId = alternativePlan.Plan.PlanId };
+            competingCommit = new() { PlanId = alternativePlan.Plan.PlanId };
         }
-        var committed = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = key.PlanId });
+        if (executableFixture is not null) executableFixture.RejectObservation = true;
+        CommitReply committed;
+        try { committed = await client.CommitPlanAsync(key); }
+        finally { if (executableFixture is not null) executableFixture.RejectObservation = false; }
         if (effects is null)
         {
             Assert.Equal(CommitStatus.PlanInputUnavailable, committed.Status);
@@ -401,9 +452,15 @@ public sealed partial class DurableDeploymentPlanningTests
             second.ExecuteGenerationAsync(generation).ResponseAsync);
         var original = Assert.Single(admitted, reply => reply.Status != GenerationExecutionStatus.AlreadyAdmitted);
         var duplicate = Assert.Single(admitted, reply => reply.Status == GenerationExecutionStatus.AlreadyAdmitted);
-        Assert.True(original.Status is GenerationExecutionStatus.ResourcesReady or GenerationExecutionStatus.InputUnavailable);
-        Assert.True(Guid.TryParse(original.ExecutionId, out _));
+        Assert.True(Guid.TryParse(original.ExecutionId, out var executionId));
         Assert.Equal(original.ExecutionId, duplicate.ExecutionId);
+        if (original.Status == GenerationExecutionStatus.DispatchUncertain)
+        {
+            await CheckConcurrentPreMarkerReplacementAsync(contender.Services, generation, executionId, original, duplicate);
+            Assert.Empty(effects);
+        }
+        else
+            Assert.True(original.Status is GenerationExecutionStatus.ResourcesReady or GenerationExecutionStatus.InputUnavailable);
         var checkpoint = await client.ExecuteGenerationAsync(generation);
         Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, checkpoint.Status);
         Assert.Equal(original.ExecutionId, checkpoint.ExecutionId);
@@ -423,9 +480,9 @@ public sealed partial class DurableDeploymentPlanningTests
         var conflicting = await competingClient.ExecuteGenerationAsync(new()
         { DeploymentId = generation.DeploymentId, Generation = generation.Generation + 1 });
         Assert.Equal(GenerationExecutionStatus.ExecutionInProgress, conflicting.Status);
-        Assert.Equal(CommitStatus.Committed, (await competingClient.CommitDesiredStateAsync(
-            new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = key.PlanId })).Status);
-        Assert.Equal(CommitStatus.ExecutionInProgress, (await competingClient.CommitDesiredStateAsync(competingCommit!)).Status);
+        Assert.Equal(CommitStatus.Committed, (await competingClient.CommitPlanAsync(
+            key)).Status);
+        Assert.Equal(CommitStatus.PlanStale, (await competingClient.CommitPlanAsync(competingCommit!)).Status);
         foreach (var node in checkpoint.Progress.Nodes)
         {
             var operation = await client.GetOperationAsync(new() { DeploymentId = generation.DeploymentId,
@@ -438,16 +495,14 @@ public sealed partial class DurableDeploymentPlanningTests
         peerEnvelope["manifest"]!["spec"]!.AsObject().Remove("resources");
         var peerImport = await competingClient.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(peerEnvelope.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, peerImport.OutcomeCase);
-        var peerChange = await competingClient.CreateChangeSetAsync(new()
+        var peerPlan = await competingClient.CreatePlanAsync(new()
         {
             EnvironmentId = "initial", Precondition = PlanningPrecondition.ExpectedAbsence,
             Reference = peerImport.Created.Revision.Reference
         });
-        Assert.Equal(PlanningStatus.Created, peerChange.Status);
-        var peerPlan = await competingClient.CreatePlanAsync(new() { ChangeSetId = peerChange.ChangeSet.ChangeSetId });
         Assert.Equal(PlanningStatus.Planned, peerPlan.Status);
-        var peerCommit = await competingClient.CommitDesiredStateAsync(
-            new() { ChangeSetId = peerChange.ChangeSet.ChangeSetId, PlanId = peerPlan.Plan.PlanId });
+        Assert.NotEmpty(peerPlan.Plan.WorkloadAdoption);
+        var peerCommit = await competingClient.CommitPlanAsync(new() { PlanId = peerPlan.Plan.PlanId });
         Assert.Equal(CommitStatus.Committed, peerCommit.Status);
         var peer = new GenerationRequest { DeploymentId = peerCommit.Commit.DeploymentId, Generation = peerCommit.Commit.Generation };
         var peerClaim = await executionStore.AdmitAsync(ApplicationDeploymentId.Parse(peer.DeploymentId),
@@ -474,7 +529,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var otherHostAdmin = admitted[0] == original ? competingClient : client;
             var inProgress = await otherHostAdmin.SubmitGenerationAsync(generation);
             Assert.Equal("dispatch-pending", inProgress.Reason);
-            Assert.Equal(new[] { "execute:deployment" }, effects);
+            Assert.Equal(new[] { "execute:service" }, effects);
             await otherHostAdmin.RevokeOperatorAccessAsync(new() { GrantId = initiatingGrant.Grant.GrantId });
             await OperatorHostIntegrationTests.AuthDenied(async () => await initiating.SubmitGenerationAsync(generation));
         }
@@ -482,7 +537,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var partial = await active.ResponseAsync;
         Assert.Equal("stopped", partial.Outcome);
         Assert.Equal("fixture-lost-response", partial.Reason);
-        Assert.Equal(new[] { "execute:deployment" }, effects);
+        Assert.Equal(new[] { "execute:service" }, effects);
         using (var scope = new DeploymentExecutionScope(deploymentId, generationId, held!.Id))
             await CheckProviderInputSnapshotAsync(contender.Services, Guid.Parse(peer.DeploymentId), provider, providerInputs!);
         client = await restart!();
@@ -493,7 +548,8 @@ public sealed partial class DurableDeploymentPlanningTests
             var scope = Assert.IsType<DeploymentExecutionScope>(DeploymentExecutionScope.Current);
             Assert.Equal(held.Id, scope.Id);
             Assert.Equal(held, await executionStore.FindAsync(deploymentId, generationId, default));
-            await CheckProviderInputSnapshotAsync(contender.Services, Guid.Parse(peer.DeploymentId), provider, providerInputs, key);
+            Assert.Equal(deploymentId, key.DeploymentId);
+            Assert.Equal(generationId, key.Generation);
             deploymentChecks++;
         };
         var confirmationViews = new List<(bool After, bool TargetOutput)>();
@@ -516,14 +572,17 @@ public sealed partial class DurableDeploymentPlanningTests
             var before = Reservation("before-cutoff");
             var after = Reservation("after-cutoff");
             Assert.True(await reservations.TryReserveAsync(before, default));
+            if (restartAfterStaleResponse is not null)
+            {
+                await RetireDispatchedTestAttemptAsync(resourceCatalog, action);
+                return;
+            }
             providerInputs.ConfirmationView = (outputs, values) =>
             {
                 Assert.Contains(before, values);
                 confirmationViews.Add((values.Contains(after), outputs.Any(value => value.Producer == action.OperationId)));
                 if (confirmationViews.Count != 1) return;
                 Assert.True(Task.Run(async () => await reservations.TryReserveAsync(after, default)).GetAwaiter().GetResult());
-                if (restartAfterStaleResponse is not null)
-                    traversal!.BeforeCurrentConfirmation = () => RetireDispatchedTestAttemptAsync(resourceCatalog, action);
             };
         };
 
@@ -547,13 +606,23 @@ public sealed partial class DurableDeploymentPlanningTests
             var receipt = await read.OperationOutputs.AsNoTracking().SingleAsync(value => value.DeploymentId == id &&
                 value.Generation == generationId.Value && value.OperationId == target.OperationId);
             Assert.Equal("observed:" + target.Payload, receipt.Payload);
+            // An observation can be sampled, but the revoked Reference must prevent Ready.
+            var refusedWait = await client.WaitGenerationAsync(new()
+            {
+                DeploymentId = generation.DeploymentId, Generation = generation.Generation, RequestId = "revoked-before-adoption-wait",
+                Settings = new() { MaximumRounds = 1 }
+            });
+            Assert.False(refusedWait.CurrentReady);
+            Assert.False(refusedWait.CurrentApplied);
+            Assert.False(await read.GenerationStageCheckpoints.AsNoTracking().AnyAsync(row => row.DeploymentId == id &&
+                row.Generation == generationId.Value && row.Stage == "RolloutReady"));
+            Assert.Null(await read.ApplicationDeployments.AsNoTracking().Where(row => row.Id == id)
+                .Select(row => row.AppliedGeneration).SingleAsync());
             return;
         }
-        Assert.Equal(4, confirmationViews.TakeWhile(view => !view.After).Count());
-        Assert.All(confirmationViews.Take(4), view => Assert.False(view.TargetOutput));
         if (restartAfterStaleResponse is not null)
         {
-            Assert.All(confirmationViews.Skip(4), view => Assert.True(view.After && !view.TargetOutput));
+            Assert.Empty(confirmationViews);
             Assert.Equal("stopped", resumed.Outcome);
             Assert.Equal("Deployment", resumed.Stage);
             Assert.Equal("input-unavailable", resumed.Reason);
@@ -578,18 +647,17 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         else
         {
-            Assert.All(confirmationViews.Skip(4), view => Assert.True(view.After));
-            Assert.True(confirmationViews.Count > 5);
-            Assert.False(confirmationViews[4].TargetOutput); // Fresh Confirm.Before.
-            Assert.Contains(confirmationViews.Skip(5), view => view.TargetOutput); // Post-write proof sees the exact target output.
-            Assert.Equal(new[] { "execute:deployment", "observe:deployment", "execute:service", "execute:service-account", "execute:target" }, effects);
+            Assert.NotEmpty(confirmationViews);
+            Assert.All(confirmationViews, view => Assert.False(view.TargetOutput));
+            Assert.All(confirmationViews, view => Assert.False(view.After)); // One coherent pre-persistence check.
+            Assert.Equal(new[] { "execute:service", "observe:service", "execute:service-account", "execute:target" }, effects);
         }
         Assert.True(resumed.Outcome == "submitted", "Submission outcome: " + resumed.Outcome + "/" + resumed.Reason + "/" + resumed.Stage);
         Assert.False(resumed.Progress.HasAppliedGeneration);
         Assert.Equal(held! with { Active = false }, await executionStore.FindAsync(deploymentId, generationId, default));
-        Assert.Equal(CommitStatus.ChangeSetStale, (await competingClient.CommitDesiredStateAsync(competingCommit!)).Status);
+        Assert.Equal(CommitStatus.PlanStale, (await competingClient.CommitPlanAsync(competingCommit!)).Status);
         Assert.Equal("submitted", (await client.SubmitGenerationAsync(generation)).Outcome);
-        Assert.Equal(restartAfterStaleResponse is null ? 5 : 6, effects.Count);
+        Assert.Equal(restartAfterStaleResponse is null ? 4 : 5, effects.Count);
         await CheckMissingOrMismatchedAdoptionReceiptAsync(contender.Services, deploymentId, generationId);
 
         var ready = await client.WaitGenerationAsync(new()
@@ -607,22 +675,17 @@ public sealed partial class DurableDeploymentPlanningTests
             "registry.example/app:successor";
         var next = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(successor.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, next.OutcomeCase);
-        var transition = await client.CreateChangeSetAsync(new()
+        var successorPlan = await client.CreatePlanAsync(new()
         {
             EnvironmentId = "initial",
             Reference = next.Created.Revision.Reference,
             Precondition = PlanningPrecondition.ExpectedGeneration,
             ExpectedGeneration = generation.Generation
         });
-        Assert.Equal(PlanningStatus.Created, transition.Status);
-        var successorPlan = await client.CreatePlanAsync(new() { ChangeSetId = transition.ChangeSet.ChangeSetId });
         Assert.Equal(PlanningStatus.Planned, successorPlan.Status);
         var successorKey = new PlanRequest { PlanId = successorPlan.Plan.PlanId };
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(successorKey)).Status);
-        Assert.NotNull(executableFixture);
-        executableFixture.RejectRetainedMember = true;
-        Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CheckPlanAsync(successorKey)).Status);
-        Assert.Equal(5, effects.Count);
+        Assert.Equal(4, effects.Count);
     }
 
     private static async Task ConfirmByIndependentObservationAndRevokeAsync(IServiceProvider services,
@@ -668,7 +731,7 @@ public sealed partial class DurableDeploymentPlanningTests
             {
                 var refused = await client.SubmitGenerationAsync(request);
                 Assert.Equal("stopped", refused.Outcome);
-                Assert.Equal("Deployment", refused.Stage);
+                Assert.Equal("Documents", refused.Stage);
                 Assert.Equal("input-unavailable", refused.Reason);
                 Assert.True(refused.RequiresInspection);
                 traversal.RequireReceiptRefusal(missing);
@@ -676,18 +739,8 @@ public sealed partial class DurableDeploymentPlanningTests
             finally { traversal.DisarmReceiptRefusal(); }
 
             await using var catalog = await contexts.CreateDbContextAsync();
-            var intent = await catalog.ActionIntents.AsNoTracking().SingleAsync(value => value.DeploymentId == id &&
-                value.Generation == generation.Value && value.ActionContract == "fixture.adopt-target/v1");
-            var target = await catalog.DurableOperations.AsNoTracking().SingleAsync(value => value.DeploymentId == id &&
-                value.Generation == generation.Value && value.OperationId == intent.OperationId);
-            Assert.Equal(nameof(DurableOperationState.Pending), target.State);
-            Assert.Equal(0, target.AttemptNumber);
-            Assert.Null(target.CurrentAttemptId);
-            Assert.Null(target.DispatchedAt);
-            Assert.False(await catalog.DurableOperationAttempts.AnyAsync(value => value.DeploymentId == id &&
-                value.Generation == generation.Value && value.OperationId == intent.OperationId));
-            Assert.False(await catalog.OperationOutputs.AnyAsync(value => value.DeploymentId == id &&
-                value.Generation == generation.Value && value.OperationId == intent.OperationId));
+            Assert.False(await catalog.ActionIntents.AsNoTracking().AnyAsync(value => value.DeploymentId == id &&
+                value.Generation == generation.Value && value.ActionContract == "fixture.adopt-target/v1"));
             Assert.DoesNotContain("execute:target", effects);
         }
     }
@@ -700,10 +753,15 @@ public sealed partial class DurableDeploymentPlanningTests
         var id = Guid.Parse(deployment.ToString());
         await using var catalog = await contexts.CreateDbContextAsync();
         var intents = catalog.ActionIntents.AsNoTracking().Where(row => row.DeploymentId == id && row.Generation == generation.Value);
-        var target = await intents.SingleAsync(row => row.ActionContract == "fixture.adopt-target/v1");
-        var predecessor = await intents.SingleAsync(row => row.ActionContract == "fixture.adopt-deployment/v1");
-        var key = new DurableOperationKey(deployment, generation, OperationId.Create(target.OperationId));
-        await actions.RequireConfirmedSubmissionAsync(catalog, key, default);
+        var predecessor = await intents.SingleAsync(row => row.ActionContract == "fixture.adopt-service/v1");
+        var source = await catalog.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
+            row.DeploymentId == id && row.Generation == generation.Value);
+        var preparation = services.GetRequiredService<InternalWorkloadConfiguration>();
+        await using (var snapshot = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead))
+        {
+            var submission = await actions.ReadSubmissionAsync(catalog, source, preparation, default);
+            Assert.Equal("submitted", submission.Submission);
+        }
         foreach (var missing in new[] { false, true })
         {
             await using var transaction = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
@@ -711,7 +769,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 row.OperationId == predecessor.OperationId && row.Key == "receipt");
             Assert.Equal(1, missing ? await receipt.ExecuteDeleteAsync() :
                 await receipt.ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Payload, "wrong-adoption-receipt")));
-            await Assert.ThrowsAsync<InvalidDataException>(() => actions.RequireConfirmedSubmissionAsync(catalog, key, default));
+            await Assert.ThrowsAsync<InvalidDataException>(() => actions.ReadSubmissionAsync(catalog, source, preparation, default));
             await transaction.RollbackAsync();
         }
     }
@@ -733,13 +791,13 @@ public sealed partial class DurableDeploymentPlanningTests
         var second = secondHost.GetRequiredService<InternalDurableActions>();
         var id = Guid.Parse(deployment.ToString());
         var subject = new ProviderInput.Workload(ManifestLocalId.Create("api"), ManifestLocalId.Create("main"));
-        DurableChangeSetCommit accepted;
+        DurablePlanCommit accepted;
         SharedCredentialScope grant;
         await using (var arrange = await contexts.CreateDbContextAsync(token))
         {
             var row = await arrange.DeploymentGenerations.AsNoTracking().SingleAsync(
                 x => x.DeploymentId == id && x.Generation == generation.Value, token);
-            accepted = new(DeploymentChangeSetId.Parse(row.ChangeSetId.ToString()), DeploymentPlanId.Parse(row.PlanId.ToString()), deployment,
+            accepted = new(DeploymentPlanId.Parse(row.PlanId.ToString()), deployment,
                 generation, row.AcceptedAt, row.ActorId);
             var reference = DurableOperationGraphCodec.Decode(row.GraphJson).Nodes.First().References;
             var provider = Guid.Parse(reference.ProviderInstance.ToString());
@@ -750,42 +808,35 @@ public sealed partial class DurableDeploymentPlanningTests
                 new(SecretId.Parse(binding.SecretId.ToString()), SecretVersionId.Parse(binding.SecretVersionId.ToString())));
         }
 
-        DurableOperationKey key;
-        DurableOperationKey following;
-        using (var scope = new DeploymentExecutionScope(deployment, generation, execution))
-        {
-            key = await first.AcceptCoreAsync(accepted, subject, "fixture.adopt-deployment/v1", "admission-first", "admission-operator", token);
-            following = await first.AcceptCoreAsync(accepted, subject, "fixture.adopt-service/v1", "admission-following", "admission-operator", token);
-        }
+        const string firstRequest = "admission-first";
+        const string followingRequest = "admission-following";
+        var key = new DurableOperationKey(deployment, generation, OperationId.Create("effect-" + firstRequest));
+        var following = new DurableOperationKey(deployment, generation, OperationId.Create("effect-" + followingRequest));
 
-        var rolledBack = await ExecuteAsync(first, key, false, rollback: true);
+        var rolledBack = await SubmitAsync(first, "service", firstRequest, false, rollback: true);
         Assert.Equal(InternalActionOutcome.Refused, rolledBack.Outcome);
         Assert.True(pause.RollbackReached.Task.IsCompletedSuccessfully);
         Assert.Empty(effects);
-        await using (var verify = await contexts.CreateDbContextAsync(token))
-        {
-            var row = await DurableOperationTransitions.Operation(verify, key).AsNoTracking().SingleAsync(token);
-            Assert.Equal(nameof(DurableOperationState.Pending), row.State);
-            Assert.Null(row.CurrentAttemptId);
-            Assert.False(await verify.DurableOperationAttempts.AsNoTracking().AnyAsync(value => value.DeploymentId == id &&
-                value.Generation == generation.Value && value.OperationId == key.OperationId.Value, token));
-        }
+        await RequireNoAdmissionAsync(key);
 
-        var next = ExecuteAsync(second, following, false, beforeSnapshot: true);
+        var next = SubmitAsync(second, "ingress", followingRequest, false, beforeSnapshot: true);
         await pause.NextBeforeCapture.Task.WaitAsync(token);
-        var primary = ExecuteAsync(first, key, true);
+        var primary = SubmitAsync(first, "service", firstRequest, true);
         Task<InternalActionResult>? duplicate = null;
         try
         {
             await pause.Captured.Task.WaitAsync(token);
-            duplicate = ExecuteAsync(second, key, false, duplicate: true);
+            duplicate = SubmitAsync(second, "service", firstRequest, false, duplicate: true);
             await pause.DuplicateArrived.Task.WaitAsync(token);
             Assert.Equal(SharedCredentialRevocationOutcome.Revoked, await secondHost.GetRequiredService<ISharedCredentialAdministration>()
                 .RevokeAsync(grant, "fixture-revocation-winner", token));
             pause.Release.TrySetResult();
-            pause.NextMayCapture.TrySetResult();
             Assert.Same(dispatch.Entered.Task, await Task.WhenAny(primary, dispatch.Entered.Task).WaitAsync(token));
-            Assert.Equal(new[] { "execute:deployment" }, effects);
+            // The following action starts its actual snapshot after both the revocation and first marker.
+            pause.NextMayCapture.TrySetResult();
+            Assert.Contains((await duplicate.WaitAsync(token)).Outcome, new[] { InternalActionOutcome.Refused, InternalActionOutcome.Unavailable });
+            Assert.Equal(InternalActionOutcome.Refused, (await next.WaitAsync(token)).Outcome);
+            Assert.Equal(new[] { "execute:service" }, effects);
             await using (var verify = await contexts.CreateDbContextAsync(token))
             {
                 var row = await DurableOperationTransitions.Operation(verify, key).AsNoTracking().SingleAsync(token);
@@ -798,17 +849,8 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal("admission-operator", attempt.Actor);
                 Assert.Null(attempt.Outcome);
             }
-            Assert.NotEqual(InternalActionOutcome.Confirmed, (await duplicate.WaitAsync(token)).Outcome);
-            Assert.NotEqual(InternalActionOutcome.Confirmed, (await next.WaitAsync(token)).Outcome);
-            await using (var verify = await contexts.CreateDbContextAsync(token))
-            {
-                var row = await DurableOperationTransitions.Operation(verify, following).AsNoTracking().SingleAsync(token);
-                Assert.Equal(nameof(DurableOperationState.Pending), row.State);
-                Assert.Null(row.CurrentAttemptId);
-                Assert.False(await verify.DurableOperationAttempts.AsNoTracking().AnyAsync(value => value.DeploymentId == id &&
-                    value.Generation == generation.Value && value.OperationId == following.OperationId.Value, token));
-            }
-            Assert.Equal(new[] { "execute:deployment" }, effects);
+            await RequireNoAdmissionAsync(following);
+            Assert.Equal(new[] { "execute:service" }, effects);
         }
         finally
         {
@@ -820,16 +862,40 @@ public sealed partial class DurableDeploymentPlanningTests
             if (duplicate is not null) await duplicate;
         }
 
-        async Task<InternalActionResult> ExecuteAsync(InternalDurableActions actions, DurableOperationKey operation, bool waitAtSnapshot,
+        async Task RequireNoAdmissionAsync(DurableOperationKey operation)
+        {
+            await using var verify = await contexts.CreateDbContextAsync(token);
+            Assert.False(await DurableOperationTransitions.Operation(verify, operation).AsNoTracking().AnyAsync(token));
+            Assert.False(await verify.ActionIntents.AsNoTracking().AnyAsync(row => row.DeploymentId == id &&
+                row.Generation == generation.Value && row.OperationId == operation.OperationId.Value, token));
+            Assert.False(await verify.DurableOperationAttempts.AsNoTracking().AnyAsync(row => row.DeploymentId == id &&
+                row.Generation == generation.Value && row.OperationId == operation.OperationId.Value, token));
+        }
+
+        async Task<InternalActionResult> SubmitAsync(InternalDurableActions actions, string role, string request, bool waitAtSnapshot,
             bool duplicate = false, bool rollback = false, bool beforeSnapshot = false)
         {
             using var scope = new DeploymentExecutionScope(deployment, generation, execution);
+            var (invocation, status) = await actions.CaptureSubmitAsync(accepted, token);
+            Assert.Equal(ResourceReuseValidationStatus.Confirmed, status);
+            Assert.NotNull(invocation);
             try
             {
-                return await pause.RunAsync(waitAtSnapshot, duplicate, rollback, beforeSnapshot, () => actions.ExecuteCoreAsync(operation, false, token, "admission-operator"));
+                return await pause.RunAsync(waitAtSnapshot, duplicate, rollback, beforeSnapshot, () =>
+                    actions.SubmitActionAsync(invocation, subject, "fixture.adopt-" + role + "/v1", request, "admission-operator", token));
             }
-            catch (Exception error) when (error is InvalidDataException or PostgresException)
-            { return new(InternalActionOutcome.Refused, "admission-refused"); }
+            catch (DbUpdateException error) when (duplicate && error.InnerException is PostgresException
+                { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "PK_installation_identity" or "PK_durable_create_operations" })
+            {
+                // The duplicate's snapshot can precede both the installation and the exact operation insert.
+                // Public Submit maps the rolled-back write conflict to storage-unavailable.
+                return new(InternalActionOutcome.Unavailable, "storage-unavailable");
+            }
+            catch (InvalidDataException error) when (rollback || beforeSnapshot)
+            {
+                Assert.Equal(rollback ? "Fixture failure before marker commit." : "Workload Submit dispatch admission refused.", error.Message);
+                return new(InternalActionOutcome.Refused, "admission-refused");
+            }
         }
     }
 
@@ -844,7 +910,7 @@ public sealed partial class DurableDeploymentPlanningTests
         {
             lock (selections) return observationHeaders.GetValueOrDefault(transaction);
         }
-        private static readonly string[] targetPredecessors = ["deployment", "service"];
+        private static readonly string[] targetPredecessors = ["service"];
 
         private bool? requestMissingReceipt;
         private Guid? receiptTransaction;
@@ -880,7 +946,6 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal(!missing, replacementHasRows);
                 Assert.DoesNotContain(transaction, marked);
                 Assert.DoesNotContain(transaction, recursivePredecessorLoads);
-                Assert.Equal(new[] { "fixture.adopt-deployment/v1" }, selections[transaction]);
             }
         }
 
@@ -892,16 +957,9 @@ public sealed partial class DurableDeploymentPlanningTests
             return ValueTask.FromResult(result);
         }
 
-        private Func<Task>? beforeCurrentConfirmation;
-        internal Func<Task>? BeforeCurrentConfirmation { set => beforeCurrentConfirmation = value; }
-
-        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData data,
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData data,
             InterceptionResult<int> result, CancellationToken token = default)
         {
-            if (command.Transaction?.IsolationLevel == System.Data.IsolationLevel.ReadCommitted &&
-                command.CommandText.StartsWith("SELECT id FROM application_deployments WHERE id =", StringComparison.Ordinal) &&
-                Interlocked.Exchange(ref beforeCurrentConfirmation, null) is { } writer)
-                await writer();
             if (command.Transaction?.IsolationLevel == System.Data.IsolationLevel.RepeatableRead &&
                 data.Context?.Database.CurrentTransaction?.TransactionId is { } transaction &&
                 command.CommandText.StartsWith("UPDATE durable_create_operation_attempts", StringComparison.Ordinal) &&
@@ -909,7 +967,7 @@ public sealed partial class DurableDeploymentPlanningTests
             {
                 lock (selections) marked.Add(transaction);
             }
-            return result;
+            return ValueTask.FromResult(result);
         }
 
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData data,
@@ -950,19 +1008,18 @@ public sealed partial class DurableDeploymentPlanningTests
                 data.Context?.Database.CurrentTransaction?.TransactionId is { } terminalTransaction &&
                 command.CommandText.Contains("FROM operation_outputs", StringComparison.Ordinal) &&
                 command.Parameters.Cast<DbParameter>().SingleOrDefault(parameter => parameter.Value is string value &&
-                    value == PredecessorOperation("deployment")) is { } predecessor)
+                    value == PredecessorOperation("service")) is { } predecessor)
             {
                 lock (selections)
                 {
                     if (requestMissingReceipt is { } missing && receiptTransaction is null &&
-                        selections.TryGetValue(terminalTransaction, out var visits) &&
-                        visits is ["fixture.adopt-deployment/v1"] && !recursivePredecessorLoads.Contains(terminalTransaction))
+                        DeploymentExecutionScope.Current is not null && !recursivePredecessorLoads.Contains(terminalTransaction))
                     {
                         receiptTransaction = terminalTransaction;
                         receiptCommand = data.CommandId;
                         // The actual PostgreSQL SELECT must either return no row or the
                         // other persisted receipt. Nothing is written to the catalog.
-                        predecessor.Value = missing ? "effect-missing-terminal-receipt" : PredecessorOperation("service");
+                        predecessor.Value = missing ? "effect-missing-terminal-receipt" : "service-reference";
                     }
                 }
             }
@@ -975,7 +1032,7 @@ public sealed partial class DurableDeploymentPlanningTests
             {
                 var target = Assert.Single(selections.Where(pair => marked.Contains(pair.Key)),
                     pair => pair.Value.Contains("fixture.adopt-service-account/v1", StringComparer.Ordinal));
-                Assert.Equal(new[] { "fixture.adopt-deployment/v1", "fixture.adopt-service/v1", "fixture.adopt-service-account/v1" }, target.Value);
+                Assert.Equal(new[] { "fixture.adopt-service/v1", "fixture.adopt-service-account/v1" }, target.Value);
                 Assert.DoesNotContain(target.Key, recursivePredecessorLoads);
             }
         }
@@ -1008,7 +1065,7 @@ public sealed partial class DurableDeploymentPlanningTests
         {
             if (!IsDeploymentLock(command)) return result;
             if (route.Value == 2) DuplicateArrived.TrySetResult();
-            if (route.Value == 4 && Interlocked.Increment(ref nextLocks) == 2)
+            if (route.Value == 4 && Interlocked.Increment(ref nextLocks) == 1)
             {
                 NextBeforeCapture.TrySetResult();
                 await NextMayCapture.Task.WaitAsync(token);
@@ -1025,13 +1082,99 @@ public sealed partial class DurableDeploymentPlanningTests
                 RollbackReached.TrySetResult();
                 throw new InvalidDataException("Fixture failure before marker commit.");
             }
-            // The first lock belongs to the provider permit's post-I/O capture.
-            if (route.Value == 1 && IsDeploymentLock(command) && Interlocked.Increment(ref primaryLocks) == 2)
+            // The Submit admission transaction has acquired its repeatable-read snapshot.
+            if (route.Value == 1 && IsDeploymentLock(command) && Interlocked.Increment(ref primaryLocks) == 1)
             {
                 Captured.TrySetResult();
                 await Release.Task.WaitAsync(token);
             }
             return result;
+        }
+    }
+
+    private static async Task CheckConcurrentPreMarkerReplacementAsync(IServiceProvider services, GenerationRequest generation, Guid executionId,
+        GenerationExecutionReply original, GenerationExecutionReply duplicate)
+    {
+        Assert.True(original.HasStopOutcome);
+        Assert.Equal(OperationStatus.DispatchUncertain, original.StopOutcome);
+        Assert.True(original.HasStoppedOperationId);
+        Assert.False(string.IsNullOrEmpty(original.StoppedOperationId));
+        Assert.Equal(generation.DeploymentId, original.Progress.DeploymentId);
+        Assert.Equal(generation.Generation, original.Progress.Generation);
+        Assert.Null(original.Progress.ResourcesReady);
+        Assert.False(original.Progress.HasAppliedGeneration);
+        Assert.False(duplicate.HasStopOutcome);
+        Assert.False(duplicate.HasStoppedOperationId);
+        Assert.Equal(generation.DeploymentId, duplicate.Progress.DeploymentId);
+        Assert.Equal(generation.Generation, duplicate.Progress.Generation);
+        Assert.Equal(2, duplicate.Progress.Completed);
+        Assert.Equal(2, duplicate.Progress.Total);
+        Assert.NotNull(duplicate.Progress.ResourcesReady);
+        Assert.False(duplicate.Progress.HasAppliedGeneration);
+
+        var deployment = Guid.Parse(generation.DeploymentId);
+        var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using var verify = await factory.CreateDbContextAsync();
+        var claim = await verify.DeploymentExecutions.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment &&
+            x.Generation == generation.Generation);
+        Assert.Equal(executionId, claim.Id);
+        Assert.Null(claim.ReleasedAt);
+        var checkpoint = await verify.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment &&
+            x.Generation == generation.Generation);
+        Assert.Equal("ResourcesReady", checkpoint.Stage);
+        Assert.Equal(checkpoint.Id, Guid.Parse(duplicate.Progress.ResourcesReady.CheckpointId));
+        Assert.Equal(checkpoint.FormatVersion, duplicate.Progress.ResourcesReady.FormatVersion);
+        Assert.Equal(checkpoint.InputFingerprint, duplicate.Progress.ResourcesReady.InputFingerprint);
+        Assert.False(await verify.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation.Generation));
+
+        var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == generation.Generation);
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        Assert.Equal(2, graph.ObservationGroups.Count);
+        Assert.Equal(2, duplicate.Progress.Nodes.Count);
+        var operations = await verify.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == deployment &&
+            x.Generation == generation.Generation).ToArrayAsync();
+        var attempts = await verify.DurableOperationAttempts.AsNoTracking().Where(x => x.DeploymentId == deployment &&
+            x.Generation == generation.Generation).OrderBy(x => x.AttemptNumber).ToArrayAsync();
+        var receipts = await verify.ResourceObservationReceipts.AsNoTracking().Where(x => x.Deployment == deployment &&
+            x.Generation == generation.Generation).ToArrayAsync();
+        Assert.Equal(2, operations.Length);
+        Assert.Equal(2, receipts.Length);
+        Assert.Equal(3, attempts.Length);
+        Assert.Contains(graph.ObservationGroups, group => group.Operations.Any(operation => operation.Value == original.StoppedOperationId));
+        foreach (var group in graph.ObservationGroups)
+        {
+            Assert.Equal(ResourceAcquisitionMode.Reference, group.Mode);
+            var operationId = Assert.Single(group.Operations).Value;
+            var journal = Assert.Single(operations, row => row.OperationId == operationId);
+            Assert.Equal("Succeeded", journal.State);
+            var reported = Assert.Single(duplicate.Progress.Nodes, row => row.Operation.Key.OperationId == operationId);
+            Assert.Equal(OperationState.Succeeded, reported.Operation.State);
+            var history = attempts.Where(row => row.OperationId == operationId).ToArray();
+            if (operationId == original.StoppedOperationId)
+            {
+                Assert.Equal(2, history.Length);
+                var displaced = history[0];
+                Assert.Equal(1, displaced.AttemptNumber);
+                Assert.Equal("AbandonedBeforeDispatch", displaced.Outcome);
+                Assert.Null(displaced.DispatchedAt);
+                Assert.NotNull(displaced.FinishedAt);
+            }
+            else
+                Assert.Single(history);
+            var accepted = history[^1];
+            Assert.Equal(history.Length, accepted.AttemptNumber);
+            Assert.Equal("Succeeded", accepted.Outcome);
+            Assert.NotNull(accepted.DispatchedAt);
+            Assert.NotNull(accepted.FinishedAt);
+            Assert.Equal(accepted.AttemptId, journal.CurrentAttemptId);
+            Assert.Equal(accepted.DispatchedAt, journal.DispatchedAt);
+            var receipt = Assert.Single(receipts, row => row.Group == group.Id);
+            var document = ResourceObservationReceiptIntegrity.Decode(receipt.Document);
+            Assert.Equal(group.Id, document.Group);
+            Assert.Equal((int)ResourceAcquisitionMode.Reference, document.Mode);
+            var member = Assert.Single(document.Operations);
+            Assert.Equal(operationId, member.Operation);
+            Assert.Equal(accepted.AttemptId, member.Attempt);
         }
     }
 
@@ -1104,7 +1247,7 @@ public sealed partial class DurableDeploymentPlanningTests
     }
 
     private static async Task CheckProviderInputSnapshotAsync(IServiceProvider services, Guid peer, Guid provider,
-        ProviderInputSnapshotProbe probe, DurableOperationKey? deploymentTarget = null)
+        ProviderInputSnapshotProbe probe)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var token = limit.Token;
@@ -1112,22 +1255,15 @@ public sealed partial class DurableDeploymentPlanningTests
         var actions = services.GetRequiredService<InternalDurableActions>();
         var reservations = new PostgreSqlProviderResourceReservations(contexts);
         var execution = Assert.IsType<DeploymentExecutionScope>(DeploymentExecutionScope.Current);
-        Assert.Equal(deploymentTarget is not null, PostgreSqlWorkloadSubmission.IsDeploymentLoad(execution));
         var deploymentId = execution.DeploymentId;
         var deployment = ApplicationDeploymentId.Parse(deploymentId.ToString());
         var generation = DeploymentGeneration.Create(execution.Generation);
         DeploymentGenerationRow source;
-        DurableOperationKey key;
         ConfirmedOperationOutput[] expectedOutputs;
         await using (var arrange = await contexts.CreateDbContextAsync(token))
         {
             source = await arrange.DeploymentGenerations.AsNoTracking().SingleAsync(
                 row => row.DeploymentId == deploymentId && row.Generation == generation.Value, token);
-            var operation = await arrange.ActionIntents.AsNoTracking().SingleAsync(row =>
-                row.DeploymentId == deploymentId && row.Generation == generation.Value &&
-                row.ActionContract == (deploymentTarget == null ? "fixture.adopt-deployment/v1" : "fixture.adopt-target/v1"), token);
-            key = new(deployment, generation, OperationId.Create(operation.OperationId));
-            if (deploymentTarget is not null) Assert.Equal(deploymentTarget, key);
             expectedOutputs = (await arrange.OperationOutputs.AsNoTracking().Where(row =>
                 row.DeploymentId == deploymentId && row.Generation == generation.Value).ToArrayAsync(token))
                 .Select(row => new ConfirmedOperationOutput(OperationId.Create(row.OperationId), new(row.Contract, row.Key, row.Payload))).ToArray();
@@ -1140,7 +1276,6 @@ public sealed partial class DurableDeploymentPlanningTests
         { ResourceLocalId = ManifestLocalId.Create("unrelated-" + index) }).ToArray();
         var documentReservation = Reservation("document-writer") with { ResourceLocalId = ManifestLocalId.Create("document-writer") };
         var concurrent = documentReservation;
-        if (deploymentTarget is null)
         {
             await using var arrange = await contexts.CreateDbContextAsync(token);
             var foreignApplication = await arrange.ApplicationDeployments.AsNoTracking().Where(row => row.Id == peer)
@@ -1156,12 +1291,13 @@ public sealed partial class DurableDeploymentPlanningTests
             }));
             await arrange.SaveChangesAsync(token);
         }
-        else
-        {
-            existing = [.. existing, documentReservation];
-            concurrent = Reservation("deployment-writer") with { ResourceLocalId = ManifestLocalId.Create("deployment-writer") };
-        }
 
+        var accepted = new DurablePlanCommit(DeploymentPlanId.Parse(source.PlanId.ToString()), deployment,
+            generation, source.AcceptedAt, source.ActorId);
+        var (invocation, status) = await actions.CaptureSubmitAsync(accepted, token);
+        Assert.Equal(ResourceReuseValidationStatus.Confirmed, status);
+        Assert.NotNull(invocation);
+        var codecs = services.GetServices<IProviderConfigurationCodec>().ToArray();
         using var capture = probe.Arm(token);
         var first = Task.Run(ReadStepAsync, token);
         try
@@ -1176,9 +1312,8 @@ public sealed partial class DurableDeploymentPlanningTests
         await ReadStepAsync();
 
         Assert.Equal(firstLoadCallbacks * 2, probe.Views.Count);
-        if (deploymentTarget is null) Assert.Equal(2, firstLoadCallbacks);
-        else Assert.True(firstLoadCallbacks > 2); // Target validation also visits existing prerequisite Loads.
-        var oldCallbacks = deploymentTarget is null ? 1 : 2;
+        Assert.Equal(2, firstLoadCallbacks);
+        var oldCallbacks = firstLoadCallbacks;
         Assert.Equal(Enumerable.Repeat(false, oldCallbacks).Concat(Enumerable.Repeat(true, probe.Views.Count - oldCallbacks)),
             probe.Views.Select(view => view.Reservations.Contains(concurrent)));
         Assert.All(probe.Views, view =>
@@ -1190,8 +1325,8 @@ public sealed partial class DurableDeploymentPlanningTests
         async Task ReadStepAsync()
         {
             await using var read = await contexts.CreateDbContextAsync(token);
-            var stopped = await Assert.ThrowsAsync<InvalidDataException>(() => actions.RequireConfirmedSubmissionAsync(read, key, token));
-            Assert.Equal("Confirmed submission required.", stopped.Message);
+            await using var snapshot = await read.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
+            Assert.True(await invocation.HasCurrentAuthorityAsync(read, codecs, token));
         }
     }
 
@@ -1268,7 +1403,7 @@ public sealed partial class DurableDeploymentPlanningTests
         public string Prepare(InternalActionContext context)
         {
             Assert.Equal("fixture.adoption/v1", context.Adoption?.Format);
-            if (role == "target") Assert.Equal(3, context.AdoptionReceipts?.Count);
+            if (role == "target") Assert.Equal(2, context.AdoptionReceipts?.Count);
             if (RequiresInstallationIdentity)
             {
                 Assert.NotEqual(Guid.Empty, context.InstallationId);
@@ -1283,18 +1418,18 @@ public sealed partial class DurableDeploymentPlanningTests
         {
             token.ThrowIfCancellationRequested();
             effects.Add("execute:" + role);
-            if (role == "deployment" && dispatch is not null)
+            if (role == "service" && dispatch is not null)
             {
                 dispatch.Entered.TrySetResult();
                 await dispatch.Resume.Task.WaitAsync(token);
             }
-            return role == "deployment" ? new(InternalActionOutcome.Uncertain, "fixture-lost-response") :
+            return role == "service" ? new(InternalActionOutcome.Uncertain, "fixture-lost-response") :
                 new(InternalActionOutcome.Confirmed, "fixture-confirmed", "confirmed:" + payload);
         }
         public ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            if (role == "deployment" && dispatch is not null && !dispatch.Resume.Task.IsCompleted)
+            if (role == "service" && dispatch is not null && !dispatch.Resume.Task.IsCompleted)
                 return ValueTask.FromResult(new InternalActionResult(InternalActionOutcome.NotConfirmed, "fixture-pending"));
             effects.Add("observe:" + role);
             return ValueTask.FromResult(new InternalActionResult(InternalActionOutcome.Confirmed, "fixture-confirmed", "observed:" + payload));
@@ -1317,7 +1452,7 @@ public sealed partial class DurableDeploymentPlanningTests
         public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target,
             string targetVersion, string intent, string receipt)
         {
-            Assert.Equal(AdoptionConfigurationSource.PreviousSource, previous.Inputs.Acquisitions.WorkloadAdoption?.Source);
+            Assert.NotNull(previous.Inputs.Acquisitions.WorkloadAdoption);
             Assert.Null(target.Acquisitions.WorkloadAdoption);
             Assert.Equal("adoption-reference-successor", targetVersion);
             Assert.Equal(previous.Marker.ToString("N"), intent);
@@ -1345,29 +1480,35 @@ public sealed partial class DurableDeploymentPlanningTests
     private sealed class AdoptionPreviewReader : IInternalActionHandler, IInternalWorkloadAdoptionPlanner
     {
         internal int ExpectedResources { get; set; }
+        internal bool IncludePeerDependency { get; init; }
         internal string Uid { get; set; } = "original";
-        internal bool RejectRetainedMember { get; set; }
+        internal bool RejectObservation { get; set; }
+        internal Func<CancellationToken, Task>? RequireReleasedCatalog { get; set; }
 
-        public IReadOnlyList<ManifestLocalId> PreparationDocuments(InternalActionContext context)
-        {
-            if (context.ApplicationVersion == "adoption-reference-successor" &&
-                (RejectRetainedMember || context.RetainedAdoption is not { Component: "api", Workload: "main", Scope: "test" }))
-                throw new InvalidDataException("Exact retained adoption preparation unavailable.");
-            return [];
-        }
+        public IReadOnlyList<ManifestLocalId> PreparationDocuments(InternalActionContext context) => [];
 
         public InternalActionContract Contract { get; } = new("kubernetes.workload/v1alpha1", KubernetesProviderConfigurationCodec.Kind,
             KubernetesProviderConfigurationCodec.Shape, KubernetesProviderConfigurationCodec.Implementation, InternalDeploymentAction.Create,
             "fixture.intent/v1", "fixture.result/v1");
         public bool ObservationRecovery => false;
-        public ValueTask<DurableActionPayload> ObserveAdoptionAsync(InternalActionContext context, AdoptionConfigurationSource source,
-            WorkloadAdoptionMember request, CancellationToken token)
+        public async ValueTask<ObservedWorkloadAcquisition> ObserveAcquisitionAsync(InternalActionContext context,
+            Haby.Application.WorkloadAcquisitionMode mode, CancellationToken token)
         {
+            var creating = mode == Haby.Application.WorkloadAcquisitionMode.Create;
+            if (creating && context.Inputs.Providers.Declaration.Spec.Resources.Count != 0)
+                throw new InvalidDataException("Required creation name occupied.");
+            var action = creating ? AdoptionObjectAction.Create : AdoptionObjectAction.Adopt;
+            var subject = Assert.IsType<ProviderInput.Workload>(context.Subject);
+            var member = new WorkloadAdoptionMember(subject.Component.Value, subject.Id.Value,
+                Guid.Parse(context.Provider.Instance.ToString()), context.Provider.Configuration.Value, "test",
+                [new("deployment", action), new("service", action), new("service-account", AdoptionObjectAction.Create),
+                 .. (IncludePeerDependency && !creating ? new[] { new AdoptionObjectIntent("ingress", action) } : [])]);
             token.ThrowIfCancellationRequested();
-            Assert.Equal(ExpectedResources, context.Inputs.Providers.Declaration.Spec.Resources.Count);
-            Assert.Equal("test", request.Scope);
-            return ValueTask.FromResult(new DurableActionPayload("fixture.adoption/v1",
-                new JsonObject { ["uid"] = Uid, ["source"] = source.ToString() }.ToJsonString()));
+            if (RejectObservation) throw new InvalidDataException("Kubernetes observation reached during Commit.");
+            if (!creating) Assert.Equal(ExpectedResources, context.Inputs.Providers.Declaration.Spec.Resources.Count);
+            if (RequireReleasedCatalog is { } requireReleased) await requireReleased(token);
+            return new(member, new("fixture.adoption/v1",
+                new JsonObject { ["uid"] = Uid }.ToJsonString()));
         }
         public string Prepare(InternalActionContext context) => throw new InvalidOperationException("Runtime path reached.");
         public bool Validate(InternalActionContext context, string payload) => throw new InvalidOperationException("Runtime path reached.");

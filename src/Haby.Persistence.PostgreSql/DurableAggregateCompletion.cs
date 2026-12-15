@@ -13,7 +13,7 @@ internal static partial class DurableAggregateCompletion
 
     // Confirmed operation/output/attempt writes precede this savepoint. Only the
     // checkpoint and Applied transition may roll back independently of that evidence.
-    // Recovery decisions deliberately use TryAdvanceAsync directly instead.
+    // The standalone legacy database assignment requires TryAdvanceAsync to commit its Applied proof atomically.
     internal static async Task<bool> TryAdvanceConfirmedAsync(ManifestCatalogDbContext context, Guid deployment,
         long generation, CancellationToken token, IEnumerable<IExternalOperationOutputContract>? contracts = null,
         IEnumerable<IProviderConfigurationCodec>? codecs = null, ReadinessPreparation? prepared = null, ResourceReuseValidationResult? verification = null)
@@ -119,17 +119,19 @@ internal static partial class DurableAggregateCompletion
         catch (InvalidDataException) { return false; }
     }
 
-    internal static async Task<ResourcesReadyCheckpoint?> ReadAsync(ManifestCatalogDbContext context, DeploymentGenerationRow source, CancellationToken token, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false, bool useFrozenReceiptLocator = false)
+    internal static async Task<ResourcesReadyCheckpoint?> ReadAsync(ManifestCatalogDbContext context, DeploymentGenerationRow source,
+        CancellationToken token, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false,
+        bool useFrozenReceiptLocator = false, (DurablePlanningInputs Inputs, DurableOperationGraph Graph)? decodedSource = null)
     {
         if (source.InternalEffects && !internalResourceStage) throw new InvalidDataException("Internal generation is not publicly admitted.");
-        var acceptedGraph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var acceptedGraph = decodedSource?.Graph ?? DurableOperationGraphCodec.Decode(source.GraphJson);
         if (internalResourceStage && acceptedGraph.Correction is { } correction)
         {
             // This is immutable catalog evidence, not current effect authority. Calling full
             // retirement validation here would recurse through its Resource-proof reference.
             var storedSource = await context.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation, token);
             if (!source.InternalEffects || storedSource.GraphJson != source.GraphJson || storedSource.Fingerprint != source.Fingerprint ||
-                DurableOperationGraphCodec.Fingerprint(source.Inputs(), acceptedGraph) != source.Fingerprint)
+                DurableOperationGraphCodec.Fingerprint(decodedSource?.Inputs ?? source.Inputs(), acceptedGraph) != source.Fingerprint)
                 throw new InvalidDataException("Corrective Resource-stage source mismatch.");
             var retained = ResourcesReadyCheckpointCodec.Decode(correction.Document.ResourceProof);
             var original = await context.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == retained.Generation, token);
@@ -148,8 +150,8 @@ internal static partial class DurableAggregateCompletion
         if (proof.Id != row.Id || proof.DeploymentId != source.DeploymentId || proof.Generation != source.Generation ||
             proof.InputFingerprint != source.Fingerprint || proof.ConfirmedAt != row.ConfirmedAt)
             throw new InvalidDataException("Resource checkpoint identity mismatch.");
-        var inputs = source.Inputs();
-        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var inputs = decodedSource?.Inputs ?? source.Inputs();
+        var graph = acceptedGraph;
         if (graph.Nodes.Count + graph.ReusedResources.Count == 0)
         {
             if (!internalResourceStage || !InternalResourceStage.IsEmpty(inputs, graph)) throw new InvalidDataException("Empty stage authority unavailable.");
@@ -162,7 +164,7 @@ internal static partial class DurableAggregateCompletion
         var execution = ExecutionHistoryScope(source, inputs, graph, internalResourceStage, referenceHistory);
         if (execution?.ResourceHistory is { } history)
         {
-            if (history.PlanId != source.PlanId || history.ChangeSetId != source.ChangeSetId || history.Evidence != row.EvidenceJson ||
+            if (history.PlanId != source.PlanId || history.Evidence != row.EvidenceJson ||
                 !await HasCurrentHistoryDependenciesAsync(context, source, inputs, graph, history.Proof, token))
                 throw new InvalidDataException("Execution Resource history or its current dependencies differ.");
             return history.Proof;
@@ -175,7 +177,7 @@ internal static partial class DurableAggregateCompletion
                 proof.InputFingerprint, proof.ConfirmedAt, expected)
         { ManagementGrants = Array.AsReadOnly(await BuildManagementGrantsAsync(context, source, inputs, graph, expected, token)) }) != row.EvidenceJson)
             throw new InvalidDataException("Resource checkpoint evidence mismatch.");
-        if (execution is not null) execution.ResourceHistory = new(source.PlanId, source.ChangeSetId, row.EvidenceJson, proof);
+        if (execution is not null) execution.ResourceHistory = new(source.PlanId, row.EvidenceJson, proof);
         return proof;
     }
 

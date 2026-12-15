@@ -6,13 +6,6 @@ namespace Haby.Persistence.PostgreSql;
 
 internal sealed partial class InternalDurableActions
 {
-    internal async Task RequireConfirmedSubmissionAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token)
-    {
-        var loaded = await LoadAsync(db, key, token);
-        if (loaded.Operation.State != nameof(DurableOperationState.Succeeded)) throw new InvalidDataException("Confirmed submission required.");
-        _ = await TerminalAsync(db, loaded, token); // Immutable catalog-only confirmation, never current rights or live API.
-    }
-
     internal async Task RequireSubmissionSupportAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> selection, string deploymentAction, string identityAction, CancellationToken token)
     {
@@ -27,20 +20,16 @@ internal sealed partial class InternalDurableActions
                 handler.Contract.Configuration == revision.ConfigurationShapeId && handler.Contract.Implementation == exact.Implementation.Value;
             var selected = SubmissionDeploymentHandler(source, pair.Key, deploymentAction, Matches);
             if (pair.Value.Count > 0)
-                _ = IdentitySubmissionHandler(source, pair.Key, identityAction, Matches);
+                _ = IdentitySubmissionHandler(identityAction, Matches);
             if ((DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate is not null || DurableOperationGraphCodec.Decode(source.GraphJson).Correction is not null) &&
                 selected is not IInternalRecipientObserver)
                 throw new InvalidDataException("Exact submission support unavailable.");
         }
     }
 
-    private IInternalActionHandler IdentitySubmissionHandler(DeploymentGenerationRow source, ProviderInput.Workload subject, string initialAction,
-        Func<IInternalActionHandler, bool> matches)
+    private IInternalActionHandler IdentitySubmissionHandler(string action, Func<IInternalActionHandler, bool> matches)
     {
-        var retained = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members
-            .Single(x => x.Component == subject.Component.Value && x.Workload == subject.Id.Value).ActivateIdentityFromRole;
-        var candidates = handlers.Where(h => matches(h) && h.EstablishesIdentity &&
-            (retained is null ? h.Contract.Action == initialAction : h.RetainsIdentityFromRole == retained && h.UpdatesObject)).ToArray();
+        var candidates = handlers.Where(h => matches(h) && h.EstablishesIdentity && h.Contract.Action == action).ToArray();
         return candidates is [var handler] ? handler : throw new InvalidDataException("Exact runtime identity support unavailable.");
     }
 
@@ -53,7 +42,7 @@ internal sealed partial class InternalDurableActions
         var revision = await db.ProviderConfigurationRevisions.AsNoTracking().SingleAsync(x => x.ProviderInstanceId == provider &&
             x.RevisionNumber == exact.Configuration.Value, token);
         var contract = source.Inputs().Providers.Declaration.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
-        return IdentitySubmissionHandler(source, subject, initialAction, h => h.Contract.Subject == contract &&
+        return IdentitySubmissionHandler(initialAction, h => h.Contract.Subject == contract &&
             h.Contract.ProviderKind == instance.ProviderKindId && h.Contract.Configuration == revision.ConfigurationShapeId &&
             h.Contract.Implementation == exact.Implementation.Value).Contract.Action;
     }
@@ -65,7 +54,7 @@ internal sealed partial class InternalDurableActions
         var updating = graph.WorkloadUpdate is not null || graph.Correction?.Document.Members.Single(x =>
             x.Component == subject.Component.Value && x.Workload == subject.Id.Value).State == "ConfirmedOwned";
         var candidates = handlers.Where(h => matches(h) && h is IInternalReadinessHandler && h.UpdatesObject == updating &&
-            (graph.Acquisitions.WorkloadAdoption is null
+            (graph.Acquisitions.WorkloadDependencies is null
                 ? h.AdoptionEffectRole is null && (updating || h.Contract.Action == initialAction)
                 : h.AdoptionEffectRole == "target")).ToArray();
         return candidates is [var handler] ? handler : throw new InvalidDataException("Exact member deployment action unavailable or ambiguous.");
@@ -84,23 +73,24 @@ internal sealed partial class InternalDurableActions
     }
 
     internal async Task<IInternalActionHandler> AdoptionSubmissionActionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        ProviderInput.Workload subject, AdoptionConfigurationSource mode, string role, CancellationToken token)
+        ProviderInput.Workload subject, string role, CancellationToken token, DurablePlanningInputs? frozenInputs = null)
     {
-        var exact = source.Inputs().Providers.Entries[subject];
+        var inputs = frozenInputs ?? source.Inputs();
+        var exact = inputs.Providers.Entries[subject];
         var provider = Guid.Parse(exact.Instance.ToString());
         var instance = await db.ProviderInstances.AsNoTracking().SingleAsync(x => x.Id == provider, token);
         var revision = await db.ProviderConfigurationRevisions.AsNoTracking().SingleAsync(x => x.ProviderInstanceId == provider &&
             x.RevisionNumber == exact.Configuration.Value, token);
-        var contract = source.Inputs().Configuration!.Manifest.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
+        var contract = inputs.Configuration!.Manifest.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
         return WorkloadAdoptionAction.Require(handlers.Where(x => !x.UpdatesObject && x.Contract.Subject == contract &&
             x.Contract.ProviderKind == instance.ProviderKindId && x.Contract.Configuration == revision.ConfigurationShapeId &&
-            x.Contract.Implementation == exact.Implementation.Value), mode, role);
+            x.Contract.Implementation == exact.Implementation.Value), role);
     }
 
     internal async Task<WorkloadSubmissionProgress> ReadSubmissionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        InternalWorkloadConfiguration preparation, CancellationToken token)
+        InternalWorkloadConfiguration preparation, CancellationToken token, WorkloadSubmitInvocation? submission = null)
     {
-        var set = await InspectSubmittedAsync(db, source, false, token, completedRead: true);
+        var set = await InspectSubmittedAsync(db, source, false, token, completedRead: true, submission: submission);
         var selection = await preparation.SelectAsync(db, source, token);
         var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == source.DeploymentId, token);
         var resources = await DurableAggregateCompletion.ReadAsync(db, source, token, true, completedRead: true);

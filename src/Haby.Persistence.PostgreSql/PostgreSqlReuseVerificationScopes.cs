@@ -11,10 +11,11 @@ namespace Haby.Persistence.PostgreSql;
 public sealed class PostgreSqlReuseVerificationScopes
 {
     internal enum Transition { Begin, Marker, Completion, Aggregate }
-    internal sealed record Original(AcceptedOperation Accepted, ResourceObservationReceipt Receipt);
+    internal sealed record Original(DurableOperationKey Key, AcceptedOperation Accepted, ResourceObservationReceipt Receipt);
     internal sealed record OperationState(string Id, string State, Guid? Attempt, long Number, DateTimeOffset? Dispatched,
         DateTimeOffset? Finalized, string? Reason, string? Outcome, DateTimeOffset? AttemptFinished);
-    internal sealed record Capture(string Fingerprint, OperationState? Operation, IReadOnlyList<Original> Originals);
+    internal sealed record Capture(string Fingerprint, OperationState? Operation, IReadOnlyList<Original> Originals,
+        DurableAggregateCompletion.ReadinessMetadata Metadata);
 
     internal sealed class Permit(PostgreSqlReuseVerificationScopes owner, Guid deployment, long generation, OperationId? operation,
         Capture capture, DurableActionAdmission admission, IExternalOperationOutputContract[] contracts,
@@ -180,7 +181,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                 var receiptRow = receipt is null ? null : await db.ResourceObservationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == receipt.Id, token);
                 if (receipt is null || receiptRow is null) return null;
                 fields.AddRange([receipt.Id.ToString(), receiptRow.Fingerprint]);
-                originals.Add(new(new(originalInputs, originalGraph, node, originalInputs.Configuration!.Manifest.Spec), receipt));
+                originals.Add(new(key, new(originalInputs, originalGraph, node, originalInputs.Configuration!.Manifest.Spec), receipt));
             }
             if (initialAcquisition)
             {
@@ -194,7 +195,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                     if (receipt is null || persisted is null) return null;
                     fields.AddRange([receipt.Id.ToString(), persisted.Fingerprint]);
                     if (node.Action.Admission.Mode == ResourceAcquisitionMode.ImportUseAndRetain)
-                        originals.Add(new(new(stageInputs, stageGraph, node, stageInputs.Configuration!.Manifest.Spec), receipt));
+                        originals.Add(new(key, new(stageInputs, stageGraph, node, stageInputs.Configuration!.Manifest.Spec), receipt));
                     else if (!await HasCurrentReferenceAuthorityAsync(db, row, node, codecs, token)) return null;
                 }
             }
@@ -241,7 +242,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                 own = operation is null ? null : await OwnStateAsync(db, deployment, generation, operation, token);
             }
             return new(ResourcesReadyCheckpointCodec.Hash(JsonSerializer.Serialize(fields.ToArray(), ManifestCatalogJsonContext.Default.StringArray)),
-                own, originals);
+                own, originals, metadata);
         }
         catch (Exception e) when (e is InvalidDataException or JsonException or ArgumentException) { return null; }
     }
@@ -283,10 +284,11 @@ public sealed class PostgreSqlReuseVerificationScopes
     // Current grants and dispatch share the Provider lock with shared-credential
     // revocation. No adapter I/O or credential material enters this transaction.
     internal static async Task<bool> LockStagedReferenceAuthoritiesAsync(ManifestCatalogDbContext db,
-        DeploymentGenerationRow row, CancellationToken token)
+        DeploymentGenerationRow row, CancellationToken token, DurablePlanningInputs? validatedInputs = null,
+        DurableOperationGraph? validatedGraph = null)
     {
-        var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
-        if (!InternalResourceStage.IsInitialObservedAcquisition(row.Inputs(), graph)) return true;
+        var graph = validatedGraph ?? DurableOperationGraphCodec.Decode(row.GraphJson);
+        if (!InternalResourceStage.IsInitialObservedAcquisition(validatedInputs ?? row.Inputs(), graph)) return true;
         var references = graph.Nodes.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Reference)
             .GroupBy(x => Guid.Parse(x.References.ProviderInstance.ToString())).OrderBy(x => x.Key);
         foreach (var provider in references)

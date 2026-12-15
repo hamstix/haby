@@ -6,7 +6,7 @@ param(
     [switch]$DeploymentKernel,
     [switch]$DurableActions,
     [switch]$ConfiguredDeployment,
-    [ValidateSet('direct','previous')][string]$AdoptionMigration,
+    [ValidateSet('direct')][string]$AdoptionMigration,
     [switch]$ConfiguredUpdateDiagnostic,
     [switch]$ConfiguredHistory,
     [switch]$ConfiguredDocument,
@@ -16,10 +16,6 @@ param(
     [scriptblock]$CommandRunner
 )
 $ErrorActionPreference='Stop'
-# One continuous PreviousSource child with 50s for shutdown and catalog disposal, then 5s launcher grace.
-$previousMigrationFunctionalSeconds=445
-$previousMigrationCooperativeSeconds=$previousMigrationFunctionalSeconds+50
-$previousMigrationHarnessSeconds=$previousMigrationCooperativeSeconds+5
 $stagedHarnessSeconds=320
 $PSNativeCommandUseErrorActionPreference=$false
 if((@($ProbeStockTls,$DeploymentKernel,$DurableActions,$ConfiguredDeployment) | Where-Object { $_ }).Count -gt 1){throw 'Select one harness mode.'}
@@ -63,31 +59,21 @@ function RuntimeCall([string[]]$Arguments,[int]$Seconds=$CommandTimeoutSeconds) 
     return $result.Output
 }
 function Read-SubmitTimingFields([string]$line) {
-    $timingPattern='^(Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){7} (NotEntered|Entered|Prepare|Accept|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
-    $boundary='None|RequireSelect|Accept|PendingProbe|ActionRead|LockedMarker|Handler|Confirmation'
-    $confirmation='None|Setup|Lock|Load|Write|Capture|Commit'
-    $timingPattern=$timingPattern.TrimEnd('$')+"(?: Frontier ($boundary) ($boundary)(?: Confirm ($confirmation) ($confirmation)(?: ([0-9]{1,6}) ([0-9]{1,6}))?)?)?$"
+    $timingPattern='^(Boundary|Preflight|Recipients|Origin|RequestLock|OwnerLock|Write|Commit) ([0-9]{1,6} ){10}[0-9]{1,5} [0-3] (CommitUnknown|NoAmbiguousCommit)( [0-9]{1,6}){6} (NotEntered|Entered|Prepare|Execute|ProviderAwait|ProviderUnwound|BindingRead) (Inspection|Recovery|Documents|Identity|Publication|Deployment) (Cancelled|Stopped|Unavailable|UnsupportedShape|NotFound)( [0-9]{1,6}){6} (None|CallerAndLinked|LinkedOnly|CallerOnly|Unknown)$'
+    $frontier='None RequireSelect|RequireSelect Accept|Accept Handler|Handler Confirmation|(?:RequireSelect|Accept|Handler|Confirmation) None'
+    $timingPattern=$timingPattern.TrimEnd('$')+"(?: Frontier (?:$frontier))?$"
     if($line.Length -gt 320 -or $line -cnotmatch $timingPattern){return}
     $timingFields=$line -csplit ' '
-    if($timingFields.Count -ge 34 -and ($timingFields[22] -cne 'Deployment' -or $timingFields[32] -ceq $timingFields[33])){return}
-    if($timingFields.Count -ge 37){
-        $ordered=$confirmation -csplit '\|'
-        $last=[Array]::IndexOf($ordered,$timingFields[35])
-        $active=[Array]::IndexOf($ordered,$timingFields[36])
-        if($timingFields[32] -cne 'Handler' -or $timingFields[33] -cne 'Confirmation' -or
-            ($active -ne ($last+1) -and !($active -eq 0 -and $last -gt 0))){return}
-    }
-    if($timingFields.Count -eq 39 -and ($timingFields[36] -cne 'Capture' -or
-        [int]$timingFields[37] -gt 360000 -or [int]$timingFields[38] -gt [int]$timingFields[28])){return}
-    $validTiming=@($timingFields[1..10 + 14..20] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
-        [int]$timingFields[11] -le 65535 -and [int]$timingFields[19] -le [int]$timingFields[17] -and
-        [int]$timingFields[20] -le [int]$timingFields[18] -and
-        [int]$timingFields[24] -le 511 -and [int]$timingFields[25] -le 511 -and
-        [int]$timingFields[26] -le 127 -and [int]$timingFields[27] -le 127 -and
-        ([int]$timingFields[25] -band (-bnot [int]$timingFields[24])) -eq 0 -and
-        ([int]$timingFields[27] -band (-bnot [int]$timingFields[26])) -eq 0 -and
-        [int]$timingFields[28] -le 360000 -and [int]$timingFields[29] -le [int]$timingFields[28] -and
-        (($timingFields[23] -ceq 'Cancelled') -eq ($timingFields[30] -cne 'None'))
+    if($timingFields.Count -eq 33 -and $timingFields[21] -cne 'Deployment'){return}
+    $validTiming=@($timingFields[1..10 + 14..19] | Where-Object { [int]$_ -gt 360000 }).Count -eq 0 -and
+        [int]$timingFields[11] -le 65535 -and
+        [int]$timingFields[19] -le [int]$timingFields[18] -and
+        [int]$timingFields[23] -le 511 -and [int]$timingFields[24] -le 511 -and
+        [int]$timingFields[25] -le 63 -and [int]$timingFields[26] -le 63 -and
+        ([int]$timingFields[24] -band (-bnot [int]$timingFields[23])) -eq 0 -and
+        ([int]$timingFields[26] -band (-bnot [int]$timingFields[25])) -eq 0 -and
+        [int]$timingFields[27] -le 360000 -and [int]$timingFields[28] -le [int]$timingFields[27] -and
+        (($timingFields[22] -ceq 'Cancelled') -eq ($timingFields[29] -cne 'None'))
     if($validTiming){return $timingFields}
 }
 
@@ -124,7 +110,7 @@ function Assert-StagedEvidence($staged) {
     foreach($window in $windows){$record.Add($window)}
     $failures=@($stagedLines | Where-Object { $_ -clike 'Q320 staged failure*' })
     if($failures.Count -gt 0){
-        $phase='Setup|InitialChangeSet|InitialResources|InitialSubmit|InitialWait|InitialDelivery|OrdinaryImport|OrdinaryChangeSet|OrdinaryPlan|OrdinaryCheck|OrdinaryCommit|OrdinaryExecute|OrdinarySubmit|OrdinaryWait|OrdinaryDelivery|Terminal'
+        $phase='Setup|InitialChangeSet|InitialPlan|InitialResources|InitialSubmit|InitialWait|InitialDelivery|OrdinaryImport|OrdinaryChangeSet|OrdinaryPlan|OrdinaryCheck|OrdinaryCommit|OrdinaryExecute|OrdinarySubmit|OrdinaryWait|OrdinaryDelivery|Terminal'
         $failurePattern='^Q320 staged failure (?:('+$phase+') (?:CliRefused|Assertion|ReplyShape|Rpc|Canceled|Other|SubmitCanceled|SubmitUnavailable|SubmitStopped|SubmitUnsupported)|OrdinaryWait (?:WaitStderr|WaitEnvelope|WaitBareDeadline|WaitTypedRefusal))$'
         if($failures.Count -ne 1 -or $failures[0] -cnotmatch $failurePattern -or
             $staged.ExitCode -eq 0 -or $expectedStaged[0] -cin $stagedLines){
@@ -178,16 +164,15 @@ function Assert-StagedEvidence($staged) {
         $fields=if($timings.Count -eq 1 -and $timings[0].StartsWith($timingPrefix,[StringComparison]::Ordinal)){
             @(Read-SubmitTimingFields $timings[0].Substring($timingPrefix.Length))
         }
-        $category=if($fields.Count -in @(31,34,37,39)){
-            switch -CaseSensitive ($fields[23]){
+        $category=if($fields.Count -in @(30,33)){
+            switch -CaseSensitive ($fields[22]){
                 'Cancelled' {'SubmitCanceled'}
                 'Unavailable' {'SubmitUnavailable'}
                 'Stopped' {'SubmitStopped'}
                 'UnsupportedShape' {'SubmitUnsupported'}
             }
         }
-        if($stage -and $category -and $fields[22] -ceq $stage -and
-            ($fields.Count -lt 37 -or $submitPhase -ceq 'OrdinarySubmit') -and
+        if($stage -and $category -and $fields[21] -ceq $stage -and
             $failures[0] -ceq "Q320 staged failure $submitPhase $category"){
             $record.Add($timings[0])
         }elseif($timings.Count -gt 0 -or !$stage){
@@ -208,7 +193,7 @@ function Assert-StagedEvidence($staged) {
 }
 
 function Assert-MigrationEvidence([string]$Mode,$Result) {
-    $expected=if($Mode -ceq 'direct'){'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied'}else{'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'}
+    $expected='PASS mixed direct target adoption, old-to-new rollout, same Deployment UID, authorized delivery and persisted Applied'
     $exit=if($Result.ExitCode -is [int] -and $Result.ExitCode -ge 0 -and $Result.ExitCode -le 255){$Result.ExitCode}else{'unavailable'}
     $record.Add("Migration ${Mode} exit: $exit")
     if($Result.Output -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($Result.Output) -gt 1048576){
@@ -216,7 +201,6 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         throw 'Migration evidence unavailable or oversized.'
     }
     $lines=@($Result.Output -split "`r?`n")
-    $hasWaitAdmission=$Mode -ceq 'previous' -and [bool]($lines -cmatch '^Q331 migration successor-failure WaitAdmission(?: |$)')
     $receipts=[ordered]@{
         'catalog-cleanup'='PASS staged owned catalog cleanup'
     }
@@ -234,13 +218,11 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $terminal=@($lines | Where-Object { $_ -cmatch ("^Q243 staged budget $phase (Complete|Failed) [0-9]{1,7} [0-9]{1,6} [0-9]{1,6} (None|Overall|Phase|User)$") })
         if($terminal.Count -eq 1){$record.Add($terminal[0].Replace('Q243 staged budget ', "Migration $Mode budget ", [StringComparison]::Ordinal))}
     }
-    $steps=if($Mode -ceq 'direct'){@('initial','continuation')}else{@('initial','successor')}
-    $successorSubmit=$null
+    $steps=@('initial','continuation')
     foreach($step in $steps){
         $prefix="Q331 migration submit $step "
         $submissions=@($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
         if($submissions.Count -eq 1 -and $submissions[0] -cmatch ("^$prefix(submitted|stopped|cancelled|unavailable|unsupportedShape|notFound|no-reply|other) (Inspection|Recovery|Documents|Identity|Publication|Deployment|none|other) (cancelled|input-unavailable|storage-unavailable|resources-not-ready|submission-proof-unavailable|configuration-incomplete|adoption-baseline-refused|adoption-proof-unavailable|adoption-api-unavailable|resource-reuse-conflict|resource-reuse-connectivity|resource-reuse-unavailable|rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled|none|other)$")){
-            if($step -ceq 'successor'){$successorSubmit=$submissions[0].Substring($prefix.Length) -csplit ' '}
             $record.Add($submissions[0].Replace('Q331 migration submit ', "Migration $Mode submit ", [StringComparison]::Ordinal))
         }else{
             $status=if($submissions.Count -eq 0){'missing'}elseif($submissions.Count -gt 1){'repeated'}else{'invalid'}
@@ -251,7 +233,11 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         $observed=@($lines | Where-Object { $_ -cin @('Q331 migration submitted observation confirmed','Q331 migration submitted observation refused') })
         if($observed.Count -eq 1){$record.Add($observed[0].Replace('Q331 migration submitted observation ', 'Migration direct submitted observation: ', [StringComparison]::Ordinal))}
     }
-    $waitSteps=if($Mode -ceq 'direct' -or $hasWaitAdmission){@('initial')}else{@('initial','successor')}
+    $oldPods=@($lines | Where-Object { $_.StartsWith('Q331 migration pod old ', [StringComparison]::Ordinal) })
+    if($oldPods.Count -eq 1 -and $oldPods[0] -cmatch '^Q331 migration pod old (Unknown|Absent|Unscheduled|UnscheduledCpu|UnscheduledMemory|UnscheduledCpuMemory|Waiting|WaitingCreating|WaitingInitializing|WaitingConfiguration|WaitingStartError|WaitingCrashLoop(?:Oom|Signal|ExitZero|ExitOne|ExitOther)?|ImagePull|RunningUnready|Ready|Exited|Terminating)$'){
+        $record.Add($oldPods[0].Replace('Q331 migration pod old ', "Migration $Mode pod old ", [StringComparison]::Ordinal))
+    }elseif($oldPods.Count -gt 0){$record.Add("Migration $Mode pod old: invalid")}
+    $waitSteps=@('initial')
     foreach($step in $waitSteps){
         $prefix="Q331 migration wait $step "
         $podPrefix="Q331 migration pod $step "
@@ -271,148 +257,16 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
             $record.Add("Migration $Mode wait ${step}: $status")
         }
     }
-    if($Mode -ceq 'previous' -and $exit -cne 0){
-        $prefix='Q331 migration successor-failure '
-        $failures=@($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
-        if($failures.Count -eq 1){
-            $parts=$failures[0].Substring($prefix.Length) -csplit ' '
-            $allowed=switch -CaseSensitive ($parts[0]){
-                'Import' {@('None','Created','ExistingEquivalent','InvalidRequest','InvalidManifest','VersionContentConflict','Other')}
-                {$_ -cin @('ChangeSet','Plan','Check')} {@('Unspecified','Created','Found','Planned','Current','Closed','AlreadyClosed','InvalidRequest','EnvironmentNotFound','RevisionNotFound','RevisionNotOwnedByApplication','UnsupportedPrecondition','ChangeSetNotFound','ChangeSetStale','AliasNotResolved','ProviderRevisionUnavailable','ProviderCapabilityMismatch','UnsupportedShape','PlanNotFound','Expired','PlanStale','PlanInputUnavailable','ConfigurationRefused','ImportNotSupported','ReferenceNotSupported','Other')}
-                'Commit' {@('Unspecified','Committed','Found','InvalidRequest','ChangeSetNotFound','PlanNotFound','PlanDoesNotBelongToChangeSet','Closed','Expired','ChangeSetStale','PlanStale','PlanInputUnavailable','UnsupportedPrecondition','UnsupportedShape','CommitNotFound','GenerationNotFound','Other')}
-                'Submit' {@('Submitted','Stopped','Cancelled','Unavailable','UnsupportedShape','NotFound','Other')}
-            }
-            $boundaryStage=$parts[0] -cin @('CommitDeployment','CommitGeneration','ExecuteResources')
-            $valid=$parts.Count -eq 3 -and (($parts[1] -ceq 'response' -and $parts[2] -cin $allowed) -or
-                ($boundaryStage -and $parts[1] -ceq 'boundary' -and $parts[2] -cin @('Missing','Different')) -or
-                ($parts[0] -ceq 'WaitAdmission' -and $parts[1] -ceq 'boundary' -and $parts[2] -cin @('MissingClock','InsufficientTime','CallerCancelled')) -or
-                (($allowed -or $boundaryStage) -and $parts[1] -ceq 'exception' -and $parts[2] -ceq 'Unexpected') -or
-                (($allowed -or $parts[0] -ceq 'ExecuteResources') -and $parts[1] -ceq 'no-reply' -and $parts[2] -cin @('rpc-cancelled','rpc-deadline','rpc-failed','caller-cancelled')))
-            if($parts[0] -ceq 'WaitAdmission'){
-                $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
-                $refusalIndex=[Array]::IndexOf($lines,$failures[0])
-                $laterEvidence=$lines -cmatch '^Q331 migration (?:(?:wait|pod) successor(?: |$)|boundary (?:delivery-start|delivery-complete|terminal-checks-complete|composition-stopped)(?: |$))'
-                $valid=$valid -and ($successorSubmit -join ' ') -ceq 'submitted none none' -and
-                    $submitIndex -ge 0 -and $submitIndex -lt $refusalIndex -and !$laterEvidence
-            }
-            if($valid){$record.Add('Migration previous successor-failure '+($parts -join ' '))}
-            else{$record.Add('Migration previous successor-failure: invalid')}
-        }elseif($failures.Count -gt 1){$record.Add('Migration previous successor-failure: invalid')}
-
-        $samplePrefix='Q331 migration successor-sample '
-        $samples=@($lines | Where-Object { $_.StartsWith($samplePrefix, [StringComparison]::Ordinal) })
-        if($samples.Count -gt 0){
-            $samplePattern='^Q331 migration successor-sample ([0-9]{1,6}) ([0-9]{1,6}) ([0-9]{1,6}) (no-reply unknown unknown unknown|(absent|unbound) unknown unknown (inspection|no-inspection)|bound (present|absent|unknown) (not-attempted|pending|confirmed|uncertain|unknown) (inspection|no-inspection))$'
-            $validSample=$samples.Count -eq 1 -and $samples[0] -cmatch $samplePattern -and
-                [int]$Matches[1] -le ($previousMigrationCooperativeSeconds*1000) -and
-                [int]$Matches[2] -le ($previousMigrationFunctionalSeconds*1000) -and [int]$Matches[3] -le [int]$Matches[2]
-            $noReplySample=$validSample -and $Matches[4] -clike 'no-reply *'
-            if($validSample -and $failures.Count -eq 1 -and (
-                ($noReplySample -and $failures[0] -cmatch "^${prefix}Submit (no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled)|exception Unexpected)$") -or
-                (!$noReplySample -and $failures[0] -ceq "${prefix}Submit response Cancelled"))){
-                $record.Add($samples[0].Replace($samplePrefix, 'Migration previous successor-sample ', [StringComparison]::Ordinal))
-            }else{$record.Add('Migration previous successor-sample: invalid')}
-        }
-    }
-    if($Mode -ceq 'previous' -and $exit -cne 0){
-        $decisionPrefix='Q331 migration wait-decision '
-        $decisions=@($lines | Where-Object { $_.StartsWith($decisionPrefix, [StringComparison]::Ordinal) })
-        if($decisions.Count -gt 0){
-            $entry='Q331 migration wait successor entry'
-            $entryIndex=[Array]::IndexOf($lines,$entry)
-            $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
-            $result=@($record -cmatch '^Migration previous wait successor (return|no-reply) ')
-            $returned=@($lines -cmatch '^Q331 migration wait successor (return|no-reply) ')
-            $validDecision=$decisions.Count -eq 1 -and $decisions[0] -cmatch '^Q331 migration wait-decision (ReplyRejected|CadenceBudget|CheckpointBudget(?:BeforeInspect|InspectInvoked|InspectReturned)|CheckpointCanceled|CheckpointDeadline|CheckpointFailed|CheckpointMismatch|RepeatBudget|RepeatStarted) ([01])(?: Budget (Cadence|Inspect) ([0-9]{1,6}))?$'
-            if($validDecision){
-                $decision=$Matches[1]; $repeated=$Matches[2]
-                $budgetValid=!$Matches.ContainsKey(3) -or ([int]$Matches[4] -le ($previousMigrationFunctionalSeconds*1000) -and
-                    (($decision -ceq 'CadenceBudget' -and $Matches[3] -ceq 'Cadence' -and [int]$Matches[4] -le 1000) -or
-                    ($decision -ceq 'CheckpointBudgetInspectInvoked' -and $Matches[3] -ceq 'Inspect')))
-                $validDecision=$budgetValid -and ($successorSubmit -join ' ') -ceq 'submitted none none' -and
-                    $submitIndex -ge 0 -and $submitIndex -lt $entryIndex -and $result.Count -eq 1 -and
-                    $returned.Count -eq 1 -and $entryIndex -lt [Array]::IndexOf($lines,$returned[0]) -and
-                    [Array]::IndexOf($lines,$returned[0]) -lt [Array]::IndexOf($lines,$decisions[0]) -and
-                    ($decision -cne 'RepeatStarted' -or $repeated -ceq '1') -and
-                    ($result[0] -clike 'Migration previous wait successor return *' -or $decision -ceq 'RepeatStarted') -and
-                    !($lines -cmatch '^Q331 migration boundary (delivery-start|delivery-complete|terminal-checks-complete|composition-stopped)(?: |$)')
-            }
-            if($validDecision){$record.Add($decisions[0].Replace($decisionPrefix, 'Migration previous wait-decision ', [StringComparison]::Ordinal))}
-            else{$record.Add('Migration previous wait-decision: invalid')}
-        }
-
-        $waitTimingPrefix='Q331 migration wait-timing '
-        $waitTimings=@($lines | Where-Object { $_.StartsWith($waitTimingPrefix, [StringComparison]::Ordinal) })
-        if($waitTimings.Count -gt 0){
-            $waitPattern='^Q331 migration wait-timing (Inspect|Gate|Prepare|Sample|SampleClosure|FinishClosure|UpdateCompletion) ([0-9]{1,6}) ([01]) ([01]) ([01]) ([01]) (Deadline|Canceled)(?: (Promotion|Lock|Guards|Capture|Finish|Persist|Closed) ([0-9]{1,6}) ([0-9]{1,2}))?$'
-            $parsedWait=if($waitTimings.Count -eq 1){$waitTimings[0]}else{''}
-            $repeatPair=$true
-            if($parsedWait -cmatch '^Q331 migration wait-timing Repeat ([1-9][0-9]{0,2}) '){
-                $count=[int]$Matches[1]
-                $parsedWait=$waitTimingPrefix+$parsedWait.Substring($Matches[0].Length)
-                $repeatPair=$count -ge 2 -and $count -le $previousMigrationFunctionalSeconds -and $validDecision -and $repeated -ceq '1' -and
-                    [Array]::IndexOf($lines,$waitTimings[0]) -lt [Array]::IndexOf($lines,$decisions[0])
-            }
-            $validWaitTiming=$repeatPair -and $parsedWait -cmatch $waitPattern
-            if($validWaitTiming){
-                $stage, $elapsed, $caller, $inner, $window, $outcome=$Matches[1], [int]$Matches[2], $Matches[3], $Matches[5], $Matches[6], $Matches[7]
-                $validPhase=$true
-                if($Matches.ContainsKey(8)){
-                    $mask=@{Promotion=@('0');Lock=@('0','1');Guards=@('2','3');Capture=@('6','7');Finish=@('14','15');Persist=@('6','7','30','31');Closed=@('38','39','62','63')}
-                    $validPhase=$stage -ceq 'SampleClosure' -and [int]$Matches[9] -le $elapsed -and $Matches[10] -cin $mask[$Matches[8]]
-                }
-                $submitIndex=[Array]::IndexOf($lines,'Q331 migration submit successor submitted none none')
-                $waitEntry='Q331 migration wait successor entry'
-                $waitIndex=[Array]::IndexOf($lines,$waitEntry)
-                $waitResults=@($lines | Where-Object { $_ -clike 'Q331 migration wait successor *' -and $_ -cne $waitEntry })
-                $expectedReply=if($outcome -ceq 'Deadline'){'^Q331 migration wait successor return deadline none 0 0 0 missing none none$'}
-                    else{'^Q331 migration wait successor (return canceled none 0 0 0 missing none none|no-reply (rpc-cancelled|caller-cancelled))$'}
-                $validWaitTiming=$validPhase -and ($parsedWait -ceq $waitTimings[0] -or $outcome -ceq 'Deadline') -and $elapsed -le 360000 -and ($inner -ceq '0' -or $stage -cin @('SampleClosure','FinishClosure')) -and
-                    ($window -ceq '0' -or ($stage -ceq 'Inspect' -and $outcome -ceq 'Deadline')) -and
-                    ($outcome -ceq 'Deadline' -or $caller -ceq '1') -and
-                    ($successorSubmit -join ' ') -ceq 'submitted none none' -and
-                    @($lines | Where-Object { $_ -ceq $waitEntry }).Count -eq 1 -and
-                    $waitResults.Count -eq 1 -and $waitResults[0] -cmatch $expectedReply -and
-                    $submitIndex -ge 0 -and $submitIndex -lt $waitIndex -and
-                    $waitIndex -lt [Array]::IndexOf($lines,$waitResults[0]) -and
-                    [Array]::IndexOf($lines,$waitResults[0]) -lt [Array]::IndexOf($lines,$waitTimings[0]) -and
-                    !($lines -cmatch '^Q331 migration boundary (delivery-start|delivery-complete|terminal-checks-complete|composition-stopped)(?: |$)')
-            }
-            if($validWaitTiming){$record.Add($waitTimings[0].Replace($waitTimingPrefix, 'Migration previous wait-timing ', [StringComparison]::Ordinal))}
-            else{$record.Add('Migration previous wait-timing: invalid')}
-        }
-        $timingPrefix='Q331 migration publication-timing '
-        $timings=@($lines | Where-Object { $_.StartsWith($timingPrefix, [StringComparison]::Ordinal) })
-        if($timings.Count -gt 0){
-            $timingFields=if($timings.Count -eq 1){@(Read-SubmitTimingFields $timings[0].Substring($timingPrefix.Length))}
-            $validTiming=$timingFields.Count -in @(31,34,37,39)
-            $validFailure=$false
-            if($validTiming){
-                $wireOutcome=switch -CaseSensitive ($timingFields[23]){
-                    'UnsupportedShape' {'unsupportedShape'}
-                    'NotFound' {'notFound'}
-                    default {$timingFields[23].ToLowerInvariant()}
-                }
-                $validFailure=$failures.Count -eq 1 -and $failures[0] -ceq "${prefix}Submit response $($timingFields[23])" -and
-                    $successorSubmit.Count -eq 3 -and $successorSubmit[0] -ceq $wireOutcome -and $successorSubmit[1] -ceq $timingFields[22]
-            }
-            if($validTiming -and $validFailure){
-                $record.Add($timings[0].Replace($timingPrefix, 'Migration previous publication-timing ', [StringComparison]::Ordinal))
-            }else{$record.Add('Migration previous publication-timing: invalid')}
-        }
-    }
     $boundaries=@('delivery-start','delivery-complete','terminal-checks-complete','composition-stopped')
-    if($Mode -ceq 'previous'){$boundaries=@('previous-proven')+$boundaries}
     $expectedBoundaries=@($boundaries | ForEach-Object { "Q331 migration boundary $_" })
     $observedBoundaries=@($lines | Where-Object { $_ -cin $expectedBoundaries })
     foreach($boundary in $boundaries){
-        if($hasWaitAdmission -and $boundary -cne 'previous-proven'){continue}
         $count=@($observedBoundaries | Where-Object { $_ -ceq "Q331 migration boundary $boundary" }).Count
         if($count -eq 1){$record.Add("Migration $Mode boundary $boundary")}
         elseif($count -gt 1){$record.Add("Migration $Mode boundary ${boundary}: repeated")}
     }
     if($exit -cne 0){throw 'Scoped migration harness failed.'}
-    if(!$complete -or $hasWaitAdmission -or ($observedBoundaries -join ',') -cne ($expectedBoundaries -join ',') -or
+    if(!$complete -or ($observedBoundaries -join ',') -cne ($expectedBoundaries -join ',') -or
         @($lines | Where-Object { $_ -ceq $expected }).Count -ne 1){
         throw 'Required migration proof or cleanup is missing, repeated or out of order.'
     }
@@ -511,10 +365,11 @@ try {
         [IO.File]::WriteAllText((Join-Path $private 'pod-host-address'),$gateway)
         Complete-CopyOperation
     }
-    $record.Add('Stage: copy-complete'); $stage='harness'; $record.Add('Stage: harness-start')
+    $record.Add('Stage: copy-complete')
+    $stage='harness'; $record.Add('Stage: harness-start')
     [string[]]$probeArgs=if($ProbeStockTls){@('--probe-stock-tls')}elseif($DeploymentKernel){@('--deployment-kernel')}elseif($DurableActions){@('--durable-actions')}elseif($AdoptionMigration){@('--mixed-adoption-'+$AdoptionMigration)}elseif($StagedAcquisition){@('--staged-acquisition')}elseif($ConfiguredHistory){@('--configured-history')}elseif($ConfiguredDocument){@('--configured-document')}elseif($ConfiguredUpdateDiagnostic){@('--configured-update-diagnostic')}elseif($ConfiguredDeployment){@('--configured-deployment')}else{@()}
     $record.Add('Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output')
-    $harnessSeconds=if($AdoptionMigration -ceq 'previous'){$previousMigrationHarnessSeconds}elseif($StagedAcquisition){$stagedHarnessSeconds}elseif($ConfiguredDocument){270}elseif($ConfiguredDeployment){240}else{180}
+    $harnessSeconds=if($StagedAcquisition){$stagedHarnessSeconds}elseif($ConfiguredDocument){365}elseif($ConfiguredDeployment){240}else{180}
     if($AdoptionMigration -or $StagedAcquisition){
         $reason=if($StagedAcquisition){'staged-composition-build'}else{'migration-composition-build'}
         $sample=Call 'dotnet' @('publish','tools/Haby.Operator.Composition.Sample','-c','Debug','-p:RestoreLockedMode=true','-o',(Join-Path $private 'composition-sample')) 90
@@ -580,28 +435,16 @@ try {
         $record.Add('Stage: staged-acquisition-completed')
     }
     if($ConfiguredDeployment -and !$AdoptionMigration -and !$ConfiguredUpdateDiagnostic -and !$ConfiguredHistory -and !$ConfiguredDocument -and !$StagedAcquisition){
-        $firstFailedMode=$null
-        foreach($mode in @('direct','previous')){
-            $reason="migration-$mode"
-            $record.Add("Stage: migration-$mode-start")
-            $migrationSeconds=if($mode -ceq 'previous'){$previousMigrationHarnessSeconds}else{240}
-            $migration=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--',
-                'https://127.0.0.1:16443',$private,("--mixed-adoption-"+$mode)) $migrationSeconds
-            try {
-                Assert-MigrationEvidence $mode $migration
-                $record.Add("Stage: migration-$mode-completed")
-            } catch {
-                $record.Add("Stage: migration-$mode-failed")
-                if(!$firstFailedMode){$firstFailedMode=$mode}
-                # Continue only after a normal child exit and positive catalog cleanup.
-                # A peer stop, timed-out child or missing catalog cleanup still stops the launcher.
-                if($mode -ceq 'previous' -or $migration.ExitCode -isnot [int] -or $migration.ExitCode -notin 0,1 -or
-                    "PASS migration-$mode-owned-catalog-cleanup" -cnotin $record){break}
-            }
-        }
-        if($firstFailedMode){
-            $reason="migration-$firstFailedMode"
-            throw 'Configured migration proof incomplete.'
+        $reason='migration-direct'
+        $record.Add('Stage: migration-direct-start')
+        $migration=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--',
+            'https://127.0.0.1:16443',$private,'--mixed-adoption-direct') 240
+        try {
+            Assert-MigrationEvidence 'direct' $migration
+            $record.Add('Stage: migration-direct-completed')
+        } catch {
+            $record.Add('Stage: migration-direct-failed')
+            throw
         }
     }
     $record.Add('Harness: PASS')

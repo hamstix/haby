@@ -9,7 +9,7 @@ public sealed record ResourceAcquisitionRequest(ManifestLocalId Resource, Resour
     DurableActionPayload? Input = null, ProtectedCredentialReference? Credential = null)
 {
     public DurableActionPayload? SharingRequest { get; init; }
-    public Guid? ImportRequestId { get; init; }
+    public Guid? ImportGroupId { get; init; }
     public OperationContractId? ManagementCapability { get; init; }
 }
 
@@ -17,15 +17,20 @@ public sealed class ResourceAcquisitionIntent : IEquatable<ResourceAcquisitionIn
 {
     public IReadOnlyList<ResourceAcquisitionRequest> Resources { get; }
     public WorkloadAdoptionIntent? WorkloadAdoption { get; }
+
+    // Ordinary Deployment and runtime-account creation already have exact named
+    // journal actions. The Plan still carries their observed absence and roster.
+    internal WorkloadAdoptionIntent? WorkloadDependencies =>
+        WorkloadAdoption is { RequiresDependencies: true } intent ? intent : null;
     public ResourceAcquisitionIntent(IEnumerable<ResourceAcquisitionRequest> resources, WorkloadAdoptionIntent? workloadAdoption = null)
     {
         var values = resources.ToArray();
         if (values.Length > 256 || values.Any(x => x?.Resource is null || !Enum.IsDefined(x.Mode) ||
                 x.Mode == ResourceAcquisitionMode.Provision && (x.Input is not null || x.Credential is not null) ||
-                x.Mode != ResourceAcquisitionMode.Provision && !(x.Mode == ResourceAcquisitionMode.ImportUseAndRetain && x.ImportRequestId is { } request && request != Guid.Empty && x.Input is null) && (x.Input is null || x.Input.Format is not { Length: > 0 and <= 128 } || x.Input.Json is not { Length: > 0 and <= 65536 }) ||
-                x.Mode != ResourceAcquisitionMode.ImportUseAndRetain && (x.Credential is not null || x.ImportRequestId is not null) ||
-                x.ImportRequestId == Guid.Empty ||
-                x.ManagementCapability is not null && (x.Mode != ResourceAcquisitionMode.ImportUseAndRetain || x.ImportRequestId is null) ||
+                x.Mode != ResourceAcquisitionMode.Provision && !(x.Mode == ResourceAcquisitionMode.ImportUseAndRetain && x.ImportGroupId is { } request && request != Guid.Empty && x.Input is null) && (x.Input is null || x.Input.Format is not { Length: > 0 and <= 128 } || x.Input.Json is not { Length: > 0 and <= 65536 }) ||
+                x.Mode != ResourceAcquisitionMode.ImportUseAndRetain && (x.Credential is not null || x.ImportGroupId is not null) ||
+                x.ImportGroupId == Guid.Empty ||
+                x.ManagementCapability is not null && (x.Mode != ResourceAcquisitionMode.ImportUseAndRetain || x.ImportGroupId is null) ||
                 x.SharingRequest is not null && (x.Mode != ResourceAcquisitionMode.Reference || !ReferenceSharingAuthorizationCodec.IsBounded(x.SharingRequest)) ||
                 x.Credential is { } credential && (credential.Id == Guid.Empty || credential.Reference is null)) ||
             values.Select(x => x.Resource).Distinct().Count() != values.Length)
@@ -55,7 +60,7 @@ public static class ResourceAcquisitionIntentCodec
     public static string Encode(ResourceAcquisitionIntent intent)
     {
         var json = JsonSerializer.Serialize(new AcquisitionDocument(2, intent.Resources.Select(x => new AcquisitionMember(x.Resource.Value, (int)x.Mode,
-            x.Input?.Format, x.Input?.Json, x.Credential?.Id, x.Credential?.Reference.SecretId.ToString(), x.Credential?.Reference.SecretVersionId.ToString(), x.SharingRequest, x.ImportRequestId, x.ManagementCapability?.Value)).ToArray(), intent.WorkloadAdoption), AcquisitionJsonContext.Default.AcquisitionDocument);
+            x.Input?.Format, x.Input?.Json, x.Credential?.Id, x.Credential?.Reference.SecretId.ToString(), x.Credential?.Reference.SecretVersionId.ToString(), x.SharingRequest, x.ImportGroupId, x.ManagementCapability?.Value)).ToArray(), intent.WorkloadAdoption), AcquisitionJsonContext.Default.AcquisitionDocument);
         if (System.Text.Encoding.UTF8.GetByteCount(json) > 1048576) throw new InvalidDataException("Acquisition set exceeds bound.");
         return json;
     }
@@ -72,7 +77,7 @@ public static class ResourceAcquisitionIntentCodec
                 new(x.Credential ?? throw new InvalidDataException(), new(SecretId.Parse(x.Secret!), SecretVersionId.Parse(x.Version!))))
             {
                 SharingRequest = x.SharingRequest,
-                ImportRequestId = x.ImportRequestId,
+                ImportGroupId = x.ImportGroupId,
                 ManagementCapability = x.ManagementCapability is null ? null : OperationContractId.Create(x.ManagementCapability)
             }), document.WorkloadAdoption);
         }
@@ -82,7 +87,7 @@ public static class ResourceAcquisitionIntentCodec
 }
 internal sealed record AcquisitionDocument(int Version, AcquisitionMember[] Resources,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkloadAdoptionIntent? WorkloadAdoption = null);
-internal sealed record AcquisitionMember(string Resource, int Mode, string? Format, string? Input, Guid? Credential, string? Secret, string? Version, DurableActionPayload? SharingRequest, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ImportRequestId = null,
+internal sealed record AcquisitionMember(string Resource, int Mode, string? Format, string? Input, Guid? Credential, string? Secret, string? Version, DurableActionPayload? SharingRequest, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonPropertyName("ImportRequestId")] Guid? ImportGroupId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ManagementCapability = null);
 [JsonSourceGenerationOptions(UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true)]
 [JsonSerializable(typeof(AcquisitionDocument))]

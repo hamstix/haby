@@ -51,13 +51,13 @@ public sealed partial class DurableDeploymentPlanningTests
         checkedVersion["manifest"]!["spec"]!["components"] = new JsonObject { ["worker"] = new JsonObject() };
         Assert.NotNull((await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFrom(Bytes(checkedVersion)) })).Created);
         await Apply(worker, 2, "3");
-        var change = (await client.CreateChangeSetAsync(new()
+        var proposal = new CreatePlanRequest
         {
             EnvironmentId = "pilot",
             Precondition = PlanningPrecondition.ExpectedAbsence,
             Reference = new() { ApplicationRecordId = setup.Revision.ApplicationRecordId.ToString(), RevisionNumber = setup.Revision.RevisionNumber.Value }
-        })).ChangeSet;
-        var created = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSetId });
+        };
+        var created = await client.CreatePlanAsync(proposal);
         Assert.Equal(PlanningStatus.Planned, created.Status);
         Assert.DoesNotContain("private-config-value", created.ToString()); Assert.DoesNotContain("template", created.ToString());
         var planner = host.Services.GetRequiredService<IDurableDeploymentPlanner>();
@@ -70,9 +70,9 @@ public sealed partial class DurableDeploymentPlanningTests
         await Apply(app, 2);
         Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = created.Plan.PlanId })).Status);
         Assert.Equal(saved.Inputs, (await planner.FindPlanAsync(saved.Id, default))!.Inputs);
-        Assert.Equal(CommitStatus.PlanStale, (await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSetId, PlanId = created.Plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.PlanStale, (await client.CommitPlanAsync(new() { PlanId = created.Plan.PlanId })).Status);
         await Native("planStale", 1, "plan", "check", created.Plan.PlanId);
-        var updated = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSetId });
+        var updated = await client.CreatePlanAsync(proposal);
         Assert.Equal(PlanningStatus.Planned, updated.Status);
         var secret = source.DeepClone(); secret["metadata"]!["revision"] = 3;
         secret["spec"]!["staticContributions"]!["logging"]!["secretProjections"] = JsonNode.Parse("""
@@ -81,31 +81,31 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(ProfileStatus.Created, (await client.ImportProfileAsync(new() { Payload = ByteString.CopyFrom(Bytes(secret)) })).Status);
         // Effective Application replacement suppresses the secret-bearing Environment history.
         await Apply(env, 3);
-        Assert.Equal(PlanningStatus.Planned, (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSetId })).Status);
+        Assert.Equal(PlanningStatus.Planned, (await client.CreatePlanAsync(proposal)).Status);
         await Apply(app, null);
-        var refusal = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSetId });
+        var refusal = await client.CreatePlanAsync(proposal);
         Assert.Equal(PlanningStatus.ConfigurationRefused, refusal.Status); Assert.Null(refusal.Plan);
         Assert.Contains("profile.secret-reference.unavailable", refusal.ConfigurationErrorCodes);
         Assert.DoesNotContain("unresolved-private-selector", refusal.ToString()); Assert.DoesNotContain("private-config-value", refusal.ToString());
-        await Native("configurationRefused", 1, "plan", "create", change.ChangeSetId);
+        await Native("configurationRefused", 1, "plan", "create", proposal.Reference.ApplicationRecordId, proposal.Reference.RevisionNumber.ToString(), "--expected-absence");
         // Existing immutable Plans remain readable and carry their accepted layout after current expansion refuses.
         Assert.Equal(PlanningStatus.PlanStale, (await client.GetPlanAsync(new() { PlanId = created.Plan.PlanId })).Status);
         Assert.Equal(frozen, (await planner.FindPlanAsync(saved.Id, default))!.Inputs.Configuration);
         await Apply(app, null, disable: true);
-        var renamedChange = (await client.CreateChangeSetAsync(new()
+        var renamedProposal = new CreatePlanRequest
         {
             EnvironmentId = "pilot",
             Precondition = PlanningPrecondition.ExpectedAbsence,
             Reference = laterImported.Created.Revision.Reference
-        })).ChangeSet;
-        var disabled = await client.CreatePlanAsync(new() { ChangeSetId = renamedChange.ChangeSetId });
+        };
+        var disabled = await client.CreatePlanAsync(renamedProposal);
         Assert.Equal(PlanningStatus.Planned, disabled.Status);
         var renamedSnapshot = (await planner.FindPlanAsync(DeploymentPlanId.Parse(disabled.Plan.PlanId), default))!.Inputs.Configuration!;
         Assert.Empty(Assert.Single(renamedSnapshot.Layouts).Documents);
         Assert.Equal("renamed", Assert.Single(renamedSnapshot.Layouts).Component.Value);
         Assert.DoesNotContain(renamedSnapshot.Scopes, x => x.Target is Haby.Domain.ProfileAssignmentTarget.Component c && c.ComponentRef.Value == "worker");
         await Apply(app, null);
-        Assert.Equal(PlanningStatus.ConfigurationRefused, (await client.CreatePlanAsync(new() { ChangeSetId = renamedChange.ChangeSetId })).Status);
+        Assert.Equal(PlanningStatus.ConfigurationRefused, (await client.CreatePlanAsync(renamedProposal)).Status);
         await host.StopAsync();
 
         async Task Apply(Haby.Operator.Contracts.ProfileAssignmentTarget target, int? revision, string? version = null, bool disable = false)

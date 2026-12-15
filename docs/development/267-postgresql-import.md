@@ -1,5 +1,11 @@
 # PostgreSQL existing pair import
 
+> **Historical planning examples.** The current Host and CLI use direct Plans
+> under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
+> [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
+> and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
+> for current commands and request shapes.
+
 This bounded implementation of [#267](https://github.com/hamstix/haby/issues/267)
 implements [ADR-062](../adr/0062-existing-resource-import-and-attachment.md)
 through internal services and the authenticated API-only operator surface. It
@@ -305,13 +311,15 @@ not evidence of a real network outage. Fast executor tests prove reuse refusal
 precedes a dependent handler, attempt and external effect. Focused runs are not a
 substitute for exact-revision CI, installed-final evidence or operational rehearsal.
 
-Internal workload cases import a real PostgreSQL pair, consume its normal rendered
-connection, deploy a configured workload and complete an image update through the
-existing internal paths. Their Kubernetes I/O uses the existing real adapter
-preparation/receipt/readiness fixtures; no live Kubernetes qualification is claimed.
-They separately test drift before dispatch, before initial Applied with saved
-ResourcesReady, at update Applied, cancellation, and restart without duplicate
-external writes.
+The generated-client Workload cases start from an Applied Resource-only import
+of a real PostgreSQL pair. An ordinary Plan adds the first configured Workload
+with the same imported Resource bindings. After Host restart, Execute prepares
+ResourcesReady for that exact committed generation, then Submit and Wait drive
+the Workload. The checks cover a later image update on the same Deployment UID,
+refusal of a replacement import group, drift before dispatch and at both Applied
+boundaries, cancellation and restart without duplicate effects. Kubernetes I/O
+uses controlled adapter fixtures, so this evidence is limited to the public Host
+and PostgreSQL path.
 
 The public operator rehearsal covers pre-Commit and failed-execution correction,
 production Host authentication, a lost response after durable Create, restart and

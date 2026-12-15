@@ -62,7 +62,7 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
                 acceptance.Operations.Any(x => x.Key.DeploymentId != first.DeploymentId || x.Key.Generation != first.Generation) ||
                 !new DurableActionAdmission(registry).Supports(graph)) return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             if (graph.Baseline is not null && (group.Mode != ResourceAcquisitionMode.Reference &&
-                (group.Mode != ResourceAcquisitionMode.ImportUseAndRetain || graph.Nodes.Where(x => group.Operations.Contains(x.Id)).Any(x => inputs.Acquisitions.Resource(x.ResourceId).ImportRequestId is null)) ||
+                (group.Mode != ResourceAcquisitionMode.ImportUseAndRetain || graph.Nodes.Where(x => group.Operations.Contains(x.Id)).Any(x => inputs.Acquisitions.Resource(x.ResourceId).ImportGroupId is null)) ||
                 inputs.Providers.Declaration.Spec.Components.Values.Any(x => x.Workloads.Count != 0) ||
                 !await ResourceContinuity.ValidateAsync(db, deployment, graph, cancellationToken) ||
                 !await ResourceProviderDispatch.ValidateCreationAsync(db, inputs, graph, codecs, new DurableActionAdmission(registry), cancellationToken)))

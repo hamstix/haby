@@ -58,18 +58,19 @@ public sealed partial class SharedReferenceDeliveryTests
         var input = new DurableActionPayload("sample.reference-input/v1", System.Text.Json.JsonSerializer.Serialize(new ReferenceInput("verified-service"), AdapterJson.Default.ReferenceInput));
         var sharing = new DurableActionPayload("sample.sharing/v1", System.Text.Json.JsonSerializer.Serialize(new Sharing("verified-service"), AdapterJson.Default.Sharing));
         var acquisitions = new ResourceAcquisitionIntent(new[] { "left", "right" }.Select(r => new ResourceAcquisitionRequest(ManifestLocalId.Create(r), ResourceAcquisitionMode.Reference, input) { SharingRequest = sharing }).ToArray());
-        var change = (await planner.CreateAcquisitionChangeSetAsync(scenario.Environment, imported.ManifestRevisionRef.ApplicationRecordId,
-            imported.ManifestRevisionRef, acquisitions, "operator", default, new DeploymentPrecondition.ExpectedGeneration(baseline.Generation))).ChangeSet!;
+        var handlers = services.GetServices<IInternalActionHandler>().ToArray();
         scenario.Boundary.ResetMaterial();
         var observations = scenario.Boundary.Observations;
-        var plan = await planner.CreateInternalPlanAsync(change.Id, "operator", default, services.GetServices<IInternalActionHandler>().ToArray());
+        var plan = await planner.CreateDirectPlanAsync(scenario.Environment, imported.ManifestRevisionRef,
+            new DeploymentPrecondition.ExpectedGeneration(baseline.Generation), "operator", handlers, default,
+            requestedAcquisitions: acquisitions, mode: DeploymentAdmissionMode.Internal);
         Assert.Equal(DurablePlanStatus.Planned, plan.Status);
         Assert.Empty(plan.Plan!.Graph.Nodes);
         Assert.Equal(2, plan.Plan.Graph.ReusedResources.Count);
         Assert.Equal(0, scenario.Boundary.PayloadQueries);
         Assert.Equal(observations, scenario.Boundary.Observations);
         var commit = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
-            .CommitInternalAsync(change.Id, plan.Plan.Id, "operator", default, services.GetServices<IInternalActionHandler>().ToArray())).Commit;
+            .CommitDirectPlanAsync(plan.Plan.Id, "operator", default, handlers, internalComposition: true)).Commit;
         var preparation = new InternalWorkloadConfiguration(contexts, planner, services.GetRequiredService<PostgreSqlConfigurationDocumentStore>(),
             services.GetServices<IInternalActionHandler>().ToArray(), services.GetServices<IExternalOperationOutputContract>(),
             services.GetServices<IProviderConfigurationCodec>(), services.GetRequiredService<DurableActionAdmission>(), services.GetRequiredService<DurableOperationSerialization>(), services.GetServices<IDurableResourceReuseVerifier>());
@@ -108,7 +109,6 @@ public sealed partial class SharedReferenceDeliveryTests
             DeploymentId = exact.DeploymentId,
             Generation = exact.Generation,
             PlanId = commit.PlanId.ToString(),
-            ChangeSetId = commit.ChangeSetId.ToString(),
             TechnicalActorId = commit.ActorId
         };
         var revision = new RevisionReference { ApplicationRecordId = imported.ManifestRevisionRef.ApplicationRecordId.ToString(), RevisionNumber = imported.ManifestRevisionRef.RevisionNumber.Value };

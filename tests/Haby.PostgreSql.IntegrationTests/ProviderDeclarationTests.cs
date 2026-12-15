@@ -282,14 +282,13 @@ public sealed class ProviderDeclarationTests(PostgreSqlFixture fixture) : IClass
             { EnvironmentRecordId = Guid.Parse(first.Environment.ToString()), Alias = "postgresql.primary", ProviderInstanceId = id, RevisionNumber = 1 });
             await arrange.SaveChangesAsync();
         }
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var committer = services.GetRequiredService<IDurableDesiredStateCommitter>();
-        var oldChangeSet = await ChangeSet("old-app");
-        var oldPlan = (await planner.CreatePlanAsync(oldChangeSet, "actor", default)).Plan!;
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var oldPlan = Assert.IsType<DurablePlan>((await Plan("old-app")).Plan);
         var persistedOldPlan = await planner.FindPlanAsync(oldPlan.Id, default);
         Assert.Equal(ProviderOutcome.Created, (await Apply(services, Json(3, host: "new.invalid"), true, 1)).Outcome);
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(oldPlan.Id, default));
-        var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitAsync(oldChangeSet, oldPlan.Id, "actor", default));
+        var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(oldPlan.Id, "actor", default));
         // With alias still at 1, going back to the old endpoint is a transfer relative to highest 3.
         Assert.Equal(ProviderOutcome.IdentityConfirmationRequired, (await Apply(services, Json(4))).Outcome);
         var store = services.GetRequiredService<IProviderConfigurationStore>();
@@ -307,7 +306,7 @@ public sealed class ProviderDeclarationTests(PostgreSqlFixture fixture) : IClass
             alias.RevisionNumber = 3;
             await arrange.SaveChangesAsync();
         }
-        var newPlan = await planner.CreatePlanAsync(await ChangeSet("new-app"), "actor", default);
+        var newPlan = await Plan("new-app");
         Assert.Equal(DurablePlanStatus.Planned, newPlan.Status);
         Assert.Equal(3, newPlan.Plan!.Inputs.Providers.RequireUniformResourceProvider().Configuration.Value);
         var generation = await committer.FindGenerationAsync(accepted.Commit.DeploymentId, accepted.Commit.Generation, default);
@@ -319,7 +318,7 @@ public sealed class ProviderDeclarationTests(PostgreSqlFixture fixture) : IClass
         Assert.Equal("Pending", operation.State);
         Assert.Null(operation.DispatchedAt);
 
-        async Task<DeploymentChangeSetId> ChangeSet(string name)
+        async Task<DurablePlanResult> Plan(string name)
         {
             var bytes = Encoding.UTF8.GetBytes("""
                 {"applicationVersion":"v1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"APP"},
@@ -328,8 +327,8 @@ public sealed class ProviderDeclarationTests(PostgreSqlFixture fixture) : IClass
             var catalog = new ManifestContractCatalog([PostgreSqlDatabaseContract.Definition], [], [], []);
             var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
                 services.GetRequiredService<IManifestImportStore>(), catalog, TimeProvider.System).ExecuteAsync(bytes, "actor"));
-            return (await planner.CreateChangeSetAsync(first.Environment, imported.ManifestRevisionRef.ApplicationRecordId,
-                imported.ManifestRevisionRef, new DeploymentPrecondition.ExpectedAbsence(), "actor", default)).ChangeSet!.Id;
+            return await planner.CreateDirectPlanAsync(first.Environment, imported.ManifestRevisionRef,
+                new DeploymentPrecondition.ExpectedAbsence(), "actor", [], default, mode: DeploymentAdmissionMode.ResourceOnly);
         }
     }
 

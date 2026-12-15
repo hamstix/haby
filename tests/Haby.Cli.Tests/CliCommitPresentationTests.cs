@@ -9,32 +9,31 @@ public sealed class CliCommitPresentationTests
 {
     [Theory]
     [InlineData(CommitStatus.InvalidRequest, "invalidRequest")]
-    [InlineData(CommitStatus.ChangeSetNotFound, "changeSetNotFound")]
     [InlineData(CommitStatus.PlanNotFound, "planNotFound")]
-    [InlineData(CommitStatus.PlanDoesNotBelongToChangeSet, "planDoesNotBelongToChangeSet")]
-    [InlineData(CommitStatus.Closed, "closed")]
     [InlineData(CommitStatus.Expired, "expired")]
-    [InlineData(CommitStatus.ChangeSetStale, "changeSetStale")]
     [InlineData(CommitStatus.PlanStale, "planStale")]
     [InlineData(CommitStatus.PlanInputUnavailable, "planInputUnavailable")]
     [InlineData(CommitStatus.UnsupportedPrecondition, "unsupportedPrecondition")]
     [InlineData(CommitStatus.UnsupportedShape, "unsupportedShape")]
     [InlineData(CommitStatus.CommitNotFound, "commitNotFound")]
     [InlineData(CommitStatus.GenerationNotFound, "generationNotFound")]
-    public void Rejections_preserve_typed_outcomes_and_actual_generation(CommitStatus status, string outcome)
+    public void Rejections_preserve_typed_outcomes_and_stale_reason(CommitStatus status, string outcome)
     {
         var reply = new CommitReply { Status = status };
-        if (status == CommitStatus.ChangeSetStale) reply.ActualGeneration = 1;
+        if (status == CommitStatus.PlanStale) reply.StaleReason = CommitPlanStaleReason.DeploymentPreconditionChanged;
         using var json = new StringWriter();
         using var text = new StringWriter();
-        Assert.Equal(1, new CliJsonPresenter(json).PrintCommit("changeset commit", reply));
-        Assert.Equal(1, new CliTextPresenter(text).PrintCommit("changeset commit", reply));
+        Assert.Equal(1, new CliJsonPresenter(json).PrintCommit("plan commit", reply));
+        Assert.Equal(1, new CliTextPresenter(text).PrintCommit("plan commit", reply));
         using var document = JsonDocument.Parse(json.ToString());
         Assert.Equal(outcome, document.RootElement.GetProperty("outcome"u8).GetString());
         Assert.Contains(outcome, text.ToString());
         Assert.Empty(document.RootElement.GetProperty("diagnostics"u8).EnumerateArray());
-        if (status == CommitStatus.ChangeSetStale)
-            Assert.Equal(1, document.RootElement.GetProperty("data"u8).GetProperty("actualGeneration"u8).GetInt64());
+        if (status == CommitStatus.PlanStale)
+        {
+            Assert.Equal("deploymentPreconditionChanged", document.RootElement.GetProperty("data"u8).GetProperty("staleReason"u8).GetString());
+            Assert.Contains("deploymentPreconditionChanged", text.ToString());
+        }
     }
 
     [Theory]
@@ -47,10 +46,19 @@ public sealed class CliCommitPresentationTests
         using var json = new StringWriter();
         using var text = new StringWriter();
         var reply = new CommitReply { Status = status };
-        Assert.Throws<InvalidDataException>(() => new CliJsonPresenter(json).PrintCommit("changeset commit", reply));
-        Assert.Throws<InvalidDataException>(() => new CliTextPresenter(text).PrintCommit("changeset commit", reply));
+        Assert.Throws<InvalidDataException>(() => new CliJsonPresenter(json).PrintCommit("plan commit", reply));
+        Assert.Throws<InvalidDataException>(() => new CliTextPresenter(text).PrintCommit("plan commit", reply));
         Assert.Equal("", json.ToString());
         Assert.Equal("", text.ToString());
+        if (status == CommitStatus.Unspecified)
+        {
+            reply.Status = CommitStatus.PlanStale;
+            Assert.Throws<InvalidDataException>(() => new CliJsonPresenter(json).PrintCommit("plan commit", reply));
+            reply.StaleReason = (CommitPlanStaleReason)999;
+            Assert.Throws<InvalidDataException>(() => new CliTextPresenter(text).PrintCommit("plan commit", reply));
+            Assert.Empty(json.ToString());
+            Assert.Empty(text.ToString());
+        }
     }
 
     [Fact]
@@ -59,7 +67,7 @@ public sealed class CliCommitPresentationTests
         var reply = new CommitReply
         {
             Status = CommitStatus.Committed,
-            Commit = new DurableCommitSummary { ChangeSetId = "change", PlanId = "original-plan", DeploymentId = "deployment", Generation = 1 }
+            Commit = new DurableCommitSummary { PlanId = "original-plan", DeploymentId = "deployment", Generation = 1 }
         };
         using var bytes = new MemoryStream();
         using (var wire = new CodedOutputStream(bytes, leaveOpen: true))
@@ -71,8 +79,8 @@ public sealed class CliCommitPresentationTests
         var received = CommitReply.Parser.ParseFrom(bytes.ToArray());
         using var json = new StringWriter();
         using var text = new StringWriter();
-        Assert.Equal(0, new CliJsonPresenter(json).PrintCommit("changeset commit", received));
-        Assert.Equal(0, new CliTextPresenter(text).PrintCommit("changeset commit", received));
+        Assert.Equal(0, new CliJsonPresenter(json).PrintCommit("plan commit", received));
+        Assert.Equal(0, new CliTextPresenter(text).PrintCommit("plan commit", received));
         Assert.DoesNotContain("secret-payload-sentinel", json.ToString());
         Assert.DoesNotContain("secret-payload-sentinel", text.ToString());
         Assert.Contains("does not confirm applied infrastructure", text.ToString());
@@ -86,7 +94,7 @@ public sealed class CliCommitPresentationTests
     }
 
     [Theory]
-    [InlineData("changeset commit")]
+    [InlineData("plan commit")]
     [InlineData("changeset commit change")]
     [InlineData("changeset commit --plan plan")]
     [InlineData("changeset commit get")]

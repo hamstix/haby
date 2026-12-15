@@ -73,8 +73,6 @@ internal static class ReferencePreparationContinuation
         Assert.Equal(accepted.DeploymentId, desired.DeploymentId);
         At(ReferencePreparationPredicate.DesiredGeneration, flag: accepted.Generation == desired.Generation);
         Assert.Equal(accepted.Generation, desired.Generation);
-        At(ReferencePreparationPredicate.DesiredChangeSet, flag: accepted.ChangeSetId == desired.ChangeSetId);
-        Assert.Equal(accepted.ChangeSetId, desired.ChangeSetId);
         At(ReferencePreparationPredicate.DesiredPlan, flag: accepted.PlanId == desired.PlanId);
         Assert.Equal(accepted.PlanId, desired.PlanId);
         At(ReferencePreparationPredicate.DesiredActor, flag: accepted.TechnicalActorId == desired.TechnicalActorId);

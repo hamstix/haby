@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Include="..\..\tools\Haby.Operator.Composition.Sample\CredentiallessReferenceAdapter.cs" Link="CredentiallessReferenceAdapter.cs" />
     <Compile Include="..\DurableInputSamples.cs" Link="DurableInputSamples.cs" />
     <Compile Include="..\PlacementSamples.cs" Link="PlacementSamples.cs" />
     <Compile Include="..\ConfigurationRenderingSamples.cs" Link="ConfigurationRenderingSamples.cs" />

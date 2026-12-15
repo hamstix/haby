@@ -22,6 +22,34 @@ public sealed class DurableCreateExecutorTests
         [], [], []);
 
     [Fact]
+    public async Task Read_only_observation_resumes_only_the_exact_open_marked_attempt()
+    {
+        var (_, journal, _, _) = Harness();
+        var operation = journal.Operation;
+        var clock = TimeProvider.System;
+        var key = operation.Key;
+        Assert.Equal(DurableExecutionOutcome.InputUnavailable,
+            (await ResourceObservationAttempt.PrepareAsync(journal, key, clock, default)).Failure!.Outcome);
+        Assert.Empty(journal.Attempts);
+
+        var action = operation.Node.Action with { Admission = operation.Node.Action.Admission with { Mode = ResourceAcquisitionMode.Reference } };
+        journal.SetNode(operation.Node with { Action = action });
+        var prepared = await ResourceObservationAttempt.PrepareAsync(journal, key, clock, default);
+        Assert.Null(prepared.Failure);
+        var recorded = Assert.Single(journal.Attempts);
+        Assert.Equal(recorded.AttemptId, prepared.AttemptId);
+        Assert.NotNull(recorded.DispatchedAt);
+        Assert.Equal(prepared, await ResourceObservationAttempt.PrepareAsync(journal, key, clock, default));
+
+        journal.Attempts[0] = recorded with { DispatchedAt = recorded.DispatchedAt!.Value.AddSeconds(1) };
+        var mismatch = await ResourceObservationAttempt.PrepareAsync(journal, key, clock, default);
+        Assert.Null(mismatch.AttemptId);
+        Assert.Equal(DurableExecutionOutcome.InputUnavailable, mismatch.Failure!.Outcome);
+        Assert.Single(journal.Attempts);
+        Assert.Equal(["marker"], journal.Log);
+    }
+
+    [Fact]
     public async Task Imported_reuse_refusal_precedes_dependent_handler_attempt_and_external_effects()
     {
         foreach (var status in new[] { ResourceReuseValidationStatus.Conflict, ResourceReuseValidationStatus.InputUnavailable, ResourceReuseValidationStatus.Connectivity })
@@ -800,7 +828,7 @@ public sealed class DurableCreateExecutorTests
         public ValueTask<PostgreSqlDatabaseRecoveryAudit?> FindDecisionAsync(DurableOperationKey key,
             Guid attemptId, CancellationToken cancellationToken) => new((PostgreSqlDatabaseRecoveryAudit?)null);
         public ValueTask<PostgreSqlDatabaseAssignmentResult> TryAssignAsync(
-            AssignExistingPostgreSqlDatabase command, DateTimeOffset at, CancellationToken cancellationToken)
+            AssignExistingPostgreSqlDatabase command, DateTimeOffset at, CancellationToken cancellationToken, string? observedTarget = null)
         {
             AssignCalls++;
             return new(new PostgreSqlDatabaseAssignmentResult(PostgreSqlDatabaseAssignmentOutcome.Assigned,

@@ -59,6 +59,7 @@ public sealed partial class OperatorHostIntegrationTests
         {
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);
+            await commands.WaitForInitialPlanExpiryReadAsync();
             var before = commands.Count;
             var initialSecretReads = commands.SecretReads;
             Assert.Equal(ProfileAssignmentStatus.Valid, (await client.ValidateProfileAssignmentAsync(new() { Payload = AssignmentPayload(component, UseLayout) })).Status);

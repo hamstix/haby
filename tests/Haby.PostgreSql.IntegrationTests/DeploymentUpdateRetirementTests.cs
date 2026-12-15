@@ -60,7 +60,6 @@ public sealed partial class DurableDeploymentPlanningTests
     [InlineData(true, "cancel-after-start")]
     [InlineData(true, "cancel-after-permission")]
     [InlineData(false, "none")]
-    [InlineData(true, "old-pod")]
     [InlineData(true, "multiple-old-pods")]
     [InlineData(true, "stale-ready")]
     [InlineData(true, "after-start")]
@@ -75,11 +74,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var (scenario, envelope) = await AppliedUpdateBaseline(interruption != "mixed", configured, multiple: interruption == "missing-workload");
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
-        var change = await UpdateChange(services, scenario, await ImportUpdate(services, envelope));
-        var registrations = services.GetServices<IInternalActionHandler>().ToArray();
-        var plan = (await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateInternalPlanAsync(change.Id, "tester", default, registrations)).Plan!;
-        var accepted = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
-            .CommitInternalAsync(change.Id, plan.Id, "tester", default, registrations)).Commit;
+        var (plan, accepted) = await AcceptDirectUpdate(services, scenario, await ImportUpdate(services, envelope));
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var configuration = ConfigurationPreparation(services).Preparation;
         var update = new UpdateSubmissionFixture(); var create = new ConfiguredSubmissionFixture(); var identity = new IdentityFixture { Exists = true };
@@ -126,7 +121,7 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         var recipientOptions = interruption == "recipient-budget" ? new RecipientObservationOptions(MaximumCalls: 1) : new RecipientObservationOptions();
         if (interruption == "multiple-old-pods") update.RemainingOldRecipients = 2;
-        update.OldRecipients = interruption == "old-pod"; update.PendingReadiness = interruption == "stale-ready";
+        update.PendingReadiness = interruption == "stale-ready";
         if (interruption == "recipient-failure") update.BeforeRecipients = _ => throw new IOException("Simulated recipient observation unavailable.");
         if (interruption == "cancel") update.BeforeRecipients = _ => { canceled.Cancel(); return Task.CompletedTask; };
         if (interruption is "target-revoked" or "obsolete-revoked")
@@ -173,12 +168,12 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(0, update.RecipientReads);
             await Assert.ThrowsAsync<InvalidDataException>(() => actions.WaitUpdateAsync(accepted, "first-update-wait", "tester", options, new(), default).AsTask());
         }
-        if (interruption is "old-pod" or "multiple-old-pods" or "stale-ready" or "target-revoked" or "obsolete-revoked" || disrupted && interruption != "after-applied" || interruption is "cancel" or "cancel-after-start" or "cancel-after-permission" or "recipient-failure" or "missing-workload" or "recipient-budget")
+        if (interruption is "multiple-old-pods" or "stale-ready" or "target-revoked" or "obsolete-revoked" || disrupted && interruption != "after-applied" || interruption is "cancel" or "cancel-after-start" or "cancel-after-permission" or "recipient-failure" or "missing-workload" or "recipient-budget")
         {
             await using var verify = await contexts.CreateDbContextAsync();
             Assert.Equal(scenario.Commit.Generation.Value, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
             Assert.False(await verify.GenerationStageCheckpoints.AnyAsync(x => x.Generation == accepted.Generation.Value && x.Stage == "RetirementCompleted"));
-            if (interruption is "old-pod" or "multiple-old-pods" or "stale-ready") Assert.Equal(4, await verify.RuntimeConfigurationPermissions.CountAsync(x => x.Status == "Published"));
+            if (interruption is "multiple-old-pods" or "stale-ready") Assert.Equal(4, await verify.RuntimeConfigurationPermissions.CountAsync(x => x.Status == "Published"));
         }
         if (interruption is "target-revoked" or "obsolete-revoked") return;
         if (interruption == "missing-workload")

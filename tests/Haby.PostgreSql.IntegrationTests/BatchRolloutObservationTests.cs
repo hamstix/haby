@@ -18,7 +18,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class DurableDeploymentPlanningTests
 {
-    internal static async Task<DurableChangeSetCommit> AcceptBatchPeerAsync(ServiceProvider services, InternalScenario scenario, JsonNode envelope)
+    internal static async Task<DurablePlanCommit> AcceptBatchPeerAsync(ServiceProvider services, InternalScenario scenario, JsonNode envelope)
     {
         var copy = envelope.DeepClone(); copy["manifest"]!["metadata"]!["id"] = "batch-" + Guid.NewGuid().ToString("N")[..12];
         var catalog = new ManifestContractCatalog([PostgreSqlDatabaseContract.Definition], [KubernetesContract.Definition], [], []);
@@ -36,7 +36,7 @@ public sealed partial class DurableDeploymentPlanningTests
         envelope["manifest"]!["spec"]!["components"] = JsonNode.Parse("""{"api":{"workloads":{"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/app:v1"}}}}}}"""u8);
         return envelope;
     }
-    private static BatchObservationMember BatchMember(DurableChangeSetCommit commit, string batch) => new(commit.DeploymentId, commit.Generation,
+    private static BatchObservationMember BatchMember(DurablePlanCommit commit, string batch) => new(commit.DeploymentId, commit.Generation,
         BatchObservationKeys.Member(batch, commit.DeploymentId.ToString(), commit.Generation.Value));
     private static PostgreSqlOperatorRolloutObservation BatchFacade(ServiceProvider services, InternalScenario scenario,
         InternalDurableActions actions, ConfiguredSubmissionFixture deployment, IdentityFixture identity, BatchObservationOptions? options = null) => new(
@@ -51,7 +51,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var scenario = await RolloutScenario(configured: false); var deployment = new ConfiguredSubmissionFixture(); var identity = new IdentityFixture();
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         var actions = await PrepareRollout(services, scenario, deployment, identity, configured: false); await SubmitRollout(actions, scenario, deployment);
-        var commits = new List<DurableChangeSetCommit> { scenario.Commit };
+        var commits = new List<DurablePlanCommit> { scenario.Commit };
         for (var i = 1; i < 8; i++)
         {
             var peer = await AcceptBatchPeerAsync(services, scenario, BatchEnvelope());

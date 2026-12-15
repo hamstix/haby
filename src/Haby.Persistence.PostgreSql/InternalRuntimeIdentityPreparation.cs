@@ -14,20 +14,21 @@ internal sealed class InternalRuntimeIdentityPreparation(IDbContextFactory<Manif
     InternalWorkloadConfiguration configuration, InternalDurableActions actions, string identityAction)
 {
     internal string ActionContract => identityAction;
-    internal async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareAsync(DurableChangeSetCommit accepted, CancellationToken token) =>
+    internal async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareAsync(DurablePlanCommit accepted, CancellationToken token) =>
         await actions.SerializeDeploymentAsync(accepted.DeploymentId, () => new ValueTask<IReadOnlyList<PreparedRuntimeIdentity>>(
-            PrepareWithAsync(accepted, (subject, action, request, ct) => actions.AcceptCoreAsync(accepted, subject, action, request, null, ct),
-                (key, ct) => actions.ExecuteCoreAsync(key, false, ct), token)), token);
+            PrepareWithAsync(accepted, async (subject, action, request, ct) =>
+            {
+                var key = await actions.AcceptCoreAsync(accepted, subject, action, request, null, ct);
+                return await actions.ExecuteCoreAsync(key, false, ct);
+            }, token)), token);
 
     // Only the server submission owner calls this while holding its deployment gate.
-    internal Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareCoreAsync(DurableChangeSetCommit accepted, string actor, CancellationToken token,
-        PublicationFailureTiming? timing = null) =>
-        PrepareWithAsync(accepted, (subject, action, request, ct) => actions.AcceptCoreAsync(accepted, subject, action, request, actor, ct),
-            (key, ct) => actions.ExecuteCoreAsync(key, false, ct, actor, timing), token, timing);
+    internal Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareCoreAsync(WorkloadSubmitInvocation submission, string actor, CancellationToken token,
+        PublicationFailureTiming? timing = null) => PrepareWithAsync(submission.Accepted,
+        (subject, action, request, ct) => actions.SubmitActionAsync(submission, subject, action, request, actor, ct, identityTiming: timing), token, timing);
 
-    private async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareWithAsync(DurableChangeSetCommit accepted,
-        Func<ProviderInput.Workload, string, string, CancellationToken, ValueTask<DurableOperationKey>> accept,
-        Func<DurableOperationKey, CancellationToken, ValueTask<InternalActionResult>> execute, CancellationToken token,
+    private async Task<IReadOnlyList<PreparedRuntimeIdentity>> PrepareWithAsync(DurablePlanCommit accepted,
+        Func<ProviderInput.Workload, string, string, CancellationToken, ValueTask<InternalActionResult>> execute, CancellationToken token,
         PublicationFailureTiming? timing = null)
     {
         timing?.MarkIdentity(SubmissionIdentityBoundary.Prepare);
@@ -67,10 +68,8 @@ internal sealed class InternalRuntimeIdentityPreparation(IDbContextFactory<Manif
                 var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
                 action = await actions.RuntimeIdentitySubmissionActionAsync(db, source, subject, identityAction, token);
             }
-            timing?.MarkIdentity(SubmissionIdentityBoundary.Accept);
-            var key = await accept(subject, action, request, token);
             timing?.MarkIdentity(SubmissionIdentityBoundary.Execute);
-            var result = await execute(key, token);
+            var result = await execute(subject, action, request, token);
             Guid? binding = null;
             RuntimeBindingState? current = null;
             if (result.Outcome == InternalActionOutcome.Confirmed)

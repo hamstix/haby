@@ -17,7 +17,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class PostgreSqlRestrictTests(PostgreSqlFixture fixture) : IClassFixture<PostgreSqlFixture>
 {
-    private sealed record Scenario(string Connection, string Database, DurableChangeSetCommit Commit)
+    private sealed record Scenario(string Connection, string Database, DurablePlanCommit Commit)
     {
         public DurableOperationKey Create => new(Commit.DeploymentId, Commit.Generation, OperationId.Create("db-create"));
         public DurableOperationKey Restrict => Create with { OperationId = OperationId.Create("db-restrict") };
@@ -100,12 +100,12 @@ public sealed partial class PostgreSqlRestrictTests(PostgreSqlFixture fixture) :
             """.Replace("NAME", name, StringComparison.Ordinal));
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), Catalog, TimeProvider.System).ExecuteAsync(envelope, "tester"));
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(environment, imported.ManifestRevisionRef.ApplicationRecordId,
-            imported.ManifestRevisionRef, new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-        var plan = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, imported.ManifestRevisionRef,
+            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Id, default));
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "tester", default)).Commit;
         return new(connection, name, commit);
     }
     private static async Task<DurableExecutionResult> Execute(Scenario scenario, bool restrict, IPostgreSqlRestrictFaultHooks? fault = null, CancellationToken token = default)
@@ -294,7 +294,7 @@ public sealed partial class PostgreSqlRestrictTests(PostgreSqlFixture fixture) :
         await using var verify = Context(scenario.Connection);
         Assert.Empty(await verify.OperationOutputs.AsNoTracking().ToArrayAsync());
         Assert.Equal("Uncertain", (await verify.DurableOperationAttempts.AsNoTracking().SingleAsync()).Outcome);
-        Assert.Empty(await verify.PostgreSqlDatabaseRecoveryDecisions.AsNoTracking().ToArrayAsync());
+        Assert.Empty(await verify.ProvisionRecoveryDecisions.AsNoTracking().ToArrayAsync());
         Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
     }
 }

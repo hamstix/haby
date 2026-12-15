@@ -8,14 +8,14 @@ namespace Haby.Operator.Host;
 
 public sealed partial class ManifestOperatorService(ManifestContractCatalog catalog, ImportApplicationManifest importer,
     IManifestRevisionQuery revisions, PreviewImportedDatabase preview,
-    IDurableDeploymentPlanner planner, IOperatorDeploymentAdmission deploymentAdmission, DescribeWorkloadPlan workloadDescriptions, DescribeDurablePlan descriptions, IEnvironmentQuery environments, IDurableDesiredStateCommitter committer,
-    IDurableOperationExecutor executor, DurableGenerationRunner generationRunner, IOperatorWorkloadSubmission workloadSubmission, IOperatorRolloutObservation rolloutObservation, OperationRecoveryAdapter recovery, EnvironmentAdministration environmentAdministration, SecretAdministration secretAdministration,
+    IOperatorDeploymentAdmission deploymentAdmission, DescribeWorkloadPlan workloadDescriptions, DescribeDurablePlan descriptions, IEnvironmentQuery environments, IDurableDesiredStateCommitter committer,
+    IDurableOperationExecutor executor, DurableGenerationRunner generationRunner, IOperatorWorkloadSubmission workloadSubmission, IOperatorRolloutObservation rolloutObservation, OperationRecoveryAdapter recovery, ProvisionRecovery provisionRecovery, EnvironmentAdministration environmentAdministration, SecretAdministration secretAdministration,
     ProviderAdministration providerAdministration, ProviderAccessAdministration providerAccess, ProviderConnectionStatus providerConnections,
     ISharedCredentialAdministration sharedCredentials,
     ProfileAssignmentAdministration assignments, ImportConfigurationProfile profileImporter, IConfigurationProfileRevisionQuery profileRevisions,
     IConfigurationDocumentStore configurationDocuments, IConfigurationAccessStore configurationAccess,
     IOperatorAccessStore operatorAccess, IHttpContextAccessor httpContext, ILogger<ManifestOperatorService> submissionLogger, IProfileDiscoveryQuery profileDiscovery, MaterializeApplicationConfiguration applicationConfiguration, IResourceNamingStore naming, PlacementAdministration placements, PlacementSelectionAdministration placementSelections,
-    CreatePreparedOperatorImport importCreation, OperatorImportRequests importRequests, IDeploymentExecutionAdmission executionAdmission,
+    PrepareResourceImport directImportPreparation, IDeploymentExecutionAdmission executionAdmission,
     IOperatorGenerationQuery generationQuery) : ManifestOperator.ManifestOperatorBase
 {
     private string Actor => httpContext.HttpContext?.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value

@@ -77,7 +77,7 @@ public sealed partial class ApplicationGenerationTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var plan = await IndependentPlan(client, await ImportUpdate(client, IndependentEnvelope(scenario, 2, "pair_stop_" + Guid.NewGuid().ToString("N"))), 1, host.Urls.Single(), 5);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         var runner = host.Services.GetRequiredService<DurableGenerationRunner>();
         try { _ = await runner.RunAsync(scenario.Commit.DeploymentId, DeploymentGeneration.Create(2), source.Token); }
         catch (OperationCanceledException) when (cancellation && source.IsCancellationRequested) { }
@@ -119,7 +119,7 @@ public sealed partial class ApplicationGenerationTests
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var database = "pair_evidence_" + Guid.NewGuid().ToString("N");
         var plan = await IndependentPlan(client, await ImportUpdate(client, IndependentEnvelope(scenario, 2, database)), 1, host.Urls.Single(), 5);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         if (fault == "old-output")
         {
             await Sql(scenario.Connection, "SET session_replication_role = replica; DELETE FROM operation_outputs WHERE operation_id = 'app-login-access'");
@@ -139,8 +139,8 @@ public sealed partial class ApplicationGenerationTests
                 _ => "UPDATE operation_outputs SET payload = jsonb_set(payload::jsonb, '{password}', (SELECT payload::jsonb->'password' FROM operation_outputs WHERE operation_id = 'app-login-access'))::text WHERE operation_id = 'login-b-access'"
             }));
             var revision = await ImportUpdate(client, IndependentEnvelope(scenario, 3, database));
-            var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 });
-            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Status);
+            var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 };
+            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(proposal)).Status);
             await using var verify = Context(scenario.Connection);
             Assert.Equal(2, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
             Assert.Equal(10, await verify.DurableOperationAttempts.CountAsync());
@@ -156,29 +156,80 @@ public sealed partial class ApplicationGenerationTests
         var identity = await ExternalIdentity(scenario);
         var database = "pair_conflict_" + Guid.NewGuid().ToString("N");
         if (!roleReservation) await Sql(fixture.ConnectionString, $"CREATE DATABASE \"{database}\"");
-        var oldOid = await DatabaseOid(database);
+        var collisionIdentity = roleReservation ? null : await ExternalIdentity(scenario with { Database = database });
         await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var plan = await IndependentPlan(client, await ImportUpdate(client, IndependentEnvelope(scenario, 2, database)), 1, host.Urls.Single(), 5);
+        var reservations = host.Services.GetRequiredService<IProviderResourceReservations>();
+        ProviderResourceReservation? foreignReservation = null;
         if (roleReservation)
         {
             var owner = scenario.Owner;
             var name = PostgreSqlPairResourceAdmission.RoleName(owner with { ResourceLocalId = ManifestLocalId.Create("login-b") });
-            Assert.True(await host.Services.GetRequiredService<IProviderResourceReservations>().TryReserveAsync(new(
-                scenario.Plan.Inputs.Providers.RequireUniformResourceProvider().Instance, owner.EnvironmentRecordId, owner.ApplicationRecordId, ManifestLocalId.Create("foreign-owner"),
-                PostgreSqlApplicationLoginAction.RoleReservationNamespace, name), default));
+            foreignReservation = new(
+                scenario.Plan.Inputs.Providers.RequireUniformResourceProvider().Instance, owner.EnvironmentRecordId, owner.ApplicationRecordId,
+                ManifestLocalId.Create("foreign-owner"), PostgreSqlApplicationLoginAction.RoleReservationNamespace, name);
+            Assert.True(await reservations.TryReserveAsync(foreignReservation, default));
         }
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
-        for (var repeat = 0; repeat < 2; repeat++) Assert.Equal(GenerationExecutionStatus.Failed,
-            (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
-        Assert.Equal(identity, await ExternalIdentity(scenario));
-        if (!roleReservation) Assert.Equal(oldOid, await DatabaseOid(database));
-        await using var verify = Context(scenario.Connection);
-        Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
-        Assert.Equal(roleReservation ? 4 : 1, await verify.DurableOperationAttempts.CountAsync(a => a.Generation == 2));
-        Assert.Empty(await verify.OperationOutputs.AsNoTracking().Where(o => o.OperationId == "login-b-access").ToArrayAsync());
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
+        var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 };
+        var failed = await client.ExecuteGenerationAsync(request);
+        Assert.Equal(GenerationExecutionStatus.Failed, failed.Status);
+        Assert.True(Guid.TryParse(failed.ExecutionId, out var executionId));
+        Assert.NotEqual(Guid.Empty, executionId);
+        Assert.NotNull(failed.Progress);
+        Assert.Equal(request.DeploymentId, failed.Progress.DeploymentId);
+        Assert.Equal(request.Generation, failed.Progress.Generation);
+        Assert.Equal(1, failed.Progress.AppliedGeneration);
+
+        var afterFailure = await VerifyConflict();
+        var databaseAfterFailure = await DatabaseOid(database);
+        var duplicate = await client.ExecuteGenerationAsync(request);
+        Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, duplicate.Status);
+        Assert.Equal(failed.ExecutionId, duplicate.ExecutionId);
+        Assert.Equal(failed.Progress, duplicate.Progress);
+        var afterDuplicate = await VerifyConflict();
+        Assert.Equal(databaseAfterFailure, await DatabaseOid(database));
+        Assert.Equal(afterFailure.ReleasedAt, afterDuplicate.ReleasedAt);
+        Assert.Equal(afterFailure.Attempts.Select(AttemptHistory), afterDuplicate.Attempts.Select(AttemptHistory));
         await host.StopAsync();
+
+        async Task<(DateTimeOffset? ReleasedAt, DurableOperationAttemptRow[] Attempts)> VerifyConflict()
+        {
+            Assert.Equal(identity, await ExternalIdentity(scenario));
+            if (collisionIdentity is not null)
+                Assert.Equal(collisionIdentity, await ExternalIdentity(scenario with { Database = database }));
+            if (foreignReservation is not null)
+                Assert.True(await reservations.ContainsAsync(foreignReservation, default));
+            await using var verify = Context(scenario.Connection);
+            var deployment = Guid.Parse(request.DeploymentId);
+            var execution = await verify.DeploymentExecutions.AsNoTracking().SingleAsync(
+                row => row.DeploymentId == deployment && row.Generation == request.Generation);
+            Assert.Equal(executionId, execution.Id);
+            Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+            var attempts = await verify.DurableOperationAttempts.AsNoTracking()
+                .Where(row => row.DeploymentId == deployment && row.Generation == request.Generation)
+                .OrderBy(row => row.OperationId).ThenBy(row => row.AttemptNumber).ToArrayAsync();
+            Assert.Equal(roleReservation ? 4 : 1, attempts.Length);
+            var conflict = Assert.Single(attempts, attempt => attempt.Outcome == "Conflict");
+            Assert.Null(conflict.DispatchedAt);
+            Assert.Empty(await verify.OperationOutputs.AsNoTracking().Where(o => o.OperationId == "login-b-access").ToArrayAsync());
+            return (execution.ReleasedAt, attempts);
+        }
+
+        static object AttemptHistory(DurableOperationAttemptRow row) =>
+            new
+            {
+                row.AttemptId,
+                row.OperationId,
+                row.AttemptNumber,
+                row.Outcome,
+                row.StartedAt,
+                row.DispatchedAt,
+                row.FinishedAt,
+                row.Actor
+            };
     }
 
 }

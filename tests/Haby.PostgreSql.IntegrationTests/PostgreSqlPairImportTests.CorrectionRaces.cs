@@ -1,7 +1,6 @@
 using System.Data.Common;
 using Haby.Application;
 using Haby.Domain;
-using Haby.Manifest;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql;
 using Microsoft.EntityFrameworkCore;
@@ -20,54 +19,62 @@ public sealed partial class PostgreSqlPairImportTests
     public async Task Correction_transaction_faults_preserve_old_authority_or_one_recoverable_commit(string phase)
     {
         var pair = await ExistingPair();
-        var setup = await Prepare(pair, PostgreSqlTransportMode.Disable, password: Guid.NewGuid().ToString("N"), operatorRequest: true);
-        ImportDraft replacement;
+        var setup = await Prepare(pair, PostgreSqlTransportMode.Disable, password: Guid.NewGuid().ToString("N"));
+        DurablePlan replacement;
         await using (var arrange = Services(setup.Connection))
         {
             Assert.Equal(DurableExecutionOutcome.Failed, (await arrange.GetRequiredService<DurableGenerationRunner>()
                 .RunAsync(setup.Commit.DeploymentId, setup.Commit.Generation, default)).StopOutcome);
-            var previous = new OperatorImportRequestBinding(setup.Request, setup.Owner.EnvironmentRecordId, setup.Plan.Inputs.Revision,
-                setup.Owner.ResourceLocalId, new(setup.Plan.Inputs.Import!.Resources.Select(x => x with { Credential = null })));
-            replacement = await NewCorrection(arrange, pair, previous, setup.Commit);
+            replacement = await ProposePairRevision(arrange, pair, setup.Owner.EnvironmentRecordId, setup.Plan.Inputs.Revision,
+                new DeploymentPrecondition.ExpectedGeneration(setup.Commit.Generation));
         }
+        var exact = Guid.Parse(replacement.Id.ToString());
         var fault = new CorrectionTransferFault(phase);
-        var lost = new CorrectionResponseFault(replacement.Change!.Id, phase == "lost-response");
-        await using (var writer = Services(setup.Connection, configure: s => s.AddSingleton<IDbContextFactory<ManifestCatalogDbContext>>(
-            new CorrectionFactory(setup.Connection, fault, lost))))
-            await Assert.ThrowsAsync<IOException>(() => writer.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(replacement.Change.Id, replacement.Plan!.Id, "original-committer", default).AsTask());
-        Assert.True(phase == "lost-response" ? lost.Thrown : fault.Thrown);
-        await using var restart = Services(setup.Connection);
-        var committer = restart.GetRequiredService<IDurableDesiredStateCommitter>();
-        var recovered = await committer.FindCommitAsync(replacement.Change.Id, default);
-        if (phase == "lost-response") Assert.NotNull(recovered);
-        else
+        var lost = new CommitResponseFault(exact, afterCommit: phase == "lost-response");
+        IInterceptor injected = phase == "lost-response" ? lost : fault;
+        await using (var writer = Services(setup.Connection, configure: services => services.AddSingleton<IDbContextFactory<ManifestCatalogDbContext>>(
+            new CandidateFaultContextFactory(setup.Connection, injected))))
         {
-            Assert.Null(recovered);
-            await using var verify = await restart.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+            var committer = (PostgreSqlDurableDesiredStateCommitter)writer.GetRequiredService<IDurableDesiredStateCommitter>();
+            await Assert.ThrowsAsync<IOException>(() => committer.CommitDirectPlanAsync(replacement.Id, "original-committer", default).AsTask());
+        }
+        Assert.True(phase == "lost-response" ? lost.Triggered : fault.Thrown);
+        await using var restart = Services(setup.Connection);
+        var replay = (PostgreSqlDurableDesiredStateCommitter)restart.GetRequiredService<IDurableDesiredStateCommitter>();
+        await using var verify = await restart.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        if (phase != "lost-response")
+        {
+            Assert.False(await verify.DeploymentPlanCommits.AnyAsync(x => x.PlanId == exact));
             Assert.Single(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
-            Assert.Empty(await verify.ImportSupersessions.AsNoTracking().ToArrayAsync());
+            Assert.Empty(await verify.Set<UnusedWorkloadSupersessionRow>().ToArrayAsync());
             Assert.Equal(setup.Staged.Id, (await verify.ProtectedCredentialOwners.AsNoTracking().SingleAsync()).Stage);
             Assert.All(await verify.CurrentResourceManagement.AsNoTracking().ToArrayAsync(), x => Assert.Equal(1, x.SourceGeneration));
             Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
         }
-        var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitAsync(replacement.Change.Id,
-            replacement.Plan!.Id, "retry-committer", default)).Commit;
-        if (recovered is not null) Assert.Equal(recovered, accepted);
-        Assert.Equal(2, accepted.Generation.Value);
-        await AssertCurrentCorrection(restart, new(replacement.Binding with { RequestId = setup.Request, Correction = null }, null, null, setup.Staged), replacement, accepted);
-        await using (var verify = await restart.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+        else
         {
-            Assert.Equal(2, await verify.DeploymentGenerations.CountAsync());
-            Assert.Equal(2, await verify.ChangeSetCommits.CountAsync());
-            Assert.Equal(4, await verify.ResourceManagement.CountAsync());
-            Assert.Equal(phase == "lost-response" ? "original-committer" : "retry-committer",
-                (await verify.ImportSupersessions.AsNoTracking().SingleAsync()).Actor);
+            Assert.Equal("original-committer", (await verify.DeploymentPlanCommits.AsNoTracking().SingleAsync(x => x.PlanId == exact)).ActorId);
         }
-        using var different = Material(Guid.NewGuid().ToString("N"));
-        Assert.Equal(OperatorImportRequestStatus.Conflict, (await restart.GetRequiredService<OperatorImportRequests>()
-            .CreateAsync(replacement.Binding, different, "changed-replay", default)).Status);
+
+        var accepted = Assert.IsType<DurableCommitResult.Committed>(await replay.CommitDirectPlanAsync(replacement.Id, "retry-committer", default)).Commit;
+        Assert.Equal(phase == "lost-response" ? "original-committer" : "retry-committer", accepted.ActorId);
+        Assert.Equal(2, accepted.Generation.Value);
+        Assert.Equal(accepted, Assert.IsType<DurableCommitResult.Committed>(await replay.CommitDirectPlanAsync(replacement.Id, "another-replay", default)).Commit);
+        var link = await verify.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().SingleAsync();
+        Assert.Equal(Guid.Parse(setup.Commit.DeploymentId.ToString()), link.DeploymentId);
+        Assert.Equal(1, link.Generation);
+        Assert.Equal(2, link.SuccessorGeneration);
+        Assert.Equal(2, await verify.DeploymentGenerations.CountAsync());
+        Assert.Equal(2, await verify.DeploymentPlanCommits.CountAsync());
+        Assert.Equal(4, await verify.ResourceManagement.CountAsync());
+        Assert.All(await verify.CurrentResourceManagement.AsNoTracking().ToArrayAsync(), x => Assert.Equal(2, x.SourceGeneration));
+        var member = replacement.Inputs.Acquisitions.Resources.Single(x => x.Credential is not null);
+        Assert.Equal(member.Credential!.Id, (await verify.ProtectedCredentialOwners.AsNoTracking().SingleAsync()).Stage);
+        Assert.False(await verify.ProtectedApplicationCredentials.AnyAsync(x => x.Id == setup.Staged.Id));
+        using var missing = await restart.GetRequiredService<IProtectedApplicationCredentialIntake>().ResolveStagedAsync(setup.Staged, setup.Owner, default);
+        Assert.Null(missing);
         Assert.Null((await restart.GetRequiredService<DurableGenerationRunner>().RunAsync(accepted.DeploymentId, accepted.Generation, default)).StopOutcome);
+        await DeliveredConnection(restart, new(setup.Connection, accepted, replacement, setup.Owner, member.Credential, member.ImportGroupId!.Value), pair);
     }
 
     private sealed class CorrectionTransferFault(string phase) : DbCommandInterceptor
@@ -87,20 +94,7 @@ public sealed partial class PostgreSqlPairImportTests
         }
     }
 
-    private sealed class CorrectionResponseFault(DeploymentChangeSetId change, bool enabled) : DbTransactionInterceptor
-    {
-        public bool Thrown { get; private set; }
-        public override Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData, CancellationToken cancellationToken = default)
-        {
-            if (enabled && !Thrown && eventData.Context!.ChangeTracker.Entries<ChangeSetCommitRow>().Any(x => x.Entity.ChangeSetId == Guid.Parse(change.ToString())))
-            { Thrown = true; throw new IOException("Injected lost correction commit response."); }
-            return Task.CompletedTask;
-        }
-    }
-
     [Theory]
-    [InlineData("precommit")]
-    [InlineData("pending-binding")]
     [InlineData("competing-corrections")]
     [InlineData("old-commit-race")]
     [InlineData("other-operation-active")]
@@ -108,152 +102,54 @@ public sealed partial class PostgreSqlPairImportTests
     [InlineData("late-verification")]
     [InlineData("finished-uncertain")]
     [InlineData("correction-fences-begin")]
-    [InlineData("cross-revision-precommit")]
     [InlineData("cross-revision-competing-corrections")]
     [InlineData("cross-revision-old-commit-race")]
     public async Task Explicit_correction_serializes_pending_ownership_execution_and_commit(string scenario)
     {
         var pair = await ExistingPair();
-        var setup = await Prepare(pair, PostgreSqlTransportMode.Disable, operatorRequest: true);
         if (scenario is "other-operation-active" or "verification-active" or "late-verification" or "finished-uncertain" or "correction-fences-begin")
         {
+            var setup = await Prepare(pair, PostgreSqlTransportMode.Disable);
             await ActiveCorrectionCase(setup, pair, scenario);
             return;
         }
-        await using var services = Services(setup.Connection);
-        var original = await NewDraft(services, pair, setup.Owner.EnvironmentRecordId, scenario == "pending-binding");
-        var crossRevision = scenario.StartsWith("cross-revision-", StringComparison.Ordinal);
-        if (crossRevision) scenario = scenario["cross-revision-".Length..];
-        var revision = crossRevision ? await CorrectedRevision(services, original.Binding.Revision) : original.Binding.Revision;
-        var replacement = await NewCorrection(services, pair, original.Binding, null, revision);
-        var committer = services.GetRequiredService<IDurableDesiredStateCommitter>();
-        if (scenario == "competing-corrections")
-        {
-            var rival = await NewCorrection(services, pair, original.Binding, null, revision);
-            var results = await Task.WhenAll(committer.CommitAsync(replacement.Change!.Id, replacement.Plan!.Id, "first", default).AsTask(),
-                committer.CommitAsync(rival.Change!.Id, rival.Plan!.Id, "second", default).AsTask());
-            var winner = Assert.Single(results.OfType<DurableCommitResult.Committed>());
-            Assert.Single(results.OfType<DurableCommitResult.ChangeSetStale>());
-            var chosen = winner.Commit.ChangeSetId == replacement.Change.Id ? replacement : rival;
-            var loser = ReferenceEquals(chosen, replacement) ? rival : replacement;
-            using var unavailable = await services.GetRequiredService<IProtectedApplicationCredentialIntake>()
-                .ResolveStagedAsync(loser.Credential!, loser.Binding.CredentialOwner, default);
-            Assert.Null(unavailable);
-            await AssertCurrentCorrection(services, original, chosen, winner.Commit);
-        }
-        else if (scenario == "old-commit-race")
-        {
-            var results = await Task.WhenAll(committer.CommitAsync(original.Change!.Id, original.Plan!.Id, "original", default).AsTask(),
-                committer.CommitAsync(replacement.Change!.Id, replacement.Plan!.Id, "correcting", default).AsTask());
-            var winner = Assert.Single(results.OfType<DurableCommitResult.Committed>());
-            Assert.Single(results.OfType<DurableCommitResult.ChangeSetStale>());
-            if (winner.Commit.ChangeSetId == replacement.Change.Id) await AssertCurrentCorrection(services, original, replacement, winner.Commit);
-            else
-            {
-                Assert.Equal(original.Change.Id, winner.Commit.ChangeSetId);
-                Assert.Equal(OperatorImportRequestStatus.Created, (await services.GetRequiredService<OperatorImportRequests>().GetAsync(original.Binding.RequestId, default)).Status);
-                await using var db = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
-                Assert.Empty(await db.ImportSupersessions.AsNoTracking().ToArrayAsync());
-                using var unavailable = await services.GetRequiredService<IProtectedApplicationCredentialIntake>()
-                    .ResolveStagedAsync(replacement.Credential!, replacement.Binding.CredentialOwner, default);
-                Assert.Null(unavailable);
-            }
-        }
-        else
-        {
-            // Direct legacy creation cannot execute an inactive candidate through a different ChangeSet.
-            var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-            var legacy = (await planner.CreateImportChangeSetAsync(replacement.Binding.Environment, replacement.Binding.Revision.ApplicationRecordId,
-                replacement.Binding.Revision, replacement.Binding.Attach(replacement.Credential!), "legacy", default)).ChangeSet!;
-            Assert.Equal(DurablePlanStatus.ChangeSetStale, (await planner.CreatePlanAsync(legacy.Id, "legacy", default)).Status);
-            var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitAsync(replacement.Change!.Id,
-                replacement.Plan!.Id, "correcting", default)).Commit;
-            await AssertCurrentCorrection(services, original, replacement, accepted);
-            if (original.Change is not null)
-                Assert.IsType<DurableCommitResult.ChangeSetStale>(await committer.CommitAsync(original.Change.Id, original.Plan!.Id, "late", default));
-            else
-            {
-                using var material = Material(pair.Password);
-                Assert.Equal(ProtectedCredentialStageStatus.Conflict, (await services.GetRequiredService<IProtectedApplicationCredentialIntake>()
-                    .StageAsync(original.Binding.RequestId, original.Binding.CredentialOwner, material, default)).Status);
-            }
-            Assert.Null((await services.GetRequiredService<DurableGenerationRunner>().RunAsync(accepted.DeploymentId, accepted.Generation, default)).StopOutcome);
-        }
-    }
 
-    private sealed record ImportDraft(OperatorImportRequestBinding Binding, DeploymentChangeSet? Change, DurablePlan? Plan,
-        ProtectedCredentialReference? Credential);
-
-    private async Task<ImportDraft> NewDraft(ServiceProvider services, Pair pair, EnvironmentRecordId environment, bool bindOnly = false)
-    {
-        var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(services.GetRequiredService<IManifestImportStore>(),
-            new([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [], [], [new(PostgreSqlConnectionRendering.Renderer)]), TimeProvider.System)
-            .ExecuteAsync(PostgreSqlPairPlanningTests.Bytes(Declaration("draft-" + Guid.NewGuid().ToString("N")[..12])), "tester")).ManifestRevisionRef;
-        var prepared = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(Guid.NewGuid(), environment, revision,
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))), default);
-        Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
-        if (bindOnly)
-        {
-            Assert.Equal(OperatorImportRequestStatus.Pending, (await services.GetRequiredService<IOperatorImportRequestStore>()
-                .BindAsync(prepared.Binding!, "original", default)).Status);
-            return new(prepared.Binding!, null, null, null);
-        }
-        return await LinkDraft(services, prepared.Binding!, pair.Password);
-    }
-
-    private static async Task<ImportDraft> NewCorrection(ServiceProvider services, Pair pair, OperatorImportRequestBinding previous, DurableChangeSetCommit? expected, ManifestRevisionRef? revision = null)
-    {
-        var prepared = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(Guid.NewGuid(), previous.Environment, revision ?? previous.Revision,
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))), default);
-        Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
-        return await LinkDraft(services, prepared.Binding! with
-        {
-            Correction = new(previous.RequestId, expected?.DeploymentId, expected?.Generation,
-            OperatorImportCorrectionReason.InputCorrection)
-        }, pair.Password);
-    }
-
-    private static async Task<ImportDraft> LinkDraft(ServiceProvider services, OperatorImportRequestBinding binding, string password)
-    {
-        using var material = Material(password);
-        var created = await services.GetRequiredService<OperatorImportRequests>().CreateAsync(binding, material, "linking", default);
-        Assert.Equal(OperatorImportRequestStatus.Created, created.Status);
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.FindChangeSetAsync(created.Request!.ChangeSetId!, default))!;
-        var plan = await planner.CreatePlanAsync(change.Id, "planning", default);
-        Assert.Equal(DurablePlanStatus.Planned, plan.Status);
-        Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(plan.Plan!.Id, default));
-        return new(binding, change, plan.Plan, change.Import!.Resources.Single(x => x.Resource == binding.CredentialResource).Credential!);
-    }
-
-    private static async Task AssertCurrentCorrection(ServiceProvider services, ImportDraft previous, ImportDraft replacement, DurableChangeSetCommit commit)
-    {
-        var result = await services.GetRequiredService<OperatorImportRequests>().GetAsync(previous.Binding.RequestId, default);
-        Assert.Equal(OperatorImportRequestStatus.Superseded, result.Status);
-        Assert.Equal(replacement.Binding.RequestId, result.Request!.SupersededByRequestId);
-        if (previous.Credential is not null)
-        {
-            using var old = await services.GetRequiredService<IProtectedApplicationCredentialIntake>()
-                .ResolveStagedAsync(previous.Credential, previous.Binding.CredentialOwner, default);
-            Assert.Null(old);
-        }
-        await using var db = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
-        var application = Guid.Parse(replacement.Binding.Revision.ApplicationRecordId.ToString());
-        var owner = await db.ProtectedCredentialOwners.AsNoTracking().SingleAsync(x => x.Application == application);
-        Assert.Equal(replacement.Credential!.Id, owner.Stage);
-        Assert.Equal(replacement.Binding.RequestId, owner.Request);
-        Assert.Single(await db.ImportSupersessions.AsNoTracking().Where(x => x.PreviousRequest == previous.Binding.RequestId).ToArrayAsync());
-        Assert.Equal(commit.Generation.Value, (await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.ApplicationRecordId == application)).DesiredGeneration);
+        var (catalog, environment, revision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
+        await using var first = Services(catalog);
+        await using var second = Services(catalog);
+        var original = await ProposePairRevision(first, pair, environment, revision);
+        var next = scenario.StartsWith("cross-revision-", StringComparison.Ordinal) ? await CorrectedRevision(first, revision) : revision;
+        var replacement = await ProposePairRevision(second, pair, environment, next);
+        var rival = scenario.EndsWith("competing-corrections", StringComparison.Ordinal)
+            ? await ProposePairRevision(first, pair, environment, next) : original;
+        var firstCommitter = (PostgreSqlDurableDesiredStateCommitter)first.GetRequiredService<IDurableDesiredStateCommitter>();
+        var secondCommitter = (PostgreSqlDurableDesiredStateCommitter)second.GetRequiredService<IDurableDesiredStateCommitter>();
+        var results = await Task.WhenAll(firstCommitter.CommitDirectPlanAsync(rival.Id, "first", default).AsTask(),
+            secondCommitter.CommitDirectPlanAsync(replacement.Id, "second", default).AsTask());
+        var winner = Assert.Single(results.OfType<DurableCommitResult.Committed>()).Commit;
+        Assert.Equal(PlanCommitStaleReason.DeploymentPreconditionChanged,
+            Assert.Single(results.OfType<DurableCommitResult.PlanStale>()).Reason);
+        var chosen = winner.PlanId == replacement.Id ? replacement : rival;
+        var loser = winner.PlanId == replacement.Id ? rival : replacement;
+        Assert.Equal(chosen.Id, winner.PlanId);
+        Assert.Equal(chosen.Inputs.Revision, (await firstCommitter.FindGenerationAsync(winner.DeploymentId, winner.Generation, default))!.Inputs.Revision);
+        await using var db = await first.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        var active = chosen.Inputs.Acquisitions.Resources.Single(x => x.Credential is not null);
+        var excluded = loser.Inputs.Acquisitions.Resources.Single(x => x.Credential is not null);
+        Assert.Equal(active.Credential!.Id, (await db.ProtectedCredentialOwners.AsNoTracking().SingleAsync()).Stage);
+        Assert.Equal(Guid.Parse(chosen.Id.ToString()), (await db.DeploymentPlanCommits.AsNoTracking().SingleAsync()).PlanId);
+        using var unavailable = await first.GetRequiredService<IProtectedApplicationCredentialIntake>().ResolveStagedAsync(
+            excluded.Credential!, new(environment, loser.Inputs.Revision.ApplicationRecordId, excluded.Resource), default);
+        Assert.Null(unavailable);
+        Assert.Empty(await db.Set<UnusedWorkloadSupersessionRow>().ToArrayAsync());
     }
 
     private async Task ActiveCorrectionCase(Setup setup, Pair pair, string scenario)
     {
         await using var services = Services(setup.Connection);
-        var request = await services.GetRequiredService<OperatorImportRequests>().GetAsync(setup.Request, default);
-        var previous = new OperatorImportRequestBinding(setup.Request, setup.Owner.EnvironmentRecordId, setup.Plan.Inputs.Revision, setup.Owner.ResourceLocalId,
-            new(setup.Plan.Inputs.Import!.Resources.Select(x => x with { Credential = null })));
-        Assert.Equal(OperatorImportRequestStatus.Created, request.Status);
-        var replacement = await NewCorrection(services, pair, previous, setup.Commit);
+        var replacement = await ProposePairRevision(services, pair, setup.Owner.EnvironmentRecordId, setup.Plan.Inputs.Revision,
+            new DeploymentPrecondition.ExpectedGeneration(setup.Commit.Generation));
+        var committer = (PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>();
         if (scenario == "correction-fences-begin")
         {
             await CorrectionFencesBegin(setup, replacement);
@@ -279,22 +175,20 @@ public sealed partial class PostgreSqlPairImportTests
                         Assert.True(await journal.TryFinalizeFailureAsync(key, operation.AttemptId!.Value, DurableOperationState.Failed,
                             DurableOperationReason.Conflict, DateTimeOffset.UtcNow, default));
                     }
-                    var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-                        .CommitAsync(replacement.Change!.Id, replacement.Plan!.Id, "correcting", default)).Commit;
+                    var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(replacement.Id, "correcting", default)).Commit;
                     pause.Release.TrySetResult();
                     Assert.NotEqual(DurableExecutionOutcome.Succeeded, (await task).StopOutcome);
-                    await AssertCurrentCorrection(services, new(previous, null, null, setup.Staged), replacement, commit);
+                    await AssertDirectCorrection(services, setup, replacement, commit);
                     await using var check = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
                     Assert.Empty(await check.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
                     Assert.Empty(await check.OperationOutputs.AsNoTracking().ToArrayAsync());
                     var oldVersion = Guid.Parse(setup.Staged.Reference.SecretVersionId.ToString());
-                    var newVersion = Guid.Parse(replacement.Credential!.Reference.SecretVersionId.ToString());
+                    var newVersion = Guid.Parse(replacement.Inputs.Acquisitions.Resource(setup.Owner.ResourceLocalId).Credential!.Reference.SecretVersionId.ToString());
                     Assert.False(await check.SecretVersions.AsNoTracking().AnyAsync(x => x.Id == oldVersion || x.Id == newVersion));
                     Assert.Null((await check.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
                     return;
                 }
-                Assert.IsNotType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-                    .CommitAsync(replacement.Change!.Id, replacement.Plan!.Id, "blocked", default));
+                Assert.IsNotType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(replacement.Id, "blocked", default));
             }
             finally { pause.Release.TrySetResult(); await task; }
         }
@@ -313,11 +207,10 @@ public sealed partial class PostgreSqlPairImportTests
                 Assert.NotNull(uncertain.FinishedAt);
                 Assert.Equal(DurableAttemptOutcome.Uncertain, uncertain.Outcome);
             }
-            Assert.IsNotType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>()
-                .CommitAsync(replacement.Change!.Id, replacement.Plan!.Id, "blocked", default));
+            Assert.IsNotType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(replacement.Id, "blocked", default));
         }
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
-        Assert.Empty(await verify.ImportSupersessions.AsNoTracking().ToArrayAsync());
+        Assert.Empty(await verify.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().ToArrayAsync());
         Assert.Equal(setup.Staged.Id, (await verify.ProtectedCredentialOwners.AsNoTracking().SingleAsync()).Stage);
         Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
     }
@@ -330,13 +223,13 @@ public sealed partial class PostgreSqlPairImportTests
         { Ready.TrySetResult(); await Release.Task.WaitAsync(TimeSpan.FromSeconds(30), token); }
     }
 
-    private async Task CorrectionFencesBegin(Setup setup, ImportDraft replacement)
+    private async Task CorrectionFencesBegin(Setup setup, DurablePlan replacement)
     {
         var pause = new PauseOwnerTransfer();
         var gate = new ObserveImportGate(setup.Owner);
         await using var writer = Services(setup.Connection, configure: s => s.AddSingleton<IDbContextFactory<ManifestCatalogDbContext>>(new CorrectionFactory(setup.Connection, pause)));
         await using var reader = Services(setup.Connection, configure: s => s.AddSingleton<IDbContextFactory<ManifestCatalogDbContext>>(new CorrectionFactory(setup.Connection, gate)));
-        var commit = writer.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(replacement.Change!.Id, replacement.Plan!.Id, "winner", default).AsTask();
+        var commit = ((PostgreSqlDurableDesiredStateCommitter)writer.GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(replacement.Id, "winner", default).AsTask();
         Task<DurableBeginAttemptResult>? begin = null;
         try
         {
@@ -350,10 +243,27 @@ public sealed partial class PostgreSqlPairImportTests
         Assert.NotNull(begin);
         Assert.IsNotType<DurableBeginAttemptResult.Started>(await begin);
         await using var verify = Services(setup.Connection);
-        var previous = new ImportDraft(replacement.Binding with { RequestId = setup.Request, Correction = null }, null, null, setup.Staged);
-        await AssertCurrentCorrection(verify, previous, replacement, accepted);
+        await AssertDirectCorrection(verify, setup, replacement, accepted);
         await using var db = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Empty(await db.DurableOperationAttempts.AsNoTracking().Where(x => x.Generation == setup.Commit.Generation.Value).ToArrayAsync());
+    }
+
+    private static async Task AssertDirectCorrection(ServiceProvider services, Setup prior, DurablePlan target, DurablePlanCommit accepted)
+    {
+        Assert.Equal(prior.Commit.DeploymentId, accepted.DeploymentId);
+        Assert.Equal(2, accepted.Generation.Value);
+        Assert.Equal(target.Id, accepted.PlanId);
+        await using var db = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        var current = await db.ApplicationDeployments.AsNoTracking().SingleAsync();
+        Assert.Equal(2, current.DesiredGeneration);
+        var replacement = target.Inputs.Acquisitions.Resource(prior.Owner.ResourceLocalId);
+        var owner = await db.ProtectedCredentialOwners.AsNoTracking().SingleAsync();
+        Assert.Equal(replacement.Credential!.Id, owner.Stage);
+        Assert.Equal(replacement.ImportGroupId, owner.Request);
+        var link = await db.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().SingleAsync();
+        Assert.Equal(current.Id, link.DeploymentId);
+        Assert.Equal(1, link.Generation);
+        Assert.Equal(2, link.SuccessorGeneration);
     }
 
     private sealed class CorrectionFactory(string connection, params IInterceptor[] interceptors) : IDbContextFactory<ManifestCatalogDbContext>

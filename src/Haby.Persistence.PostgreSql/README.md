@@ -81,21 +81,20 @@ must restrict schema migration to one Haby instance.
 ## Durable one-Application planning
 
 `AddPostgreSqlDurableDeploymentPlanner()` registers the asynchronous
-`IDurableDeploymentPlanner`. A ChangeSet pins one exact Manifest revision and
-ExpectedAbsence for initial installs or exact ExpectedGeneration for bounded
-updates. Production planning accepts the standalone database and five-step pair;
-updates reuse an unchanged managed pair under the [issue #158 boundaries](../../docs/development/158-resource-reuse-generation-updates.md).
-Exact registered planners emit the immutable operation graph or explicit reuse requirements and
-versioned non-secret action inputs; no credentials or Provider configuration
-payload enter the Plan. Generic code validates identity/dependencies and exact
-references without interpreting database properties.
+`IDurableDeploymentPlanner`. A Plan pins one exact Manifest revision and
+ExpectedAbsence for initial installs or exact ExpectedGeneration for supported
+successors. Registered planners emit the immutable operation graph or explicit
+reuse requirements and versioned non-secret action inputs. The Plan holds exact
+references to any private credential candidates. Recoverable material follows
+the installation-wide [secret storage policy](../../docs/adr/0006-secret-storage-and-encryption.md).
+Generic code validates identity, dependencies and exact references. The Provider
+adapter interprets database properties.
 
-Plans expire after 24 hours. Closure is an independent immutable record. Closed
-and expired Plans remain readable but cannot be committed. Check re-evaluates
-freshness, exact support and input references without changing/replanning the
-stored graph. An alias switch makes the prior Plan stale; recalculation creates a
-new Plan. Durable deployments make competing ExpectedAbsence intent stale.
-Planning and checking perform no Provider I/O or secret-material reads.
+Unaccepted Plans expire after 24 hours. The Host collects expired unaccepted
+Plans and their unused private candidates. Check re-evaluates freshness, exact
+support and input references against the saved graph. An alias switch makes the
+prior Plan stale. Create a fresh Plan to capture the new selection. A committed
+deployment makes competing ExpectedAbsence Plans stale.
 
 The committer independently checks freshness while holding the locks described
 below. Unsupported current snapshot/graph formats fail closed. Development
@@ -107,19 +106,17 @@ ADR-033; startup never rewrites or silently resets them. EF tooling uses
 
 Initial `IDurableDesiredStateCommitter` acceptance uses a persisted one-Application
 `ExpectedAbsence` Plan. Acceptance stores one deployment, immutable
-generation-1 snapshot and one ChangeSetCommit. The snapshot contains exact
+generation-1 snapshot and one receipt keyed by Plan ID. The snapshot contains exact
 Manifest and Provider identities, explicit `Present` presence, alias provenance
 and the Plan fingerprint plus frozen graph and action inputs. It has no Provider
 configuration payload or credential. AppliedGeneration stays null at acceptance.
 
-Commit uses a PostgreSQL transaction at READ COMMITTED. It locks the ChangeSet
-row, then takes a transaction-scoped advisory lock keyed by Environment and
-Application to serialize competing expected-absence commits before a deployment
-row exists. A unique deployment index backs up that ordering. It reads an
-existing ChangeSetCommit before validating the requested Plan, so retries return
-the original Plan and generation. The Plan row is locked against closure, and
-the alias row is locked `FOR SHARE` through exact-input comparison and all
-writes. Alias compare-and-swap updates therefore serialize with commit: a
+Commit uses a PostgreSQL transaction at READ COMMITTED. It takes a
+transaction-scoped advisory lock keyed by Environment and Application, then
+locks the exact Plan row. A unique deployment index backs up serialization of
+competing expected-absence commits. A matching existing Plan receipt returns
+the original acceptance. For a fresh acceptance the alias row is locked
+`FOR SHARE` through exact-input comparison and all writes. Alias compare-and-swap updates therefore serialize with commit: a
 switch ordered first makes the old Plan stale; one ordered later preserves the
 old pinned revision. The generation and commit rows reject update and delete.
 The alias store retains its existing two-second database lock timeout: a switch

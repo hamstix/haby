@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Haby.Application;
 using Haby.Domain;
 using Haby.Kubernetes;
@@ -182,20 +184,168 @@ public sealed partial class DurableDeploymentPlanningTests
     [Fact]
     public async Task Old_Workload_intents_require_explicit_fresh_catalog_without_rewriting_history()
     {
-        var scenario = await InternalScenarioAsync(initialOnly: true);
-        await using var services = InternalServices(scenario.Connection, scenario.Time);
-        var handler = new InternalDeploymentAction(null!); var actions = Actions(services, handler);
-        var key = await actions.AcceptAsync(scenario.Commit, RuntimeSubject, handler.Contract.Action, "old-workload", default);
-        var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
-        await using (var downgrade = await contexts.CreateDbContextAsync())
-            await downgrade.GetService<IMigrator>().MigrateAsync("20261114015351_PrepareWorkloadConfiguration");
-        var before = await ReadMigrationHistory(contexts);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
-        Assert.Equal(before, await ReadMigrationHistory(contexts));
-        await using var verify = await contexts.CreateDbContextAsync();
-        Assert.Equal(1, await verify.ActionIntents.CountAsync());
+        const string targetMigration = "20261114015351_PrepareWorkloadConfiguration";
+        var deployment = ApplicationDeploymentId.Parse(Guid.CreateVersion7().ToString());
+        var deploymentId = Guid.Parse(deployment.ToString());
+        var checkpoint = Guid.CreateVersion7();
+        var marker = Guid.CreateVersion7();
+        var managed = Guid.CreateVersion7();
+        var operation = OperationId.Create("workload-api-main-create");
+        string[] migrations = [];
+        long intentTable = 0;
+        var payload = "";
+        var evidence = "";
+        var scenario = await InternalScenarioAsync(initialOnly: true, acceptGeneration: async (services, environment, revision) =>
+        {
+            var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, revision,
+                new DeploymentPrecondition.ExpectedAbsence(), "tester", services.GetServices<IInternalActionHandler>().ToArray(),
+                default, mode: DeploymentAdmissionMode.Internal)).Plan);
+            Assert.Empty(plan.Graph.Nodes);
+
+            // Prepare the old intent from real pinned inputs without committing a current Direct Plan.
+            var provider = plan.Inputs.Providers.Entries[RuntimeSubject];
+            var placement = InternalPlacementInput.Decode(provider.Placement!);
+            var loaded = await services.GetRequiredService<IProviderPreflightRevisionReader>().ReadAsync(environment,
+                new(provider.Instance, provider.Configuration), default);
+            Assert.NotNull(loaded);
+            var action = new InternalDeploymentAction(null!);
+            var key = new DurableOperationKey(deployment, DeploymentGeneration.Create(1), operation);
+            var prepared = DeploymentIntents.Decode(action.Prepare(new(key, plan.Inputs, RuntimeSubject, provider,
+                loaded.Codec.Encode(loaded.Configuration), "internal-target", marker, managed, placement.Declaration)));
+            payload = LegacyWorkloadIntent(prepared);
+
+            // This original Workload-only shape had no Resource graph or frozen configuration secrets.
+            const string graph = """{"Version":3,"Nodes":[]}""";
+            var providers = ExactProviderResolutionSetCodec.Encode(plan.Inputs.Providers);
+            var configuration = JsonNode.Parse(ConfigurationPlanningSnapshotCodec.Encode(plan.Inputs.Configuration!))!.AsObject();
+            Assert.Empty(configuration["secrets"]!.AsArray());
+            configuration.Remove("secrets");
+            configuration["format"] = 2;
+            var frozenConfiguration = configuration.ToJsonString();
+            var fingerprint = "v4:" + ResourcesReadyCheckpointCodec.Hash(string.Join('\n', "haby-operation-plan/v4",
+                environment.ToString(), plan.Inputs.EnvironmentKey.Value, revision.ApplicationRecordId.ToString(),
+                revision.RevisionNumber.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), providers, graph, frozenConfiguration));
+            // The pre-identity Resource proof used the v4 Plan fingerprint and had no management grants.
+            evidence = JsonSerializer.Serialize(new
+            {
+                Version = 1,
+                Stage = "ResourcesReady",
+                Id = checkpoint,
+                Deployment = deploymentId,
+                Generation = 1,
+                InputFingerprint = fingerprint,
+                ConfirmedAt = plan.CreatedAt,
+                Resources = Array.Empty<object>()
+            });
+
+            var clock = Assert.IsType<AdjustableTimeProvider>(services.GetRequiredService<TimeProvider>());
+            clock.Advance(TimeSpan.FromHours(25));
+            Assert.Equal(1, await planner.CollectExpiredDirectPlansAsync(default));
+            var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            await using var catalog = await contexts.CreateDbContextAsync();
+            Assert.Empty(await catalog.DurablePlans.AsNoTracking().ToArrayAsync());
+            await catalog.GetService<IMigrator>().MigrateAsync(targetMigration);
+            migrations = (await catalog.Database.GetAppliedMigrationsAsync()).ToArray();
+            Assert.Equal(targetMigration, migrations[^1]);
+            intentTable = await catalog.Database.SqlQueryRaw<long>(
+                """SELECT 'durable_action_intents'::regclass::oid::bigint AS "Value" """).SingleAsync();
+            var change = Guid.CreateVersion7();
+            var planId = Guid.Parse(plan.Id.ToString());
+            var environmentId = Guid.Parse(environment.ToString());
+            var application = Guid.Parse(revision.ApplicationRecordId.ToString());
+            var providerId = Guid.Parse(provider.Instance.ToString());
+            var contract = action.Contract;
+            var at = plan.CreatedAt;
+            await using var transaction = await catalog.Database.BeginTransactionAsync();
+            await catalog.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO deployment_change_sets (id, environment_record_id, application_record_id, revision_number,
+                    expected_absence, created_at, actor_id)
+                VALUES ({change}, {environmentId}, {application}, {revision.RevisionNumber.Value}, true, {at}, {plan.ActorId});
+                INSERT INTO deployment_plans (id, change_set_id, environment_record_id, environment_key, application_record_id, revision_number,
+                    snapshot_format_version, provider_inputs_json, configuration_json, graph_json, fingerprint, created_at, expires_at, actor_id, internal_effects)
+                VALUES ({planId}, {change}, {environmentId}, {plan.Inputs.EnvironmentKey.Value}, {application}, {revision.RevisionNumber.Value}, 4,
+                    {providers}, {frozenConfiguration}, {graph}, {fingerprint}, {at}, {plan.ExpiresAt}, {plan.ActorId}, true);
+                INSERT INTO application_deployments (id, environment_record_id, application_record_id, desired_generation, concurrency_token)
+                VALUES ({deploymentId}, {environmentId}, {application}, 1, 1);
+                INSERT INTO application_deployment_generations (deployment_id, generation, environment_record_id, environment_key, application_record_id,
+                    revision_number, change_set_id, plan_id, snapshot_format_version, provider_inputs_json, configuration_json, graph_json,
+                    fingerprint, accepted_at, actor_id, presence, internal_effects)
+                VALUES ({deploymentId}, 1, {environmentId}, {plan.Inputs.EnvironmentKey.Value}, {application}, {revision.RevisionNumber.Value}, {change}, {planId},
+                    4, {providers}, {frozenConfiguration}, {graph}, {fingerprint}, {at}, {plan.ActorId}, 'Present', true);
+                INSERT INTO change_set_commits (change_set_id, plan_id, deployment_id, generation, committed_at, actor_id)
+                VALUES ({change}, {planId}, {deploymentId}, 1, {at}, {plan.ActorId});
+                INSERT INTO internal_plan_inputs (plan_id, subject, configuration_revision, placement_id, provider_id)
+                VALUES ({planId}, 'Workload/api/main', {provider.Configuration.Value}, {placement.Id}, {providerId});
+                INSERT INTO generation_stage_checkpoints (deployment_id, generation, stage, confirmed_at, evidence_fingerprint, evidence_json,
+                    format_version, id, input_fingerprint)
+                VALUES ({deploymentId}, 1, 'ResourcesReady', {at}, {ResourcesReadyCheckpointCodec.Hash(evidence)}, {evidence}, 1, {checkpoint}, {fingerprint});
+                INSERT INTO durable_create_operations (deployment_id, generation, operation_id, state, attempt_number, created_at)
+                VALUES ({deploymentId}, 1, {operation.Value}, 'Pending', 0, {at});
+                INSERT INTO durable_action_intents (deployment_id, generation, operation_id, action_contract, checkpoint_id, component,
+                    configuration_contract, configuration_revision, created_at, format_version, implementation, input_fingerprint, input_format,
+                    local_id, managed_identity, marker, observation_recovery, output_contract, payload, placement_id, provider_id, provider_kind,
+                    request_id, subject_contract, subject_kind)
+                VALUES ({deploymentId}, 1, {operation.Value}, {contract.Action}, {checkpoint}, 'api', {contract.Configuration}, {provider.Configuration.Value},
+                    {at}, 1, {contract.Implementation}, {fingerprint}, 'haby.kubernetes.deployment-intent/v1', 'main', {managed}, {marker}, true,
+                    'haby.kubernetes.deployment-receipt/v1', {payload}, {placement.Id}, {providerId}, {contract.ProviderKind}, 'old-workload', {contract.Subject}, 'Workload');
+                """);
+            await transaction.CommitAsync();
+            return new(plan.Id, deployment, DeploymentGeneration.Create(1), at, plan.ActorId);
+        });
+
+        await using var current = InternalServices(scenario.Connection, scenario.Time);
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            current.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
+        Assert.Equal("Superseded Workload identity requires an explicitly initialized fresh catalog; external resources remain unchanged.", failure.Message);
+        var factory = current.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using var verify = await factory.CreateDbContextAsync();
+        Assert.Equal(migrations, (await verify.Database.GetAppliedMigrationsAsync()).ToArray());
+        Assert.Equal(intentTable, await verify.Database.SqlQueryRaw<long>(
+            """SELECT 'durable_action_intents'::regclass::oid::bigint AS "Value" """).SingleAsync());
+        var intent = await verify.ActionIntents.AsNoTracking().Select(x =>
+            new { x.DeploymentId, x.Generation, x.OperationId, x.CheckpointId, x.ManagedIdentity, x.Marker, x.Payload }).SingleAsync();
+        Assert.Equal((deploymentId, 1L, operation.Value, checkpoint, managed, marker, payload),
+            (intent.DeploymentId, intent.Generation, intent.OperationId, intent.CheckpointId, intent.ManagedIdentity, intent.Marker, intent.Payload));
+        Assert.Equal(evidence, await verify.GenerationStageCheckpoints.AsNoTracking().Select(x => x.EvidenceJson).SingleAsync());
+        Assert.False(await verify.Database.SqlQueryRaw<bool>("""
+            SELECT to_regclass('managed_workloads') IS NOT NULL OR to_regclass('installation_identity') IS NOT NULL AS "Value"
+            """).SingleAsync());
+        Assert.Equal("Pending", await verify.DurableOperations.AsNoTracking().Select(x => x.State).SingleAsync());
         Assert.Equal(0, await verify.DurableOperationAttempts.CountAsync());
     }
+
+    private static string LegacyWorkloadIntent(DeploymentIntent intent) => JsonSerializer.Serialize(new
+    {
+        Format = 1,
+        intent.Binding,
+        intent.Component,
+        intent.Workload,
+        intent.Placement,
+        intent.PlacementRevision,
+        intent.Namespace,
+        intent.Name,
+        intent.Owner,
+        intent.ManagedWorkload,
+        intent.TargetGeneration,
+        intent.Operation,
+        Target = new
+        {
+            intent.Target.Container,
+            intent.Target.Image,
+            intent.Target.Replicas,
+            intent.Target.Strategy,
+            intent.Target.MaxSurge,
+            intent.Target.MaxUnavailable,
+            intent.Target.MinReadySeconds,
+            intent.Target.ProgressDeadlineSeconds,
+            intent.Target.NodeSelector,
+            intent.Target.ImagePullSecrets
+        },
+        intent.ExpectedUid,
+        intent.LastConfirmed
+    }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+
     [Fact]
     public async Task Current_schema_unbound_Workload_intent_refuses_before_external_effect()
     {
@@ -226,46 +376,97 @@ public sealed partial class DurableDeploymentPlanningTests
         var prepared = await PrepareCommitAsync(); await using var services = InternalServices(prepared.Connection, prepared.Time);
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var envelope = System.Text.Json.Nodes.JsonNode.Parse(Envelope)!;
+        var name = "haby211_" + Guid.NewGuid().ToString("N");
         envelope["manifest"]!["metadata"]!["id"] = "upgrade-" + Guid.NewGuid().ToString("N")[..12];
-        envelope["manifest"]!["spec"]!["resources"]!["db"]!["properties"]!["name"] = "haby211_" + Guid.NewGuid().ToString("N");
+        envelope["manifest"]!["spec"]!["resources"]!["db"]!["properties"]!["name"] = name;
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), Catalog, prepared.Time).ExecuteAsync(System.Text.Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester"));
-        var planner = services.GetRequiredService<IDurableDeploymentPlanner>();
-        var change = (await planner.CreateChangeSetAsync(prepared.Environment, imported.ManifestRevisionRef.ApplicationRecordId, imported.ManifestRevisionRef,
-            new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-        var plan = (await planner.CreatePlanAsync(change.Id, "tester", default)).Plan!;
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, plan.Id, "tester", default)).Commit;
-        Assert.Null((await services.GetRequiredService<DurableGenerationRunner>().RunAsync(commit.DeploymentId, commit.Generation, default)).StopOutcome);
-        string originalFingerprint;
-        (Guid Id, string Operation, string? Outcome)[] originalAttempts;
-        (string Operation, string State, Guid? Attempt)[] originalStates;
-        await using (var original = await contexts.CreateDbContextAsync())
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var revision = imported.ManifestRevisionRef;
+        var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(prepared.Environment, revision,
+            new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
+        var node = Assert.Single(plan.Graph.Nodes);
+
+        await using var admin = new Npgsql.NpgsqlConnection(fixture.ConnectionString);
+        await admin.OpenAsync();
+        await using (var create = new Npgsql.NpgsqlCommand($"""CREATE DATABASE "{name}" """, admin))
+            await create.ExecuteNonQueryAsync();
+        await using var external = new Npgsql.NpgsqlConnection(new Npgsql.NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Database = name }.ConnectionString);
+        await external.OpenAsync();
+        async Task<(uint Database, uint Schema)> ReadIdentity()
         {
-            originalFingerprint = await original.DeploymentGenerations.AsNoTracking().Select(x => x.Fingerprint).SingleAsync();
-            originalAttempts = await original.DurableOperationAttempts.AsNoTracking().OrderBy(x => x.AttemptId)
-                .Select(x => new { x.AttemptId, x.OperationId, x.Outcome })
-                .Select(x => new ValueTuple<Guid, string, string?>(x.AttemptId, x.OperationId, x.Outcome)).ToArrayAsync();
-            originalStates = await original.DurableOperations.AsNoTracking().OrderBy(x => x.OperationId)
-                .Select(x => new { x.OperationId, x.State, x.CurrentAttemptId })
-                .Select(x => new ValueTuple<string, string, Guid?>(x.OperationId, x.State, x.CurrentAttemptId)).ToArrayAsync();
+            await using var command = new Npgsql.NpgsqlCommand("""
+                SELECT (SELECT oid FROM pg_database WHERE datname = current_database()),
+                       (SELECT oid FROM pg_namespace WHERE nspname = 'public')
+                """, external);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            return (reader.GetFieldValue<uint>(0), reader.GetFieldValue<uint>(1));
         }
-        Assert.NotEmpty(originalAttempts);
-        await using (var downgrade = await contexts.CreateDbContextAsync())
-            await downgrade.GetService<IMigrator>().MigrateAsync("20261116130234_InitialRetirementCompletion");
+        var originalIdentity = await ReadIdentity();
+        var output = Haby.PostgreSql.PostgreSqlDatabaseOutputContract.Encode(new(name, originalIdentity.Database, originalIdentity.Schema));
+
+        // The current direct proposal supplies canonical payloads only. Remove it through
+        // normal expiry before downgrading an empty history. Seed only in the historical schema.
+        prepared.Time.Advance(TimeSpan.FromHours(25));
+        Assert.Equal(1, await planner.CollectExpiredDirectPlansAsync(default));
+        var change = Guid.CreateVersion7();
+        var deployment = Guid.CreateVersion7();
+        var attempt = Guid.CreateVersion7();
+        var planId = Guid.Parse(plan.Id.ToString());
+        var environment = Guid.Parse(prepared.Environment.ToString());
+        var application = Guid.Parse(revision.ApplicationRecordId.ToString());
+        var configuration = ConfigurationPlanningSnapshotCodec.Encode(plan.Inputs.Configuration!);
+        var providers = ExactProviderResolutionSetCodec.Encode(plan.Inputs.Providers);
+        var graph = DurableOperationGraphCodec.Encode(plan.Graph);
+        var acceptedAt = plan.CreatedAt;
+        var completedAt = acceptedAt.AddSeconds(1);
+        await using (var historical = await contexts.CreateDbContextAsync())
+        {
+            await historical.GetService<IMigrator>().MigrateAsync("20261116130234_InitialRetirementCompletion");
+            await using var transaction = await historical.Database.BeginTransactionAsync();
+            await historical.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO deployment_change_sets (id, environment_record_id, application_record_id, revision_number, expected_absence, created_at, actor_id)
+                VALUES ({change}, {environment}, {application}, {revision.RevisionNumber.Value}, true, {acceptedAt}, 'tester');
+                INSERT INTO deployment_plans (id, change_set_id, environment_record_id, environment_key, application_record_id, revision_number,
+                    snapshot_format_version, provider_inputs_json, configuration_json, graph_json, fingerprint, created_at, expires_at, actor_id, internal_effects)
+                VALUES ({planId}, {change}, {environment}, 'pilot', {application}, {revision.RevisionNumber.Value}, {DurableInputStorage.Version},
+                    {providers}, {configuration}, {graph}, {plan.Fingerprint}, {acceptedAt}, {plan.ExpiresAt}, 'tester', false);
+                INSERT INTO application_deployments (id, environment_record_id, application_record_id, desired_generation, applied_generation, concurrency_token)
+                VALUES ({deployment}, {environment}, {application}, 1, 1, 1);
+                INSERT INTO application_deployment_generations (deployment_id, generation, environment_record_id, environment_key, application_record_id,
+                    revision_number, change_set_id, plan_id, snapshot_format_version, provider_inputs_json, configuration_json, graph_json,
+                    fingerprint, accepted_at, actor_id, presence, internal_effects)
+                VALUES ({deployment}, 1, {environment}, 'pilot', {application}, {revision.RevisionNumber.Value}, {change}, {planId},
+                    {DurableInputStorage.Version}, {providers}, {configuration}, {graph}, {plan.Fingerprint}, {acceptedAt}, 'tester', 'Present', false);
+                INSERT INTO change_set_commits (change_set_id, plan_id, deployment_id, generation, committed_at, actor_id)
+                VALUES ({change}, {planId}, {deployment}, 1, {acceptedAt}, 'tester');
+                INSERT INTO durable_create_operations (deployment_id, generation, operation_id, state, attempt_number, current_attempt_id,
+                    created_at, updated_at, dispatched_at, finalized_at)
+                VALUES ({deployment}, 1, {node.Id.Value}, 'Succeeded', 1, {attempt}, {acceptedAt}, {completedAt}, {acceptedAt}, {completedAt});
+                INSERT INTO durable_create_operation_attempts (attempt_id, deployment_id, generation, operation_id, attempt_number,
+                    started_at, dispatched_at, finished_at, outcome)
+                VALUES ({attempt}, {deployment}, 1, {node.Id.Value}, 1, {acceptedAt}, {acceptedAt}, {completedAt}, 'Succeeded');
+                INSERT INTO operation_outputs (deployment_id, generation, operation_id, output_contract, output_key, payload)
+                VALUES ({deployment}, 1, {node.Id.Value}, {output.Contract}, {output.Key}, {output.Payload});
+                """);
+            await transaction.CommitAsync();
+        }
         var before = await ReadMigrationHistory(contexts);
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
         Assert.Equal("Superseded Resource provenance requires an explicitly initialized fresh catalog; external resources remain unchanged.", refusal.Message);
         await using var verify = await contexts.CreateDbContextAsync();
         Assert.Equal(before, (await verify.Database.GetAppliedMigrationsAsync()).ToArray());
         Assert.Equal(1, await verify.ApplicationDeployments.AsNoTracking().Select(x => x.AppliedGeneration).SingleAsync());
-        Assert.Equal(originalFingerprint, await verify.DeploymentGenerations.AsNoTracking().Select(x => x.Fingerprint).SingleAsync());
-        Assert.Equal(1, await verify.OperationOutputs.CountAsync());
-        Assert.Equal(originalAttempts, await verify.DurableOperationAttempts.AsNoTracking().OrderBy(x => x.AttemptId)
-            .Select(x => new { x.AttemptId, x.OperationId, x.Outcome })
-            .Select(x => new ValueTuple<Guid, string, string?>(x.AttemptId, x.OperationId, x.Outcome)).ToArrayAsync());
-        Assert.Equal(originalStates, await verify.DurableOperations.AsNoTracking().OrderBy(x => x.OperationId)
-            .Select(x => new { x.OperationId, x.State, x.CurrentAttemptId })
-            .Select(x => new ValueTuple<string, string, Guid?>(x.OperationId, x.State, x.CurrentAttemptId)).ToArrayAsync());
+        Assert.Equal(plan.Fingerprint, await verify.DeploymentGenerations.AsNoTracking().Select(x => x.Fingerprint).SingleAsync());
+        var savedOutput = await verify.OperationOutputs.AsNoTracking().SingleAsync();
+        Assert.Equal((node.Id.Value, output.Contract, output.Key, output.Payload),
+            (savedOutput.OperationId, savedOutput.Contract, savedOutput.Key, savedOutput.Payload));
+        var savedAttempt = await verify.DurableOperationAttempts.AsNoTracking().SingleAsync();
+        Assert.Equal((attempt, node.Id.Value, "Succeeded"), (savedAttempt.AttemptId, savedAttempt.OperationId, savedAttempt.Outcome));
+        var savedOperation = await verify.DurableOperations.AsNoTracking().SingleAsync();
+        Assert.Equal((node.Id.Value, "Succeeded", (Guid?)attempt), (savedOperation.OperationId, savedOperation.State, savedOperation.CurrentAttemptId));
+        Assert.Equal(originalIdentity, await ReadIdentity());
     }
     [Fact]
     public async Task Concurrent_equivalent_preparation_keeps_one_identity_account_and_binding()

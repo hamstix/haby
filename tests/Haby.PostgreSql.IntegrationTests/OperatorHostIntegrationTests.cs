@@ -222,7 +222,7 @@ public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture f
                 await using var operations = new NpgsqlCommand(
                     "SELECT count(*) FROM information_schema.tables WHERE table_name = 'operations'", check);
                 Assert.Equal(0L, await operations.ExecuteScalarAsync());
-                await using var plans = new NpgsqlCommand("SELECT (SELECT count(*) FROM deployment_change_sets) + (SELECT count(*) FROM deployment_plans)", check);
+                await using var plans = new NpgsqlCommand("SELECT count(*) FROM deployment_plans", check);
                 Assert.Equal(0L, await plans.ExecuteScalarAsync());
             }
         }

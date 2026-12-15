@@ -11,7 +11,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class SharedReferenceDeliveryTests
 {
-    private sealed record ReadyApplication(Scenario Scenario, string Application, DurableChangeSetCommit Commit,
+    private sealed record ReadyApplication(Scenario Scenario, string Application, DurablePlanCommit Commit,
         IReadOnlyDictionary<string, ConfigurationAccessCreated> Grants)
     {
         public override string ToString() => "[Reference configuration fixture]";

@@ -12,9 +12,8 @@ public sealed class InMemoryDesiredStateStore(IManifestRevisionReader revisions,
     private readonly object _gate = new();
     private readonly Dictionary<EnvironmentRecordId, EnvironmentRecord> _environments = [];
     private readonly Dictionary<(EnvironmentRecordId, ProviderAlias), ProviderResolution> _aliases = [];
-    private readonly Dictionary<DeploymentChangeSetId, DeploymentChangeSet> _changeSets = [];
     private readonly Dictionary<DeploymentPlanId, DeploymentPlan> _plans = [];
-    private readonly Dictionary<DeploymentChangeSetId, ChangeSetCommit> _commits = [];
+    private readonly Dictionary<DeploymentPlanId, CheckpointPlanCommit> _commits = [];
     private readonly Dictionary<(EnvironmentRecordId, ApplicationRecordId), ApplicationDeployment> _deployments = [];
     private readonly List<ApplicationDeploymentGeneration> _generations = [];
 
@@ -25,10 +24,6 @@ public sealed class InMemoryDesiredStateStore(IManifestRevisionReader revisions,
     public IReadOnlyList<ApplicationDeploymentGeneration> Generations
     {
         get { lock (_gate) return Array.AsReadOnly(_generations.ToArray()); }
-    }
-    public IReadOnlyList<DeploymentChangeSet> ChangeSets
-    {
-        get { lock (_gate) return Array.AsReadOnly(_changeSets.Values.ToArray()); }
     }
     public IReadOnlyList<DeploymentPlan> Plans
     {
@@ -83,7 +78,7 @@ public sealed class InMemoryDesiredStateStore(IManifestRevisionReader revisions,
         }
     }
 
-    public CreateChangeSetResult CreateChangeSet(EnvironmentRecordId environment, ApplicationRecordId application,
+    public CheckpointPlanResult Plan(EnvironmentRecordId environment, ApplicationRecordId application,
         ManifestRevisionRef revision, DeploymentPrecondition precondition, string actorId,
         CancellationToken cancellationToken = default)
     {
@@ -95,60 +90,36 @@ public sealed class InMemoryDesiredStateStore(IManifestRevisionReader revisions,
         lock (_gate)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!_environments.ContainsKey(environment)) return new CreateChangeSetResult.EnvironmentNotFound();
-            var found = revisions.Find(revision);
-            if (found is null) return new CreateChangeSetResult.RevisionNotFound();
-            if (revision.ApplicationRecordId != application) return new CreateChangeSetResult.RevisionNotOwnedByApplication();
-            var member = new DeploymentChangeSetMember(application, revision, precondition);
-            var changeSet = new DeploymentChangeSet(DeploymentChangeSetId.New(), environment, member,
-                clock.GetUtcNow(), actorId);
-            _changeSets.Add(changeSet.Id, changeSet);
-            return new CreateChangeSetResult.Created(changeSet);
-        }
-    }
-
-    public PlanChangeSetResult Plan(DeploymentChangeSetId changeSetId, string actorId,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(changeSetId);
-        CheckActor(actorId);
-        lock (_gate)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!_changeSets.TryGetValue(changeSetId, out var changeSet)) return new PlanChangeSetResult.ChangeSetNotFound();
-            if (_commits.TryGetValue(changeSetId, out var commit)) return new PlanChangeSetResult.AlreadyCommitted(commit);
-            var actual = Current(changeSet);
-            if (!Matches(changeSet.Member.Precondition, actual))
-                return new PlanChangeSetResult.ChangeSetStale(changeSet.Member, actual?.DesiredGeneration);
-            var inputs = Resolve(changeSet);
+            if (!_environments.ContainsKey(environment)) return new CheckpointPlanResult.EnvironmentNotFound();
+            if (revisions.Find(revision) is null) return new CheckpointPlanResult.RevisionNotFound();
+            if (revision.ApplicationRecordId != application) return new CheckpointPlanResult.RevisionNotOwnedByApplication();
+            var member = new DeploymentPlanMember(application, revision, precondition);
+            var actual = Current(environment, application);
+            if (!Matches(precondition, actual)) return new CheckpointPlanResult.PreconditionChanged(actual?.DesiredGeneration);
+            var inputs = Resolve(environment, member);
             if (inputs is PlanningResolution.Blocked blocked) return blocked.Error;
             var exact = ((PlanningResolution.Ready)inputs).Inputs;
-            var plan = new DeploymentPlan(DeploymentPlanId.New(), changeSetId, changeSet.EnvironmentRecordId,
-                changeSet.Member, Array.AsReadOnly([changeSet.Member.ApplicationRecordId]), exact,
-                Fingerprint(exact), clock.GetUtcNow(), actorId);
+            var plan = new DeploymentPlan(DeploymentPlanId.New(), environment, member,
+                Array.AsReadOnly([application]), exact, Fingerprint(exact), clock.GetUtcNow(), actorId);
             _plans.Add(plan.Id, plan);
-            return new PlanChangeSetResult.Planned(plan);
+            return new CheckpointPlanResult.Planned(plan);
         }
     }
 
-    public CommitDesiredStateResult Commit(DeploymentChangeSetId changeSetId, DeploymentPlanId planId,
+    public CommitDesiredStateResult Commit(DeploymentPlanId planId,
         string actorId, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(changeSetId);
         ArgumentNullException.ThrowIfNull(planId);
         CheckActor(actorId);
         lock (_gate)
         {
-            // An acknowledged prior commit wins over a different or stale Plan, including after cancellation.
-            if (_commits.TryGetValue(changeSetId, out var previous)) return new CommitDesiredStateResult.Committed(previous);
+            if (_commits.TryGetValue(planId, out var previous)) return new CommitDesiredStateResult.Committed(previous);
             cancellationToken.ThrowIfCancellationRequested();
-            if (!_changeSets.TryGetValue(changeSetId, out var changeSet)) return new CommitDesiredStateResult.ChangeSetNotFound();
             if (!_plans.TryGetValue(planId, out var plan)) return new CommitDesiredStateResult.PlanNotFound();
-            if (plan.ChangeSetId != changeSetId) return new CommitDesiredStateResult.PlanDoesNotBelongToChangeSet();
-            var actual = Current(changeSet);
-            if (!Matches(changeSet.Member.Precondition, actual))
-                return new CommitDesiredStateResult.ChangeSetStale(changeSet.Member, actual?.DesiredGeneration);
-            var currentInputs = Resolve(changeSet);
+            var actual = Current(plan.EnvironmentRecordId, plan.Member.ApplicationRecordId);
+            if (!Matches(plan.Member.Precondition, actual))
+                return new CommitDesiredStateResult.PreconditionChanged(actual?.DesiredGeneration);
+            var currentInputs = Resolve(plan.EnvironmentRecordId, plan.Member);
             if (currentInputs is not PlanningResolution.Ready { Inputs: var exact } ||
                 Fingerprint(exact) != plan.PlanningFingerprint || !exact.Equals(plan.Inputs))
                 return new CommitDesiredStateResult.PlanStale();
@@ -163,22 +134,22 @@ public sealed class InMemoryDesiredStateStore(IManifestRevisionReader revisions,
             if (!noOp)
             {
                 var deployment = actual is null
-                    ? new ApplicationDeployment(ApplicationDeploymentId.New(), changeSet.EnvironmentRecordId,
-                        changeSet.Member.ApplicationRecordId, generation, null, 1)
+                    ? new ApplicationDeployment(ApplicationDeploymentId.New(), plan.EnvironmentRecordId,
+                        plan.Member.ApplicationRecordId, generation, null, 1)
                     : actual with { DesiredGeneration = generation, ConcurrencyToken = checked(actual.ConcurrencyToken + 1) };
                 var snapshot = new ApplicationDeploymentGeneration(deployment.Id, generation, DesiredPresence.Present,
-                    plan.Member.ManifestRevisionRef, plan.Inputs, plan.Id, changeSetId, acceptedAt, actorId);
+                    plan.Member.ManifestRevisionRef, plan.Inputs, plan.Id, acceptedAt, actorId);
                 _generations.Add(snapshot);
                 _deployments[(deployment.EnvironmentRecordId, deployment.ApplicationRecordId)] = deployment;
             }
-            var committed = new ChangeSetCommit(changeSetId, planId, generation, acceptedAt, actorId, noOp);
-            _commits.Add(changeSetId, committed);
+            var committed = new CheckpointPlanCommit(planId, generation, acceptedAt, actorId, noOp);
+            _commits.Add(planId, committed);
             return new CommitDesiredStateResult.Committed(committed);
         }
     }
 
-    private ApplicationDeployment? Current(DeploymentChangeSet changeSet) =>
-        _deployments.GetValueOrDefault((changeSet.EnvironmentRecordId, changeSet.Member.ApplicationRecordId));
+    private ApplicationDeployment? Current(EnvironmentRecordId environment, ApplicationRecordId application) =>
+        _deployments.GetValueOrDefault((environment, application));
 
     private static bool Matches(DeploymentPrecondition precondition, ApplicationDeployment? actual) =>
         precondition switch
@@ -192,20 +163,20 @@ public sealed class InMemoryDesiredStateStore(IManifestRevisionReader revisions,
     {
         private PlanningResolution() { }
         internal sealed record Ready(DeploymentPlanningInputs Inputs) : PlanningResolution;
-        internal sealed record Blocked(PlanChangeSetResult Error) : PlanningResolution;
+        internal sealed record Blocked(CheckpointPlanResult Error) : PlanningResolution;
     }
 
-    private PlanningResolution Resolve(DeploymentChangeSet changeSet)
+    private PlanningResolution Resolve(EnvironmentRecordId environmentId, DeploymentPlanMember member)
     {
-        var revision = revisions.Find(changeSet.Member.ManifestRevisionRef);
-        if (revision is null || revision.Reference.ApplicationRecordId != changeSet.Member.ApplicationRecordId)
-            return new PlanningResolution.Blocked(new PlanChangeSetResult.UnsupportedDependency());
+        var revision = revisions.Find(member.ManifestRevisionRef);
+        if (revision is null || revision.Reference.ApplicationRecordId != member.ApplicationRecordId)
+            return new PlanningResolution.Blocked(new CheckpointPlanResult.UnsupportedDependency());
         var result = CheckpointPlanningRules.Resolve(revision.Declaration,
-            alias => _aliases.GetValueOrDefault((changeSet.EnvironmentRecordId, alias)), checkpointCapability);
+            alias => _aliases.GetValueOrDefault((environmentId, alias)), checkpointCapability);
         if (result is CheckpointPlanningResolution.Blocked blocked)
             return new PlanningResolution.Blocked(blocked.Error);
         var resolved = ((CheckpointPlanningResolution.Resolved)result).Providers;
-        var environment = _environments[changeSet.EnvironmentRecordId];
+        var environment = _environments[environmentId];
         return new PlanningResolution.Ready(new DeploymentPlanningInputs(environment.RecordId, environment.Id,
             revision.Reference, resolved));
     }

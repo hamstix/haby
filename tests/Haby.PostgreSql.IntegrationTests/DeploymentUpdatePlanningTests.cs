@@ -47,10 +47,9 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.True(ready.CurrentApplied, ready.CompletionReason);
         envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
         var reference = await ImportUpdate(services, envelope);
-        var change = await UpdateChange(services, scenario, reference);
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-        var result = await planner.CreateInternalPlanAsync(change.Id, "tester", default, handlers);
+        var result = await ProposeUpdate(services, scenario, reference);
         Assert.Equal(DurablePlanStatus.Planned, result.Status);
         var plan = result.Plan!;
         Assert.Single(plan.Inputs.Configuration!.Profiles);
@@ -62,7 +61,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(ConfigurationPlanningSnapshotCodec.Encode(plan.Inputs.Configuration), ConfigurationPlanningSnapshotCodec.Encode(loaded.Inputs.Configuration!));
         Assert.Equal(plan.Graph.WorkloadUpdate.Fingerprint, loaded.Graph.WorkloadUpdate!.Fingerprint);
         Assert.Equal(DurablePlanCurrentStatus.Current, await restarted.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CheckInternalPlanAsync(plan.Id, handlers, default));
-        Assert.Equal(DurablePlanStatus.Planned, (await planner.CreateOperatorPlanAsync(change.Id, "operator", default, handlers)).Status);
+        Assert.Equal(DurablePlanStatus.Planned, (await ProposeUpdate(services, scenario, reference, DeploymentAdmissionMode.Operator, "operator")).Status);
     }
     private async Task<(InternalScenario Scenario, JsonNode Envelope)> AppliedUpdateBaseline(bool initial, bool configured, bool multiple = false)
     {
@@ -103,9 +102,25 @@ public sealed partial class DurableDeploymentPlanningTests
         return Assert.IsType<ImportApplicationManifestResult.Succeeded>(await importer.ExecuteAsync(Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester")).ManifestRevisionRef;
     }
 
-    private static async Task<DeploymentChangeSet> UpdateChange(ServiceProvider services, InternalScenario scenario, ManifestRevisionRef revision) =>
-        (await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateChangeSetAsync(scenario.Environment,
-            revision.ApplicationRecordId, revision, new DeploymentPrecondition.ExpectedGeneration(scenario.Commit.Generation), "tester", default)).ChangeSet!;
+    private static async Task<(DurablePlan Plan, DurablePlanCommit Commit)> AcceptDirectUpdate(
+        ServiceProvider services, InternalScenario scenario, ManifestRevisionRef revision)
+    {
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var handlers = services.GetServices<IInternalActionHandler>().ToArray();
+        var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(scenario.Environment, revision,
+            new DeploymentPrecondition.ExpectedGeneration(scenario.Commit.Generation), "tester", handlers, default,
+            mode: DeploymentAdmissionMode.Internal)).Plan);
+        var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+        var commit = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id,
+            "tester", default, handlers, internalComposition: true)).Commit;
+        return (plan, commit);
+    }
+
+    private static ValueTask<DurablePlanResult> ProposeUpdate(ServiceProvider services, InternalScenario scenario,
+        ManifestRevisionRef revision, DeploymentAdmissionMode mode = DeploymentAdmissionMode.Internal, string actor = "tester") =>
+        services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateDirectPlanAsync(scenario.Environment, revision,
+            new DeploymentPrecondition.ExpectedGeneration(scenario.Commit.Generation), actor,
+            services.GetServices<IInternalActionHandler>().ToArray(), default, mode: mode);
 
     [Theory]
     [InlineData(true, true)]
@@ -121,9 +136,8 @@ public sealed partial class DurableDeploymentPlanningTests
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var committer = (PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>();
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        var change = await UpdateChange(services, scenario, reference);
-        Assert.Equal(DurablePlanStatus.Planned, (await planner.CreateOperatorPlanAsync(change.Id, "operator", default, handlers)).Status);
-        var result = await planner.CreateInternalPlanAsync(change.Id, "tester", default, handlers);
+        Assert.Equal(DurablePlanStatus.Planned, (await ProposeUpdate(services, scenario, reference, DeploymentAdmissionMode.Operator, "operator")).Status);
+        var result = await ProposeUpdate(services, scenario, reference);
         Assert.Equal(DurablePlanStatus.Planned, result.Status);
         var plan = result.Plan!;
         var update = plan.Graph.WorkloadUpdate!.Document;
@@ -139,10 +153,16 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.All(update.RetainedObjects, x => Assert.Equal(scenario.Commit.Generation.Value, x.OriginGeneration));
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckInternalPlanAsync(plan.Id, handlers, default));
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckOperatorPlanAsync(plan.Id, handlers, default));
-        var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitOperatorAsync(change.Id, plan.Id, "operator", default, handlers)).Commit;
+        IOperatorDeploymentAdmission directOnly = new PostgreSqlOperatorDeploymentAdmission(planner, committer,
+            services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), handlers);
+        var missing = DeploymentPlanId.New();
+        Assert.Null(await directOnly.FindPlanAsync(missing, default));
+        Assert.Equal(DurablePlanCurrentStatus.PlanNotFound, await directOnly.CheckPlanAsync(missing, default));
+        Assert.IsType<DurableCommitResult.PlanNotFound>(await directOnly.CommitPlanAsync(missing, "operator", default));
+        var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "operator", default, handlers, internalComposition: true)).Commit;
         Assert.Equal(scenario.Commit.Generation.Value + 1, accepted.Generation.Value);
-        Assert.Equal(accepted, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitInternalAsync(change.Id, plan.Id, "retry", default, handlers)).Commit);
-        Assert.Equal(accepted, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitOperatorAsync(change.Id, plan.Id, "operator", default, handlers)).Commit);
+        Assert.Equal(accepted, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "retry", default, handlers, internalComposition: true)).Commit);
+        Assert.Equal(accepted, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id, "operator", default, handlers, internalComposition: true)).Commit);
         await using var restarted = InternalServices(scenario.Connection, scenario.Time);
         var loaded = (await restarted.GetRequiredService<IDurableDeploymentPlanner>().FindPlanAsync(plan.Id, default))!;
         Assert.Equal(DurableOperationGraphCodec.Encode(plan.Graph), DurableOperationGraphCodec.Encode(loaded.Graph));
@@ -168,18 +188,52 @@ public sealed partial class DurableDeploymentPlanningTests
         await verify.DisposeAsync();
         var configuration = ConfigurationPreparation(restarted).Preparation;
         var updateHandler = new UpdateSubmissionFixture(); var identity = new IdentityFixture { Exists = true }; var create = new ConfiguredSubmissionFixture();
+        var removePinAfterResponse = initial && !configured;
+        InternalPlanInputRow? removedPin = null;
+        void RemoveCurrentProviderPin(InternalActionFault point)
+        {
+            if (!removePinAfterResponse || point != InternalActionFault.AfterExternalResult) return;
+            removePinAfterResponse = false;
+            using var writer = contexts.CreateDbContext();
+            var pins = writer.InternalPlanInputs.Where(row => row.PlanId == Guid.Parse(plan.Id.ToString()) && row.Subject == "Workload/api/main");
+            removedPin = pins.AsNoTracking().Single();
+            Assert.Equal(1, pins.ExecuteDelete());
+        }
         var continuation = new InternalDurableActions(contexts, [create, identity, updateHandler], restarted.GetServices<IProviderConfigurationCodec>(),
             restarted.GetServices<IExternalOperationOutputContract>(), restarted.GetRequiredService<DurableActionAdmission>(),
-            restarted.GetRequiredService<DurableOperationSerialization>(), scenario.Time, configurationPreparation: configuration);
+            restarted.GetRequiredService<DurableOperationSerialization>(), scenario.Time, fault: RemoveCurrentProviderPin, configurationPreparation: configuration);
         var publication = new InternalRuntimePublication(contexts, configuration, continuation, scenario.Time);
         var submitter = new PostgreSqlWorkloadSubmission(contexts, configuration, continuation, new(contexts, configuration, continuation, identity.Contract.Action),
             new(publication), restarted.GetRequiredService<DurableOperationSerialization>(), new(), InternalDeploymentAction.Create);
+        await AdvanceWorkloadFixtureResourcesAsync(restarted, accepted);
+        if (removePinAfterResponse)
+        {
+            try
+            {
+                var refused = await submitter.SubmitAsync(accepted.DeploymentId, accepted.Generation, "operator", default);
+                Assert.NotNull(removedPin);
+                await using var catalog = await contexts.CreateDbContextAsync();
+                Assert.False(await catalog.OperationOutputs.AsNoTracking().AnyAsync(row => row.Generation == accepted.Generation.Value));
+                Assert.Equal("stopped", refused.Outcome);
+                Assert.Equal(1, updateHandler.Writes);
+            }
+            finally
+            {
+                if (removedPin is not null)
+                {
+                    await using var restore = await contexts.CreateDbContextAsync();
+                    restore.InternalPlanInputs.Add(removedPin);
+                    await restore.SaveChangesAsync();
+                }
+            }
+        }
         var submitted = await submitter.SubmitAsync(accepted.DeploymentId, accepted.Generation, "operator", default);
         Assert.True(submitted.Outcome == "submitted", submitted.Outcome + "/" + submitted.Stage + "/" + submitted.Reason);
         var completed = await BatchFacade(restarted, scenario, continuation, create, identity).WaitAsync(accepted.DeploymentId, accepted.Generation,
             "public-image-update-complete", "operator", new(MaximumRounds: 1), null, default);
         Assert.True(completed.CurrentReady); Assert.True(completed.CurrentApplied, completed.CompletionReason);
         Assert.Equal(1, updateHandler.Writes); Assert.Equal(0, create.Writes);
+        Assert.Equal(initial && !configured ? 1 : 0, updateHandler.Reads);
         await using var final = await contexts.CreateDbContextAsync();
         Assert.Equal(accepted.Generation.Value, (await final.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         Assert.All(await final.OwnedObjects.AsNoTracking().ToArrayAsync(), x => Assert.Equal(scenario.Commit.Generation.Value, x.Generation));
@@ -194,15 +248,13 @@ public sealed partial class DurableDeploymentPlanningTests
         var (scenario, envelope) = await AppliedUpdateBaseline(true, false);
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         var reference = shape == "equivalent" ? scenario.Revision : await ImportUpdate(services, envelope);
-        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        var change = await UpdateChange(services, scenario, reference);
-        var plan = (await planner.CreateInternalPlanAsync(change.Id, "tester", default, handlers)).Plan!;
+        var plan = (await ProposeUpdate(services, scenario, reference)).Plan!;
         var member = Assert.Single(plan.Graph.WorkloadUpdate!.Document.Members);
         Assert.Contains("UnchangedImage", member.Delta.Json);
         Assert.Equal(scenario.Commit.Generation.Value + (shape == "equivalent" ? 0 : 1), plan.Graph.WorkloadUpdate.Document.TargetGeneration);
         var accepted = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>())
-            .CommitInternalAsync(change.Id, plan.Id, "tester", default, handlers)).Commit;
+            .CommitDirectPlanAsync(plan.Id, "tester", default, handlers, internalComposition: true)).Commit;
         Assert.Equal(scenario.Commit.Generation.Value + (shape == "equivalent" ? 0 : 1), accepted.Generation.Value);
         if (shape == "equivalent")
         {
@@ -250,13 +302,12 @@ public sealed partial class DurableDeploymentPlanningTests
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         if (fault == "unapplied")
             await using (var arrange = await contexts.CreateDbContextAsync()) await arrange.ApplicationDeployments.ExecuteUpdateAsync(s => s.SetProperty(x => x.AppliedGeneration, (long?)null));
-        var change = await UpdateChange(services, scenario, reference);
-        var result = await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateInternalPlanAsync(change.Id, "tester", default, services.GetServices<IInternalActionHandler>().ToArray());
+        var result = await ProposeUpdate(services, scenario, reference);
         Assert.NotEqual(DurablePlanStatus.Planned, result.Status);
         Assert.Null(result.Plan);
         await using var verify = await contexts.CreateDbContextAsync();
         Assert.Equal(scenario.Commit.Generation.Value, await verify.DeploymentGenerations.CountAsync());
-        Assert.False(await verify.ChangeSetCommits.AnyAsync(x => x.ChangeSetId.ToString() == change.Id.ToString()));
+        Assert.False(await verify.DeploymentPlanCommits.AnyAsync(x => x.Generation > scenario.Commit.Generation.Value));
     }
 
     [Fact]
@@ -265,19 +316,17 @@ public sealed partial class DurableDeploymentPlanningTests
         var (scenario, envelope) = await AppliedUpdateBaseline(true, false);
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         var reference = await ImportUpdate(services, envelope);
-        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var committer = (PostgreSqlDurableDesiredStateCommitter)services.GetRequiredService<IDurableDesiredStateCommitter>();
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        var first = await UpdateChange(services, scenario, reference); var second = await UpdateChange(services, scenario, reference);
-        var p1 = (await planner.CreateInternalPlanAsync(first.Id, "tester", default, handlers)).Plan!;
-        var p2 = (await planner.CreateInternalPlanAsync(second.Id, "tester", default, handlers)).Plan!;
-        var results = await Task.WhenAll(committer.CommitInternalAsync(first.Id, p1.Id, "tester", default, handlers).AsTask(),
-            committer.CommitInternalAsync(second.Id, p2.Id, "tester", default, handlers).AsTask());
+        var p1 = (await ProposeUpdate(services, scenario, reference)).Plan!;
+        var p2 = (await ProposeUpdate(services, scenario, reference)).Plan!;
+        var results = await Task.WhenAll(committer.CommitDirectPlanAsync(p1.Id, "tester", default, handlers, internalComposition: true).AsTask(),
+            committer.CommitDirectPlanAsync(p2.Id, "tester", default, handlers, internalComposition: true).AsTask());
         Assert.Single(results.OfType<DurableCommitResult.Committed>());
-        Assert.Single(results.OfType<DurableCommitResult.ChangeSetStale>());
+        Assert.Equal(PlanCommitStaleReason.DeploymentPreconditionChanged, Assert.Single(results.OfType<DurableCommitResult.PlanStale>()).Reason);
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Equal(2, await verify.DeploymentGenerations.CountAsync());
-        Assert.Equal(2, await verify.ChangeSetCommits.CountAsync());
+        Assert.Equal(2, await verify.DeploymentPlanCommits.CountAsync());
         Assert.Equal(scenario.Commit.Generation.Value, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
     }
 
@@ -319,9 +368,7 @@ public sealed partial class DurableDeploymentPlanningTests
                     .SetProperty(x => x.RevokedAt, DateTimeOffset.UtcNow).SetProperty(x => x.RevokedBy, "operator").SetProperty(x => x.ConcurrencyToken, Guid.NewGuid()));
         }
         var reference = await ImportUpdate(services, envelope);
-        var change = await UpdateChange(services, scenario, reference);
-        var result = await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateInternalPlanAsync(change.Id,
-            "tester", default, services.GetServices<IInternalActionHandler>().ToArray());
+        var result = await ProposeUpdate(services, scenario, reference);
         Assert.Null(result.Plan); Assert.NotEqual(DurablePlanStatus.Planned, result.Status);
         await using var verify = await contexts.CreateDbContextAsync();
         Assert.Single(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
@@ -338,10 +385,8 @@ public sealed partial class DurableDeploymentPlanningTests
         var (scenario, envelope) = await AppliedUpdateBaseline(true, false);
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         var reference = await ImportUpdate(services, envelope);
-        var change = await UpdateChange(services, scenario, reference);
-        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        var plan = (await planner.CreateInternalPlanAsync(change.Id, "tester", default, handlers)).Plan!;
+        var plan = (await ProposeUpdate(services, scenario, reference)).Plan!;
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         if (fault == "applied")
             await using (var arrange = await contexts.CreateDbContextAsync()) await arrange.ApplicationDeployments.ExecuteUpdateAsync(s => s.SetProperty(x => x.AppliedGeneration, (long?)null));
@@ -385,12 +430,12 @@ public sealed partial class DurableDeploymentPlanningTests
         var fresh = restarted.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         Assert.NotEqual(DurablePlanCurrentStatus.Current, await fresh.CheckInternalPlanAsync(plan.Id, handlers, default));
         Assert.Equal(plan.Fingerprint, (await fresh.FindPlanAsync(plan.Id, default))!.Fingerprint);
-        var refused = await ((PostgreSqlDurableDesiredStateCommitter)restarted.GetRequiredService<IDurableDesiredStateCommitter>()).CommitInternalAsync(change.Id, plan.Id, "tester", default, handlers);
+        var refused = await ((PostgreSqlDurableDesiredStateCommitter)restarted.GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(plan.Id, "tester", default, handlers, internalComposition: true);
         Assert.IsNotType<DurableCommitResult.Committed>(refused);
-        Assert.Null((await fresh.CreateInternalPlanAsync(change.Id, "tester", default, handlers)).Plan);
+        Assert.Null((await ProposeUpdate(restarted, scenario, reference)).Plan);
         await using var verify = await contexts.CreateDbContextAsync();
         Assert.Single(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
-        Assert.Single(await verify.ChangeSetCommits.AsNoTracking().ToArrayAsync());
+        Assert.Single(await verify.DeploymentPlanCommits.AsNoTracking().ToArrayAsync());
         Assert.Equal(scenario.Commit.Generation.Value, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
     }
 }

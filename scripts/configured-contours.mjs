@@ -5,11 +5,13 @@ import { pathToFileURL } from 'node:url';
 
 export const configuredContourContract = 'isolated-configured-v1';
 export const documentContourContract = 'isolated-configured-v2';
+const directTargetContourContract = 'isolated-configured-v3';
 const legacyModes = ['history', 'update', 'staged', 'direct', 'previous'];
 export function configuredModes(contract) {
   if (contract === undefined) return [];
   if (contract === configuredContourContract) return legacyModes;
   if (contract === documentContourContract) return [...legacyModes, 'document'];
+  if (contract === directTargetContourContract) return ['history', 'update', 'staged', 'direct', 'document'];
   throw new Error('Invalid configured contour: unsupported contract.');
 }
 const documentProof = 'Diagnostic workload: configured corrective document verified';
@@ -21,6 +23,7 @@ const migrationProof = {
   direct: 'PASS mixed direct adoption stage, real delivery, unchanged identities and Applied',
   previous: 'PASS mixed previous-source adoption, authenticated same-UID successor and Applied'
 };
+const directTargetProof = 'PASS mixed direct target adoption, old-to-new rollout, same Deployment UID, authorized delivery and persisted Applied';
 const hash = data => createHash('sha256').update(data).digest('hex');
 const member = mode => `contours/${mode}.txt`;
 const check = (condition, name) => { if (!condition) throw new Error(`Invalid configured contour: ${name}.`); };
@@ -31,6 +34,7 @@ export function verifyConfiguredContours(files, plan, source, runId, attempt) {
     Number.isSafeInteger(attempt) && attempt > 0, 'identity');
   const contract = plan.configuredContourContract;
   const modes = configuredModes(contract);
+  const directTarget = contract === directTargetContourContract;
   check(modes.length > 0, 'identity');
   const expected = plan.entries.filter(row => row.gate === configuredGate);
   check(expected.length === 40 && expected.every(row => row.method === method && row.suite === 'api-consumer'), 'ledger');
@@ -58,7 +62,14 @@ export function verifyConfiguredContours(files, plan, source, runId, attempt) {
       const match = /^PASS configured-([CRBAU][0-9]{2}-[a-zA-Z0-9-]+)$/.exec(line);
       return match ? [match[1]] : [];
     });
-    if (contract === documentContourContract && mode !== 'document')
+    if (directTarget) {
+      const expectedMigrationReceipts = mode === 'direct' ? 1 : 0;
+      check((mode === 'direct' || count(lines, directTargetProof) === 0) &&
+        count(lines, migrationProof.direct) === 0 && count(lines, migrationProof.previous) === 0 &&
+        lines.filter(line => /^Migration (direct|previous) exit: /.test(line)).length === expectedMigrationReceipts &&
+        lines.filter(line => /^PASS migration-(direct|previous)-owned-catalog-cleanup$/.test(line)).length === expectedMigrationReceipts, mode);
+    }
+    if ((contract === documentContourContract || directTarget) && mode !== 'document')
       check(count(lines, documentProof) === 0, mode);
     if (mode === 'document') {
       check(ids.length === 0 && ['Diagnostic workload: valid', documentProof,
@@ -78,7 +89,7 @@ export function verifyConfiguredContours(files, plan, source, runId, attempt) {
       check(ids.length === 0 && ['PASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied',
         'PASS staged owned catalog cleanup', 'Staged harness exit code: 0'].every(line => count(lines, line) === 1), mode);
     } else {
-      check(ids.length === 0 && [migrationProof[mode], `Migration ${mode} exit: 0`,
+      check(ids.length === 0 && [directTarget ? directTargetProof : migrationProof[mode], `Migration ${mode} exit: 0`,
         `PASS migration-${mode}-owned-catalog-cleanup`].every(line => count(lines, line) === 1), mode);
     }
   }

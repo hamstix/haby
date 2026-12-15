@@ -22,7 +22,7 @@ public sealed class DurablePlanDescriptionTests
         Assert.Equal("sample_db", description.Action.Target.Name);
         Assert.Equal(plan.Inputs.Revision, query.Requested);
         Assert.Equal(description, await new DescribeDurablePlan(query, [new PostgreSqlPlanActionDescriber()]).ExecuteAsync(plan with
-        { ExpiresAt = DateTimeOffset.MinValue, ClosedAt = DateTimeOffset.UtcNow }, default));
+        { ExpiresAt = DateTimeOffset.MinValue }, default));
         Assert.DoesNotContain("unrelated-secret-sentinel", description.ToString());
     }
 
@@ -147,8 +147,8 @@ public sealed class DurablePlanDescriptionTests
             PostgreSqlDatabaseCreateAction.RegistrationKey, new(inputs.Environment, unsupported ? ProviderInstanceId.New() : inputs.Providers.Resource(ManifestLocalId.Create("database")).Instance, ProviderConfigurationRevisionNumber.Create(7), implementation),
             new(PostgreSqlDatabaseCreateAction.Format, System.Text.Json.JsonSerializer.Serialize(new PostgreSqlDatabaseActionInput(databaseName),
                 PostgreSqlActionJsonContext.Default.PostgreSqlDatabaseActionInput)), []);
-        return (new DurablePlan(DeploymentPlanId.New(), DeploymentChangeSetId.New(), inputs, "unchanged-fingerprint",
-            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1), "actor", null, null)
+        return (new DurablePlan(DeploymentPlanId.New(), inputs, "unchanged-fingerprint",
+            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1), "actor")
         { Graph = new([node]) }, revision);
     }
 

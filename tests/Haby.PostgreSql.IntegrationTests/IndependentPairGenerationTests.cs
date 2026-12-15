@@ -32,12 +32,11 @@ public abstract partial class ApplicationLoginScenario
     private protected static async Task<DurablePlanSummary> IndependentPlan(ManifestOperator.ManifestOperatorClient client,
             RevisionReference revision, int expected, string endpoint, int created, bool retainedPair = false)
     {
-        var native = await NativeReuseCommand(endpoint, "changeset", "create", revision.ApplicationRecordId,
+        var native = await NativeReuseCommand(endpoint, "plan", "create", revision.ApplicationRecordId,
             revision.RevisionNumber.ToString(), "--expected-generation", expected.ToString());
-        var change = native is { } n ? await client.GetChangeSetAsync(new() { ChangeSetId = n.GetProperty("data"u8).GetProperty("changeSet"u8).GetProperty("changeSetId"u8).GetString()! }) :
-            await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = expected });
-        var planned = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
-        Assert.Equal(PlanningStatus.Planned, planned.Status);
+        var planned = native is { } n ? await client.GetPlanAsync(new() { PlanId = n.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()! }) :
+            await client.CreatePlanAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = expected });
+        Assert.Equal(native is null ? PlanningStatus.Planned : PlanningStatus.Current, planned.Status);
         Assert.Equal(created, planned.Plan.Operations.Count);
         Assert.Equal(expected == 1 || retainedPair ? 2 : 4, planned.Plan.ReusedResources.Count);
         Assert.Equal(retainedPair ? 2 : 0, planned.Plan.RetainedResources.Count);
@@ -110,8 +109,8 @@ public sealed partial class ApplicationGenerationTests
                     }
                     var native = await NativeReuseCommand(host.Urls.Single(), "deployment", "generation", "execute", scenario.Commit.DeploymentId.ToString(), generation.ToString());
                     if (native is { } n) Assert.Equal(generation == 2 ? 5 : 0, n.GetProperty("data"u8).GetProperty("progress"u8).GetProperty("total"u8).GetInt32());
-                    var executed = await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation });
-                    Assert.Equal(GenerationExecutionStatus.Succeeded, executed.Status); Assert.Equal(generation, executed.Progress.AppliedGeneration);
+                    var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation };
+                    AssertAppliedExecution(request, await client.ExecuteGenerationAsync(request), native);
                     Assert.Equal(identityA, await ExternalIdentity(scenario)); Assert.Equal(historyA, await OriginalPairHistory());
                     _ = await NativeReuseCommand(host.Urls.Single(), "configuration", "materialize", DocumentRequest(scenario).ApplicationId, "--all", "--generation", generation.ToString());
                     var batch = await client.MaterializeApplicationConfigurationAsync(new() { Environment = "pilot", ApplicationId = DocumentRequest(scenario).ApplicationId, Generation = generation });
@@ -174,7 +173,7 @@ public sealed partial class ApplicationGenerationTests
             {
                 var last = retainPair ? 6 : 4;
                 var noop = await IndependentPlan(client, revision!, last, host.Urls.Single(), 0);
-                var receipt = await client.CommitDesiredStateAsync(new() { ChangeSetId = noop.ChangeSetId, PlanId = noop.PlanId });
+                var receipt = await client.CommitPlanAsync(new() { PlanId = noop.PlanId });
                 Assert.Equal(CommitStatus.Committed, receipt.Status); Assert.Equal(last, receipt.Commit.Generation);
                 Assert.Equal(completeHistory, await ReuseHistory(scenario.Connection));
             }
@@ -182,8 +181,8 @@ public sealed partial class ApplicationGenerationTests
 
             async Task Commit(DurablePlanSummary plan)
             {
-                _ = await NativeReuseCommand(host.Urls.Single(), "changeset", "commit", plan.ChangeSetId, "--plan", plan.PlanId);
-                Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+                _ = await NativeReuseCommand(host.Urls.Single(), "plan", "commit", plan.PlanId);
+                Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
             }
             async Task Save(int generation, bool b, int timeout, int command, bool seed = false)
             {
@@ -207,8 +206,11 @@ public sealed partial class ApplicationGenerationTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
             foreach (var item in retained) await Receive(channel, item);
-            for (var g = 2; g <= (retainPair ? 6 : 4); g++) Assert.Equal(GenerationExecutionStatus.Succeeded,
-                (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = g })).Status);
+            for (var g = 2; g <= (retainPair ? 6 : 4); g++)
+            {
+                var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = g };
+                AssertAppliedExecution(request, await client.ExecuteGenerationAsync(request), restored: true);
+            }
             Assert.Equal(completeHistory, await ReuseHistory(restored));
             await host.StopAsync();
         }
@@ -292,13 +294,13 @@ public sealed partial class ApplicationGenerationTests
                 ["properties"] = new JsonObject { ["name"] = extra }
             };
             var reference = await ImportUpdate(client, envelope);
-            var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = reference, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = generation - 1 });
-            var planned = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+            var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = reference, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = generation - 1 };
+            var planned = await client.CreatePlanAsync(proposal);
             Assert.Equal(PlanningStatus.Planned, planned.Status); var plan = planned.Plan;
             Assert.Equal(generation == 2 ? 5 : generation == 3 ? 1 : 0, plan.Operations.Count);
             Assert.All(plan.ReusedResources, r => Assert.Equal(r.ResourceId == "extra" ? 3 : r.ResourceId is "db-b" or "login-b" ? 2 : 1, r.SourceGeneration));
             Assert.Equal(generation == 4 ? 1 : 0, plan.RetainedResources.Count);
-            Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+            Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
             Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = generation })).Status);
             var batch = await client.MaterializeApplicationConfigurationAsync(new() { Environment = "pilot", ApplicationId = DocumentRequest(scenario).ApplicationId, Generation = generation });
             Assert.Equal(Haby.Operator.Contracts.ConfigurationApplicationStatus.Succeeded, batch.Status);

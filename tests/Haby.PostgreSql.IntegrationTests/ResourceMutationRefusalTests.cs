@@ -73,7 +73,7 @@ public abstract partial class ApplicationLoginScenario
         await using var db = Context(connection);
         var owners = await db.ApplicationDeployments.AsNoTracking().Select(x => x.Id + ":" + x.DesiredGeneration + ":" + x.AppliedGeneration).ToArrayAsync();
         var generations = await db.DeploymentGenerations.AsNoTracking().OrderBy(x => x.Generation).Select(x => x.Generation + ":" + x.Fingerprint + ":" + x.GraphJson).ToArrayAsync();
-        var commits = await db.ChangeSetCommits.AsNoTracking().OrderBy(x => x.ChangeSetId).Select(x => x.ChangeSetId + ":" + x.PlanId).ToArrayAsync();
+        var commits = await db.DeploymentPlanCommits.AsNoTracking().OrderBy(x => x.PlanId).Select(x => x.PlanId + ":" + x.DeploymentId + ":" + x.Generation).ToArrayAsync();
         var documents = await db.ConfigurationDocuments.AsNoTracking().OrderBy(x => x.Id).Select(x => x.Id + ":" + x.Generation + ":" + x.Payload).ToArrayAsync();
         var grants = await db.ConfigurationAccess.AsNoTracking().OrderBy(x => x.Id).Select(x => x.Id + ":" + x.RevisionId + ":" + x.Scope + ":" + x.CreatedAt + ":" + x.ExpiresAt + ":" + x.RevokedAt).ToArrayAsync();
         var slots = await db.GeneratedCredentialSlots.AsNoTracking().OrderBy(x => x.ResourceLocalId).ThenBy(x => x.SlotId)
@@ -140,9 +140,9 @@ public sealed partial class ApplicationGenerationTests
         {
             Assert.Equal(plan, (await client.GetPlanAsync(new() { PlanId = plan.PlanId })).Plan);
             Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = plan.PlanId })).Status);
-            Assert.Equal(CommitStatus.PlanStale, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
-            var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 1 });
-            var refused = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+            Assert.Equal(CommitStatus.PlanStale, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
+            var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 1 };
+            var refused = await client.CreatePlanAsync(proposal);
             Assert.Equal(PlanningStatus.UnsupportedShape, refused.Status); Assert.Null(refused.Plan);
         }
     }

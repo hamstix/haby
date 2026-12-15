@@ -5,16 +5,15 @@ namespace Haby.Persistence.PostgreSql;
 
 // Operation-local timings only. No catalog identity, payload, outcome rewrite or durable state.
 internal enum PublicationTimingStage { Preflight, Recipients, Origin, RequestLock, OwnerLock, Write, Commit, SameRead, Closure }
-internal enum SubmissionPrefixTimingStage { Inspect, Recover, InitialProgress, Documents, Identity, DocumentReuseProbe, IdentityProvider }
-internal enum SubmissionIdentityBoundary { NotEntered, Entered, Prepare, Accept, Execute, ProviderAwait, ProviderUnwound, BindingRead }
-internal enum SubmissionDeploymentBoundary { None, RequireSelect, Accept, PendingProbe, ActionRead, LockedMarker, Handler, Confirmation }
-internal enum SubmissionConfirmationBoundary { None, Setup, Lock, Load, Write, Capture, Commit }
+internal enum SubmissionPrefixTimingStage { Inspect, Recover, InitialProgress, Documents, Identity, IdentityProvider }
+internal enum SubmissionIdentityBoundary { NotEntered, Entered, Prepare, Execute, ProviderAwait, ProviderUnwound, BindingRead }
+internal enum SubmissionDeploymentBoundary { None, RequireSelect, Accept, Handler, Confirmation }
 internal enum SubmissionFailureStage { Inspection, Recovery, Documents, Identity, Publication, Deployment }
 internal enum SubmissionFailureOutcome { Cancelled, Stopped, Unavailable, UnsupportedShape, NotFound }
 internal enum SubmissionCancellationSample { None, CallerAndLinked, LinkedOnly, CallerOnly, Unknown }
 internal readonly record struct SubmissionTimingFailure(SubmissionFailureStage Stage, SubmissionFailureOutcome Outcome);
 
-internal sealed class PublicationFailureTiming(TimeProvider clock, long? armedAt = null)
+internal sealed class PublicationFailureTiming(TimeProvider clock)
 {
     internal const int EventNumber = 2292;
     internal const string EventName = "PublicationFailureTiming";
@@ -37,10 +36,6 @@ internal sealed class PublicationFailureTiming(TimeProvider clock, long? armedAt
     private SubmissionIdentityBoundary identity;
     private SubmissionDeploymentBoundary deploymentLast;
     private SubmissionDeploymentBoundary deploymentActive;
-    private SubmissionConfirmationBoundary confirmationLast;
-    private SubmissionConfirmationBoundary confirmationActive;
-    private long? captureEntered;
-    private int? captureToFailure;
 
     internal void Enter(PublicationTimingStage stage)
     {
@@ -86,9 +81,6 @@ internal sealed class PublicationFailureTiming(TimeProvider clock, long? armedAt
     {
         deploymentLast = SubmissionDeploymentBoundary.None;
         deploymentActive = SubmissionDeploymentBoundary.RequireSelect;
-        confirmationLast = confirmationActive = SubmissionConfirmationBoundary.None;
-        captureEntered = null;
-        captureToFailure = null;
     }
 
     internal void EnterDeployment(SubmissionDeploymentBoundary boundary) => deploymentActive = boundary;
@@ -98,27 +90,6 @@ internal sealed class PublicationFailureTiming(TimeProvider clock, long? armedAt
     {
         deploymentLast = deploymentActive;
         deploymentActive = SubmissionDeploymentBoundary.None;
-    }
-
-    internal void EnterConfirmation(SubmissionConfirmationBoundary boundary)
-    {
-        confirmationActive = boundary;
-        if (boundary == SubmissionConfirmationBoundary.Capture && armedAt is not null)
-            captureEntered = clock.GetTimestamp();
-    }
-
-    // A typed failure reaches here before the optional progress closure. Cancellation unwind
-    // stays in this interval; the existing Total still starts after serialization.
-    internal void MarkCaptureFailureObserved()
-    {
-        if (confirmationActive == SubmissionConfirmationBoundary.Capture && captureEntered is { } entry)
-            captureToFailure ??= Milliseconds(clock.GetElapsedTime(entry));
-    }
-
-    internal void CompleteConfirmation()
-    {
-        confirmationLast = confirmationActive;
-        confirmationActive = SubmissionConfirmationBoundary.None;
     }
 
     internal PrefixMeasurement Measure(SubmissionPrefixTimingStage stage)
@@ -167,9 +138,9 @@ internal sealed class PublicationFailureTiming(TimeProvider clock, long? armedAt
         return stage is { } exactStage && outcome is { } exactOutcome ? new(exactStage, exactOutcome) : null;
     }
 
-    internal static PublicationFailureTiming? TryStart(ILogger? logger, long armedAt)
+    internal static PublicationFailureTiming? TryStart(ILogger? logger)
     {
-        try { return logger?.IsEnabled(LogLevel.Debug) == true ? new(TimeProvider.System, armedAt) : null; }
+        try { return logger?.IsEnabled(LogLevel.Debug) == true ? new(TimeProvider.System) : null; }
         catch { return null; }
     }
 
@@ -193,14 +164,7 @@ internal sealed class PublicationFailureTiming(TimeProvider clock, long? armedAt
         var frontier = terminal.Stage == SubmissionFailureStage.Deployment &&
             (deploymentLast != SubmissionDeploymentBoundary.None || deploymentActive != SubmissionDeploymentBoundary.None)
             ? $" Frontier {deploymentLast} {deploymentActive}" : "";
-        var confirmation = terminal.Stage == SubmissionFailureStage.Deployment &&
-            deploymentLast == SubmissionDeploymentBoundary.Handler && deploymentActive == SubmissionDeploymentBoundary.Confirmation &&
-            (confirmationLast != SubmissionConfirmationBoundary.None || confirmationActive != SubmissionConfirmationBoundary.None)
-            ? $" Confirm {confirmationLast} {confirmationActive}" : "";
-        var capture = confirmation.Length != 0 && confirmationActive == SubmissionConfirmationBoundary.Capture &&
-            armedAt is { } arm && captureEntered is { } entry && captureToFailure is { } tail
-            ? FormattableString.Invariant($" {Milliseconds(clock.GetElapsedTime(arm, entry))} {tail}") : "";
-        return FormattableString.Invariant($"{failure?.ToString() ?? "Boundary"} {beforePublication ?? 0} {elapsed[0]} {elapsed[1]} {elapsed[2]} {elapsed[3]} {elapsed[4]} {elapsed[5]} {elapsed[6]} {elapsed[7]} {elapsed[8]} {completed} {reads} {(commitUnknown ? "CommitUnknown" : "NoAmbiguousCommit")} {prefix[0]} {prefix[1]} {prefix[2]} {prefix[3]} {prefix[4]} {prefix[5]} {prefix[6]} {identity} {terminal.Stage} {terminal.Outcome} {publicationEntries} {publicationExits} {prefixEntries} {prefixExits} {total} {unattributed} {cancellation}{frontier}{confirmation}{capture}");
+        return FormattableString.Invariant($"{failure?.ToString() ?? "Boundary"} {beforePublication ?? 0} {elapsed[0]} {elapsed[1]} {elapsed[2]} {elapsed[3]} {elapsed[4]} {elapsed[5]} {elapsed[6]} {elapsed[7]} {elapsed[8]} {completed} {reads} {(commitUnknown ? "CommitUnknown" : "NoAmbiguousCommit")} {prefix[0]} {prefix[1]} {prefix[2]} {prefix[3]} {prefix[4]} {prefix[5]} {identity} {terminal.Stage} {terminal.Outcome} {publicationEntries} {publicationExits} {prefixEntries} {prefixExits} {total} {unattributed} {cancellation}{frontier}");
     }
 
     internal void Emit(ILogger logger, PublicationTimingStage? failure, SubmissionTimingFailure terminal, SubmissionCancellationSample cancellation)

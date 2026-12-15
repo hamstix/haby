@@ -34,14 +34,14 @@ internal sealed partial class InternalDurableActions
         {
             if (member.Loaded.Handler.ObjectConfirmation(member.Loaded.Context, member.Loaded.Intent.Payload, member.Receipt) is { } obj)
                 expectedObjects.Add((member.Loaded.Intent.ManagedIdentity, obj.Role));
-            if (source.Inputs().Acquisitions.WorkloadAdoption is { } adoption)
+            if (source.Inputs().Acquisitions.WorkloadDependencies is { } adoption)
             {
                 var subject = (ProviderInput.Workload)member.Loaded.Context.Subject;
                 var (target, _) = adoption.RequireMember(subject);
-                foreach (var dependency in target.Objects)
+                foreach (var dependency in target.Objects.Where(x => WorkloadAdoptionAction.IsDependency(x.Role)))
                 {
 
-                    var (action, receipt) = await RequireAdoptionReceiptAsync(db, source, subject, dependency.Role, adoption.Source, token);
+                    var (action, receipt) = await RequireAdoptionReceiptAsync(db, source, subject, dependency.Role, token);
                     expectedActions.Add(action.Intent.OperationId);
                     if (action.Handler.ObjectConfirmation(action.Context, action.Intent.Payload, receipt) is { } confirmation)
                         expectedObjects.Add((action.Intent.ManagedIdentity, confirmation.Role));
@@ -83,7 +83,7 @@ internal sealed partial class InternalDurableActions
         var submitted = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == current.Checkpoint, token);
         var ready = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == result.SavedReady, token);
         var id = Guid.CreateVersion7(); var at = Now();
-        var proof = new InitialCompletionProof(1, id, source.DeploymentId, source.Generation, source.PlanId, source.ChangeSetId,
+        var proof = new InitialCompletionProof(1, id, source.DeploymentId, source.Generation, source.PlanId,
             source.Fingerprint, inventory.Fingerprint, owner.AppliedGeneration, resources.Id, resources.EvidenceFingerprint,
             submitted.Id, submitted.EvidenceFingerprint, ready.Id, ready.EvidenceFingerprint, fresh, call.Request.Request,
             JsonSerializer.Deserialize(call.Request.InputJson, RolloutMetadata.Default.RolloutRequest)!.Actor, at,

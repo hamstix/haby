@@ -20,14 +20,14 @@ public abstract partial class ApplicationLoginScenario
         var envelope = declared ? pair ? IndependentEnvelope(scenario, version, name) : MixedEnvelope(scenario, version, name) : UpdateEnvelope(scenario, version);
         var revision = await ImportUpdate(client, envelope);
         if (!pair) return await UpdatePlan(client, revision, expected, endpoint, created: expected == 1 ? 1 : 0, added: declared && expected > 1);
-        var change = await client.CreateChangeSetAsync(new()
+        var proposal = new CreatePlanRequest()
         {
             EnvironmentId = "pilot",
             Reference = revision,
             Precondition = PlanningPrecondition.ExpectedGeneration,
             ExpectedGeneration = expected
-        });
-        var result = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+        };
+        var result = await client.CreatePlanAsync(proposal);
         Assert.Equal(PlanningStatus.Planned, result.Status);
         var plan = result.Plan;
         Assert.Equal(expected == 1 ? 5 : 0, plan.Operations.Count);
@@ -58,7 +58,7 @@ public sealed partial class ApplicationGenerationTests
             using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
             await EstablishRetained(scenario, client, name, 2, pair: true);
             var plan = await RetentionPlan(scenario, client, name, 3, 2, true, false);
-            Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+            Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
             await host.StopAsync();
         }
         var history = await ReuseHistory(scenario.Connection); var oid = await DatabaseOid(name);
@@ -118,7 +118,7 @@ public sealed partial class ApplicationGenerationTests
         if (returning)
         {
             var removal = await RetentionPlan(scenario, client, name, 3, 2, true, false);
-            Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = removal.ChangeSetId, PlanId = removal.PlanId })).Status);
+            Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = removal.PlanId })).Status);
             Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 3 })).Status);
             // Capture the accepted retained baseline, preserving the original grant and sentinel.
             probe = probe with { Accepted = await RefusalAcceptedState(scenario.Connection) };
@@ -161,10 +161,10 @@ public sealed partial class ApplicationGenerationTests
         else
         {
             Assert.NotNull(revision);
-            var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = baseline });
-            var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
+            var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = baseline };
+            var plan = await client.CreatePlanAsync(proposal);
             Assert.Null(plan.Plan); Assert.Equal(PlanningStatus.UnsupportedShape, plan.Status);
-            Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Status);
+            Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(proposal)).Status);
         }
         await VerifyRefusalProbe(scenario, channel, probe);
         Assert.Equal(history, await ReuseHistory(scenario.Connection)); Assert.Equal(identity, await ExternalIdentity(scenario)); Assert.Equal(oid, await DatabaseOid(name));
@@ -177,8 +177,8 @@ public sealed partial class ApplicationGenerationTests
         var restartedClient = OperatorTestCredentials.Client(restartedChannel);
         if (revision is not null)
         {
-            var change = await restartedClient.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = baseline });
-            Assert.Equal(PlanningStatus.UnsupportedShape, (await restartedClient.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Status);
+            var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = baseline };
+            Assert.Equal(PlanningStatus.UnsupportedShape, (await restartedClient.CreatePlanAsync(proposal)).Status);
         }
         else
             Assert.Equal(ImportReply.OutcomeOneofCase.InvalidManifest, (await restartedClient.ImportAsync(new()
@@ -216,7 +216,7 @@ public sealed partial class ApplicationGenerationTests
         if (accepted)
         {
             var plan = await RetentionPlan(scenario, client, name, 3, 2, true, false);
-            Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = plan.ChangeSetId, PlanId = plan.PlanId })).Status);
+            Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         }
         await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
         {
@@ -239,8 +239,8 @@ public sealed partial class ApplicationGenerationTests
         else
         {
             var revision = await ImportUpdate(client, UpdateEnvelope(scenario, 3));
-            var change = await client.CreateChangeSetAsync(new() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 });
-            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId })).Status);
+            var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 };
+            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(proposal)).Status);
         }
         Assert.Equal(history, await ReuseHistory(scenario.Connection)); Assert.Equal(oid, await DatabaseOid(name));
         await host.StopAsync();

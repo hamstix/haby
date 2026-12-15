@@ -23,20 +23,6 @@ public sealed class PostgreSqlImportPreparer(IProviderAliasResolver aliases, Pos
     public static DurableActionPayload Encode(PostgreSqlImportNames names) => new(NamesFormat,
         JsonSerializer.Serialize(names, PostgreSqlImportPreparationJsonContext.Default.PostgreSqlImportNames));
 
-    public bool MatchesPreparedRequest(ResourceImportPreparationRequest request, OperatorImportRequestBinding binding)
-    {
-        var names = DecodeNames(request.Input);
-        if (names is null || binding.Input.Resources.Count != 2) return false;
-        var frozen = Decode(binding.Input.Resources[0].Input);
-        if (frozen is null || frozen.Environment != binding.Environment.ToString() ||
-            binding.Input.Resources.Any(x => x.Credential is not null || Decode(x.Input) != frozen)) return false;
-        var pair = frozen.Pair;
-        return pair.DatabaseName == names.DatabaseName && pair.LoginName == names.LoginName && pair.Schema == names.Schema &&
-            binding.CredentialResource?.Value == pair.LoginResource &&
-            binding.Input.Resources.Select(x => x.Resource.Value).ToHashSet(StringComparer.Ordinal)
-                .SetEquals([pair.DatabaseResource, pair.LoginResource]);
-    }
-
     private static PostgreSqlImportNames? DecodeNames(DurableActionPayload input)
     {
         if (input.Format != NamesFormat || input.Json.Length > 4096) return null;
@@ -55,8 +41,11 @@ public sealed class PostgreSqlImportPreparer(IProviderAliasResolver aliases, Pos
         if (DecodeNames(request.Input) is not { } names) return new(ResourceImportPreparationStatus.InvalidInput);
         if ((spec.Resources.Count != 2 || spec.Components.Values.Any(x => x.Workloads.Count > 0)) && request.CredentialSlot != CredentialSlot.Name)
             return new(ResourceImportPreparationStatus.ImportNotSupported);
-        var databases = spec.Resources.Where(x => x.Value.Type == PostgreSqlDatabaseContract.Id).ToArray();
-        var logins = spec.Resources.Where(x => x.Value.Type == PostgreSqlApplicationLoginContract.Id).ToArray();
+        var selectedResources = request.SelectedResources?.ToHashSet();
+        if (selectedResources is not null && selectedResources.Count != 2) return new(ResourceImportPreparationStatus.ImportNotSupported);
+        var members = spec.Resources.Where(x => selectedResources is null || selectedResources.Contains(x.Key)).ToArray();
+        var databases = members.Where(x => x.Value.Type == PostgreSqlDatabaseContract.Id).ToArray();
+        var logins = members.Where(x => x.Value.Type == PostgreSqlApplicationLoginContract.Id).ToArray();
         if (databases.Length != 1 || logins.Length != 1) return new(ResourceImportPreparationStatus.ImportNotSupported);
         var database = databases[0]; var login = logins[0];
         if (PostgreSqlDatabaseCreateValidation.Name(database.Value) is null ||

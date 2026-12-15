@@ -1,5 +1,11 @@
 # Operator Workload desired-state admission
 
+> **Historical planning examples.** The current Host and CLI use direct Plans
+> under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
+> [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
+> and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
+> for current commands and request shapes.
+
 Issue #227 opens the existing authenticated ChangeSet -> Plan -> Commit path for
 two bounded Workload shapes. Commit accepts desired state only. Explicit submission is provided by the [issue #229 path](229-operator-workload-submission.md).
 Public wait/resume, retirement and Applied completion use the shared execution pipeline. The existing Resource-only workflow remains supported. See the [corrective runtime boundary](319-corrective-runtime.md) for later supported transitions.

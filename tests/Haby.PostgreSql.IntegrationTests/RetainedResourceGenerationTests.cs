@@ -21,7 +21,7 @@ public sealed partial class ApplicationGenerationTests
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var added = "retained_" + Guid.NewGuid().ToString("N");
         var second = await RetentionPlan(scenario, client, added, 2, 1, pair, true);
-        Assert.Equal(CommitStatus.Committed, (await client.CommitDesiredStateAsync(new() { ChangeSetId = second.ChangeSetId, PlanId = second.PlanId })).Status);
+        Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = second.PlanId })).Status);
         Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
         var history = await ReuseHistory(scenario.Connection);
         var oid = await DatabaseOid(added); Assert.NotNull(oid);
@@ -29,9 +29,9 @@ public sealed partial class ApplicationGenerationTests
         Assert.Empty(removal.Operations);
         Assert.Equal(pair ? 2 : 1, removal.RetainedResources.Count);
         Assert.All(removal.RetainedResources, r => Assert.Equal(2, r.SourceGeneration));
-        var request = new CommitDesiredStateRequest { ChangeSetId = removal.ChangeSetId, PlanId = removal.PlanId };
-        var receipt = await client.CommitDesiredStateAsync(request); Assert.Equal(CommitStatus.Committed, receipt.Status);
-        Assert.Equal(receipt.Commit, (await client.CommitDesiredStateAsync(request)).Commit);
+        var request = new PlanRequest { PlanId = removal.PlanId };
+        var receipt = await client.CommitPlanAsync(request); Assert.Equal(CommitStatus.Committed, receipt.Status);
+        Assert.Equal(receipt.Commit, (await client.CommitPlanAsync(request)).Commit);
         await using (var verify = Context(scenario.Connection))
         {
             var owner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();

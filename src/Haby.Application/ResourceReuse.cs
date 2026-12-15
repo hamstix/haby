@@ -9,7 +9,10 @@ public sealed record ResourceReuse(ManifestLocalId Resource, Guid ManagementId,
     public bool Reintroduced { get; init; }
 }
 
-public sealed record ResourceReuseBaseline(ApplicationDeploymentId Deployment, long Generation, string Fingerprint);
+public sealed record ResourceReuseBaseline(ApplicationDeploymentId Deployment, long Generation, string Fingerprint)
+{
+    public long? ConfirmedImportGeneration { get; init; }
+}
 
 /// <summary>Pure, exact adapter registration; common layers do not interpret Resource properties.</summary>
 public interface IDurableResourceReusePolicy

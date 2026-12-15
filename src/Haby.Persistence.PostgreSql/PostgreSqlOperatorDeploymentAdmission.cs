@@ -19,12 +19,28 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
             throw new InvalidOperationException("Ambiguous operator admission registration.");
         return values;
     }
-    public ValueTask<DurablePlanResult> CreatePlanAsync(DeploymentChangeSetId changeSet, string actor, CancellationToken token) =>
-        planner.CreateOperatorPlanAsync(changeSet, actor, token, handlers);
+    public async ValueTask<DurablePlan?> FindPlanAsync(DeploymentPlanId plan, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        await using var db = await contexts.CreateDbContextAsync(token);
+        var id = Guid.Parse(plan.ToString());
+        var row = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, token);
+        return row is null ? null : PostgreSqlDurableDeploymentPlanner.ToPlan(row);
+    }
+    public ValueTask<DurablePlanResult> CreateDirectPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
+        DeploymentPrecondition precondition, ResourceAcquisitionIntent? acquisitions,
+        IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
+        IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
+        ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
+        WorkloadAcquisitionMode? workloadMode = null) =>
+        planner.CreateDirectPlanAsync(environment, revision, precondition, actor, handlers, token, correctiveDeployment, acquisitions, groups, management,
+            workloadMode: workloadMode);
+
+    public ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token) =>
+        committer.CommitDirectPlanAsync(plan, actor, token, handlers);
+
     public ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId plan, CancellationToken token) =>
         planner.CheckOperatorPlanAsync(plan, handlers, token);
-    public ValueTask<DurableCommitResult> CommitAsync(DeploymentChangeSetId changeSet, DeploymentPlanId plan, string actor, CancellationToken token) =>
-        committer.CommitOperatorAsync(changeSet, plan, actor, token, handlers);
 
     public async ValueTask<OperatorGenerationStage?> ReadStageAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token)
     {
@@ -46,8 +62,6 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
 
 public sealed partial class PostgreSqlDurableDeploymentPlanner
 {
-    internal ValueTask<DurablePlanResult> CreateOperatorPlanAsync(DeploymentChangeSetId change, string actor, CancellationToken token, IReadOnlyList<IInternalActionHandler> handlers) =>
-        CreatePlanCoreAsync(change, actor, DeploymentAdmissionMode.Operator, token, handlers);
 
     internal static async Task<bool> ValidateOperatorPinsAsync(ManifestCatalogDbContext db, Guid plan, DurablePlanningInputs inputs, CancellationToken token)
     {
@@ -58,33 +72,34 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 pin.ConfigurationRevision == exact.Configuration.Value && pin.PlacementId == (exact.Placement is { } placement ? InternalPlacementInput.Decode(placement).Id : (Guid?)null)));
     }
 
-    internal async Task<bool> OperatorWorkloadShapeAsync(ManifestCatalogDbContext db, DurableChangeSetRow change,
-        ApplicationDeploymentRow? owner, DurablePlanningInputs inputs, DurableOperationGraph graph, CancellationToken token)
+    internal async Task<bool> OperatorWorkloadShapeAsync(ManifestCatalogDbContext db, DeploymentPlanningProposal change,
+        ApplicationDeploymentRow? owner, DurablePlanningInputs inputs, DurableOperationGraph graph, CancellationToken token, bool unusedReplacement = false)
     {
         var spec = inputs.Providers.Declaration.Spec;
         if (!spec.Components.Values.Any(x => x.Workloads.Count > 0) || graph.RetainedResources.Count != 0 || graph.Correction is not null) return false;
         if (owner is null)
-            return change.ExpectedAbsence && change.ExpectedGeneration is null && (InternalResourceStage.IsEmpty(inputs, graph) || InternalResourceStage.IsInitialWithResources(inputs, graph)) &&
+            return (unusedReplacement || change.ExpectedAbsence && change.ExpectedGeneration is null) && (InternalResourceStage.IsEmpty(inputs, graph) || InternalResourceStage.IsInitialWithResources(inputs, graph)) &&
                 !await db.CurrentResourceManagement.AnyAsync(x => x.Environment == change.EnvironmentRecordId && x.Application == change.ApplicationRecordId, token);
         if (graph.Nodes.Count != 0) return false;
-        if (change.ExpectedAbsence || change.ExpectedGeneration != owner.DesiredGeneration || owner.AppliedGeneration != owner.DesiredGeneration ||
-            graph.Baseline is not { } baseline || baseline.Deployment.ToString() != owner.Id.ToString() || baseline.Generation != owner.DesiredGeneration ||
+        var sourceGeneration = unusedReplacement ? owner.AppliedGeneration : owner.DesiredGeneration;
+        if (change.ExpectedAbsence || change.ExpectedGeneration != owner.DesiredGeneration || owner.AppliedGeneration != sourceGeneration || sourceGeneration is null ||
+            graph.Baseline is not { } baseline || baseline.Deployment.ToString() != owner.Id.ToString() || baseline.Generation != sourceGeneration ||
             graph.ReusedResources.Count != spec.Resources.Count || graph.ReusedResources.Any(x => x.Reintroduced)) return false;
-        var previous = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == owner.Id && x.Generation == owner.DesiredGeneration, token);
+        var previous = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == owner.Id && x.Generation == sourceGeneration, token);
         if (previous is null || baseline.Fingerprint != previous.Fingerprint) return false;
         // Initial planning calls this before the immutable UPDATE inventory is attached.
         // The exact persisted Applied Workload baseline establishes the mode; the
         // typed image-only comparator below remains mandatory before storing a Plan.
         if (previous.InternalEffects)
             return previous.Inputs().Providers.Declaration.Spec.Resources.Keys.ToHashSet().SetEquals(spec.Resources.Keys) &&
-                await HasAppliedBaselineProofAsync(db, owner.Id, owner.DesiredGeneration, token);
+                await HasAppliedBaselineProofAsync(db, owner.Id, sourceGeneration.Value, token);
         if (graph.WorkloadUpdate is not null || spec.Resources.Count == 0) return false;
         var old = previous.Inputs().Providers.Declaration.Spec;
         var oldGraph = DurableOperationGraphCodec.Decode(previous.GraphJson);
         return old.Components.Values.All(x => x.Workloads.Count == 0) && oldGraph.RetainedResources.Count == 0 &&
             old.Resources.Keys.ToHashSet().SetEquals(spec.Resources.Keys) &&
             graph.ReusedResources.Select(x => x.Resource).ToHashSet().SetEquals(spec.Resources.Keys) &&
-            await DurableAggregateCompletion.HasProofAsync(db, owner.Id, owner.DesiredGeneration, token);
+            await DurableAggregateCompletion.HasProofAsync(db, owner.Id, sourceGeneration.Value, token);
     }
 
     internal ValueTask<DurablePlanCurrentStatus> CheckOperatorPlanAsync(DeploymentPlanId id, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token) => CheckWorkloadPlanAsync(id, handlers, token, false);
@@ -100,16 +115,25 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         if (!row.InternalEffects) return await CheckPlanAsync(id, token);
         await using var transaction = await db.Database.BeginTransactionAsync(token);
         if (clock.GetUtcNow() >= row.ExpiresAt) return DurablePlanCurrentStatus.Expired;
-        if (await db.DurablePlanClosures.AnyAsync(x => x.PlanId == row.Id, token)) return DurablePlanCurrentStatus.Closed;
         try
         {
-            var plan = ToPlan(row, null, null);
-            var change = await db.DurableChangeSets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == row.ChangeSetId, token);
+            var plan = ToPlan(row);
+            var change = DirectPlanProposal(plan);
             var gate = $"haby-deployment:{row.EnvironmentRecordId:N}:{row.ApplicationRecordId:N}";
             await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({gate}, 0))", token);
             var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.EnvironmentRecordId == row.EnvironmentRecordId && x.ApplicationRecordId == row.ApplicationRecordId, token);
-            if (change is null || !Matches(change, owner) || await db.ChangeSetCommits.AnyAsync(x => x.ChangeSetId == row.ChangeSetId, token)) return DurablePlanCurrentStatus.ChangeSetStale;
+            if (!Matches(change, owner)) return DurablePlanCurrentStatus.PlanStale;
             if (change.EnvironmentRecordId != row.EnvironmentRecordId || change.ApplicationRecordId != row.ApplicationRecordId || change.RevisionNumber != row.RevisionNumber) return DurablePlanCurrentStatus.PlanInputUnavailable;
+            if (row.DirectReplacementFingerprint is not null)
+            {
+                if (owner is null) return DurablePlanCurrentStatus.PlanStale;
+                await DurableAggregateCompletion.LockAsync(db, owner.Id, token);
+                owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == owner.Id, token);
+                if (!Matches(change, owner) ||
+                    (await UnusedWorkloadReplacement.CaptureAsync(db, owner, token))?.Fingerprint != row.DirectReplacementFingerprint)
+                    return DurablePlanCurrentStatus.PlanStale;
+                if (owner.AppliedGeneration is null) owner = null;
+            }
             var inputs = plan.Inputs;
             if (!await ValidateOperatorPinsAsync(db, row.Id, inputs, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             var adoption = inputs.Acquisitions.WorkloadAdoption;
@@ -119,9 +143,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (InternalResourceStage.SupportsReferenceAdoptionPreview(inputs.Acquisitions) &&
                 !InternalResourceStage.IsInitialReferenceAdoptionPreview(inputs, plan.Graph))
                 return DurablePlanCurrentStatus.PlanInputUnavailable;
-            if (adoption is null && !await OperatorWorkloadShapeAsync(db, change, owner, inputs, plan.Graph, token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
+            if (adoption is null && !await OperatorWorkloadShapeAsync(db, change, owner, inputs, plan.Graph, token, unusedReplacement: row.DirectReplacementFingerprint is not null)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             if ((adoption is not null || InternalResourceStage.IsInitialAcquisition(inputs, plan.Graph)) &&
-                (!await GenericImportIntake.ValidateAsync(db, change, token) ||
+                (await ReadPrivateCandidateOwnersAsync(db, row.Id, inputs, plan.Graph, token) is null ||
                 !ResourceAcquisitionIntentCodec.Decode(change.AcquisitionIntentJson!).Equals(inputs.Acquisitions)))
                 return DurablePlanCurrentStatus.PlanInputUnavailable;
             if (plan.Graph.WorkloadUpdate is not null && owner is not null)
@@ -158,14 +182,16 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             }
             if (adoption is not null)
             {
-                var observed = await CaptureAdoptionAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token);
-                return observed.SequenceEqual(plan.Graph.AdoptionProof) && DurableOperationGraphCodec.Fingerprint(inputs, plan.Graph) == row.Fingerprint
+                var prepared = await PrepareAdoptionObservationsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token);
+                var observed = await ObserveAdoptionAsync(prepared, WorkloadAcquisitionMode.AdoptOrCreate, token);
+                return new WorkloadAdoptionIntent(observed.Select(x => x.Member).ToArray()).Equals(adoption) &&
+                    observed.Select(x => x.Proof).SequenceEqual(plan.Graph.AdoptionProof) && DurableOperationGraphCodec.Fingerprint(inputs, plan.Graph) == row.Fingerprint
                     ? DurablePlanCurrentStatus.Current : DurablePlanCurrentStatus.PlanStale;
             }
             var selected = await SelectInternalDocumentsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token, plan.Graph);
             if (plan.Graph.WorkloadUpdate is { } update)
             {
-                if (owner is null || (await CaptureWorkloadUpdateAsync(db, owner, inputs, plan.Graph, revision.ApplicationVersion.Value, handlers, selected, token)).Fingerprint != update.Fingerprint) return DurablePlanCurrentStatus.PlanStale;
+                if (owner is null || (await CaptureWorkloadUpdateAsync(db, owner, inputs, plan.Graph, revision.ApplicationVersion.Value, handlers, selected, token, row.DirectReplacementFingerprint is null ? null : row.DirectExpectedGeneration)).Fingerprint != update.Fingerprint) return DurablePlanCurrentStatus.PlanStale;
             }
             else
             {

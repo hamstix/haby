@@ -21,18 +21,21 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     internal async Task<WorkloadUpdateInventory> CaptureWorkloadUpdateAsync(ManifestCatalogDbContext db,
         ApplicationDeploymentRow owner, DurablePlanningInputs inputs, DurableOperationGraph graph,
         string version, IReadOnlyList<IInternalActionHandler> handlers,
-        IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> selected, CancellationToken token)
+        IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> selected, CancellationToken token, long? replacedDesired = null)
     {
-        if (owner.AppliedGeneration != owner.DesiredGeneration || graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
+        var baselineGeneration = replacedDesired is null ? owner.DesiredGeneration : owner.AppliedGeneration;
+        if (owner.AppliedGeneration != baselineGeneration || baselineGeneration is null ||
+            replacedDesired is not null && (replacedDesired != owner.DesiredGeneration || baselineGeneration != replacedDesired - 1) ||
+            graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
             graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count || graph.ReusedResources.Any(x => x.Reintroduced) ||
-            graph.Baseline?.Generation != owner.DesiredGeneration || graph.Baseline.Deployment.ToString() != owner.Id.ToString())
+            graph.Baseline?.Generation != baselineGeneration || graph.Baseline.Deployment.ToString() != owner.Id.ToString())
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.BaselineUnavailable);
-        var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == owner.Id && x.Generation == owner.DesiredGeneration, token);
+        var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == owner.Id && x.Generation == baselineGeneration, token);
         source = await InternalGenerationAuthority.RequireReadAsync(db, source, token);
         var proof = await InitialRetirementCompletion.RequireProofAsync(db, source, token);
         var completion = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == proof.Id, token);
         var previous = source.Inputs();
-        var equivalent = previous.Revision == inputs.Revision && previous.Configuration!.Equals(inputs.Configuration) && previous.Providers.Equals(inputs.Providers);
+        var equivalent = replacedDesired is null && previous.Revision == inputs.Revision && previous.Configuration!.Equals(inputs.Configuration) && previous.Providers.Equals(inputs.Providers);
         if (source.Fingerprint != graph.Baseline.Fingerprint)
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
         var previousVersion = await db.Revisions.AsNoTracking().Where(x => x.ApplicationRecordId == source.ApplicationRecordId &&
@@ -64,7 +67,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var provider = await db.ProviderConfigurationRevisions.AsNoTracking().SingleAsync(x => x.ProviderInstanceId == intent.ProviderId && x.RevisionNumber == intent.ConfigurationRevision, token);
             var oldContext = new InternalActionContext(new(ApplicationDeploymentId.Parse(owner.Id.ToString()), DeploymentGeneration.Create(source.Generation), OperationId.Create(intent.OperationId)),
                 previous, subject, previous.Providers.Entries[subject], PreparedConfiguration(intent.ProviderKind, provider), previousVersion, intent.Marker, stable.Id, InternalPlacementInput.Decode(exact.Placement!).Declaration);
-            if (previous.Acquisitions.WorkloadAdoption is { } adopted)
+            if (previous.Acquisitions.WorkloadDependencies is { } adopted)
                 oldContext = oldContext with { Adoption = DurableOperationGraphCodec.Decode(source.GraphJson).AdoptionProof[adopted.RequireMember(subject).Ordinal] };
             oldContext = await InternalDurableActions.UpdateContextAsync(db, source, oldContext, match.Handler, token);
             if (match.Handler.ManagedTarget(oldContext) != new InternalManagedTarget(stable.TargetContract, stable.TargetFormat, stable.TargetPayload) ||
@@ -73,17 +76,12 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var delta = adapter.CaptureUpdate(oldContext, inputs, version, intent.Payload, output.Payload);
             members.Add(new(stable.Component, stable.Workload, stable.Id, stable.TargetContract, stable.TargetFormat,
                 stable.TargetPayload, intent.OperationId, operation.CurrentAttemptId.Value, observation?.Id, delta,
-                equivalent ? [] : selected[subject].Select(x => x.Value).Order(StringComparer.Ordinal).ToArray())
-            { ActivateIdentityFromRole = adapter.RetainedIdentitySource(delta) });
+                equivalent ? [] : selected[subject].Select(x => x.Value).Order(StringComparer.Ordinal).ToArray()));
         }
         var objects = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == owner.Id)
             .OrderBy(x => x.ManagedWorkloadId).ThenBy(x => x.Role).ToArrayAsync(token);
         var ids = managed.Select(x => x.Id).ToArray();
         var bindings = await db.RuntimeIdentityBindings.AsNoTracking().Where(x => ids.Contains(x.ManagedWorkloadId)).OrderBy(x => x.Id).ToArrayAsync(token);
-        foreach (var member in members.Where(x => x.ActivateIdentityFromRole is not null))
-            if (equivalent || member.PrepareDocuments.Length == 0 || bindings.Any(x => x.ManagedWorkloadId == member.ManagedIdentity) ||
-                !objects.Any(x => x.ManagedWorkloadId == member.ManagedIdentity && x.Role == member.ActivateIdentityFromRole && x.Generation == source.Generation))
-                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
         var publications = proof.Publications.OrderBy(x => x.Permission).ToArray();
         foreach (var binding in bindings)
             if (binding.Status != "Prepared") throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
@@ -102,10 +100,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
         var publicationInventory = publications.Select(x => new WorkloadUpdatePublication(x.Permission, x.Binding, x.Revision, x.PermissionToken,
             x.BindingToken, x.Request, x.Receipt, x.ReceiptHash)).ToArray();
-        return new(new(1, owner.Id, source.Generation, equivalent ? source.Generation : checked(source.Generation + 1), source.PlanId, source.ChangeSetId, source.Fingerprint,
+        return new(new(1, owner.Id, source.Generation, equivalent ? source.Generation : checked((replacedDesired ?? source.Generation) + 1), source.PlanId, source.Fingerprint,
             proof.Id, completion.EvidenceFingerprint, members.ToArray(), objects.Select(x => new WorkloadUpdateObject(x.ManagedWorkloadId,
                 x.Role, x.Contract, x.Format, x.Payload, x.Generation, x.OperationId)).ToArray(),
             bindings.Select(x => new WorkloadUpdateBinding(x.Id, x.ManagedWorkloadId, x.ConcurrencyToken, x.Contract, x.Format, x.ValidationPayload)).ToArray(),
-            equivalent ? publicationInventory : [], equivalent ? [] : publicationInventory));
+            equivalent ? publicationInventory : [], equivalent ? [] : publicationInventory)
+        { ReplacedDesiredGeneration = replacedDesired });
     }
 }

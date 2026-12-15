@@ -213,12 +213,9 @@ public static class OperatorHostApplication
         builder.Services.AddSingleton<IInternalActionHandler>(p => p.GetRequiredService<InternalRuntimeIdentityAction>());
         builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalDeploymentAction(p.GetRequiredService<ISecretStore>(), update: true));
         builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalDeploymentAction(p.GetRequiredService<ISecretStore>(), adoption: true));
-        foreach (var role in new[] { "deployment", "service", "ingress" })
+        foreach (var role in new[] { "service", "ingress" })
             builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalAdoptionTakeoverAction(p.GetRequiredService<ISecretStore>(), role));
-        builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalRuntimeIdentityAction(p.GetRequiredService<ISecretStore>(), adoptionAccountOnly: true));
-        builder.Services.AddSingleton<IInternalActionHandler, InternalAdoptionHeadlessAction>();
-        builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalRuntimeIdentityAction(
-            p.GetRequiredService<ISecretStore>(), activateAdoptedDelivery: true));
+        builder.Services.AddSingleton<IInternalActionHandler>(s => new InternalAdoptionTakeoverAction(s.GetRequiredService<ISecretStore>(), "headless"));
         builder.Services.AddSingleton<InternalWorkloadConfiguration>(p => new(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<PostgreSqlDurableDeploymentPlanner>(), p.GetRequiredService<PostgreSqlConfigurationDocumentStore>(),
@@ -273,6 +270,7 @@ public static class OperatorHostApplication
             p.GetRequiredService<ILogger<PostgreSqlOperatorRolloutObservation>>()));
         builder.Services.AddSingleton<IProviderAliasResolver, PostgreSqlProviderAliasResolver>();
         builder.Services.AddPostgreSqlDurableDesiredStateCommitter();
+        builder.Services.AddHostedService<DirectPlanExpiryService>();
         // Explicit pilot storage choice under ADR-006: database rows and backups contain recoverable secrets.
         builder.Services.AddPostgreSqlPlaintextSecretStore();
         builder.Services.AddPostgreSqlProviderConfigurationStore();
@@ -292,11 +290,11 @@ public static class OperatorHostApplication
         builder.Services.AddPostgreSqlApplicationAccess();
         builder.Services.AddPostgreSqlResourceObservationAcceptance();
         builder.Services.AddPostgreSqlExistingPairImport();
-        builder.Services.AddPostgreSqlOperatorImportRequests();
         builder.Services.AddPostgreSqlDatabaseRecoveryJournal();
         builder.Services.AddPostgreSqlDatabaseRecovery();
         builder.Services.AddSingleton<PostgreSqlOperationRecoveryAdapter>();
         builder.Services.AddSingleton<OperationRecoveryAdapter>();
+        builder.Services.AddSingleton<ProvisionRecovery>();
 
         builder.Services.AddSingleton<PostgreSqlProviderRevisionPreflight>();
         builder.Services.AddSingleton<IProviderPreflightHandler, PostgreSqlPreflightHandler>();

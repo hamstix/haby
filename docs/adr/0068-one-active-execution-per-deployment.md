@@ -1,5 +1,7 @@
 # ADR-068: One active execution per deployment
 
+> P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Synchronize replacement with the same Deployment execution admission. Superseded generations cannot resume or advance.
+
 - Status: Accepted; implementation pending
 - Date: 2026-12-05
 - Extends [ADR-065](0065-explicit-resource-stage-before-workload-advance.md) and [ADR-066](0066-workload-adoption-and-explicit-resource-authority.md).
@@ -24,7 +26,8 @@ Deployment Load is the first implementation site. At the start of one logical Pr
 
 Enforce external-name exclusivity atomically when writing the reservation. Immediately before each external action, independently check the active execution, attempt state, required authority and applicable UID and ownership. The snapshot grants no authority across steps and requires no Submit-wide lock.
 
-Verify on PostgreSQL that an independent writer commits a scoped reservation between two validators in one step: both see the original set and the next step sees the committed reservation. Repeat the full public Submit measurement on the same scenario, including confirmation and fresh response, against the combined baseline of 13,108 completed SQL commands and 18.353 seconds.
+Verify with an independent PostgreSQL writer that validators in the same step
+see the same reservations, and the next step sees the committed change.
 
 ## Admission of each external action
 
@@ -32,31 +35,41 @@ Take one fresh, consistent catalog snapshot of the authority predicates required
 
 A revocation committed before the snapshot denies the action. A revocation committed after the snapshot permits the already admitted attempt to proceed; the next action takes a fresh snapshot and observes that revocation. A failed admission transaction grants nothing. Do not share an admission decision across actions, retries or the entire Submit. An uncertain dispatched attempt follows observation and recovery. Kubernetes UID and ownership checks, authentication of new RPCs, and authorization at actual secret use or delivery retain their existing boundaries.
 
-Use independent PostgreSQL transactions to cover revocation before capture, revocation after capture followed by a second action requiring the same grant, and concurrent duplicate admission. Verify actual dispatch counts and committed attempt state. Measure the complete public Submit against the preceding local candidate (11,730 completed SQL commands); use matching instrumentation and report elapsed time and SQL separately.
+## Workload Submit
 
-## Pristine Pending ordinary UPDATE routing
+For [#391](https://github.com/hamstix/haby/issues/391), build one invocation-local
+context from the exact accepted Plan and generation, including the frozen inputs,
+ResourcesReady and verified operation provenance. It holds no credential material,
+current permission decision or open transaction. A new RPC or restart rebuilds it.
 
-An authenticated continuation of the same active execution can use its exact accepted
-ordinary UPDATE intent and pristine Pending state to route a first dispatch. The
-read binds the actor and intent and requires no attempt or dispatch marker. A restarted
-Host establishes the same conditions with fresh catalog reads.
+Before dependent effects, verify each required imported Resource group once. Group
+membership comes from the declared evidence and pinned contract. For PostgreSQL the
+adapter observes the database and login together and checks both members' evidence.
+The external observation establishes a cutoff. Later external drift may be visible
+only to the next independent verification. Each action still takes a fresh catalog
+authority snapshot and checks current execution, required credentials, revocation,
+exact dependencies, UID and ownership. Secret use and document acceptance or
+delivery have their own authority checks.
 
-Read-only Resource and Provider verification may occur before the full action-context
-check on this route. A Resource failure can now be reported before a context refusal
-that would have surfaced earlier on the ordinary path. Recheck pristine state before
-the probe and retain the independent post-probe capture. Full owner-locked validation,
-current credential and runtime authority, and exact attempt admission and marker
-commit are required before any effect. Marked, uncertain and observation-only actions
-continue through existing confirmation or recovery. A state change during routing
-grants no dispatch and does not trigger an automatic retry.
+Use exact durable terminal receipts for completed predecessors and confirm the
+entire required cross-Workload adoption barrier before creating dependent objects
+or applying the target Pod template. Verify the exact selected member, attempt,
+UID, ownership and result. Update invocation evidence only after durable success.
 
-## Post-response Deployment confirmation
+Prepare the final payload with its actual identities. For an ordinary new effect,
+persist its exact intent, per-object attempt and unique dispatch marker in the
+same short admission transaction. Release it before calling the adapter. A marked
+uncertain attempt is reconciled by observing it. Resolving a lost acknowledgement
+or restarting the Host cannot grant a second dispatch right.
 
-After Kubernetes responds, capture the complete Resource and Provider validation inputs needed for the exact dispatched Deployment attempt at the start of one pre-persistence check. Use one fresh, internally consistent catalog snapshot. All nested validators in that check use those captured inputs. Preserve exact dependency receipts, typed results and owned UID checks. The snapshot is specific to this check and is obtained after the response. Separate Read Committed statements do not by themselves establish a consistent snapshot.
-
-Reservation and revocation commits visible at capture are visible to all validators in that check. Commits after capture need not be visible within that check. The later independent Confirm.Before check, current execution and attempt fences, and conditional persistence retain their existing semantics. Verify the fresh post-write read separately. No transaction or lock spans the Kubernetes call.
-
-Verify independent writer commits before and after the cutoff, stale or mismatched attempt refusal, and response loss and Host restart without duplicate effects. Measure the same public Submit through its fresh response and verify persisted Applied separately.
+After the adapter responds, use one fresh internally consistent catalog snapshot
+for the action's post-response Resource and Provider checks. Confirm the specific
+marked attempt conditionally with its typed result and fresh authority and identity
+checks. Independent writes after the snapshot need not be visible within that
+check. Without rebuilding the graph, persist the exact terminal result and required
+ownership evidence, then derive Submitted only from the complete verified set.
+A fresh authorized read returns the public result. A conflicting response cannot
+replace recorded terminal evidence.
 
 ## Reference authorization during Wait
 
@@ -82,4 +95,8 @@ before writing. Configuration delivery still checks authorization independently 
 
 Exercise concurrent and duplicate Execute, competing Commit, independent deployments, restart at ResourcesReady, revoked initiating token during accepted work, refusal on a new RPC with that token, continuation by an authorized operator, and a lost Kubernetes response. Verify current credential revocation and UID conflicts still prevent unauthorized effects. Check that release cannot race confirmation or allow two dispatches.
 
-Repeat the existing full public Submit measurement on the same initial mixed Workload, real PostgreSQL and controlled adapter, including confirmation and the fresh reply. Compare completed SQL commands, full history traversal counts and wall time over comparable runs. Track work moved into Execute separately and report the full path to Applied. The performance objectives are fewer than 1,000 catalog commands and under five seconds for Submit; they are not measured results.
+Cover distinct Resource groups, a real PostgreSQL database/login pair, and an
+independent writer on both sides of the action and confirmation cutoffs. Assert
+that absent or corrupt receipts prevent dispatch, duplicate admissions cannot
+write twice, and fresh delivery authority refuses a revoked credential. Verify
+public Submitted and independently persisted Applied.

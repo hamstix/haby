@@ -12,10 +12,10 @@ internal static partial class DurableAggregateCompletion
         var scope = DeploymentExecutionScope.Current;
         if (scope is null || scope.DeploymentId != source.DeploymentId || scope.Generation != source.Generation ||
             source.Generation != 1 || !internalResourceStage || !source.InternalEffects || referenceHistory ||
-            inputs.Acquisitions.WorkloadAdoption?.Source != AdoptionConfigurationSource.PreviousSource ||
+            inputs.Acquisitions.WorkloadDependencies is null ||
             !InternalResourceStage.IsInitialAcquisition(inputs, graph) ||
             !graph.Nodes.Any(node => node.Action.Admission.Mode == ResourceAcquisitionMode.Reference) ||
-            graph.Nodes.Any(node => !node.RequiresExternalOutput || node.RequiredOutput is null ||
+            graph.Nodes.Any(node => node.Action.Admission.Mode == ResourceAcquisitionMode.Provision || !node.RequiresExternalOutput || node.RequiredOutput is null ||
                 GeneratedCredentialContracts.IsProducer(node)))
             return null;
         return scope;

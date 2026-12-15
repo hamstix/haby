@@ -41,7 +41,7 @@ if (args is ["--configured-setup-controls"])
     return 0;
 }
 
-if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] is not ("--probe-stock-tls" or "--deployment-kernel" or "--durable-actions" or "--configured-deployment" or "--configured-history" or "--configured-document" or "--configured-update-diagnostic" or "--staged-acquisition" or "--mixed-adoption-direct" or "--mixed-adoption-previous")))
+if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] is not ("--probe-stock-tls" or "--deployment-kernel" or "--durable-actions" or "--configured-deployment" or "--configured-history" or "--configured-document" or "--configured-update-diagnostic" or "--staged-acquisition" or "--mixed-adoption-direct")))
 {
     Console.Error.WriteLine("Usage: qualification <explicit-https-endpoint> <private-credential-directory>");
     return 2;
@@ -51,23 +51,13 @@ try
     var endpoint = new Uri(args[0]);
     if (endpoint.Scheme != "https") return 2;
     var directory = Path.GetFullPath(args[1]);
-    if (args.Length == 3 && args[2] is "--staged-acquisition" or "--mixed-adoption-direct" or "--mixed-adoption-previous")
+    if (args.Length == 3 && args[2] is "--staged-acquisition" or "--mixed-adoption-direct")
     {
         // The composition fixture launches the published managed entry point through dotnet.
         Environment.SetEnvironmentVariable("HABY_COMPOSITION_SAMPLE_PATH",
             Path.Combine(directory, "composition-sample", "Haby.Operator.Composition.Sample.dll"));
-        Haby.Operator.Contracts.AdoptionSource? adoption = args[2] switch
-        {
-            "--mixed-adoption-direct" => Haby.Operator.Contracts.AdoptionSource.HabyDelivery,
-            "--mixed-adoption-previous" => Haby.Operator.Contracts.AdoptionSource.PreviousSource,
-            _ => null
-        };
-        var profile = adoption switch
-        {
-            null => ConfiguredLifecycle.Profile.PureStaged,
-            Haby.Operator.Contracts.AdoptionSource.PreviousSource => ConfiguredLifecycle.Profile.PreviousSource,
-            _ => ConfiguredLifecycle.Profile.Standard
-        };
+        var adoption = args[2] == "--mixed-adoption-direct";
+        var profile = adoption ? ConfiguredLifecycle.Profile.Standard : ConfiguredLifecycle.Profile.PureStaged;
         using var lifetime = new ConfiguredLifecycle(report: line => Console.WriteLine(line.Replace("Q243 configured budget ", "Q243 staged budget ", StringComparison.Ordinal)),
             profile: profile);
         if (profile == ConfiguredLifecycle.Profile.PureStaged)

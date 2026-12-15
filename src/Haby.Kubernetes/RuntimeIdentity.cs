@@ -67,53 +67,31 @@ internal partial class RuntimeIdentityJson : JsonSerializerContext;
 
 /// <summary>Friend-only preparation. No publication, token, RBAC or Deployment effect.</summary>
 internal sealed class InternalRuntimeIdentityAction(ISecretStore secrets,
-    Func<KubernetesConnection, CancellationToken, ValueTask<KernelClient>>? fixtureConnection = null, bool adoptionAccountOnly = false, bool activateAdoptedDelivery = false) : IInternalActionHandler
+    Func<KubernetesConnection, CancellationToken, ValueTask<KernelClient>>? fixtureConnection = null) : IInternalActionHandler
 {
     internal const string Create = "haby.kubernetes.runtime-identity-create/v1";
-    internal const string AdoptionAccount = "haby.kubernetes.adoption-account-create/v1";
-    internal const string AdoptionAccountRole = "adoption-account";
-    internal const string ActivateAdoptedDelivery = "haby.kubernetes.adoption-account-activate/v1";
     public InternalActionContract Contract { get; } = new("kubernetes.workload/v1alpha1", KubernetesProviderConfigurationCodec.Kind,
-        KubernetesProviderConfigurationCodec.Shape, KubernetesProviderConfigurationCodec.Implementation, activateAdoptedDelivery ? ActivateAdoptedDelivery : adoptionAccountOnly ? AdoptionAccount : Create,
+        KubernetesProviderConfigurationCodec.Shape, KubernetesProviderConfigurationCodec.Implementation, Create,
         "haby.kubernetes.runtime-account-intent/v1", "haby.kubernetes.runtime-account-receipt/v1");
     public bool ObservationRecovery => true;
-    public bool RequiresPreparedConfiguration => !adoptionAccountOnly;
-    public bool EstablishesIdentity => !adoptionAccountOnly;
+    public bool RequiresPreparedConfiguration => true;
+    public bool EstablishesIdentity => true;
     public bool RequiresInstallationIdentity => true;
-    public bool UpdatesObject => activateAdoptedDelivery;
-    public string? RetainsIdentityFromRole => activateAdoptedDelivery ? AdoptionAccountRole : null;
-    public string? AdoptionEffectRole => adoptionAccountOnly ? "service-account" : null;
-    public string? AdoptionIdentityRole => adoptionAccountOnly || activateAdoptedDelivery ? null : "service-account";
-    public AdoptionConfigurationSource? AdoptionEffectSource => adoptionAccountOnly ? AdoptionConfigurationSource.PreviousSource : null;
+    public string AdoptionIdentityRole => "service-account";
     public InternalManagedTarget ManagedTarget(InternalActionContext context) => RuntimeIdentityCodec.Target(InternalDeploymentAction.Resolve(context));
     public string Prepare(InternalActionContext context)
     {
         var workload = InternalDeploymentAction.Resolve(context);
-        if (activateAdoptedDelivery)
-        {
-            var original = RuntimeIdentityCodec.Receipt(context.RetainedIdentityReceipt ?? throw new InvalidDataException("Owned account receipt unavailable."));
-            var account = original.Intent;
-            var target = workload.Objects.Single(x => x.Kind == "ServiceAccount");
-            Need(context.Update is { Correction: null } update && DeploymentImageUpdate.ActivatesAdoptedDelivery(update.Delta) &&
-                context.Key.Generation.Value == 2 && account.Generation == 1 && account.Installation == context.InstallationId &&
-                account.ManagedWorkload == context.ManagedIdentity && account.Owner.ToString() == context.Key.DeploymentId.ToString() &&
-                account.Binding == new KubernetesBinding(context.Provider.Environment.ToString(), context.Provider.Instance.ToString(),
-                    context.Provider.Configuration.Value, context.Provider.Implementation.Value) &&
-                account.Namespace == target.Namespace && account.Name == target.Name, "adoption-account-authority");
-            return RuntimeIdentityCodec.Encode(account);
-        }
         string name;
         string scope;
         if (context.Adoption is not null)
         {
             var proof = InternalAdoptionTakeoverAction.Proof(context);
-            Need(adoptionAccountOnly == (proof.Source == AdoptionConfigurationSource.PreviousSource), "configuration-source");
             name = proof.Objects.Single(x => x.Role == "service-account" && x.Uid is null).Name;
             scope = proof.Namespace;
         }
         else
         {
-            Need(!adoptionAccountOnly, "adoption-proof");
             DeploymentIntents.ValidatePreparation(workload);
             Need(!workload.Declaration.Documents.IsEmpty, "configuration-not-selected");
             var target = workload.Objects.Single(x => x.Kind == "ServiceAccount");
@@ -136,27 +114,17 @@ internal sealed class InternalRuntimeIdentityAction(ISecretStore secrets,
         {
             var result = RuntimeIdentityCodec.Receipt(receipt);
             return Validate(context, payload) && RuntimeIdentityCodec.Encode(result.Intent) == payload &&
-                result.Source == (observation ? ConfirmationSource.Observation : ConfirmationSource.Response) &&
-                (!activateAdoptedDelivery || result.Uid == RuntimeIdentityCodec.Receipt(context.RetainedIdentityReceipt!).Uid);
+                result.Source == (observation ? ConfirmationSource.Observation : ConfirmationSource.Response);
         }
         catch (Exception error) when (error is ArgumentException or InvalidDataException or InvalidOperationException) { return false; }
     }
     public InternalIdentityConfirmation IdentityConfirmation(InternalActionContext context, string payload, string receipt)
     {
-        if (adoptionAccountOnly) throw new InvalidDataException("Previous-source adoption has no Haby runtime identity.");
         var result = RuntimeIdentityCodec.Receipt(receipt);
         Need(ValidateReceipt(context, payload, receipt, result.Source == ConfirmationSource.Observation), "runtime-confirmation");
         return new(RuntimeIdentityCodec.Role, Contract.OutputContract, 1, receipt,
             "haby.kubernetes.token-review/v1", RuntimeIdentityCodec.Audience(result.Intent), RuntimeIdentityCodec.ValidationContract, RuntimeIdentityCodec.Validation(result));
     }
-    public InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt)
-    {
-        if (!adoptionAccountOnly) return null;
-        var result = RuntimeIdentityCodec.Receipt(receipt);
-        Need(ValidateReceipt(context, payload, receipt, result.Source == ConfirmationSource.Observation), "adoption-account-confirmation");
-        return new(AdoptionAccountRole, Contract.OutputContract, 1, receipt, result.Uid);
-    }
-
     private ValueTask<KernelClient> Connect(InternalActionContext context, CancellationToken token)
     {
         var config = new KubernetesProviderConfigurationCodec().DecodeTyped(context.Configuration.PayloadJson);
@@ -175,7 +143,7 @@ internal sealed class InternalRuntimeIdentityAction(ISecretStore secrets,
         {
             Need(Validate(context, payload), "runtime-intent"); var intent = RuntimeIdentityCodec.Decode(payload);
             deadline.Token.ThrowIfCancellationRequested(); using var lease = await Connect(context, deadline.Token); var client = lease.Client;
-            if (!observe && !activateAdoptedDelivery)
+            if (!observe)
             {
                 var user = (await client.AuthenticationV1.CreateSelfSubjectReviewAsync(new V1SelfSubjectReview(), cancellationToken: deadline.Token)).Status?.UserInfo;
                 Need(!string.IsNullOrWhiteSpace(user?.Username) && user.Username != "system:anonymous" && user.Groups?.Contains("system:unauthenticated") != true, "authentication-required");
@@ -198,13 +166,10 @@ internal sealed class InternalRuntimeIdentityAction(ISecretStore secrets,
             V1ServiceAccount? account;
             try { using var read = await client.CoreV1.ReadNamespacedServiceAccountWithHttpMessagesAsync(intent.Name, intent.Namespace, cancellationToken: deadline.Token); account = read.Body; }
             catch (HttpOperationException error) when (error.Response?.StatusCode == HttpStatusCode.NotFound) { account = null; }
-            if (observe || activateAdoptedDelivery)
+            if (observe)
             {
-                if (activateAdoptedDelivery && (account?.Metadata?.Uid != RuntimeIdentityCodec.Receipt(context.RetainedIdentityReceipt!).Uid ||
-                    account.Metadata.OwnerReferences is { Count: > 0 }))
-                    return new(InternalActionOutcome.NotConfirmed, "retained-account-unconfirmed");
                 if (account is null) return new(InternalActionOutcome.NotConfirmed, "object-absent");
-                return Confirm(account, intent, observe ? ConfirmationSource.Observation : ConfirmationSource.Response);
+                return Confirm(account, intent, ConfirmationSource.Observation);
             }
             if (account is not null) return new(InternalActionOutcome.Refused, "occupied-name");
             var body = new V1ServiceAccount

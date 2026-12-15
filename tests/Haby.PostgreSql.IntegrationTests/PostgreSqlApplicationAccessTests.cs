@@ -122,7 +122,7 @@ public sealed partial class PostgreSqlApplicationLoginTests
             {
                 var saved = (await rendering.GetRequiredService<IDurableDeploymentPlanner>().FindPlanAsync(scenario.Plan.Id, default))!;
                 Assert.Equal(scenario.Plan, saved);
-                Assert.Equal(DurablePlanCurrentStatus.ChangeSetStale, await rendering.GetRequiredService<IDurableDeploymentPlanner>().CheckPlanAsync(saved.Id, default));
+                Assert.Equal(DurablePlanCurrentStatus.PlanStale, await rendering.GetRequiredService<IDurableDeploymentPlanner>().CheckPlanAsync(saved.Id, default));
                 var catalog = PostgreSqlConnectionRendering.CreateCatalog();
                 var renderer = new ConfigurationOutputRenderer(catalog, rendering.GetRequiredService<IConfigurationOutputEvidence>());
                 var material = Encoding.ASCII.GetChars(bytes);

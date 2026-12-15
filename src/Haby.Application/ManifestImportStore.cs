@@ -36,6 +36,8 @@ public interface IManifestImportStore
 public interface IManifestRevisionQuery
 {
     ValueTask<ManifestRevision?> FindAsync(ManifestRevisionRef reference, CancellationToken cancellationToken = default);
+    ValueTask<ManifestRevision?> FindVersionAsync(ApplicationId application, ApplicationVersion version, CancellationToken cancellationToken) =>
+        ValueTask.FromResult<ManifestRevision?>(null);
 }
 
 /// <summary>An in-memory catalog with one atomic boundary for Application and revision creation.</summary>

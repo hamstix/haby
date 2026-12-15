@@ -38,7 +38,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         public Func<DurableOperation, CancellationToken, Task<bool>>? CredentiallessObservation;
         public DurableActionExecutionKey? CredentiallessAction;
     }
-    private sealed record Prepared(DurablePlan Plan, DurableChangeSetCommit Commit, EnvironmentRecordId Environment, ProviderInstanceId Provider);
+    private sealed record Prepared(DurablePlan Plan, DurablePlanCommit Commit, EnvironmentRecordId Environment, ProviderInstanceId Provider);
     private static DurableActionPayload Payload(string identity, string? sharingClass = null, string? physicalFingerprint = null) =>
         new("test.capability-input/v1", JsonSerializer.Serialize(new CapabilityInput(identity, sharingClass, physicalFingerprint), CapabilityJsonContext.Default.CapabilityInput));
     private static CapabilityInput? Decode(DurableActionPayload input)
@@ -51,9 +51,9 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         }
         catch (JsonException) { return null; }
     }
-    private static ServiceProvider Services(string connection, Boundary boundary, bool referenceExecutor = true, bool referenceEvidence = true, IInterceptor? interceptor = null, bool observationCapability = true, bool referenceIdentityCapability = true, bool sharingCapability = true, string sharingContract = "test.reference-sharing/v1", bool sharingAvailable = true)
+    private static ServiceProvider Services(string connection, Boundary boundary, bool referenceExecutor = true, bool referenceEvidence = true, IInterceptor? interceptor = null, bool observationCapability = true, bool referenceIdentityCapability = true, bool sharingCapability = true, string sharingContract = "test.reference-sharing/v1", bool sharingAvailable = true, TimeProvider? clock = null)
     {
-        var services = new ServiceCollection().AddSingleton<TimeProvider>(new Clock()).AddSingleton(ConfigurationRenderingCatalog.Empty)
+        var services = new ServiceCollection().AddSingleton<TimeProvider>(clock ?? new Clock()).AddSingleton(ConfigurationRenderingCatalog.Empty)
             .AddPostgreSqlManifestCatalog(connection).AddPostgreSqlPlaintextSecretStore().AddPostgreSqlProviderConfigurationStore()
             .AddSingleton<IProviderConfigurationCodec, SampleConfigurationCodec>().AddPostgreSqlProviderAliasStore()
             .AddSingleton<IProviderRevisionPreflight, Ready>().AddPostgreSqlDurableDesiredStateCommitter().AddPostgreSqlDurableOperationJournal()
@@ -93,6 +93,17 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
     private static async Task<Prepared> PrepareAsync(string connection, Boundary boundary, string application = "reference-app",
         Prepared? scope = null, bool mixed = true, string identity = "shared-service", ResourceAcquisitionMode singleMode = ResourceAcquisitionMode.Reference, string? sharingClass = null, bool secondReference = false, bool newProvider = false, string? components = null)
     {
+        var proposal = await ProposeAsync(connection, boundary, application, scope, mixed, identity, singleMode,
+            sharingClass, secondReference, newProvider, components);
+        await using var services = Services(connection, boundary);
+        var commit = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services
+            .GetRequiredService<IDurableDesiredStateCommitter>()).CommitDirectPlanAsync(proposal.Plan.Id, "tester", default)).Commit;
+        return new(proposal.Plan, commit, proposal.Plan.Inputs.Environment, proposal.Provider);
+    }
+
+    private static async Task<(DurablePlan Plan, ProviderInstanceId Provider)> ProposeAsync(string connection, Boundary boundary, string application = "reference-app",
+        Prepared? scope = null, bool mixed = true, string identity = "shared-service", ResourceAcquisitionMode singleMode = ResourceAcquisitionMode.Reference, string? sharingClass = null, bool secondReference = false, bool newProvider = false, string? components = null)
+    {
         await using var services = Services(connection, boundary);
         if (scope is null) await services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
         var environment = scope?.Environment ?? await services.GetRequiredService<ISecretStore>().CreateEnvironmentAsync(EnvironmentId.Create("pilot"), default);
@@ -116,14 +127,22 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         if (secondReference) requests.Add(new(ManifestLocalId.Create("shared-peer"), ResourceAcquisitionMode.Reference, Payload(identity, sharingClass)) { SharingRequest = sharingClass is null ? null : SharingRequest(sharingClass) });
         if (mixed) requests.Add(new(Imported, ResourceAcquisitionMode.ImportUseAndRetain, Payload("imported-service")));
         var planner = Assert.IsType<PostgreSqlDurableDeploymentPlanner>(services.GetRequiredService<IDurableDeploymentPlanner>());
-        var ordinary = (await planner.CreateChangeSetAsync(environment, revision.ApplicationRecordId, revision, new DeploymentPrecondition.ExpectedAbsence(), "tester", default)).ChangeSet!;
-        Assert.Equal(DurablePlanStatus.ProviderCapabilityMismatch, (await planner.CreatePlanAsync(ordinary.Id, "tester", default)).Status);
-        var change = (await planner.CreateAcquisitionChangeSetAsync(environment, revision.ApplicationRecordId, revision, new(requests), "tester", default)).ChangeSet!;
-        var result = await planner.CreatePlanAsync(change.Id, "tester", default);
+        var precondition = new DeploymentPrecondition.ExpectedAbsence();
+        Assert.Equal(DurablePlanStatus.ProviderCapabilityMismatch, (await planner.CreateDirectPlanAsync(environment, revision,
+            precondition, "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Status);
+        var importMembers = requests.Where(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain).ToArray();
+        PreparedResourceImportGroup? prepared = importMembers.Length == 0 ? null : new(Guid.CreateVersion7(),
+            environment, revision, null, new(importMembers.Select(x => new ResourceImportRequest(x.Resource, x.Input!))))
+        {
+            Credentialless = true,
+            CredentiallessInputFormat = CredentiallessPreparer.Format
+        };
+        var result = await planner.CreateDirectPlanAsync(environment, revision, precondition, "tester", [], default,
+            requestedAcquisitions: new(requests.Where(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain)),
+            preparedImports: prepared is null ? [] : [(prepared, null)], mode: DeploymentAdmissionMode.ResourceOnly);
         Assert.Equal(DurablePlanStatus.Planned, result.Status);
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(result.Plan!.Id, default));
-        var commit = Assert.IsType<DurableCommitResult.Committed>(await services.GetRequiredService<IDurableDesiredStateCommitter>().CommitAsync(change.Id, result.Plan.Id, "tester", default)).Commit;
-        return new(result.Plan, commit, environment, provider);
+        return (result.Plan, provider);
     }
     private static DurableOperationKey Operation(Prepared item, string id) => new(item.Commit.DeploymentId, item.Commit.Generation, OperationId.Create(id));
     private static ProviderResourceReservation Identity(Prepared item, ManifestLocalId resource, string identity) => new(item.Provider, item.Environment,
@@ -452,28 +471,106 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         }
     }
     [Fact]
-    public async Task Superseded_catalog_history_refuses_before_schema_mutation_and_never_resets_records()
+    public Task Superseded_catalog_history_refuses_before_schema_mutation_and_never_resets_records() =>
+        AssertLegacyResourceHistoryRefusedAsync(ResourceAcquisitionMode.ImportUseAndRetain,
+            "20261122081845_PersistUnconfirmedImportCorrection",
+            "Superseded acquisition history requires an explicitly initialized fresh catalog; external resources remain unchanged.");
+
+    private async Task AssertLegacyResourceHistoryRefusedAsync(ResourceAcquisitionMode mode, string targetMigration, string reason)
     {
         var connection = await CreateDatabaseAsync("reference_reset_guard_");
         var boundary = new Boundary();
-        // This unconfirmed Import has no Reference claim or newer origin requiring the new schema.
-        _ = await PrepareAsync(connection, boundary, mixed: false, singleMode: ResourceAcquisitionMode.ImportUseAndRetain);
-        long count;
-        await using (var arrange = Services(connection, boundary))
-        await using (var db = await arrange.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+        var proposal = await ProposeAsync(connection, boundary, mixed: false, singleMode: mode);
+        var plan = proposal.Plan;
+        await using var services = Services(connection, boundary, clock: new Clock(plan.ExpiresAt.AddSeconds(1)));
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        Assert.Equal(1, await planner.CollectExpiredDirectPlansAsync(default));
+
+        // Use the unaccepted proposal only as the source of the frozen fixture payloads.
+        // A current Direct Plan cannot be downgraded into a historical ChangeSet.
+        var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        var change = Guid.CreateVersion7();
+        var deployment = Guid.CreateVersion7();
+        var historicalPlan = Guid.Parse(plan.Id.ToString());
+        var environment = Guid.Parse(plan.Inputs.Environment.ToString());
+        var application = Guid.Parse(plan.Inputs.Revision.ApplicationRecordId.ToString());
+        var revision = plan.Inputs.Revision.RevisionNumber.Value;
+        var environmentKey = plan.Inputs.EnvironmentKey.Value;
+        var intent = mode == ResourceAcquisitionMode.ImportUseAndRetain
+            ? ResourceImportIntentCodec.Encode(new ResourceImportIntent(plan.Inputs.Acquisitions.Resources.Select(x =>
+                new ResourceImportRequest(x.Resource, x.Input!, x.Credential))))
+            : null;
+        var providers = ExactProviderResolutionSetCodec.Encode(plan.Inputs.Providers);
+        var configuration = ConfigurationPlanningSnapshotCodec.Encode(plan.Inputs.Configuration!);
+        var graph = DurableOperationGraphCodec.Encode(plan.Graph);
+        var acceptedAt = plan.CreatedAt;
+        string[] migrations;
+        long planTable;
+        await using (var arrange = await factory.CreateDbContextAsync())
         {
-            count = await db.DurableChangeSets.LongCountAsync();
-            await db.GetService<IMigrator>().MigrateAsync("20261122081845_PersistUnconfirmedImportCorrection");
+            Assert.Empty(await arrange.DurablePlans.AsNoTracking().ToArrayAsync());
+            await arrange.GetService<IMigrator>().MigrateAsync(targetMigration);
+            migrations = (await arrange.Database.GetAppliedMigrationsAsync()).ToArray();
+            Assert.Equal(targetMigration, migrations[^1]);
+            planTable = await arrange.Database.SqlQueryRaw<long>(
+                """SELECT 'deployment_plans'::regclass::oid::bigint AS "Value" """).SingleAsync();
+            await using var transaction = await arrange.Database.BeginTransactionAsync();
+            await arrange.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO deployment_change_sets (id, environment_record_id, application_record_id, revision_number,
+                    expected_absence, created_at, actor_id, import_intent_json)
+                VALUES ({change}, {environment}, {application}, {revision}, true, {acceptedAt}, {plan.ActorId}, {intent});
+                INSERT INTO deployment_plans (id, change_set_id, environment_record_id, environment_key, application_record_id,
+                    revision_number, snapshot_format_version, provider_inputs_json, configuration_json, graph_json, fingerprint, created_at, expires_at, actor_id)
+                VALUES ({historicalPlan}, {change}, {environment}, {environmentKey}, {application}, {revision},
+                    {DurableInputStorage.Version}, {providers}, {configuration}, {graph}, {plan.Fingerprint}, {acceptedAt}, {plan.ExpiresAt}, {plan.ActorId});
+                INSERT INTO application_deployments (id, environment_record_id, application_record_id, desired_generation, concurrency_token)
+                VALUES ({deployment}, {environment}, {application}, 1, 1);
+                INSERT INTO application_deployment_generations (deployment_id, generation, environment_record_id, environment_key,
+                    application_record_id, revision_number, change_set_id, plan_id, snapshot_format_version, provider_inputs_json,
+                    configuration_json, graph_json, fingerprint, accepted_at, actor_id, presence)
+                VALUES ({deployment}, 1, {environment}, {environmentKey}, {application}, {revision}, {change}, {historicalPlan},
+                    {DurableInputStorage.Version}, {providers}, {configuration}, {graph}, {plan.Fingerprint}, {acceptedAt}, {plan.ActorId}, 'Present');
+                INSERT INTO change_set_commits (change_set_id, plan_id, deployment_id, generation, committed_at, actor_id)
+                VALUES ({change}, {historicalPlan}, {deployment}, 1, {acceptedAt}, {plan.ActorId});
+                """);
+            foreach (var node in plan.Graph.Nodes)
+                await arrange.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO durable_create_operations (deployment_id, generation, operation_id, state, attempt_number, created_at)
+                    VALUES ({deployment}, 1, {node.Id.Value}, 'Pending', 0, {acceptedAt})
+                    """);
+            await transaction.CommitAsync();
         }
-        await using (var act = Services(connection, boundary))
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
+        Assert.Equal(reason, failure.Message);
+        await using var catalog = await factory.CreateDbContextAsync();
+        Assert.Equal(migrations, (await catalog.Database.GetAppliedMigrationsAsync()).ToArray());
+        Assert.Equal(planTable, await catalog.Database.SqlQueryRaw<long>(
+            """SELECT 'deployment_plans'::regclass::oid::bigint AS "Value" """).SingleAsync());
+        Assert.Equal(1, await catalog.DurablePlans.LongCountAsync());
+        Assert.True(await catalog.Database.SqlQuery<bool>($"""
+            SELECT import_intent_json IS NOT DISTINCT FROM {intent} AS "Value" FROM deployment_change_sets WHERE id = {change}
+            """).SingleAsync());
+        if (mode == ResourceAcquisitionMode.Reference)
         {
-            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => act.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
-            Assert.Contains("explicitly initialized fresh catalog", failure.Message, StringComparison.Ordinal);
+            Assert.Equal(0, await catalog.ResourceObservationReceipts.CountAsync());
+            Assert.Equal(0, await catalog.ResourceIdentityClaims.CountAsync());
+            Assert.False(await catalog.Database.SqlQueryRaw<bool>("""
+                SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+                    AND table_name = 'resource_identity_claims' AND column_name = 'sharing_json') AS "Value"
+                """).SingleAsync());
         }
-        await using var verify = Services(connection, boundary);
-        await using var catalog = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
-        Assert.Equal(count, await catalog.DurableChangeSets.LongCountAsync());
-        Assert.DoesNotContain(await catalog.Database.GetAppliedMigrationsAsync(), x => x.EndsWith("_ResourceObservationKernel", StringComparison.Ordinal));
+        Assert.Equal(graph, await catalog.Database.SqlQuery<string>($"""
+            SELECT p.graph_json AS "Value" FROM deployment_plans p
+            JOIN change_set_commits c ON c.plan_id = p.id AND c.change_set_id = p.change_set_id
+            JOIN application_deployment_generations g ON g.deployment_id = c.deployment_id AND g.generation = c.generation
+            WHERE p.id = {historicalPlan} AND p.change_set_id = {change} AND c.deployment_id = {deployment}
+                AND g.plan_id = p.id AND g.graph_json = p.graph_json AND g.fingerprint = p.fingerprint
+            """).SingleAsync());
+        Assert.All(await catalog.DurableOperations.AsNoTracking().Select(x => new { x.State, x.AttemptNumber }).ToArrayAsync(),
+            operation => Assert.Equal(("Pending", 0L), (operation.State, operation.AttemptNumber)));
+        Assert.Equal(0, await catalog.DurableOperationAttempts.CountAsync());
         Assert.Equal(0, boundary.Observations);
     }
     private sealed class CommitFault(bool beforeCommit, CancellationTokenSource cancellation) : DbTransactionInterceptor
@@ -623,9 +720,9 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
     internal sealed record SharingDecisionDocument(string Group, string Identity, long Revision);
     private static DurableActionPayload SharingRequest(string group) => new("test.sharing-request/v1",
         JsonSerializer.Serialize(new SharingRequestDocument(group), CapabilityJsonContext.Default.SharingRequestDocument));
-    private sealed class Clock : TimeProvider
+    private sealed class Clock(DateTimeOffset? now = null) : TimeProvider
     {
-        public override DateTimeOffset GetUtcNow() => new(2026, 11, 23, 0, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => now ?? new(2026, 11, 23, 0, 0, 0, TimeSpan.Zero);
     }
     private sealed class Ready : IProviderRevisionPreflight
     {

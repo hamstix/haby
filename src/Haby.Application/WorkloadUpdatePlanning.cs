@@ -8,7 +8,6 @@ namespace Haby.Application;
 // Planning capability only. Implementing this interface confers no dispatch authority.
 internal interface IInternalWorkloadUpdatePlanner
 {
-    string? RetainedIdentitySource(DurableActionPayload delta) => null;
     DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt);
 }
 
@@ -22,20 +21,20 @@ internal sealed class WorkloadUpdateRefusedException(WorkloadUpdateRefusal reaso
 // Target documents are obligations, never invented revision IDs or permissions.
 internal sealed record WorkloadUpdateMember(string Component, string Workload, Guid ManagedIdentity,
     string TargetContract, int TargetFormat, string TargetPayload, string Operation, Guid Attempt,
-    Guid? Observation, DurableActionPayload Delta, string[] PrepareDocuments)
-{
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? ActivateIdentityFromRole { get; init; }
-}
+    Guid? Observation, DurableActionPayload Delta, string[] PrepareDocuments);
 internal sealed record WorkloadUpdateObject(Guid ManagedIdentity, string Role, string Contract, int Format,
     string Payload, long OriginGeneration, string OriginOperation);
 internal sealed record WorkloadUpdateBinding(Guid Id, Guid ManagedIdentity, Guid Token, string Contract, int Format, string Payload);
 internal sealed record WorkloadUpdatePublication(Guid Permission, Guid Binding, Guid Revision, Guid PermissionToken,
     Guid BindingToken, string Request, Guid Receipt, string ReceiptHash);
 internal sealed record WorkloadUpdateDocument(int Version, Guid Deployment, long BaselineGeneration, long TargetGeneration, Guid Plan,
-    Guid ChangeSet, string Fingerprint, Guid Completion, string CompletionHash, WorkloadUpdateMember[] Members,
+    string Fingerprint, Guid Completion, string CompletionHash, WorkloadUpdateMember[] Members,
     WorkloadUpdateObject[] RetainedObjects, WorkloadUpdateBinding[] RetainedBindings,
-    WorkloadUpdatePublication[] RetainedPublications, WorkloadUpdatePublication[] ObsoletePublications);
+    WorkloadUpdatePublication[] RetainedPublications, WorkloadUpdatePublication[] ObsoletePublications)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ReplacedDesiredGeneration { get; init; }
+}
 
 internal sealed class WorkloadUpdateInventory
 {
@@ -43,13 +42,15 @@ internal sealed class WorkloadUpdateInventory
     internal WorkloadUpdateInventory(WorkloadUpdateDocument document)
     {
         if (document.Version != 1 || document.Deployment == Guid.Empty || document.BaselineGeneration < 1 ||
-            document.TargetGeneration < document.BaselineGeneration || document.TargetGeneration > document.BaselineGeneration + 1 ||
-            document.Plan == Guid.Empty || document.ChangeSet == Guid.Empty || document.Completion == Guid.Empty ||
+            document.TargetGeneration < document.BaselineGeneration ||
+            (document.ReplacedDesiredGeneration is null ? document.TargetGeneration > document.BaselineGeneration + 1 :
+                document.ReplacedDesiredGeneration != document.BaselineGeneration + 1 ||
+                document.TargetGeneration != document.ReplacedDesiredGeneration + 1) ||
+            document.Plan == Guid.Empty || document.Completion == Guid.Empty ||
             !InitialRetirementInventory.Hash(document.CompletionHash) || document.Fingerprint is not { Length: 67 } ||
             document.Members is not { Length: > 0 and <= 512 } || document.RetainedObjects is not { Length: <= 1024 } ||
             document.RetainedBindings is not { Length: <= 512 } || document.RetainedPublications is not { Length: <= 512 } || document.ObsoletePublications is not { Length: <= 512 } ||
-            document.Members.Any(x => x.ManagedIdentity == Guid.Empty || x.Attempt == Guid.Empty || x.Delta is null || x.PrepareDocuments is null ||
-                x.ActivateIdentityFromRole is { Length: 0 or > 128 }) ||
+            document.Members.Any(x => x.ManagedIdentity == Guid.Empty || x.Attempt == Guid.Empty || x.Delta is null || x.PrepareDocuments is null) ||
             document.Members.Select(x => (x.Component, x.Workload)).Distinct().Count() != document.Members.Length)
             throw new InvalidDataException("Invalid Workload update inventory.");
         json = JsonSerializer.Serialize(document, WorkloadUpdateMetadata.Default.WorkloadUpdateDocument);

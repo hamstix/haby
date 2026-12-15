@@ -12,7 +12,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
-using ImportStatus = Haby.Operator.Contracts.ResourceImportRequestStatus;
 
 namespace Haby.PostgreSql.IntegrationTests;
 
@@ -22,7 +21,14 @@ public sealed partial class ResourceReferenceKernelTests
         new("credential-sample/v1", "credential-sample.configuration/v1", "credential-sample.impl/v1");
 
     [Fact]
-    public async Task Public_credentialless_import_keeps_exact_request_and_observes_existing_state_after_restart()
+    public Task Public_credentialless_import_keeps_exact_request_and_observes_existing_state_after_restart() =>
+        CredentiallessImportAsync();
+
+    [Fact]
+    public Task Direct_credentialless_Plan_cannot_observe_after_current_SystemAccess_revocation() =>
+        CredentiallessImportAsync(revokeBeforeExecute: true);
+
+    private async Task CredentiallessImportAsync(bool revokeBeforeExecute = false)
     {
         var catalog = await CreateDatabaseAsync("credentialless_catalog_");
         var external = await CreateDatabaseAsync("credentialless_source_");
@@ -103,8 +109,6 @@ public sealed partial class ResourceReferenceKernelTests
             services.AddSingleton<IExternalOperationOutputContract>(new Evidence(ResourceAcquisitionMode.ImportUseAndRetain, action: boundary.CredentiallessAction));
         }
 
-        CreateResourceImportChangeSetRequest request;
-        CreateChangeSetRequest linked;
         DurableCommitSummary commit;
         string executionId;
         string credential;
@@ -158,52 +162,56 @@ public sealed partial class ResourceReferenceKernelTests
                     """)
             });
             Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
-            request = new()
-            {
-                RequestId = Guid.NewGuid().ToString("D"),
-                EnvironmentRecordId = env.Environment.RecordId,
-                Reference = imported.Created.Revision.Reference,
-                InputFormat = CredentiallessPreparer.Format,
-                InputJson = ByteString.CopyFromUtf8(Payload("sample-owned").Json),
-                Credentialless = true
-            };
-            var supplied = request.Clone(); supplied.CredentialMaterial = ByteString.CopyFromUtf8("must-not-stage");
-            Assert.Equal(ImportStatus.InvalidInput, (await client.StageResourceImportAsync(supplied)).Status);
-            var absent = request.Clone(); absent.Credentialless = false;
-            Assert.Equal(ImportStatus.InvalidInput, (await client.StageResourceImportAsync(absent)).Status);
-            var unsupported = request.Clone(); unsupported.InputFormat = "test.unsupported/v1";
-            Assert.Equal(ImportStatus.ImportNotSupported, (await client.StageResourceImportAsync(unsupported)).Status);
-            var other = await client.CreateEnvironmentAsync(new() { Name = "other" });
-            Assert.Equal(EnvironmentStatus.Created, other.Status);
-            var unbound = request.Clone(); unbound.EnvironmentRecordId = other.Environment.RecordId;
-            Assert.Equal(ImportStatus.SecretUnavailable, (await client.StageResourceImportAsync(unbound)).Status);
-            Assert.Equal(ImportStatus.NotFound, (await client.GetResourceImportRequestAsync(new() { RequestId = request.RequestId })).Status);
-            Assert.Equal(0, preparations);
-            var staged = await client.StageResourceImportAsync(request);
-            Assert.Equal(ImportStatus.Pending, staged.Status);
-            Assert.True(staged.Request.Credentialless);
-            Assert.Empty(staged.Request.CredentialResourceId);
-            linked = new()
+            var request = new CreatePlanRequest
             {
                 EnvironmentId = "pilot",
-                Reference = request.Reference,
+                Reference = imported.Created.Revision.Reference,
                 Precondition = PlanningPrecondition.ExpectedAbsence,
-                Acquisitions = new()
+                Acquisitions = new() { Imports = { new PlanImportGroup
+                {
+                    Resources = { Referenced.Value }, Credentialless = true,
+                    Input = new() { Format = CredentiallessPreparer.Format, Json = Payload("sample-owned").Json }
+                } } }
             };
-            linked.Acquisitions.Resources.Add(new ResourceAcquisitionMember
-            { Resource = Referenced.Value, Mode = AcquisitionMode.ImportUseAndRetain, ImportRequestId = request.RequestId });
-            var foreign = linked.Clone(); foreign.EnvironmentId = "other";
-            Assert.Equal(PlanningStatus.ImportNotSupported, (await client.CreateChangeSetAsync(foreign)).Status);
-            var change = await client.CreateChangeSetAsync(linked);
-            Assert.Equal(PlanningStatus.Created, change.Status);
-            var plan = await client.CreatePlanAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId });
-            Assert.Equal(PlanningStatus.Planned, plan.Status);
-            Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
-            var accepted = await client.CommitDesiredStateAsync(new() { ChangeSetId = change.ChangeSet.ChangeSetId, PlanId = plan.Plan.PlanId });
+            var supplied = request.Clone(); supplied.Acquisitions.ProtectedInputs.Add(new PlanProtectedInput { Name = "unused", Material = ByteString.CopyFromUtf8("must-not-stage") });
+            Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(supplied)).Status);
+            var absent = request.Clone(); absent.Acquisitions.Imports[0].ClearCredentialMode();
+            Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(absent)).Status);
+            var unsupported = request.Clone(); unsupported.Acquisitions.Imports[0].Input.Format = "test.unsupported/v1";
+            Assert.Equal(PlanningStatus.ImportNotSupported, (await client.CreatePlanAsync(unsupported)).Status);
+            var other = await client.CreateEnvironmentAsync(new() { Name = "other" });
+            Assert.Equal(EnvironmentStatus.Created, other.Status);
+            var unbound = request.Clone(); unbound.EnvironmentId = "other";
+            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(unbound)).Status);
+            Assert.Equal(0, preparations);
+            var planned = await client.CreatePlanAsync(request);
+            Assert.Equal(PlanningStatus.Planned, planned.Status);
+            var plan = new PlanRequest { PlanId = planned.Plan.PlanId };
+            Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(plan)).Status);
+            var accepted = await client.CommitPlanAsync(plan);
             Assert.Equal(CommitStatus.Committed, accepted.Status);
             commit = accepted.Commit;
+            if (revokeBeforeExecute)
+            {
+                var revoked = await client.RevokeSharedCredentialUseAsync(new()
+                {
+                    Environment = "pilot", ProviderInstanceId = instance.ToString(), Revision = 1, Slot = "credential",
+                    Use = "SystemAccess", SecretId = system.SecretId.ToString(), SecretVersionId = system.SecretVersionId.ToString()
+                });
+                Assert.Equal("Revoked", revoked.Status);
+            }
             var executed = await client.ExecuteGenerationAsync(new()
             { DeploymentId = commit.DeploymentId, Generation = commit.Generation });
+            if (revokeBeforeExecute)
+            {
+                Assert.NotEqual(GenerationExecutionStatus.Succeeded, executed.Status);
+                Assert.Equal(0, verified);
+                await using var stopped = await host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+                Assert.Null((await stopped.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                Assert.Empty(await stopped.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
+                Assert.Empty(await stopped.ProtectedApplicationCredentials.AsNoTracking().Select(x => x.Id).ToArrayAsync());
+                return;
+            }
             Assert.Equal(GenerationExecutionStatus.Succeeded, executed.Status);
             executionId = executed.ExecutionId;
             Assert.Equal(1, verified);
@@ -216,15 +224,9 @@ public sealed partial class ResourceReferenceKernelTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
         using var fresh = GrpcChannel.ForAddress(restarted.Urls.Single());
         var replay = OperatorTestCredentials.Client(fresh, credential);
-        var lookup = await replay.GetResourceImportRequestAsync(new() { RequestId = request.RequestId });
-        Assert.Equal(ImportStatus.Created, lookup.Status);
-        Assert.True(lookup.Request.Credentialless);
-        Assert.Empty(lookup.Request.CredentialResourceId);
-        Assert.Equal(commit.ChangeSetId, lookup.Request.ChangeSetId);
-        var changed = request.Clone(); changed.InputJson = ByteString.CopyFromUtf8(Payload("different").Json);
-        Assert.Equal(ImportStatus.Conflict, (await replay.StageResourceImportAsync(changed)).Status);
-        Assert.Equal(ImportStatus.Created, (await replay.StageResourceImportAsync(request)).Status);
-        Assert.Equal(commit.ChangeSetId, (await replay.CreateChangeSetAsync(linked)).ChangeSet.ChangeSetId);
+        var acceptedAgain = await replay.CommitPlanAsync(new PlanRequest { PlanId = commit.PlanId });
+        Assert.Equal(CommitStatus.Committed, acceptedAgain.Status);
+        Assert.Equal(commit, acceptedAgain.Commit);
         var repeated = await replay.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = commit.Generation });
         Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, repeated.Status);
         Assert.Equal(executionId, repeated.ExecutionId);
@@ -232,16 +234,15 @@ public sealed partial class ResourceReferenceKernelTests
         Assert.Equal(1, preparations);
         Assert.Equal(1, verified);
         await using var verify = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
-        var row = await verify.OperatorImportRequestRecords.AsNoTracking().SingleAsync();
-        Assert.True(row.Credentialless);
-        Assert.Equal(CredentiallessPreparer.Format, row.CredentiallessInputFormat);
-        Assert.Null(row.CredentialResource);
-        Assert.Null(row.StagedCredential);
+
+        var group = Assert.Single(await verify.DirectPlanImportGroups.AsNoTracking().ToArrayAsync());
+        Assert.Equal(CredentiallessPreparer.Format, group.CredentiallessFormat);
+        Assert.Null(group.CredentialResource);
+        Assert.Contains(Fingerprint(existing!), group.Input, StringComparison.Ordinal);
         Assert.Single(await verify.Secrets.AsNoTracking().ToArrayAsync()); // Only the independently arranged SystemAccess secret.
         Assert.Empty(await verify.ProtectedApplicationCredentials.AsNoTracking().ToArrayAsync());
         Assert.Empty(await verify.ProtectedCredentialOwners.AsNoTracking().ToArrayAsync());
         Assert.Single(await verify.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
-        Assert.Contains(Fingerprint(existing!), row.Input, StringComparison.Ordinal);
         var management = await verify.ResourceManagement.AsNoTracking().SingleAsync();
         Assert.Equal(ResourceOrigin.Imported, management.Origin);
         Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, management.Authority);
@@ -265,9 +266,6 @@ public sealed partial class ResourceReferenceKernelTests
         internal const string Format = "test.credentialless-import/v1";
         public string InputFormat => Format;
         public bool SupportsCredentialless => true;
-        public bool MatchesPreparedRequest(ResourceImportPreparationRequest request, OperatorImportRequestBinding binding) =>
-            Decode(binding.Input.Resources.Single().Input) is { PhysicalFingerprint: not null } prepared &&
-            request.Input.Json == Payload(prepared.Identity).Json;
         public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
             NormalizedManifestSpec spec, CancellationToken token)
         {
