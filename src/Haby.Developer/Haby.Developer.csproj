@@ -16,7 +16,7 @@
     <Compile Include="../habyctl/SecretInput.cs" Link="SecretInput.cs" />
     <Compile Include="../Haby.Application/DeveloperCredential.cs" Link="DeveloperCredential.cs" />
     <ProjectReference Include="../Haby.Domain/Haby.Domain.csproj" />
-    <ProjectReference Include="../Haby.Configuration.Contracts/Haby.Configuration.Contracts.csproj" />
+    <ProjectReference Include="../Haby.Developer.Contracts/Haby.Developer.Contracts.csproj" />
     <PackageReference Include="Grpc.Net.Client" />
     <PackageReference Include="System.CommandLine" />
     <PackageReference Include="YamlDotNet" />
