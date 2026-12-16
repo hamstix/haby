@@ -105,7 +105,7 @@ public sealed partial class PostgreSqlPairImportTests
                     var wrong = await client.CommitPlanAsync(new() { PlanId = oldPlanId });
                     Assert.Equal(CommitStatus.Committed, wrong.Status);
                     Assert.Equal(1, wrong.Commit.Generation);
-                    Assert.Equal(GenerationExecutionStatus.Failed, (await ExecutePublic(host, client, wrong.Commit, false)).Status);
+                    await ExecutePublic(host, client, wrong.Commit, success: false);
                     expected = wrong.Commit.Generation;
                 }
                 var corrected = await PlanPublic(host, client, pair.Password, expected);
@@ -116,7 +116,8 @@ public sealed partial class PostgreSqlPairImportTests
                     Assert.Equal(StatusCode.Unavailable, (await Assert.ThrowsAsync<RpcException>(
                         async () => await client.CommitPlanAsync(new() { PlanId = committedPlanId }))).StatusCode);
                 else
-                    using (await Cli(host, ["plan", "commit", committedPlanId], null, 3)) { }
+                    Assert.True(string.IsNullOrWhiteSpace(await RunCli(host, ["plan", "commit", committedPlanId], null, 3)),
+                        "Lost native Commit response unexpectedly contained output.");
                 Assert.True(lose.Thrown);
                 accepted = await client.CommitPlanAsync(new() { PlanId = committedPlanId });
                 Assert.Equal(CommitStatus.Committed, accepted.Status);
@@ -131,7 +132,7 @@ public sealed partial class PostgreSqlPairImportTests
                     using (await Cli(host, ["plan", "commit", committedPlanId], null, 0)) { }
                 var commit = await client.CommitPlanAsync(new() { PlanId = committedPlanId });
                 Assert.Equal(accepted.Commit, commit.Commit);
-                Assert.Equal(GenerationExecutionStatus.Succeeded, (await ExecutePublic(host, client, commit.Commit, true)).Status);
+                await ExecutePublic(host, client, commit.Commit, success: true);
                 if (postCommit)
                 {
                     var inert = await client.CommitPlanAsync(new() { PlanId = oldPlanId });
@@ -215,7 +216,7 @@ public sealed partial class PostgreSqlPairImportTests
                         ? new[] { "--expected-generation", desired.ToString(System.Globalization.CultureInfo.InvariantCulture) }
                         : new[] { "--expected-absence" };
                     using var result = await Cli(host, ["plan", "create", reference.ApplicationRecordId,
-                        reference.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture), "--environment", "pilot",
+                        reference.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
                         "--acquisitions", inputPath, "--stdin", .. precondition], password, 0);
                     plan = await client.GetPlanAsync(new() { PlanId = result.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()! });
                     using var check = await Cli(host, ["plan", "check", plan.Plan.PlanId], null, 0);
@@ -234,16 +235,47 @@ public sealed partial class PostgreSqlPairImportTests
                     Assert.Equal(PlanningStatus.Planned, plan.Status);
                 }
                 Assert.NotNull(plan.Plan);
+                Assert.Equal("pilot", plan.Plan.EnvironmentId);
                 Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
                 return plan;
             }
-            async Task<GenerationExecutionReply> ExecutePublic(WebApplication host, ManifestOperator.ManifestOperatorClient client, DurableCommitSummary commit, bool success)
+            async Task ExecutePublic(WebApplication host, ManifestOperator.ManifestOperatorClient client, DurableCommitSummary commit, bool success)
             {
-                if (binary is not null)
-                { using var result = await Cli(host, ["deployment", "generation", "execute", commit.DeploymentId, commit.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture)], null, success ? 0 : 1); }
-                return await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = commit.Generation });
+                var request = new GenerationRequest { DeploymentId = commit.DeploymentId, Generation = commit.Generation };
+                if (binary is null)
+                {
+                    Assert.Equal(success ? GenerationExecutionStatus.Succeeded : GenerationExecutionStatus.Failed,
+                        (await client.ExecuteGenerationAsync(request)).Status);
+                    return;
+                }
+
+                using var result = await Cli(host, ["deployment", "generation", "execute", request.DeploymentId,
+                    request.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture)], null, success ? 0 : 1);
+                Assert.Equal(success ? "succeeded" : "failed", result.RootElement.GetProperty("outcome"u8).GetString());
+                var progress = result.RootElement.GetProperty("data"u8).GetProperty("progress"u8);
+                Assert.Equal(request.DeploymentId, progress.GetProperty("deploymentId"u8).GetString());
+                Assert.Equal(request.Generation, progress.GetProperty("generation"u8).GetInt64());
+
+                var saved = await client.GetGenerationAsync(request);
+                Assert.Equal(CommitStatus.Found, saved.Status);
+                Assert.Equal(request.DeploymentId, saved.Progress.DeploymentId);
+                Assert.Equal(request.Generation, saved.Progress.Generation);
+                if (success)
+                {
+                    Assert.Equal(request.Generation, progress.GetProperty("appliedGeneration"u8).GetInt64());
+                    Assert.Equal(request.Generation, saved.Progress.AppliedGeneration);
+                }
+                else
+                {
+                    Assert.False(saved.Progress.HasAppliedGeneration);
+                    Assert.Contains(saved.Progress.Nodes, node => node.Operation.State == OperationState.Failed);
+                }
             }
-            async Task<JsonDocument> Cli(WebApplication host, List<string> arguments, string? password, int expected)
+
+            async Task<JsonDocument> Cli(WebApplication host, List<string> arguments, string? password, int expected) =>
+                JsonDocument.Parse(await RunCli(host, arguments, password, expected));
+
+            async Task<string> RunCli(WebApplication host, List<string> arguments, string? password, int expected)
             {
                 await OperatorTestCredentials.WriteConfigAsync(configPath, host.Urls.Single());
                 var start = new ProcessStartInfo(binary!) { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
@@ -264,7 +296,7 @@ public sealed partial class PostgreSqlPairImportTests
                 var text = await stdout; var error = await stderr;
                 Assert.False((text + error).Contains(pair.Password, StringComparison.Ordinal) || (text + error).Contains(rejected, StringComparison.Ordinal), "CLI disclosed password material.");
                 Assert.Equal(expected, process.ExitCode);
-                return JsonDocument.Parse(text);
+                return text;
             }
         }
         finally
