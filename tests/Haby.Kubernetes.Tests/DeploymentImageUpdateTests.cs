@@ -111,6 +111,44 @@ public sealed class DeploymentImageUpdateTests
         Assert.Equal(!changed, WorkloadUpdateInputs.Same(baseline, target));
     }
     [Fact]
+    public void Same_version_frozen_parameter_change_preserves_the_workload_and_receipt()
+    {
+        var current = InternalDeploymentPlacementTests.Contexts(false, configured: true)[0];
+        DurablePlanningInputs Frozen(bool enabled, string? container = null) => Target(current, root =>
+        {
+            root["spec"]!["parameters"]!["enabled"] = JsonNode.Parse("""{"kind":"boolean","description":null,"default":null}"""u8);
+            root["spec"]!["components"]!["api"]!["documents"]!["settings"]!["parameterProjections"] =
+                JsonNode.Parse("""[{"parameter":"enabled","path":"/Enabled"}]"""u8);
+            if (container is not null) Properties(root)["containerName"] = Value(container);
+        }, revisionNumber: current.Inputs.Revision.RevisionNumber.Value, assignments: new Dictionary<ApplicationParameterKey, ConfigurationValue>
+        {
+            [new(null, ManifestLocalId.Create("enabled"))] = new ConfigurationBoolean(enabled)
+        });
+
+        current = current with { Inputs = Frozen(false) };
+        var target = Frozen(true);
+        var before = InternalDeploymentAction.Resolve(current);
+        var bootstrap = new RuntimeBootstrap(1, Guid.CreateVersion7().ToString("D"),
+            ImmutableSortedDictionary<string, string>.Empty.Add("settings", Guid.CreateVersion7().ToString("D")),
+            RuntimeBootstrap.TokenPath, before.Placement.Declaration.RuntimeConfiguration!);
+        var runtime = new DeploymentRuntime(before.Objects.Single(x => x.Kind == "ServiceAccount").Name, "account-uid",
+            $"urn:haby:{Guid.CreateVersion7():D}:{before.Provider.Instance}", RuntimeBootstrapCodec.Encode(bootstrap));
+        var original = DeploymentIntents.Prepare(before, Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker, runtime: runtime);
+        var intentJson = DeploymentIntents.Encode(original);
+        var receiptJson = DeploymentIntents.Encode(Receipt(original));
+        var captured = DeploymentImageUpdate.Capture(current, target, current.ApplicationVersion, intentJson, receiptJson);
+        Assert.Equal("UnchangedImage", captured.Classification);
+        Assert.Equal(captured.PreviousImage, captured.TargetImage);
+        Assert.Equal("original-uid", captured.Uid);
+        Assert.Equal(receiptJson, captured.PreviousReceipt);
+        Assert.Throws<WorkloadUpdateRefusedException>(() =>
+            DeploymentImageUpdate.Capture(current, Frozen(true, "different"), current.ApplicationVersion, intentJson, receiptJson));
+        Assert.Throws<WorkloadUpdateRefusedException>(() =>
+            DeploymentImageUpdate.Capture(current, target, "different-version", intentJson, receiptJson));
+    }
+
+    [Fact]
     public void Reordered_maps_and_a_new_source_revision_preserve_semantic_inputs()
     {
         var context = InternalDeploymentPlacementTests.Contexts(false)[0];
@@ -541,7 +579,8 @@ public sealed class DeploymentImageUpdateTests
 
     private static JsonObject Value(string text) => new() { ["kind"] = "string", ["value"] = text };
     private static JsonObject Properties(JsonNode root) => root["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["members"]!.AsObject();
-    private static DurablePlanningInputs Target(InternalActionContext context, Action<JsonNode> change, bool rebuildProviders = false, long revisionNumber = 2)
+    private static DurablePlanningInputs Target(InternalActionContext context, Action<JsonNode> change, bool rebuildProviders = false,
+        long revisionNumber = 2, IReadOnlyDictionary<ApplicationParameterKey, ConfigurationValue>? assignments = null)
     {
         var root = JsonNode.Parse(NormalizedSnapshotCodec.Encode(context.Inputs.Providers.Declaration))!;
         change(root);
@@ -549,7 +588,8 @@ public sealed class DeploymentImageUpdateTests
             context.Inputs.Providers.Declaration.NormalizedModelVersion, context.Inputs.Providers.Declaration.ApplicationId.Value, NormalizedSnapshotCodec.FormatVersion);
         var reference = ManifestRevisionRef.Create(context.Inputs.Revision.ApplicationRecordId, ManifestRevisionNumber.Create(revisionNumber));
         var scopes = ConfigurationPlanningSnapshot.Targets(manifest).Select(t => new ConfigurationPlanningScope(t, null, new(t, [])));
-        var configuration = ConfigurationPlanningSnapshot.Prepare(reference, manifest, scopes, []).Snapshot!;
+        var parameters = assignments is null ? null : ParameterPlanningSnapshot.Resolve(manifest, context.Inputs.EnvironmentKey, assignments).Snapshot;
+        var configuration = ConfigurationPlanningSnapshot.PrepareCore(reference, manifest, scopes, [], parameters: parameters).Snapshot!;
         var entries = context.Inputs.Providers.Entries.Values.ToArray();
         if (rebuildProviders)
             entries = manifest.Spec.Components.SelectMany(c => c.Value.Workloads.Select(w =>

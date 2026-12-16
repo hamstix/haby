@@ -21,9 +21,21 @@ public sealed class ComposeConfigurationDocument(ConfigurationRenderingCatalog r
     {
         var layout = frozen.Layouts.SingleOrDefault(x => x.Component == target.Component);
         var document = layout?.Documents.SingleOrDefault(x => x.Definition.Id == target.Document)?.Definition;
-        if (layout is null || document is null || document.Format != StructuredDocumentFormat.Json || frozen.Manifest.Spec.Parameters.Count != 0 ||
+        if (layout is null || document is null || document.Format != StructuredDocumentFormat.Json ||
             !Static(document.Template)) return null;
         var projections = new List<ConfigurationProjection>();
+        if (frozen.Manifest.Spec.Components[target.Component].Documents.TryGetValue(target.Document, out var declared) &&
+            declared is NormalizedStructuredDocument { ParameterProjections.Count: > 0 } parameterDocument)
+        {
+            if (frozen.Parameters is not { } parameterInputs) return null;
+            var parameters = parameterInputs.Values.Where(x => x.Component == target.Component)
+                .ToDictionary(x => x.Parameter, x => x.Value);
+            foreach (var projection in parameterDocument.ParameterProjections)
+            {
+                if (!parameters.TryGetValue(projection.ParameterRef, out var value)) return null;
+                projections.Add(new(projection.Path.Value, new(value), projection.ParameterRef));
+            }
+        }
         var outputs = new List<ConsumedConfigurationOutput>();
         ConfigurationDocumentCodec.ValidateTree(document.Template);
         foreach (var contribution in layout.Contributions.Where(x => x.Contribution.Document == target.Document))

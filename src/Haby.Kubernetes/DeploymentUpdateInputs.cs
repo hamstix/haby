@@ -20,6 +20,24 @@ internal static partial class WorkloadUpdateInputs
             Semantic(Snapshot(target), correctiveSettings);
     }
 
+    internal static bool ParameterConfigurationChanged(DurablePlanningInputs previous, DurablePlanningInputs target)
+    {
+        if (previous.Revision != target.Revision ||
+            previous.Configuration?.Parameters is not { } before || target.Configuration?.Parameters is not { } after ||
+            before.Values.Select(x => (x.Component, x.Parameter, x.Value))
+                .SequenceEqual(after.Values.Select(x => (x.Component, x.Parameter, x.Value))) ||
+            !SameProviders(previous, target) || !previous.Acquisitions.Resources.SequenceEqual(target.Acquisitions.Resources))
+            return false;
+
+        // Only the frozen parameter inputs may differ. In particular the image, Profile
+        // selection, layout, renderer pins and ordinary Workload properties must match.
+        var baseline = Snapshot(previous);
+        var successor = Snapshot(target);
+        baseline.Remove("parameters");
+        successor.Remove("parameters");
+        return Canonical(baseline) == Canonical(successor);
+    }
+
     private static bool SameProviders(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         previous.Validate(); target.Validate();
