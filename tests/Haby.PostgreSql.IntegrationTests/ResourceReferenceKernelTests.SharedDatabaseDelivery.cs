@@ -190,6 +190,13 @@ public sealed partial class ResourceReferenceKernelTests
             database.Environment == node.References.Environment.ToString() && database.Provider == node.References.ProviderInstance.ToString() &&
             database.Revision == node.References.ConfigurationRevision.Value;
 
+        public SharedCredentialScope? ExportApplicationDelivery(AcceptedOperation accepted, ExternalOperationOutput output,
+            ManifestLocalId? accessProfile) =>
+            accessProfile is null && Validate(accepted.Node, output) && DecodeSharedOutput(output) is { } database
+                ? new(accepted.Inputs.Environment, accepted.Provider.Instance, accepted.Provider.Configuration, DeliverySlot,
+                    SharedCredentialUse.ApplicationDelivery, Secret(database.Secret, database.Version))
+                : null;
+
         public bool ValidateObservationEvidence(AcceptedOperation accepted, DurableActionPayload evidence) =>
             evidence.Format == "test.shared-database-observed/v1" &&
             Validate(accepted.Node, new(DeliveryOutput.Contract, DeliveryOutput.Key, evidence.Json));
@@ -219,7 +226,15 @@ public sealed partial class ResourceReferenceKernelTests
 
     private sealed class ImportedSharedDatabase(IServiceProvider services,
         Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe)
-        : SharedDatabaseAction(ResourceAcquisitionMode.ImportUseAndRetain, services, observe, null), IReadOnlyResourceImportHandler;
+        : SharedDatabaseAction(ResourceAcquisitionMode.ImportUseAndRetain, services, observe, null), IReadOnlyResourceImportHandler,
+            IDurableResourceReusePolicy
+    {
+        public bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
+            DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
+            accepted.Resources.TryGetValue(resource, out var previous) && target.Resources.TryGetValue(resource, out var next) &&
+            previous.Type == next.Type && previous.ProviderRef == next.ProviderRef && previous.DeletionPolicy == next.DeletionPolicy &&
+            previous.Properties.Equals(next.Properties);
+    }
 
     private class SharedDatabaseAction(ResourceAcquisitionMode mode, IServiceProvider services,
         Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe,

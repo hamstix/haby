@@ -12,6 +12,7 @@ public sealed record DurableGenerationProgress(ApplicationDeploymentId Deploymen
     public ResourcesReadyCheckpoint? ResourcesReady { get; init; }
     public long? SupersededByGeneration { get; init; }
     public bool DeferredWorkloadAdvance { get; init; }
+    public bool ConfigurationOnly { get; init; }
     public int Completed => Nodes.Count(n => n.Operation.State == DurableOperationState.Succeeded);
     public int Total => Nodes.Count;
     public DurableNodeProgress? StoppedAt => Nodes.FirstOrDefault(n => n.Operation.State is

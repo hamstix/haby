@@ -6,7 +6,10 @@ namespace Haby.Application;
 
 /// <summary>Server-derived frozen output/projection scope, never accepted from a delivery caller.</summary>
 public sealed record ConfigurationSharedCredentialUse(ConfigurationRenderPin Pin, Guid Attempt,
-    ExternalOperationOutput Output, string Projection, SharedCredentialScope Scope);
+    ExternalOperationOutput Output, string Projection, SharedCredentialScope Scope)
+{
+    internal ApplicationExportSource? Export { get; init; }
+}
 
 /// <summary>Fresh metadata-only checks shared by static and runtime delivery, before any material read.</summary>
 public interface IConfigurationApplicationAuthorization
@@ -53,7 +56,7 @@ internal sealed record ConfigurationResolutionPlan(
         var authorized = new Dictionary<string, AuthorizedConfigurationResolution>(StringComparer.Ordinal);
         var shared = new List<ConfigurationSharedCredentialUse>();
         var nextOutput = 0;
-        var confirmed = new Dictionary<(string Producer, string Contract, string Key), (Guid Attempt, ExternalOperationOutput Output)>();
+        var confirmed = new Dictionary<(DurableOperationKey Producer, string Contract, string Key), (Guid Attempt, ExternalOperationOutput Output)>();
         for (var i = 0; i < layout.BindingRequests.Count; i++)
         {
             token.ThrowIfCancellationRequested();
@@ -67,14 +70,17 @@ internal sealed record ConfigurationResolutionPlan(
             var output = outputs[nextOutput++];
             if (output.Producer != pin.Producer.Value || output.Output.Contract != pin.OutputContract || output.Output.Key != pin.OutputKey)
                 throw new InvalidDataException();
-            var key = (pin.Producer.Value, pin.OutputContract, pin.OutputKey);
+            var export = frozen.ExportFor(request.Binding.Target);
+            if (export is not null && (export.Attempt != output.Attempt || !export.Matches(output.Output))) throw new InvalidDataException();
+            var target = revision.Metadata.Target;
+            var key = (export?.Producer ?? new(target.Deployment, target.Generation, pin.Producer), pin.OutputContract, pin.OutputKey);
             if (confirmed.TryGetValue(key, out var prior) && (prior.Attempt != output.Attempt || prior.Output != output.Output))
                 throw new InvalidDataException();
             confirmed[key] = (output.Attempt, output.Output);
             // Every projection of this request copies the same fragment at materialization.
             if (At(revision.Tree, projections[0].Path) is not ConfigurationDeferredValue)
             {
-                if (!rendering.SupportsOrdinaryDelivery(pin) ||
+                if (export is not null || !rendering.SupportsOrdinaryDelivery(pin) ||
                     projections.Any(p => At(revision.Tree, p.Path) is not { } value || !ConfigurationRenderingCatalog.IsOrdinary(value)))
                     throw new InvalidDataException();
                 continue;
@@ -87,15 +93,16 @@ internal sealed record ConfigurationResolutionPlan(
                 if (At(revision.Tree, projection.Path) is not ConfigurationDeferredValue deferred) throw new InvalidDataException();
                 var bound = adapters[0].Bind(pin, output.Output, deferred) ?? throw new InvalidDataException();
                 SecretDefinition definition;
-                if (bound.Purpose == SecretPurpose.ApplicationLogin && bound.SharedUse is null &&
+                if (export is null && bound.Purpose == SecretPurpose.ApplicationLogin && bound.SharedUse is null &&
                     pin.ProducerAction.Admission.Mode != ResourceAcquisitionMode.Reference)
                     definition = new(new SecretOwner.Resource(new(artifact.Environment,
                         revision.Metadata.Revision.ApplicationRecordId, pin.ResourceLocalId)), bound.Purpose);
                 else if (bound.Purpose == SecretPurpose.SharedApplicationCredential && bound.SharedUse is { Use: SharedCredentialUse.ApplicationDelivery } scope &&
-                    rendering.SupportsSharedApplicationDelivery(pin, scope.Slot) && scope.Environment == artifact.Environment && scope.Reference == bound.Reference)
+                    rendering.SupportsSharedApplicationDelivery(pin, scope.Slot) && scope.Environment == artifact.Environment &&
+                    scope.Reference == bound.Reference && (export is null || export.Delivery == scope))
                 {
                     definition = new(new SecretOwner.Environment(artifact.Environment), bound.Purpose);
-                    shared.Add(new(pin, output.Attempt, output.Output, projection.Path, scope));
+                    shared.Add(new(pin, output.Attempt, output.Output, projection.Path, scope) { Export = export });
                 }
                 else throw new InvalidDataException();
                 if (!rendering.CanFormatDelivery(pin, deferred)) throw new InvalidDataException();

@@ -47,15 +47,16 @@ public sealed class PostgreSqlSharedCredentialAuthority(IDbContextFactory<Manife
     {
         var query = from use in db.ConfigurationSharedUses.AsNoTracking()
                     join document in db.ConfigurationDocuments.AsNoTracking() on use.Document equals document.Id
+                    join deployment in db.ApplicationDeployments.AsNoTracking() on document.DeploymentId equals deployment.Id
                     where use.Provider == binding.ProviderInstanceId && use.Revision == binding.RevisionNumber && use.Slot == binding.Slot &&
                         use.Environment == binding.EnvironmentRecordId && use.Secret == binding.SecretId && use.Version == binding.SecretVersionId && use.Use == binding.Use
-                    select new { Use = use, document.DeploymentId, document.Generation, document.Component, Name = document.Document };
+                    select new { Use = use, deployment.ApplicationRecordId, document.DeploymentId, document.Generation, document.Component, Name = document.Document };
         if (await query.LongCountAsync(token) > maximum || (await query.SumAsync(x => (long?)x.Use.Projection.Length, token) ?? 0) > characterBudget)
             throw new ConfigurationDocumentLimitException();
         var rows = await query.OrderBy(x => x.Use.Document).ThenBy(x => x.Use.ProjectionHash).Select(x => new
         {
             x.Use.Document,
-            x.Use.Application,
+            x.ApplicationRecordId,
             x.Use.Resource,
             x.Use.Association,
             x.Use.Projection,
@@ -70,7 +71,7 @@ public sealed class PostgreSqlSharedCredentialAuthority(IDbContextFactory<Manife
         }).ToArrayAsync(token);
         return rows.Select(x => new SharedCredentialDependency(ConfigurationDocumentRevisionId.Parse(x.Document.ToString()),
             new(ApplicationDeploymentId.Parse(x.DeploymentId.ToString()), DeploymentGeneration.Create(x.Generation), ManifestLocalId.Create(x.Component), ManifestLocalId.Create(x.Name)),
-            ApplicationRecordId.Parse(x.Application.ToString()), ManifestLocalId.Create(x.Resource), x.Association, x.Projection,
+            ApplicationRecordId.Parse(x.ApplicationRecordId.ToString()), ManifestLocalId.Create(x.Resource), x.Association, x.Projection,
             ConfigurationFormatterId.Create(x.Formatter), ManifestLocalId.Create(x.Implementation), x.Active)).ToArray();
     }
 

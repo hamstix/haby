@@ -1,0 +1,63 @@
+using System.Text.Json;
+using Haby.Domain;
+using ApplicationId = Haby.Domain.ApplicationId;
+
+namespace Haby.Application;
+
+internal static class ApplicationExportSourceCodec
+{
+    internal static void Write(Utf8JsonWriter w, ApplicationExportSource source)
+    {
+        if (source.Producer.Generation.Value > source.AppliedGeneration.Value ||
+            source.Attempt == Guid.Empty || source.Association == Guid.Empty ||
+            source.Action.Admission.Mode is not (ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Provision) ||
+            source.Delivery.Use != SharedCredentialUse.ApplicationDelivery || source.Delivery.Slot.Length is < 1 or > 128 ||
+            string.IsNullOrWhiteSpace(source.Delivery.Slot) || source.Delivery.Slot.Any(char.IsControl) ||
+            source.OutputKey.Length is < 1 or > 128 || source.OutputKey.Any(char.IsControl) ||
+            source.OutputFingerprint.Length != 64 || source.OutputFingerprint.Any(c => !Uri.IsHexDigit(c)))
+            throw new InvalidDataException("Invalid frozen Application export evidence.");
+
+        w.WriteStartObject();
+        w.WriteString("owner"u8, source.Owner.Value);
+        w.WriteString("export"u8, source.Export.Value);
+        w.WriteString("contract"u8, source.Contract.Value);
+        w.WriteString("profile"u8, source.AccessProfile?.Value);
+        w.WriteString("application"u8, source.Revision.ApplicationRecordId.ToString());
+        w.WriteNumber("revision"u8, source.Revision.RevisionNumber.Value);
+        w.WriteNumber("applied"u8, source.AppliedGeneration.Value);
+        w.WriteString("deployment"u8, source.Producer.DeploymentId.ToString());
+        w.WriteNumber("source"u8, source.Producer.Generation.Value);
+        w.WriteString("operation"u8, source.Producer.OperationId.Value);
+        w.WriteString("resource"u8, source.Resource.Value);
+        w.WritePropertyName("action"u8);
+        ConfigurationRenderPinCodec.WriteAction(w, source.Action);
+        w.WriteString("output"u8, source.OutputKey);
+        w.WriteString("attempt"u8, source.Attempt);
+        w.WriteString("association"u8, source.Association);
+        w.WriteString("environment"u8, source.Delivery.Environment.ToString());
+        w.WriteString("provider"u8, source.Delivery.Provider.ToString());
+        w.WriteNumber("providerRevision"u8, source.Delivery.Revision.Value);
+        w.WriteString("slot"u8, source.Delivery.Slot);
+        w.WriteString("secret"u8, source.Delivery.Reference.SecretId.ToString());
+        w.WriteString("version"u8, source.Delivery.Reference.SecretVersionId.ToString());
+        w.WriteString("fingerprint"u8, source.OutputFingerprint);
+        w.WriteEndObject();
+    }
+
+    internal static ApplicationExportSource Read(JsonElement e)
+    {
+        string Text(string name) => e.GetProperty(name).GetString() ?? throw new InvalidDataException();
+        long Number(string name) => e.GetProperty(name).GetInt64();
+        var profile = e.GetProperty("profile"u8).GetString();
+        return new(ApplicationId.Create(Text("owner")), ManifestLocalId.Create(Text("export")), OutputContractId.Create(Text("contract")),
+            profile is null ? null : ManifestLocalId.Create(profile),
+            ManifestRevisionRef.Create(ApplicationRecordId.Parse(Text("application")), ManifestRevisionNumber.Create(Number("revision"))),
+            DeploymentGeneration.Create(Number("applied")),
+            new(ApplicationDeploymentId.Parse(Text("deployment")), DeploymentGeneration.Create(Number("source")), OperationId.Create(Text("operation"))),
+            ManifestLocalId.Create(Text("resource")), ConfigurationRenderPinCodec.Action(e.GetProperty("action"u8)), Text("output"),
+            e.GetProperty("attempt"u8).GetGuid(), e.GetProperty("association"u8).GetGuid(),
+            new(EnvironmentRecordId.Parse(Text("environment")), ProviderInstanceId.Parse(Text("provider")),
+                ProviderConfigurationRevisionNumber.Create(Number("providerRevision")), Text("slot"), SharedCredentialUse.ApplicationDelivery,
+                new(SecretId.Parse(Text("secret")), SecretVersionId.Parse(Text("version")))), Text("fingerprint"));
+    }
+}

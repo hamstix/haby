@@ -133,3 +133,43 @@ minimal correction/test. Separate confirmed defects, questions and unverified ri
 Finish with exact-SHA merge-readiness verdict and checks not performed. No duplicate
 coordinator artifact downloads or runtime campaigns. Architect approval and verified
 coordinator merge remain separate; these cards do not authorize bypassing checks.
+
+## Consume an Application export
+
+Use [ADR-073](../adr/0073-declarative-resource-exports.md) to expose a confirmed
+Import or Provision output from its owning Application. The owner declares
+`spec.exports` and the consumer declares an `application-export` Binding with the
+exact owner, export and output contract. Select an existing document projection
+or bind a configuration slot to the registered renderer through a Profile. The
+Binding creates no Resource or login in the consumer.
+
+1. Import the manifests in either order. Commit and execute the owner first and
+   complete any required Workload advance until the owner is Applied.
+2. Create the consumer's ordinary Plan in the same Environment. The Plan review
+   shows the owner, export, contract and shared access. Check is optional.
+   Commit checks the frozen source, including pending owner changes and current
+   shared authorization. Create a fresh Plan if a pin has gone stale.
+3. Execute the consumer and use its usual document delivery mechanism. A
+   Workload uses its configured runtime recipient. A resource-only consumer
+   obtains a grant for its exact document. A valid document credential and
+   live `ApplicationDelivery` eligibility are each required.
+4. To retire an export, remove or move all consumer Bindings, then apply those
+   consumer generations. An accepted removal alone leaves the old Applied
+   dependency active. An owner Commit that returns `exportInUse` lists the
+   affected Applications. An image-only owner update with the same exact
+   connection and authority preserves existing delivery.
+
+Publishing exposes the connection to deployable Applications in the same
+Environment. A consumer inherits the login's actual external privileges.
+Limit the shared login where the Resource is managed. `SystemAccess` permits
+Provider work only. A changed output or secret version requires a new consumer
+Plan.
+
+For Provider authors, opt the exact output contract into exports with the pure
+`ExportApplicationDelivery` method. Return the exact `ApplicationDelivery`
+scope named by the confirmed output only when it satisfies the requested
+`accessProfile`. Leave unsupported profiles unavailable. Use the existing
+shared renderer slot and resolution binding with the same scope. The catalog
+checks the producer, attempt, association, sealed revision, secret reference
+and current use independently. This method receives metadata and performs no
+Provider I/O or secret-material lookup.

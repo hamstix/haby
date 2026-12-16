@@ -67,7 +67,7 @@ public sealed class PostgreSqlConfigurationApplicationAuthorization(IDbContextFa
         ProjectionHash = ResourcesReadyCheckpointCodec.Hash(use.Projection),
         Projection = use.Projection,
         Environment = Guid.Parse(artifact.Environment.ToString()),
-        Application = Guid.Parse(artifact.Revision.Metadata.Revision.ApplicationRecordId.ToString()),
+        Application = Guid.Parse((use.Export?.Revision.ApplicationRecordId ?? artifact.Revision.Metadata.Revision.ApplicationRecordId).ToString()),
         Resource = use.Pin.ResourceLocalId.Value,
         Association = association,
         Provider = Guid.Parse(use.Scope.Provider.ToString()),
@@ -110,7 +110,7 @@ public sealed class PostgreSqlConfigurationApplicationAuthorization(IDbContextFa
         return source;
     }
 
-    private static Task<bool> HasUseAsync(ManifestCatalogDbContext db, SharedCredentialScope scope, CancellationToken token)
+    internal static Task<bool> HasUseAsync(ManifestCatalogDbContext db, SharedCredentialScope scope, CancellationToken token)
     {
         if (scope.Use != SharedCredentialUse.ApplicationDelivery) return Task.FromResult(false);
         var environment = Guid.Parse(scope.Environment.ToString()); var provider = Guid.Parse(scope.Provider.ToString());

@@ -208,10 +208,20 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
             policy.CanAdd(accepted, target, r.Key, inputs, configuration));
 
     public static bool SupportsPilotShape(NormalizedManifestSpec spec) => spec.Resources.Count is > 0 and <= 256 &&
-        spec.Exports.Count == 0 && SupportsConfigurationComponents(spec);
+        SupportsConfigurationComponents(spec, exports: true);
 
-    public static bool SupportsConfigurationComponents(NormalizedManifestSpec spec) => spec.Components.Values.All(c =>
-        c.Workloads.Count == 0 && c.Bindings.Values.All(b => b.Target is NormalizedLocalResourceTarget));
+    public static bool SupportsConfigurationComponents(NormalizedManifestSpec spec) => SupportsConfigurationComponents(spec, exports: false);
+
+    internal static bool SupportsConfigurationComponents(NormalizedManifestSpec spec, bool exports) => spec.Components.Values.All(c =>
+        c.Workloads.Count == 0 && (exports || c.Bindings.Values.All(b => b.Target is NormalizedLocalResourceTarget)));
+
+    internal static bool SupportsExportConfigurationOnly(NormalizedManifestSpec spec, bool hasAcceptedBaseline) =>
+        spec.Resources.Count == 0 && spec.Exports.Count == 0 && SupportsConfigurationComponents(spec, exports: true) &&
+        (hasAcceptedBaseline || spec.Components.Values.Any(c => c.Bindings.Values.Any(b => b.Target is NormalizedApplicationExportTarget)));
+
+    internal static bool IsExportConfigurationOnly(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
+        SupportsExportConfigurationOnly(inputs.Providers.Declaration.Spec, graph.Baseline is not null) &&
+        graph.Nodes.Count == 0 && graph.ReusedResources.Count == 0 && graph.RetainedResources.Count == 0;
 
     // This pilot pins one Provider. A distinct alias is refused, never collapsed to a first match.
     public static ProviderAlias? SingleAlias(NormalizedManifestSpec spec) =>
@@ -277,7 +287,7 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
             if (handler is null) return UnsupportedMode(inputs.Acquisitions.Resource(resource.Key).Mode);
             var valid = handler is IDurableResourcePlanComposer composer && prepared is not null
                 ? composer.Validate(spec, resource.Key, inputs, prepared)
-                : spec.Resources.Count == 1 && SupportsConfigurationComponents(spec) && handler.Validate(resource.Key, resource.Value, inputs);
+                : spec.Resources.Count == 1 && SupportsConfigurationComponents(spec, exports: true) && handler.Validate(resource.Key, resource.Value, inputs);
             if (!valid) return DurablePlanStatus.UnsupportedShape;
             if (!completeInputs) return DurablePlanStatus.PlanInputUnavailable;
             var names = inputs.Providers.Resource(resource.Key).ResourceNaming();

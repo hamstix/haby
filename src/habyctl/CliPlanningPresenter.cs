@@ -12,9 +12,12 @@ internal sealed record CliPlan(string PlanId, string EnvironmentRecordId, string
     public bool RequiresSeparateWorkloadAdvance { get; init; }
     public CliCorrectivePlan? Correction { get; init; }
     public CliWorkloadAcquisition[]? WorkloadAcquisitions { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public CliApplicationExport[]? ApplicationExports { get; init; }
     public CliReusedResource[] ReusedResources { get; init; } = [];
     public CliReusedResource[] RetainedResources { get; init; } = [];
 }
+internal sealed record CliApplicationExport(string OwnerApplicationId, string ExportId, string Contract, string Access);
 internal sealed record CliWorkloadAcquisition(string Format, JsonElement Preview);
 internal sealed record CliReusedResource(string ResourceId, string ManagementId, long SourceGeneration, bool Reintroduced);
 internal sealed record CliPlannedOperation(string OperationId, string ResourceId, string ActionContract, string[] Dependencies)
@@ -67,7 +70,7 @@ internal static partial class PlanningPresentation
                 "profile.document.duplicate" or "profile.document.file-conflict" or "profile.document.invalid-file-name" or
                 "profile.document.not-found" or "profile.document.unsupported" or "profile.revision.not-found" or
                 "render.renderer.unknown" or "render.renderer.unavailable" or "render.formatter.unavailable" or
-                "render.output.incompatible" or "render.producer.unavailable" or "render.options.invalid" or "profile.rule.duplicate" or "profile.secret-reference.unavailable" or "profile.selection.duplicate" or
+                "render.output.incompatible" or "render.export.application-delivery.unavailable" or "render.producer.unavailable" or "render.options.invalid" or "profile.rule.duplicate" or "profile.secret-reference.unavailable" or "profile.selection.duplicate" or
                 "profile.slot.ambiguous" or "profile.slot.duplicate" or "profile.slot.not-found" or "profile.value.unsupported" or
                 "parameter.assignment.incompatible" or "parameter.value.required" or
                 "render.projection.invalid-path" or "render.projection.template-collision" or "render.projection.path-conflict")))
@@ -90,6 +93,11 @@ internal static partial class PlanningPresentation
             RetainedResources = Reuse(plan.RetainedResources),
             Correction = Correction(plan.Correction),
             WorkloadAcquisitions = WorkloadAcquisitions(plan.WorkloadAdoption),
+            ApplicationExports = plan.ApplicationExports.Count == 0 ? null : plan.ApplicationExports.Select(export =>
+                ProfilePresentation.ValidProfileId(export.OwnerApplicationId) && ProfilePresentation.ValidProfileId(export.ExportId) &&
+                export.Contract.Length is > 0 and <= 256 && !export.Contract.Any(char.IsControl) && export.Access == "shared"
+                ? new CliApplicationExport(export.OwnerApplicationId, export.ExportId, export.Contract, export.Access)
+                : throw new InvalidDataException("Invalid Application export preview.")).ToArray(),
             RequiresSeparateWorkloadAdvance = plan.RequiresSeparateWorkloadAdvance
         })
     { ConfigurationErrorCodes = reply.ConfigurationErrorCodes.ToArray() };
@@ -184,6 +192,9 @@ internal sealed partial class CliTextPresenter
                 _output.WriteLine($"Reuse Resource: {resource.ResourceId}; reintroduced: {resource.Reintroduced}; management: {resource.ManagementId}; original generation: {resource.SourceGeneration}");
             foreach (var resource in plan.RetainedResources)
                 _output.WriteLine($"Retain Resource: {resource.ResourceId}; management: {resource.ManagementId}; original generation: {resource.SourceGeneration}; no external deletion or drift check");
+            if (plan.ApplicationExports is { } exports)
+                foreach (var export in exports)
+                    _output.WriteLine($"Application export: {export.OwnerApplicationId}/{export.ExportId}; contract: {export.Contract}; access: {export.Access}");
             PrintWorkloadReview(plan.WorkloadDescription);
             if (plan.WorkloadAcquisitions is { } acquisitions)
                 foreach (var acquisition in acquisitions)

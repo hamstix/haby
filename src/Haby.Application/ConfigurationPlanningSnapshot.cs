@@ -13,14 +13,18 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
     private ConfigurationPlanningSnapshot(ManifestRevisionRef revision, NormalizedApplicationManifest manifest,
         ImmutableArray<ConfigurationPlanningScope> scopes, ImmutableArray<ConfigurationProfileRevision> profiles,
         IReadOnlyList<EffectiveComponentLayout> layouts, IReadOnlyList<ConfigurationRenderPin> pins,
-        IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> secrets, ParameterPlanningSnapshot? parameters)
+        IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> secrets, ParameterPlanningSnapshot? parameters, IReadOnlyList<ApplicationExportSource> exports)
     {
-        Revision = revision; Manifest = manifest; Scopes = scopes; Profiles = profiles; Layouts = layouts; RenderPins = pins; FrozenSecrets = secrets; Parameters = parameters;
+        Revision = revision; Manifest = manifest; Scopes = scopes; Profiles = profiles; Layouts = layouts; RenderPins = pins; FrozenSecrets = secrets; Parameters = parameters; Exports = exports;
     }
 
     public IReadOnlyList<ConfigurationRenderPin> RenderPins { get; }
     public IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> FrozenSecrets { get; }
     public ParameterPlanningSnapshot? Parameters { get; }
+    internal IReadOnlyList<ApplicationExportSource> Exports { get; }
+
+    internal ApplicationExportSource? ExportFor(NormalizedBindingTarget target) => target is NormalizedApplicationExportTarget export
+        ? Exports.Single(source => source.Matches(export)) : null;
     public ManifestRevisionRef Revision { get; }
     public NormalizedApplicationManifest Manifest { get; }
     public IReadOnlyList<ConfigurationPlanningScope> Scopes { get; }
@@ -41,10 +45,17 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
         ManifestRevisionRef revision, NormalizedApplicationManifest manifest,
         IEnumerable<ConfigurationPlanningScope> scopes, IEnumerable<ConfigurationProfileRevision> profiles,
         ConfigurationRenderingCatalog? rendering = null, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null,
-        IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets = null, ParameterPlanningSnapshot? parameters = null)
+        IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets = null, ParameterPlanningSnapshot? parameters = null,
+        IReadOnlyList<ApplicationExportSource>? exports = null)
     {
         if ((parameters is null) != (manifest.Spec.Parameters.Count == 0))
             throw new InvalidDataException("Configuration parameter inputs are unavailable.");
+        var exportTargets = ApplicationExportSource.Targets(manifest).ToArray();
+        var sources = (exports ?? []).OrderBy(x => x.Owner.Value, StringComparer.Ordinal).ThenBy(x => x.Export.Value, StringComparer.Ordinal)
+            .ThenBy(x => x.Contract.Value, StringComparer.Ordinal).ToImmutableArray();
+        if (sources.Length != exportTargets.Length || exportTargets.Any(target => sources.Count(source => source.Matches(target)) != 1) ||
+            sources.Any(source => source.Owner == manifest.ApplicationId))
+            throw new InvalidDataException("Configuration export inputs are unavailable.");
         var targets = Targets(manifest);
         var local = scopes.ToImmutableArray();
         if (local.Length != targets.Count || local.Select(x => x.Target).Distinct().Count() != targets.Count ||
@@ -62,7 +73,7 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
             {
                 var target = (ProfileAssignmentTarget.Component)x.Target;
                 return new ProfileComponentInput(target.ComponentRef, manifest.Spec.Components[target.ComponentRef], x.Declaration.Decisions);
-            }), frozenSecrets);
+            }), frozenSecrets, sources);
         if (!result.IsSuccess) return (null, result);
         var pins = new List<ConfigurationRenderPin>();
         var errors = new List<ProfileExpansionDiagnostic>();
@@ -70,16 +81,18 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
             for (var i = 0; i < layout.BindingRequests.Count; i++)
             {
                 var request = layout.BindingRequests[i];
+                var export = request.Binding.Target is NormalizedApplicationExportTarget target
+                    ? sources.Single(source => source.Matches(target)) : null;
                 if (frozenPins is not null)
                 {
                     var pin = frozenPins.SingleOrDefault(x => x.Component == layout.Component && x.Request == i)
                         ?? throw new InvalidDataException();
-                    ConfigurationRenderPinCodec.ValidateFrozen(pin, request, manifest.Spec);
+                    ConfigurationRenderPinCodec.ValidateFrozen(pin, request, manifest.Spec, export);
                     pins.Add(pin);
                 }
                 else
                 {
-                    var resolved = (rendering ?? ConfigurationRenderingCatalog.Empty).Prepare(layout.Component, i, request, manifest.Spec, producers ?? []);
+                    var resolved = (rendering ?? ConfigurationRenderingCatalog.Empty).Prepare(layout.Component, i, request, manifest.Spec, producers ?? [], export);
                     if (resolved.Pin is { } pin) pins.Add(pin);
                     else errors.Add(new(resolved.Error!, layout.Component.Value, "", "", request.BindingId.Value));
                 }
@@ -89,7 +102,7 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
         var needed = result.Layouts!.SelectMany(x => x.Contributions).SelectMany(x => x.Contribution.SecretProjections)
             .Select(x => x.SecretRef).Distinct().ToArray();
         return (new(revision, manifest, local, content, result.Layouts, pins.ToImmutableArray(),
-            needed.ToImmutableDictionary(x => x, x => frozenSecrets![x]), parameters), result);
+            needed.ToImmutableDictionary(x => x, x => frozenSecrets![x]), parameters, sources), result);
     }
 
     public bool Equals(ConfigurationPlanningSnapshot? other) => other is not null &&

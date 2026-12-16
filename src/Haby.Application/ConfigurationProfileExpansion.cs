@@ -124,7 +124,12 @@ public sealed class ConfigurationProfileExpander(ConfigurationProfileCatalog cat
 {
     private readonly ConfigurationProfileCatalog _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
     public ProfileExpansionResult Expand(IEnumerable<ProfileDecision> environment, IEnumerable<ProfileDecision> application,
-        IEnumerable<ProfileComponentInput> components, IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets = null)
+        IEnumerable<ProfileComponentInput> components, IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets = null) =>
+        Expand(environment, application, components, frozenSecrets, []);
+
+    internal ProfileExpansionResult Expand(IEnumerable<ProfileDecision> environment, IEnumerable<ProfileDecision> application,
+        IEnumerable<ProfileComponentInput> components, IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets,
+        IReadOnlyList<ApplicationExportSource> exports)
     {
         var environmentInputs = environment.ToImmutableArray();
         var applicationInputs = application.ToImmutableArray();
@@ -236,7 +241,8 @@ public sealed class ConfigurationProfileExpander(ConfigurationProfileCatalog cat
             void AddRequest(ManifestLocalId id, NormalizedBinding binding, ManifestLocalId? slot, ConfigurationRendererId renderer,
                 ConfigurationObject defaults, IEnumerable<ProfileProjection> projections, ConfigurationLayoutOrigin origin)
             {
-                if (binding.Target is not NormalizedLocalResourceTarget) Error("profile.binding.unsupported", source: id.Value);
+                if (binding.Target is NormalizedApplicationExportTarget target && !exports.Any(source => source.Matches(target)))
+                    Error("profile.binding.unsupported", source: id.Value);
                 if (!Ordinary(binding.Options)) Error("profile.value.unsupported", source: id.Value);
                 var options = defaults.Members.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
                 var origins = defaults.Members.ToDictionary(x => x.Key, _ => ProfileOptionScope.Profile, StringComparer.Ordinal);

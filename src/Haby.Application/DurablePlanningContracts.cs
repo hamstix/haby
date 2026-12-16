@@ -21,7 +21,8 @@ public sealed record DurablePlanningInputs(EnvironmentRecordId Environment, Envi
         if (Import is not null && !Acquisitions.Equals(ResourceAcquisitionIntent.Import(Import)))
             throw new InvalidDataException("Import intake differs from acquisition set.");
         if (Providers.Environment != Environment || Configuration is { } frozen &&
-            (frozen.Revision != Revision || !frozen.Manifest.Equals(Providers.Declaration)))
+            (frozen.Revision != Revision || !frozen.Manifest.Equals(Providers.Declaration) ||
+                frozen.Exports.Any(source => source.Delivery.Environment != Environment)))
             throw new InvalidDataException("Durable Provider inputs do not match the accepted declaration.");
         foreach (var entry in Providers.Entries.Values.Where(x => x.Input is ProviderInput.Resource))
             _ = entry.ResourceNaming();
@@ -84,6 +85,7 @@ public abstract record DurableCommitResult
     public sealed record PlanInputUnavailable : DurableCommitResult;
     public sealed record UnsupportedPrecondition : DurableCommitResult;
     public sealed record UnsupportedShape : DurableCommitResult;
+    public sealed record ExportInUse(IReadOnlyList<Haby.Domain.ApplicationId> Consumers) : DurableCommitResult;
 }
 
 /// <summary>Internal durable desired-state boundary; it does not execute Providers.</summary>

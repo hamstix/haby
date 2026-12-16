@@ -94,7 +94,8 @@ internal static partial class DurableAggregateCompletion
                 identities.Add(resource, identity.Id);
             }
             SnapshotContinuity? continuity = null;
-            if (closure is null && target.Baseline is not null && !InternalResourceStage.IsEmpty(root.Inputs(), target))
+            if (closure is null && target.Baseline is not null && !InternalResourceStage.IsEmpty(root.Inputs(), target) &&
+                (root.InternalEffects || !DurableActionAdmission.IsExportConfigurationOnly(root.Inputs(), target)))
             {
                 if (!await ResourceContinuity.ValidateAsync(db, deployment, target, token, referenceHistory)) return null;
                 if (captureContinuity && purpose == EvidencePurpose.InternalResourceStage && completedRead && !referenceHistory &&
@@ -118,7 +119,9 @@ internal static partial class DurableAggregateCompletion
                 if (inputs.Configuration is not { } configuration || row.InternalEffects && purpose != EvidencePurpose.InternalResourceStage && purpose != EvidencePurpose.Publication || !row.InternalEffects && configuration.Manifest.Spec.Components.Values.Any(x => x.Workloads.Count != 0) ||
                     !ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
                         graph.Nodes.Select(x => x.ResourceId.Value), graph.ReusedResources.Select(x => x.Resource.Value)) ||
-                    graph.Nodes.Count + graph.ReusedResources.Count == 0 && !(row.InternalEffects && InternalResourceStage.IsEmpty(inputs, graph))) return null;
+                    graph.Nodes.Count + graph.ReusedResources.Count == 0 &&
+                        !(row.InternalEffects ? InternalResourceStage.IsEmpty(inputs, graph) : DurableActionAdmission.IsExportConfigurationOnly(inputs, graph)))
+                    return null;
                 var sourceRead = completedRead || number != generation && (target.Correction is not null || target.WorkloadUpdate is not null);
                 if (row.InternalEffects) _ = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, row, token) : sourceRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, row, token) : await InternalGenerationAuthority.RequireStageAsync(db, row, token, joinFrozen);
                 if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != row.Fingerprint || admission is not null && !admission.Supports(graph)) return null;
@@ -352,6 +355,7 @@ internal static partial class DurableAggregateCompletion
         DurablePlanningInputs inputs, DurableOperationGraph graph, IProviderConfigurationCodec[] codecs,
         DurableActionAdmission admission, CancellationToken token, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false)
     {
+        if (!source.InternalEffects && DurableActionAdmission.IsExportConfigurationOnly(inputs, graph)) return true;
         if (source.InternalEffects && InternalResourceStage.IsEmpty(inputs, graph))
         {
             _ = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, source, token) : completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) : await InternalGenerationAuthority.RequireStageAsync(db, source, token);

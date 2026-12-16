@@ -38,6 +38,12 @@ internal static class ConfigurationPlanningSnapshotCodec
             }
             w.WriteEndArray(); w.WritePropertyName("layouts"u8); WriteLayouts(w, snapshot.Layouts);
             if (snapshot.Parameters is { } parameters) WriteParameters(w, parameters);
+            if (snapshot.Exports.Count != 0)
+            {
+                w.WriteStartArray("exportSources"u8);
+                foreach (var export in snapshot.Exports) ApplicationExportSourceCodec.Write(w, export);
+                w.WriteEndArray();
+            }
             w.WriteEndObject();
         }
         return Encoding.UTF8.GetString(stream.ToArray());
@@ -51,7 +57,10 @@ internal static class ConfigurationPlanningSnapshotCodec
             var root = doc.RootElement;
             var fields = new[] { "format", "applicationRecord", "revision", "manifest", "scopes", "profiles", "layouts", "renderPins", "secrets" };
             var hasParameters = root.TryGetProperty("parameters"u8, out var savedParameters);
-            Exact(root, hasParameters ? [.. fields, "parameters"] : fields);
+            var hasExports = root.TryGetProperty("exportSources"u8, out var savedExports);
+            if (hasParameters) fields = [.. fields, "parameters"];
+            if (hasExports) fields = [.. fields, "exportSources"];
+            Exact(root, fields);
             if (root.GetProperty("format"u8).GetInt32() != Version || root.GetProperty("applicationRecord"u8).GetString() != expected.ApplicationRecordId.ToString() ||
                 root.GetProperty("revision"u8).GetInt64() != expected.RevisionNumber.Value) throw new InvalidDataException();
             var m = root.GetProperty("manifest"u8);
@@ -82,7 +91,8 @@ internal static class ConfigurationPlanningSnapshotCodec
             var parameters = hasParameters ? ReadParameters(savedParameters, manifest) : null;
             var result = ConfigurationPlanningSnapshot.PrepareCore(expected, manifest, scopes, profiles,
                 frozenPins: ConfigurationRenderPinCodec.Read(root.GetProperty("renderPins"u8)), frozenSecrets: secrets,
-                parameters: parameters).Snapshot ?? throw new InvalidDataException();
+                parameters: parameters, exports: hasExports ? savedExports.EnumerateArray().Select(ApplicationExportSourceCodec.Read).ToArray() : [])
+                .Snapshot ?? throw new InvalidDataException();
             var required = result.Layouts.SelectMany(x => x.Contributions).SelectMany(x => x.Contribution.SecretProjections)
                 .Select(x => x.SecretRef).Distinct().ToArray();
             if (required.Length != secrets.Count || required.Any(x => !secrets.ContainsKey(x))) throw new InvalidDataException();

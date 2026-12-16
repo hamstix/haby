@@ -678,7 +678,7 @@ public sealed partial class PostgreSqlPairImportTests
         configure?.Invoke(s);
     });
 
-    private static async Task ArrangeWorkloadProvider(ServiceProvider services, EnvironmentRecordId environment,
+    internal static async Task ArrangeWorkloadProvider(IServiceProvider services, EnvironmentRecordId environment,
         WorkloadPlanAbsenceFixture? planning = null)
     {
         KubernetesProviderConfiguration configuration;

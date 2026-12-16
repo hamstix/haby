@@ -549,6 +549,13 @@ message DurablePlanSummary {
   repeated AcquisitionPayload workload_adoption = 26;
   PlanningPrecondition precondition = 27;
   optional int64 expected_generation = 28;
+  repeated PlanApplicationExport application_exports = 29;
+}
+message PlanApplicationExport {
+  string owner_application_id = 1;
+  string export_id = 2;
+  string contract = 3;
+  string access = 4;
 }
 message ReusedResourceSummary {
   string resource_id = 1;
@@ -609,6 +616,7 @@ enum CommitStatus {
   COMMIT_STATUS_COMMIT_NOT_FOUND = 14;
   COMMIT_STATUS_GENERATION_NOT_FOUND = 15;
   COMMIT_STATUS_EXECUTION_IN_PROGRESS = 16;
+  COMMIT_STATUS_EXPORT_IN_USE = 17;
 }
 message DurableCommitSummary {
   reserved 1;
@@ -671,6 +679,7 @@ enum CommitPlanStaleReason {
 }
 message CommitReply {
   CommitPlanStaleReason stale_reason = 7;
+  repeated string affected_consumers = 8;
   WorkloadSubmissionProgress workload_submission = 21;
   WorkloadAcceptanceStage workload_stage = 6;
   CommitStatus status = 1;
@@ -1008,6 +1017,7 @@ message GenerationProgress {
   ResourceStageCheckpointSummary resources_ready = 12;
   optional int64 superseded_by_generation = 13;
   bool requires_separate_workload_advance = 14;
+  bool configuration_only = 15;
 }
 // Actual saved Resource stage only; no Workload readiness or later-stage assertion.
 message ResourceStageCheckpointSummary {

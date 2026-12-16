@@ -16,6 +16,14 @@ public sealed partial class PostgreSqlExternalOperationOutputs
         var mode = pin.ProducerAction.Admission.Mode;
         if (pin.Component != target.Component || scope.Environment != artifact.Environment || scope.Use != SharedCredentialUse.ApplicationDelivery ||
             mode is not (ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Provision)) return null;
+        if (use.Export is { } export)
+        {
+            if (export.Delivery != scope || export.Attempt != use.Attempt || !export.Matches(use.Output) ||
+                export.Revision.ApplicationRecordId == artifact.Revision.Metadata.Revision.ApplicationRecordId ||
+                await FindExportAsync(db, artifact.Environment, new(export.Owner, export.Export, export.Contract), token) is not { } current ||
+                !export.SameConnection(current)) return null;
+            return export.Association;
+        }
         var deploymentId = Guid.Parse(target.Deployment.ToString());
         var attempt = await db.DurableOperationAttempts.AsNoTracking().SingleOrDefaultAsync(x => x.AttemptId == use.Attempt &&
             x.DeploymentId == deploymentId && x.OperationId == pin.Producer.Value, token);

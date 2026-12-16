@@ -21,13 +21,8 @@ internal static class ConfigurationRenderPinCodec
             if (p.SharedApplicationDeliverySlot is { } slot) w.WriteString("sharedApplicationDeliverySlot"u8, slot);
             w.WriteString("resource"u8, p.Resource.Value); w.WriteString("resourceLocalId"u8, p.ResourceLocalId.Value); w.WriteString("outputContract"u8, p.OutputContract); w.WriteString("outputKey"u8, p.OutputKey);
             w.WriteString("producer"u8, p.Producer.Value);
-            w.WriteStartObject("producerAction"u8);
-            w.WriteString("resource"u8, p.ProducerAction.Admission.ResourceContract.Value);
-            w.WriteString("provider"u8, p.ProducerAction.Admission.ProviderKind.Value);
-            w.WriteString("configuration"u8, p.ProducerAction.Admission.ConfigurationContract.Value);
-            w.WriteString("implementation"u8, p.ProducerAction.Admission.ImplementationId.Value);
-            w.WriteNumber("mode"u8, (int)p.ProducerAction.Admission.Mode);
-            w.WriteString("action"u8, p.ProducerAction.ActionContract.Value); w.WriteEndObject();
+            w.WritePropertyName("producerAction"u8);
+            WriteAction(w, p.ProducerAction);
             Value("defaults", p.Defaults); Value("options", p.Options);
             w.WriteStartObject("origins"u8);
             foreach (var x in p.OptionOrigins.OrderBy(x => x.Key, StringComparer.Ordinal)) w.WriteString(x.Key, x.Value.ToString());
@@ -60,7 +55,19 @@ internal static class ConfigurationRenderPinCodec
                 }, StringComparer.Ordinal))
         { SharedApplicationDeliverySlot = slot };
     }).ToImmutableArray();
-    private static DurableActionExecutionKey Action(JsonElement a)
+    internal static void WriteAction(Utf8JsonWriter w, DurableActionExecutionKey action)
+    {
+        w.WriteStartObject();
+        w.WriteString("resource"u8, action.Admission.ResourceContract.Value);
+        w.WriteString("provider"u8, action.Admission.ProviderKind.Value);
+        w.WriteString("configuration"u8, action.Admission.ConfigurationContract.Value);
+        w.WriteString("implementation"u8, action.Admission.ImplementationId.Value);
+        w.WriteNumber("mode"u8, (int)action.Admission.Mode);
+        w.WriteString("action"u8, action.ActionContract.Value);
+        w.WriteEndObject();
+    }
+
+    internal static DurableActionExecutionKey Action(JsonElement a)
     {
         var mode = a.GetProperty("mode"u8).GetInt32() switch
         {
@@ -80,12 +87,22 @@ internal static class ConfigurationRenderPinCodec
         slot is null || (formatter is not null && mode is ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Provision &&
             slot.Length <= 128 && !string.IsNullOrWhiteSpace(slot) && !slot.Any(char.IsControl));
 
-    internal static void ValidateFrozen(ConfigurationRenderPin p, ProfileBindingRenderRequest r, NormalizedManifestSpec spec)
+    internal static void ValidateFrozen(ConfigurationRenderPin p, ProfileBindingRenderRequest r, NormalizedManifestSpec spec,
+        ApplicationExportSource? export = null)
     {
+        var targetMatches = r.Binding.Target switch
+        {
+            NormalizedLocalResourceTarget local => export is null && local.ResourceRef == p.ResourceLocalId &&
+                spec.Resources.TryGetValue(local.ResourceRef, out var resource) && resource.Type == p.Resource,
+            NormalizedApplicationExportTarget binding => export is not null && export.Matches(binding) &&
+                p.ResourceLocalId == export.Resource && p.Producer == export.Producer.OperationId && p.ProducerAction == export.Action &&
+                p.OutputContract == export.Contract.Value && p.OutputKey == export.OutputKey &&
+                p.SharedApplicationDeliverySlot == export.Delivery.Slot,
+            _ => false
+        };
         if ((p.Formatter is null) != (p.FormatterImplementation is null) ||
             !ValidSharedSlot(p.SharedApplicationDeliverySlot, p.ProducerAction.Admission.Mode, p.Formatter) ||
-            p.Renderer != r.Renderer || r.Binding.Target is not NormalizedLocalResourceTarget local ||
-            !spec.Resources.TryGetValue(local.ResourceRef, out var resource) || resource.Type != p.Resource || p.ProducerAction.Admission.ResourceContract != p.Resource || local.ResourceRef != p.ResourceLocalId ||
+            p.Renderer != r.Renderer || !targetMatches || p.ProducerAction.Admission.ResourceContract != p.Resource ||
             string.IsNullOrWhiteSpace(p.OutputContract) || string.IsNullOrWhiteSpace(p.OutputKey)) throw new InvalidDataException();
         var options = p.Defaults.Members.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
         var origins = options.Keys.ToDictionary(x => x, _ => ProfileOptionScope.RendererDefault, StringComparer.Ordinal);

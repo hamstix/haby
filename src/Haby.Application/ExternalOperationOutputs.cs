@@ -13,6 +13,9 @@ public interface IExternalOperationOutputContract
     DurableActionExecutionKey Producer { get; }
     ExternalOperationOutputIdentity Identity { get; }
     bool Validate(DurableOperationNode node, ExternalOperationOutput output);
+    /// <summary>Pure proof of the shared application scope for this confirmed output and requested profile.</summary>
+    SharedCredentialScope? ExportApplicationDelivery(AcceptedOperation accepted, ExternalOperationOutput output,
+        ManifestLocalId? accessProfile) => null;
     /// <summary>Catalog metadata only: no Provider I/O or secret-material resolution. Sources have confirmed original attempts.</summary>
     bool ValidateReuse(DurableOperationKey key, AcceptedOperation accepted, ExternalOperationOutput output,
         IReadOnlyList<ConfirmedOperationOutput> sources, PreparedProviderConfiguration configuration,
