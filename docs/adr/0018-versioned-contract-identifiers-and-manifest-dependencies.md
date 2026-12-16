@@ -250,6 +250,9 @@ planning errors, not historical ManifestRevision diagnostics.
 
 ### Planning resolves exact producer generations
 
+> [ADR-073](0073-declarative-resource-exports.md) defines declarative exports between Applications.
+> The ChangeSet selection and removal rules below describe the historical model.
+
 For every `application-export` Binding, planning selects its producer as
 follows:
 

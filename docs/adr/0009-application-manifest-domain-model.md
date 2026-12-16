@@ -209,6 +209,9 @@ read-only at the Haby control-plane level: the consumer cannot change desired
 state, provider selection, lifecycle, reconciliation or commands for the owned
 Resource.
 
+> [ADR-073](0073-declarative-resource-exports.md) defines declarative exports between Applications.
+> The historical planning and access rules below are superseded for direct Plans.
+
 Import validates the external reference shape but does not resolve the producer.
 Planning selects either the producer revision from the same ChangeSet or its
 exact current deployment generation, records that resolution as an immutable

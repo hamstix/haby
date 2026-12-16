@@ -684,40 +684,25 @@ A consuming Application uses a typed target:
 }
 ```
 
-The consumer states its exact expected output contract. M2.1 requires exact
-equality with the owner's export contract; future compatibility rules must be
-explicit and versioned. Binding `options` describe consumption and cannot mutate
-the Resource's desired state or lifecycle.
+[ADR-073](../adr/0073-declarative-resource-exports.md) defines the accepted
+deployment model and gives both manifests. Runtime support is pending.
+Import validates the declaration independently of the producer. Apply the
+owner first. The consumer Plan pins the confirmed output of the owner's
+Applied generation in the same Environment. Contracts must match exactly.
+Haby rejects cycles and reports the dependency in the ordinary Plan.
 
-Import validates this reference without requiring the producer to exist.
-Planning resolves it to an exact producer deployment generation and
-ManifestRevision, records that resolution in the immutable Plan and derives the
-producer-to-consumer dependency edge. If the producer is part of the same
-ChangeSet, its target revision is used; otherwise its current exact desired
-snapshot is used. Cyclic cross-Application dependencies are rejected in M2.1.
+Publishing the export allows other Applications in that Environment to
+declare a Binding without a separate operator approval. Existing Provider
+and configuration delivery checks still apply. The owner alone manages the
+Resource. The consumer can write directly to the external system if the
+shared application login permits it. Binding options cannot change the
+login's privileges. A requested access profile must be satisfied by the
+existing shared access or resolution fails.
 
-Cross-application consumption is read-only at the Haby control-plane level. The
-consumer may use the permitted export outputs but cannot change the Resource's
-desired state, provider, lifecycle, reconciliation or commands. This guarantee
-is implicit in `application-export`; it is not represented by an ambiguous
-`readOnly` Boolean.
-
-The export's provider-defined access profile describes permissions in the
-external system, such as a PostgreSQL read-only principal. Those permissions are
-separate from Haby control-plane rights. A consumer cannot request a stronger
-profile than the owner exported.
-
-Knowing an Application and export ID is not authorization. The environment's
-authorization policy must permit the consumer to use that export. Consumer
-allow-lists are installation policy rather than repository manifest content, so
-the same application declaration remains portable between installations.
-
-The owner Application remains the only lifecycle owner. Removing a consumer or
-its Binding revokes and removes only consumer-specific access state and secrets.
-Removing or incompatibly changing an export with active consumers is a planned,
-impact-visible operation. Removing the owning Resource or Application is blocked
-until those dependencies are resolved or an explicitly authorized destructive
-plan is approved.
+Removing a Binding releases only that dependency. To retire an export,
+its Resource or the owning Application, migrate active consumers first.
+For an incompatible change, publish a second export and update consumers
+through independent Plans before removing the old export.
 
 ### Configuration exposure
 
