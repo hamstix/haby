@@ -5,4 +5,4 @@ Providers interpret their own typed Resource inputs and evidence. Haby retains t
 frozen Plan, full graph, generation authority and delivery policy.
 
 The durable Plan and generation lifecycle is documented in [ADR-071](../../docs/adr/0071-direct-plans-and-workload-adoption.md).
-The older in-memory desired-state checkpoint lives in the shared test fixtures.
+The production Host and application services are the test entry points for the lifecycle.

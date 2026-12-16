@@ -6,8 +6,7 @@ For the single-instance internal alpha operator path, see the
 
 Haby is an open source project for describing application configuration and
 provisioning resources. It is under active development. The repository currently
-provides libraries and tests for a narrow manifest-to-PostgreSQL checkpoint,
-not an installable production release.
+provides a single-instance alpha operator Host, CLI, libraries and tests.
 
 ## What works today
 
@@ -17,16 +16,14 @@ not an installable production release.
 - Application manifest validation and immutable version import are available
   as application-layer use cases. Import is side-effect free and equivalent
   retries preserve the existing revision.
-- An in-memory desired-state path can plan and commit an exact Application
-  revision. It records the accepted desired generation without durable recovery.
-- The PostgreSQL checkpoint executor can create one database after the desired
-  commit. Its provider is exercised against ephemeral real PostgreSQL in a
-  separate integration suite. This is a limited execution slice, not general
-  provisioning or a production-ready PostgreSQL service.
+- Direct Plan and Commit accept immutable desired generations through the
+  operator Host. Explicit Execute runs the accepted resource graph and records
+  durable progress and recovery evidence.
+- The integration suite exercises PostgreSQL provisioning, import, retained
+  resources and restart through the production Host and adapters.
 
-A production server, UI, public gRPC endpoint and general plugin SDK are not
-available yet. The implementation remains in-process; it does not provide a
-supported deployment or migration path from the removed prototype.
+The alpha support boundary and development status are documented in the
+[local operator guide](docs/development/alpha-operator-local.md).
 
 See the [roadmap](ROADMAP.md) and
 [Application manifest architecture](docs/architecture/application-manifest.md)

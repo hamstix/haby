@@ -92,6 +92,10 @@ public sealed class PostgreSqlPairPlanningTests
         Assert.True(admission.ValidateCreationGraph(target, Provider, inputs, configuration, graph));
     }
 
+    private const string AnalyticsExportBinding = """
+        {"target":{"kind":"application-export","applicationId":"analytics-api","exportRef":"event-log","contract":"test.analytics-output/v1"}}
+        """;
+
     [Fact]
     public void Foreign_export_binding_does_not_change_stock_pair_operations_or_reuse()
     {
@@ -99,9 +103,7 @@ public sealed class PostgreSqlPairPlanningTests
         var original = baseline.Providers.Declaration.Spec;
         var envelope = Example();
         var worker = envelope["manifest"]!["spec"]!["components"]!["worker"]!;
-        worker["bindings"]!["analytics"] = JsonNode.Parse("""
-            {"target":{"kind":"application-export","applicationId":"analytics-api","exportRef":"event-log","contract":"test.analytics-output/v1"}}
-            """u8);
+        worker["bindings"]!["analytics"] = JsonNode.Parse(AnalyticsExportBinding);
         var contracts = new ManifestContractCatalog(
             [PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [],
             [new(OutputContractId.Create("test.analytics-output/v1"), "{}")], []);
@@ -149,9 +151,7 @@ public sealed class PostgreSqlPairPlanningTests
         bindings["local-analytics"] = JsonNode.Parse("""
             {"target":{"kind":"local-resource","resourceRef":"analytics"}}
             """u8);
-        bindings["exported-analytics"] = JsonNode.Parse("""
-            {"target":{"kind":"application-export","applicationId":"analytics-api","exportRef":"event-log","contract":"test.analytics-output/v1"}}
-            """u8);
+        bindings["exported-analytics"] = JsonNode.Parse(AnalyticsExportBinding);
         var contracts = new ManifestContractCatalog(
             [PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition,
                 new(ResourceTypeId.Create("test.analytics/v1"), "{}")],

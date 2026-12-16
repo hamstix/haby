@@ -76,6 +76,13 @@ An invalid export or a physical name collision may block the whole Plan
 even when local inputs are valid. A change to the whole Plan fingerprint
 does not by itself require reacquiring a Resource.
 
+Apply [ADR-069](0069-simple-designs-and-execution-cost.md#test-the-production-behavior)
+to the old in-memory checkpoint simulator. Retire its separate gRPC service,
+contracts and test provisioner. Verify database rejection through the production
+PostgreSQL adapter and replay through the durable execution path. Preserve the
+shared database fixture, execution journal checkpoints, backup and restore checks,
+and operator recovery.
+
 Keep the #405 Provision and protected Import scenarios through delivery of
 both connections and update without repeated acquisition. Exercise restart
 and recovery at the existing focused boundaries. Update the Provider guide

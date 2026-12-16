@@ -10,7 +10,6 @@
     <Compile Include="..\CompositionExceptionDiagnostics.cs" Link="CompositionExceptionDiagnostics.cs" />
     <InternalsVisibleTo Include="Haby.Kubernetes.Qualification" />
     <Compile Include="..\InternalKubernetesFixturePreflight.cs" Link="InternalKubernetesFixturePreflight.cs" />
-    <Compile Include="..\CheckpointFixtures\*.cs" Link="CheckpointFixtures\%(Filename)%(Extension)" />
     <Compile Include="..\DurableInputSamples.cs" Link="DurableInputSamples.cs" />
     <Compile Include="..\PlacementSamples.cs" Link="PlacementSamples.cs" />
     <Compile Include="..\ProfileDeclarationBoundarySamples.cs" Link="ProfileDeclarationBoundarySamples.cs" />
@@ -33,7 +32,6 @@
     <PackageReference Include="Testcontainers.PostgreSql" />
   </ItemGroup>
   <ItemGroup>
-    <Protobuf Include="Checkpoint.proto" GrpcServices="Both" />
     <Protobuf Include="..\..\tools\Haby.Operator.Composition.Sample\composition.proto" GrpcServices="Client" />
   </ItemGroup>
   <ItemGroup>

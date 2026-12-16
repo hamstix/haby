@@ -147,6 +147,38 @@ public sealed partial class OperatorHostIntegrationTests
     }
 
     [Fact]
+    public async Task Server_rejected_create_is_a_definitive_failure()
+    {
+        await using var scenario = await ExecutionScenarioAsync(readOnlyProvider: true);
+        OperationRequest request;
+        OperationReply result;
+        OperationReply history;
+        await using (var host = await StartAsync(scenario.Connection, scenario.CertificatePath))
+        {
+            using var channel = Channel(host, scenario.Certificate);
+            var client = OperatorTestCredentials.Client(channel);
+            request = await CommitExecutionAsync(client, scenario.Database);
+            await AssertExecutionCatalog(scenario, exists: false, applied: false, dispatched: 0);
+
+            result = await client.ExecuteOperationAsync(request);
+            Assert.Equal(OperationStatus.Failed, result.Status);
+            Assert.Equal(OperationState.Failed, result.Operation.State);
+            Assert.Equal(OperationReason.ServerRejected, result.Operation.Reason);
+            history = await client.GetOperationAsync(request);
+            Assert.Equal(OperationAttemptOutcome.ServerRejected, Assert.Single(history.Attempts).Outcome);
+            Assert.DoesNotContain(scenario.Password, result.ToString() + history);
+            await AssertExecutionCatalog(scenario, exists: false, applied: false, dispatched: 1);
+        }
+
+        await using var restarted = await StartAsync(scenario.Connection, scenario.CertificatePath);
+        using var restartedChannel = Channel(restarted, scenario.Certificate);
+        var restartedClient = OperatorTestCredentials.Client(restartedChannel);
+        Assert.Equal(result, await restartedClient.ExecuteOperationAsync(request));
+        Assert.Equal(history, await restartedClient.GetOperationAsync(request));
+        await AssertExecutionCatalog(scenario, exists: false, applied: false, dispatched: 1);
+    }
+
+    [Fact]
     public async Task Unavailable_pinned_secret_access_is_retryable_with_retained_attempt_history()
     {
         await using var scenario = await ExecutionScenarioAsync();
@@ -378,7 +410,7 @@ public sealed partial class OperatorHostIntegrationTests
         ApplicationDeploymentId.Parse(request.DeploymentId), DeploymentGeneration.Create(request.Generation),
         OperationId.Create(request.OperationId));
 
-    private async Task<ExecutionScenario> ExecutionScenarioAsync()
+    private async Task<ExecutionScenario> ExecutionScenarioAsync(bool readOnlyProvider = false)
     {
         var connection = await NewDatabaseAsync();
         var services = new ServiceCollection().AddPostgreSqlManifestCatalog(connection)
@@ -396,6 +428,11 @@ public sealed partial class OperatorHostIntegrationTests
         var password = "haby-execution-secret-" + Guid.NewGuid().ToString("N");
         await ExecutionSql(fixture.ConnectionString, $"CREATE ROLE \"{user}\" LOGIN CREATEDB PASSWORD '{password}'");
         var target = new NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Username = user, Password = password };
+        if (readOnlyProvider)
+        {
+            await ExecutionSql(fixture.ConnectionString, $"ALTER ROLE \"{user}\" SET default_transaction_read_only TO on");
+            Assert.Equal("on", await ExecutionScalar(target.ConnectionString, "SHOW transaction_read_only"));
+        }
         await store.CreateAsync(new SecretDefinition(new SecretOwner.Environment(environment), SecretPurpose.ProviderAdministrator), secret, Encoding.UTF8.GetBytes(password), default);
         var configuration = new PostgreSqlProviderConfiguration(PostgreSqlProviderConfiguration.CurrentShapeVersion, target.Host!, target.Port, target.Database!, target.Username!,
             secret, PostgreSqlDatabaseCheckpointCapability.ImplementationId, PostgreSqlTransportMode.Disable);

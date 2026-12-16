@@ -520,7 +520,7 @@
         "Operator/E2E"
       ],
       "isolation": "class-owned-server",
-      "baselineCases": 98,
+      "baselineCases": 99,
       "gate": "postgresql-integration",
       "requirements": {
         "caseOwnedCatalog": true,
@@ -624,31 +624,6 @@
         "globalClientLogging": false,
         "restoreUtilities": false,
         "hostOrNative": false,
-        "conservativeClassUnion": true
-      },
-      "suite": "functional",
-      "triggers": [
-        "relevant-merge",
-        "nightly-full",
-        "release-full"
-      ]
-    },
-    "PostgreSqlIntegrationTests": {
-      "responsibilities": [
-        "Persistence",
-        "Provider integration",
-        "Operator/E2E"
-      ],
-      "isolation": "class-owned-server",
-      "baselineCases": 9,
-      "gate": "postgresql-integration",
-      "requirements": {
-        "caseOwnedCatalog": true,
-        "globalRoleSensitive": false,
-        "serverSettings": false,
-        "globalClientLogging": false,
-        "restoreUtilities": false,
-        "hostOrNative": true,
         "conservativeClassUnion": true
       },
       "suite": "functional",

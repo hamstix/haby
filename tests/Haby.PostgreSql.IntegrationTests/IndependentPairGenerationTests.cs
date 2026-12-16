@@ -289,10 +289,9 @@ public sealed partial class ApplicationGenerationTests
         var args = new[] { "--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0" };
         var deployment = scenario.Commit.DeploymentId.ToString();
 
-        async Task<GenerationExecutionReply> Apply(ManifestOperator.ManifestOperatorClient client, JsonObject envelope, long generation,
+        async Task<GenerationExecutionReply> Apply(ManifestOperator.ManifestOperatorClient client, RevisionReference revision, long generation,
             int nodes, string[] retained, string[] reused, string? cliEndpoint = null)
         {
-            var revision = await ImportUpdate(client, envelope);
             var proposed = await client.CreatePlanAsync(new()
             {
                 EnvironmentId = "pilot",
@@ -364,12 +363,12 @@ public sealed partial class ApplicationGenerationTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);
-            await Apply(client, Proposal(2, false, ("b", b), ("c", c)), 2, 10, ["app-login", "db"], []);
+            await Apply(client, await ImportUpdate(client, Proposal(2, false, ("b", b), ("c", c))), 2, 10, ["app-login", "db"], []);
             beforeB = await DatabaseOid(b);
             beforeC = await DatabaseOid(c);
             Assert.NotNull(beforeB);
             Assert.NotNull(beforeC);
-            empty = await Apply(client, Proposal(3, false), 3, 0,
+            empty = await Apply(client, await ImportUpdate(client, Proposal(3, false)), 3, 0,
                 ["app-login", "db", "db-b", "db-c", "login-b", "login-c"], [], host.Urls.Single());
             Assert.Equal(15, empty.Progress.ResourcesReady.OriginalResults);
             await host.StopAsync();
@@ -385,10 +384,17 @@ public sealed partial class ApplicationGenerationTests
             Assert.Equal(empty.ExecutionId, repeated.ExecutionId);
             Assert.Equal(empty.Progress, repeated.Progress);
 
-            await Apply(client, Proposal(4, false, ("d", d)), 4, 5,
+            var earlier = await ImportUpdate(client, Proposal(4, false, ("d", d)));
+            await Apply(client, earlier, 4, 5,
                 ["app-login", "db", "db-b", "db-c", "login-b", "login-c"], []);
-            await Apply(client, Proposal(5, true, ("d", d)), 5, 0,
+            await Apply(client, await ImportUpdate(client, Proposal(5, true, ("d", d))), 5, 0,
                 ["db-b", "db-c", "login-b", "login-c"], ["app-login", "db", "db-d", "login-d"]);
+
+            // Select the exact prior revision as a new ordinary generation against today's managed state.
+            await Apply(client, earlier, 6, 0,
+                ["app-login", "db", "db-b", "db-c", "login-b", "login-c"], ["db-d", "login-d"]);
+            var selected = await client.GetGenerationAsync(new() { DeploymentId = deployment, Generation = 6 });
+            Assert.Equal(earlier, selected.DesiredGeneration.Reference);
             Assert.Equal(beforeB, await DatabaseOid(b));
             Assert.Equal(beforeC, await DatabaseOid(c));
             await restarted.StopAsync();
