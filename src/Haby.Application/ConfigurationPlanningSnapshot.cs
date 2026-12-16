@@ -13,13 +13,14 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
     private ConfigurationPlanningSnapshot(ManifestRevisionRef revision, NormalizedApplicationManifest manifest,
         ImmutableArray<ConfigurationPlanningScope> scopes, ImmutableArray<ConfigurationProfileRevision> profiles,
         IReadOnlyList<EffectiveComponentLayout> layouts, IReadOnlyList<ConfigurationRenderPin> pins,
-        IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> secrets)
+        IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> secrets, ParameterPlanningSnapshot? parameters)
     {
-        Revision = revision; Manifest = manifest; Scopes = scopes; Profiles = profiles; Layouts = layouts; RenderPins = pins; FrozenSecrets = secrets;
+        Revision = revision; Manifest = manifest; Scopes = scopes; Profiles = profiles; Layouts = layouts; RenderPins = pins; FrozenSecrets = secrets; Parameters = parameters;
     }
 
     public IReadOnlyList<ConfigurationRenderPin> RenderPins { get; }
     public IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> FrozenSecrets { get; }
+    public ParameterPlanningSnapshot? Parameters { get; }
     public ManifestRevisionRef Revision { get; }
     public NormalizedApplicationManifest Manifest { get; }
     public IReadOnlyList<ConfigurationPlanningScope> Scopes { get; }
@@ -40,8 +41,10 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
         ManifestRevisionRef revision, NormalizedApplicationManifest manifest,
         IEnumerable<ConfigurationPlanningScope> scopes, IEnumerable<ConfigurationProfileRevision> profiles,
         ConfigurationRenderingCatalog? rendering = null, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null,
-        IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets = null)
+        IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets = null, ParameterPlanningSnapshot? parameters = null)
     {
+        if ((parameters is null) != (manifest.Spec.Parameters.Count == 0))
+            throw new InvalidDataException("Configuration parameter inputs are unavailable.");
         var targets = Targets(manifest);
         var local = scopes.ToImmutableArray();
         if (local.Length != targets.Count || local.Select(x => x.Target).Distinct().Count() != targets.Count ||
@@ -86,7 +89,7 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
         var needed = result.Layouts!.SelectMany(x => x.Contributions).SelectMany(x => x.Contribution.SecretProjections)
             .Select(x => x.SecretRef).Distinct().ToArray();
         return (new(revision, manifest, local, content, result.Layouts, pins.ToImmutableArray(),
-            needed.ToImmutableDictionary(x => x, x => frozenSecrets![x])), result);
+            needed.ToImmutableDictionary(x => x, x => frozenSecrets![x]), parameters), result);
     }
 
     public bool Equals(ConfigurationPlanningSnapshot? other) => other is not null &&

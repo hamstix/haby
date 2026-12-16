@@ -20,6 +20,8 @@ internal static class DurableInputStorage
         if (version != Version) throw new InvalidDataException("Unsupported durable input format. Explicitly initialize a fresh catalog; external resources remain unchanged.");
         var reference = ManifestRevisionRef.Create(ApplicationRecordId.Parse(application.ToString()), ManifestRevisionNumber.Create(revision));
         var configuration = ConfigurationPlanningSnapshotCodec.Decode(configurationJson, reference);
+        if (configuration.Parameters is { } parameters && parameters.Environment.Value != environmentKey)
+            throw new InvalidDataException("Durable parameter environment mismatch.");
         var environmentId = EnvironmentRecordId.Parse(environment.ToString());
         var providers = ExactProviderResolutionSetCodec.Decode(providerInputsJson, configuration.Manifest, environmentId);
         var inputs = new DurablePlanningInputs(environmentId, EnvironmentId.Create(environmentKey), reference, providers) { Configuration = configuration, Import = DurableOperationGraphCodec.Decode(graphJson).Import, Acquisitions = DurableOperationGraphCodec.Decode(graphJson).Acquisitions };

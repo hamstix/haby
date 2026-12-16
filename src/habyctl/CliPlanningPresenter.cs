@@ -69,6 +69,7 @@ internal static partial class PlanningPresentation
                 "render.renderer.unknown" or "render.renderer.unavailable" or "render.formatter.unavailable" or
                 "render.output.incompatible" or "render.producer.unavailable" or "render.options.invalid" or "profile.rule.duplicate" or "profile.secret-reference.unavailable" or "profile.selection.duplicate" or
                 "profile.slot.ambiguous" or "profile.slot.duplicate" or "profile.slot.not-found" or "profile.value.unsupported" or
+                "parameter.assignment.incompatible" or "parameter.value.required" or
                 "render.projection.invalid-path" or "render.projection.template-collision" or "render.projection.path-conflict")))
             throw new InvalidDataException("Invalid configuration refusal metadata.");
         // Reading an existing immutable Plan succeeds even when checking it would reject execution.

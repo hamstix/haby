@@ -36,7 +36,9 @@ internal static class ConfigurationPlanningSnapshotCodec
                 w.WriteStartArray(); w.WriteStringValue(named.Name); w.WriteNumberValue(named.Version);
                 w.WriteStringValue(exact.SecretId.ToString()); w.WriteStringValue(exact.SecretVersionId.ToString()); w.WriteEndArray();
             }
-            w.WriteEndArray(); w.WritePropertyName("layouts"u8); WriteLayouts(w, snapshot.Layouts); w.WriteEndObject();
+            w.WriteEndArray(); w.WritePropertyName("layouts"u8); WriteLayouts(w, snapshot.Layouts);
+            if (snapshot.Parameters is { } parameters) WriteParameters(w, parameters);
+            w.WriteEndObject();
         }
         return Encoding.UTF8.GetString(stream.ToArray());
     }
@@ -47,7 +49,9 @@ internal static class ConfigurationPlanningSnapshotCodec
         {
             using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 160 });
             var root = doc.RootElement;
-            Exact(root, "format", "applicationRecord", "revision", "manifest", "scopes", "profiles", "layouts", "renderPins", "secrets");
+            var fields = new[] { "format", "applicationRecord", "revision", "manifest", "scopes", "profiles", "layouts", "renderPins", "secrets" };
+            var hasParameters = root.TryGetProperty("parameters"u8, out var savedParameters);
+            Exact(root, hasParameters ? [.. fields, "parameters"] : fields);
             if (root.GetProperty("format"u8).GetInt32() != Version || root.GetProperty("applicationRecord"u8).GetString() != expected.ApplicationRecordId.ToString() ||
                 root.GetProperty("revision"u8).GetInt64() != expected.RevisionNumber.Value) throw new InvalidDataException();
             var m = root.GetProperty("manifest"u8);
@@ -75,8 +79,10 @@ internal static class ConfigurationPlanningSnapshotCodec
                 if (!secrets.TryAdd(new(item[0].GetString()!, item[1].GetInt32()),
                     new(SecretId.Parse(item[2].GetString()!), SecretVersionId.Parse(item[3].GetString()!)))) throw new InvalidDataException();
             }
+            var parameters = hasParameters ? ReadParameters(savedParameters, manifest) : null;
             var result = ConfigurationPlanningSnapshot.PrepareCore(expected, manifest, scopes, profiles,
-                frozenPins: ConfigurationRenderPinCodec.Read(root.GetProperty("renderPins"u8)), frozenSecrets: secrets).Snapshot ?? throw new InvalidDataException();
+                frozenPins: ConfigurationRenderPinCodec.Read(root.GetProperty("renderPins"u8)), frozenSecrets: secrets,
+                parameters: parameters).Snapshot ?? throw new InvalidDataException();
             var required = result.Layouts.SelectMany(x => x.Contributions).SelectMany(x => x.Contribution.SecretProjections)
                 .Select(x => x.SecretRef).Distinct().ToArray();
             if (required.Length != secrets.Count || required.Any(x => !secrets.ContainsKey(x))) throw new InvalidDataException();
@@ -90,6 +96,36 @@ internal static class ConfigurationPlanningSnapshotCodec
         catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException or KeyNotFoundException or
             FormatException or OverflowException or InvalidDataException or NullReferenceException)
         { throw new InvalidDataException("Stored configuration planning inputs are invalid or unsupported."); }
+    }
+
+    private static void WriteParameters(Utf8JsonWriter writer, ParameterPlanningSnapshot snapshot)
+    {
+        writer.WriteStartObject("parameters"u8);
+        writer.WriteString("environment"u8, snapshot.Environment.Value);
+        writer.WritePropertyName("dependencies"u8);
+        Canonical(writer, ApplicationParameterAssignmentCodec.Encode(snapshot.Dependencies) ?? throw new InvalidDataException());
+        writer.WriteStartArray("values"u8);
+        foreach (var value in snapshot.Values)
+        {
+            writer.WriteStartObject();
+            writer.WriteString("component"u8, value.Component.Value);
+            writer.WriteString("parameter"u8, value.Parameter.Value);
+            writer.WriteString("origin"u8, value.Origin.ToString());
+            writer.WritePropertyName("value"u8);
+            Canonical(writer, ConfigurationJson.SerializeCanonical(value.Value).Json ?? throw new InvalidDataException());
+            writer.WriteEndObject();
+        }
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
+    private static ParameterPlanningSnapshot ReadParameters(JsonElement saved, NormalizedApplicationManifest manifest)
+    {
+        Exact(saved, "environment", "dependencies", "values");
+        var environment = EnvironmentId.Create(saved.GetProperty("environment"u8).GetString()!);
+        var dependencies = ApplicationParameterAssignmentCodec.Decode(Encoding.UTF8.GetBytes(saved.GetProperty("dependencies"u8).GetRawText()));
+        // The canonical comparison below also validates the saved values and their origins.
+        return ParameterPlanningSnapshot.Resolve(manifest, environment, dependencies).Snapshot ?? throw new InvalidDataException();
     }
 
     private static string CanonicalText(string json)

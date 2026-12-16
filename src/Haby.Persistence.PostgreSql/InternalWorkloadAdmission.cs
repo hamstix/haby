@@ -21,7 +21,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     {
         inputs.Validate();
         var spec = inputs.Providers.Declaration.Spec;
-        if (spec.Parameters.Count != 0 || spec.Exports.Count != 0) throw new InvalidDataException("Internal preparation admission refused.");
+        if (spec.Exports.Count != 0 || spec.Parameters.Count != 0 && inputs.Configuration?.Parameters is null) throw new InvalidDataException("Internal preparation admission refused.");
         var subjects = inputs.Providers.Entries.Values.Where(x => x.Input is ProviderInput.Workload).ToArray();
         if (subjects.Length == 0) throw new InvalidDataException("Internal preparation admission refused.");
         var retained = graph is not null && graph.Correction is null

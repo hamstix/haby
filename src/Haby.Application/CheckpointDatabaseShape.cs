@@ -10,9 +10,11 @@ public static class CheckpointDatabaseShape
     private static readonly Regex SafeDatabase = new(@"\A[a-z][a-z0-9_]{0,62}\z",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
-    public static bool IsSupported(NormalizedManifestSpec spec) =>
+    public static bool IsSupported(NormalizedManifestSpec spec) => spec.Parameters.Count == 0 && IsResourcePlanSupported(spec);
+
+    public static bool IsResourcePlanSupported(NormalizedManifestSpec spec) =>
         spec.Resources.Count == 1 && DurableActionAdmission.SupportsConfigurationComponents(spec) && spec.Exports.Count == 0 &&
-        spec.Parameters.Count == 0 && IsSupportedResource(spec.Resources.Single().Value);
+        IsSupportedResource(spec.Resources.Single().Value);
 
     public static bool IsSupportedResource(NormalizedResource resource) =>
         resource.Type == PostgreSqlDatabaseContract.Id && resource.Properties.Members.Count == 1 &&

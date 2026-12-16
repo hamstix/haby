@@ -443,14 +443,15 @@ public sealed partial class DurableDeploymentPlanningTests
             return result;
         }
     }
-    private sealed class ConfigLockSignal(string commandText) : DbCommandInterceptor
+    private sealed class ConfigLockSignal(string commandText, string? scopePrefix = null) : DbCommandInterceptor
     {
         internal int BackendPid { get; private set; }
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData,
             InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
-            if (command.CommandText.Contains(commandText, StringComparison.Ordinal))
+            if (command.CommandText.Contains(commandText, StringComparison.Ordinal) && (scopePrefix is null ||
+                command.Parameters.Cast<DbParameter>().Any(item => item.Value is string value && value.StartsWith(scopePrefix, StringComparison.Ordinal))))
             {
                 BackendPid = ((NpgsqlConnection)command.Connection!).ProcessID;
                 Entered.TrySetResult();

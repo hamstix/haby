@@ -128,6 +128,7 @@ internal static partial class InternalGenerationAuthority
             commit = await db.DeploymentPlanCommits.AsNoTracking().SingleOrDefaultAsync(x => x.PlanId == row.PlanId, token);
         }
         var inputs = row.Inputs();
+        if (inputs.Configuration?.Parameters is not null) throw new InvalidDataException("Parameter delivery is unavailable.");
         var graph = DurableOperationGraphCodec.Decode(row.GraphJson); graph.ValidateReferences(inputs);
         if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != row.Fingerprint) throw new InvalidDataException("Accepted generation fingerprint mismatch.");
         var update = stage || readOnly ? graph.WorkloadUpdate?.Document : null;

@@ -254,6 +254,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         {
             var captured = await ConfigurationPlanningCapture.CaptureAsync(context,
                 new(inputs.Environment, inputs.EnvironmentKey), inputs.Revision, declaration, cancellationToken, ConfigurationRenderingCatalog.Empty, inputs.Configuration.RenderPins);
+            if (ConfigurationPlanningCapture.ParametersChanged(inputs.Configuration.Parameters, captured.Snapshot, captured.Expansion))
+                return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
             if (captured.Snapshot is null || !captured.Snapshot.Equals(inputs.Configuration)) return new DurableCommitResult.PlanInputUnavailable();
         }
         catch (InvalidDataException) { return new DurableCommitResult.PlanInputUnavailable(); }

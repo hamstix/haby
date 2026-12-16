@@ -208,7 +208,7 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
             policy.CanAdd(accepted, target, r.Key, inputs, configuration));
 
     public static bool SupportsPilotShape(NormalizedManifestSpec spec) => spec.Resources.Count is > 0 and <= 256 &&
-        spec.Exports.Count == 0 && spec.Parameters.Count == 0 && SupportsConfigurationComponents(spec);
+        spec.Exports.Count == 0 && SupportsConfigurationComponents(spec);
 
     public static bool SupportsConfigurationComponents(NormalizedManifestSpec spec) => spec.Components.Values.All(c =>
         c.Workloads.Count == 0 && c.Bindings.Values.All(b => b.Target is NormalizedLocalResourceTarget));

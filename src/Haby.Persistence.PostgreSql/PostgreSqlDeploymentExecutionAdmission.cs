@@ -65,6 +65,7 @@ internal sealed class PostgreSqlDeploymentExecutionAdmission(
                 source.EnvironmentRecordId != owner.EnvironmentRecordId || source.ApplicationRecordId != owner.ApplicationRecordId)
                 return null;
             var inputs = source.Inputs();
+            if (inputs.Configuration?.Parameters is not null) return null;
             var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
             graph.ValidateReferences(inputs);
             if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != source.Fingerprint ||
