@@ -204,13 +204,19 @@ public sealed partial class PostgreSqlPairImportTests
                         }
                         await ConfigureDeferredWorkloadAsync(client, envelope, catalog, environment.Environment.RecordId, deliveryPort, cluster, planningBackend, clusterToken);
                     }
-                    var authored = new EnvelopeRequest { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) };
                     if (cluster?.OrdinaryUpdateImage is { } ordinaryImage)
                     {
+                        var spec = envelope["manifest"]!["spec"]!;
+                        spec["parameters"] = JsonNode.Parse("""
+                            {"processing":{"type":"object","default":{"enabled":true,"batchSize":48,"flags":[false,null]}}}
+                            """u8);
+                        spec["components"]!["worker"]!["documents"]!["settings"]!["parameterProjections"] =
+                            JsonNode.Parse("""[{"parameterRef":"processing","path":"/Processing"}]"""u8);
                         ordinaryEnvelope = envelope.DeepClone();
                         ordinaryEnvelope["applicationVersion"] = "staged-image-update";
                         ordinaryEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = ordinaryImage;
                     }
+                    var authored = new EnvelopeRequest { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) };
                     var next = await client.ImportAsync(authored);
                     if (stagedWorkload)
                     {
