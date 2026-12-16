@@ -38,10 +38,15 @@ public sealed class CredentiallessReferenceExampleTests
         Assert.Null(contract.Formatter);
         Assert.Equal(contract.Id, renderer.Contract);
 
-        var manifest = Assert.IsType<ManifestCandidateResult.Valid>(ManifestCandidatePipeline.Prepare(Encoding.UTF8.GetBytes("""
+        const string envelope = """
             {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application",
-             "metadata":{"id":"status-consumer"},"spec":{"resources":{"status":{"type":"sample.status/v1","providerRef":"status.primary","properties":{}}}}}}
-            """), new(services.GetServices<ResourceTypeDefinition>(), [], services.GetServices<OutputContractDefinition>(), []))).Candidate.Declaration;
+             "metadata":{"id":"service-status"},"spec":{"resources":{"status":{"type":"sample.status/v1","providerRef":"status.primary","properties":{}}}}}}
+            """;
+        var catalog = new ManifestContractCatalog(services.GetServices<ResourceTypeDefinition>(), [],
+            services.GetServices<OutputContractDefinition>(), []);
+        NormalizedApplicationManifest Prepare(string json) => Assert.IsType<ManifestCandidateResult.Valid>(
+            ManifestCandidatePipeline.Prepare(Encoding.UTF8.GetBytes(json), catalog)).Candidate.Declaration;
+        var manifest = Prepare(envelope);
         var resource = ManifestLocalId.Create("status");
         var target = new DurableActionPayload("sample.status-input/v1", """{"Name":"service-status"}""");
         var request = new ResourceAcquisitionRequest(resource, ResourceAcquisitionMode.Reference, target);
@@ -52,6 +57,9 @@ public sealed class CredentiallessReferenceExampleTests
             provider, revision, configuration.ImplementationId) with
         { Acquisitions = new([request]) };
         Assert.True(admission.Validate(ResourceOperationProjection.Empty.Select(inputs, resource)));
+        var differentOwner = Prepare(envelope.Replace("service-status", "other-application", StringComparison.Ordinal));
+        var wrongOwner = inputs with { Providers = new(differentOwner, inputs.Environment, inputs.Providers.Entries.Values) };
+        Assert.False(admission.Validate(ResourceOperationProjection.Empty.Select(wrongOwner, resource)));
         Assert.False(admission.Validate(ResourceOperationProjection.Empty.Select(
             inputs with { Acquisitions = new([request with { Input = target with { Format = "unsupported/v1" } }]) }, resource)));
         var node = Assert.Single(admission.Plan(ResourceOperationProjection.Empty.Select(inputs, resource)));

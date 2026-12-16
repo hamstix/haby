@@ -121,6 +121,10 @@ public sealed partial class OperatorHostIntegrationTests
             using var channel = Channel(restarted, scenario.Certificate);
             var client = OperatorTestCredentials.Client(channel);
             Assert.Equal(original, await client.GetOperationAsync(original.Operation.Key));
+            var accepted = await restarted.Services.GetRequiredService<IExternalOperationOutputs>()
+                .FindAcceptedAsync(ExecutionKey(original.Operation.Key), default);
+            Assert.NotNull(accepted);
+            Assert.Equal("operator-execution", accepted.Inputs.ApplicationId.Value);
             Assert.Equal(OperationStatus.Succeeded, (await client.ExecuteOperationAsync(original.Operation.Key)).Status);
             Assert.Equal(original, await client.GetOperationAsync(original.Operation.Key));
         }

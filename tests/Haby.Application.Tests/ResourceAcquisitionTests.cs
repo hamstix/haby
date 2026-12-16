@@ -149,6 +149,12 @@ public sealed class ResourceAcquisitionTests
         };
         var projection = new ResourceOperationProjection(contracts);
         var scoped = projection.Select(inputs, First);
+        Assert.Equal(manifest.ApplicationId, scoped.ApplicationId);
+        Assert.Equal(inputs.Revision, scoped.Revision);
+        var dependency = scoped.ForMember(Second);
+        Assert.Equal(manifest.ApplicationId, dependency.ApplicationId);
+        Assert.Equal(scoped.Revision, dependency.Revision);
+        Assert.Null(dependency.Owned.Acquisition.Credential);
         Assert.Equal(2, scoped.Members.Count);
         Assert.Equal(owner, scoped.Owned.Provider);
         Assert.Equal(foreign, scoped.Members[Second].Provider);

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using Haby.Domain;
 using Haby.Manifest;
+using ApplicationId = Haby.Domain.ApplicationId;
 
 namespace Haby.Application;
 
@@ -11,14 +12,17 @@ public sealed record ResourceOperationMember(
 /// <summary>One Resource operation's inputs. The owning Application's manifest and Plan stay with Haby.</summary>
 public sealed record ResourceOperationInputs
 {
-    internal ResourceOperationInputs(ManifestRevisionRef revision, ManifestLocalId resource,
+    internal ResourceOperationInputs(ApplicationId applicationId, ManifestRevisionRef revision, ManifestLocalId resource,
         ImmutableDictionary<ManifestLocalId, ResourceOperationMember> members)
     {
+        ApplicationId = applicationId;
         Revision = revision;
         Resource = resource;
         Members = members;
     }
 
+    /// <summary>The logical Application ID from the frozen declaration.</summary>
+    public ApplicationId ApplicationId { get; }
     public ManifestRevisionRef Revision { get; }
     public EnvironmentRecordId Environment => Owned.Provider.Environment;
     public ManifestLocalId Resource { get; }
@@ -26,7 +30,7 @@ public sealed record ResourceOperationInputs
     public ResourceOperationMember Owned => Members[Resource];
 
     public ResourceOperationInputs ForMember(ManifestLocalId resource) =>
-        Members.ContainsKey(resource) ? new(Revision, resource, Members) : throw new InvalidDataException("Resource is outside this operation scope.");
+        Members.ContainsKey(resource) ? new(ApplicationId, Revision, resource, Members) : throw new InvalidDataException("Resource is outside this operation scope.");
 }
 
 /// <summary>Haby's in-memory view of declared Resource dependencies and exact acquisition groups.</summary>
@@ -71,7 +75,7 @@ public sealed class ResourceOperationProjection
                     selected.Add(entry.Key);
         }
 
-        return new(inputs.Revision, resource, selected.ToImmutableDictionary(id => id, Member));
+        return new(inputs.Providers.Declaration.ApplicationId, inputs.Revision, resource, selected.ToImmutableDictionary(id => id, Member));
 
         ResourceOperationMember Member(ManifestLocalId id)
         {

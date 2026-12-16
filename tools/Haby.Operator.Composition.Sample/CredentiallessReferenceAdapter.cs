@@ -38,6 +38,9 @@ internal static class CredentiallessReferenceAdapter
     internal sealed record Target(string Name);
     internal sealed record Status(string Name, string Value);
 
+    private static Target? ReadTarget(AcceptedOperation accepted) =>
+        ReadTarget(accepted.Node) is { } target && target.Name == accepted.Inputs.ApplicationId.Value ? target : null;
+
     private static Target? ReadTarget(DurableOperationNode node) =>
         node.Action == Action ? ReadTarget(node.Input) : null;
 
@@ -115,7 +118,7 @@ internal static class CredentiallessReferenceAdapter
     {
         public DurableActionExecutionKey Key => Action;
         public bool Validate(ResourceOperationInputs inputs) =>
-            ReadTarget(inputs.Owned.Acquisition.Input) is not null;
+            ReadTarget(inputs.Owned.Acquisition.Input) is { } target && target.Name == inputs.ApplicationId.Value;
 
         public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
@@ -138,7 +141,7 @@ internal static class CredentiallessReferenceAdapter
         public async ValueTask<DurableExecutionResult> ExecuteAsync(DurableOperation operation, CancellationToken token)
         {
             var own = await outputs.FindAcceptedAsync(operation.Key, token);
-            if (own is null || ReadTarget(own.Node) is not { } target ||
+            if (own is null || ReadTarget(own) is not { } target ||
                 own.ObservationGroup is not
                 { Mode: ResourceAcquisitionMode.Reference, Operations.Count: 1 } ||
                 await configurations.FindRevisionAsync<Configuration>(own.Inputs.Environment, own.Provider.Instance, own.Provider.Configuration, token)
@@ -166,9 +169,9 @@ internal static class CredentiallessReferenceAdapter
         public bool Validate(DurableOperationNode node, ExternalOperationOutput output) =>
             ReadTarget(node) is { } target && ReadStatus(output)?.Name == target.Name;
         public bool ValidateObservationEvidence(AcceptedOperation accepted, DurableActionPayload evidence) =>
-            ReadTarget(accepted.Node) is { } target && evidence == Observation(new(target.Name, "ready"));
+            ReadTarget(accepted) is { } target && evidence == Observation(new(target.Name, "ready"));
         public bool ValidateReferenceIdentities(AcceptedOperation accepted, IReadOnlyList<ProviderResourceReservation> identities) =>
-            ReadTarget(accepted.Node) is { } target && identities.Count == 1 && identities[0] == Association(accepted, target);
+            ReadTarget(accepted) is { } target && identities.Count == 1 && identities[0] == Association(accepted, target);
     }
 
     private sealed record RenderContract() : ConfigurationRendererContract(Renderer, CredentiallessReferenceAdapter.Resource,

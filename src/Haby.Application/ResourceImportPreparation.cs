@@ -1,5 +1,6 @@
 using System.Text;
 using Haby.Domain;
+using ApplicationId = Haby.Domain.ApplicationId;
 
 namespace Haby.Application;
 
@@ -12,6 +13,8 @@ public enum ResourceImportPreparationStatus
 public sealed record ResourceImportPreparationRequest(Guid RequestId, EnvironmentRecordId Environment,
     ManifestRevisionRef Revision, DurableActionPayload Input)
 {
+    /// <summary>Haby sets the logical ID from the exact revision before invoking the preparer.</summary>
+    public ApplicationId? ApplicationId { get; internal init; }
     public string? CredentialSlot { get; init; }
     public bool Credentialless { get; init; }
     public IReadOnlyList<ManifestLocalId>? SelectedResources { get; internal init; }
@@ -95,7 +98,7 @@ public sealed class PrepareResourceImport(IManifestRevisionQuery revisions, IEnu
         if (selectedSet is null) return new(ResourceImportPreparationStatus.ImportNotSupported);
         var resources = revision.Declaration.Spec.Resources
             .Where(item => selectedSet.Contains(item.Key)).ToDictionary();
-        var result = await preparer.PrepareAsync(request, resources, token);
+        var result = await preparer.PrepareAsync(request with { ApplicationId = revision.Declaration.ApplicationId }, resources, token);
         if (result.Status != ResourceImportPreparationStatus.Prepared) return result with { Binding = null };
         try
         {
