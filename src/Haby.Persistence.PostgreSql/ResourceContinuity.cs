@@ -124,7 +124,8 @@ internal static class ResourceContinuity
                     var value = new ExternalOperationOutput(output.Contract, output.Key, output.Payload);
                     if (validators.Length != 1 || !validators[0].Validate(node, value) ||
                         !validators[0].ValidateReuse(new(ApplicationDeploymentId.Parse(deployment.ToString()), DeploymentGeneration.Create(generation), node.Id),
-                            new(inputs, graph, node, inputs.Configuration!.Manifest.Spec), value, references, contexts[node.ResourceId].Configuration, reservations)) return false;
+                            new(resourceInputs, resourceGraph, node, resourceInputs.Configuration!.Manifest.Spec),
+                            value, references, contexts[node.ResourceId].Configuration, reservations)) return false;
                 }
             }
         }

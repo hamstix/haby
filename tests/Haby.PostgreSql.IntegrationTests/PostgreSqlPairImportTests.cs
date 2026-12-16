@@ -87,7 +87,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
             "Import verification dispatched an external mutation command.");
     }
 
-    private sealed record Pair(string Database, string Login, string Password, PostgreSqlExistingPairInput Input)
+    internal sealed record Pair(string Database, string Login, string Password, PostgreSqlExistingPairInput Input)
     {
         public override string ToString() => "[Owned existing pair]";
     }
@@ -97,7 +97,13 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         public DurableOperationKey Key => new(Commit.DeploymentId, Commit.Generation, OperationId.Create("app-login-access"));
     }
 
-    private async Task<Pair> ExistingPair()
+    internal void TrackProvisionedPair(string database, string role)
+    {
+        databases.Add(database);
+        roles.Add(role);
+    }
+
+    internal async Task<Pair> ExistingPair()
     {
         var role = "import_login_" + Guid.NewGuid().ToString("N")[..16];
         var database = "existing_import_" + Guid.NewGuid().ToString("N")[..16];
@@ -151,7 +157,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         return new(catalog, accepted, plan, owner, plan.Inputs.Acquisitions.Resource(owner.ResourceLocalId).Credential!, request);
     }
 
-    private async Task<(string Catalog, EnvironmentRecordId Environment, ManifestRevisionRef Revision)> PrepareCatalog(
+    internal async Task<(string Catalog, EnvironmentRecordId Environment, ManifestRevisionRef Revision)> PrepareCatalog(
         PostgreSqlTransportMode mode, PostgreSqlProviderTransport? transport, string? existingCatalog)
     {
         var catalog = existingCatalog;

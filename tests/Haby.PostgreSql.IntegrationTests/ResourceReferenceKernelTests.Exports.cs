@@ -13,6 +13,7 @@ using Haby.Kubernetes;
 using Haby.Operator.Contracts;
 using Haby.Operator.Host;
 using Haby.Persistence.PostgreSql;
+using Haby.PostgreSql;
 using Haby.Tests;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -36,19 +37,29 @@ public sealed partial class ResourceReferenceKernelTests
     [Fact]
     public Task Public_image_only_owner_update_preserves_existing_consumer_delivery() => ExerciseExportAsync(null, withWorkload: true);
 
-    private async Task ExerciseExportAsync(bool? consumerFirst, bool withWorkload = false)
+    [Fact]
+    public Task Public_Workload_provisions_stock_PostgreSql_pair_and_delivers_both_connections() =>
+        ExerciseExportAsync(null, stockImport: false);
+
+    [Fact]
+    public Task Public_Workload_imports_stock_PostgreSql_pair_and_delivers_both_connections() =>
+        ExerciseExportAsync(null, stockImport: true);
+
+    private async Task ExerciseExportAsync(bool? consumerFirst, bool withWorkload = false, bool? stockImport = null)
     {
+        var stockConsumer = stockImport.HasValue;
         var catalog = await CreateDatabaseAsync("export_catalog_");
         var source = new NpgsqlConnectionStringBuilder(await CreateDatabaseAsync("export_source_"));
         var rendering = new SharedDatabaseRendering();
         var gate = new ExportCommitGate();
-        await using var kubernetes = withWorkload ? new WorkloadPlanAbsenceFixture() : null;
-        var workload = withWorkload ? DurableDeploymentPlanningTests.ImportedWorkloadHandlers() : null;
+        await using var kubernetes = withWorkload || stockConsumer ? new WorkloadPlanAbsenceFixture() : null;
+        var workload = withWorkload || stockConsumer ? DurableDeploymentPlanningTests.ImportedWorkloadHandlers() : null;
         if (kubernetes is not null)
         {
             await kubernetes.StartAsync();
-            kubernetes.ExpectMissing("/apis/apps/v1/namespaces/test/deployments/events-api-worker-main");
-            kubernetes.ExpectMissing("/api/v1/namespaces/test/serviceaccounts/events-api-worker-main-runtime");
+            var application = stockConsumer ? "events-worker" : "events-api";
+            kubernetes.ExpectMissing("/apis/apps/v1/namespaces/test/deployments/" + application + "-worker-main");
+            kubernetes.ExpectMissing("/api/v1/namespaces/test/serviceaccounts/" + application + "-worker-main-runtime");
         }
         SharedCredentialScope? systemAccess = null;
         var reads = 0;
@@ -63,11 +74,18 @@ public sealed partial class ResourceReferenceKernelTests
             """, administrator))
             await setup.ExecuteNonQueryAsync();
 
-        try { await ExerciseAsync(); }
+        var stock = stockConsumer ? new PostgreSqlPairImportTests(fixture) : null;
+        try
+        {
+            var pair = stockImport is true ? await stock!.ExistingPair() : null;
+            var prepared = stock is null ? default : await stock.PrepareCatalog(PostgreSqlTransportMode.Disable, null, catalog);
+            await ExerciseAsync(pair, stock is null ? null : prepared.Environment);
+        }
         finally
         {
             await using var cleanup = new NpgsqlCommand($"""REVOKE INSERT ON event_log FROM "{login}"; DROP ROLE "{login}";""", administrator);
             await cleanup.ExecuteNonQueryAsync();
+            if (stock is not null) await stock.DisposeAsync();
         }
 
         async Task<string> Ownership()
@@ -151,7 +169,7 @@ public sealed partial class ResourceReferenceKernelTests
                     reuseVerifiers: provider.GetServices<IDurableResourceReuseVerifier>()));
         }
 
-        async Task ExerciseAsync()
+        async Task ExerciseAsync(PostgreSqlPairImportTests.Pair? pair, EnvironmentRecordId? stockEnvironment)
         {
             string[] args = ["--Haby:PostgreSql:ConnectionString=" + catalog, "--Haby:Tls:Enabled=false", "--Haby:Port=0"];
             await using var host = OperatorHostApplication.Build(args, Compose);
@@ -159,11 +177,16 @@ public sealed partial class ResourceReferenceKernelTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);
-            var environment = await client.CreateEnvironmentAsync(new() { Name = "pilot" });
-            Assert.Equal(EnvironmentStatus.Created, environment.Status);
+            var environment = stockEnvironment;
+            if (environment is null)
+            {
+                var created = await client.CreateEnvironmentAsync(new() { Name = "pilot" });
+                Assert.Equal(EnvironmentStatus.Created, created.Status);
+                environment = EnvironmentRecordId.Parse(created.Environment.RecordId);
+            }
             if (kubernetes is not null)
                 await PostgreSqlPairImportTests.ArrangeWorkloadProvider(host.Services,
-                    EnvironmentRecordId.Parse(environment.Environment.RecordId), kubernetes);
+                    environment!, kubernetes);
             var secret = await client.CreateSecretAsync(new()
             {
                 Environment = "pilot",
@@ -183,7 +206,7 @@ public sealed partial class ResourceReferenceKernelTests
                 new SharedDatabaseSettings(source.Host!, source.Port, login), SharedDatabaseJson.Default.SharedDatabaseSettings);
             var provider = await client.ApplyProviderAsync(new() { Declaration = ByteString.CopyFromUtf8(declaration.ToJsonString()) });
             Assert.Equal(ProviderStatus.Created, provider.Status);
-            systemAccess = new(EnvironmentRecordId.Parse(environment.Environment.RecordId), ProviderInstanceId.Parse(provider.Provider.InstanceId),
+            systemAccess = new(environment!, ProviderInstanceId.Parse(provider.Provider.InstanceId),
                 ProviderConfigurationRevisionNumber.Create(1), SystemSlot, SharedCredentialUse.SystemAccess,
                 Secret(secret.Secret.SecretId, Assert.Single(secret.Secret.Versions).VersionId));
             Assert.Equal(ProviderAccessStatus.Changed, (await client.SetProviderAliasAsync(new()
@@ -195,7 +218,23 @@ public sealed partial class ResourceReferenceKernelTests
                   "bindings":{"store":{"target":{"kind":"application-export","applicationId":"events-api","exportRef":"event-log","contract":"test.shared-database-output/v1"},
                   "documentProjections":[{"documentRef":"settings","path":"/ConnectionString","rendererRef":"test.shared-database/v1"}]}}}}}}}
                 """;
-            var consumer = await Import(consumerManifest);
+            JsonObject? stockEnvelope = null;
+            var localDatabase = pair?.Database ?? "export_local_" + Guid.NewGuid().ToString("N");
+            if (stockConsumer)
+            {
+                stockEnvelope = PostgreSqlPairImportTests.WorkloadDeclaration("events-worker");
+                var spec = stockEnvelope["manifest"]!["spec"]!;
+                spec["resources"]!["db"]!["properties"]!["name"] = localDatabase;
+                var resources = (JsonObject)spec["resources"]!;
+                var localLogin = resources["app-login"]!;
+                resources.Remove("app-login");
+                resources["referenced"] = localLogin;
+                if (pair is null) localLogin["properties"]!["schema"] = "app";
+                var bindings = spec["components"]!["worker"]!["bindings"]!;
+                bindings["use"]!["target"]!["resourceRef"] = "referenced";
+                bindings["store"] = JsonNode.Parse(consumerManifest)!["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!["store"]!.DeepClone();
+            }
+            var consumer = await Import(stockEnvelope?.ToJsonString() ?? consumerManifest);
             const string producerManifest = """
                 {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"events-api"},"spec":{
                   "resources":{"referenced":{"type":"test.shared-database/v1","providerRef":"shared.primary","properties":{"name":"portable"}}},
@@ -203,7 +242,7 @@ public sealed partial class ResourceReferenceKernelTests
                   "profiled":{"resourceRef":"referenced","contract":"test.shared-database-output/v1","accessProfile":"unsupported"}}}}}
                 """;
             var ownerSpec = JsonNode.Parse(producerManifest)!;
-            if (workload is not null)
+            if (withWorkload)
                 ownerSpec["manifest"]!["spec"]!["components"] = JsonNode.Parse("""
                     {"worker":{"documents":{"settings":{"fileName":"settings.json","format":"json","template":{}}},
                     "workloads":{"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary",
@@ -228,15 +267,15 @@ public sealed partial class ResourceReferenceKernelTests
                     Json = JsonSerializer.Serialize(new SharedDatabaseInput(source.Database!), SharedDatabaseJson.Default.SharedDatabaseInput)
                 }
             });
-            if (consumerFirst is null && !withWorkload) await RefusedAsync(consumer);
+            if (consumerFirst is null && !withWorkload && stockImport is not true) await RefusedAsync(consumer);
             var producerPlan = await client.CreatePlanAsync(proposed);
             Assert.Equal(PlanningStatus.Planned, producerPlan.Status);
             var committed = await client.CommitPlanAsync(new() { PlanId = producerPlan.Plan.PlanId });
             Assert.Equal(CommitStatus.Committed, committed.Status);
-            if (consumerFirst is null && !withWorkload) await RefusedAsync(consumer);
+            if (consumerFirst is null && !withWorkload && !stockConsumer) await RefusedAsync(consumer);
             var executed = await client.ExecuteGenerationAsync(new()
             { DeploymentId = committed.Commit.DeploymentId, Generation = committed.Commit.Generation });
-            if (workload is null)
+            if (!withWorkload)
             {
                 Assert.Equal(GenerationExecutionStatus.Succeeded, executed.Status);
                 Assert.Equal(committed.Commit.Generation, executed.Progress.AppliedGeneration);
@@ -259,7 +298,7 @@ public sealed partial class ResourceReferenceKernelTests
                 originalResourceAttempt = await ResourceAttemptAsync(read);
             }
 
-            if (consumerFirst is null && !withWorkload)
+            if (consumerFirst is null && !withWorkload && !stockConsumer)
             {
                 Assert.Equal(EnvironmentStatus.Created, (await client.CreateEnvironmentAsync(new() { Name = "foreign" })).Status);
                 await RefusedAsync(consumer, "foreign");
@@ -279,6 +318,138 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.Single(await verify.DurablePlans.AsNoTracking().ToArrayAsync());
                 Assert.Single(await verify.ApplicationDeployments.AsNoTracking().ToArrayAsync());
                 Assert.Empty(await verify.ConfigurationDocuments.AsNoTracking().ToArrayAsync());
+            }
+            if (stockEnvelope is not null)
+            {
+                var localLogin = pair?.Login ?? PostgreSqlPairResourceAdmission.RoleName(new(environment!,
+                    ApplicationRecordId.Parse(consumer.ApplicationRecordId), ManifestLocalId.Create("referenced")));
+                if (pair is null) stock!.TrackProvisionedPair(localDatabase, localLogin);
+                var proposal = Proposal(consumer);
+                if (pair is not null)
+                {
+                    var names = PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
+                    proposal.Acquisitions = new()
+                    {
+                        Imports = { new PlanImportGroup
+                        {
+                            Resources = { "db", "referenced" }, Input = new() { Format = names.Format, Json = names.Json },
+                            Credential = new() { Slot = "application-password", InputName = "database-login" }
+                        } },
+                        ProtectedInputs = { new PlanProtectedInput { Name = "database-login", Material = ByteString.CopyFromUtf8(pair.Password) } }
+                    };
+                }
+                var acquisition = pair is null ? "Provision" : "Import";
+                PlanningReply planned;
+                try { planned = await client.CreatePlanAsync(proposal); }
+                finally { proposal.Acquisitions?.ProtectedInputs.Clear(); }
+                Assert.True(planned.Status == PlanningStatus.Planned, $"{acquisition} Plan {planned.Status}");
+                Assert.Equal("events-api", Assert.Single(planned.Plan.ApplicationExports).OwnerApplicationId);
+                var accepted = await client.CommitPlanAsync(new() { PlanId = planned.Plan.PlanId });
+                Assert.True(accepted.Status == CommitStatus.Committed, $"{acquisition} Commit {accepted.Status}");
+                var ready = await client.ExecuteGenerationAsync(new()
+                { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation });
+                Assert.True(ready.Status == GenerationExecutionStatus.ResourcesReady, $"{acquisition} Execute {ready.Status}");
+                await ApplyWorkloadAsync(accepted.Commit);
+                await VerifyDeliveryAsync(accepted.Commit, 1);
+
+                var initial = await ReadLocalAttemptsAsync(accepted.Commit);
+                Assert.NotEmpty(initial);
+                stockEnvelope["applicationVersion"] = "v2";
+                stockEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =
+                    "registry.example/app:v2";
+                var update = await client.CreatePlanAsync(new()
+                {
+                    EnvironmentId = "pilot",
+                    Reference = await Import(stockEnvelope.ToJsonString()),
+                    Precondition = PlanningPrecondition.ExpectedGeneration,
+                    ExpectedGeneration = accepted.Commit.Generation
+                });
+                Assert.True(update.Status == PlanningStatus.Planned, $"{acquisition} Update Plan {update.Status}");
+                Assert.Empty(update.Plan.Operations);
+                Assert.Equal(2, update.Plan.ReusedResources.Count);
+                var updated = await client.CommitPlanAsync(new() { PlanId = update.Plan.PlanId });
+                Assert.True(updated.Status == CommitStatus.Committed, $"{acquisition} Update Commit {updated.Status}");
+                Assert.Equal(accepted.Commit.DeploymentId, updated.Commit.DeploymentId);
+                var updateExecution = await client.ExecuteGenerationAsync(new()
+                { DeploymentId = updated.Commit.DeploymentId, Generation = updated.Commit.Generation });
+                Assert.True(updateExecution.Status == GenerationExecutionStatus.ResourcesReady, $"{acquisition} Update Execute {updateExecution.Status}");
+                await ApplyWorkloadAsync(updated.Commit);
+                await VerifyDeliveryAsync(updated.Commit, 2);
+                Assert.Equal(initial, await ReadLocalAttemptsAsync(accepted.Commit));
+                Assert.Equal(1, workload!.CreateWrites());
+                Assert.Equal(1, workload.UpdateWrites());
+                Assert.Equal(ownership, await Ownership());
+                return;
+
+                async Task<Guid[]> ReadLocalAttemptsAsync(DurableCommitSummary commit)
+                {
+                    await using var verify = await factory.CreateDbContextAsync();
+                    var deploymentId = Guid.Parse(commit.DeploymentId);
+                    var generation = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x =>
+                        x.DeploymentId == deploymentId && x.Generation == commit.Generation);
+                    var ids = DurableOperationGraphCodec.Decode(generation.GraphJson).Nodes.Select(x => x.Id.Value).ToArray();
+                    return await verify.DurableOperationAttempts.AsNoTracking()
+                        .Where(x => x.DeploymentId == deploymentId && ids.Contains(x.OperationId))
+                        .OrderBy(x => x.AttemptId).Select(x => x.AttemptId).ToArrayAsync();
+                }
+
+                async Task VerifyDeliveryAsync(DurableCommitSummary commit, int reviews)
+                {
+                    await using var verify = await factory.CreateDbContextAsync();
+                    var deploymentId = Guid.Parse(commit.DeploymentId);
+                    var generation = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x =>
+                        x.DeploymentId == deploymentId && x.Generation == commit.Generation);
+                    var applied = await verify.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == deploymentId);
+                    Assert.Equal(commit.Generation, applied.AppliedGeneration);
+                    var submission = await client.GetGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = commit.Generation });
+                    Assert.Equal(CommitStatus.Found, submission.Status);
+                    Assert.NotNull(submission.WorkloadStage);
+                    Assert.True(submission.WorkloadStage.HasAppliedGeneration);
+                    Assert.Equal(commit.Generation, submission.WorkloadStage.AppliedGeneration);
+                    var proof = await InitialRetirementCompletion.RequireProofAsync(verify, generation, default);
+                    var publication = Assert.Single(proof.Publications);
+                    var binding = await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == publication.Binding);
+                    var accountRow = await verify.OwnedObjects.AsNoTracking().SingleAsync(x =>
+                        x.ManagedWorkloadId == binding.ManagedWorkloadId && x.Role == RuntimeIdentityCodec.Role);
+                    var account = RuntimeIdentityCodec.Receipt(accountRow.Payload);
+                    Assert.Equal("events-worker-worker-main-runtime", account.Intent.Name);
+                    var grant = await client.CreateConfigurationAccessAsync(new()
+                    {
+                        Selector = new()
+                        {
+                            Environment = "pilot",
+                            ApplicationId = "events-worker",
+                            ComponentId = "worker",
+                            DocumentId = "settings",
+                            Generation = commit.Generation
+                        }
+                    });
+                    Assert.Equal(ConfigurationAccessStatus.NotFound, grant.Status);
+                    Assert.True(string.IsNullOrEmpty(grant.Credential), "Blocked ordinary issuance returned a credential.");
+                    kubernetes!.ExpectTokenReview(binding.Audience, account.Intent.Namespace, account.Intent.Name, account.Uid);
+                    var runtimeDelivery = new ConfigurationDelivery.ConfigurationDeliveryClient(channel);
+                    var revision = publication.Revision.ToString("D");
+                    var reply = await runtimeDelivery.DeliverRuntimeAsync(new() { BindingId = binding.Id.ToString("D"), RevisionId = revision },
+                        new Metadata { { "authorization", "Bearer " + WorkloadPlanAbsenceFixture.ProjectedToken } });
+                    kubernetes!.AssertTokenReviewed(reviews);
+                    Assert.Equal(revision, reply.RevisionId);
+                    using var settings = JsonDocument.Parse(reply.Json.Memory);
+                    var own = new NpgsqlConnectionStringBuilder(settings.RootElement.GetProperty("Connection"u8).GetString());
+                    var exported = new NpgsqlConnectionStringBuilder(settings.RootElement.GetProperty("ConnectionString"u8).GetString());
+                    try
+                    {
+                        Assert.True(own.Database == localDatabase && own.Username == localLogin && !string.IsNullOrEmpty(own.Password) &&
+                            (pair is null || own.Password == pair.Password), "Authorized delivery must contain the exact stock PostgreSQL pair.");
+                        Assert.True(exported.Database == source.Database && exported.Username == login && exported.Password == password &&
+                            own.Password != exported.Password, "Authorized delivery must preserve distinct exact credentials.");
+                        own.Pooling = false;
+                        await using var db = new NpgsqlConnection(own.ConnectionString);
+                        await db.OpenAsync();
+                        await using var query = new NpgsqlCommand("SELECT current_database()", db);
+                        Assert.True((string?)await query.ExecuteScalarAsync() == localDatabase, "Local credentials must authenticate to the owned database.");
+                    }
+                    finally { own.Password = null; exported.Password = null; }
+                }
             }
             var plan = await client.CreatePlanAsync(Proposal(consumer));
             Assert.Equal(PlanningStatus.Planned, plan.Status);

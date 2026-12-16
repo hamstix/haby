@@ -654,7 +654,7 @@ public sealed partial class PostgreSqlPairImportTests
     private Task OwnedPassword(Pair pair, string value) => Sql(Control(),
         $"ALTER ROLE \"{pair.Login}\" PASSWORD '{value.Replace("'", "''", StringComparison.Ordinal)}'");
 
-    private static JsonObject WorkloadDeclaration(string application)
+    internal static JsonObject WorkloadDeclaration(string application)
     {
         var envelope = Declaration(application);
         envelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"] = JsonNode.Parse("""

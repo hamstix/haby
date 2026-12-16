@@ -772,9 +772,27 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         ProviderConfigurationRevisionRow revision, DurablePlanningInputs inputs, DurableOperationGraph graph, CancellationToken token, DeploymentPlanningProposal? directProposal = null)
     {
         var producers = await DescribeProducersAsync(context, spec, revision, inputs, token);
-        if (inputs.Configuration is null || inputs.Configuration.RenderPins.Any(p =>
-            producers.Count(n => n.ResourceId == p.ResourceLocalId && n.Action == p.ProducerAction) != 1 ||
-            !producers.Any(n => n.ResourceId == p.ResourceLocalId && n.Action == p.ProducerAction && n.Id == p.Producer))) return false;
+        if (inputs.Configuration is not { } configuration) return false;
+        foreach (var pin in configuration.RenderPins)
+        {
+            var layout = configuration.Layouts.SingleOrDefault(x => x.Component == pin.Component);
+            if (layout is null || pin.Request < 0 || pin.Request >= layout.BindingRequests.Count) return false;
+            var request = layout.BindingRequests[pin.Request];
+            if (request.Binding.Target is NormalizedApplicationExportTarget target)
+            {
+                if (configuration.Exports.Where(source => source.Matches(target)).Take(2).ToArray() is not [var export])
+                    return false;
+                // The caller recaptures current export authority separately. The frozen
+                // pin must identify that source even if the consumer has a same-named Resource.
+                ConfigurationRenderPinCodec.ValidateFrozen(pin, request, spec, export);
+                continue;
+            }
+
+            if (request.Binding.Target is not NormalizedLocalResourceTarget ||
+                producers.Count(n => n.ResourceId == pin.ResourceLocalId && n.Action == pin.ProducerAction) != 1 ||
+                !producers.Any(n => n.ResourceId == pin.ResourceLocalId && n.Action == pin.ProducerAction && n.Id == pin.Producer))
+                return false;
+        }
         if (graph.Baseline is { } baseline)
         {
             var owner = await context.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == Guid.Parse(baseline.Deployment.ToString()), token);

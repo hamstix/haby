@@ -7,6 +7,35 @@ registrations to the stock Host. The Host retains authentication, Plan and
 generation state, dispatch, recovery and delivery authorization. Adapters define
 their typed external operations, evidence and output formats.
 
+## Validate only your Resources and their direct dependencies
+
+Follow [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md#provider-responsibility)
+even when the adapter receives a complete manifest. For example, a database
+Provider checks that an application login points to the correct database.
+A worker can also bind to an analytics database exported by another
+Application. The local Provider must not interpret that Binding as a login
+or reject the worker because it has another data source.
+
+Test the same local operation with and without an unrelated Binding. Expect
+the same local admission, planned actions and reuse decision. Then break the
+login's database reference and verify that the Provider still rejects it.
+Test an invalid export separately at the Host boundary.
+
+### Current stock PostgreSQL scope
+
+The initial stock pair graph covers one database and its application login
+through one exact PostgreSQL Provider alias. Local Bindings for that pair
+target a paired login. A worker can render a connection from its local pair
+and another from a foreign Application export. The Host validates the export
+and both delivery paths. Protected Import uses its exact two-member
+acquisition group and the login's protected credential.
+
+The pair shape still checks the complete local Resource roster. The
+independent-database classifier in a pair graph requires every Binding to
+target a different local Resource. Standalone checkpoint database planning
+also requires local Binding targets. These predicates bound the current stock
+adapter's supported combinations.
+
 ## Port an existing adapter
 
 Start with one Resource and one consumer. Choose the row by what the adapter
@@ -346,6 +375,8 @@ public Host composition for the scenarios your integration supports.
 | Configuration | Ensure ordinary output needs no credential. Check missing or revoked access denies confidential delivery. Inspect logs and previews for leaks. |
 | Mixed migration | Use one real rollout to check preserved UIDs, the new image, authorized configuration and persisted Applied. Test individual refusal cases below the cluster level. |
 
-The examples cover consumption within one Application. [Cross-Application
-exports](../adr/0073-declarative-resource-exports.md) are an accepted future
-feature. Do not build an adapter-specific channel to another Application's secrets.
+The examples cover Bindings within one Application. See
+[Cross-Application exports](../adr/0073-declarative-resource-exports.md) for a
+consumer that also binds to a Resource owned by another Application. The Host
+validates that export, checks current ApplicationDelivery eligibility, and
+authorizes the consumer's document independently.
