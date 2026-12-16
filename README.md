@@ -3,6 +3,7 @@
 For the single-instance internal alpha operator path, see the
 [local host and `habyctl` workflow](docs/development/alpha-operator-local.md) and
 [operator token issuance, recovery and configuration](docs/development/150-operator-access-tokens.md).
+For local development, see [pulling Applied configuration with habydev](docs/development/developer-configuration-pull.md).
 
 Haby is an open source project for describing application configuration and
 provisioning resources. It is under active development. The repository currently

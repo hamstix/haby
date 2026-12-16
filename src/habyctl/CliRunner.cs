@@ -47,6 +47,7 @@ internal sealed partial class CliApplication(
         {
             var parent = composition?.RegistryParent ?? root;
             parent.Subcommands.Add(Commands.OperatorAccessCommands.Create(commands));
+            parent.Subcommands.Add(Commands.DeveloperAccessCommands.Create(commands));
             parent.Subcommands.Add(ManifestCommands.Create(commands));
             parent.Subcommands.Add(Commands.Configuration.ConfigurationCommands.Create(commands));
             parent.Subcommands.Add(Commands.Profiles.ProfileCommands.Create(commands));

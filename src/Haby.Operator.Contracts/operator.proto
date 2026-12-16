@@ -14,6 +14,8 @@ service ManifestOperator {
   rpc GetOperatorAccess(OperatorAccessRequest) returns (OperatorAccessReply);
   rpc ListOperatorAccess(ListOperatorAccessRequest) returns (ListOperatorAccessReply);
   rpc RevokeOperatorAccess(OperatorAccessRequest) returns (OperatorAccessReply);
+  rpc CreateDeveloperAccess(CreateDeveloperAccessRequest) returns (DeveloperAccessReply);
+  rpc RevokeDeveloperAccess(RevokeDeveloperAccessRequest) returns (DeveloperAccessReply);
   rpc CreateConfigurationAccess(CreateConfigurationAccessRequest) returns (ConfigurationAccessReply);
   rpc GetConfigurationAccess(ConfigurationAccessRequest) returns (ConfigurationAccessReply);
   rpc RevokeConfigurationAccess(ConfigurationAccessRequest) returns (ConfigurationAccessReply);
@@ -1211,6 +1213,18 @@ message OperatorAccessMetadata {
 }
 // Credential is returned only by successful creation. Never log this response.
 message OperatorAccessReply { OperatorAccessMetadata grant = 1; optional string credential = 2; }
+message CreateDeveloperAccessRequest { string environment = 1; string expires_at_utc = 2; }
+message RevokeDeveloperAccessRequest { string grant_id = 1; }
+message DeveloperAccessMetadata {
+  string grant_id = 1;
+  string environment = 2;
+  string actor = 3;
+  string created_at_utc = 4;
+  string expires_at_utc = 5;
+  optional string revoked_at_utc = 6;
+  optional string revoked_by = 7;
+}
+message DeveloperAccessReply { DeveloperAccessMetadata grant = 1; optional string credential = 2; }
 message ListOperatorAccessReply { repeated OperatorAccessMetadata grants = 1; optional string next_after_grant_id = 2; }
 
 // One explicit Application batch. No access issuance, secret resolution or implicit retry.

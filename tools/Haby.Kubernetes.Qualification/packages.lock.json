@@ -445,6 +445,13 @@
           "Npgsql": "[10.0.3, )"
         }
       },
+      "haby.developer.contracts": {
+        "type": "Project",
+        "dependencies": {
+          "Google.Protobuf": "[3.36.2, )",
+          "Grpc.Core.Api": "[2.84.0, )"
+        }
+      },
       "haby.domain": {
         "type": "Project"
       },
@@ -482,6 +489,7 @@
           "Grpc.AspNetCore.Server": "[2.84.0, )",
           "Grpc.AspNetCore.Server.Reflection": "[2.84.0, )",
           "Haby.Configuration.Contracts": "[1.0.0, )",
+          "Haby.Developer.Contracts": "[1.0.0, )",
           "Haby.Kubernetes": "[1.0.0, )",
           "Haby.Kubernetes.Contracts": "[1.0.0, )",
           "Haby.Operator.Contracts": "[1.0.0, )",

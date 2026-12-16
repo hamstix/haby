@@ -34,6 +34,12 @@ public sealed class ConfigurationDeliveryContractTests
         Assert.Contains(ManifestOperator.Descriptor.Methods, x => x.Name == "CreateConfigurationAccess");
         Assert.Contains(ManifestOperator.Descriptor.Methods, x => x.Name == "GetConfigurationAccess");
         Assert.Contains(ManifestOperator.Descriptor.Methods, x => x.Name == "RevokeConfigurationAccess");
+        var developer = DeveloperConfigurationDelivery.Descriptor;
+        Assert.Equal("haby.configuration.v1alpha1.DeveloperConfigurationDelivery", developer.FullName);
+        Assert.Equal("developer_configuration_delivery.proto", developer.File.Name);
+        Assert.Empty(developer.File.Dependencies);
+        Assert.Equal("PullDeveloper", Assert.Single(developer.Methods).Name);
+        Assert.DoesNotContain(ManifestOperator.Descriptor.File.Dependencies, x => x.Name == developer.File.Name);
     }
 
     [Fact]

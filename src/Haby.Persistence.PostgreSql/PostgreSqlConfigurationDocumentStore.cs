@@ -9,7 +9,7 @@ using Microsoft.EntityFrameworkCore;
 namespace Haby.Persistence.PostgreSql;
 
 /// <summary>One immutable artifact per exact target. No delivery, current Provider or secret access.</summary>
-public sealed class PostgreSqlConfigurationDocumentStore(IDbContextFactory<ManifestCatalogDbContext> contexts,
+public sealed partial class PostgreSqlConfigurationDocumentStore(IDbContextFactory<ManifestCatalogDbContext> contexts,
     ComposeConfigurationDocument composer, TimeProvider clock, PostgreSqlConfigurationApplicationAuthorization? sharedUses = null) : IConfigurationDocumentStore, IConfigurationApplicationInventory
 {
     public async ValueTask<ConfigurationApplicationInventory> SelectApplicationAsync(ConfigurationApplicationSelection selection, CancellationToken token)
