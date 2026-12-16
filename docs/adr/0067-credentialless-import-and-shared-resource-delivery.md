@@ -39,6 +39,9 @@ use its separately authorized exact SystemAccess input for required verification
 
 ## 2. Shared delivery is an explicit per-type capability
 
+> [ADR-073](0073-declarative-resource-exports.md) defines declarative exports between Applications.
+> Cross-Application consumers use these same per-type and delivery checks.
+
 Allow shared ApplicationDelivery for confirmed ImportUseAndRetain and Provision
 producers only when an exact registered typed Provider/Resource capability permits
 it. Absence or ambiguity refuses; no implicit support from a renderer returning a

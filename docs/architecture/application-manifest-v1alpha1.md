@@ -163,6 +163,10 @@ semantics after explicit removal are defined by ADR-009.
 
 ## Resource exports
 
+See [ADR-073](../adr/0073-declarative-resource-exports.md) for paired owner
+and consumer examples and the planned same-Environment delivery rules.
+Declaring an access profile does not create a principal or change its grants.
+
 A Resource export requires `resourceRef` and `contract`:
 
 ```json
