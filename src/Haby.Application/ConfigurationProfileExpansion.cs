@@ -218,10 +218,14 @@ public sealed class ConfigurationProfileExpander(ConfigurationProfileCatalog cat
             foreach (var document in documents.GroupBy(x => x.Definition.Id).Where(x => x.Count() == 1).Select(x => x.Single()))
             {
                 var targets = contributions.Where(x => x.Contribution.Document == document.Definition.Id)
-                    .Select(x => (x.Contribution.Path, x.Origin))
-                    .Concat(requests.SelectMany(x => x.Projections.Where(p => p.Document == document.Definition.Id).Select(p => (p.Path, x.Origin)))).ToArray();
+                    .Select(x => (x.Contribution.Path, Source(x.Origin)))
+                    .Concat(requests.SelectMany(x => x.Projections.Where(p => p.Document == document.Definition.Id)
+                        .Select(p => (p.Path, Source(x.Origin)))));
+                if (input.Component.Documents.TryGetValue(document.Definition.Id, out var declared) &&
+                    declared is NormalizedStructuredDocument structured)
+                    targets = targets.Concat(structured.ParameterProjections.Select(p => (p.Path.Value, "parameter/" + p.ParameterRef.Value)));
                 // Reuse structural validation only: unresolved requests never become placeholder values or successful documents.
-                foreach (var diagnostic in ConfigurationComposer.ValidateStructure(document.Definition.Template, targets.Select(x => (x.Path, Source(x.Origin)))))
+                foreach (var diagnostic in ConfigurationComposer.ValidateStructure(document.Definition.Template, targets))
                     Error(diagnostic.Code, document.Definition.Id.Value, diagnostic.Path, diagnostic.Source);
             }
             layouts.Add(new(input.Id, effective.Values, history, documents, contributions, requests));

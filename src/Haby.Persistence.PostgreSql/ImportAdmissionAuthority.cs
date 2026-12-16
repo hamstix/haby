@@ -49,7 +49,6 @@ internal static class ImportAdmissionAuthority
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
         if (source is null) return false;
         var inputs = source.Inputs();
-        if (inputs.Configuration?.Parameters is not null) return false;
         var graph = source.InternalEffects ? DurableOperationGraphCodec.Decode(source.GraphJson) : null;
         var stagedAcquisition = graph is not null && InternalResourceStage.IsInitialObservedAcquisition(inputs, graph);
         var stagedResource = stagedAcquisition && graph!.Nodes.Any(x => x.Id == operation);

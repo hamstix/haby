@@ -127,15 +127,6 @@ public sealed partial class DurableDeploymentPlanningTests
         var persisted = (await committer.FindGenerationAsync(accepted.DeploymentId, accepted.Generation, default))!;
         Assert.Equal(current.Inputs, persisted.Inputs);
         Assert.Equal(accepted, Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(current.Id, "replay", default)).Commit);
-        var execution = new PostgreSqlDeploymentExecutionAdmission(new ConfigFactory(setup.Connection), setup.Time,
-            restarted.GetRequiredService<DurableActionRegistry>());
-        Assert.Equal(DeploymentExecutionAdmissionStatus.Unavailable,
-            (await execution.AdmitAsync(accepted.DeploymentId, accepted.Generation, "execute", default)).Status);
-        var journal = restarted.GetRequiredService<IDurableOperationJournal>();
-        Assert.IsType<DurableBeginAttemptResult.Terminal>(await journal.TryBeginAttemptAsync(
-            new(accepted.DeploymentId, accepted.Generation, Assert.Single(current.Graph.Nodes).Id), setup.Time.GetUtcNow(), default));
-        Assert.False(await journal.TryCompleteGenerationAsync(accepted.DeploymentId, accepted.Generation,
-            restarted.GetRequiredService<DurableActionAdmission>(), default));
         await using var verify = new ConfigFactory(setup.Connection).CreateDbContext();
         Assert.Empty(await verify.DeploymentExecutions.AsNoTracking().ToArrayAsync());
         Assert.Empty(await verify.DurableOperationAttempts.AsNoTracking().ToArrayAsync());

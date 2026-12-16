@@ -7,7 +7,7 @@ namespace Haby.Application.Tests;
 public sealed class ParameterPlanningSnapshotTests
 {
     [Fact]
-    public void Freezes_only_consumed_values_and_refuses_missing_or_incompatible_inputs()
+    public async Task Freezes_only_consumed_values_and_refuses_missing_or_incompatible_inputs()
     {
         var manifest = Assert.IsType<ManifestCandidateResult.Valid>(ManifestCandidatePipeline.Prepare("""
             {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"sample"},"spec":{
@@ -40,7 +40,7 @@ public sealed class ParameterPlanningSnapshotTests
         var options = ManifestLocalId.Create("options");
         var required = ManifestLocalId.Create("required");
         var inactive = new ApplicationParameterKey(ManifestLocalId.Create("inactive"), ManifestLocalId.Create("unused"));
-        var replacement = ApplicationParameterAssignmentCodec.DecodeLiteral("""{"Amount":2.5000,"Values":[false,null]}"""u8.ToArray());
+        var replacement = ApplicationParameterAssignmentCodec.DecodeLiteral("""{"Amount":2.5000,"Literal":"{{ environment.key }}","Values":[false,null]}"""u8.ToArray());
         var assignments = new Dictionary<ApplicationParameterKey, ConfigurationValue>
         {
             [new(null, options)] = replacement,
@@ -61,6 +61,49 @@ public sealed class ParameterPlanningSnapshotTests
         }, frozen.Values);
         Assert.DoesNotContain("Timeout", Assert.IsType<ConfigurationObject>(frozen.Values[2].Value).Members.Keys);
 
+        var revision = ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1));
+        var scopes = ConfigurationPlanningSnapshot.Targets(manifest).Select(target =>
+            new ConfigurationPlanningScope(target, null, new(target, [])));
+        ConfigurationProfileRevision Profile(string path)
+        {
+            var profile = """
+                {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfile","metadata":{"id":"defaults","revision":1},
+                 "spec":{"staticContributions":{"shared":{"documentRef":"settings","path":"PATH","value":"profile-only"}}}}
+                """.Replace("PATH", path, StringComparison.Ordinal);
+            return Assert.IsType<ConfigurationProfileRevision>(
+                ProfilePayloadParser.ParseProfile(System.Text.Encoding.UTF8.GetBytes(profile)).Declaration);
+        }
+        var contribution = Profile("/Profile");
+        var selectedScopes = scopes.Select(scope => scope.Target is ProfileAssignmentTarget.Component selected && selected.ComponentRef != inactive.Component
+            ? new ConfigurationPlanningScope(scope.Target, AssignmentToken.New(), new(scope.Target, [new ProfileDecision.Use(contribution.Reference)]))
+            : scope).ToArray();
+        foreach (var conflictingPath in new[] { "/Name", "/Options/Amount" })
+        {
+            var conflict = ConfigurationPlanningSnapshot.PrepareCore(revision, manifest, selectedScopes, [Profile(conflictingPath)], parameters: frozen);
+            Assert.Null(conflict.Snapshot);
+            Assert.Contains(conflict.Expansion.Diagnostics, diagnostic => diagnostic.Path == conflictingPath);
+        }
+        var planning = Assert.IsType<ConfigurationPlanningSnapshot>(ConfigurationPlanningSnapshot.PrepareCore(
+            revision, manifest, selectedScopes, [contribution], parameters: frozen).Snapshot);
+        var restarted = ConfigurationPlanningSnapshotCodec.Decode(ConfigurationPlanningSnapshotCodec.Encode(planning), revision);
+        var composer = new ComposeConfigurationDocument(ConfigurationRenderingCatalog.Empty, new([], []), new NoEvidence());
+        var deployment = ApplicationDeploymentId.New();
+        var generation = DeploymentGeneration.Create(1);
+        var environmentRecord = EnvironmentRecordId.New();
+        foreach (var (component, expected) in new[]
+        {
+            (api, """{"Name":"api-default","Profile":"profile-only"}"""),
+            (scheduler, """{"Name":"pilot/sample","Profile":"profile-only"}"""),
+            (worker, """{"Options":{"Amount":2.5,"Literal":"{{ environment.key }}","Values":[false,null]},"Required":true,"Profile":"profile-only"}""")
+        })
+        {
+            var composed = Assert.IsType<ComposedConfigurationDocument>(await composer.ExecuteAsync(restarted,
+                new(deployment, generation, component, ManifestLocalId.Create("settings")), environmentRecord, default));
+            Assert.Empty(composed.Outputs);
+            var expectedTree = ApplicationParameterAssignmentCodec.DecodeLiteral(System.Text.Encoding.UTF8.GetBytes(expected));
+            Assert.Equal(expectedTree, composed.Tree);
+        }
+
         assignments[inactive] = new ConfigurationString("invalid higher revision value");
         var invalid = ParameterPlanningSnapshot.Resolve(manifest, environment, assignments);
         Assert.Null(invalid.Snapshot);
@@ -71,5 +114,12 @@ public sealed class ParameterPlanningSnapshotTests
         var obsolete = ParameterPlanningSnapshot.Resolve(manifest, environment, assignments);
         Assert.Null(obsolete.Snapshot);
         Assert.Equal(new("parameter.assignment.incompatible", "removed", "", "", "required"), Assert.Single(obsolete.Diagnostics));
+    }
+
+    private sealed class NoEvidence : IConfigurationOutputEvidence
+    {
+        public ValueTask<ExternalOperationOutput?> ReadAsync(DurableOperationKey producer, ManagedResourceKey owner,
+            DurableActionExecutionKey action, string contract, string key, CancellationToken token) =>
+            throw new Xunit.Sdk.XunitException("No binding output expected.");
     }
 }

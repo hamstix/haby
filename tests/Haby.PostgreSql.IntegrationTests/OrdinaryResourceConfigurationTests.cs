@@ -128,6 +128,15 @@ public sealed partial class ExactActionAdmissionTests
         }
         components["worker"] = components["api"]!.DeepClone();
         components["worker"]!["bindings"]!["settings"]!["options"]!["capacity"] = 30;
+        if (mixed)
+        {
+            declaration["manifest"]!["spec"]!["parameters"] =
+                JsonNode.Parse("""{"label":{"type":"string","default":"api-default"}}"""u8);
+            components["worker"]!["parameterDefaults"] = JsonNode.Parse("""{"label":"worker-default"}"""u8);
+            foreach (var component in components)
+                component.Value!["documents"]!["settings"]!["parameterProjections"] =
+                    JsonNode.Parse("""[{"parameterRef":"label","path":"/Label"}]"""u8);
+        }
         if (mixed) components["worker"]!["bindings"]!["credential"] = JsonNode.Parse("""
             {"target":{"kind":"local-resource","resourceRef":"jobs"},
               "documentProjections":[{"documentRef":"settings","path":"/Credential","rendererRef":"sample.queue-render/v1"}]}
@@ -144,15 +153,19 @@ public sealed partial class ExactActionAdmissionTests
             await providers.AddRevisionAsync(environment, instance, ProviderConfigurationRevisionNumber.Create(1), configuration, default);
             await services.GetRequiredService<IProviderAliasStore>().ChangeAsync(environment, ProviderAlias.Create("queues.primary"), null,
                 new(instance, ProviderConfigurationRevisionNumber.Create(1)), "tester", default);
-            if (pinnedFormatter)
+            if (pinnedFormatter || mixed)
             {
-                var profile = Assert.IsType<ImportConfigurationProfileResult.Succeeded>(await new ImportConfigurationProfile(
-                    services.GetRequiredService<IConfigurationProfileImportStore>(), TimeProvider.System).ExecuteAsync("""
+                var layout = mixed ? """
+                    {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfile","metadata":{"id":"queue-layout","revision":1},"spec":{
+                        "staticContributions":{"cluster":{"documentRef":"settings","path":"/Cluster","value":"primary"}}}}
+                    """u8.ToArray() : """
                     {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfile","metadata":{"id":"queue-layout","revision":1},"spec":{
                         "documents":{"settings":{"fileName":"settings.json","format":"json","template":{}}},
                         "bindingRules":{"queue":{"slot":"queue","rendererRef":"sample.queue-settings/v1",
                             "documentProjections":[{"documentRef":"settings","path":"/Queue"}]}}}}
-                    """u8.ToArray(), "tester"));
+                    """u8.ToArray();
+                var profile = Assert.IsType<ImportConfigurationProfileResult.Succeeded>(await new ImportConfigurationProfile(
+                    services.GetRequiredService<IConfigurationProfileImportStore>(), TimeProvider.System).ExecuteAsync(layout, "tester"));
                 var scope = await services.GetRequiredService<IEnvironmentCatalog>().GetAsync(EnvironmentId.Create("pilot"), default);
                 Assert.NotNull(scope);
                 var assigned = await services.GetRequiredService<IProfileAssignmentStore>().ApplyAsync(scope,
@@ -259,6 +272,11 @@ public sealed partial class ExactActionAdmissionTests
                 var headers = new Metadata { { "authorization", "Bearer " + grant.Credential } };
                 var delivered = await delivery.DeliverAsync(request, headers);
                 using var json = JsonDocument.Parse(delivered.Json.Memory);
+                if (mixed)
+                {
+                    Assert.Equal(component == "api" ? "api-default" : "worker-default", json.RootElement.GetProperty("Label"u8).GetString());
+                    Assert.Equal("primary", json.RootElement.GetProperty("Cluster"u8).GetString());
+                }
                 var queue = json.RootElement.GetProperty("Queue"u8);
                 var capacity = component == "api" ? 20 : 30;
                 if (deferredQueue)

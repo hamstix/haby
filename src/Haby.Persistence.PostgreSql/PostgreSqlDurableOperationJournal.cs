@@ -88,7 +88,6 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             var internalStage = source.InternalEffects;
             var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
             var inputs = source.Inputs();
-            if (inputs.Configuration?.Parameters is not null) return false;
             var usualStage = InternalResourceStage.IsInitialWithResources(inputs, graph);
             var executionStage = internalStage && ScopedWorkloadExecution(source, inputs, graph);
             if (internalStage && !usualStage && !executionStage) return false;

@@ -1,7 +1,10 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Google.Protobuf;
+using Grpc.Core;
 using Grpc.Net.Client;
 using Haby.Application;
+using Haby.Configuration.Contracts;
 using Haby.Domain;
 using Haby.Operator.Contracts;
 using Haby.Operator.Host;
@@ -10,6 +13,7 @@ using Haby.PostgreSql;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
+using ApplicationParameterStatus = Haby.Operator.Contracts.ApplicationParameterStatus;
 
 namespace Haby.PostgreSql.IntegrationTests;
 
@@ -69,17 +73,18 @@ public sealed partial class PostgreSqlPairImportTests
         { DeploymentId = baseline.Commit.DeploymentId, Generation = baseline.Commit.Generation })).Status);
         Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = pending.PlanId })).Status);
 
-        var reuse = await Plan(new()
+        CreatePlanRequest Reuse(long generation) => new()
         {
             EnvironmentId = "pilot",
             Reference = receipt.Created.Revision.Reference,
             Precondition = PlanningPrecondition.ExpectedGeneration,
-            ExpectedGeneration = baseline.Commit.Generation
-        });
+            ExpectedGeneration = generation
+        };
+        var reuse = await Plan(Reuse(baseline.Commit.Generation));
         var next = await client.CommitPlanAsync(new() { PlanId = reuse.PlanId });
         Assert.Equal(CommitStatus.Committed, next.Status);
         Assert.Equal(baseline.Commit.DeploymentId, next.Commit.DeploymentId);
-        Assert.Equal(GenerationExecutionStatus.NotFound, (await client.ExecuteGenerationAsync(new()
+        Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new()
         { DeploymentId = next.Commit.DeploymentId, Generation = next.Commit.Generation })).Status);
         await using (var verify = await factory.CreateDbContextAsync())
         {
@@ -92,7 +97,88 @@ public sealed partial class PostgreSqlPairImportTests
             Assert.All(graph.ReusedResources, item => Assert.Equal(baseline.Commit.Generation, item.SourceGeneration));
             Assert.Single(await verify.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
             Assert.Equal(2, await verify.DurableOperationAttempts.AsNoTracking().CountAsync());
-            Assert.Equal(baseline.Commit.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+            Assert.Equal(next.Commit.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+        }
+        ConfigurationDocumentRequest Select(long generation) => new()
+        {
+            Environment = "pilot",
+            ApplicationId = saved.Declaration.ApplicationId.Value,
+            ComponentId = "worker",
+            DocumentId = "settings",
+            Generation = generation
+        };
+
+        var old = await client.MaterializeConfigurationAsync(Select(next.Commit.Generation));
+        Assert.Equal(Haby.Operator.Contracts.ConfigurationDocumentStatus.Created, old.Status);
+        var noop = await Plan(Reuse(next.Commit.Generation));
+        var stillNext = await client.CommitPlanAsync(new() { PlanId = noop.PlanId });
+        Assert.Equal(CommitStatus.Committed, stillNext.Status);
+        Assert.Equal(next.Commit.Generation, stillNext.Commit.Generation);
+
+        var changes = new ApplicationParameterWriteContext
+        {
+            Scope = new() { Environment = "pilot", ApplicationId = saved.Declaration.ApplicationId.Value, ApplicationVersion = "v2" },
+            ExpectedAbsence = true
+        };
+        var assigned = await client.SetApplicationParameterAsync(new()
+        {
+            Context = changes,
+            Parameter = "name",
+            ValueJson = ByteString.CopyFromUtf8("\"assigned\"")
+        });
+        Assert.Equal(ApplicationParameterStatus.Created, assigned.Status);
+        var successor = await Plan(Reuse(next.Commit.Generation));
+        var accepted = await client.CommitPlanAsync(new() { PlanId = successor.PlanId });
+        Assert.Equal(CommitStatus.Committed, accepted.Status);
+        Assert.Equal(next.Commit.DeploymentId, accepted.Commit.DeploymentId);
+        Assert.Equal(next.Commit.Generation + 1, accepted.Commit.Generation);
+
+        changes.ExpectedConcurrencyToken = assigned.Assignment.ConcurrencyToken;
+        var pendingValue = await client.SetApplicationParameterAsync(new()
+        {
+            Context = changes,
+            Parameter = "name",
+            ValueJson = ByteString.CopyFromUtf8("\"pending-next\"")
+        });
+        Assert.Equal(ApplicationParameterStatus.Updated, pendingValue.Status);
+        await host.StopAsync();
+
+        await using var restarted = OperatorHostApplication.Build(args);
+        await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
+        using var restartedChannel = GrpcChannel.ForAddress(restarted.Urls.Single());
+        var restartedClient = OperatorTestCredentials.Client(restartedChannel);
+        Assert.Equal(GenerationExecutionStatus.Succeeded, (await restartedClient.ExecuteGenerationAsync(new()
+        { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation })).Status);
+        var latest = await restartedClient.MaterializeConfigurationAsync(Select(accepted.Commit.Generation));
+        Assert.Equal(Haby.Operator.Contracts.ConfigurationDocumentStatus.Created, latest.Status);
+        Assert.NotEqual(old.Artifact.RevisionId, latest.Artifact.RevisionId);
+        var oldPreview = await restartedClient.PreviewConfigurationAsync(Select(next.Commit.Generation));
+        Assert.Equal(Haby.Operator.Contracts.ConfigurationDocumentStatus.Found, oldPreview.Status);
+        using (var json = JsonDocument.Parse(oldPreview.PreviewJson.Memory))
+            Assert.Equal("configured", json.RootElement.GetProperty("document"u8).GetProperty("Name"u8).GetString());
+
+        var access = await restartedClient.CreateConfigurationAccessAsync(new() { Selector = Select(accepted.Commit.Generation) });
+        Assert.Equal(ConfigurationAccessStatus.Created, access.Status);
+        var delivery = new ConfigurationDelivery.ConfigurationDeliveryClient(restartedChannel);
+        var request = new DeliverConfigurationRequest { RevisionId = latest.Artifact.RevisionId };
+        Assert.Equal(StatusCode.PermissionDenied, (await Assert.ThrowsAsync<RpcException>(async () =>
+            await delivery.DeliverAsync(request, OperatorTestCredentials.Headers(restarted.Urls.Single())))).StatusCode);
+        var headers = new Metadata { { "authorization", "Bearer " + access.Credential } };
+        var delivered = await delivery.DeliverAsync(request, headers);
+        using (var json = JsonDocument.Parse(delivered.Json.Memory))
+            Assert.Equal("assigned", json.RootElement.GetProperty("Name"u8).GetString());
+        await restartedClient.RevokeConfigurationAccessAsync(new() { GrantId = access.Grant.GrantId });
+        Assert.Equal(StatusCode.PermissionDenied, (await Assert.ThrowsAsync<RpcException>(async () =>
+            await delivery.DeliverAsync(request, headers))).StatusCode);
+
+        await using (var verify = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+        {
+            var stored = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == accepted.Commit.Generation);
+            Assert.Equal(new ConfigurationString("assigned"), Assert.Single(stored.Inputs().Configuration!.Parameters!.Values).Value);
+            Assert.Empty(DurableOperationGraphCodec.Decode(stored.GraphJson).Nodes);
+            Assert.Single(await verify.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
+            Assert.Equal(2, await verify.DurableOperationAttempts.AsNoTracking().CountAsync());
+            Assert.Equal(accepted.Commit.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         }
         Assert.True(unchanged == await Snapshot(pair), "Parameter planning changed the imported external Resource.");
         Assert.True(await PasswordUnchanged(passwordGuard, pair), "Parameter planning changed the existing password verifier.");

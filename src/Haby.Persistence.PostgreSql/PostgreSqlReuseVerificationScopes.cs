@@ -136,7 +136,6 @@ public sealed class PostgreSqlReuseVerificationScopes
             var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == deployment, token);
             if (row is null || owner is null || owner.DesiredGeneration != generation || row.InternalEffects != internalResourceStage) return null;
             var inputs = row.Inputs();
-            if (inputs.Configuration?.Parameters is not null) return null;
             var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
             if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != row.Fingerprint ||
                 operation is not null && graph.Nodes.All(x => x.Id != operation) &&

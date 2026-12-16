@@ -77,10 +77,10 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
     internal void ExpectTokenReview(string audience, string accountNamespace, string accountName, string accountUid) =>
         Assert.Null(Interlocked.CompareExchange(ref expectedTokenReview, new(audience, accountNamespace, accountName, accountUid), null));
 
-    internal void AssertTokenReviewed()
+    internal void AssertTokenReviewed(int expected = 1)
     {
         Assert.Empty(unexpected);
-        Assert.Equal(1, Volatile.Read(ref tokenReviews));
+        Assert.Equal(expected, Volatile.Read(ref tokenReviews));
     }
 
     internal void AssertReads(int perObject)
@@ -158,9 +158,10 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
 
         if (request is not { ApiVersion: "authentication.k8s.io/v1", Kind: "TokenReview", Spec: { } spec } ||
             spec.Token != ProjectedToken || spec.Audiences is not [var audience] || audience != expected.Audience ||
-            Interlocked.CompareExchange(ref tokenReviews, 1, 0) != 0)
+            !ReferenceEquals(Interlocked.CompareExchange(ref expectedTokenReview, null, expected), expected))
             return false;
 
+        Interlocked.Increment(ref tokenReviews);
         var response = new V1TokenReview
         {
             ApiVersion = "authentication.k8s.io/v1",

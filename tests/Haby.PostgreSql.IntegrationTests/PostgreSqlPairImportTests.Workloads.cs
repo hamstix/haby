@@ -381,7 +381,14 @@ public sealed partial class PostgreSqlPairImportTests
     }
 
     [Fact]
-    public async Task Direct_protected_Workload_requires_Resource_confirmation_and_explicit_Workload_advance()
+    public Task Direct_protected_Workload_requires_Resource_confirmation_and_explicit_Workload_advance() =>
+        VerifyDirectProtectedWorkloadAsync(parameterOnly: false);
+
+    [Fact]
+    public Task Direct_protected_Workload_applies_same_image_parameter_update_with_retained_Resource_authority() =>
+        VerifyDirectProtectedWorkloadAsync(parameterOnly: true);
+
+    private async Task VerifyDirectProtectedWorkloadAsync(bool parameterOnly)
     {
         var pair = await ExistingPair();
         var (catalog, environment, seedRevision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
@@ -395,6 +402,13 @@ public sealed partial class PostgreSqlPairImportTests
         await ArrangeWorkloadProvider(services, environment, planningBackend);
         var envelope = WorkloadDeclaration(application);
         envelope["applicationVersion"] = "direct-protected-workload";
+        if (parameterOnly)
+        {
+            var spec = envelope["manifest"]!["spec"]!;
+            spec["parameters"] = JsonNode.Parse("""{"name":{"type":"string","default":"configured"}}"""u8);
+            spec["components"]!["worker"]!["documents"]!["settings"]!["parameterProjections"] =
+                JsonNode.Parse("""[{"parameterRef":"name","path":"/Name"}]"""u8);
+        }
         var contracts = new ManifestContractCatalog([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition],
             [KubernetesContract.Definition], [], [new(PostgreSqlConnectionRendering.Renderer)]);
         var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
@@ -520,6 +534,7 @@ public sealed partial class PostgreSqlPairImportTests
         planningBackend.AssertTokenReviewed();
         using (var json = JsonDocument.Parse(delivered.Json.Memory))
         {
+            if (parameterOnly) Assert.Equal("configured", json.RootElement.GetProperty("Name"u8).GetString());
             var connection = new Npgsql.NpgsqlConnectionStringBuilder(json.RootElement.GetProperty("Connection"u8).GetString());
             try
             {
@@ -529,11 +544,29 @@ public sealed partial class PostgreSqlPairImportTests
             finally { connection.Password = null; }
         }
 
-        envelope["applicationVersion"] = "direct-protected-workload-update";
-        envelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
-        var successor = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
-            services.GetRequiredService<IManifestImportStore>(), contracts, TimeProvider.System).ExecuteAsync(
-                Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester")).ManifestRevisionRef;
+        var successor = revision;
+        if (parameterOnly)
+        {
+            var change = await client.SetApplicationParameterAsync(new()
+            {
+                Context = new()
+                {
+                    Scope = new() { Environment = "pilot", ApplicationId = application, ApplicationVersion = "direct-protected-workload" },
+                    ExpectedAbsence = true
+                },
+                Parameter = "name",
+                ValueJson = Google.Protobuf.ByteString.CopyFromUtf8("\"assigned\"")
+            });
+            Assert.Equal(Haby.Operator.Contracts.ApplicationParameterStatus.Created, change.Status);
+        }
+        else
+        {
+            envelope["applicationVersion"] = "direct-protected-workload-update";
+            envelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
+            successor = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
+                services.GetRequiredService<IManifestImportStore>(), contracts, TimeProvider.System).ExecuteAsync(
+                    Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester")).ManifestRevisionRef;
+        }
         var update = await client.CreatePlanAsync(new()
         {
             EnvironmentId = "pilot",
@@ -568,6 +601,43 @@ public sealed partial class PostgreSqlPairImportTests
         var updateReceipt = await verify.OperationOutputs.AsNoTracking().SingleAsync(x =>
             x.DeploymentId == generation.DeploymentId && x.Generation == next.Generation && x.Contract == fixture.Update.Contract.OutputContract);
         Assert.Equal("deployment-uid", DeploymentIntents.DecodeReceipt(updateReceipt.Payload).Uid);
+        if (parameterOnly)
+        {
+            var nextSource = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == next.Generation);
+            var nextProof = await InitialRetirementCompletion.RequireProofAsync(verify, nextSource, default);
+            var nextPublication = Assert.Single(nextProof.Publications);
+            Assert.Equal(binding.Id, nextPublication.Binding);
+            Assert.NotEqual(publication.Revision, nextPublication.Revision);
+            Assert.Equal("Revoked", (await verify.RuntimeConfigurationPermissions.AsNoTracking()
+                .SingleAsync(x => x.Id == publication.Permission)).Status);
+            Assert.Equal(DeploymentIntents.DecodeReceipt(deploymentReceipt.Payload).Projection.Image,
+                DeploymentIntents.DecodeReceipt(updateReceipt.Payload).Projection.Image);
+            Assert.Empty(DurableOperationGraphCodec.Decode(nextSource.GraphJson).Nodes);
+            var nextDelivery = new DeliverRuntimeConfigurationRequest
+            {
+                BindingId = binding.Id.ToString("D"),
+                RevisionId = nextPublication.Revision.ToString("D")
+            };
+            var headers = new Metadata { { "authorization", "Bearer " + WorkloadPlanAbsenceFixture.ProjectedToken } };
+            planningBackend.ExpectTokenReview(binding.Audience, account.Intent.Namespace, account.Intent.Name, account.Uid);
+            var result = await delivery.DeliverRuntimeAsync(nextDelivery, headers);
+            Assert.Equal(nextDelivery.RevisionId, result.RevisionId);
+            planningBackend.AssertTokenReviewed(expected: 2);
+            using var json = JsonDocument.Parse(result.Json.Memory);
+            Assert.Equal("assigned", json.RootElement.GetProperty("Name"u8).GetString());
+            var nextConnection = new Npgsql.NpgsqlConnectionStringBuilder(json.RootElement.GetProperty("Connection"u8).GetString());
+            try
+            {
+                Assert.True(nextConnection.Database == pair.Database && nextConnection.Username == pair.Login && nextConnection.Password == pair.Password,
+                    "The update must preserve the exact retained database and protected credential.");
+            }
+            finally { nextConnection.Password = null; }
+            planningBackend.ExpectTokenReview(binding.Audience, account.Intent.Namespace, account.Intent.Name, account.Uid);
+            nextDelivery.RevisionId = publishedRevision;
+            Assert.Equal(StatusCode.PermissionDenied, (await Assert.ThrowsAsync<RpcException>(async () =>
+                await delivery.DeliverRuntimeAsync(nextDelivery, headers))).StatusCode);
+            planningBackend.AssertTokenReviewed(expected: 3);
+        }
     }
 
     private sealed class UnexpectedHistoricalReuse(DurableActionAdmissionKey key) : IDurableResourceReuseVerifier

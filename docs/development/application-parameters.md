@@ -32,15 +32,26 @@ incompatible assignments still require an explicit reset or correction.
 The first-insert and update writer shares the exact Environment/Application
 transaction lock with Check and Commit, including scopes with no current row.
 
-Accepted inputs survive restart and later assignment changes. This slice accepts
-the desired generation while execution and parameter document delivery stay
-closed pending card D. Resource and Workload properties remain unchanged.
+Accepted inputs survive restart and later assignment changes. Card D consumes
+these frozen inputs in the existing execution and delivery paths.
 
 Depends on B. Use the same resolver for planning and inspection. Load the scoped assignments in one bounded set. Evaluate the two allowed substitutions, validate consuming Components and capture typed values, origins and exact dependencies in existing planning inputs. Cover Check, locked Commit, restart and stale additions, changes and resets. Include paths with newly imported and reused Resources. Keep incomplete execution closed until D.
 
 Prove precedence and diagnostics with fast tests. Demonstrate that increasing the number of parameters does not issue one assignment query per parameter. Test a real competing write between Plan and Commit and persisted snapshot equality. Review missing-assignment freshness, inactive consumers, stable no-op behavior, and the absence of mutable reads after acceptance. No parameter-driven changes to Resource or Workload properties.
 
 ## D. Compose frozen parameter projections and support configuration-only updates
+The current document composer inserts frozen typed parameter values alongside
+Profile contributions and Binding outputs. Plan checks their paths together.
+Ordinary parameter values remain literal data and confidential Binding values
+still require the existing delivery authorization.
+
+For an Applied generation, use the same ApplicationVersion in a fresh Plan with
+the expected current generation. A parameter-only Workload update preserves
+the manifest, image, Provider pins and Resource acquisitions while publishing
+a new document revision through the existing rollout and retirement flow.
+Operator assignments only affect subsequent Plans. Previously accepted inputs
+and materialized documents retain their original values, with access governed
+by the existing delivery and retirement rules.
 
 Depends on C. Integrate with JSON layout, conflict checks, materialization, preview and authorized delivery. Replace parameter-presence refusals only for supported paths with complete frozen inputs. Reuse existing generation, admission, publication and retirement rules. Allow changed effective configuration for the same ApplicationVersion from an Applied baseline. Preserve Resource identities, provenance and credentials.
 

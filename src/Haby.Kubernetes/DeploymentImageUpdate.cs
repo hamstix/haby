@@ -43,7 +43,9 @@ internal static class DeploymentImageUpdate
                     actual is not null && actual with { PreviousFingerprint = document.PreviousFingerprint } != document)
                     throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             }
-            else if (!WorkloadUpdateInputs.Same(previous.Inputs, target, correctiveSettings: correctiveSettings))
+            else if (!WorkloadUpdateInputs.Same(previous.Inputs, target, correctiveSettings: correctiveSettings) &&
+                (correctiveSettings || previous.ApplicationVersion != targetVersion || old.ImageReference != next.ImageReference ||
+                 !WorkloadUpdateInputs.ParameterConfigurationChanged(previous.Inputs, target)))
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             DeploymentIntents.ValidatePreparation(next, previous.Adoption is not null || previous.RetainedAdoption is not null);
             // Reconstruct the accepted old managed projection with its original bootstrap.
