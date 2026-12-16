@@ -52,6 +52,71 @@ habyctl parameter apply settings.json --application example --application-versio
 The Host records only explicit assignments with the imported revision, actor,
 time and new token for each accepted change. List and get resolve the selected
 manifest defaults and pending overrides, including incompatible and obsolete
-values. Assignment administration leaves accepted generations and delivered
-configuration intact. Plan capture and document projection are subsequent
-ADR-070 slices. Apply the catalog migration to create the assignment table.
+values. The last applicable layer wins: Application default, Component
+default, operator Application assignment, then operator Component assignment.
+After resetting a Component assignment, list or get the parameter again to see
+the layer it inherited.
+
+## Apply pending settings to a generation
+
+List and get show pending settings. A Plan freezes the typed values, origins and
+assignment dependencies for the selected manifest revision. Check and Commit
+refuse a stale Plan if an applicable assignment was added, changed or reset.
+After acceptance, execution and configuration delivery use the frozen values.
+A later assignment write takes effect only through another Plan.
+
+To apply a parameter-only change to an Applied deployment, select the same
+Application version and use that revision's record ID and revision number.
+Read the current desired and Applied generations first. For an ordinary
+configuration-only successor, they must identify the same Applied baseline.
+Keep the same Environment selected in the CLI context throughout.
+
+```powershell
+habyctl deployment generation get $deploymentId $appliedGeneration
+habyctl plan create $applicationRecordId $revisionNumber --expected-generation $appliedGeneration -o json
+habyctl plan check $planId -o json
+habyctl plan commit $planId -o json
+habyctl deployment generation execute $deploymentId $acceptedGeneration
+```
+
+Use the Plan ID returned by create and the generation returned by Commit. An
+exact no-op can return the existing generation. If Check or Commit reports
+stale inputs, inspect the current assignments and deployment, then create and
+check a fresh Plan. If Plan reports a missing consumed value, set a compatible
+value or import a manifest with a valid default. If a changed declaration makes
+a retained assignment incompatible or obsolete, correct it or explicitly reset
+that exact key before planning again. Resetting a removed Component or parameter
+requires the same assignment precondition as any other write.
+
+For a configured Workload, Execute prepares ResourcesReady. Submit the same
+accepted generation and wait for Applied. A parameter-only Workload update
+retains the manifest, image and Resource bindings while publishing the new
+document through the existing rollout and retirement flow.
+
+```powershell
+habyctl deployment generation submit $deploymentId $acceptedGeneration
+habyctl deployment generation wait $deploymentId $acceptedGeneration --request-id $requestId
+```
+
+For a Resource-only generation, materialize and preview the exact Applied
+generation, Component and document. An operator preview is redacted. A consumer
+uses the separate document access grant. For a Workload, use the existing runtime
+identity and its published document revision. A valid runtime credential conveys
+only the existing document permissions and no operator authority.
+
+```powershell
+habyctl configuration materialize example --component worker --document settings --generation $acceptedGeneration -o json
+habyctl configuration preview example --component worker --document settings --generation $acceptedGeneration -o json
+```
+
+A previously materialized document retains its values. Access still depends on
+the applicable grant or runtime permission and its revocation state. Imported
+versions reuse compatible operator choices, and changed defaults apply only
+where no higher layer wins. Parameters are ordinary document data. They are
+unsuitable for credentials, Provider inputs and Workload properties.
+
+See [staged Workload execution](staged-resource-acquisition.md),
+[configuration materialization and preview](146-configuration-materialization-preview.md)
+and [authorized delivery](148-authorized-configuration-delivery.md). Apply the
+catalog migration to create the assignment table when upgrading from a catalog
+version without assignment storage.

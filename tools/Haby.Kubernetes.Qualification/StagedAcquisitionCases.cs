@@ -348,6 +348,15 @@ internal static class StagedAcquisitionCases
                 json.RootElement.GetProperty("Service"u8).GetProperty("credential"u8).GetString() != "synthetic-shared-material")
                 throw new InvalidDataException("Staged delivery differs from the original observations.");
             connection.Password = null;
+            if (ordinaryUpdateImage is not null)
+            {
+                var processing = json.RootElement.GetProperty("Processing"u8);
+                var flags = processing.GetProperty("flags"u8);
+                if (processing.EnumerateObject().Count() != 3 || !processing.GetProperty("enabled"u8).GetBoolean() ||
+                    processing.GetProperty("batchSize"u8).GetInt32() != 48 || flags.GetArrayLength() != 2 ||
+                    flags[0].ValueKind != JsonValueKind.False || flags[1].ValueKind != JsonValueKind.Null)
+                    throw new InvalidDataException("Staged delivery differs from the frozen parameter projection.");
+            }
             try
             {
                 await new ManifestOperator.ManifestOperatorClient(channel).SubmitGenerationAsync(generation, headers, cancellationToken: cancellation);
