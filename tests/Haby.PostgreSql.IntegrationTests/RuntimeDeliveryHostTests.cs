@@ -13,6 +13,23 @@ namespace Haby.PostgreSql.IntegrationTests;
 public sealed class RuntimeDeliveryHostTests
 {
     [Fact]
+    public async Task Developer_pull_requires_its_own_credentials_before_looking_up_any_configuration()
+    {
+        await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=Host=localhost",
+            "--Haby:Port=0", "--Haby:Tls:Enabled=false"]);
+        await host.StartAsync();
+        try
+        {
+            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+            var client = new DeveloperConfigurationDelivery.DeveloperConfigurationDeliveryClient(channel);
+            var refused = await Assert.ThrowsAsync<RpcException>(async () =>
+                await client.PullDeveloperAsync(new(), deadline: DateTime.UtcNow.AddSeconds(5)));
+            Assert.Equal(StatusCode.Unauthenticated, refused.StatusCode);
+        }
+        finally { await host.StopAsync(); }
+    }
+
+    [Fact]
     public async Task Runtime_admission_exhaustion_has_one_closed_temporary_reason_on_the_generated_wire()
     {
         var waiting = new WaitingRuntimeTrust();

@@ -27,6 +27,7 @@
     <Project Path="src/Haby.Persistence.PostgreSql/Haby.Persistence.PostgreSql.csproj" />
     <Project Path="src/Haby.PostgreSql/Haby.PostgreSql.csproj" />
     <Project Path="src/habyctl/habyctl.csproj" />
+    <Project Path="src/Haby.Developer/Haby.Developer.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Haby.Application.Tests/Haby.Application.Tests.csproj" />

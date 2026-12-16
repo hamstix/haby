@@ -65,6 +65,8 @@ public sealed class CliConfigurationTests
         public Task<ListProfileRevisionsReply> ListProfileRevisionsAsync(ListProfileRevisionsRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<ListOperatorAccessReply> ListOperatorAccessAsync(ListOperatorAccessRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<OperatorAccessReply> RevokeOperatorAccessAsync(OperatorAccessRequest request, CancellationToken token) => throw new NotSupportedException();
+        public Task<DeveloperAccessReply> CreateDeveloperAccessAsync(CreateDeveloperAccessRequest request, CancellationToken token) => throw new NotSupportedException();
+        public Task<DeveloperAccessReply> RevokeDeveloperAccessAsync(RevokeDeveloperAccessRequest request, CancellationToken token) => throw new NotSupportedException();
 
         public Task<ConfigurationAccessReply> CreateConfigurationAccessAsync(CreateConfigurationAccessRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ConfigurationAccessReply> GetConfigurationAccessAsync(ConfigurationAccessRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();

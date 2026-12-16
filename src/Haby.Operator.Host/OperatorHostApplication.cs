@@ -157,6 +157,8 @@ public static class OperatorHostApplication
             throw new InvalidOperationException("Invalid configuration key: Haby:Reflection:Enabled");
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddSingleton<IOperatorAccessStore, PostgreSqlOperatorAccessStore>();
+        builder.Services.AddSingleton<IDeveloperAccessStore, PostgreSqlDeveloperAccessStore>();
+        builder.Services.AddKeyedSingleton<RuntimeDeliveryLifetime>("developer", (_, _) => new(new RuntimeDeliveryOptions()));
         builder.Services.AddAuthentication(OperatorAuthentication.SchemeName)
             .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, OperatorAuthentication>(OperatorAuthentication.SchemeName, _ => { });
         builder.Services.AddAuthorization(options => options.FallbackPolicy = new Microsoft.AspNetCore.Authorization.AuthorizationPolicyBuilder()
@@ -167,6 +169,7 @@ public static class OperatorHostApplication
         builder.Services.AddSingleton<PostgreSqlConfigurationDocumentStore>();
         builder.Services.AddSingleton<IConfigurationDocumentStore>(p => p.GetRequiredService<PostgreSqlConfigurationDocumentStore>());
         builder.Services.AddSingleton<IConfigurationApplicationInventory>(p => p.GetRequiredService<PostgreSqlConfigurationDocumentStore>());
+        builder.Services.AddSingleton<IDeveloperConfigurationStore>(p => p.GetRequiredService<PostgreSqlConfigurationDocumentStore>());
         builder.Services.AddSingleton<MaterializeApplicationConfiguration>();
         builder.Services.AddSingleton<PostgreSqlConfigurationAccessStore>();
         builder.Services.AddSingleton<IConfigurationAccessStore>(p => p.GetRequiredService<PostgreSqlConfigurationAccessStore>());
@@ -331,6 +334,7 @@ public static class OperatorHostApplication
         app.UseAuthorization();
         app.MapGrpcService<ManifestOperatorService>();
         app.MapGrpcService<ConfigurationDeliveryService>().AllowAnonymous();
+        app.MapGrpcService<DeveloperConfigurationDeliveryService>().AllowAnonymous();
         if (reflectionEnabled) app.MapGrpcReflectionService();
 
         return app;

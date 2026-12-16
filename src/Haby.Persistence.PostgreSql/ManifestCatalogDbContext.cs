@@ -61,6 +61,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
         ConfigureProtectedCredentialOwners(modelBuilder);
         ConfigureResourceManagementHeads(modelBuilder);
         ConfigureOperatorAccess(modelBuilder);
+        ConfigureDeveloperAccess(modelBuilder);
         ConfigureConfigurationAccess(modelBuilder);
         ConfigureConfigurationDocuments(modelBuilder);
         ConfigureConfigurationSharedUses(modelBuilder);

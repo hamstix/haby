@@ -22,6 +22,7 @@
     <ProjectReference Include="..\..\examples\Haby.RuntimeStartup.Consumer\Haby.RuntimeStartup.Consumer.csproj" />
     <ProjectReference Include="..\..\src\Haby.Configuration.Contracts\Haby.Configuration.Contracts.csproj" />
     <ProjectReference Include="..\..\src\habyctl\habyctl.csproj" />
+    <ProjectReference Include="..\..\src\Haby.Developer\Haby.Developer.csproj" Aliases="HabyDev" />
     <ProjectReference Include="..\..\examples\Haby.Cli.Composition\Haby.Cli.Composition.csproj" />
   </ItemGroup>
   <ItemGroup>

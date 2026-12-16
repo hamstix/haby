@@ -10,5 +10,6 @@
   </ItemGroup>
   <ItemGroup>
     <Protobuf Include="configuration_delivery.proto" GrpcServices="Both" />
+    <Protobuf Include="developer_configuration_delivery.proto" GrpcServices="Both" />
   </ItemGroup>
 </Project>

@@ -34,6 +34,8 @@ internal interface IRegistryClient : IDisposable
     Task<OperatorAccessReply> GetOperatorAccessAsync(OperatorAccessRequest request, CancellationToken token);
     Task<ListOperatorAccessReply> ListOperatorAccessAsync(ListOperatorAccessRequest request, CancellationToken token);
     Task<OperatorAccessReply> RevokeOperatorAccessAsync(OperatorAccessRequest request, CancellationToken token);
+    Task<DeveloperAccessReply> CreateDeveloperAccessAsync(CreateDeveloperAccessRequest request, CancellationToken token);
+    Task<DeveloperAccessReply> RevokeDeveloperAccessAsync(RevokeDeveloperAccessRequest request, CancellationToken token);
     Task<ConfigurationAccessReply> CreateConfigurationAccessAsync(CreateConfigurationAccessRequest request, CancellationToken cancellationToken);
     Task<ConfigurationAccessReply> GetConfigurationAccessAsync(ConfigurationAccessRequest request, CancellationToken cancellationToken);
     Task<ConfigurationAccessReply> RevokeConfigurationAccessAsync(ConfigurationAccessRequest request, CancellationToken cancellationToken);
@@ -119,6 +121,8 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
     public async Task<OperatorAccessReply> GetOperatorAccessAsync(OperatorAccessRequest request, CancellationToken token) => await _client.GetOperatorAccessAsync(request, headers, cancellationToken: token);
     public async Task<ListOperatorAccessReply> ListOperatorAccessAsync(ListOperatorAccessRequest request, CancellationToken token) => await _client.ListOperatorAccessAsync(request, headers, cancellationToken: token);
     public async Task<OperatorAccessReply> RevokeOperatorAccessAsync(OperatorAccessRequest request, CancellationToken token) => await _client.RevokeOperatorAccessAsync(request, headers, cancellationToken: token);
+    public async Task<DeveloperAccessReply> CreateDeveloperAccessAsync(CreateDeveloperAccessRequest request, CancellationToken token) => await _client.CreateDeveloperAccessAsync(request, headers, cancellationToken: token);
+    public async Task<DeveloperAccessReply> RevokeDeveloperAccessAsync(RevokeDeveloperAccessRequest request, CancellationToken token) => await _client.RevokeDeveloperAccessAsync(request, headers, cancellationToken: token);
     public async Task<ConfigurationAccessReply> CreateConfigurationAccessAsync(CreateConfigurationAccessRequest request, CancellationToken cancellationToken) =>
         await _client.CreateConfigurationAccessAsync(request, headers, cancellationToken: cancellationToken);
     public async Task<ConfigurationAccessReply> GetConfigurationAccessAsync(ConfigurationAccessRequest request, CancellationToken cancellationToken) =>

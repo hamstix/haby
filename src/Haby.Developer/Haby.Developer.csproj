@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsAotCompatible>true</IsAotCompatible>
+    <PublishAot>true</PublishAot>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>habydev</ToolCommandName>
+    <PackageId>Haby.Developer</PackageId>
+    <Description>Pull Applied Haby configuration into local development files.</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/hamstix/haby</RepositoryUrl>
+    <ToolPackageRuntimeIdentifiers>win-x64;linux-x64</ToolPackageRuntimeIdentifiers>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../habyctl/PrivateLocalFile.cs" Link="PrivateLocalFile.cs" />
+    <Compile Include="../habyctl/SecretInput.cs" Link="SecretInput.cs" />
+    <Compile Include="../Haby.Application/DeveloperCredential.cs" Link="DeveloperCredential.cs" />
+    <ProjectReference Include="../Haby.Domain/Haby.Domain.csproj" />
+    <ProjectReference Include="../Haby.Configuration.Contracts/Haby.Configuration.Contracts.csproj" />
+    <PackageReference Include="Grpc.Net.Client" />
+    <PackageReference Include="System.CommandLine" />
+    <PackageReference Include="YamlDotNet" />
+    <InternalsVisibleTo Include="Haby.Cli.Tests" />
+  </ItemGroup>
+</Project>

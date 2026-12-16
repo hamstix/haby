@@ -1,0 +1,25 @@
+syntax = "proto3";
+option csharp_namespace = "Haby.Configuration.Contracts";
+package haby.configuration.v1alpha1;
+
+// The bearer grants ConfigurationDeveloperRead in one Environment.
+service DeveloperConfigurationDelivery {
+  rpc PullDeveloper(PullDeveloperConfigurationRequest) returns (PullDeveloperConfigurationReply);
+}
+
+message DeveloperDocumentSelection { string component = 1; string document = 2; }
+message PullDeveloperConfigurationRequest {
+  string environment = 1;
+  string application = 2;
+  repeated DeveloperDocumentSelection documents = 3;
+}
+message DeveloperConfigurationDocument {
+  DeveloperDocumentSelection selection = 1;
+  string revision_id = 2;
+  bytes json = 3;
+}
+message PullDeveloperConfigurationReply {
+  string deployment_id = 1;
+  int64 generation = 2;
+  repeated DeveloperConfigurationDocument documents = 3;
+}
