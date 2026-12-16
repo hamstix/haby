@@ -7,7 +7,7 @@ $exporter = if ($ExporterPath) { $ExporterPath } else { Join-Path $PSScriptRoot 
 $owned = @('cases.json','counts.json','top-duration.csv','class-duration.csv','results.trx','failure-evidence.json')
 $inputs = @((Join-Path $directory 'raw.trx'))
 function Assert-That([bool]$condition, [string]$label) { if (-not $condition) { throw $label } }
-function Write-Fixture([object[]]$messages, [string[]]$outcomes = @(), [string]$method = 'Case') {
+function Write-Fixture([object[]]$messages, [string[]]$outcomes = @(), [string]$method = 'Case', [string]$class = 'Haby.Tests.Fixture') {
     $results = for ($i = 0; $i -lt $messages.Count; $i++) {
         $outcome = if ($outcomes.Count) { $outcomes[$i] } else { 'Failed' }
         $errorXml = if ($null -eq $messages[$i]) { '' } else { '<Output><ErrorInfo><Message>' + [Security.SecurityElement]::Escape($messages[$i]) + '</Message><StackTrace>' + $sentinel + '</StackTrace></ErrorInfo><StdOut>' + $sentinel + '</StdOut></Output>' }
@@ -16,7 +16,7 @@ function Write-Fixture([object[]]$messages, [string[]]$outcomes = @(), [string]$
     $passed = @($outcomes | Where-Object { $_ -eq 'Passed' }).Count
     $skipped = @($outcomes | Where-Object { $_ -eq 'NotExecuted' }).Count
     $failed = $messages.Count - $passed - $skipped
-    $xml = '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><TestDefinitions><UnitTest id="one"><TestMethod className="Haby.Tests.Fixture" name="' + $method + '" /></UnitTest></TestDefinitions><Results>' + ($results -join '') + '</Results><ResultSummary><Counters total="' + $messages.Count + '" passed="' + $passed + '" failed="' + $failed + '" notExecuted="' + $skipped + '" /></ResultSummary></TestRun>'
+    $xml = '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><TestDefinitions><UnitTest id="one"><TestMethod className="' + $class + '" name="' + $method + '" /></UnitTest></TestDefinitions><Results>' + ($results -join '') + '</Results><ResultSummary><Counters total="' + $messages.Count + '" passed="' + $passed + '" failed="' + $failed + '" notExecuted="' + $skipped + '" /></ResultSummary></TestRun>'
     [IO.File]::WriteAllText((Join-Path $directory 'raw.trx'), $xml)
 }
 function Export-Fixture {
@@ -34,7 +34,8 @@ function Export-Fixture {
     $cases = @(Get-Content (Join-Path $directory 'safe/cases.json') -Raw | ConvertFrom-Json)
     foreach ($record in $e.records) {
         Assert-That (@($cases | Where-Object { $_.row -ceq $record.row -and $_.case -ceq $record.case -and $_.method -ceq $record.method -and $_.outcome -eq 'Failed' }).Count -eq 1) 'Failure record lost canonical identity.'
-        Assert-That ($record.rootCause -ceq 'unknown' -and $record.phase -ceq 'unavailable') 'Parsed signature claimed cause/phase.'
+        Assert-That ($record.rootCause -ceq 'unknown') 'Failure evidence claimed a root cause.'
+        Assert-That ($record.classificationMode -ceq 'fixture-marker' -or $record.phase -ceq 'unavailable') 'Ordinary signature claimed a phase.'
     }
     Assert-That ($e.emittedRecords -eq $e.records.Count -and $e.failedCases -eq @($cases | Where-Object outcome -CEQ 'Failed').Count -and $e.omittedRecords -eq $e.failedCases - $e.emittedRecords -and $e.truncated -eq ($e.omittedRecords -gt 0)) 'Diagnostic accounting changed.'
     Assert-That ((Get-Item (Join-Path $directory 'safe/failure-evidence.json')).Length -le 1048576) 'Sidecar exceeds byte cap.'
@@ -120,6 +121,20 @@ try {
     $first = Get-Content (Join-Path $directory 'safe/failure-evidence.json') -Raw
     $null = Export-Fixture
     Assert-That ($first -ceq (Get-Content (Join-Path $directory 'safe/failure-evidence.json') -Raw)) 'Sidecar is nondeterministic.'
+    $tlsMethod = 'Public_operator_import_rehearsal_preserves_tls_identity_history_and_delivery_across_correction_and_restart'
+    $tlsClass = 'Haby.PostgreSql.IntegrationTests.PostgreSqlPairImportTests'
+    $marker = 'HABY-IMPORT-TLS-FAILURE host-start transport'
+    Write-Fixture @($marker, 'HABY-IMPORT-TLS-FAILURE native-plan-check assertion',
+        "$marker`n$sentinel", "HABY-IMPORT-TLS-FAILURE $sentinel transport",
+        'HABY-IMPORT-TLS-FAILURE host-start raw', $marker) @('Failed','Failed','Failed','Failed','Failed','Passed') $tlsMethod $tlsClass
+    $e = Export-Fixture
+    $knownMarkers = @($e.records | Where-Object classificationMode -ceq 'fixture-marker')
+    Assert-That ($e.records.Count -eq 5 -and $knownMarkers.Count -eq 2) 'Closed TLS markers were lost or unrecognized input acquired a phase.'
+    Assert-That (@($knownMarkers | Where-Object { $_.phase -ceq 'host-start' -and $_.category -ceq 'transport' }).Count -eq 1) 'TLS Host failure marker changed.'
+    Assert-That (@($knownMarkers | Where-Object { $_.phase -ceq 'native-plan-check' -and $_.category -ceq 'assertion' }).Count -eq 1) 'TLS native Plan failure marker changed.'
+    Write-Fixture @($marker) @() $tlsMethod
+    $e = Export-Fixture
+    Assert-That ($e.records[0].phase -ceq 'unavailable') 'A marker from a different case method was recognized.'
     $unknown = @($null, '', $sentinel, "$sentinel Assert.Equal() Failure", "Assert.Equal() Failure`nAssert.True() Failure", "Assert.Equal() Failure`nExpected: $sentinel`nActual: $sentinel", 'assert.equal() Failure', ('x' * 4096), ('x' * 4097), ('x' * 4096 + 'Assert.Equal() Failure'), 'Ошибка: время ожидания истекло', "`u{202e}$sentinel", "$sentinel <>&`" \ Grpc.Core.RpcException : Status(StatusCode=`"Unavailable`")")
     Write-Fixture $unknown
     $e = Export-Fixture

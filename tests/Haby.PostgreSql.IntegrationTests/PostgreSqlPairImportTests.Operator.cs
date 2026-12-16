@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -30,10 +32,35 @@ public sealed partial class PostgreSqlPairImportTests
     [InlineData(true)]
     public async Task Public_operator_import_rehearsal_preserves_tls_identity_history_and_delivery_across_correction_and_restart(bool postCommit)
     {
+        var phase = "setup";
+        try
+        {
+            await RunPublicOperatorImportRehearsal(postCommit, entered => phase = entered);
+        }
+        catch (Exception failure) when (Environment.GetEnvironmentVariable("HABY_AOT_CLI_REQUIRED") == "1")
+        {
+            var category = failure switch
+            {
+                Xunit.Sdk.XunitException => "assertion",
+                TimeoutException => "timeout",
+                OperationCanceledException => "cancellation",
+                RpcException { StatusCode: StatusCode.DeadlineExceeded } => "timeout",
+                RpcException { StatusCode: StatusCode.Cancelled } => "cancellation",
+                RpcException { StatusCode: StatusCode.Unavailable } or SocketException or AuthenticationException => "transport",
+                _ => "unknown"
+            };
+            Assert.Fail($"HABY-IMPORT-TLS-FAILURE {phase} {category}");
+        }
+    }
+
+    private async Task RunPublicOperatorImportRehearsal(bool postCommit, Action<string> enter)
+    {
         var pair = await ExistingPair();
         await using var passwordGuard = await PasswordGuard(pair);
         var before = await Snapshot(pair);
+        enter("postgresql-tls");
         var tls = await EnableTls();
+        enter("host-certificate");
         using var pgRoot = X509Certificate2.CreateFromPem(await File.ReadAllTextAsync(tls.RootFile));
         using var caKey = RSA.Create(2048);
         using var ca = Root(caKey, "haby-owned-operator-" + Guid.NewGuid().ToString("N"));
@@ -51,9 +78,11 @@ public sealed partial class PostgreSqlPairImportTests
             {"imports":[{"resources":["db","app-login"],"input":{"format":"{{{pairInput.Format}}}","input":{{{pairInput.Json}}}},
             "credential":{"slot":"application-password","inputName":"application-password"}}]}
             """);
+        enter("catalog");
         var catalogName = "import_operator_" + Guid.NewGuid().ToString("N"); databases.Add(catalogName);
         await Sql(Control(), $"CREATE DATABASE \"{catalogName}\"");
         var catalog = new NpgsqlConnectionStringBuilder(Control()) { Database = catalogName }.ConnectionString;
+        enter("native-setup");
         var native = Environment.GetEnvironmentVariable("HABY_AOT_CLI_PATH");
         var required = Environment.GetEnvironmentVariable("HABY_AOT_CLI_REQUIRED") == "1";
         if (required) Assert.False(string.IsNullOrWhiteSpace(native), "The hosted rehearsal requires the published Native AOT CLI.");
@@ -63,6 +92,7 @@ public sealed partial class PostgreSqlPairImportTests
         if (binary is not null) Assert.True(Path.IsPathFullyQualified(binary) && File.Exists(binary), "Published rehearsal CLI is missing.");
         var transport = isolated ? null : new PostgreSqlProviderTransport(tls.RootFile);
         var lose = new LosePublicImportResponse();
+        enter("isolated-trust");
         using var roots = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
         if (isolated) roots.Open(OpenFlags.ReadWrite);
         var ownedRoots = new List<X509Certificate2>();
@@ -75,6 +105,7 @@ public sealed partial class PostgreSqlPairImportTests
                 Assert.Empty(roots.Certificates.Find(X509FindType.FindByThumbprint, root.Thumbprint, false));
                 roots.Add(root); ownedRoots.Add(root);
             }
+            enter("provider-registration");
             await SeedPublicImportProvider(catalog, transport);
             var applicationName = "public-import-" + Guid.NewGuid().ToString("N")[..12];
             RevisionReference reference;
@@ -83,8 +114,10 @@ public sealed partial class PostgreSqlPairImportTests
             string committedPlanId;
             CommitReply accepted;
             await VerificationLogging();
+            enter("host-start");
             await using (var host = await StartPublicImportHost(catalog, certificatePath, transport, lose))
             {
+                enter("first-rpc");
                 using var channel = PublicImportChannel(host, publicCa, isolated);
                 var anonymous = new ManifestOperator.ManifestOperatorClient(channel);
                 var missing = new PlanRequest { PlanId = Guid.CreateVersion7().ToString() };
@@ -92,6 +125,7 @@ public sealed partial class PostgreSqlPairImportTests
                 await OperatorHostIntegrationTests.AuthDenied(async () => await anonymous.CreatePlanAsync(new()));
                 var client = OperatorTestCredentials.Client(channel);
                 Assert.Equal(PlanningStatus.PlanNotFound, (await client.GetPlanAsync(missing)).Status);
+                enter("import-flow");
                 var envelope = Declaration(applicationName);
                 envelope["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!["use"]!["options"]!["sslMode"] = "verify-full";
                 var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFrom(PostgreSqlPairPlanningTests.Bytes(envelope)) });
@@ -122,11 +156,14 @@ public sealed partial class PostgreSqlPairImportTests
                 Assert.Equal(CommitStatus.Committed, accepted.Status);
                 Assert.Equal(postCommit ? 2 : 1, accepted.Commit.Generation);
             }
+            enter("host-start");
             await using (var host = await StartPublicImportHost(catalog, certificatePath, transport))
             {
+                enter("first-rpc");
                 using var channel = PublicImportChannel(host, publicCa, isolated);
                 var client = OperatorTestCredentials.Client(channel);
                 Assert.Equal(reference, (await client.GetPlanAsync(new() { PlanId = oldPlanId })).Plan.Reference);
+                enter("import-flow");
                 if (binary is not null)
                     using (await Cli(host, ["plan", "commit", committedPlanId], null, 0)) { }
                 var commit = await client.CommitPlanAsync(new() { PlanId = committedPlanId });
@@ -214,10 +251,12 @@ public sealed partial class PostgreSqlPairImportTests
                     var precondition = expected is { } desired
                         ? new[] { "--expected-generation", desired.ToString(System.Globalization.CultureInfo.InvariantCulture) }
                         : new[] { "--expected-absence" };
+                    enter("native-plan-create");
                     using var result = await Cli(host, ["plan", "create", reference.ApplicationRecordId,
                         reference.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture), "--environment", "pilot",
                         "--acquisitions", inputPath, "--stdin", .. precondition], password, 0);
                     plan = await client.GetPlanAsync(new() { PlanId = result.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()! });
+                    enter("native-plan-check");
                     using var check = await Cli(host, ["plan", "check", plan.Plan.PlanId], null, 0);
                 }
                 else
@@ -233,6 +272,7 @@ public sealed partial class PostgreSqlPairImportTests
                     finally { request.Acquisitions.ProtectedInputs.Clear(); }
                     Assert.Equal(PlanningStatus.Planned, plan.Status);
                 }
+                enter("import-flow");
                 Assert.NotNull(plan.Plan);
                 Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
                 return plan;
@@ -271,8 +311,16 @@ public sealed partial class PostgreSqlPairImportTests
         {
             foreach (var root in ownedRoots)
             {
-                roots.Remove(root);
-                Assert.Empty(roots.Certificates.Find(X509FindType.FindByThumbprint, root.Thumbprint, false));
+                try
+                {
+                    roots.Remove(root);
+                    Assert.Empty(roots.Certificates.Find(X509FindType.FindByThumbprint, root.Thumbprint, false));
+                }
+                catch
+                {
+                    enter("trust-cleanup");
+                    throw;
+                }
             }
         }
     }

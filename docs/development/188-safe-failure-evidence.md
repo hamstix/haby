@@ -26,8 +26,14 @@ Missing, conflicting, nested, localized, multiline, secret-bearing or otherwise
 unrecognized messages conservatively remain `unknown`/`unavailable`. Only one
 plain-text/CDATA Message in one ErrorInfo is considered. Stacks, stdout, expected/
 actual values, attachments and arbitrary XML attributes are never diagnostic
-sources. `phase` is always `unavailable`; `rootCause` is always `unknown`.
-Existing structured Host CSV instrumentation remains separate and unchanged.
+sources. `rootCause` is always `unknown`. Ordinary signatures have no phase.
+
+The two public import TLS rehearsal rows can emit a fixed `fixture-marker` on
+failure. The exporter accepts the complete marker only for the exact rehearsal
+method and records the last phase entered and a closed failure category. Those
+fields describe the fixture boundary, with no claim about the root cause or the
+health of an external service. No exception message, arguments or assertion
+values are included. Existing structured Host CSV instrumentation is separate.
 
 ## Bounds and publication
 

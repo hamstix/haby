@@ -27,7 +27,8 @@ function New-FailureRecord($Result, [string]$Method, [string]$Case, [string]$Row
         grpcCode = 'unavailable'; socketCode = 'unavailable'; phase = 'unavailable'; rootCause = 'unknown'
     }
     # ErrorInfo is untrusted text, never runtime exception/type/cause evidence.
-    # No stack/stdout, substring matching, captures or inferred phases.
+    # Ignore stack/stdout, substrings and inferred phases. Only the exact TLS
+    # rehearsal can report an entered phase using its closed marker.
     $errors = @($Result.SelectNodes('t:Output/t:ErrorInfo', $Namespace))
     if ($errors.Count -eq 1) {
         $messages = @($errors[0].SelectNodes('t:Message', $Namespace))
@@ -50,6 +51,12 @@ function New-FailureRecord($Result, [string]$Method, [string]$Case, [string]$Row
                     'Grpc.Core.RpcException : Status(StatusCode="DeadlineExceeded", Detail="Deadline exceeded.")' { $record.category = 'timeout'; $record.exceptionCategory = 'grpc'; $record.grpcCode = 'deadline-exceeded' }
                 }
                 if ($record.category -cne 'unknown') { $record.classificationMode = 'parsed-signature' }
+                if ($Method -ceq 'Haby.PostgreSql.IntegrationTests.PostgreSqlPairImportTests.Public_operator_import_rehearsal_preserves_tls_identity_history_and_delivery_across_correction_and_restart' -and
+                    $text -cmatch '^HABY-IMPORT-TLS-FAILURE (setup|postgresql-tls|host-certificate|catalog|native-setup|isolated-trust|provider-registration|host-start|first-rpc|native-plan-create|native-plan-check|import-flow|trust-cleanup) (unknown|assertion|timeout|cancellation|transport)\z') {
+                    $record.classificationMode = 'fixture-marker'
+                    $record.phase = $Matches[1]
+                    $record.category = $Matches[2]
+                }
             }
         }
     }

@@ -81,7 +81,8 @@
             "type": "string",
             "enum": [
               "unavailable",
-              "parsed-signature"
+              "parsed-signature",
+              "fixture-marker"
             ]
           },
           "category": {
@@ -132,7 +133,20 @@
           "phase": {
             "type": "string",
             "enum": [
-              "unavailable"
+              "unavailable",
+              "setup",
+              "postgresql-tls",
+              "host-certificate",
+              "catalog",
+              "native-setup",
+              "isolated-trust",
+              "provider-registration",
+              "host-start",
+              "first-rpc",
+              "native-plan-create",
+              "native-plan-check",
+              "import-flow",
+              "trust-cleanup"
             ]
           },
           "rootCause": {
