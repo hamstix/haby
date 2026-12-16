@@ -93,9 +93,25 @@ public sealed class PrepareResourceImport(IManifestRevisionQuery revisions, IEnu
         if (!Supports(request) || !_preparers.TryGetValue(request.Input.Format, out var preparer)) return new(ResourceImportPreparationStatus.ImportNotSupported);
         var revision = await revisions.FindAsync(request.Revision, token);
         if (revision is null) return new(ResourceImportPreparationStatus.RevisionNotFound);
-        if (selectedSet is not null && !selectedSet.IsSubsetOf(revision.Declaration.Spec.Resources.Keys))
+        return await ExecuteAsync(request, revision, selectedSet, preparer, token);
+    }
+
+    internal ValueTask<ResourceImportPreparationResult> ExecuteAsync(ResourceImportPreparationRequest request,
+        ManifestRevision revision, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!Valid(request) || revision.Reference != request.Revision)
+            return ValueTask.FromResult(new ResourceImportPreparationResult(ResourceImportPreparationStatus.InvalidInput));
+        if (!Supports(request) || !_preparers.TryGetValue(request.Input.Format, out var preparer))
+            return ValueTask.FromResult(new ResourceImportPreparationResult(ResourceImportPreparationStatus.ImportNotSupported));
+        return ExecuteAsync(request, revision, request.SelectedResources?.ToHashSet(), preparer, token);
+    }
+
+    private static async ValueTask<ResourceImportPreparationResult> ExecuteAsync(ResourceImportPreparationRequest request,
+        ManifestRevision revision, HashSet<ManifestLocalId>? selectedSet, IResourceImportPreparer preparer, CancellationToken token)
+    {
+        if (selectedSet is null || !selectedSet.IsSubsetOf(revision.Declaration.Spec.Resources.Keys))
             return new(ResourceImportPreparationStatus.ImportNotSupported);
-        if (selectedSet is null) return new(ResourceImportPreparationStatus.ImportNotSupported);
         var resources = revision.Declaration.Spec.Resources
             .Where(item => selectedSet.Contains(item.Key)).ToDictionary();
         var result = await preparer.PrepareAsync(request with { ApplicationId = revision.Declaration.ApplicationId }, resources, token);
@@ -109,7 +125,7 @@ public sealed class PrepareResourceImport(IManifestRevisionQuery revisions, IEnu
                 throw new InvalidDataException("Prepared import group is outside the target declaration.");
             if (binding.GroupId != request.RequestId || binding.Environment != request.Environment || binding.Revision != request.Revision ||
                 binding.Credentialless != request.Credentialless ||
-                selectedSet is not null && !selectedSet.SetEquals(binding.Input.Resources.Select(x => x.Resource)))
+                !selectedSet.SetEquals(binding.Input.Resources.Select(x => x.Resource)))
                 return new(ResourceImportPreparationStatus.ImportNotSupported);
             return result with { Binding = binding };
         }

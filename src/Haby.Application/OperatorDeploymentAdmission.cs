@@ -12,6 +12,13 @@ public interface IOperatorDeploymentAdmission
         IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
         ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
         WorkloadAcquisitionMode? workloadMode = null);
+    internal ValueTask<DurablePlanResult> CreateDirectImportPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
+        DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions, IReadOnlySet<ManifestLocalId> importMembers,
+        Func<ManifestRevision, CancellationToken, ValueTask<DurablePlanStatus>> prepare,
+        IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
+        IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
+        string actor, CancellationToken token, WorkloadAcquisitionMode? workloadMode) =>
+        ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.ImportNotSupported));
     ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token);
     ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId plan, CancellationToken token);
     ValueTask<OperatorGenerationStage?> ReadStageAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token);

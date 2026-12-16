@@ -305,9 +305,10 @@ capabilities, not prerequisites for this milestone.
 - [x] Accept [ADR-073](docs/adr/0073-declarative-resource-exports.md) for declarative Resource exports between Applications.
 - [x] [#405](https://github.com/hamstix/haby/issues/405) Implement same-Environment exports through `spec.exports` and `application-export` Bindings. Resolve confirmed outputs from the Applied owner, pin dependencies in the consumer Plan, enforce shared application credential and delivery checks, and protect active consumers. Use ordinary automated deployments without a separate grant step.
 - [x] Accept [ADR-074](docs/adr/0074-developer-configuration-pull.md) for developer configuration snapshots.
-- [ ] After #405, [isolate Resource Provider inputs and simplify PostgreSQL (#410)](https://github.com/hamstix/haby/issues/410) under [ADR-075](docs/adr/0075-provider-isolation.md). Haby supplies only the operation group and direct dependencies. Preserve local planning and reuse when unrelated Resources or Bindings change.
+- [x] After #405, [isolate Resource Provider inputs and simplify PostgreSQL (#410)](https://github.com/hamstix/haby/issues/410) under [ADR-075](docs/adr/0075-provider-isolation.md). Haby supplies only the operation group and direct dependencies. Preserve local planning and reuse when unrelated Resources or Bindings change.
 
-- [ ] After #410, deliver [habydev pull (#408)](https://github.com/hamstix/haby/issues/408) as a Native AOT .NET Tool. Resolve only the current Applied configuration with Environment-scoped developer access. Keep personal contexts in `~/.haby/dev.yaml` and one shared Component map in `.haby/development.json`. Overwrite only Git-ignored, untracked files without printing secrets.
+- [x] After #410, deliver [habydev pull (#408)](https://github.com/hamstix/haby/issues/408) as a Native AOT .NET Tool. Resolve only the current Applied configuration with Environment-scoped developer access. Keep personal contexts in `~/.haby/dev.yaml` and one shared Component map in `.haby/development.json`. Overwrite only Git-ignored, untracked files without printing secrets.
+- [x] Immediately after #408, [validate effective Binding options before direct Import observations (#412)](https://github.com/hamstix/haby/issues/412) under [ADR-076](docs/adr/0076-direct-import-validation.md). Check all affected groups before external reads and reuse the validated inputs during planning.
 
 ### Accepted existing Workload adoption and Resource authority
 
@@ -591,15 +592,12 @@ See [CONTRIBUTING](CONTRIBUTING.md),
 
 ## Tracking and next implementation session
 
-**Functional queue** (after #377)
+**Functional queue** (after #412)
 
-1. [#405](https://github.com/hamstix/haby/issues/405) Declarative Resource exports between Applications.
-2. [#410](https://github.com/hamstix/haby/issues/410) Isolate Resource Provider inputs and simplify PostgreSQL.
-3. [#408](https://github.com/hamstix/haby/issues/408) Pull Applied configuration for local development with `habydev`.
-4. [#386](https://github.com/hamstix/haby/issues/386) One installation-wide secret protection policy with replaceable master-key encryption.
-5. [#301](https://github.com/hamstix/haby/issues/301) Remove a Reference through an ordinary manifest update.
+1. [#386](https://github.com/hamstix/haby/issues/386) One installation-wide secret protection policy with replaceable master-key encryption.
+2. [#301](https://github.com/hamstix/haby/issues/301) Remove a Reference through an ordinary manifest update.
 
-Block qualification for #384 and #327 proceeds separately.
+The [PostgreSQL block](https://github.com/hamstix/haby/actions/runs/49785810410) completed #384 and #327 on 2ed974c.
 
 GitHub tracking follows the delivery sequence:
 

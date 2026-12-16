@@ -58,11 +58,18 @@ internal static class ConfigurationPlanningCapture
         NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null,
         IReadOnlyList<ApplicationExportSource>? exports = null)
     {
+        var (resolved, expansion, _) = await ResolveAsync(context, environment, revision, manifest, exports, token);
+        return resolved is null ? (null, expansion) : ConfigurationPlanningSnapshot.Bind(resolved, rendering, frozenPins, producers);
+    }
+
+    internal static async Task<(ConfigurationPlanningSnapshot.Resolved? Inputs, ProfileExpansionResult Expansion, AssignmentToken? ParameterToken)> ResolveAsync(
+        ManifestCatalogDbContext context, EnvironmentMetadata environment, ManifestRevisionRef revision,
+        NormalizedApplicationManifest manifest, IReadOnlyList<ApplicationExportSource>? exports, CancellationToken token)
+    {
         var state = await PostgreSqlApplicationParameterAssignmentStore.ReadForPlanningAsync(context, environment.RecordId,
             revision.ApplicationRecordId, token);
-        var parameters = ParameterPlanningSnapshot.Resolve(manifest, environment.Name,
-            state?.Values ?? ImmutableDictionary<ApplicationParameterKey, ConfigurationValue>.Empty);
-        if (parameters.Diagnostics.Count > 0) return (null, new([], parameters.Diagnostics));
+        var parameters = ResolveParameters(manifest, environment, state);
+        if (parameters.Diagnostics.Count > 0) return (null, new([], parameters.Diagnostics), state?.Token);
         var scopes = await ReadScopesAsync(context, environment, manifest, token);
         var profiles = new List<ConfigurationProfileRevision>();
         foreach (var reference in scopes.SelectMany(x => x.Declaration.Decisions).OfType<ProfileDecision.Use>()
@@ -86,8 +93,30 @@ internal static class ConfigurationPlanningCapture
                              select new { secret.Id, Version = version.Id }).SingleOrDefaultAsync(token);
             if (row is not null) secrets.Add(named, new(SecretId.Parse(row.Id.ToString()), SecretVersionId.Parse(row.Version.ToString())));
         }
-        return ConfigurationPlanningSnapshot.PrepareCore(revision, manifest, scopes, profiles, rendering, frozenPins, producers, secrets, parameters.Snapshot, exports);
+        var (inputs, expansion) = ConfigurationPlanningSnapshot.Resolve(revision, manifest, scopes, profiles, secrets, parameters.Snapshot, exports);
+        return (inputs, expansion, state?.Token);
     }
+
+    internal static async Task<bool> IsCurrentAsync(ManifestCatalogDbContext context, EnvironmentMetadata environment,
+        ConfigurationPlanningSnapshot.Resolved inputs, AssignmentToken? parameterToken, CancellationToken token)
+    {
+        // Assignment locks use the same order as capture, with immutable Profile revisions and named Secret versions.
+        var state = await PostgreSqlApplicationParameterAssignmentStore.ReadForPlanningAsync(context, environment.RecordId,
+            inputs.Revision.ApplicationRecordId, token);
+        var scopes = await ReadScopesAsync(context, environment, inputs.Manifest, token);
+        if (!SameScopes(scopes, inputs.Scopes)) return false;
+        if (state?.Token == parameterToken) return true;
+        var (current, diagnostics) = ResolveParameters(inputs.Manifest, environment, state);
+        return diagnostics.Count == 0 && (current is null ? inputs.Parameters is null : inputs.Parameters is { } prior &&
+            current.Environment == prior.Environment && current.Values.SequenceEqual(prior.Values) &&
+            current.Dependencies.Count == prior.Dependencies.Count && current.Dependencies.All(x =>
+                prior.Dependencies.TryGetValue(x.Key, out var value) && x.Value.Equals(value)));
+    }
+
+    private static (ParameterPlanningSnapshot? Snapshot, IReadOnlyList<ProfileExpansionDiagnostic> Diagnostics) ResolveParameters(
+        NormalizedApplicationManifest manifest, EnvironmentMetadata environment, ApplicationParameterAssignmentState? state) =>
+        ParameterPlanningSnapshot.Resolve(manifest, environment.Name,
+            state?.Values ?? ImmutableDictionary<ApplicationParameterKey, ConfigurationValue>.Empty);
 
     internal static bool ParametersChanged(ParameterPlanningSnapshot? frozen, ConfigurationPlanningSnapshot? current,
         ProfileExpansionResult expansion)

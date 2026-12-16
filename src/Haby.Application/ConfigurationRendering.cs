@@ -89,14 +89,14 @@ public sealed class ConfigurationRenderingCatalog
 
     internal (ConfigurationRenderPin? Pin, string? Error) Prepare(ManifestLocalId component, int index,
         ProfileBindingRenderRequest request, NormalizedManifestSpec spec, IReadOnlyList<DurableOperationNode> producers,
-        ApplicationExportSource? export)
+        ApplicationExportSource? export, PreparedOptions? options = null)
     {
-        try { return PrepareCore(component, index, request, spec, producers, export); }
+        try { return PrepareCore(component, index, request, spec, producers, export, options); }
         catch (Exception) { return (null, "render.options.invalid"); }
     }
     private (ConfigurationRenderPin? Pin, string? Error) PrepareCore(ManifestLocalId component, int index,
         ProfileBindingRenderRequest request, NormalizedManifestSpec spec, IReadOnlyList<DurableOperationNode> producers,
-        ApplicationExportSource? export)
+        ApplicationExportSource? export, PreparedOptions? options)
     {
         if (!_definitions.TryGetValue(request.Renderer, out var definition)) return (null, "render.renderer.unknown");
         if (!_renderers.TryGetValue(request.Renderer, out var renderer)) return (null, "render.renderer.unavailable");
@@ -119,13 +119,8 @@ public sealed class ConfigurationRenderingCatalog
                 return (null, "render.output.incompatible");
             resource = local.ResourceRef;
         }
-        if (!definition.ValidateOptions(request.ProfileOptions, false) || !definition.ValidateOptions(request.Binding.Options, false) ||
-            !definition.ValidateOptions(definition.Defaults, true)) return (null, "render.options.invalid");
-        var settings = definition.Defaults.Members.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
-        var origins = settings.Keys.ToDictionary(x => x, _ => ProfileOptionScope.RendererDefault, StringComparer.Ordinal);
-        foreach (var pair in request.Options.Members) { settings[pair.Key] = pair.Value; origins[pair.Key] = request.OptionOrigins[pair.Key]; }
-        var complete = new ConfigurationObject(settings);
-        if (!definition.ValidateOptions(complete, true)) return (null, "render.options.invalid");
+        var resolved = options ?? ResolveOptions(definition, request);
+        if (resolved is null) return (null, "render.options.invalid");
         DurableOperationNode? localProducer = null;
         if (export is null)
         {
@@ -140,11 +135,43 @@ public sealed class ConfigurationRenderingCatalog
             return (null, "render.export.application-delivery.unavailable");
         if (!ConfigurationRenderPinCodec.ValidSharedSlot(slot, action.Admission.Mode, definition.Formatter))
             return (null, "render.formatter.unavailable");
+        var normalized = options ?? NormalizeOptions(definition, resolved);
         return (new ConfigurationRenderPin(component, index, request.Renderer, renderer.Identity, definition.Formatter, formatter?.Identity,
             definition.Resource, resource, definition.OutputContract, definition.OutputKey, operation, action,
-            definition.NormalizeOptions(definition.Defaults), definition.NormalizeOptions(complete), origins.ToImmutableDictionary(StringComparer.Ordinal))
+            normalized.Defaults, normalized.Options, normalized.Origins)
         { SharedApplicationDeliverySlot = slot }, null);
     }
+
+    internal sealed record PreparedOptions(ConfigurationObject Defaults, ConfigurationObject Options,
+        ImmutableDictionary<string, ProfileOptionScope> Origins);
+
+    internal (PreparedOptions? Options, string? Error) PrepareOptions(ProfileBindingRenderRequest request)
+    {
+        if (!_definitions.TryGetValue(request.Renderer, out var definition)) return (null, "render.renderer.unknown");
+        if (!_renderers.ContainsKey(request.Renderer)) return (null, "render.renderer.unavailable");
+        if (definition.Formatter is { } contract && !_formatters.ContainsKey(contract)) return (null, "render.formatter.unavailable");
+        try
+        {
+            var options = ResolveOptions(definition, request);
+            return options is null ? (null, "render.options.invalid") : (NormalizeOptions(definition, options), null);
+        }
+        catch (Exception) { return (null, "render.options.invalid"); }
+    }
+
+    private static PreparedOptions? ResolveOptions(ConfigurationRendererContract definition, ProfileBindingRenderRequest request)
+    {
+        if (!definition.ValidateOptions(request.ProfileOptions, false) || !definition.ValidateOptions(request.Binding.Options, false) ||
+            !definition.ValidateOptions(definition.Defaults, true)) return null;
+        var settings = definition.Defaults.Members.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
+        var origins = settings.Keys.ToDictionary(x => x, _ => ProfileOptionScope.RendererDefault, StringComparer.Ordinal);
+        foreach (var pair in request.Options.Members) { settings[pair.Key] = pair.Value; origins[pair.Key] = request.OptionOrigins[pair.Key]; }
+        var complete = new ConfigurationObject(settings);
+        if (!definition.ValidateOptions(complete, true)) return null;
+        return new(definition.Defaults, complete, origins.ToImmutableDictionary(StringComparer.Ordinal));
+    }
+
+    private static PreparedOptions NormalizeOptions(ConfigurationRendererContract definition, PreparedOptions options) =>
+        new(definition.NormalizeOptions(options.Defaults), definition.NormalizeOptions(options.Options), options.Origins);
 
     public bool Supports(ConfigurationRenderPin pin)
     {
