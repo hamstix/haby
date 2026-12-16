@@ -58,7 +58,7 @@ internal static partial class WorkloadUpdateInputs
         var reconstructed = ConfigurationPlanningSnapshot.PrepareCore(before.Revision, before.Manifest,
             before.Scopes.Select(x => x.Target == component ? next : x),
             before.Profiles.Select(x => x.Reference == oldUse.Reference ? revised : x),
-            frozenPins: before.RenderPins, frozenSecrets: before.FrozenSecrets).Snapshot;
+            frozenPins: before.RenderPins, frozenSecrets: before.FrozenSecrets, exports: before.Exports).Snapshot;
         if (reconstructed is null || !reconstructed.Equals(after)) throw InvalidDocumentDelta();
 
         return new(component.ComponentRef.Value, consumer.Key.Value, oldValue.Document.Value, ResourcesReadyCheckpointCodec.Hash(property),

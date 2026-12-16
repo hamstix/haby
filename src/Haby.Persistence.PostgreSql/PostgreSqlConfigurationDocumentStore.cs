@@ -150,6 +150,11 @@ public sealed class PostgreSqlConfigurationDocumentStore(IDbContextFactory<Manif
                 for (var index = 0; index < keys.Length; index++)
                 {
                     var output = composed.Outputs[index];
+                    if (output.Export is { } export)
+                    {
+                        associations.Add((output, export.Attempt));
+                        continue;
+                    }
                     var key = keys[index];
                     var attempt = await (from operation in read.DurableOperations.AsNoTracking()
                                          join receipt in read.OperationOutputs.AsNoTracking()
@@ -175,6 +180,11 @@ public sealed class PostgreSqlConfigurationDocumentStore(IDbContextFactory<Manif
                 await using var read = await contexts.CreateDbContextAsync(token);
                 foreach (var output in composed.Outputs)
                 {
+                    if (output.Export is { } export)
+                    {
+                        associations.Add((output, export.Attempt));
+                        continue;
+                    }
                     var key = await ResourceContinuity.ResolveAsync(read, new(target.Deployment, target.Generation, output.Pin.Producer), output.Pin.ResourceLocalId, token);
                     if (key is null) return new(ConfigurationDocumentStatus.InputUnavailable, Target: target);
                     var operation = await read.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == inputs.DeploymentId &&
@@ -219,6 +229,9 @@ public sealed class PostgreSqlConfigurationDocumentStore(IDbContextFactory<Manif
             }
             foreach (var (output, attempt) in associations)
             {
+                // CaptureAsync checks the exact cross-Application producer, attempt and
+                // current shared grant together before this document is written.
+                if (output.Export is not null) continue;
                 var key = await ResourceContinuity.ResolveAsync(db, new(target.Deployment, target.Generation, output.Pin.Producer), output.Pin.ResourceLocalId, token);
                 if (key is null) return new(ConfigurationDocumentStatus.InputUnavailable, Target: target);
                 if (!await db.OperationOutputs.AsNoTracking().AnyAsync(x => x.DeploymentId == inputs.DeploymentId && x.Generation == key.Generation.Value &&

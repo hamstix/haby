@@ -103,8 +103,15 @@ public sealed partial class ManifestCatalogDbContext
             if (document is null) throw new InvalidOperationException("Shared-use provenance requires the new exact document.");
             var sourceQuery = DeploymentGenerations.AsNoTracking().Where(x => x.DeploymentId == document.DeploymentId && x.Generation == document.Generation);
             var source = asynchronous ? await sourceQuery.SingleOrDefaultAsync(token) : sourceQuery.SingleOrDefault();
-            if (source is null || source.EnvironmentRecordId != row.Environment || source.ApplicationRecordId != row.Application)
+            if (source is null || source.EnvironmentRecordId != row.Environment)
                 throw new InvalidOperationException("Document shared-use owner differs from its source.");
+            if (source.ApplicationRecordId != row.Application && !source.Inputs().Configuration!.Exports.Any(export =>
+                Guid.Parse(export.Revision.ApplicationRecordId.ToString()) == row.Application && export.Resource.Value == row.Resource &&
+                export.Association == row.Association && export.Attempt == row.Attempt && export.Producer.OperationId.Value == row.Producer &&
+                Guid.Parse(export.Delivery.Provider.ToString()) == row.Provider && export.Delivery.Revision.Value == row.Revision &&
+                export.Delivery.Slot == row.Slot && Guid.Parse(export.Delivery.Reference.SecretId.ToString()) == row.Secret &&
+                Guid.Parse(export.Delivery.Reference.SecretVersionId.ToString()) == row.Version))
+                throw new InvalidOperationException("Document shared-use export differs from its frozen source.");
         }
     }
     internal sealed record ConfigurationSharedUseIdentity(Guid Document, string ProjectionHash, string Projection, Guid Environment, Guid Application,

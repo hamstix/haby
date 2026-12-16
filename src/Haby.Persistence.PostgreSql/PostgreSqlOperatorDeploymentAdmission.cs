@@ -166,7 +166,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var scopes = await ConfigurationPlanningCapture.ReadScopesAsync(db, new(inputs.Environment, inputs.EnvironmentKey), frozen.Manifest, token);
             if (!ConfigurationPlanningCapture.SameScopes(scopes, frozen.Scopes)) return DurablePlanCurrentStatus.PlanStale;
             if (!SupportsRendering(frozen)) return DurablePlanCurrentStatus.PlanInputUnavailable;
-            var capture = await ConfigurationPlanningCapture.CaptureAsync(db, new(inputs.Environment, inputs.EnvironmentKey), inputs.Revision, frozen.Manifest, token, _rendering, frozen.RenderPins);
+            var exports = await CaptureExportsAsync(db, inputs.Environment, frozen.Manifest, token);
+            if (exports is null || !frozen.Exports.SequenceEqual(exports)) return DurablePlanCurrentStatus.PlanStale;
+            var capture = await ConfigurationPlanningCapture.CaptureAsync(db, new(inputs.Environment, inputs.EnvironmentKey),
+                inputs.Revision, frozen.Manifest, token, _rendering, frozen.RenderPins, exports: exports);
             if (ConfigurationPlanningCapture.ParametersChanged(frozen.Parameters, capture.Snapshot, capture.Expansion))
                 return DurablePlanCurrentStatus.PlanStale;
             if (capture.Snapshot is null || !capture.Snapshot.Equals(frozen) || adoption is null && !await AdmitInternalWorkloadsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token, plan.Graph)) return DurablePlanCurrentStatus.PlanInputUnavailable;

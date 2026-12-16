@@ -1,6 +1,6 @@
 # ADR-073: Declarative Resource exports between Applications
 
-- Status: Accepted, implementation pending
+- Status: Accepted
 - Date: 2026-12-16
 - Delivery order: after [Application parameters](../development/application-parameters.md) (#377)
 - Amends [ADR-009](0009-application-manifest-domain-model.md) and [ADR-018](0018-versioned-contract-identifiers-and-manifest-dependencies.md) for export resolution, access and removal under [direct Plans](0071-direct-plans-and-workload-adoption.md).
@@ -23,7 +23,7 @@ comparison, separate approval, `ExportGrant` or grant command.
 These examples use the existing [manifest schema](../../schemas/application-manifest.v1alpha1.json).
 The database type, connection contract, Provider alias and slot are illustrative.
 An installation supplies the corresponding registered contracts and renderer.
-The examples show the dependency only. Runtime delivery is pending implementation.
+The examples show the dependency declaration. See the [operator sequence and Provider requirements](../development/credentialless-import-shared-delivery.md#consume-an-application-export) for delivery.
 
 The owner exposes one connection under the stable name `event-log`.
 

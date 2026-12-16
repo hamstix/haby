@@ -2,7 +2,10 @@ using Haby.Domain;
 
 namespace Haby.Application;
 
-public sealed record ConsumedConfigurationOutput(ConfigurationRenderPin Pin, ExternalOperationOutput Output);
+public sealed record ConsumedConfigurationOutput(ConfigurationRenderPin Pin, ExternalOperationOutput Output)
+{
+    internal ApplicationExportSource? Export { get; init; }
+}
 public sealed record ComposedConfigurationDocument(ConfigurationValue Tree, IReadOnlyList<ConsumedConfigurationOutput> Outputs);
 
 /// <summary>The common one-document seam. Receives only frozen inputs and confirmed containing-generation outputs.</summary>
@@ -53,11 +56,15 @@ public sealed class ComposeConfigurationDocument(ConfigurationRenderingCatalog r
             if (targets.Length == 0) continue;
             var pin = frozen.RenderPins.Single(x => x.Component == target.Component && x.Request == i);
             if (!rendering.Supports(pin) || !Static(pin.Options)) return null;
-            var output = await evidence.ReadAsync(new(target.Deployment, target.Generation, pin.Producer),
-                new(environment, frozen.Revision.ApplicationRecordId, pin.ResourceLocalId), pin.ProducerAction, pin.OutputContract, pin.OutputKey, token);
-            if (output is null || rendering.Render(pin, output) is not { } fragment) return null;
+            var export = frozen.ExportFor(request.Binding.Target);
+            if (export is not null && export.Delivery.Environment != environment) return null;
+            var key = export?.Producer ?? new(target.Deployment, target.Generation, pin.Producer);
+            var owner = new ManagedResourceKey(environment, export?.Revision.ApplicationRecordId ?? frozen.Revision.ApplicationRecordId, pin.ResourceLocalId);
+            var output = await evidence.ReadAsync(key, owner, pin.ProducerAction, pin.OutputContract, pin.OutputKey, token);
+            if (output is null || export is not null && !export.Matches(output) ||
+                rendering.Render(pin, output) is not { } fragment || export is not null && fragment.Value is not ConfigurationDeferredValue) return null;
             ConfigurationDocumentCodec.ValidateTree(fragment.Value);
-            outputs.Add(new(pin, output));
+            outputs.Add(new(pin, output) { Export = export });
             foreach (var projection in targets) projections.Add(new(projection.Path, fragment, request.BindingId));
         }
         // Bound aggregate work before the composer copies intermediate immutable objects.

@@ -223,6 +223,14 @@ public sealed partial class ManifestOperatorService
             TechnicalActorId = value.ActorId,
             RequiresSeparateWorkloadAdvance = InternalResourceStage.IsInitialObservedAcquisition(value.Inputs, value.Graph)
         };
+        if (value.Inputs.Configuration is { } configuration)
+            result.ApplicationExports.AddRange(configuration.Exports.Select(source => new PlanApplicationExport
+            {
+                OwnerApplicationId = source.Owner.Value,
+                ExportId = source.Export.Value,
+                Contract = source.Contract.Value,
+                Access = "shared"
+            }));
         if (value.Precondition is DeploymentPrecondition.ExpectedAbsence) result.Precondition = PlanningPrecondition.ExpectedAbsence;
         else if (value.Precondition is DeploymentPrecondition.ExpectedGeneration generation)
         {

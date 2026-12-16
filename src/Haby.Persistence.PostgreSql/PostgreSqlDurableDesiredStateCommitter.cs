@@ -189,7 +189,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             }
             // Keep the existing call shape; admission and graph verification below dispatch
             // every Resource through its complete declaration-keyed exact context.
-            if (!(internalEffects && inputs.Configuration!.Manifest.Spec.Resources.Count == 0))
+            if (inputs.Providers.Declaration.Spec.Resources.Count != 0)
             {
                 var pilot = (internalEffects ? InternalResourceStage.Project(inputs) : inputs).Providers.Entries.Values.First(x => x.Input is ProviderInput.Resource);
                 var instance = Guid.Parse(pilot.Instance.ToString());
@@ -201,8 +201,13 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         catch (InvalidDataException) { return new DurableCommitResult.PlanInputUnavailable(); }
         if (replaced is { InternalEffects: false } && !replaced.Inputs().Providers.Equals(inputs.Providers))
             return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
-        var emptyStage = internalEffects && ((replaced is not null || actual is null && change.ExpectedAbsence && change.ExpectedGeneration is null) && InternalResourceStage.IsEmpty(inputs, graph) ||
+        var configurationOnly = !internalEffects && DurableActionAdmission.SupportsExportConfigurationOnly(
+            inputs.Providers.Declaration.Spec, actual is not null);
+        var emptyStage = configurationOnly || internalEffects && ((replaced is not null || actual is null && change.ExpectedAbsence && change.ExpectedGeneration is null) && InternalResourceStage.IsEmpty(inputs, graph) ||
             (graph.WorkloadUpdate is not null || graph.Correction is not null) && inputs.Providers.Declaration.Spec.Resources.Count == 0);
+        if (configurationOnly && (graph.Nodes.Count != 0 || graph.ReusedResources.Count != 0 || graph.RetainedResources.Count != 0 ||
+            actual is not null && !await ApplicationExportDependencies.IsConfigurationOnlyAsync(context, actual, cancellationToken)))
+            return new DurableCommitResult.UnsupportedShape();
         if (revision is null && !emptyStage) return new DurableCommitResult.UnsupportedShape();
         var baselineGeneration = replaced is not null ? actual?.AppliedGeneration : actual?.DesiredGeneration;
         if (baselineGeneration is null ? graph.Baseline is not null : graph.Baseline is not { } baseline ||
@@ -252,8 +257,11 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         if (!planner.SupportsRendering(inputs.Configuration) || !declaration.Equals(inputs.Configuration.Manifest)) return new DurableCommitResult.PlanInputUnavailable();
         try
         {
+            if (await planner.ValidateExportCommitAsync(context, inputs, graph, actual, cancellationToken) is { } refusal)
+                return refusal;
             var captured = await ConfigurationPlanningCapture.CaptureAsync(context,
-                new(inputs.Environment, inputs.EnvironmentKey), inputs.Revision, declaration, cancellationToken, ConfigurationRenderingCatalog.Empty, inputs.Configuration.RenderPins);
+                new(inputs.Environment, inputs.EnvironmentKey), inputs.Revision, declaration, cancellationToken,
+                ConfigurationRenderingCatalog.Empty, inputs.Configuration.RenderPins, exports: inputs.Configuration.Exports);
             if (ConfigurationPlanningCapture.ParametersChanged(inputs.Configuration.Parameters, captured.Snapshot, captured.Expansion))
                 return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
             if (captured.Snapshot is null || !captured.Snapshot.Equals(inputs.Configuration)) return new DurableCommitResult.PlanInputUnavailable();

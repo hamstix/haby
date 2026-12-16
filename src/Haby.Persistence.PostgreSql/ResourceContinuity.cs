@@ -124,7 +124,8 @@ internal static class ResourceContinuity
                     var value = new ExternalOperationOutput(output.Contract, output.Key, output.Payload);
                     if (validators.Length != 1 || !validators[0].Validate(node, value) ||
                         !validators[0].ValidateReuse(new(ApplicationDeploymentId.Parse(deployment.ToString()), DeploymentGeneration.Create(generation), node.Id),
-                            new(inputs, graph, node, inputs.Configuration!.Manifest.Spec), value, references, contexts[node.ResourceId].Configuration, reservations)) return false;
+                            new(resourceInputs, resourceGraph, node, resourceInputs.Configuration!.Manifest.Spec),
+                            value, references, contexts[node.ResourceId].Configuration, reservations)) return false;
                 }
             }
         }
@@ -345,12 +346,17 @@ internal static class ResourceContinuity
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
         var inputs = Inputs(source);
         if (graph.Baseline is not null &&
-            (!outputs.All(x => inputs.Configuration!.Manifest.Spec.Resources.ContainsKey(x.Pin.ResourceLocalId)) ||
-             !await ValidateAsync(db, deployment, graph, token))) return null;
+            (outputs.Any(x => x.Export is null && !inputs.Configuration!.Manifest.Spec.Resources.ContainsKey(x.Pin.ResourceLocalId)) ||
+             outputs.Any(x => x.Export is null) && !await ValidateAsync(db, deployment, graph, token))) return null;
 
         var resolved = new DurableOperationKey[outputs.Count];
         for (var index = 0; index < outputs.Count; index++)
         {
+            if (outputs[index].Export is { } export)
+            {
+                resolved[index] = export.Producer;
+                continue;
+            }
             var pin = outputs[index].Pin;
             var generation = target.Generation;
             if (graph.Baseline is not null)

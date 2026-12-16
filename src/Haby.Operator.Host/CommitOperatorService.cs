@@ -28,7 +28,9 @@ public sealed partial class ManifestOperatorService
                         _ => throw new InvalidOperationException("Unknown stale Plan reason.")
                     }
                 }
-                : CommitResult(CommitFailureStatus(result));
+                : result is DurableCommitResult.ExportInUse blocked
+                    ? new() { Status = CommitStatus.ExportInUse, AffectedConsumers = { blocked.Consumers.Select(x => x.Value) } }
+                    : CommitResult(CommitFailureStatus(result));
     }
 
     private static CommitStatus CommitFailureStatus(DurableCommitResult result) => result switch

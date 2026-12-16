@@ -50,7 +50,7 @@ public sealed partial class ManifestOperatorService
                     DurableExecutionOutcome.InputUnavailable => GenerationExecutionStatus.InputUnavailable,
                     DurableExecutionOutcome.HandlerUnavailable => GenerationExecutionStatus.HandlerUnavailable,
                     DurableExecutionOutcome.OperationNotFound => GenerationExecutionStatus.NotFound,
-                    null when (result.Progress.Total > 0 || result.Progress.Reused > 0) && result.Progress.Completed == result.Progress.Total &&
+                    null when (result.Progress.Total > 0 || result.Progress.Reused > 0 || result.Progress.ConfigurationOnly) && result.Progress.Completed == result.Progress.Total &&
                         result.Progress.ResourcesReady is not null &&
                         result.Progress.AppliedGeneration >= generation.Value => GenerationExecutionStatus.Succeeded,
                     null when result.Progress.DeferredWorkloadAdvance && result.Progress.ResourcesReady is not null &&
@@ -78,7 +78,8 @@ public sealed partial class ManifestOperatorService
             ReusedResources = value.Reused,
             RetainedResources = value.Retained,
             ReintroducedResources = value.Reintroduced,
-            RequiresSeparateWorkloadAdvance = value.DeferredWorkloadAdvance
+            RequiresSeparateWorkloadAdvance = value.DeferredWorkloadAdvance,
+            ConfigurationOnly = value.ConfigurationOnly
         };
         if (value.AppliedGeneration is { } applied) progress.AppliedGeneration = applied;
         if (value.SupersededByGeneration is { } superseded) progress.SupersededByGeneration = superseded;

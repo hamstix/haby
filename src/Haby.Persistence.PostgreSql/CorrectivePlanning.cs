@@ -102,8 +102,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         var resourceProviders = target.Declaration.Spec.Resources.Count == 0 ? [] : (await CaptureResourceProvidersAsync(db, target.Declaration, previous.Environment, token)).Resources;
         var providers = await CaptureInternalProvidersAsync(db, target.Declaration, previous.Environment, resourceProviders, token);
         if (!await ValidateInternalProvidersAsync(db, previous, token)) throw new InvalidDataException("Current exact Provider authority unavailable.");
+        var exports = await CaptureExportsAsync(db, previous.Environment, target.Declaration, token)
+            ?? throw new InvalidDataException("Current Application export authority unavailable.");
         var configuration = await ConfigurationPlanningCapture.CaptureAsync(db, new(previous.Environment, previous.EnvironmentKey), revision,
-            target.Declaration, token, _rendering, previous.Configuration!.RenderPins);
+            target.Declaration, token, _rendering, previous.Configuration!.RenderPins, exports: exports);
         var inputs = new DurablePlanningInputs(previous.Environment, previous.EnvironmentKey, revision, providers)
         { Configuration = configuration.Snapshot ?? throw new InvalidDataException("Target configuration unavailable."), Acquisitions = previous.Acquisitions };
         if (previous.Revision == inputs.Revision && previous.Configuration.Equals(inputs.Configuration) && previous.Providers.Equals(inputs.Providers))

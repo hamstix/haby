@@ -85,6 +85,47 @@ public sealed class PostgreSqlPairPlanningTests
         Assert.True(admission.ValidateCreationGraph(target, Provider, inputs, configuration, graph));
     }
 
+    [Fact]
+    public void Foreign_export_binding_does_not_change_stock_pair_operations_or_reuse()
+    {
+        var baseline = Inputs();
+        var original = baseline.Providers.Declaration.Spec;
+        var envelope = Example();
+        var worker = envelope["manifest"]!["spec"]!["components"]!["worker"]!;
+        worker["bindings"]!["analytics"] = JsonNode.Parse("""
+            {"target":{"kind":"application-export","applicationId":"analytics-api","exportRef":"event-log","contract":"test.analytics-output/v1"}}
+            """u8);
+        var contracts = new ManifestContractCatalog(
+            [PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [],
+            [new(OutputContractId.Create("test.analytics-output/v1"), "{}")], []);
+        var withExport = For(envelope);
+        var target = withExport.Providers.Declaration.Spec;
+        var configuration = Configuration();
+        var admission = Admission();
+        Assert.Equal(DurablePlanStatus.Planned, admission.Admit(original, Provider, baseline, configuration));
+        Assert.Equal(DurablePlanStatus.Planned, admission.Admit(target, Provider, withExport, configuration));
+        Assert.Equal(admission.Plan(original, Provider, baseline, configuration),
+            admission.Plan(target, Provider, withExport, configuration));
+        Assert.True(admission.CanReuse(original, original, Provider, baseline, configuration));
+        Assert.True(admission.CanReuse(original, target, Provider, withExport, configuration));
+
+        worker["bindings"]!["storage"]!["target"]!["resourceRef"] = "db";
+        var invalid = For(envelope);
+        Assert.Equal(DurablePlanStatus.UnsupportedShape,
+            admission.Admit(invalid.Providers.Declaration.Spec, Provider, invalid, configuration));
+        Assert.False(admission.CanReuse(original, invalid.Providers.Declaration.Spec, Provider, invalid, configuration));
+
+        DurablePlanningInputs For(JsonObject proposal)
+        {
+            var declaration = Assert.IsType<ManifestCandidateResult.Valid>(
+                ManifestCandidatePipeline.Prepare(Bytes(proposal), contracts)).Candidate.Declaration;
+            return baseline with
+            {
+                Providers = new(declaration, baseline.Environment, baseline.Providers.Entries.Values)
+            };
+        }
+    }
+
     internal static readonly ManifestContractCatalog Catalog = new(
         [PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [], [], []);
     internal static readonly ProviderAdapterKey Provider = new("postgresql/v1", "haby.postgresql.connection/v1", PostgreSqlDatabaseCheckpointCapability.ImplementationId);

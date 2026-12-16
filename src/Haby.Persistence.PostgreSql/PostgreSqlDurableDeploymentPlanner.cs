@@ -16,7 +16,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
     IDbContextFactory<ManifestCatalogDbContext> contexts, IManifestRevisionQuery revisions,
     IProviderAliasResolver aliases, IEnumerable<IProviderConfigurationCodec> codecs,
     DurableActionAdmission admission, TimeProvider clock, ConfigurationRenderingCatalog? rendering = null,
-    IEnumerable<IExternalOperationOutputContract>? outputContracts = null)
+    IEnumerable<IExternalOperationOutputContract>? outputContracts = null, PostgreSqlExternalOperationOutputs? exportOutputs = null)
     : IDurableDeploymentPlanner
 {
     private readonly ConfigurationRenderingCatalog _rendering = rendering ?? ConfigurationRenderingCatalog.Empty;
@@ -311,14 +311,22 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             baseline = await context.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == baseline.Id, cancellationToken);
             if (!Matches(row, baseline) || replaced is null && baseline.AppliedGeneration != baseline.DesiredGeneration) return new(DurablePlanStatus.PlanInputUnavailable);
         }
-        if (!internalEffects && !DurableActionAdmission.SupportsPilotShape(spec)) return new(DurablePlanStatus.UnsupportedShape);
+        var configurationOnly = !internalEffects && DurableActionAdmission.SupportsExportConfigurationOnly(spec, baseline is not null);
+        if (!internalEffects && !configurationOnly && !DurableActionAdmission.SupportsPilotShape(spec)) return new(DurablePlanStatus.UnsupportedShape);
+        if (configurationOnly && baseline is not null)
+        {
+            var previous = await context.DeploymentGenerations.AsNoTracking().SingleAsync(
+                x => x.DeploymentId == baseline.Id && x.Generation == baseline.AppliedGeneration, cancellationToken);
+            if (previous.InternalEffects || previous.Inputs().Providers.Declaration.Spec.Resources.Count != 0)
+                return new(DurablePlanStatus.UnsupportedShape);
+        }
         if (internalEffects && (!spec.Components.Values.Any(x => x.Workloads.Count > 0) ||
             baseline is null && !row.ExpectedAbsence && replaced is null ||
             baseline is not null && spec.Resources.Count == 0 && !workloadUpdate))
             return new(DurablePlanStatus.UnsupportedShape);
         var referencePreview = planAdoption && acquisition.Resources.Count > 0 &&
             acquisition.Resources.All(x => x.Mode == ResourceAcquisitionMode.Reference);
-        var emptyStage = internalEffects && spec.Resources.Count == 0;
+        var emptyStage = configurationOnly || internalEffects && spec.Resources.Count == 0;
         ProviderConfigurationRevisionRow? revisionRow = null;
         ExactProviderResolution[] resourceProviders = [];
         var environmentId = EnvironmentRecordId.Parse(row.EnvironmentRecordId.ToString());
@@ -354,8 +362,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             admitted = emptyStage ? DurablePlanStatus.Planned : await AdmitAsync(context, internalEffects ? resourceInputs.Providers.Declaration.Spec : spec, revisionRow!, resourceInputs, cancellationToken);
             var producers = !emptyStage && admitted == DurablePlanStatus.Planned
                 ? await DescribeProducersAsync(context, internalEffects ? resourceInputs.Providers.Declaration.Spec : spec, revisionRow!, resourceInputs, cancellationToken) : [];
+            var exports = await CaptureExportsAsync(context, environmentId, revision.Declaration, cancellationToken);
+            if (exports is null) return new(DurablePlanStatus.PlanInputUnavailable);
             var configuration = await ConfigurationPlanningCapture.CaptureAsync(context,
-                new(environmentId, inputs.EnvironmentKey), reference, revision.Declaration, cancellationToken, _rendering, producers: producers);
+                new(environmentId, inputs.EnvironmentKey), reference, revision.Declaration, cancellationToken, _rendering, producers: producers, exports: exports);
             if (configuration.Snapshot is null)
             {
                 var report = configuration.Expansion;
@@ -428,8 +438,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 if (!await ValidateInternalProvidersAsync(context, inputs, cancellationToken))
                     return new(DurablePlanStatus.PlanStale);
                 var frozen = inputs.Configuration!;
+                var exports = await CaptureExportsAsync(context, environmentId, frozen.Manifest, cancellationToken);
+                if (exports is null || !frozen.Exports.SequenceEqual(exports)) return new(DurablePlanStatus.PlanStale);
                 var configuration = await ConfigurationPlanningCapture.CaptureAsync(context,
-                    new(environmentId, inputs.EnvironmentKey), reference, frozen.Manifest, cancellationToken, _rendering, frozen.RenderPins);
+                    new(environmentId, inputs.EnvironmentKey), reference, frozen.Manifest, cancellationToken, _rendering,
+                    frozen.RenderPins, exports: exports);
                 if (configuration.Snapshot is null || !configuration.Snapshot.Equals(frozen))
                     return new(DurablePlanStatus.PlanStale);
 
@@ -528,7 +541,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         if (plan.Inputs.Acquisitions.Resources.Any(x => x.ImportGroupId is not null) &&
             await ReadPrivateCandidateOwnersAsync(context, Guid.Parse(plan.Id.ToString()), plan.Inputs, plan.Graph, cancellationToken) is null)
             return DurablePlanCurrentStatus.PlanInputUnavailable;
-        var exactResource = plan.Inputs.Providers.Entries.Values.First(x => x.Input is ProviderInput.Resource);
+        var exactResource = plan.Inputs.Providers.Entries.Values.FirstOrDefault(x => x.Input is ProviderInput.Resource);
+        if (exactResource is null)
+            return DurableActionAdmission.SupportsExportConfigurationOnly(plan.Inputs.Providers.Declaration.Spec, plan.Graph.Baseline is not null) &&
+                plan.Graph.Nodes.Count == 0 && plan.Graph.ReusedResources.Count == 0 && plan.Graph.RetainedResources.Count == 0
+                ? DurablePlanCurrentStatus.Current : DurablePlanCurrentStatus.PlanInputUnavailable;
         var exactInstance = Guid.Parse(exactResource.Instance.ToString());
         var exactRevision = exactResource.Configuration.Value;
         var revisionRow = await context.ProviderConfigurationRevisions.AsNoTracking().SingleOrDefaultAsync(r =>
@@ -572,17 +589,23 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             ManifestRevisionNumber.Create(row.RevisionNumber));
         var manifest = await revisions.FindAsync(revision, cancellationToken);
         if (manifest is null) return (DurablePlanStatus.RevisionNotFound, null);
-        if (!DurableActionAdmission.SupportsPilotShape(manifest.Declaration.Spec))
+        var spec = manifest.Declaration.Spec;
+        var configurationOnly = DurableActionAdmission.SupportsExportConfigurationOnly(spec, baseline is not null);
+        if (!configurationOnly && !DurableActionAdmission.SupportsPilotShape(spec))
             return (DurablePlanStatus.UnsupportedShape, null);
+        if (configurationOnly && baseline is not null &&
+            !await ApplicationExportDependencies.IsConfigurationOnlyAsync(context, baseline, cancellationToken))
+            return (DurablePlanStatus.PlanStale, null);
         var environment = await context.Environments.AsNoTracking().SingleOrDefaultAsync(item => item.Id == row.EnvironmentRecordId, cancellationToken);
         if (environment is null) return (DurablePlanStatus.PlanStale, null);
         var environmentId = EnvironmentRecordId.Parse(row.EnvironmentRecordId.ToString());
         var acquisitions = ResourceAcquisitionIntentCodec.Decode(row.AcquisitionIntentJson ?? throw new InvalidDataException());
-        if (DurableActionAdmission.SingleAlias(manifest.Declaration.Spec) is null && (baseline is null
-            ? !SupportsInitialObservationComposition(manifest.Declaration.Spec, acquisitions)
+        if (!configurationOnly && DurableActionAdmission.SingleAlias(spec) is null && (baseline is null
+            ? !SupportsInitialObservationComposition(spec, acquisitions)
             : !acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Reference)))
             return (DurablePlanStatus.UnsupportedShape, null);
-        var capturedProviders = await CaptureResourceProvidersAsync(context, manifest.Declaration, environmentId, cancellationToken);
+        var capturedProviders = configurationOnly ? (Status: DurablePlanStatus.Planned, Resources: Array.Empty<ExactProviderResolution>(), Revision: (ProviderConfigurationRevisionRow?)null) :
+            await CaptureResourceProvidersAsync(context, manifest.Declaration, environmentId, cancellationToken);
         if (capturedProviders.Status != DurablePlanStatus.Planned) return (capturedProviders.Status, null);
         var providerRevision = capturedProviders.Revision!;
         var inputs = new DurablePlanningInputs(environmentId, EnvironmentId.Create(environment.EnvironmentId), revision,
@@ -596,13 +619,16 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         if (!ConfigurationPlanningCapture.SameScopes(scopes, frozen.Scopes)) return (DurablePlanStatus.Planned, inputs);
         if (!manifest.Declaration.Equals(frozen.Manifest)) return (DurablePlanStatus.PlanInputUnavailable, null);
         if (frozen.RenderPins.Any(p => !_rendering.Supports(p))) return (DurablePlanStatus.PlanInputUnavailable, null);
+        var exports = await CaptureExportsAsync(context, environmentId, manifest.Declaration, cancellationToken);
+        if (exports is null || !frozen.Exports.SequenceEqual(exports)) return (DurablePlanStatus.PlanStale, null);
         var captured = await ConfigurationPlanningCapture.CaptureAsync(context,
-            new(environmentId, inputs.EnvironmentKey), revision, manifest.Declaration, cancellationToken, _rendering, frozen.RenderPins);
+            new(environmentId, inputs.EnvironmentKey), revision, manifest.Declaration, cancellationToken, _rendering, frozen.RenderPins, exports: exports);
         if (ConfigurationPlanningCapture.ParametersChanged(frozen.Parameters, captured.Snapshot, captured.Expansion))
             return (DurablePlanStatus.Planned, inputs);
         if (captured.Snapshot is null || !captured.Snapshot.Equals(frozen)) return (DurablePlanStatus.PlanInputUnavailable, null);
         inputs = inputs with { Configuration = frozen };
-        var admitted = await AdmitAsync(context, manifest.Declaration.Spec, providerRevision, inputs, cancellationToken);
+        var admitted = configurationOnly ? DurablePlanStatus.Planned :
+            await AdmitAsync(context, spec, providerRevision, inputs, cancellationToken);
         return (admitted, admitted == DurablePlanStatus.Planned ? inputs : null);
     }
 
@@ -746,9 +772,27 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         ProviderConfigurationRevisionRow revision, DurablePlanningInputs inputs, DurableOperationGraph graph, CancellationToken token, DeploymentPlanningProposal? directProposal = null)
     {
         var producers = await DescribeProducersAsync(context, spec, revision, inputs, token);
-        if (inputs.Configuration is null || inputs.Configuration.RenderPins.Any(p =>
-            producers.Count(n => n.ResourceId == p.ResourceLocalId && n.Action == p.ProducerAction) != 1 ||
-            !producers.Any(n => n.ResourceId == p.ResourceLocalId && n.Action == p.ProducerAction && n.Id == p.Producer))) return false;
+        if (inputs.Configuration is not { } configuration) return false;
+        foreach (var pin in configuration.RenderPins)
+        {
+            var layout = configuration.Layouts.SingleOrDefault(x => x.Component == pin.Component);
+            if (layout is null || pin.Request < 0 || pin.Request >= layout.BindingRequests.Count) return false;
+            var request = layout.BindingRequests[pin.Request];
+            if (request.Binding.Target is NormalizedApplicationExportTarget target)
+            {
+                if (configuration.Exports.Where(source => source.Matches(target)).Take(2).ToArray() is not [var export])
+                    return false;
+                // The caller recaptures current export authority separately. The frozen
+                // pin must identify that source even if the consumer has a same-named Resource.
+                ConfigurationRenderPinCodec.ValidateFrozen(pin, request, spec, export);
+                continue;
+            }
+
+            if (request.Binding.Target is not NormalizedLocalResourceTarget ||
+                producers.Count(n => n.ResourceId == pin.ResourceLocalId && n.Action == pin.ProducerAction) != 1 ||
+                !producers.Any(n => n.ResourceId == pin.ResourceLocalId && n.Action == pin.ProducerAction && n.Id == pin.Producer))
+                return false;
+        }
         if (graph.Baseline is { } baseline)
         {
             var owner = await context.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == Guid.Parse(baseline.Deployment.ToString()), token);

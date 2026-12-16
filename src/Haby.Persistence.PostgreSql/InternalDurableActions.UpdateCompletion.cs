@@ -178,6 +178,9 @@ internal sealed partial class InternalDurableActions
                 EvidenceFingerprint = ResourcesReadyCheckpointCodec.Hash(json),
                 ConfirmedAt = proof.At
             });
+            var applyInputs = source.Inputs();
+            if (applyInputs.Providers.Declaration.Spec.Exports.Count > 0)
+                await ApplicationExportDependencies.LockAsync(db, applyInputs.Environment, token);
             token.ThrowIfCancellationRequested();
             Trace(UpdateCompletionStage.AppliedCas);
             if (await db.ApplicationDeployments.Where(x => x.Id == source.DeploymentId && x.DesiredGeneration == source.Generation &&

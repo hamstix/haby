@@ -55,7 +55,8 @@ internal static class ConfigurationPlanningCapture
 
     internal static async Task<(ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion)> CaptureAsync(
         ManifestCatalogDbContext context, EnvironmentMetadata environment, ManifestRevisionRef revision,
-        NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null)
+        NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null,
+        IReadOnlyList<ApplicationExportSource>? exports = null)
     {
         var state = await PostgreSqlApplicationParameterAssignmentStore.ReadForPlanningAsync(context, environment.RecordId,
             revision.ApplicationRecordId, token);
@@ -85,7 +86,7 @@ internal static class ConfigurationPlanningCapture
                              select new { secret.Id, Version = version.Id }).SingleOrDefaultAsync(token);
             if (row is not null) secrets.Add(named, new(SecretId.Parse(row.Id.ToString()), SecretVersionId.Parse(row.Version.ToString())));
         }
-        return ConfigurationPlanningSnapshot.PrepareCore(revision, manifest, scopes, profiles, rendering, frozenPins, producers, secrets, parameters.Snapshot);
+        return ConfigurationPlanningSnapshot.PrepareCore(revision, manifest, scopes, profiles, rendering, frozenPins, producers, secrets, parameters.Snapshot, exports);
     }
 
     internal static bool ParametersChanged(ParameterPlanningSnapshot? frozen, ConfigurationPlanningSnapshot? current,

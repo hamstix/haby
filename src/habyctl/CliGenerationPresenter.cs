@@ -15,6 +15,8 @@ internal sealed record CliGenerationProgress(string DeploymentId, long Generatio
     public CliResourceCheckpoint? ResourcesReady { get; init; }
     public long? SupersededByGeneration { get; init; }
     public bool RequiresSeparateWorkloadAdvance { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ConfigurationOnly { get; init; }
 }
 internal sealed record CliGenerationExecutionData(CliGenerationProgress? Progress, string? StoppedOperationId, string? StopOutcome,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ExecutionId);
@@ -57,10 +59,19 @@ internal static class GenerationPresentation
         {
             var emptyWorkloadStage = reply.Status == GenerationExecutionStatus.ResourcesReady && reply.HasExecutionId &&
                 reply.Progress is { Total: 0, ReusedResources: 0, ResourcesReady: { ActiveResources: 0, OriginalResults: 0 } };
-            if (reply.Progress is not { } p || !emptyWorkloadStage && p.Total <= 0 && p.ReusedResources <= 0 || p.Completed != p.Total ||
+            var configurationOnly = reply.Status == GenerationExecutionStatus.Succeeded && reply.HasExecutionId &&
+                reply.Progress is
+                {
+                    ConfigurationOnly: true, RequiresSeparateWorkloadAdvance: false,
+                    Generation: > 0, Total: 0, ReusedResources: 0, RetainedResources: 0, ReintroducedResources: 0,
+                    ResourcesReady: { ActiveResources: 0, RetainedResources: 0, OriginalResults: 0 }
+                };
+            var emptyStage = emptyWorkloadStage || configurationOnly;
+            if (reply.Progress is not { } p || p.ConfigurationOnly != configurationOnly ||
+                !emptyStage && p.Total <= 0 && p.ReusedResources <= 0 || p.Completed != p.Total ||
                 p.HasSupersededByGeneration ||
                 p.ResourcesReady is not { FormatVersion: 1 } ready ||
-                !emptyWorkloadStage && (ready.ActiveResources <= 0 || ready.OriginalResults <= 0) ||
+                !emptyStage && (ready.ActiveResources <= 0 || ready.OriginalResults <= 0) ||
                 !Guid.TryParse(p.ResourcesReady.CheckpointId, out var checkpointId) || checkpointId == Guid.Empty ||
                 p.Nodes.Count != p.Total || p.Nodes.Any(n => n.Operation?.State != OperationState.Succeeded) ||
                 reply.HasStopOutcome || reply.HasStoppedOperationId)
@@ -99,6 +110,7 @@ internal static class GenerationPresentation
         p.HasStoppedOperationId ? p.StoppedOperationId : null)
         {
             RequiresSeparateWorkloadAdvance = p.RequiresSeparateWorkloadAdvance,
+            ConfigurationOnly = p.ConfigurationOnly,
             ReusedResources = p.ReusedResources,
             RetainedResources = p.RetainedResources,
             ReintroducedResources = p.ReintroducedResources,

@@ -18,6 +18,8 @@ internal sealed record CliCommitData(string StateMeaning, CliCommit? Commit,
     public CliWorkloadStage? WorkloadStage { get; init; }
     public CliSubmissionProgress? WorkloadSubmission { get; init; }
     public string? StaleReason { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? AffectedConsumers { get; init; }
 }
 internal sealed record CliWorkloadStage(string Submission, long? AppliedGeneration);
 
@@ -31,6 +33,7 @@ internal static class CommitPresentation
         CommitStatus.PlanNotFound => "planNotFound",
         CommitStatus.Expired => "expired",
         CommitStatus.ExecutionInProgress => "executionInProgress",
+        CommitStatus.ExportInUse => "exportInUse",
         CommitStatus.PlanStale => "planStale",
         CommitStatus.PlanInputUnavailable => "planInputUnavailable",
         CommitStatus.UnsupportedPrecondition => "unsupportedPrecondition",
@@ -43,6 +46,9 @@ internal static class CommitPresentation
     internal static int Exit(CommitReply reply)
     {
         _ = Outcome(reply.Status);
+        if ((reply.Status == CommitStatus.ExportInUse) != (reply.AffectedConsumers.Count > 0) ||
+            reply.AffectedConsumers.Any(x => !ProfilePresentation.ValidProfileId(x)))
+            throw new InvalidDataException("Invalid export dependency report.");
         if (reply.Status == CommitStatus.Committed && reply.Commit is null ||
             reply.Status == CommitStatus.Found && reply.Commit is null && reply.DesiredGeneration is null)
             throw new InvalidDataException("Missing server snapshot.");
@@ -69,6 +75,7 @@ internal static class CommitPresentation
         GenerationPresentation.Progress(reply.Progress))
     {
         StaleReason = StaleReason(reply),
+        AffectedConsumers = reply.Status == CommitStatus.ExportInUse ? reply.AffectedConsumers.ToArray() : null,
         WorkloadSubmission = SubmissionPresentation.Progress(reply.WorkloadSubmission),
         WorkloadStage = reply.WorkloadStage is { } stage ? new(stage.Submission, stage.HasAppliedGeneration ? stage.AppliedGeneration : null) : null
     };
@@ -121,6 +128,8 @@ internal sealed partial class CliTextPresenter
         PrintSubmissionProgress(data.WorkloadSubmission);
         PrintProgress(data.Progress);
         if (data.StaleReason is { } reason) _output.WriteLine($"Stale Plan reason: {reason}");
+        if (data.AffectedConsumers is { } consumers)
+            foreach (var consumer in consumers) _output.WriteLine($"Affected consumer: {consumer}");
         return exit;
     }
 }

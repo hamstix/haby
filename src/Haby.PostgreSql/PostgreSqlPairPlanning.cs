@@ -195,8 +195,13 @@ public sealed class PostgreSqlPairResourceAdmission(ResourceTypeId contract) : I
             pairs.Add(new(database.Key, login.Key, name, properties, administrator));
         }
         foreach (var component in spec.Components.Values)
-            if (component.Workloads.Count != 0 || component.Bindings.Values.Any(b =>
-                b.Target is not NormalizedLocalResourceTarget target || !pairs.Any(p => p.Login == target.ResourceRef))) return null;
+            if (component.Workloads.Count != 0 || component.Bindings.Values.Any(b => b.Target switch
+                {
+                    NormalizedLocalResourceTarget target => !pairs.Any(p => p.Login == target.ResourceRef),
+                    // Foreign export evidence is validated by the deployment planner.
+                    NormalizedApplicationExportTarget => false,
+                    _ => true
+                })) return null;
         return resource is null ? pairs[0] : pairs.SingleOrDefault(p => p.Database == resource || p.Login == resource);
     }
 

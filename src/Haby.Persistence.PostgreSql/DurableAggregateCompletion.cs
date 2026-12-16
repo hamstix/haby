@@ -58,8 +58,9 @@ internal static partial class DurableAggregateCompletion
         {
             var inputs = source.Inputs();
             var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
-            var emptyStage = internalResourceStage && InternalResourceStage.IsEmpty(inputs, graph);
-            if (emptyStage) _ = await InternalGenerationAuthority.RequireStageAsync(context, source, token);
+            var emptyWorkloads = internalResourceStage && InternalResourceStage.IsEmpty(inputs, graph);
+            var emptyStage = emptyWorkloads || !internalResourceStage && DurableActionAdmission.IsExportConfigurationOnly(inputs, graph);
+            if (emptyWorkloads) _ = await InternalGenerationAuthority.RequireStageAsync(context, source, token);
             if (source.Presence != nameof(DesiredPresence.Present) || inputs.Configuration is not { } configuration ||
                 !internalResourceStage && configuration.Manifest.Spec.Components.Values.Any(c => c.Workloads.Count != 0) ||
                 !ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
@@ -110,6 +111,8 @@ internal static partial class DurableAggregateCompletion
             });
             await context.SaveChangesAsync(token);
             if (internalResourceStage) return true;
+            if (configuration.Manifest.Spec.Exports.Count > 0)
+                await ApplicationExportDependencies.LockAsync(context, inputs.Environment, token);
             var applied = await context.ApplicationDeployments.Where(r => r.Id == deployment && r.DesiredGeneration == generation && r.AppliedGeneration == owner.AppliedGeneration)
                 .ExecuteUpdateAsync(s => s.SetProperty(r => r.AppliedGeneration, generation)
                     .SetProperty(r => r.ConcurrencyToken, r => r.ConcurrencyToken + 1), token) == 1;
@@ -154,8 +157,10 @@ internal static partial class DurableAggregateCompletion
         var graph = acceptedGraph;
         if (graph.Nodes.Count + graph.ReusedResources.Count == 0)
         {
-            if (!internalResourceStage || !InternalResourceStage.IsEmpty(inputs, graph)) throw new InvalidDataException("Empty stage authority unavailable.");
-            _ = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(context, source, token) : await InternalGenerationAuthority.RequireStageAsync(context, source, token);
+            if (internalResourceStage && InternalResourceStage.IsEmpty(inputs, graph))
+                _ = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(context, source, token) : await InternalGenerationAuthority.RequireStageAsync(context, source, token);
+            else if (internalResourceStage || !DurableActionAdmission.IsExportConfigurationOnly(inputs, graph))
+                throw new InvalidDataException("Empty stage authority unavailable.");
         }
         if (!internalResourceStage && inputs.Configuration!.Manifest.Spec.Components.Values.Any(c => c.Workloads.Count != 0) ||
             !ResourceReadinessCoverage.IsComplete(inputs.Configuration!.Manifest.Spec.Resources.Keys.Select(x => x.Value),

@@ -149,6 +149,23 @@ Import and Provision. The [Provider authoring guide](../development/provider-aut
 shows the public registration and focused verification path. Keep
 provider-specific semantics in typed adapters.
 
+### Provider responsibility
+
+**A Provider is responsible only for its own Resources and their direct
+dependencies. Unrelated Resources and Bindings in the same Application must
+not affect its decisions or behavior.**
+
+Apply this rule to admission, planning, Import, Provision, reuse and execution.
+A Provider validates the identities, inputs and relationships required by its
+typed operation. It must not require every Binding in a Component to target
+one of its Resources. Sharing a Component or document does not establish a
+dependency.
+
+Haby validates the complete graph, resolves each Binding against its actual
+source and enforces ownership, name reservations and delivery authorization.
+An invalid export can therefore block the Plan without changing a local
+Provider's decision about an otherwise valid Resource.
+
 ## 13. Replacing unfinished desired state
 
 An operator may propose a new target even while the previous generation is

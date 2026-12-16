@@ -84,20 +84,41 @@ public sealed class ConfigurationRenderingCatalog
     public (ConfigurationRenderPin? Pin, string? Error) Prepare(ManifestLocalId component, int index,
         ProfileBindingRenderRequest request, NormalizedManifestSpec spec, IReadOnlyList<DurableOperationNode> producers)
     {
-        try { return PrepareCore(component, index, request, spec, producers); }
+        return Prepare(component, index, request, spec, producers, null);
+    }
+
+    internal (ConfigurationRenderPin? Pin, string? Error) Prepare(ManifestLocalId component, int index,
+        ProfileBindingRenderRequest request, NormalizedManifestSpec spec, IReadOnlyList<DurableOperationNode> producers,
+        ApplicationExportSource? export)
+    {
+        try { return PrepareCore(component, index, request, spec, producers, export); }
         catch (Exception) { return (null, "render.options.invalid"); }
     }
     private (ConfigurationRenderPin? Pin, string? Error) PrepareCore(ManifestLocalId component, int index,
-        ProfileBindingRenderRequest request, NormalizedManifestSpec spec, IReadOnlyList<DurableOperationNode> producers)
+        ProfileBindingRenderRequest request, NormalizedManifestSpec spec, IReadOnlyList<DurableOperationNode> producers,
+        ApplicationExportSource? export)
     {
         if (!_definitions.TryGetValue(request.Renderer, out var definition)) return (null, "render.renderer.unknown");
         if (!_renderers.TryGetValue(request.Renderer, out var renderer)) return (null, "render.renderer.unavailable");
         IConfigurationFormatter? formatter = null;
         if (definition.Formatter is { } contract && !_formatters.TryGetValue(contract, out formatter))
             return (null, "render.formatter.unavailable");
-        if (request.Binding.Target is not NormalizedLocalResourceTarget local ||
-            !spec.Resources.TryGetValue(local.ResourceRef, out var resource) || resource.Type != definition.Resource)
-            return (null, "render.output.incompatible");
+        ManifestLocalId resource;
+        if (export is not null)
+        {
+            if (request.Binding.Target is not NormalizedApplicationExportTarget target || !export.Matches(target) ||
+                export.Contract.Value != definition.OutputContract || export.OutputKey != definition.OutputKey ||
+                export.Action.Admission.ResourceContract != definition.Resource || !definition.SupportsProducer(export.Action))
+                return (null, "render.output.incompatible");
+            resource = export.Resource;
+        }
+        else
+        {
+            if (request.Binding.Target is not NormalizedLocalResourceTarget local ||
+                !spec.Resources.TryGetValue(local.ResourceRef, out var declared) || declared.Type != definition.Resource)
+                return (null, "render.output.incompatible");
+            resource = local.ResourceRef;
+        }
         if (!definition.ValidateOptions(request.ProfileOptions, false) || !definition.ValidateOptions(request.Binding.Options, false) ||
             !definition.ValidateOptions(definition.Defaults, true)) return (null, "render.options.invalid");
         var settings = definition.Defaults.Members.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
@@ -105,14 +126,22 @@ public sealed class ConfigurationRenderingCatalog
         foreach (var pair in request.Options.Members) { settings[pair.Key] = pair.Value; origins[pair.Key] = request.OptionOrigins[pair.Key]; }
         var complete = new ConfigurationObject(settings);
         if (!definition.ValidateOptions(complete, true)) return (null, "render.options.invalid");
-        var matches = producers.Where(n => n.ResourceId == local.ResourceRef && definition.SupportsProducer(n.Action)).ToArray();
-        if (matches.Length != 1) return (null, "render.producer.unavailable");
-        var producer = matches[0];
-        var slot = SharedDeliverySlot(definition, producer.Action);
-        if (!ConfigurationRenderPinCodec.ValidSharedSlot(slot, producer.Action.Admission.Mode, definition.Formatter))
+        DurableOperationNode? localProducer = null;
+        if (export is null)
+        {
+            var matches = producers.Where(n => n.ResourceId == resource && definition.SupportsProducer(n.Action)).ToArray();
+            if (matches is not [var producer]) return (null, "render.producer.unavailable");
+            localProducer = producer;
+        }
+        var action = export?.Action ?? localProducer!.Action;
+        var operation = export?.Producer.OperationId ?? localProducer!.Id;
+        var slot = SharedDeliverySlot(definition, action);
+        if (export is not null && slot != export.Delivery.Slot)
+            return (null, "render.export.application-delivery.unavailable");
+        if (!ConfigurationRenderPinCodec.ValidSharedSlot(slot, action.Admission.Mode, definition.Formatter))
             return (null, "render.formatter.unavailable");
         return (new ConfigurationRenderPin(component, index, request.Renderer, renderer.Identity, definition.Formatter, formatter?.Identity,
-            definition.Resource, local.ResourceRef, definition.OutputContract, definition.OutputKey, producer.Id, producer.Action,
+            definition.Resource, resource, definition.OutputContract, definition.OutputKey, operation, action,
             definition.NormalizeOptions(definition.Defaults), definition.NormalizeOptions(complete), origins.ToImmutableDictionary(StringComparer.Ordinal))
         { SharedApplicationDeliverySlot = slot }, null);
     }
