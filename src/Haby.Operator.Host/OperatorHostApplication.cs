@@ -274,7 +274,6 @@ public static class OperatorHostApplication
         builder.Services.AddSingleton<IProviderAliasResolver, PostgreSqlProviderAliasResolver>();
         builder.Services.AddPostgreSqlDurableDesiredStateCommitter();
         builder.Services.AddHostedService<DirectPlanExpiryService>();
-        // Explicit pilot storage choice under ADR-006: database rows and backups contain recoverable secrets.
         builder.Services.AddPostgreSqlPlaintextSecretStore();
         builder.Services.AddPostgreSqlProviderConfigurationStore();
         builder.Services.AddPostgreSqlDurableOperationJournal();
@@ -320,7 +319,10 @@ public static class OperatorHostApplication
         builder.Services.AddSingleton<IProviderIdentityQuery, PostgreSqlProviderIdentityQuery>();
         builder.Services.AddSingleton(_ => certificateOwner);
         configureServices?.Invoke(builder.Services, builder.Configuration);
+        builder.Services.AddInstallationSecretProtection(builder.Configuration);
+        builder.Services.AddHostedService<SecretProtectionStartup>();
         app = builder.Build();
+        _ = app.Services.GetRequiredService<PostgreSqlSecretProtection>();
         _ = app.Services.GetRequiredService<HostResources>();
         // Validate only current-build registrations, never require handlers for every stored revision.
         _ = app.Services.GetRequiredService<ProviderDeclarationRegistry>();

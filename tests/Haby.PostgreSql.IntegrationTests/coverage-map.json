@@ -235,6 +235,30 @@
         "release-full"
       ]
     },
+    "InstallationSecretProtectionTests": {
+      "responsibilities": [
+        "Persistence",
+        "Operator/E2E"
+      ],
+      "isolation": "case-database-group-server",
+      "baselineCases": 0,
+      "gate": "postgresql-integration",
+      "requirements": {
+        "caseOwnedCatalog": true,
+        "globalRoleSensitive": true,
+        "serverSettings": false,
+        "globalClientLogging": false,
+        "restoreUtilities": true,
+        "hostOrNative": true,
+        "conservativeClassUnion": true
+      },
+      "suite": "functional",
+      "triggers": [
+        "relevant-merge",
+        "nightly-full",
+        "release-full"
+      ]
+    },
     "ConfigurationProfilePersistenceTests": {
       "responsibilities": [
         "Persistence"

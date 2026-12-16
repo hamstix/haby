@@ -2016,10 +2016,29 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("environment_record_id");
 
+                    b.Property<int>("FormatVersion")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1)
+                        .HasColumnName("format_version");
+
+                    b.Property<string>("InputSlot")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("input_slot");
+
                     b.Property<byte[]>("Material")
                         .IsRequired()
                         .HasColumnType("bytea")
                         .HasColumnName("material");
+
+                    b.Property<string>("ProtectionFormat")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasDefaultValue("Plaintext")
+                        .HasColumnName("protection_format");
 
                     b.Property<Guid>("Request")
                         .HasColumnType("uuid")
@@ -2060,7 +2079,7 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
                     b.ToTable("protected_application_credentials", null, t =>
                         {
-                            t.HasCheckConstraint("CK_protected_application_credentials_material", "octet_length(material) BETWEEN 1 AND 65536");
+                            t.HasCheckConstraint("CK_protected_application_credentials_material", "octet_length(material) BETWEEN 1 AND 131072");
                         });
                 });
 
@@ -2996,6 +3015,44 @@ namespace Haby.Persistence.PostgreSql.Migrations
                     b.ToTable("secret_payloads", (string)null);
                 });
 
+            modelBuilder.Entity("Haby.Persistence.PostgreSql.SecretProtectionPolicyRow", b =>
+                {
+                    b.Property<int>("Singleton")
+                        .HasColumnType("integer")
+                        .HasColumnName("singleton");
+
+                    b.Property<string>("Format")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("format_id");
+
+                    b.Property<Guid>("Installation")
+                        .HasColumnType("uuid")
+                        .HasColumnName("installation_id");
+
+                    b.Property<byte[]>("KeyCheck")
+                        .HasColumnType("bytea")
+                        .HasColumnName("key_check");
+
+                    b.Property<string>("Mode")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("mode");
+
+                    b.Property<int>("Version")
+                        .HasColumnType("integer")
+                        .HasColumnName("format_version");
+
+                    b.HasKey("Singleton");
+
+                    b.ToTable("secret_protection_policy", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_secret_protection_policy", "singleton = 1 AND installation_id <> '00000000-0000-0000-0000-000000000000'::uuid AND format_version > 0 AND ((mode = 'Plaintext' AND format_id = 'Plaintext' AND format_version = 1 AND key_check IS NULL) OR (mode = 'MasterKey' AND lower(format_id) <> 'plaintext' AND key_check IS NOT NULL AND octet_length(key_check) BETWEEN 1 AND 131072))");
+                        });
+                });
+
             modelBuilder.Entity("Haby.Persistence.PostgreSql.SecretRow", b =>
                 {
                     b.Property<Guid>("Id")
@@ -3093,6 +3150,10 @@ namespace Haby.Persistence.PostgreSql.Migrations
                     b.Property<int>("FormatVersion")
                         .HasColumnType("integer")
                         .HasColumnName("format_version");
+
+                    b.Property<int?>("MaterialLength")
+                        .HasColumnType("integer")
+                        .HasColumnName("material_length");
 
                     b.Property<int?>("Number")
                         .HasColumnType("integer")

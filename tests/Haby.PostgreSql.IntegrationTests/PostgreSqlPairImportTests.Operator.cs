@@ -313,6 +313,11 @@ public sealed partial class PostgreSqlPairImportTests
     {
         await using var services = Services(catalog, transport: transport);
         await services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
+        return await SeedPublicImportProvider(services, PostgreSqlTransportMode.VerifyFull);
+    }
+
+    private async Task<EnvironmentRecordId> SeedPublicImportProvider(IServiceProvider services, PostgreSqlTransportMode mode)
+    {
         var secrets = services.GetRequiredService<ISecretStore>();
         var environment = await secrets.CreateEnvironmentAsync(EnvironmentId.Create("pilot"), default);
         var secret = new SecretRef(SecretId.New(), SecretVersionId.New());
@@ -321,7 +326,7 @@ public sealed partial class PostgreSqlPairImportTests
         try { await secrets.CreateAsync(new(new SecretOwner.Environment(environment), SecretPurpose.ProviderAdministrator), secret, bytes, default); }
         finally { Array.Clear(bytes); control.Password = null; }
         var configuration = new PostgreSqlProviderConfiguration(PostgreSqlProviderConfiguration.CurrentShapeVersion, "127.0.0.1", control.Port,
-            "postgres", "postgres", secret, PostgreSqlDatabaseCheckpointCapability.ImplementationId, PostgreSqlTransportMode.VerifyFull);
+            "postgres", "postgres", secret, PostgreSqlDatabaseCheckpointCapability.ImplementationId, mode);
         var providers = services.GetRequiredService<IProviderConfigurationStore>();
         var instance = await providers.CreateInstanceAsync(environment, configuration, default);
         await providers.AddRevisionAsync(environment, instance, ProviderConfigurationRevisionNumber.Create(1), configuration, default);

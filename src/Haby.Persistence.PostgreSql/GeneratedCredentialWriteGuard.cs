@@ -85,7 +85,7 @@ public sealed partial class ManifestCatalogDbContext
             // Only the initial null -> first-version pin is allowed, inside the candidate creation transaction.
             var versionQuery = SecretVersions.AsNoTracking().Where(v => v.SecretId == saved.Id &&
                 v.Id == entry.Entity.CurrentVersionId && v.Number == 1 &&
-                v.ProtectionFormat == PlaintextProtectionFormat.Name && v.FormatVersion == PlaintextProtectionFormat.Version);
+                v.ProtectionFormat == SecretProtection.Format && v.FormatVersion == SecretProtection.Version);
             var valid = asynchronous ? await versionQuery.AnyAsync(cancellationToken) : versionQuery.Any();
             if (!valid) throw new InvalidOperationException("Invalid application credential association.");
         }
@@ -100,13 +100,13 @@ public sealed partial class ManifestCatalogDbContext
                 secret.EnvironmentRecordId != slot.EnvironmentRecordId || secret.ApplicationRecordId != slot.ApplicationRecordId ||
                 secret.ResourceLocalId != slot.ResourceLocalId || secret.CurrentVersionId != slot.VersionId ||
                 secret.Sensitivity != "Credential" || secret.ContentType != "application/octet-stream" ||
-                secret.OwnershipPolicy != "Managed" || secret.StorageBackend != "PostgreSqlPlaintext" || secret.Name is not null ||
+                secret.OwnershipPolicy != "Managed" || secret.StorageBackend != SecretProtection.Backend || secret.Name is not null ||
                 slot.SlotId != Haby.Domain.GeneratedCredentialSlot.ApplicationPassword ||
                 slot.GenerationProfile != Haby.Domain.GeneratedCredentialSlot.RandomPasswordV1)
                 throw new InvalidOperationException("Invalid generated credential association.");
             var versions = SecretVersions.AsNoTracking().Where(v => v.Id == slot.VersionId && v.SecretId == slot.SecretId &&
-                v.Number == 1 && v.CreatedAt == secret.CreatedAt && v.ProtectionFormat == PlaintextProtectionFormat.Name &&
-                v.FormatVersion == PlaintextProtectionFormat.Version);
+                v.Number == 1 && v.CreatedAt == secret.CreatedAt && v.ProtectionFormat == SecretProtection.Format &&
+                v.FormatVersion == SecretProtection.Version);
             var valid = asynchronous ? await versions.AnyAsync(cancellationToken) : versions.Any();
             var audits = ChangeTracker.Entries<GeneratedCredentialCreationAuditRow>().Where(e => e.State == EntityState.Added &&
                 e.Entity.SecretId == slot.SecretId).Select(e => e.Entity).ToArray();

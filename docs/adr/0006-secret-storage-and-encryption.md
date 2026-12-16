@@ -87,13 +87,14 @@ return the plaintext through an ordinary generated-value contract.
 
 ### One protection policy per installation
 
-The current Host uses PostgreSQL Plaintext. Keep it supported indefinitely.
+The Host supports PostgreSQL Plaintext without an encryption key.
 Anyone who can read the relevant rows or backups can recover the material.
 Restrict both accordingly. Plaintext requires no encryption key.
 
-MasterKey is the planned primary production mode. Implement it before production
-rollout. An installation may explicitly choose Plaintext. Never switch modes
-implicitly on upgrade, configuration failure, missing keys or decryption errors.
+MasterKey is the primary production mode. [ADR-077](0077-installation-secret-protection-and-recovery.md)
+defines the supported activation and restore procedure. An installation may
+explicitly choose Plaintext. Never switch modes implicitly on upgrade,
+configuration failure, missing keys or decryption errors.
 
 One setting and one implementation cover all Hosts using the catalog and all
 recoverable values, including Provider credentials, generated and imported
@@ -102,11 +103,10 @@ the policy to direct persistence paths too. There are no per-kind, Environment,
 Provider, Resource or Plan overrides. Hash-only token verifiers remain hashes.
 Storage protection does not change authorization, delivery or redaction.
 
-### Replaceable protection boundary (design for #386)
+### Replaceable protection boundary
 
-Keep the existing ISecretStore responsible for storage and resolution. A trusted
-Host selects one protector at composition time. The following is the proposed
-public shape, not an API shipped by #380.
+ISecretStore remains responsible for storage and resolution. A trusted Host
+selects one protector at composition time. The public contract is:
 
 ```csharp
 public interface ISecretProtector
@@ -291,10 +291,11 @@ materialized only at a controlled delivery boundary.
 
 ## Follow-up decisions
 
-Separate ADRs are required before adding:
+[ADR-077](0077-installation-secret-protection-and-recovery.md) defines concrete
+activation and same-policy writable recovery. [#415](https://github.com/hamstix/haby/issues/415)
+tracks explicit catalog re-protection and master-key rotation before production.
 
-- the concrete operator configuration and activation contract;
-- an explicit plaintext-to-encrypted re-protection and recovery procedure;
+Separate ADRs are required before adding:
 - a production external KV secret-store adapter;
 - a Transit or cloud-KMS key-encryption provider;
 - dynamic credentials and lease renewal;

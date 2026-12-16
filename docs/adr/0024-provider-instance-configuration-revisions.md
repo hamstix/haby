@@ -225,8 +225,9 @@ this decision does not authorize unsafe garbage collection in advance.
 
 Provider administrative credentials use exact `SecretRef` identities under
 ADR-006. They follow the same installation-wide policy as
-other recoverable secrets. The current Plaintext mode exposes material to
-database and backup readers. MasterKey is planned under #386. Neither mode permits
+other recoverable secrets. Plaintext exposes material to database and backup
+readers. Fresh catalogs can use MasterKey under [ADR-077](0077-installation-secret-protection-and-recovery.md).
+Neither mode permits
 plaintext in Provider configuration revisions, Plans, generations, diagnostics
 or ordinary read APIs. Active-pilot execution requires an implemented storage
 mode and an explicit operational decision about its threat and backup boundary.

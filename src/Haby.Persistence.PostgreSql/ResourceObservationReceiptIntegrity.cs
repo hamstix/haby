@@ -183,13 +183,14 @@ internal static class ResourceObservationReceiptIntegrity
                 where credential.Id == member.Staged && credential.Environment == source.EnvironmentRecordId &&
                     credential.Application == source.ApplicationRecordId && credential.Resource == member.Resource &&
                     credential.Secret == member.Secret && credential.Version == member.Version && credential.ConfirmedReceipt == row.Id &&
+                    credential.ProtectionFormat == db.SecretProtection.Format && credential.FormatVersion == db.SecretProtection.Version &&
                     metadata.CurrentVersionId == member.Version && db.SecretVersions.Any(version => version.Id == member.Version &&
-                        version.SecretId == member.Secret && version.ProtectionFormat == PlaintextProtectionFormat.Name &&
-                        version.FormatVersion == PlaintextProtectionFormat.Version)
+                        version.SecretId == member.Secret && version.ProtectionFormat == db.SecretProtection.Format &&
+                        version.FormatVersion == db.SecretProtection.Version)
                 select metadata).ReceiptSingleAsync(asynchronous, token);
             var definition = new SecretDefinition(new SecretOwner.Resource(new(inputs.Environment, inputs.Revision.ApplicationRecordId,
                 ManifestLocalId.Create(member.Resource))), SecretPurpose.ApplicationLogin);
-            if (secret is null || !SecretRowMapping.Matches(definition, secret)) return null;
+            if (secret is null || !SecretRowMapping.Matches(definition, secret, db.SecretProtection.Backend)) return null;
         }
         if (group.Mode == ResourceAcquisitionMode.Reference)
         {

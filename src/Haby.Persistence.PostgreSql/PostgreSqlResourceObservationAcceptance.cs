@@ -288,20 +288,23 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
                 row.Resource != credential.Owner.ResourceLocalId.Value || PostgreSqlProtectedApplicationCredentialIntake.Reference(row) != credential.Staged ||
                 !await db.ProtectedCredentialOwners.AsNoTracking().AnyAsync(x => x.Stage == row.Id && x.Request == row.Request, token) ||
                 row.ConfirmedReceipt is not null || await db.Secrets.AnyAsync(x => x.EnvironmentRecordId == row.Environment && x.ApplicationRecordId == row.Application && x.ResourceLocalId == row.Resource, token)) return false;
-            var secret = SecretRowMapping.Create(new(new SecretOwner.Resource(credential.Owner), SecretPurpose.ApplicationLogin), row.Secret);
+            using var material = await PostgreSqlProtectedApplicationCredentialIntake.ReadMaterialAsync(db, row, token);
+            if (material is null) return false;
+            var definition = new SecretDefinition(new SecretOwner.Resource(credential.Owner), SecretPurpose.ApplicationLogin);
+            var secret = SecretRowMapping.Create(definition, row.Secret, db.SecretProtection.Backend);
             secret.CreatedAt = at;
             db.Secrets.Add(secret);
-            db.SecretVersions.Add(new()
+            var version = new SecretVersionRow
             {
                 Id = row.Version,
                 SecretId = row.Secret,
                 Number = 1,
                 CreatedAt = at,
-                ProtectionFormat = PlaintextProtectionFormat.Name,
-                FormatVersion = PlaintextProtectionFormat.Version
-            });
-            var copy = (byte[])row.Material.Clone(); privateCopies.Add(copy);
-            db.SecretPayloads.Add(new() { SecretVersionId = row.Version, Bytes = copy });
+                ProtectionFormat = db.SecretProtection.Format
+            };
+            var clear = material.CopyBytes();
+            try { privateCopies.Add(await db.SecretProtection.AddVersionAsync(db, definition, version, clear, token)); }
+            finally { CryptographicOperations.ZeroMemory(clear); }
             await db.SaveChangesAsync(token);
             secret.CurrentVersionId = row.Version;
             row.ConfirmedReceipt = receipt;

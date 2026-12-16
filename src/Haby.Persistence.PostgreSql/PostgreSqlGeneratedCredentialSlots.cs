@@ -23,6 +23,7 @@ public sealed class PostgreSqlGeneratedCredentialSlots(IDbContextFactory<Manifes
         var app = Guid.Parse(slot.Owner.ApplicationRecordId.ToString());
         var resource = slot.Owner.ResourceLocalId.Value;
         byte[]? bytes = null;
+        byte[]? protectedBytes = null;
         var committing = false;
         try
         {
@@ -55,8 +56,8 @@ public sealed class PostgreSqlGeneratedCredentialSlots(IDbContextFactory<Manifes
                 return new(GeneratedCredentialOutcome.InvalidOwner);
 
             bytes = Generate();
-            var secret = SecretRowMapping.Create(new(new SecretOwner.Resource(slot.Owner), SecretPurpose.ApplicationLogin),
-                Guid.Parse(SecretId.New().ToString()));
+            var definition = new SecretDefinition(new SecretOwner.Resource(slot.Owner), SecretPurpose.ApplicationLogin);
+            var secret = SecretRowMapping.Create(definition, Guid.Parse(SecretId.New().ToString()), context.SecretProtection.Backend);
             var clock = DateTimeOffset.UtcNow;
             var now = new DateTimeOffset(clock.Ticks - clock.Ticks % 10, TimeSpan.Zero);
             secret.CreatedAt = now;
@@ -66,12 +67,10 @@ public sealed class PostgreSqlGeneratedCredentialSlots(IDbContextFactory<Manifes
                 SecretId = secret.Id,
                 Number = 1,
                 CreatedAt = now,
-                ProtectionFormat = PlaintextProtectionFormat.Name,
-                FormatVersion = PlaintextProtectionFormat.Version
+                ProtectionFormat = context.SecretProtection.Format
             };
             context.Secrets.Add(secret);
-            context.SecretVersions.Add(version);
-            context.SecretPayloads.Add(new() { SecretVersionId = version.Id, Bytes = bytes });
+            protectedBytes = await context.SecretProtection.AddVersionAsync(context, definition, version, bytes, cancellationToken);
             await context.SaveChangesAsync(cancellationToken);
             secret.CurrentVersionId = version.Id;
             // Establish the exact current version before the association's insert guard runs.
@@ -119,6 +118,7 @@ public sealed class PostgreSqlGeneratedCredentialSlots(IDbContextFactory<Manifes
         finally
         {
             if (bytes is not null) CryptographicOperations.ZeroMemory(bytes);
+            if (protectedBytes is not null) CryptographicOperations.ZeroMemory(protectedBytes);
         }
     }
 
@@ -132,17 +132,30 @@ public sealed class PostgreSqlGeneratedCredentialSlots(IDbContextFactory<Manifes
         if (row is null) return refusal;
         // Normal callers retain both their presence/length and full material checks.
         if (!validateMaterial)
-            return await context.SecretPayloads.AsNoTracking().AnyAsync(x => x.SecretVersionId == row.VersionId && x.Bytes.Length == 43, cancellationToken)
+        {
+            var encrypted = context.SecretProtection.Encrypted;
+            return await context.SecretPayloads.AsNoTracking().AnyAsync(x => x.SecretVersionId == row.VersionId &&
+                (encrypted ? x.Bytes.Length > 0 && x.Bytes.Length <= PostgreSqlSecretProtection.MaximumOpaqueBytes : x.Bytes.Length == 43), cancellationToken)
                 ? new(GeneratedCredentialOutcome.Existing, Reference(row.SecretId, row.VersionId)) : new(GeneratedCredentialOutcome.MaterialUnavailable);
+        }
         var payload = await context.SecretPayloads.AsNoTracking().SingleOrDefaultAsync(x => x.SecretVersionId == row.VersionId, cancellationToken);
         if (payload is null) return new(GeneratedCredentialOutcome.MaterialUnavailable);
         try
         {
-            if (!ValidMaterial(payload.Bytes)) return new(GeneratedCredentialOutcome.MaterialUnavailable);
-            try { return new(GeneratedCredentialOutcome.Existing, Reference(row.SecretId, row.VersionId)); }
-            catch (ArgumentException) { return new(GeneratedCredentialOutcome.MaterialUnavailable); }
-            catch (FormatException) { return new(GeneratedCredentialOutcome.MaterialUnavailable); }
+            var reference = Reference(row.SecretId, row.VersionId);
+            var definition = new SecretDefinition(new SecretOwner.Resource(slot.Owner), SecretPurpose.ApplicationLogin);
+            var protection = context.SecretProtection;
+            using var material = await protection.UnprotectAsync(protection.Permanent(definition, reference), protection.Format,
+                protection.Version, payload.Bytes, 43, cancellationToken);
+            var clear = material.CopyBytes();
+            try
+            {
+                return ValidMaterial(clear) ? new(GeneratedCredentialOutcome.Existing, reference) : new(GeneratedCredentialOutcome.MaterialUnavailable);
+            }
+            finally { CryptographicOperations.ZeroMemory(clear); }
         }
+        catch (Exception error) when (error is InvalidDataException or ArgumentException or FormatException)
+        { return new(GeneratedCredentialOutcome.MaterialUnavailable); }
         finally { CryptographicOperations.ZeroMemory(payload.Bytes); }
     }
 
@@ -180,10 +193,10 @@ public sealed class PostgreSqlGeneratedCredentialSlots(IDbContextFactory<Manifes
         if (secret is null || secret.EnvironmentRecordId != env || secret.ApplicationRecordId != app ||
             secret.ResourceLocalId != resource || secret.Owner != "Resource" || secret.Purpose != "ApplicationLogin" ||
             secret.Sensitivity != "Credential" || secret.ContentType != "application/octet-stream" ||
-            secret.OwnershipPolicy != "Managed" || secret.StorageBackend != "PostgreSqlPlaintext" || secret.Name is not null ||
+            secret.OwnershipPolicy != "Managed" || secret.StorageBackend != context.SecretProtection.Backend || secret.Name is not null ||
             secret.CurrentVersionId != row.VersionId || version is null || version.SecretId != row.SecretId ||
-            version.Number != 1 || version.ProtectionFormat != PlaintextProtectionFormat.Name ||
-            version.FormatVersion != PlaintextProtectionFormat.Version || audit is null ||
+            version.Number != 1 || !context.SecretProtection.Matches(version.ProtectionFormat, version.FormatVersion) ||
+            (context.SecretProtection.Encrypted ? version.MaterialLength != 43 : version.MaterialLength is not null) || audit is null ||
             audit.TechnicalActor != TechnicalActor || audit.CreatedAt != secret.CreatedAt || version.CreatedAt != secret.CreatedAt)
             return (null, new(GeneratedCredentialOutcome.MaterialUnavailable));
         return (row, null);

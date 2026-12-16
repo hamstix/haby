@@ -7,14 +7,17 @@ namespace Haby.Persistence.PostgreSql.Tests;
 public sealed class PlaintextSecretStoreGuardTests
 {
     [Fact]
-    public void Unsupported_protection_format_fails_without_echoing_stored_metadata()
+    public async Task Unsupported_protection_format_fails_without_echoing_stored_metadata()
     {
-        PlaintextProtectionFormat.ValidateForRead("Plaintext", 1);
+        var storage = PostgreSqlSecretProtection.Plaintext;
+        var scope = new Haby.Application.SecretProtectionContext.InstallationCheck(Guid.Empty);
+        using var valid = await storage.UnprotectAsync(scope, "Plaintext", 1, [1], null, default);
+        Assert.True(valid.CopyBytes().AsSpan().SequenceEqual(new byte[] { 1 }));
 
         foreach (var (format, version) in new[] { ("Unknown-sensitive-marker", 1), ("Plaintext", 2) })
         {
-            var error = Assert.Throws<InvalidDataException>(() =>
-                PlaintextProtectionFormat.ValidateForRead(format, version));
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                storage.UnprotectAsync(scope, format, version, [1], null, default).AsTask());
             Assert.Equal("Unsupported stored secret protection format.", error.Message);
             Assert.DoesNotContain("sensitive-marker", error.ToString());
         }

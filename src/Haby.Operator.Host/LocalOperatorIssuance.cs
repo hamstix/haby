@@ -10,7 +10,19 @@ namespace Haby.Operator.Host;
 public static class LocalOperatorIssuance
 {
     public const string LocalActor = "haby-local-operator-issuance";
-    public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error, CancellationToken token = default)
+    public static Task<int> RunAsync(string[] args, TextWriter output, TextWriter error, CancellationToken token = default) =>
+        RunCoreAsync(args, output, error, null, token);
+
+    /// <summary>Issue without a listener using the same trusted protection composition as the Host.</summary>
+    public static Task<int> RunComposedAsync(string[] args, TextWriter output, TextWriter error,
+        Action<IServiceCollection, IConfiguration> configureServices, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(configureServices);
+        return RunCoreAsync(args, output, error, configureServices, token);
+    }
+
+    private static async Task<int> RunCoreAsync(string[] args, TextWriter output, TextWriter error,
+        Action<IServiceCollection, IConfiguration>? configureServices, CancellationToken token)
     {
         FileStream? destination = null;
         string? grantId = null;
@@ -29,7 +41,9 @@ public static class LocalOperatorIssuance
                     case "--display-name": if (name is not null || ++i >= args.Length) throw new ArgumentException(); name = args[i]; break;
                     case "--expires-at": if (expiryText is not null || ++i >= args.Length) throw new ArgumentException(); expiryText = args[i]; break;
                     default:
-                        if (!args[i].StartsWith("--Haby:PostgreSql:ConnectionString=", StringComparison.Ordinal)) throw new ArgumentException();
+                        if (!args[i].StartsWith("--Haby:PostgreSql:ConnectionString=", StringComparison.Ordinal) &&
+                            !args[i].StartsWith("--Haby:SecretProtection:Mode=", StringComparison.Ordinal) &&
+                            !args[i].StartsWith("--Haby:SecretProtection:MasterKeyFile=", StringComparison.Ordinal)) throw new ArgumentException();
                         settings.Add(args[i]); break;
                 }
             }
@@ -49,10 +63,13 @@ public static class LocalOperatorIssuance
             var connection = configuration["Haby:PostgreSql:ConnectionString"];
             if (string.IsNullOrWhiteSpace(connection)) throw new ArgumentException();
             var registrations = new ServiceCollection();
+            registrations.AddSingleton<IConfiguration>(configuration);
             registrations.AddDbContextFactory<ManifestCatalogDbContext>(o => o.UseNpgsql(connection));
             registrations.AddSingleton<ManifestCatalogMigrationInitializer>();
             registrations.AddSingleton(TimeProvider.System);
             registrations.AddSingleton<IOperatorAccessStore, PostgreSqlOperatorAccessStore>();
+            configureServices?.Invoke(registrations, configuration);
+            registrations.AddInstallationSecretProtection(configuration);
             using var services = registrations.BuildServiceProvider();
             if (file is not null)
             {
@@ -60,7 +77,7 @@ public static class LocalOperatorIssuance
                 if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
                 destination = new FileStream(file, options);
             }
-            await services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync(token);
+            await services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync(allowFreshMasterKey: false, token);
             attempted = true;
             var created = await services.GetRequiredService<IOperatorAccessStore>().CreateAsync(name, LocalActor, expiry, token);
             grantId = created.Grant.Id.ToString();

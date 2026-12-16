@@ -30,10 +30,11 @@ existing import use case;
 `IManifestRevisionQuery` provides asynchronous inspection without changing the
 checkpoint planner's synchronous in-memory reader.
 
-`AddPostgreSqlPlaintextSecretStore()` explicitly registers the internal
-PostgreSQL `Plaintext` implementation. It is not registered by the host or by
-`AddPostgreSqlManifestCatalog`, so this slice does not select a global write
-mode or expose a credential endpoint. Callers must supply a trusted, already
+`AddPostgreSqlPlaintextSecretStore()` registers the internal PostgreSQL
+storage services. Standalone callers without a protection selection use
+`Plaintext`. The Host supplies the [installation-wide protection
+policy](../../docs/adr/0077-installation-secret-protection-and-recovery.md) to
+the same storage services. Callers must supply a trusted, already
 authorized `EnvironmentRecordId`; this storage contract does not authenticate
 or authorize operators. Explicit typed owner/purpose metadata distinguishes
 Environment-owned Provider administrator credentials from Resource-owned
