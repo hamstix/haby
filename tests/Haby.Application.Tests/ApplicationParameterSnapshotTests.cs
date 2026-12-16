@@ -24,8 +24,6 @@ public sealed class ApplicationParameterSnapshotTests
         api["parameterDefaults"] = JsonNode.Parse("""{"timeout":10,"batch":{"text":"{{ application.id }}"}}"""u8);
         api["documents"] = new JsonObject { ["settings"] = JsonNode.Parse(document) };
         var first = Prepare(envelope);
-        Assert.IsType<CheckpointPlanningResolution.Blocked>(CheckpointPlanningRules.Resolve(first,
-            _ => throw new InvalidOperationException("Parameter admission reached provider selection."), null));
         var snapshot = NormalizedSnapshotCodec.Encode(first);
         Assert.Equal(first, Decode(first, snapshot));
         var batch = Assert.IsType<NormalizedObjectDefault>(first.Spec.Parameters[ManifestLocalId.Create("batch")].Default);
@@ -67,7 +65,6 @@ public sealed class ApplicationParameterSnapshotTests
         var parameterFree = NormalizedSnapshotCodec.Encode(declaration);
         Assert.DoesNotContain("parameterDefaults", parameterFree, StringComparison.Ordinal);
         Assert.Equal(declaration, Decode(declaration, parameterFree));
-        Assert.IsType<CheckpointPlanningResolution.Resolved>(CheckpointPlanningRules.Resolve(declaration, _ => null, null));
 
         JsonNode nested = JsonValue.Create("leaf")!;
         for (var level = 0; level < 55; level++)

@@ -16,12 +16,12 @@ public sealed class PostgreSqlDatabaseRecovery(IDurableOperationJournal operatio
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private readonly PostgreSqlDurableCreateInputResolver resolver = new();
     public DurableActionExecutionKey Key => PostgreSqlDatabaseCreateAction.RegistrationKey;
+    public bool RequiresStandaloneOperation => true;
+    public bool AllowsStandaloneOutputlessAcceptance => true;
 
     public async ValueTask<ProvisionObservation> InspectAsync(ProvisionRecoveryTarget request, CancellationToken token)
     {
-        var graph = request.Accepted.Graph;
-        if (graph.Baseline is not null || graph.ReusedResources.Count != 0 || graph.RetainedResources.Count != 0 ||
-            graph.Nodes is not [var only] || only.Id != request.Operation.Key.OperationId ||
+        if (request.Accepted.Nodes is not [var only] || only.Id != request.Operation.Key.OperationId ||
             only.Dependencies.Count != 0 || only.OutputReferences.Count != 0)
             return new(ProvisionObservationState.Unknown);
         var shape = await resolver.ResolveAsync(request.Operation.Key, request.Operation, token);

@@ -22,13 +22,20 @@ public sealed class PostgreSqlPairPlanningTests
             provider.Configuration.Value, provider.Implementation.Value);
         var payload = new DurableActionPayload(PostgreSqlImportPreparer.PreparedFormat, System.Text.Json.JsonSerializer.Serialize(prepared,
             PostgreSqlImportPreparationJsonContext.Default.PostgreSqlPreparedImportInput));
-        var intent = new ResourceImportIntent([new(ManifestLocalId.Create("db"), payload),
-            new(ManifestLocalId.Create("missing"), payload, new(Guid.NewGuid(), new(SecretId.New(), SecretVersionId.New())))]);
-        Assert.Null(PostgreSqlImportAdmission.Prepare(spec, inputs with { Import = intent }));
+        var group = Guid.NewGuid();
+        var intent = new ResourceAcquisitionIntent([
+            new(ManifestLocalId.Create("db"), ResourceAcquisitionMode.ImportUseAndRetain, payload) { ImportGroupId = group },
+            new(ManifestLocalId.Create("app-login"), ResourceAcquisitionMode.ImportUseAndRetain, payload,
+                new(Guid.NewGuid(), new(SecretId.New(), SecretVersionId.New()))) { ImportGroupId = group }]);
+        var malformed = prepared with { Pair = pair with { LoginResource = "missing" } };
+        var malformedPayload = new DurableActionPayload(PostgreSqlImportPreparer.PreparedFormat,
+            System.Text.Json.JsonSerializer.Serialize(malformed, PostgreSqlImportPreparationJsonContext.Default.PostgreSqlPreparedImportInput));
+        intent = new(intent.Resources.Select(member => member with { Input = malformedPayload }));
+        Assert.Null(PostgreSqlImportAdmission.Prepare(Projection.Select(inputs with { Acquisitions = intent }, ManifestLocalId.Create("db"))));
     }
 
     [Fact]
-    public void Initial_pair_plus_independent_database_is_refused_before_acceptance()
+    public void Initial_pair_plus_independent_database_keeps_separate_scoped_actions()
     {
         var envelope = Example();
         envelope["manifest"]!["spec"]!["resources"]!["extra"] = new JsonObject
@@ -40,16 +47,13 @@ public sealed class PostgreSqlPairPlanningTests
         var spec = Spec(envelope); var inputs = Inputs(envelope); var configuration = Configuration();
         IDurableActionAdmissionHandler[] handlers =
             [new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id)];
-        var admission = new DurableActionAdmission(new DurableActionRegistry(handlers, []));
-        // The expanded declaration is valid for reuse comparison. Creating the pair
-        // in that declaration must still fail the adapter's execution-profile check.
+        var admission = new DurableActionAdmission(new DurableActionRegistry(handlers, [], projection: Projection));
         Assert.Equal(DurablePlanStatus.Planned, admission.Admit(spec, Provider, inputs, configuration));
-        var graph = new DurableOperationGraph(spec.Resources.SelectMany(r =>
-            ((IDurableResourcePlanComposer)handlers.Single(h => h.Key.Admission.ResourceContract == r.Value.Type))
-                .Plan(spec, r.Key, inputs, configuration)));
+        var graph = admission.Plan(spec, Provider, inputs, configuration);
         Assert.Equal(6, graph.Nodes.Count);
-        Assert.False(admission.ValidateGraph(spec, Provider, inputs, configuration, graph));
-        Assert.Throws<InvalidDataException>(() => admission.Plan(spec, Provider, inputs, configuration));
+        var standalone = Assert.Single(graph.Nodes, node => node.ResourceId.Value == "extra");
+        Assert.Empty(standalone.Dependencies);
+        Assert.True(admission.ValidateGraph(spec, Provider, inputs, configuration, graph));
     }
 
     [Theory]
@@ -64,7 +68,7 @@ public sealed class PostgreSqlPairPlanningTests
             resources["core"] = resources["db"]!.DeepClone(); resources.Remove("db");
             resources["app-login"]!["properties"]!["databaseRef"] = "core";
         }
-        var accepted = Spec(envelope);
+        var accepted = Declaration(envelope);
         var added = sameOperationId ? "db" : "extra";
         envelope["manifest"]!["spec"]!["resources"]![added] = new JsonObject
         {
@@ -74,9 +78,12 @@ public sealed class PostgreSqlPairPlanningTests
         };
         var target = Spec(envelope); var inputs = Inputs(envelope); var configuration = Configuration();
         var admission = new DurableActionAdmission(new DurableActionRegistry([
-            new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id)], []));
-        Assert.True(admission.CanReuse(accepted, target, Provider, inputs, configuration));
-        var reuse = accepted.Resources.Keys.Select(r => new ResourceReuse(r, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
+            new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id)], [], projection: Projection));
+        var original = InputsFor(accepted, inputs);
+        Assert.All(accepted.Spec.Resources.Keys, resource =>
+            Assert.True(admission.CanReuseResource(accepted.Spec, target, resource, Provider, inputs, configuration, original)));
+        Assert.True(admission.CanAddResource(accepted.Spec, target, ManifestLocalId.Create(added), Provider, inputs, configuration));
+        var reuse = accepted.Spec.Resources.Keys.Select(r => new ResourceReuse(r, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
         var graph = admission.PlanUpdate(target, Provider, inputs, configuration, reuse,
             new(ApplicationDeploymentId.New(), 1, "v2:" + new string('A', 64)));
         var node = Assert.Single(graph.Nodes);
@@ -85,6 +92,10 @@ public sealed class PostgreSqlPairPlanningTests
         Assert.True(admission.ValidateCreationGraph(target, Provider, inputs, configuration, graph));
     }
 
+    private const string AnalyticsExportBinding = """
+        {"target":{"kind":"application-export","applicationId":"analytics-api","exportRef":"event-log","contract":"test.analytics-output/v1"}}
+        """;
+
     [Fact]
     public void Foreign_export_binding_does_not_change_stock_pair_operations_or_reuse()
     {
@@ -92,9 +103,7 @@ public sealed class PostgreSqlPairPlanningTests
         var original = baseline.Providers.Declaration.Spec;
         var envelope = Example();
         var worker = envelope["manifest"]!["spec"]!["components"]!["worker"]!;
-        worker["bindings"]!["analytics"] = JsonNode.Parse("""
-            {"target":{"kind":"application-export","applicationId":"analytics-api","exportRef":"event-log","contract":"test.analytics-output/v1"}}
-            """u8);
+        worker["bindings"]!["analytics"] = JsonNode.Parse(AnalyticsExportBinding);
         var contracts = new ManifestContractCatalog(
             [PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [],
             [new(OutputContractId.Create("test.analytics-output/v1"), "{}")], []);
@@ -106,14 +115,11 @@ public sealed class PostgreSqlPairPlanningTests
         Assert.Equal(DurablePlanStatus.Planned, admission.Admit(target, Provider, withExport, configuration));
         Assert.Equal(admission.Plan(original, Provider, baseline, configuration),
             admission.Plan(target, Provider, withExport, configuration));
-        Assert.True(admission.CanReuse(original, original, Provider, baseline, configuration));
-        Assert.True(admission.CanReuse(original, target, Provider, withExport, configuration));
-
-        worker["bindings"]!["storage"]!["target"]!["resourceRef"] = "db";
-        var invalid = For(envelope);
-        Assert.Equal(DurablePlanStatus.UnsupportedShape,
-            admission.Admit(invalid.Providers.Declaration.Spec, Provider, invalid, configuration));
-        Assert.False(admission.CanReuse(original, invalid.Providers.Declaration.Spec, Provider, invalid, configuration));
+        Assert.All(original.Resources.Keys, resource =>
+        {
+            Assert.True(admission.CanReuseResource(original, original, resource, Provider, baseline, configuration, baseline));
+            Assert.True(admission.CanReuseResource(original, target, resource, Provider, withExport, configuration, baseline));
+        });
 
         DurablePlanningInputs For(JsonObject proposal)
         {
@@ -126,12 +132,155 @@ public sealed class PostgreSqlPairPlanningTests
         }
     }
 
+    [Fact]
+    public void Mixed_application_preserves_exact_stock_pair_admission_actions_and_reuse()
+    {
+        var baseline = Inputs();
+        var original = baseline.Providers.Declaration.Spec;
+        var envelope = Example();
+        var spec = envelope["manifest"]!["spec"]!;
+        var resources = spec["resources"]!;
+        resources["report-db"] = resources["db"]!.DeepClone();
+        resources["report-db"]!["properties"]!["name"] = "reporting";
+        resources["report-login"] = resources["app-login"]!.DeepClone();
+        resources["report-login"]!["properties"]!["databaseRef"] = "report-db";
+        resources["analytics"] = JsonNode.Parse("""
+            {"type":"test.analytics/v1","providerRef":"analytics.primary","properties":{}}
+            """u8);
+        var bindings = spec["components"]!["worker"]!["bindings"]!;
+        bindings["local-analytics"] = JsonNode.Parse("""
+            {"target":{"kind":"local-resource","resourceRef":"analytics"}}
+            """u8);
+        bindings["exported-analytics"] = JsonNode.Parse(AnalyticsExportBinding);
+        var contracts = new ManifestContractCatalog(
+            [PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition,
+                new(ResourceTypeId.Create("test.analytics/v1"), "{}")],
+            [], [new(OutputContractId.Create("test.analytics-output/v1"), "{}")], []);
+        var mixed = Assert.IsType<ManifestCandidateResult.Valid>(
+            ManifestCandidatePipeline.Prepare(Bytes(envelope), contracts)).Candidate.Declaration;
+        var local = baseline.Providers.Resource(ManifestLocalId.Create("db"));
+        var analytics = local with
+        {
+            Input = new ProviderInput.Resource(ManifestLocalId.Create("analytics")),
+            Alias = ProviderAlias.Create("analytics.primary"),
+            Instance = ProviderInstanceId.New(),
+            Implementation = ProviderImplementationId.Create("test.analytics/v1")
+        };
+        var inputs = new DurablePlanningInputs(baseline.Environment, baseline.EnvironmentKey, baseline.Revision,
+            new(mixed, baseline.Environment, baseline.Providers.Entries.Values.Concat([
+                local with { Input = new ProviderInput.Resource(ManifestLocalId.Create("report-db")) },
+                local with { Input = new ProviderInput.Resource(ManifestLocalId.Create("report-login")) },
+                analytics
+            ])));
+        var configuration = Configuration();
+        var analyticsAdmission = new AnalyticsAdmission();
+        var exact = mixed.Spec.Resources.Keys.ToDictionary(id => id, id => id.Value == "analytics"
+            ? new DurableResourceProviderContext(AnalyticsAdmission.Provider,
+                new("analytics/v1", new(1, "analytics"), analytics.Implementation.Value, "test.analytics-config/v1", 1, "{}", []))
+            : new DurableResourceProviderContext(Provider, configuration));
+        var admission = new DurableActionAdmission(new([
+            new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id),
+            analyticsAdmission], [], projection: Projection));
+        Assert.Equal(DurablePlanStatus.Planned, admission.Admit(original, Provider, baseline, configuration));
+        Assert.Equal(DurablePlanStatus.Planned, admission.Admit(mixed.Spec, Provider, inputs, configuration, exact: exact));
+        var baselineGraph = admission.Plan(original, Provider, baseline, configuration);
+        var mixedGraph = admission.Plan(mixed.Spec, Provider, inputs, configuration, exact);
+        Assert.Equal(11, mixedGraph.Nodes.Count);
+        Assert.Equal(baselineGraph, new DurableOperationGraph(mixedGraph.Nodes.Where(node => original.Resources.ContainsKey(node.ResourceId))));
+        foreach (var resource in original.Resources)
+        {
+            var adapter = new PostgreSqlPairResourceAdmission(resource.Value.Type);
+            var originalScope = Projection.Select(baseline, resource.Key);
+            var mixedScope = Projection.Select(inputs, resource.Key);
+            Assert.Equal(original.Resources.Keys.OrderBy(id => id.Value), mixedScope.Members.Keys.OrderBy(id => id.Value));
+            Assert.True(adapter.CanReuse(originalScope, originalScope, configuration));
+            Assert.True(adapter.CanReuse(originalScope, mixedScope, configuration));
+        }
+
+        // A coincident textual name on a different pinned ownership namespace
+        // does not change the local pair or stand in for external verification.
+        resources["report-db"]!["properties"]!["name"] = resources["db"]!["properties"]!["name"]!.DeepClone();
+        resources["report-db"]!["providerRef"] = "postgresql.reporting";
+        resources["report-login"]!["providerRef"] = "postgresql.reporting";
+        var separated = Assert.IsType<ManifestCandidateResult.Valid>(
+            ManifestCandidatePipeline.Prepare(Bytes(envelope), contracts)).Candidate.Declaration;
+        var reporting = ProviderInstanceId.New();
+        var reportAlias = ProviderAlias.Create("postgresql.reporting");
+        var separateNames = inputs with
+        {
+            Providers = new(separated, inputs.Environment,
+            inputs.Providers.Entries.Values.Select(entry => entry.Input is ProviderInput.Resource id && id.Id.Value.StartsWith("report-", StringComparison.Ordinal)
+                ? entry with { Alias = reportAlias, Instance = reporting } : entry))
+        };
+        Assert.Equal(DurablePlanStatus.Planned, admission.Admit(separated.Spec, Provider, separateNames, configuration, exact: exact));
+        resources["report-db"]!["properties"]!["name"] = "reporting";
+        resources["report-db"]!["providerRef"] = "postgresql.primary";
+        resources["report-login"]!["providerRef"] = "postgresql.primary";
+
+        var login = ManifestLocalId.Create("app-login");
+        var otherAlias = ProviderAlias.Create("postgresql.other");
+        resources["app-login"]!["providerRef"] = otherAlias.Value;
+        var mismatched = Assert.IsType<ManifestCandidateResult.Valid>(
+            ManifestCandidatePipeline.Prepare(Bytes(envelope), contracts)).Candidate.Declaration;
+        var wrongDependency = inputs with
+        {
+            Providers = new(mismatched, inputs.Environment,
+            inputs.Providers.Entries.Values.Select(entry => entry.Input == new ProviderInput.Resource(login)
+                ? entry with { Alias = otherAlias, Instance = ProviderInstanceId.New() } : entry))
+        };
+        Assert.Equal(DurablePlanStatus.UnsupportedShape, admission.Admit(mismatched.Spec, Provider, wrongDependency, configuration, exact: exact));
+    }
+
+    private sealed class AnalyticsAdmission : IDurableActionAdmissionHandler, IDurableResourcePlanComposer
+    {
+        internal static ProviderAdapterKey Provider { get; } = new("analytics/v1", "test.analytics-config/v1", "test.analytics/v1");
+        public DurableActionExecutionKey Key { get; } = new(
+            new(ResourceTypeId.Create("test.analytics/v1"), Provider),
+            OperationContractId.Create("test.analytics-create/v1"));
+
+        public bool Validate(ResourceOperationInputs inputs) =>
+            inputs.Resource.Value == "analytics" && inputs.Members.Count == 1 && inputs.Owned.Declaration.Type == Key.Admission.ResourceContract;
+
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
+        {
+            var pin = inputs.Owned.Provider;
+            return [new(OperationId.Create("analytics-create"), inputs.Resource, Key,
+                new(pin.Environment, pin.Instance, pin.Configuration, pin.Implementation.Value), new("test.analytics-input/v1", "{}"), [])];
+        }
+
+        public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+            Validate(inputs) && configuration.ImplementationId == Provider.ImplementationId;
+
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+            Plan(inputs);
+
+        public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes) =>
+            Validate(inputs, configuration) && new DurableOperationGraph(Plan(inputs)).Equals(new DurableOperationGraph(nodes));
+    }
+
+    private sealed class RevisionQuery(ManifestRevision revision) : IManifestRevisionQuery
+    {
+        public ValueTask<ManifestRevision?> FindAsync(ManifestRevisionRef reference, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<ManifestRevision?>(reference == revision.Reference ? revision : null);
+    }
+
+    internal static readonly ResourceOperationProjection Projection =
+        new([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition]);
+
+    internal static DurablePlanningInputs InputsFor(NormalizedApplicationManifest declaration, DurablePlanningInputs target) =>
+        target with
+        {
+            Providers = new(declaration, target.Environment,
+                target.Providers.Entries.Values.Where(entry => entry.Input is ProviderInput.Resource resource && declaration.Spec.Resources.ContainsKey(resource.Id))),
+            Acquisitions = new(target.Acquisitions.Resources.Where(entry => declaration.Spec.Resources.ContainsKey(entry.Resource)))
+        };
+
     internal static readonly ManifestContractCatalog Catalog = new(
         [PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [], [], []);
     internal static readonly ProviderAdapterKey Provider = new("postgresql/v1", "haby.postgresql.connection/v1", PostgreSqlDatabaseCheckpointCapability.ImplementationId);
     internal static DurableActionAdmission Admission() => new(new([
         new PostgreSqlPairResourceAdmission(PostgreSqlDatabaseContract.Id),
-        new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id)], []));
+        new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id)], [], projection: Projection));
     internal static JsonObject Example()
     {
         using var stream = typeof(PostgreSqlPairPlanningTests).Assembly.GetManifestResourceStream("Haby.PostgreSql.IntegrationTests.pair.json")!;
@@ -139,8 +288,9 @@ public sealed class PostgreSqlPairPlanningTests
         return new JsonObject { ["applicationVersion"] = "v1", ["manifest"] = JsonNode.Parse(reader.ReadToEnd()) };
     }
     internal static byte[] Bytes(JsonObject envelope) => Encoding.UTF8.GetBytes(envelope.ToJsonString());
-    internal static NormalizedManifestSpec Spec(JsonObject envelope) => Assert.IsType<ManifestCandidateResult.Valid>(
-        ManifestCandidatePipeline.Prepare(Bytes(envelope), Catalog)).Candidate.Declaration.Spec;
+    internal static NormalizedManifestSpec Spec(JsonObject envelope) => Declaration(envelope).Spec;
+    internal static NormalizedApplicationManifest Declaration(JsonObject envelope) => Assert.IsType<ManifestCandidateResult.Valid>(
+        ManifestCandidatePipeline.Prepare(Bytes(envelope), Catalog)).Candidate.Declaration;
     internal static PreparedProviderConfiguration Configuration() => new PostgreSqlProviderConfigurationCodec(new PostgreSqlDatabaseCheckpointCapability())
         .Encode(new PostgreSqlProviderConfiguration(PostgreSqlProviderConfiguration.CurrentShapeVersion, "localhost", 5432, "postgres", "postgres",
             new(SecretId.New(), SecretVersionId.New()), Provider.ImplementationId, PostgreSqlTransportMode.Disable));
@@ -161,7 +311,10 @@ public sealed class PostgreSqlPairPlanningTests
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(store, Catalog, TimeProvider.System).ExecuteAsync(Bytes(Example()), "actor"));
         var revision = store.Find(imported.ManifestRevisionRef)!;
         inputs = inputs with { Revision = revision.Reference };
-        var description = new PostgreSqlPlanActionDescriber().Describe(revision, inputs, Admission().Plan(candidate.Declaration.Spec, Provider, inputs, Configuration()));
+        var graph = Admission().Plan(candidate.Declaration.Spec, Provider, inputs, Configuration());
+        Assert.True(Admission().ValidateCreationGraph(revision.Declaration.Spec, Provider, inputs, Configuration(), graph));
+        var description = await new DescribeDurablePlan(new RevisionQuery(revision), [new PostgreSqlPlanActionDescriber()])
+            .ExecuteAsync(new(DeploymentPlanId.New(), inputs, "", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddMinutes(2), "actor") { Graph = graph }, default);
         Assert.Equal("OperationGraph", description.Status.ToString());
         Assert.Null(description.Action);
     }
@@ -171,7 +324,7 @@ public sealed class PostgreSqlPairPlanningTests
     [InlineData("name", "PinnedInputMismatch")]
     [InlineData("references", "PinnedInputMismatch")]
     [InlineData("unsupported", "UnsupportedShape")]
-    public async Task Pair_description_preserves_corrupt_inconsistent_and_unsupported_outcomes(string fault, string expected)
+    public async Task Pair_graph_validation_rejects_corrupt_inconsistent_and_unsupported_inputs(string fault, string expected)
     {
         var store = new InMemoryManifestImportStore();
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(store, Catalog, TimeProvider.System).ExecuteAsync(Bytes(Example()), "actor"));
@@ -185,10 +338,8 @@ public sealed class PostgreSqlPairPlanningTests
             "references" => n with { References = n.References with { ConfigurationRevision = ProviderConfigurationRevisionNumber.Create(2) } },
             _ => n with { Input = n.Input with { Format = "unknown/v1" } }
         }));
-        var result = new PostgreSqlPlanActionDescriber().Describe(revision, inputs, graph);
-        Assert.Equal(expected, result.Status.ToString());
-        Assert.Null(result.Action);
-        Assert.DoesNotContain("private-invalid-json", result.ToString());
+        Assert.False(Admission().ValidateCreationGraph(revision.Declaration.Spec, Provider, inputs, Configuration(), graph),
+            $"The former preview-only {expected} control must remain ineligible for execution.");
     }
 
     [Fact]
@@ -228,12 +379,10 @@ public sealed class PostgreSqlPairPlanningTests
         }
         else resources["other-login"] = duplicate;
         var spec = Spec(envelope); var inputs = Inputs(envelope); var configuration = Configuration(); var admission = Admission();
-        Assert.False(PostgreSqlPairResourceAdmission.HasSingleOwner(spec));
         Assert.Equal(DurablePlanStatus.UnsupportedShape, admission.Admit(spec, Provider, inputs, configuration));
         var originalInputs = Inputs();
         var original = admission.Plan(Spec(Example()), Provider, originalInputs, configuration);
         Assert.False(admission.ValidateGraph(spec, Provider, inputs, configuration, original));
-        Assert.True(PostgreSqlPairResourceAdmission.HasSingleOwner(Spec(Example())));
     }
 
     [Fact]
@@ -243,6 +392,21 @@ public sealed class PostgreSqlPairPlanningTests
         Assert.Equal(2, spec.Components.Count);
         Assert.All(spec.Components.Values, c => Assert.Equal("app-login", Assert.IsType<NormalizedLocalResourceTarget>(Assert.Single(c.Bindings).Value.Target).ResourceRef.Value));
         var graph = admission.Plan(spec, Provider, inputs, config);
+        var incompletePair = new DurableOperationGraph(graph.Nodes.Where(node => node.Id.Value != "app-login-access"))
+        { Acquisitions = inputs.Acquisitions };
+        incompletePair.ValidateReferences(inputs);
+        Assert.False(admission.ValidateGraph(spec, Provider, inputs, config, incompletePair));
+
+        var standaloneEnvelope = Example();
+        var standaloneSpec = standaloneEnvelope["manifest"]!["spec"]!;
+        standaloneSpec["resources"]!.AsObject().Remove("app-login");
+        standaloneSpec["components"]!.AsObject().Clear();
+        var standalone = InputsFor(Declaration(standaloneEnvelope), inputs);
+        var unsupportedRestriction = new DurableOperationGraph(graph.Nodes.Where(node => node.ResourceId.Value == "db"))
+        { Acquisitions = standalone.Acquisitions };
+        unsupportedRestriction.ValidateReferences(standalone);
+        var stock = new DurableActionAdmission(new([new PostgreSqlDatabaseCreateAdmission()], [], projection: Projection));
+        Assert.False(stock.ValidateGraph(standalone.Providers.Declaration.Spec, Provider, standalone, config, unsupportedRestriction));
         Assert.False(admission.Supports(graph));
         AssertGraph(graph);
         Assert.Equal(graph, DurableOperationGraphCodec.Decode(DurableOperationGraphCodec.Encode(graph)));
@@ -329,8 +493,17 @@ public sealed class PostgreSqlPairPlanningTests
         else
         {
             var valid = Assert.IsType<ManifestCandidateResult.Valid>(result);
-            Assert.Equal(mode == "alias" ? DurablePlanStatus.ProviderRevisionUnavailable : DurablePlanStatus.UnsupportedShape,
-                Admission().Admit(valid.Candidate.Declaration.Spec, Provider, mode == "extra-resource" ? Inputs(e) : Inputs(), config));
+            var admission = Admission();
+            if (mode == "binding-target")
+            {
+                // Local Resource planning is independent from Component rendering validity.
+                var local = Inputs(e);
+                Assert.Equal(DurablePlanStatus.Planned, admission.Admit(valid.Candidate.Declaration.Spec, Provider, local, config));
+                Assert.Equal(admission.Plan(Spec(Example()), Provider, InputsFor(Declaration(Example()), local), config),
+                    admission.Plan(valid.Candidate.Declaration.Spec, Provider, local, config));
+            }
+            else Assert.Equal(mode == "alias" ? DurablePlanStatus.ProviderRevisionUnavailable : DurablePlanStatus.UnsupportedShape,
+                admission.Admit(valid.Candidate.Declaration.Spec, Provider, mode == "extra-resource" ? Inputs(e) : Inputs(), config));
         }
     }
 

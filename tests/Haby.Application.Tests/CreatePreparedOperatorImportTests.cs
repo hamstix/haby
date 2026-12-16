@@ -1,5 +1,6 @@
 using Haby.Domain;
 using Haby.Manifest;
+using LogicalApplicationId = Haby.Domain.ApplicationId;
 using Xunit;
 
 namespace Haby.Application.Tests;
@@ -29,6 +30,22 @@ public sealed class CreatePreparedOperatorImportTests
         Assert.Equal(ResourceImportPreparationStatus.Prepared, result.Status);
         Assert.Equal(f.Binding, result.Binding);
         Assert.Equal(new[] { "revision", "prepare" }, f.Calls);
+    }
+
+    [Theory]
+    [InlineData("sample", ResourceImportPreparationStatus.Prepared)]
+    [InlineData("different-service", ResourceImportPreparationStatus.ImportNotSupported)]
+    public async Task Preparation_supplies_the_exact_revision_logical_owner(string serviceName,
+        ResourceImportPreparationStatus expected)
+    {
+        var fixture = await Fixture.Create(retained: true);
+        fixture.Adapter.RequiredLogicalOwner = serviceName;
+        var request = fixture.Request with { ApplicationId = LogicalApplicationId.Create("caller-claim") };
+        var result = await new PrepareResourceImport(fixture.Query, [fixture.Adapter]).ExecuteAsync(request, default);
+
+        Assert.Equal(expected, result.Status);
+        Assert.Equal(expected == ResourceImportPreparationStatus.Prepared ? fixture.Binding : null, result.Binding);
+        Assert.Equal(new[] { "revision", "prepare" }, fixture.Calls);
     }
 
     [Theory]
@@ -82,7 +99,10 @@ public sealed class CreatePreparedOperatorImportTests
                 imported = next;
             }
             var calls = new List<string>();
-            var request = new ResourceImportPreparationRequest(Guid.NewGuid(), EnvironmentRecordId.New(), imported.ManifestRevisionRef, new("fixture.names/v1", "{}"));
+            var request = new ResourceImportPreparationRequest(Guid.NewGuid(), EnvironmentRecordId.New(), imported.ManifestRevisionRef, new("fixture.names/v1", "{}"))
+            {
+                SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("login")]
+            };
             var binding = new PreparedResourceImportGroup(request.RequestId, request.Environment, request.Revision, ManifestLocalId.Create("login"),
                 new([new(ManifestLocalId.Create("db"), new("fixture.prepared/v1", "{}")), new(ManifestLocalId.Create("login"), new("fixture.prepared/v1", "{}"))]));
             var query = new Query(calls, revisions);
@@ -103,11 +123,17 @@ public sealed class CreatePreparedOperatorImportTests
     {
         public string InputFormat => "fixture.names/v1";
         public ImportCredentialSlot? CredentialSlot => new("application-password", SecretPurpose.ApplicationLogin);
+        public string? RequiredLogicalOwner { get; set; }
 
         public ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
-            NormalizedManifestSpec spec, CancellationToken token)
+            IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
         {
             calls.Add("prepare");
+            Assert.Equal(request.SelectedResources!.OrderBy(id => id.Value), resources.Keys.OrderBy(id => id.Value));
+            Assert.Equal(binding.Revision, request.Revision);
+            Assert.Equal(LogicalApplicationId.Create("sample"), request.ApplicationId);
+            if (RequiredLogicalOwner is not null && request.ApplicationId?.Value != RequiredLogicalOwner)
+                return ValueTask.FromResult(new ResourceImportPreparationResult(ResourceImportPreparationStatus.ImportNotSupported));
             return ValueTask.FromResult(new ResourceImportPreparationResult(ResourceImportPreparationStatus.Prepared, binding));
         }
     }

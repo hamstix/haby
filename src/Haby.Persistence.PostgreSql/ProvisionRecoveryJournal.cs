@@ -128,7 +128,7 @@ public sealed partial class PostgreSqlDatabaseRecoveryJournal
         }
     }
 
-    private static bool Matches(ProvisionRecoveryTarget target, AcceptedOperation accepted) =>
+    private static bool Matches(ProvisionRecoveryTarget target, AcceptedOperationSnapshot accepted) =>
         accepted.Node.Action == target.Accepted.Node.Action && accepted.Node.Input == target.Accepted.Node.Input &&
         accepted.Node.References == target.Accepted.Node.References && accepted.Inputs.Environment == target.Accepted.Inputs.Environment &&
         accepted.Inputs.Revision == target.Accepted.Inputs.Revision;
@@ -160,7 +160,7 @@ public sealed partial class PostgreSqlDatabaseRecoveryJournal
         });
 
     private static async Task<bool> CurrentAuthorityAsync(ManifestCatalogDbContext catalog, Guid deployment, long generation,
-        AcceptedOperation accepted, CancellationToken token)
+        AcceptedOperationSnapshot accepted, CancellationToken token)
     {
         var management = await catalog.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(row =>
             row.Deployment == deployment && row.Resource == accepted.Node.ResourceId.Value, token);

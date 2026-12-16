@@ -79,7 +79,7 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
             }
             var service = dispatch.GetRequiredService<IResourceObservationAcceptance>();
             var request = new ResourceObservationAcceptance(confirmations, [new(owner, staged)],
-                PostgreSqlImportOutputContract.Reservations(plan.Inputs, input), Observation(input));
+                PostgreSqlImportOutputContract.Reservations(PostgreSqlPairPlanningTests.Projection.Select(plan.Inputs, owner.ResourceLocalId), input), Observation(input));
             Assert.False((await service.CompleteAsync(request with { Operations = [confirmations[0]] }, DateTimeOffset.UtcNow, default)).IsSuccess);
             var corrupt = confirmations.Select(x => x.Key.OperationId.Value == "db-import"
                 ? x with { Output = PostgreSqlDatabaseOutputContract.Encode(new("wrong_database", 123, 125)) } : x).ToArray();
@@ -88,7 +88,7 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
         }
         await AssertUnconfirmed(connection, staged);
         var acceptance = new ResourceObservationAcceptance(confirmations, [new(owner, staged)],
-            PostgreSqlImportOutputContract.Reservations(plan.Inputs, input), Observation(input));
+            PostgreSqlImportOutputContract.Reservations(PostgreSqlPairPlanningTests.Projection.Select(plan.Inputs, owner.ResourceLocalId), input), Observation(input));
         await using (var act = Services(connection))
         {
             // Concurrent exact replay must converge; an ignored successful response is recovered after restart below.

@@ -94,13 +94,14 @@ internal static class ResourceContinuity
                 .Select(x => new ConfirmedOperationOutput(OperationId.Create(x.OperationId), new(x.Contract, x.Key, x.Payload))).ToArray();
             foreach (var node in observed)
             {
+                var accepted = db.ProjectOperation(resourceInputs, resourceGraph, node);
                 if (node.Action.Admission.Mode != ResourceAcquisitionMode.Provision)
                 {
                     var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(db, new(ApplicationDeploymentId.Parse(deployment.ToString()),
                         DeploymentGeneration.Create(generation), node.Id), token);
                     var validator = contracts.SingleOrDefault(x => x.Producer == node.Action);
                     if (receipt is null || validator is not IResourceObservationOutputContract observation || !observation.ValidateObservationEvidence(
-                        new(inputs, graph, node, inputs.Configuration!.Manifest.Spec), receipt.Evidence)) return false;
+                        accepted, receipt.Evidence)) return false;
                     if (validateMaterial)
                         foreach (var request in inputs.Acquisitions.Resources.Where(x => x.Credential is not null &&
                             (confirmedSubset.Count == 0 || confirmedSubset.Contains(x.Resource))))
@@ -124,8 +125,8 @@ internal static class ResourceContinuity
                     var value = new ExternalOperationOutput(output.Contract, output.Key, output.Payload);
                     if (validators.Length != 1 || !validators[0].Validate(node, value) ||
                         !validators[0].ValidateReuse(new(ApplicationDeploymentId.Parse(deployment.ToString()), DeploymentGeneration.Create(generation), node.Id),
-                            new(resourceInputs, resourceGraph, node, resourceInputs.Configuration!.Manifest.Spec),
-                            value, references, contexts[node.ResourceId].Configuration, reservations)) return false;
+                            accepted, value, accepted.RelevantOutputs(references), contexts[node.ResourceId].Configuration,
+                            accepted.RelevantReservations(reservations))) return false;
                 }
             }
         }
@@ -331,8 +332,9 @@ internal static class ResourceContinuity
         // A corrective generation may have an explicitly empty original Resource stage.
         // Its exact original checkpoint is authenticated by the caller; continuity here
         // still requires the pinned predecessor and exact empty inventory above.
-        return graph.ReusedResources.Count > 0 ||
-            graph.Correction is not null && inventory.Count == 0 && graph.Nodes.Count == 0;
+        return requirements.Length > 0 || inventory.Count == 0 &&
+            (graph.Correction is not null && graph.Nodes.Count == 0 ||
+             !previous.InternalEffects && DurableActionAdmission.IsResourceFreeStage(accepted, previousGraph));
     }
 
     // The caller owns the document's fresh repeatable-read draft transaction.

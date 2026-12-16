@@ -45,7 +45,12 @@ public sealed partial class ResourceReferenceKernelTests
     public Task Public_Workload_imports_stock_PostgreSql_pair_and_delivers_both_connections() =>
         ExerciseExportAsync(null, stockImport: true);
 
-    private async Task ExerciseExportAsync(bool? consumerFirst, bool withWorkload = false, bool? stockImport = null)
+    [Fact]
+    public Task Applied_export_consumer_adds_its_first_local_pair_on_update() =>
+        ExerciseExportAsync(null, firstStockUpdate: true);
+
+    private async Task ExerciseExportAsync(bool? consumerFirst, bool withWorkload = false, bool? stockImport = null,
+        bool firstStockUpdate = false)
     {
         var stockConsumer = stockImport.HasValue;
         var catalog = await CreateDatabaseAsync("export_catalog_");
@@ -74,7 +79,7 @@ public sealed partial class ResourceReferenceKernelTests
             """, administrator))
             await setup.ExecuteNonQueryAsync();
 
-        var stock = stockConsumer ? new PostgreSqlPairImportTests(fixture) : null;
+        var stock = stockConsumer || firstStockUpdate ? new PostgreSqlPairImportTests(fixture) : null;
         try
         {
             var pair = stockImport is true ? await stock!.ExistingPair() : null;
@@ -474,6 +479,53 @@ public sealed partial class ResourceReferenceKernelTests
             { DeploymentId = consumerCommit.Commit.DeploymentId, Generation = consumerCommit.Commit.Generation });
             Assert.Equal(GenerationExecutionStatus.Succeeded, consumerExecuted.Status);
             Assert.Equal(consumerCommit.Commit.Generation, consumerExecuted.Progress.AppliedGeneration);
+            if (firstStockUpdate)
+            {
+                var deploymentId = Guid.Parse(consumerCommit.Commit.DeploymentId);
+                await using (var read = await factory.CreateDbContextAsync())
+                {
+                    Assert.Equal(consumerCommit.Commit.Generation, (await read.ApplicationDeployments.AsNoTracking().SingleAsync(
+                        owner => owner.Id == deploymentId)).AppliedGeneration);
+                    Assert.False(await read.ResourceManagement.AnyAsync(item => item.Deployment == deploymentId));
+                    Assert.False(await read.DurableOperationAttempts.AnyAsync(item => item.DeploymentId == deploymentId));
+                }
+                var firstPair = PostgreSqlPairImportTests.WorkloadDeclaration("events-worker");
+                firstPair["applicationVersion"] = "2";
+                var spec = firstPair["manifest"]!["spec"]!;
+                spec["resources"]!["db"]!["properties"]!["name"] = localDatabase;
+                spec["resources"]!["app-login"]!["properties"]!["schema"] = "app";
+                var worker = spec["components"]!["worker"]!.AsObject();
+                Assert.True(worker.Remove("workloads"));
+                worker["bindings"]!["store"] = JsonNode.Parse(consumerManifest)!["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!["store"]!.DeepClone();
+                var role = PostgreSqlPairResourceAdmission.RoleName(new(environment!,
+                    ApplicationRecordId.Parse(consumer.ApplicationRecordId), ManifestLocalId.Create("app-login")));
+                stock!.TrackProvisionedPair(localDatabase, role);
+                var update = Proposal(await Import(firstPair.ToJsonString()));
+                update.Precondition = PlanningPrecondition.ExpectedGeneration;
+                update.ExpectedGeneration = consumerCommit.Commit.Generation;
+                var planned = await client.CreatePlanAsync(update);
+                Assert.Equal(PlanningStatus.Planned, planned.Status);
+                Assert.Equal(5, planned.Plan.Operations.Count);
+                Assert.Empty(planned.Plan.ReusedResources);
+                Assert.Empty(planned.Plan.RetainedResources);
+                Assert.Equal(export, Assert.Single(planned.Plan.ApplicationExports));
+                var accepted = await client.CommitPlanAsync(new() { PlanId = planned.Plan.PlanId });
+                Assert.Equal(CommitStatus.Committed, accepted.Status);
+                Assert.Equal(consumerCommit.Commit.DeploymentId, accepted.Commit.DeploymentId);
+                var executedUpdate = await client.ExecuteGenerationAsync(new()
+                { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation });
+                Assert.Equal(GenerationExecutionStatus.Succeeded, executedUpdate.Status);
+                await using var verify = await factory.CreateDbContextAsync();
+                Assert.Equal(accepted.Commit.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync(
+                    owner => owner.Id == deploymentId)).AppliedGeneration);
+                Assert.Equal(2, await verify.ResourceManagement.CountAsync(item => item.Deployment == deploymentId &&
+                    item.SourceGeneration == accepted.Commit.Generation));
+                Assert.Equal(5, await verify.DurableOperationAttempts.CountAsync(item => item.DeploymentId == deploymentId &&
+                    item.Generation == accepted.Commit.Generation));
+                Assert.Equal(originalResourceAttempt, await ResourceAttemptAsync(verify));
+                Assert.Equal(ownership, await Ownership());
+                return;
+            }
             var selector = new ConfigurationDocumentRequest
             {
                 Environment = "pilot",

@@ -183,7 +183,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                     x.ProviderInstanceId == Guid.Parse(exact.Instance.ToString()) && x.RevisionNumber == exact.Configuration.Value &&
                     x.EnvironmentRecordId == row.EnvironmentRecordId && x.IsSealed, token);
                 if (provider is null || await AdmitAsync(db, resource.Providers.Declaration.Spec, provider, resource, token) != DurablePlanStatus.Planned ||
-                    !await ValidateGraphAsync(db, resource.Providers.Declaration.Spec, provider, resource, adoption is null ? plan.Graph : InternalResourceStage.Project(plan.Graph), token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
+                    !await ValidateGraphAsync(db, resource.Providers.Declaration.Spec, resource, adoption is null ? plan.Graph : InternalResourceStage.Project(plan.Graph), token)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             }
             if (adoption is not null)
             {

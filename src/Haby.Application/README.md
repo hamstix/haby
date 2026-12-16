@@ -1,35 +1,8 @@
-# In-memory desired-state checkpoint
+# Application layer
 
-`InMemoryDesiredStateStore` implements the one-Application, one-Environment
-`DeployRevision` path from ADR-016. A caller imports a manifest with
-`ImportApplicationManifest`, creates a Plan for its exact
-`ManifestRevisionRef`, then commits by Plan ID. Import and
-planning do not create an ApplicationDeployment. Commit accepts desired state
-atomically and records an immutable generation snapshot; it does not call a
-Provider or advance `AppliedGeneration`.
+This project implements Haby's Provider-neutral application contracts and orchestration.
+Providers interpret their own typed Resource inputs and evidence. Haby retains the
+frozen Plan, full graph, generation authority and delivery policy.
 
-The caller supplies an explicit `EnvironmentRecordId` and either
-`ExpectedAbsence` or `ExpectedGeneration`. The fake Environment catalog maps
-Provider aliases to exact Provider instance, configuration revision and
-implementation identities. Planning captures those results. Commit checks the
-Plan precondition before comparing the current exact planning inputs to the
-saved Plan. Repeating an accepted Plan's Commit returns its original receipt.
-
-This checkpoint cannot yet resolve cross-Application export Bindings or
-parameter definitions and assignments. Such declarations return the typed
-`UnsupportedDependency` planning result and cannot be committed. This result
-has no stable public error code; the ADR-018 export planner and ADR-019
-parameter resolver are separate follow-up contracts. Missing Provider aliases
-return `ProviderAliasNotResolved`.
-
-The store is a test boundary, not durable persistence, reconciliation or a
-public transport API. It supports one exact member and present desired state;
-multi-Application transactions and explicit removal remain future slices.
-
-`PostgreSqlCheckpointExecutor` is invoked separately after Commit for a
-generation containing exactly one `postgresql.database/v1alpha1` Resource. It
-uses the Plan's exact Provider selection, records local execution status, and
-advances `AppliedGeneration` only after its Provider confirms creation. A
-confirmed retry performs no further SQL; an uncertain result requires attention.
-The build-time-composed implementation and its operator-owned connection
-configuration live in `Haby.PostgreSql`, outside this assembly.
+The durable Plan and generation lifecycle is documented in [ADR-071](../../docs/adr/0071-direct-plans-and-workload-adoption.md).
+The production Host and application services are the test entry points for the lifecycle.

@@ -42,14 +42,14 @@ public sealed class PostgreSqlDatabaseRestrictAction(IDurableOperationJournal jo
             if (accepted is null) return new(DurableExecutionOutcome.InputUnavailable, operation);
             // Retain the earlier real-effect fixtures. Complete pairs require explicit
             // final-target composition and the exact accepted five-node graph.
-            if (accepted.Graph.Nodes.Any(n => n.Action == PostgreSqlApplicationAccessAction.RegistrationKey) && access is null) return new(DurableExecutionOutcome.HandlerUnavailable, operation);
+            if (accepted.Nodes.Any(n => n.Action == PostgreSqlApplicationAccessAction.RegistrationKey) && access is null) return new(DurableExecutionOutcome.HandlerUnavailable, operation);
             var input = Decode(accepted.Node);
             if (input is null) return new(DurableExecutionOutcome.InputUnavailable, operation);
             var configuration = (await providers.FindRevisionAsync<PostgreSqlProviderConfiguration>(accepted.Inputs.Environment,
                 accepted.Provider.Instance, accepted.Provider.Configuration, cancellationToken))?.Configuration;
             if (configuration is null || configuration.ImplementationId != accepted.Provider.Implementation.Value ||
                 configuration.AdministratorUserName != input.ExpectedOwnerUserName ||
-                !(accepted.Graph.Nodes.Count == 2 ? ValidGraph(accepted, input) : PostgreSqlPairExecution.IsSupported(accepted, codec.Encode(configuration)))) return new(DurableExecutionOutcome.InputUnavailable, operation);
+                !(accepted.Nodes.Count == 2 ? ValidGraph(accepted, input) : PostgreSqlPairExecution.IsSupported(accepted, codec.Encode(configuration)))) return new(DurableExecutionOutcome.InputUnavailable, operation);
             var output = await outputs.ConsumeAsync(key, input.DatabaseSource.ToReference(), cancellationToken);
             var evidence = output is null ? null : PostgreSqlDatabaseOutputContract.Decode(output);
             if (evidence is null || evidence.DatabaseName != input.DatabaseName) return new(DurableExecutionOutcome.InputUnavailable, operation);
@@ -126,12 +126,12 @@ public sealed class PostgreSqlDatabaseRestrictAction(IDurableOperationJournal jo
     private static bool ValidGraph(AcceptedOperation accepted, PostgreSqlDatabaseRestrictInput input)
     {
         var node = accepted.Node;
-        var producer = accepted.Graph.Nodes.SingleOrDefault(n => n.Id.Value == "db-create");
+        var producer = accepted.Nodes.SingleOrDefault(n => n.Id.Value == "db-create");
         if (producer is null || producer.Action != PostgreSqlDatabaseCreateAction.RegistrationKey || producer.ResourceId != node.ResourceId ||
             producer.References != node.References || producer.Dependencies.Count != 0 || producer.OutputReferences.Count != 0 ||
             producer.Input.Format != PostgreSqlDatabaseCreateAction.Format || node.Id.Value != "db-restrict" ||
-            accepted.Spec.Resources.Count != 1 || accepted.Spec.Components.Count != 0 ||
-            !accepted.Spec.Resources.TryGetValue(node.ResourceId, out var resource) ||
+            accepted.Inputs.Members.Count != 1 ||
+            accepted.Inputs.Owned.Declaration is not { } resource ||
             PostgreSqlResourceNaming.Database(PostgreSqlDatabaseCreateValidation.Name(resource) ?? "", accepted.Provider.ResourceNaming().Policy) != input.DatabaseName) return false;
         return JsonSerializer.Deserialize(producer.Input.Json, PostgreSqlActionJsonContext.Default.PostgreSqlDatabaseActionInput)?.DatabaseName == input.DatabaseName;
     }

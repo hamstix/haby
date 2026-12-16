@@ -1,382 +1,408 @@
 # Author a Resource Provider
 
-The [public composition sample](../../tools/Haby.Operator.Composition.Sample/Program.cs)
-calls `OperatorHostApplication.BuildComposedMigratedAsync` from a Web SDK
-project that references `Haby.Operator.Host`. Its callback adds Provider
-registrations to the stock Host. The Host retains authentication, Plan and
-generation state, dispatch, recovery and delivery authorization. Adapters define
-their typed external operations, evidence and output formats.
+This guide is for adapters that run in a composed Haby Host. The adapter
+declares Resources, verifies or changes its external system, and publishes typed
+evidence. The stock Host plans, commits, executes and delivers configuration.
 
-## Validate only your Resources and their direct dependencies
+## 1. Start with one read-only Resource
 
-Follow [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md#provider-responsibility)
-even when the adapter receives a complete manifest. For example, a database
-Provider checks that an application login points to the correct database.
-A worker can also bind to an analytics database exported by another
-Application. The local Provider must not interpret that Binding as a login
-or reject the worker because it has another data source.
+Build the [public composition sample](../../tools/Haby.Operator.Composition.Sample/Haby.Operator.Composition.Sample.csproj)
+and run its shortest contract test from the repository root.
 
-Test the same local operation with and without an unrelated Binding. Expect
-the same local admission, planned actions and reuse decision. Then break the
-login's database reference and verify that the Provider still rejects it.
-Test an invalid export separately at the Host boundary.
-
-### Current stock PostgreSQL scope
-
-The initial stock pair graph covers one database and its application login
-through one exact PostgreSQL Provider alias. Local Bindings for that pair
-target a paired login. A worker can render a connection from its local pair
-and another from a foreign Application export. The Host validates the export
-and both delivery paths. Protected Import uses its exact two-member
-acquisition group and the login's protected credential.
-
-The pair shape still checks the complete local Resource roster. The
-independent-database classifier in a pair graph requires every Binding to
-target a different local Resource. Standalone checkpoint database planning
-also requires local Binding targets. These predicates bound the current stock
-adapter's supported combinations.
-
-## Port an existing adapter
-
-Start with one Resource and one consumer. Choose the row by what the adapter
-does to the external system. Choose credentials and Workload adoption separately.
-
-| External operation | Start here | Keep in the adapter |
-| --- | --- | --- |
-| Read an existing service without taking over its lifecycle | [Reference](#1-credentialless-reference) or [shared Reference](#2-shared-reference) | Typed target, identity check, read-only observation and sharing rules |
-| Attach an existing database or account | [Import](#3-import-an-existing-resource) | Typed group input, read-only verification, evidence and reuse checks |
-| Create a database or account | [Provision](#4-provision-a-new-resource) | Exact external actions, dependency order, naming, evidence and any safe recovery |
-| Use an unchanged confirmed Resource on update | Reuse the accepted result | Check the original identity and access under current authority. Never create a replacement on drift. |
-
-A shared login does not turn a database into a Reference. If the Application
-creates the database on a new installation and takes over an existing one
-on upgrade, implement Provision and Import for the same Resource type.
-Share the output contract and renderer. Keep the two action identities distinct.
-
-### What changes in an older integration
-
-| Remove from the integration | Use today |
-| --- | --- |
-| ChangeSet creation, closing Plans, staging or correcting an ImportRequest | One immutable Plan per proposal. Create another Plan to correct inputs before Commit. Supply protected values again. |
-| A private journal, SQL tables, locks or a retry loop for Haby operations | Use the Host's journal and acceptance APIs. Supply typed operations and evidence. Keep external calls outside catalog transactions. |
-| A Resource handler that adopts Kubernetes objects, polls Pods or switches configuration sources | Let Haby apply the target Workload directly. The Resource adapter verifies or creates its own external objects only. |
-| Repeating Provision or Import during rendering, Submit or Wait | Use the exact confirmed output, frozen Provider revision and Component options. Keep required read-only reuse verification. |
-| Storing a password in an output or creating a placeholder secret for ordinary JSON | Return ordinary JSON or defer formatting to authorized delivery. |
-
-For a failed check after Commit, propose a new Plan against the current
-desired generation. Haby decides whether it can supersede the unfinished
-generation. An active execution, an unresolved write or a completed external
-mutation rules out simple replacement. Preserve confirmed identities and
-credentials. For an uncertain write use [Provision recovery](#recover-an-uncertain-provision-effect).
-
-### Wire one adapter into the Host
-
-Copy the registration pattern in the sample. Its stdin start/stop protocol,
-fixture switches, probe service and simulated clients are test infrastructure.
-Leave them out of a production Host. Register only the capabilities you support.
-
-1. Declare the Resource and output schemas. Implement
-   `IProviderConfigurationCodec`, `IProviderDeclarationAdapter` and
-   `IProviderPreflightHandler` for the versioned Provider settings. Use
-   source-generated JSON metadata. Reject unsupported formats and unknown fields.
-2. Register `IDurableActionAdmissionHandler` and `IDurableActionHandler`
-   for each exact action. Supply the output contract and key and register
-   `IExternalOperationOutputContract` to validate the result. Pass cancellation
-   to the client. A timeout after sending a write leaves its outcome uncertain.
-3. For Import add [`IResourceImportPreparer`](../../src/Haby.Application/ResourceImportPreparation.cs).
-   Validate exactly the selected members and typed input. Look at
-   [ImportAdapter](../../tools/Haby.Operator.Composition.Sample/ImportAdapter.cs)
-   for the read-only handler, group evidence, reuse policy and
-   `IDurableResourceReuseVerifier`. That example uses the Provider configuration
-   from the shared Reference sample. Copying its registration alone omits that dependency.
-4. Register the renderer contract and `IConfigurationRenderer`. Add a formatter,
-   its implementation identity and `IConfigurationResolutionBinding` only if a
-   result can require confidential material. Keep rendering free of external I/O.
-
-### Example: an existing database and a new application version
-
-The manifest declares the target image, Resources and Component Bindings.
-The operator selects the Environment through the CLI context and supplies
-installation choices in one [acquisitions file](../../src/habyctl/CliResourceAcquisitions.cs).
-This example uses the input format of the [shared database test adapter](../../tests/Haby.PostgreSql.IntegrationTests/ResourceReferenceKernelTests.SharedDatabaseDelivery.cs).
-Its type and service are test fixtures. Substitute your own registered format
-and real observed identity. The fixture itself tests Resource delivery separately
-from Kubernetes.
-
-```json
-{
-  "imports": [{
-    "resources": ["referenced"],
-    "input": {
-      "format": "test.shared-database-input/v1",
-      "input": { "Name": "events" }
-    },
-    "credentialless": true
-  }],
-  "workloads": { "mode": "adopt-or-create" }
-}
-```
-
-- **Existing installation.** Set `SupportsCredentialless` on the preparer only
-  if verification works without an imported application secret. Return a
-  credentialless group with no credential owner. Verify the actual database
-  identity. No password, user creation or grant change belongs in this Import.
-- **New installation.** For the same example use
-  `{"provisions":["referenced"],"workloads":{"mode":"create"}}` instead.
-  Provision the database using authorized system access. Reuse the existing
-  application login. Never fall back to Provision after failed Import.
-- **Dedicated imported credential.** For a type requiring a credential, replace
-  `credentialless` with a `credential` object containing `slot` and `inputName`.
-  Pass the value separately as [protected input](staged-resource-acquisition.md#cli-rehearsal).
-  Do not combine both forms. Request management via the group's `management`
-  entries only for explicitly supported capabilities. Adoption transfers no
-  Resource management rights.
-
-For shared delivery, allow both producers explicitly. In the linked test
-`ProducerAction` is the Provision key, `DeliveryAction` constructs an exact
-action key and `DeliverySlot` names the Provider's application slot.
-
-```csharp
-public override bool SupportsProducer(DurableActionExecutionKey producer) =>
-    producer == ProducerAction ||
-    producer == DeliveryAction(ResourceAcquisitionMode.ImportUseAndRetain);
-
-public override string? SharedApplicationDeliverySlot(DurableActionExecutionKey producer) =>
-    SupportsProducer(producer) ? DeliverySlot : null;
-```
-
-Return no slot for unrelated producers. The
-[shared delivery example](credentialless-import-shared-delivery.md#registering-a-shared-delivery-producer)
-shows the checks. Compose the connection string from the confirmed database
-name, pinned endpoint and login, validated options and the application secret
-supplied to the formatter at delivery. Never substitute a system secret.
-
-### What the operator runs
-
-After manifest import, use the Application record ID and revision number.
-For the credentialless example the first deployment needs no stdin.
-
-```text
-habyctl plan create <application-record-id> <revision> --expected-absence --acquisitions acquisitions.json
-habyctl plan check <plan-id>
-habyctl plan commit <plan-id>
-habyctl deployment generation execute <deployment-id> <generation>
-habyctl deployment generation get <deployment-id> <generation>
-```
-
-`plan check` is optional. For an update use `--expected-generation <desired-number>`
-instead of `--expected-absence`. Omit acquisition entries for unchanged confirmed
-Resources. Import groups and protected inputs belong to the Plan. The adapter
-does not stage them in a separate service.
-
-When the Resource stage reports `ResourcesReady` and the generation has
-Workloads, continue on the **same generation**.
-
-```text
-habyctl deployment generation submit <deployment-id> <generation>
-habyctl deployment generation wait <deployment-id> <generation> --request-id <uuid>
-```
-
-Haby chooses actions for the selected objects at planning. It can adopt a
-compatible Deployment and Service with their original UIDs and create a
-missing dedicated ServiceAccount or headless Service. It refuses an unrelated
-existing ServiceAccount or foreign ownership. Stop the previous manager first.
-Haby prepares declared configuration before applying the target Deployment.
-There is no intermediate `PreviousSource` generation. A rollout is possible.
-Keep the previous source available to old Pods until they exit. See
-[direct adoption](../adr/0071-direct-plans-and-workload-adoption.md).
-
-### Render both authentication modes with one registration
-
-For an unauthenticated endpoint return a `ConfigurationObject` containing
-ordinary values. Even with a pinned formatter, this branch does not resolve a
-secret. Nested secret references, projected secrets and deferred values are
-invalid. For an authenticated endpoint return a root `ConfigurationDeferredValue`
-matching the pinned formatter. Validate its exact output and binding before
-material resolution. Both documents require authorization. Test different
-Component options against one confirmed Resource and read the saved documents
-again after restart. See [the rendering catalog](../../src/Haby.Application/ConfigurationRendering.cs).
-
-## 1. Credentialless Reference
-
-Start with the [status adapter](../../tools/Haby.Operator.Composition.Sample/CredentiallessReferenceAdapter.cs).
-It observes one synthetic status Resource. It has no client dependency,
-database-specific types, credential slots or formatter. Build the public
-composition and run the focused contract check from the repository root.
-
-```powershell
+~~~powershell
 dotnet build tools/Haby.Operator.Composition.Sample -p:RestoreLockedMode=true
-dotnet test tests/Haby.Application.Tests -p:RestoreLockedMode=true --filter "FullyQualifiedName~CredentiallessReferenceExampleTests|FullyQualifiedName~ResourceImportPreparationTests|FullyQualifiedName~ConfigurationRenderingCatalogTests|FullyQualifiedName~ResourceAcquisitionTests"
-```
+dotnet test tests/Haby.Application.Tests -p:RestoreLockedMode=true --filter "FullyQualifiedName~CredentiallessReferenceExampleTests"
+~~~
 
-The status example check uses generated JSON metadata, the public registration and the actual
-renderer. It checks an ordinary output and rejects a different output key,
-foreign identity and unknown fields. It runs without a Host, PostgreSQL or
-Kubernetes. The sample builds separately without test-assembly access.
+The [status adapter](../../tools/Haby.Operator.Composition.Sample/CredentiallessReferenceAdapter.cs)
+uses one synthetic service status, one typed Reference input and one ordinary
+JSON result. Its contract test runs the real renderer and rejects foreign
+identity, unexpected output keys and unknown fields. It runs in memory. The composition sample builds against public Haby
+contracts in a separate Web SDK project.
 
-Register the Resource and output contracts, a Provider codec and declaration,
-typed preflight, exact admission and read-only action, evidence validator and
-ordinary renderer. The Provider key identifies kind, configuration contract and
-implementation. The execution key also includes Resource type, acquisition mode
-and action contract. The output contract and key identify the one result the
-graph expects. Keep these stable and version typed formats when their meaning
-changes. Use the exact chosen configuration revision from the accepted Plan;
-an alias can point elsewhere by the time the action runs.
+Start a downstream Web SDK project with a reference to Haby.Operator.Host.
+Copy the status adapter into that project and change its declarations, client
+and typed evidence to match your service. Use its registration method in the
+composition callback. For example, with the sample file in the same project:
 
-For the sample, apply a `Provider` declaration with kind
-`sample.status-service/v1`, configuration contract `sample.status-config/v1`,
-implementation `sample.status-impl/v1`, properties `{"Site":"demo"}`, and
-`"secretRefs":{}`. Bind a Provider alias to its revision. Register a manifest
-Resource named `status` of type `sample.status/v1` with that alias and empty
-properties. Use this acquisitions file for the direct Plan.
+~~~csharp
+using Haby.Operator.Composition.Sample;
+using Haby.Operator.Host;
 
-```json
-{
-  "references": [{
-    "resource": "status",
-    "input": {
-      "format": "sample.status-input/v1",
-      "input": {"Name": "service-status"}
-    }
-  }]
-}
-```
+if (args.FirstOrDefault() == "operator-token-issue")
+    return await LocalOperatorIssuance.RunAsync(args[1..], Console.Out, Console.Error);
 
-Use the [public Plan, Commit and Execute sequence](staged-resource-acquisition.md#public-operator-sequence).
-Execute completes this Resource-only generation.
-The sample verifies the frozen target and the expected one-member group.
-Haby's `ResourceObservationAttempt.PrepareAsync` starts and marks that exact
-operation or recognizes its existing open marker. The adapter verifies its
-target, then publishes the typed result, identity association and evidence
-through `IResourceObservationAcceptance.CompleteAsync`. That boundary checks
-the whole group and stores the result atomically. Use a binding and Profile
-rule selecting renderer `sample.status-json/v1` to project the confirmed
-ordinary value into a document. Delivery still requires authorization for the
-selected document revision.
+await using var app = await OperatorHostApplication.BuildComposedMigratedAsync(
+    args, (services, _) => CredentiallessReferenceAdapter.Register(services));
 
-After an interrupted response, check the exact accepted receipt first. If the
-receipt is absent and the same open attempt is proven, a read-only adapter can
-observe again under current authority. A missing or mismatched attempt is a
-refusal. The example uses no mutation fallback.
+await app.RunAsync();
+return 0;
+~~~
 
-## 2. Shared Reference
+[The sample program](../../tools/Haby.Operator.Composition.Sample/Program.cs)
+also contains an stdin start/stop protocol, probe endpoint and fixture
+registrations for integration tests. Use the
+[local operator setup](alpha-operator-local.md) for a running catalog, operator
+credentials and CLI context. Use habyctl or the generated `ManifestOperator` client against the composed Host.
 
-The [shared service example](../../tools/Haby.Operator.Composition.Sample/ReferenceAdapter.cs)
-adds a typed sharing contract and a deferred rendering path. Compatible peers
-must agree on the verified identity and sharing decision. It declares real
-`SystemAccess` and `ApplicationDelivery` slots. The observer resolves the
-first slot for its exact Environment, Provider revision and secret version.
-The renderer binds the second slot to the exact output, render pin, options and
-formatter implementation. It resolves material only for authorized delivery.
-Document authorization and current shared-use authorization are both required;
-revoking the applicable use denies subsequent requests. Previously confirmed
-association or a saved rendering does not grant access.
+## 2. Bound Haby and adapter responsibilities
 
-The existing `Published_Reference_adapter_uses_stock_authenticated_intake_confirmation_delivery_and_restart`
-case exercises the separately built sample through public Host calls, including
-restart and delivery refusal after revocation.
-
-## 3. Import an existing Resource
-
-Read [PostgreSQL paired Import](../../src/Haby.PostgreSql/PostgreSqlImportAction.cs)
-with the [operator guide](267-postgresql-import.md). The stock Host already
-registers `AddPostgreSqlExistingPairImport`. The admitted database and login
-share one observation group. Prepare or reopen each exact member attempt, verify
-the external pair once, and publish both typed outputs, reservations and the
-protected application credential binding in one acceptance. Failure or uncertain
-acceptance never grants application access or permits an external repair.
-
-Accept protected named inputs through Plan intake only where the registered
-capability requires them. Use a credentialless Import only if its exact
-capability allows it. Keep raw material out of acquisition payloads, outputs,
-render pins and diagnostics. In a shared-use path, keep verification authority
-separate from any explicit `ApplicationDelivery` capability. A valid output
-from one producer does not enable another producer's renderer or use.
-
-`Existing_pair_with_administrator_owned_public_schema_imports_without_external_mutation_after_restart_and_lost_response`
-covers the real paired evidence, interruption, resume and no external mutation.
-
-## 4. Provision a new Resource
-
-Follow the stock [database Create action](../../src/Haby.PostgreSql/PostgreSqlDatabaseCreateAction.cs)
-and [paired Provision planning](../../src/Haby.PostgreSql/PostgreSqlPairPlanning.cs).
-Their exact action pins, reservations and output dependencies identify each
-effect. The database Restrict action, for example, requires the confirmed
-database identity from the Create producer before changing permissions.
-Start or prepare a durable attempt, commit its marker, then perform the
-specific mutation. Validate the response and conditionally record the
-confirmed result for that attempt. Keep the Provider's mutation semantics and
-identity checks in the typed adapter. Publish ordinary or confidential delivery
-through its explicitly supported output/renderer contracts.
-
-An unmarked interrupted attempt may be prepared again. An uncertain marked
-mutation must not repeat merely because the result is absent. The
-[standalone PostgreSQL database recovery](../../src/Haby.PostgreSql/PostgreSqlDatabaseRecovery.cs)
-is an audited, scoped assignment with a live identity/absence check. It cannot
-recover an arbitrary paired graph or replace typed dependent evidence.
-Adapters lacking an explicit reconciliation contract leave such operations
-for supported inspection and operator action. The case
-`Public_shared_database_delivery_formats_confirmed_import_and_provision_with_same_real_account`
-uses the stock Host and real PostgreSQL to verify publication and delivery from
-both producers. See
-[ADR-071](../adr/0071-direct-plans-and-workload-adoption.md) and
-[ADR-068](../adr/0068-one-active-execution-per-deployment.md) for the durable
-boundaries and current action authority requirements.
-
-## Recover an uncertain Provision effect
-
-Implement `IProvisionRecoveryHandler` for the exact registered Provision
-action and implementation. Register it alongside the normal action and typed
-output validator. A codec, action description or execution registration alone
-does not provide recovery support. See the [synthetic account example](../../tools/Haby.Operator.Composition.Sample/ProvisionRecoveryAdapter.cs).
-It passes the accepted key, pinned Provider revision, action payload and
-original attempt to the adapter. The read-only inspection uses the same service
-identity as the action. Its result has a safe identity and a typed output when
-the operation requires one.
-
-- Return `Confirmed` only when external evidence ties the effect to this
-  attempt. A matching name, password or grant does not establish that tie.
-- Return `Exists` for a compatible identity with verified access and output
-  and unknown origin. An operator must explicitly accept responsibility.
-  Return `Conflict` for known foreign or incompatible state and `Unknown`
-  when evidence, registration or credentials cannot establish a result.
-- Mark an `Absent` observation retry-safe only with a Provider-specific
-  guarantee that the earlier request cannot still take effect or that the
-  same external idempotency key prevents duplicate effects. PostgreSQL database
-  Create has no such opt-in. The sample's service boundary must positively
-  establish that the earlier request cannot finish.
-
-Haby ties the decision to the inspected identity, exact attempt and fresh
-catalog authority. It atomically stores the audit and typed result or a single
-retry authorization, keeping the original attempt evidence. A typed dependent
-operation can continue after accepted evidence. Operator acceptance does not
-create lifecycle or delivery authority. Ordinary Execute retains the only
-dispatch boundary. Exact decision replay reads the immutable receipt and does
-not probe or mutate the service again.
-
-The [operator recovery procedure](alpha-operator-local.md#explicit-recovery-of-one-uncertain-operation)
-and [ADR-072](../adr/0072-operator-assisted-provision-recovery.md) describe the
-supported public calls and PostgreSQL limits. The published sample project
-builds the typed adapter. The focused
-`Public_provision_recovery_keeps_original_attempt_and_advances_through_ordinary_execute`
-case supplies a controlled external service and calls the real public Host
-against an isolated PostgreSQL catalog.
-
-## Before handing off an adapter
-
-Run the fast checks above and add focused tests for your adapter. Use a
-public Host composition for the scenarios your integration supports.
-
-| Scenario | Evidence to collect |
+| Haby owns | The adapter owns |
 | --- | --- |
-| New database and existing database | Both paths deliver the expected database and login. Import performs zero writes. Compare the physical identity before and after. |
-| Update and restart | Reuse the same confirmed identity without repeating creation or asking for the same credential. Reject identity drift. |
-| Interrupted operation | Resume a read using the exact receipt or open attempt. For a write with unknown outcome, prove no blind retry. |
-| Configuration | Ensure ordinary output needs no credential. Check missing or revoked access denies confidential delivery. Inspect logs and previews for leaks. |
-| Mixed migration | Use one real rollout to check preserved UIDs, the new image, authorized configuration and persisted Applied. Test individual refusal cases below the cluster level. |
+| The whole Application, graph, immutable Plan and accepted generation | The typed Resource or exact group, direct dependency shapes, and typed action payloads |
+| Exact Provider selection, catalog ownership, reservation conflicts and the durable attempt journal | Physical identity, Provider-specific naming, external ownership checks and the effect of each operation |
+| Plan freshness, Commit, scope and output-selector validation, current authority and generation progress | The site's read-only observation or mutation, receipt verification, and eligible recovery evidence |
+| Workload adoption, rollout, readiness, Applied, Binding resolution and authorization for each delivered document | Interpretation of confirmed output, rendering options, and formatting the authorized application credential |
 
-The examples cover Bindings within one Application. See
-[Cross-Application exports](../adr/0073-declarative-resource-exports.md) for a
-consumer that also binds to a Resource owned by another Application. The Host
-validates that export, checks current ApplicationDelivery eligibility, and
-authorizes the consumer's document independently.
+Plan describes the effects and Check revalidates the frozen inputs. Commit
+accepts one exact Plan ID and rechecks
+the current admission conditions. Execute runs accepted operations. For
+Workloads, Submit and Wait remain separate actions for the same generation.
+Keep provisioning, import, rendering and Workload rollout at those existing
+boundaries. See [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md)
+and [ADR-075](../adr/0075-provider-isolation.md).
+
+Composition adds exact registrations to the stock Host. Register one adapter
+per exact key. Haby resolves a Provider kind, configuration contract and
+implementation. An action key also identifies Resource type, acquisition mode
+and action contract. The output has its own contract and key. Version each
+meaningful format change with an explicit identity. Keep parsing strict and use
+generated JSON metadata for production serialization.
+
+## 3. Work with scoped Resource inputs
+
+[ResourceOperationInputs](../../src/Haby.Application/ResourceOperationInputs.cs)
+identifies the exact revision and Environment, the current Resource key and
+its scoped members.
+
+- **Owned** has the Resource declaration, exact Provider pin and acquisition
+  request. Read properties and acquisition mode from this member. Haby
+  constructs the scope and holds the original frozen Plan.
+- **Members** contains the necessary direct Resource dependencies and explicit
+  acquisition-group members. Declare dependency metadata with
+  [ResourceTypeDefinition.Dependency](../../src/Haby.Manifest/ManifestContractCatalog.cs).
+  PostgreSQL Provision can include a same-Provider login that directly targets
+  its database. Treat the pair as one typed relationship. Independent pairs
+  remain separate even under the same alias.
+- **Pins** identify the Environment, Provider instance, exact configuration
+  revision and implementation, plus applicable pinned naming or placement
+  inputs. Runtime uses the accepted pins even if an alias now points elsewhere.
+  When a handler needs configuration, load the exact revision from the
+  configuration store. Use the same typed field and version checks at execution
+  that you use for admission and evidence.
+- **Credentials** are protected inputs or exact references with an owner and
+  purpose. Haby strips the acquisition credential from a foreign direct
+  dependency. Resolve only material required for this operation. Shared
+  `SystemAccess` supports a Provider operation. `ApplicationDelivery` is a
+  separate grant for authorized configuration. Keep material out of Plan
+  inputs returned to operators, action payloads, outputs, render pins and
+  diagnostics.
+
+**Owner identity.** `ApplicationId` is the logical name in the manifest's
+`metadata.id`. `Revision.ApplicationRecordId` is the catalog record ID.
+Keep using the record ID with the Environment and Resource key for catalog
+ownership, reservations and credentials. Use the logical name for comparisons
+required by the external service's typed contract.
+
+Haby supplies `inputs.ApplicationId` from the frozen declaration for planning,
+execution and reuse. `ForMember` preserves that name. Before calling the Import
+preparer, Haby resolves the requested immutable revision and supplies
+`request.ApplicationId` from that declaration. This internal value comes from
+the exact revision even if a caller includes a different name in its payload.
+A typed claimed service name remains an assertion to validate, and actual
+external identity and ownership still require their usual evidence. The
+built-in PostgreSQL pair and public Import sample verify exact record owner,
+frozen input and protected credential independently.
+
+Application Bindings, exports, unrelated Resources and Workloads remain with
+Haby. Use the declared dependency key and check its type and applicable exact
+Provider pin. Declare output dependencies using typed selectors to confirmed results.
+At execution, [AcceptedOperation](../../src/Haby.Application/ExternalOperationOutputs.cs)
+contains the scoped Inputs, the current Node, related Nodes and, if applicable,
+its exact ObservationGroup. Use `IExternalOperationOutputs.ConsumeAsync` with
+the consumer key and declared selector to read a dependency's confirmed
+result. A missing or mismatched direct dependency is a refusal. Unrelated
+Resources and Bindings never enter the choice.
+
+For a physical name, implement the naming policy from the exact scoped input.
+The optional PlannedName method exposes the claim in its Provider scope. Haby
+checks conflicts against other planned and retained claims. Execute checks
+physical availability and ownership at the external system. Complete managed
+groups may be added, reused or retained independently. A retained group
+preserves the original ownership, evidence, data and reservation. Haby checks
+active consumers before accepting retirement.
+
+## 4. Register the acquisition and reuse modes you support
+
+Every supported acquisition needs a Resource definition, versioned Provider
+configuration codec, declaration adapter, typed preflight and the exact action
+admission and execution registrations that its handlers implement. Publish
+an output contract and exact producer validator where the graph or delivery
+consumes a result. Register a renderer for a Resource whose output appears
+in configuration. The mode rows below add the following responsibilities.
+
+| Mode | Required for this mode | Optional capabilities |
+| --- | --- | --- |
+| Reference | Typed target, `IReadOnlyResourceObservationHandler` and IResourceReferenceOutputContract. Verify identity and record the scoped nonexclusive association with the observed result. | Typed sharing policy and a declaration of shared `SystemAccess` or `ApplicationDelivery` where supported. The [shared Reference sample](../../tools/Haby.Operator.Composition.Sample/ReferenceAdapter.cs) adds both. |
+| Import | `IResourceImportPreparer` for the exact typed input and selected members, `IReadOnlyResourceImportHandler` and IResourceObservationOutputContract. Observe the existing object or pair and accept the group atomically with its evidence and required credential binding. | Credentialless input only with SupportsCredentialless. Explicit management capabilities, live reuse verification where needed and shared output delivery are separate registrations. The [Import sample](../../tools/Haby.Operator.Composition.Sample/ImportAdapter.cs) uses the shared Reference sample's Provider codec and declaration. |
+| Provision | Exact admission and `IDurableActionHandler` for each actual write, with explicit dependencies, durable dispatch markers and confirmation. Supply typed results when the graph needs evidence. | `IDurableResourcePlanComposer` for configuration-dependent pure graph composition, planned-name projection and `IProvisionRecoveryHandler` for supported exact effects. See the [database Create action](../../src/Haby.PostgreSql/PostgreSqlDatabaseCreateAction.cs) and [typed recovery sample](../../tools/Haby.Operator.Composition.Sample/ProvisionRecoveryAdapter.cs). |
+| Reuse | Preserve the direct original management identity and confirmed output. For supported managed updates, implement the exact `IDurableResourceReusePolicy` for accepted and target scoped inputs. Keep pure evidence validation on the original output contract. | Opt in to addition or Retain with the corresponding policies. Register `IDurableResourceReuseVerifier` when later use requires a live read, such as imported-pair identity and access checks. Implement `VerifyGroupAsync` for an exact multi-member observation. |
+
+Use the same Resource type and output shape for new and existing installations
+when the service represents the same kind of Resource. Register Provision and
+Import as distinct action keys. Select the intent at Plan intake. A failed
+verification therefore leaves the external object untouched and the operator
+can correct the inputs explicitly. For protected Import, declare a credential
+slot and put its material in a named Plan input. Credentialless Import and
+Reference are separate acquisition choices.
+
+IResourceImportPreparer.PrepareAsync receives the request and a dictionary
+of the exact selected Resource declarations. Validate the selected keys,
+typed properties and direct relationship against that dictionary. Its count
+can prove the size of that selected group. Whole-Application Resource counts,
+Workload or Binding scans and Profile queries have no place in Import.
+Admission and execution use ResourceOperationInputs and the exact operation
+group. Validate options through `ConfigurationRendererContract.ValidateOptions`
+when Haby constructs and revalidates the render pin. Invalid options refuse
+that configuration even when Import preparation succeeds.
+
+Reuse checks use confirmed original evidence. Pure validation compares the
+pinned source and target. A live verification capability performs a bounded
+read outside catalog transactions before later use under current authority.
+A saved receipt or configuration document carries provenance, while new
+authorization checks remain at the action or delivery boundary.
+
+## 5. Trace a registration to delivered configuration
+
+1. **Register the adapter.** The status sample's Register method adds the
+   Resource and output definitions, codec, declaration and preflight, exact
+   admission, observer and output validator, and the renderer contract and
+   implementation. It uses ordinary output. For confidential configuration,
+   also register the formatter contract, its implementation identity and
+   `IConfigurationResolutionBinding`, as the shared Reference sample does.
+2. **Apply the Provider and bind an alias.** For the status sample, declare
+   kind `sample.status-service/v1`, configuration contract `sample.status-config/v1`
+   and implementation `sample.status-impl/v1`, with properties {"Site":"demo"}
+   and empty secretRefs. Apply the Provider and bind `status.primary` to its exact
+   revision using [checked alias administration](alpha-operator-local.md#exact-provider-checks-and-checked-alias-administration).
+   The Host freezes that resolution when it creates the Plan.
+3. **Import an Application manifest.** Set `metadata.id` to `service-status`.
+   The sample's typed Reference target name must match that logical ID.
+   Declare status with type
+   `sample.status/v1`, Provider alias `status.primary` and empty properties.
+   Bind the desired Component to the local status Resource. Use a
+   [Profile rule](134-profile-operator-path.md) for the Component's binding
+   slot that selects `sample.status-json/v1` and projects the result into the
+   settings document. For a cross-Application Binding, the consumer declares the
+   export reference and Haby validates it under [ADR-073](../adr/0073-declarative-resource-exports.md).
+4. **Create and commit the exact Plan.** The status acquisition file is:
+
+   ~~~json
+   {
+     "references": [{
+       "resource": "status",
+       "input": {
+         "format": "sample.status-input/v1",
+         "input": {"Name": "service-status"}
+       }
+     }]
+   }
+   ~~~
+
+   Select the Environment in the operator context. Use the imported Application
+   record ID and revision. Review the saved operations and commit the Plan ID
+   returned by Create. Check is optional. For an update, use
+   `--expected-generation` with the current desired generation. Omit acquisition
+   entries for unchanged confirmed Resources.
+
+   ~~~text
+   habyctl plan create <application-record-id> <revision> --expected-absence --acquisitions status-acquisitions.json
+   habyctl plan check <plan-id>
+   habyctl plan commit <plan-id>
+   habyctl deployment generation execute <deployment-id> <generation>
+   habyctl deployment generation get <deployment-id> <generation>
+   ~~~
+
+5. **Observe or dispatch.** For Reference or Import, check the exact accepted
+   target, mode, group, scoped Nodes and pinned ownership. First return any
+   existing accepted receipt. Prepare or reopen the marked attempt for **each**
+   group member before reading the external system. Use the returned failure
+   if an attempt cannot be prepared. Verify the group once, then call
+   `IResourceObservationAcceptance.CompleteAsync` once with all member
+   confirmations, the evidence, exact associations or reservations, and any
+   protected credential binding. The
+   [stock pair action](../../src/Haby.PostgreSql/PostgreSqlImportAction.cs)
+   shows this order. The status sample uses a one-member Reference group.
+   Provider preflight and later reuse verification are separate read-only
+   checks outside this acquisition attempt. A Provision write uses its own
+   durable dispatch marker and verified result for that exact attempt.
+   Execute reaches Applied for a successful Resource-only generation. With
+   Workloads, continue from ResourcesReady with
+   [explicit Workload advance](staged-resource-acquisition.md#public-operator-sequence).
+6. **Render and deliver.** The renderer receives the confirmed binding output,
+   frozen Provider and options. Return an ordinary `ConfigurationObject` for
+   unauthenticated values. For confidential output, return a root
+   `ConfigurationDeferredValue` tied to the exact formatter; the delivery
+   path validates the binding and pin before it resolves material. In the
+   [shared delivery example](credentialless-import-shared-delivery.md#registering-a-shared-delivery-producer),
+   explicitly allow the exact producing actions and select the `ApplicationDelivery`
+   slot. An authorized consumer receives the selected document revision.
+   Current document and shared-use authority are checked together. For a
+   Resource-only deployment, use [authorized configuration delivery](148-authorized-configuration-delivery.md).
+   A Workload uses the confirmed runtime publication and its own authorized
+   recipient.
+
+## 6. Handle refusals and interrupted effects
+
+Reject unsupported type, format, identity or dependency during pure admission.
+Missing pinned configuration or credentials refuse the action through the
+typed execution outcome. Use bounded diagnostics without input contents,
+secrets or raw external error messages. Distinguish an unavailable pre-dispatch
+input, definite rejection and uncertain dispatched mutation. Preserve the
+attempt and its marker so operators can inspect the resulting state.
+
+A read-only Reference or Import may re-observe the same open attempt under
+current authority. Return the existing receipt on an exact accepted replay.
+A changed Plan requires new admission and its own protected inputs. After
+Commit, any new proposal targets the current desired generation and Haby
+checks whether that generation can be superseded. Active execution or
+unresolved effects require the existing recovery path. See
+[ADR-068](../adr/0068-one-active-execution-per-deployment.md).
+
+### Recover an uncertain Provision effect
+
+Register `IProvisionRecoveryHandler` alongside the exact Provision action and
+its output validator. The [contract](../../src/Haby.Application/ProvisionRecovery.cs)
+passes the accepted operation, pinned scoped evidence and original attempt.
+The handler inspects the external identity using the same authorized Provider
+and a read-only operation.
+
+- Confirmed requires external evidence that ties the effect to that attempt.
+  An object that matches only the name or credentials is insufficient.
+- Exists means the object is compatible, with verified identity and required
+  output, while its origin remains unknown. An operator must explicitly accept
+  it. Conflict is known incompatible or foreign state. Unknown leaves the
+  effect unresolved when the adapter lacks sufficient evidence or authority.
+- Absent enables a single ordinary Execute retry only if the adapter proves
+  the earlier request cannot still succeed, or the same external idempotency
+  key prevents another effect. The stock PostgreSQL Create path does not offer
+  that retry guarantee.
+
+Haby rechecks the inspected identity, attempt and authority before storing
+the result or one retry decision. It keeps exact historical evidence and
+returns the original decision on replay. Operator acceptance does not
+grant application delivery authority. Use the
+[operator recovery procedure](alpha-operator-local.md#explicit-recovery-of-one-uncertain-operation)
+and [ADR-072](../adr/0072-operator-assisted-provision-recovery.md). The stock
+standalone PostgreSQL assignment has narrower evidence rules; adapters with
+typed dependents supply the required evidence rather than relying on that
+legacy exception.
+
+## 7. Test the production paths at the smallest useful level
+
+Follow [ADR-069](../adr/0069-simple-designs-and-execution-cost.md#test-the-production-behavior).
+Use the production decision point. A controlled service client, clock or
+fault hook can exercise the case. A second planner, executor or operator
+service cannot verify the shipped decision.
+
+| Level | Smallest useful check |
+| --- | --- |
+| Pure contract | Compare local actions and reuse before and after adding a second independent group under one alias, an unrelated Binding or a foreign Provider. Refuse a missing dependency or wrong alias in a directly coupled pair, invalid render options and invalid output. When porting a legacy owner check, also refuse an external owner bound to a different exact record. The [PostgreSQL comparison](../../tests/Haby.PostgreSql.IntegrationTests/PostgreSqlPairPlanningTests.cs) invokes the real admission and composition without a database. |
+| Public Host with owned catalog | Plan, Commit and Execute through the generated client. Check the exact group membership, restart between marking and accepting, confirm the same attempts once, and verify authorized delivery. [Reference admission](../../tests/Haby.PostgreSql.IntegrationTests/OperatorReferenceAdmissionTests.cs) uses a separately built non-friend composition. |
+| Real external boundary | Verify the actual external effect and expected refusal. For PostgreSQL use the owned fixture and [stock execution and read-only rejection](../../tests/Haby.PostgreSql.IntegrationTests/OperatorExecutionIntegrationTests.cs). Check ambiguity and exact recovery in the [Provision recovery test](../../tests/Haby.PostgreSql.IntegrationTests/OperatorProvisionRecoveryTests.cs). |
+| Workload delivery, if supported | Check real rollout and authorized runtime configuration where those are the guarantee. Use a narrow fixture for each refusal, including missing credentials, a foreign target, revoked delivery and prior-effect uncertainty. |
+
+The shared PostgreSQL fixture, production checkpoints, restart and
+backup/restore checks remain available. The private checkpoint simulator,
+its gRPC contract and its test provisioner were removed. The ordinary and
+installed PR checks retain their required non-PostgreSQL gates. Full
+PostgreSQL execution follows the [qualification policy](postgresql-block-qualification.md).
+
+## 8. Migrate an adapter from the previous main to #411
+
+Use the table when porting from the main preceding #411. Compare your
+prepared input and execution evidence to the exact owner and selected group
+before enabling a migrated registration.
+
+| Previous C# or integration | #411 |
+| --- | --- |
+| IDurableActionAdmissionHandler.Validate(resourceId, resource, inputs) and Plan(resourceId, resource, inputs) | Validate(ResourceOperationInputs inputs) and Plan(ResourceOperationInputs inputs). Read `inputs.Resource` and inputs.Owned. |
+| Typed handler PrepareNode(id, resourceId, resource, inputs) | PrepareNode(id, inputs). The typed Prepare(declaration, references) hook remains. |
+| IDurableResourcePlanComposer.ValidateGraph(spec, resource, inputs, configuration, graph) | ValidateGraph(inputs, configuration, nodes). The inputs and nodes are scoped, with configuration pinned. Validate and Plan receive the same scoped inputs and configuration. |
+| Execution reading `accepted.Inputs.Providers`, `accepted.Spec` or `accepted.Graph.ObservationGroups` | Use `accepted.Inputs.Owned`, Members, `accepted.Provider`, `accepted.Node`, `accepted.Nodes` and accepted.ObservationGroup. Match the exact group members and credential owner. Use a typed selector for confirmed dependency output. |
+| IResourceImportPreparer.PrepareAsync(request, spec, token) | PrepareAsync(request, resources, token). Validate the exact selected Resource declarations and their typed direct relationship. Return a credentialless group or identify the selected credential-owning member. Haby attaches the protected input. |
+| Reuse, addition, retention and naming policies take whole manifests and planning inputs | Compare CanReuse(accepted, target, configuration) using scoped original and target. CanAdd and CanRetain take one scope plus a set of existing or remaining member IDs, respectively. SameNames(original, proposed) compares scoped naming inputs. PlannedName(inputs) is optional. |
+| Whole-manifest logical owner lookups | Compare the typed claim with authoritative `inputs.ApplicationId` during admission and execution, or `request.ApplicationId` in Import preparation. Keep catalog ownership on the exact `ApplicationRecordId`. |
+| Provider code reading Profiles or Binding options from the whole Application | Keep projection choices in the Host. Configure renderer defaults and validate options on ConfigurationRendererContract. |
+| Bounded membership opt-in and aggregate CanReuse helper | Remove `RequiresBoundedMembershipTransition`, `AllowsBoundedMembershipTransition` and aggregate calls. Keep exact per-Resource policies and complete group validation. |
+| `ICheckpointDatabaseProvisioner`, `PostgreSqlCheckpointExecutor`, `InMemoryDesiredStateStore` and the private Checkpoint RPC | Port callers to the production Host or its current durable action, observation and recovery interfaces. Production checkpoints and the stock Provider compatibility/preview capability remain separate. |
+| Older ChangeSet or staged ImportRequest tooling | Submit one direct immutable Plan with typed acquisition inputs and any protected material supplied separately. Commit the Plan ID and use ordinary Execute. |
+
+For a typed handler, the node factory migration is:
+
+~~~csharp
+// Previous main
+public override IReadOnlyList<DurableOperationNode> Plan(
+    ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) =>
+    [PrepareNode(OperationId.Create(resourceId.Value + "-create"), resourceId, resource, inputs)];
+~~~
+
+~~~csharp
+// #411
+public override IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs) =>
+    [PrepareNode(OperationId.Create(inputs.Resource.Value + "-create"), inputs)];
+~~~
+
+If the adapter contract requires its typed service name to match the Haby
+logical Application ID, compare the already decoded value in admission:
+
+~~~csharp
+if (input.ServiceName != inputs.ApplicationId.Value) return false;
+~~~
+
+Use the enriched request in Import preparation and return a typed refusal
+before accessing the external target:
+
+~~~csharp
+if (request.ApplicationId is not { } applicationId || input.ServiceName != applicationId.Value)
+    return new(ResourceImportPreparationStatus.ImportNotSupported);
+~~~
+
+`ServiceName` is an example field in the adapter's typed payload. The status
+sample implements the same comparison with `Target.Name`. Use the field your
+contract defines. At execution, look up the accepted operation using the
+durable operation key.
+The previous accepted object exposed the whole graph. With #411, select the
+scope and exact input directly:
+
+~~~csharp
+var accepted = await outputs.FindAcceptedAsync(operation.Key, token);
+if (accepted is null)
+    return new(DurableExecutionOutcome.InputUnavailable, operation);
+
+var pin = accepted.Provider;
+var owned = accepted.Inputs.Owned;
+var group = accepted.ObservationGroup;
+~~~
+
+Pass the pin and exact owner to typed configuration and credential resolution.
+For a validated read-only group with no accepted receipt, collect the marked
+attempts before the external read:
+
+~~~csharp
+var attempts = new Dictionary<OperationId, Guid>();
+foreach (var id in group.Operations)
+{
+    var key = operation.Key with { OperationId = id };
+    var (attemptId, failure) = await ResourceObservationAttempt.PrepareAsync(
+        journal, key, clock, token);
+    if (attemptId is not { } attempt)
+        return failure!;
+
+    attempts.Add(id, attempt);
+}
+~~~
+
+After the group read, use those exact IDs in `ObservationOperationConfirmation`
+records and submit one CompleteAsync call. This code applies to Reference and
+Import. Unknown Provision outcomes follow the audited recovery path.

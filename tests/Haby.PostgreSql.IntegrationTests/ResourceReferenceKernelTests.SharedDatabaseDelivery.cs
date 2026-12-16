@@ -212,9 +212,9 @@ public sealed partial class ResourceReferenceKernelTests
         public bool SupportsCredentialless => true;
 
         public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
-            NormalizedManifestSpec spec, CancellationToken token)
+            IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
         {
-            if (!spec.Resources.TryGetValue(Referenced, out var resource) || resource.Type != DeliveryType ||
+            if (!resources.TryGetValue(Referenced, out var resource) || resource.Type != DeliveryType ||
                 JsonSerializer.Deserialize(request.Input.Json, SharedDatabaseJson.Default.SharedDatabaseInput) != new SharedDatabaseInput(name))
                 return new(ResourceImportPreparationStatus.InvalidInput);
             if (await observe(token) is not { } oid) return new(ResourceImportPreparationStatus.SecretUnavailable);
@@ -229,9 +229,8 @@ public sealed partial class ResourceReferenceKernelTests
         : SharedDatabaseAction(ResourceAcquisitionMode.ImportUseAndRetain, services, observe, null), IReadOnlyResourceImportHandler,
             IDurableResourceReusePolicy
     {
-        public bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
-            DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            accepted.Resources.TryGetValue(resource, out var previous) && target.Resources.TryGetValue(resource, out var next) &&
+        public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration) =>
+            accepted.Owned.Declaration is var previous && target.Owned.Declaration is var next &&
             previous.Type == next.Type && previous.ProviderRef == next.ProviderRef && previous.DeletionPolicy == next.DeletionPolicy &&
             previous.Properties.Equals(next.Properties);
     }
@@ -251,13 +250,14 @@ public sealed partial class ResourceReferenceKernelTests
             resource.Properties.Members.GetValueOrDefault("name") is ConfigurationString { Value: var name }
                 ? new((inputs.Naming.Policy.Prefix ?? "") + name) : null;
 
-        public override IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs)
+        public override IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
+            var resourceId = inputs.Resource;
             var id = OperationId.Create(resourceId.Value + "-database");
-            if (mode == ResourceAcquisitionMode.Provision) return [PrepareNode(id, resourceId, resource, inputs)];
-            var provider = inputs.Providers.Resource(resourceId);
+            if (mode == ResourceAcquisitionMode.Provision) return [PrepareNode(id, inputs)];
+            var provider = inputs.Owned.Provider;
             return [new(id, resourceId, Key, new(provider.Environment, provider.Instance, provider.Configuration, provider.Implementation.Value),
-                inputs.Acquisitions.Resource(resourceId).Input!, []) { RequiresExternalOutput = true, RequiredOutput = OutputIdentity }];
+                inputs.Owned.Acquisition.Input!, []) { RequiresExternalOutput = true, RequiredOutput = OutputIdentity }];
         }
 
         public override async ValueTask<DurableExecutionResult> ExecuteTypedAsync(DurableOperation operation, SharedDatabaseInput? input, CancellationToken token)

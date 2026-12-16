@@ -15,12 +15,27 @@ public static class PostgreSqlResourceNaming
     internal static bool ValidRoleName(string? value) => value is not null && !value.StartsWith("pg_", StringComparison.Ordinal) &&
         System.Text.RegularExpressions.Regex.IsMatch(value,
             @"\A(?:haby_a_[a-f0-9]{48}|[a-z][a-z0-9_]{0,23}haby_a_[a-f0-9]{32})\z");
-    public static bool SameNames(NormalizedManifestSpec spec, ManifestLocalId resource, ResourceNamingPolicy original, ResourceNamingPolicy proposed)
+    internal const string DatabaseReservationNamespace = "postgresql.database";
+
+    internal static ProviderResourceReservation ProvisionName(ResourceOperationInputs inputs)
+    {
+        var policy = inputs.Owned.Provider.ResourceNaming().Policy;
+        var owner = new ManagedResourceKey(inputs.Environment, inputs.Revision.ApplicationRecordId, inputs.Resource);
+        return inputs.Owned.Declaration.Type == Haby.Manifest.PostgreSqlDatabaseContract.Id
+            ? Claim(inputs, DatabaseReservationNamespace, Database(PostgreSqlDatabaseCreateValidation.Name(inputs.Owned.Declaration) ?? "", policy))
+            : Claim(inputs, PostgreSqlApplicationLoginAction.RoleReservationNamespace, Role(owner, policy));
+    }
+
+    internal static ProviderResourceReservation Claim(ResourceOperationInputs inputs, string scope, string? name) =>
+        name is null ? throw new InvalidDataException("A planned Resource name is unavailable.") :
+            new(inputs.Owned.Provider.Instance, inputs.Environment, inputs.Revision.ApplicationRecordId, inputs.Resource, scope, name);
+
+    public static bool SameNames(NormalizedResource resource, ResourceNamingPolicy original, ResourceNamingPolicy proposed)
     {
         if (!Supports(original) || !Supports(proposed)) return false;
-        if (spec.Resources[resource].Type == Haby.Manifest.PostgreSqlDatabaseContract.Id)
+        if (resource.Type == Haby.Manifest.PostgreSqlDatabaseContract.Id)
         {
-            var declared = PostgreSqlDatabaseCreateValidation.Name(spec.Resources[resource]);
+            var declared = PostgreSqlDatabaseCreateValidation.Name(resource);
             return declared is not null && Database(declared, original) == Database(declared, proposed);
         }
         // A generated name always embeds the complete prefix. Equal policies give equal names;

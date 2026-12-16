@@ -134,10 +134,10 @@ Issue #174 completed the required integrated operator-update checkpoints on main
 - [x] Support one Application per ChangeSet with ExpectedGeneration preconditions, exact new Plan inputs, atomic desired-state acceptance and explicit execution of a reuse-only next generation from a fully applied baseline. Deferred apply remains separate.
 - [x] Preserve stable identities and confirmed management of unchanged database/login Resources with the exact same Provider configuration revision. Reuse the existing database, role and credential through original confirmed evidence, without repeating creation, generation or privilege work. Catalogs without management records are not backfilled.
 - [x] Admit the bounded #160 mixed update: reuse the unchanged managed PostgreSQL pair and create one independent unused standalone database on the same exact Provider revision. Later reuse retains direct original sources (pair=1, added database=2), without replaying old work. [Runbook and completion boundary](docs/development/158-resource-reuse-generation-updates.md#mixed-reuse-and-create-160).
-- [x] Admit one independent database/application-login pair per update, reusing every previous managed Resource with exact Resource-scoped producers, isolated credentials and direct original sources ([issue #168](docs/development/168-independent-database-login-pair.md)). General dependencies on reused outputs remain unsupported.
+- [x] Admit independent database/application-login pair additions with exact Resource-scoped producers, isolated credentials and direct original sources ([issue #168](docs/development/168-independent-database-login-pair.md)). General dependencies on reused outputs remain unsupported.
 - [x] Support adding/removing Components and local Bindings in a new ManifestRevision with the unchanged managed Resource set and exact Provider revision ([issue #162](docs/development/162-component-binding-generation-updates.md)). New Components/Bindings receive configuration; removed ones do not participate in the new generation. Kubernetes object creation/removal remains P3 work.
 - [x] Admit retained removal and compatible same-key reintroduction of the #160 independent standalone database while keeping the managed pair declared, with explicit immutable generation membership, stable management/original source, unchanged data/privileges and retained name ownership ([issue #164](docs/development/164-retained-resource-reintroduction.md)).
-- [x] Extend retained removal and compatible same-key return to both Resources of one independent database-owner pair while another original pair remains declared, preserving original source/evidence, names, credentials and old exact grants ([issue #170](docs/development/170-retained-independent-pair.md)). Half-pair/last-pair/all-Resource removal, ownership transfer, destructive deprovisioning and retained-name release remain unsupported.
+- [x] Extend retained removal and compatible same-key return to whole independent database-owner pairs, preserving original source/evidence, names, credentials and old exact grants ([issue #170](docs/development/170-retained-independent-pair.md)). Half-pair removal, ownership transfer, destructive deprovisioning and retained-name release remain unsupported.
 - [x] Admit application-version and supported configuration changes; materialize exact new-generation document revisions while previous documents and grants remain scoped to their original revisions until explicit revocation.
 - [x] Support configuration-only generations for the same ManifestRevision when explicitly accepting changed supported Profile/default inputs through a new Plan and Commit. Assignment/default changes alone never mutate accepted generations. [Issue #166 operator path and bounded evidence](docs/development/166-configuration-only-generations.md). Do not couple logging-profile changes to an Application release or promise hot reload in a running process; configuration delivery and P3 restart/rollout are separate concerns.
 - [x] Verify refusal of unsupported existing-Resource mutations, including database-name changes, Provider-instance changes and credential substitution, at their actual import, planning and original-evidence boundaries ([issue #172 evidence matrix](docs/development/172-resource-mutation-refusal.md)). Saved alias changes stale existing Plans; new planning cannot authorize rebinding. Only explicitly supported adapter changes are admitted; no automatic data migration, rotation, replacement or destructive deprovisioning.
@@ -147,9 +147,13 @@ Implement the checkpoint sequentially: first reuse unchanged Resources across
 generations, then Resource additions and Component/Binding changes with retained
 removals, then configuration-only generations, and finally P3 image rollout and
 credential/configuration transfer. Detailed contracts require accepted ADRs before
-implementation. The current update profile admits unchanged managed pair
-reuse plus one independent standalone database addition per update, and changed Component/local Binding sets over unchanged managed Resources,
-with a new ManifestRevision, plus explicit same-revision acceptance of changed supported Profile/assignment/default inputs. Bounded standalone and complete independent-pair removal/reintroduction retain direct original provenance even through multiple absent generations. One new independent database/login pair per update is also supported; new logins on existing databases and general dependencies on reused outputs remain refused.
+implementation. The current update profile admits
+independent additions and retention of complete managed groups in the same UPDATE,
+including a Resource-free target or adding the first group after one. Compatible
+return retains direct original provenance. Component/local Binding changes use
+a new ManifestRevision, and supported Profile/assignment/default changes may
+be accepted on the same revision. New logins on existing databases and general
+dependencies on reused outputs remain refused.
 
 This checkpoint supplies the update foundation for P3 rollout; it does not claim
 arbitrary Resource evolution, destructive Application/data deletion, automatic
@@ -299,7 +303,11 @@ capabilities, not prerequisites for this milestone.
 - [x] Accept [ADR-070](docs/adr/0070-application-parameters.md) for Application parameters. One definition, Component defaults, two operator scopes, atomic object replacement and explicit JSON projections. No Liquid or Environment-wide assignments.
 - [x] Deliver [Application parameters](docs/development/application-parameters.md) through #373–#377. [PR #404](https://github.com/hamstix/haby/pull/404) qualified typed delivery across updates and published [operator guidance](docs/development/application-parameter-assignments.md).
 - [x] Accept [ADR-073](docs/adr/0073-declarative-resource-exports.md) for declarative Resource exports between Applications.
-- [ ] [#405](https://github.com/hamstix/haby/issues/405) Implement same-Environment exports through `spec.exports` and `application-export` Bindings. Resolve confirmed outputs from the Applied owner, pin dependencies in the consumer Plan, enforce shared application credential and delivery checks, and protect active consumers. Use ordinary automated deployments without a separate grant step.
+- [x] [#405](https://github.com/hamstix/haby/issues/405) Implement same-Environment exports through `spec.exports` and `application-export` Bindings. Resolve confirmed outputs from the Applied owner, pin dependencies in the consumer Plan, enforce shared application credential and delivery checks, and protect active consumers. Use ordinary automated deployments without a separate grant step.
+- [x] Accept [ADR-074](docs/adr/0074-developer-configuration-pull.md) for developer configuration snapshots.
+- [ ] After #405, [isolate Resource Provider inputs and simplify PostgreSQL (#410)](https://github.com/hamstix/haby/issues/410) under [ADR-075](docs/adr/0075-provider-isolation.md). Haby supplies only the operation group and direct dependencies. Preserve local planning and reuse when unrelated Resources or Bindings change.
+
+- [ ] After #410, deliver [habydev pull (#408)](https://github.com/hamstix/haby/issues/408) as a Native AOT .NET Tool. Resolve only the current Applied configuration with Environment-scoped developer access. Keep personal contexts in `~/.haby/dev.yaml` and one shared Component map in `.haby/development.json`. Overwrite only Git-ignored, untracked files without printing secrets.
 
 ### Accepted existing Workload adoption and Resource authority
 
@@ -557,7 +565,7 @@ operating profiles it supports; completing a pilot alone is insufficient.
 - **Public API:** stable versioned REST/gRPC contracts and client/compatibility policy follow the mutable internal alpha operator surface.
 - **UI:** MudBlazor administration after the useful CLI/API path; navigation Folders follow stable UI views. Folders never imply identity, configuration or permission inheritance.
 - **Distribution:** versioned images/packages, installation and empty-environment rehearsals, supported-version matrix, vulnerability handling and documented upgrade/reset boundaries.
-- **Later integrations:** external secret stores, developer delivery sessions, ConfigMap/Secret/HTTP/optional Consul publication and Kubernetes CRD operator mode remain future capabilities. None is silently implemented or newly required for P2.
+- **Later integrations:** external secret stores, ConfigMap/Secret/HTTP/optional Consul publication and Kubernetes CRD operator mode remain future capabilities. None is silently implemented or newly required for P2.
 
 Detailed historical capability lists remain in the
 [archived roadmap](docs/history/roadmap-before-delivery-milestones.md).
@@ -586,8 +594,10 @@ See [CONTRIBUTING](CONTRIBUTING.md),
 **Functional queue** (after #377)
 
 1. [#405](https://github.com/hamstix/haby/issues/405) Declarative Resource exports between Applications.
-2. [#386](https://github.com/hamstix/haby/issues/386) One installation-wide secret protection policy with replaceable master-key encryption.
-3. [#301](https://github.com/hamstix/haby/issues/301) Remove a Reference through an ordinary manifest update.
+2. [#410](https://github.com/hamstix/haby/issues/410) Isolate Resource Provider inputs and simplify PostgreSQL.
+3. [#408](https://github.com/hamstix/haby/issues/408) Pull Applied configuration for local development with `habydev`.
+4. [#386](https://github.com/hamstix/haby/issues/386) One installation-wide secret protection policy with replaceable master-key encryption.
+5. [#301](https://github.com/hamstix/haby/issues/301) Remove a Reference through an ordinary manifest update.
 
 Block qualification for #384 and #327 proceeds separately.
 

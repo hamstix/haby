@@ -63,9 +63,12 @@ internal static class GenerationPresentation
                 reply.Progress is
                 {
                     ConfigurationOnly: true, RequiresSeparateWorkloadAdvance: false,
-                    Generation: > 0, Total: 0, ReusedResources: 0, RetainedResources: 0, ReintroducedResources: 0,
-                    ResourcesReady: { ActiveResources: 0, RetainedResources: 0, OriginalResults: 0 }
-                };
+                    Generation: > 0, Total: 0, ReusedResources: 0, RetainedResources: >= 0, ReintroducedResources: 0,
+                    ResourcesReady: { ActiveResources: 0 } resourceProof
+                } emptyProgress &&
+                resourceProof.RetainedResources == emptyProgress.RetainedResources &&
+                (emptyProgress.RetainedResources == 0 ? resourceProof.OriginalResults == 0 :
+                    resourceProof.OriginalResults >= emptyProgress.RetainedResources);
             var emptyStage = emptyWorkloadStage || configurationOnly;
             if (reply.Progress is not { } p || p.ConfigurationOnly != configurationOnly ||
                 !emptyStage && p.Total <= 0 && p.ReusedResources <= 0 || p.Completed != p.Total ||

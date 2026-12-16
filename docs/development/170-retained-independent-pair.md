@@ -76,18 +76,17 @@ old B grants cannot retrieve the returned consumer's new artifact.
 
 Half-pair removal/return, a new key for either peer, retained-name claims, swapped
 database selectors, changed inputs/policies, Provider rebinding, standalone-to-pair
-promotion and ownership transfer refuse. The bounded removal retains one original
-complete pair while another original compatible pair remains active. Last-pair,
-all-Resource and whole-Application removal remain unsupported. Earlier standalone
-retention/addition, pair addition, reuse and configuration-only paths remain available.
+promotion and ownership transfer refuse. [ADR-075](../adr/0075-provider-isolation.md#managed-update-membership)
+allows retaining several complete groups together, even when the target has no
+active Resources. Removing the Application and deleting physical Resources
+remain unsupported.
 
 An independent standalone database has its own lifecycle even if it was declared
 when B was created. For example, A at generation 1, standalone S at 2 and B at 3
 may retain S and B in either order while A remains unchanged. Their direct sources
 stay A=1, S=2 and B=3 through further absence and compatible return. B's closure
 does not require S to remain declared; S still requires its own exact policy,
-management, evidence and name ownership. This does not admit removal of another
-original pair or weaken half-pair/name/ownership guards.
+management, evidence and name ownership. The same scoped checks apply if both complete pairs are retained together.
 
 ## Catalog and evidence boundary
 

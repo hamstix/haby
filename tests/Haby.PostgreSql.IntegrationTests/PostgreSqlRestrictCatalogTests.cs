@@ -247,7 +247,8 @@ public sealed partial class PostgreSqlRestrictTests
         var scenario = await Prepare(); Assert.Equal(DurableExecutionOutcome.Succeeded, (await Execute(scenario, false)).Outcome);
         await using (var read = Services(scenario.Connection))
         {
-            var accepted = (await read.GetRequiredService<IExternalOperationOutputs>().FindAcceptedAsync(scenario.Restrict, default))!;
+            await using var catalog = Context(scenario.Connection);
+            var accepted = (await PostgreSqlExternalOperationOutputs.AcceptedAsync(catalog, scenario.Restrict, default))!;
             var node = accepted.Node;
             var altered = mode switch
             {

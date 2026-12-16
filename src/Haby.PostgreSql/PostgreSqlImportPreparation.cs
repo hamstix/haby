@@ -36,16 +36,13 @@ public sealed class PostgreSqlImportPreparer(IProviderAliasResolver aliases, Pos
     }
 
     public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
-        NormalizedManifestSpec spec, CancellationToken token)
+        IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
     {
         if (DecodeNames(request.Input) is not { } names) return new(ResourceImportPreparationStatus.InvalidInput);
-        if ((spec.Resources.Count != 2 || spec.Components.Values.Any(x => x.Workloads.Count > 0)) && request.CredentialSlot != CredentialSlot.Name)
+        if (resources.Count != 2 || request.CredentialSlot != CredentialSlot.Name)
             return new(ResourceImportPreparationStatus.ImportNotSupported);
-        var selectedResources = request.SelectedResources?.ToHashSet();
-        if (selectedResources is not null && selectedResources.Count != 2) return new(ResourceImportPreparationStatus.ImportNotSupported);
-        var members = spec.Resources.Where(x => selectedResources is null || selectedResources.Contains(x.Key)).ToArray();
-        var databases = members.Where(x => x.Value.Type == PostgreSqlDatabaseContract.Id).ToArray();
-        var logins = members.Where(x => x.Value.Type == PostgreSqlApplicationLoginContract.Id).ToArray();
+        var databases = resources.Where(x => x.Value.Type == PostgreSqlDatabaseContract.Id).ToArray();
+        var logins = resources.Where(x => x.Value.Type == PostgreSqlApplicationLoginContract.Id).ToArray();
         if (databases.Length != 1 || logins.Length != 1) return new(ResourceImportPreparationStatus.ImportNotSupported);
         var database = databases[0]; var login = logins[0];
         if (PostgreSqlDatabaseCreateValidation.Name(database.Value) is null ||
@@ -75,12 +72,11 @@ public sealed class PostgreSqlImportPreparer(IProviderAliasResolver aliases, Pos
         catch (Exception error) when (error is JsonException or ArgumentException) { return null; }
     }
 
-    internal static bool Matches(DurableActionPayload payload, DurablePlanningInputs inputs, ManifestLocalId resource)
+    internal static bool Matches(DurableActionPayload payload, ExactProviderResolution provider)
     {
         if (payload.Format != PreparedFormat) return payload.Format == PostgreSqlImportContracts.InputFormat;
         var prepared = Decode(payload);
-        var provider = inputs.Providers.Resource(resource);
-        return prepared is not null && prepared.Environment == inputs.Environment.ToString() &&
+        return prepared is not null && prepared.Environment == provider.Environment.ToString() &&
             prepared.ProviderInstance == provider.Instance.ToString() && prepared.ProviderRevision == provider.Configuration.Value &&
             prepared.Implementation == provider.Implementation.Value;
     }

@@ -55,7 +55,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var status = await verifiers.Single(x => x.Supports(original.Accepted.Node.Action.Admission))
-                    .VerifyAsync(original.Accepted, original.Receipt, cancellationToken);
+                    .VerifyAsync(original.Accepted.Project(original.Projection), original.Receipt, cancellationToken);
                 if (status != ResourceReuseValidationStatus.Confirmed) return new(status);
             }
             cancellationToken.ThrowIfCancellationRequested();
@@ -177,7 +177,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             Reintroduced = graph.ReusedResources.Count(x => x.Reintroduced),
             ResourcesReady = checkpoint,
             DeferredWorkloadAdvance = gen.InternalEffects && (executionStage || InternalResourceStage.IsInitialObservedAcquisition(inputs, graph)),
-            ConfigurationOnly = !gen.InternalEffects && DurableActionAdmission.IsExportConfigurationOnly(inputs, graph),
+            ConfigurationOnly = !gen.InternalEffects && DurableActionAdmission.IsResourceFreeStage(inputs, graph),
             SupersededByGeneration = supersededBy
         };
     }

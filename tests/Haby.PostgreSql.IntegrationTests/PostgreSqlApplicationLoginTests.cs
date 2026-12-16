@@ -36,13 +36,14 @@ public abstract partial class ApplicationLoginScenario : IDisposable
     {
         private readonly PostgreSqlPairResourceAdmission pair = new(contract);
         public DurableActionExecutionKey Key => pair.Key;
-        public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => false;
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resource, NormalizedResource value, DurablePlanningInputs inputs) => throw new NotSupportedException();
-        public bool Validate(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => pair.Validate(spec, resource, inputs, configuration);
-        public IReadOnlyList<DurableOperationNode> Plan(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            pair.Plan(spec, resource, inputs, configuration).Where(n => n.Id.Value != "app-login-access").ToArray();
-        public bool ValidateGraph(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration, DurableOperationGraph graph) =>
-            new DurableOperationGraph(spec.Resources.SelectMany(r => new Prefix(r.Value.Type).Plan(spec, r.Key, inputs, configuration))).Equals(graph);
+        public bool Validate(ResourceOperationInputs inputs) => false;
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs) => throw new NotSupportedException();
+        public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) => pair.Validate(inputs, configuration);
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+            pair.Plan(inputs, configuration).Where(n => n.Id.Value != "app-login-access").ToArray();
+        public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes) =>
+            new DurableOperationGraph(inputs.Members.SelectMany(member => new Prefix(member.Value.Declaration.Type).Plan(inputs.ForMember(member.Key), configuration)))
+                .Equals(new DurableOperationGraph(nodes));
     }
     internal static ServiceProvider Services(string connection, IPostgreSqlLoginFaultHooks? fault = null, bool full = false, bool access = false, IPostgreSqlAccessFaultHooks? accessFault = null, IInterceptor? queryTrap = null, IDurableCreateDispatchFaultHooks? createFault = null, ISecretStore? secretStore = null, bool internalActions = false, InternalKubernetesFixtureProbe? kubernetesProbe = null)
     {

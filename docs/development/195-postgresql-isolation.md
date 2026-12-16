@@ -75,7 +75,6 @@ catalog group. Scope follows actual SQL/helpers, not the responsibility label.
 | `DurableDeploymentPlanningTests` | Own catalog planning/locking plus provider administrator roles and target database boundaries. Dedicated class server. |
 | `DurableExecutionTests` | Real role/database creation, privilege changes, pinned provider targets and recovery. Dedicated class server. |
 | `ExactActionAdmissionTests` | Mixed durable catalog/graph/concurrency and synthetic effect boundaries. Retains a dedicated class server; not enrolled as a newly audited catalog-only group. |
-| `PostgreSqlIntegrationTests` | Real database Provider effects, global database existence/conflict checks, checkpoint Host and generated RPC client. Dedicated class server. |
 | `PostgreSqlRestrictTests` | Actual login role, object ownership/privileges/default settings and refusal oracles. Dedicated class server. |
 | `ProviderDeclarationTests` | Catalog declaration/transfer/typed adapter scenarios. Retains its existing stronger dedicated fixture in this bounded migration. |
 | `ProviderAliasTests`, `ProviderPreflightCompatibilityTests`, `OperatorProviderAccessTests` | Real administrator/alias/preflight/Host boundaries; existing exclusive Provider alias collection and separate class servers retained. |

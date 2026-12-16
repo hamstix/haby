@@ -44,17 +44,17 @@ internal static class ImportAdapter
         try { return payload.Format == "sample.import-input/v1" && JsonSerializer.Deserialize(payload.Json, ImportJson.Default.Input) is { Identity: "sample-service" } value ? value : null; }
         catch (JsonException) { return null; }
     }
-    private static ProtectedCredentialReference? Credential(DurablePlanningInputs inputs, ManifestLocalId resource)
+    private static ProtectedCredentialReference? Credential(ResourceOperationInputs inputs, ManifestLocalId resource)
     {
-        var request = inputs.Acquisitions.Resource(resource).ImportGroupId;
-        return inputs.Acquisitions.Resources.SingleOrDefault(x => x.ImportGroupId == request && x.Credential is not null)?.Credential;
+        var request = inputs.Owned.Acquisition.ImportGroupId;
+        return inputs.Members.Values.Select(member => member.Acquisition).SingleOrDefault(x => x.ImportGroupId == request && x.Credential is not null)?.Credential;
     }
     private static Access AccessFor(AcceptedOperation own, SampleConfiguration config) => new(own.Inputs.Environment.ToString(),
         own.Inputs.Revision.ApplicationRecordId.ToString(), own.Node.ResourceId.Value, own.Provider.Instance.ToString(), own.Provider.Configuration.Value,
         config.Endpoint, Credential(own.Inputs, own.Node.ResourceId)!.Reference.SecretId.ToString(), Credential(own.Inputs, own.Node.ResourceId)!.Reference.SecretVersionId.ToString());
     private static DurableActionPayload Observation(AcceptedOperation own) => new("sample.import-observation/v1", JsonSerializer.Serialize(
         new Observed(own.Inputs.Environment.ToString(), own.Inputs.Revision.ApplicationRecordId.ToString(), own.Provider.Instance.ToString(),
-            own.Provider.Configuration.Value, Read(own.Node.Input)!.Identity, own.Graph.ObservationGroups.Single(x => x.Operations.Contains(own.Node.Id)).Operations.Select(x => x.Value).ToArray()), ImportJson.Default.Observed));
+            own.Provider.Configuration.Value, Read(own.Node.Input)!.Identity, own.ObservationGroup!.Operations.Select(x => x.Value).ToArray()), ImportJson.Default.Observed));
     private static Access? Decode(string json)
     {
         try { return JsonSerializer.Deserialize(json, ImportJson.Default.Access); }
@@ -89,19 +89,19 @@ internal static class ImportAdapter
             }
             catch (JsonException) { return false; }
         }
-        public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request, NormalizedManifestSpec spec, CancellationToken token)
+        public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request, IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
         {
             Names? names;
             try { names = JsonSerializer.Deserialize(request.Input.Json, ImportJson.Default.Names); }
             catch (Exception error) when (error is JsonException or ArgumentException) { return new(ResourceImportPreparationStatus.InvalidInput); }
-            if (names is not { Identity: "sample-service" } || Local(names.Resource) is not { } owner || !spec.Resources.TryGetValue(owner, out var resource) || resource.Type != Resource)
+            if (names is not { Identity: "sample-service" } || Local(names.Resource) is not { } owner || !resources.TryGetValue(owner, out var resource) || resource.Type != Resource)
                 return new(ResourceImportPreparationStatus.ImportNotSupported);
             var selected = await aliases.ResolveAsync(request.Environment, resource.ProviderRef, token);
             if (selected is null || selected.ImplementationId != Provider.ImplementationId) return new(ResourceImportPreparationStatus.ProviderUnavailable);
             var ids = (names.Companion is null ? new[] { names.Resource } : new[] { names.Resource, names.Companion }).Select(Local).ToArray();
             if (ids.Any(id => id is null)) return new(ResourceImportPreparationStatus.InvalidInput);
             var group = ids.OfType<ManifestLocalId>().ToArray();
-            if (group.Distinct().Count() != group.Length || group.Any(id => !spec.Resources.TryGetValue(id, out var member) || member.Type != Resource || member.ProviderRef != resource.ProviderRef))
+            if (group.Distinct().Count() != group.Length || group.Any(id => !resources.TryGetValue(id, out var member) || member.Type != Resource || member.ProviderRef != resource.ProviderRef))
                 return new(ResourceImportPreparationStatus.ImportNotSupported);
             return new(ResourceImportPreparationStatus.Prepared, new(request.RequestId, request.Environment, request.Revision, ManifestLocalId.Create(names.Resource),
                 new(group.Select(id => new ResourceImportRequest(id, new("sample.import-input/v1", JsonSerializer.Serialize(new Input(names.Identity, id.Value,
@@ -160,32 +160,37 @@ internal static class ImportAdapter
         public DurableActionExecutionKey Key => Action;
         public bool RequiresExternalOutput => true;
         public ExternalOperationOutputIdentity OutputIdentity => Output;
-        public bool Validate(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs) => Read(inputs.Acquisitions.Resource(resource).Input!) is { } input && input.Resource == resource.Value && input.Environment == inputs.Environment.ToString() &&
-            input.Provider == inputs.Providers.Resource(resource).Instance.ToString() && input.Revision == inputs.Providers.Resource(resource).Configuration.Value &&
-            input.Implementation == inputs.Providers.Resource(resource).Implementation.Value && Credential(inputs, resource) is not null;
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs)
+        public bool Validate(ResourceOperationInputs inputs) => Read(inputs.Owned.Acquisition.Input!) is { } input && input.Resource == inputs.Resource.Value && input.Environment == inputs.Environment.ToString() &&
+            input.Provider == inputs.Owned.Provider.Instance.ToString() && input.Revision == inputs.Owned.Provider.Configuration.Value &&
+            input.Implementation == inputs.Owned.Provider.Implementation.Value && Credential(inputs, inputs.Resource) is not null;
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var p = inputs.Providers.Resource(resource);
+            var resource = inputs.Resource;
+            var p = inputs.Owned.Provider;
             return [new(OperationId.Create(resource.Value + "-import"), resource, Action, new(p.Environment, p.Instance, p.Configuration, p.Implementation.Value),
-                inputs.Acquisitions.Resource(resource).Input!, []) { RequiresExternalOutput = true, RequiredOutput = Output }];
+                inputs.Owned.Acquisition.Input!, []) { RequiresExternalOutput = true, RequiredOutput = Output }];
         }
-        public bool Validate(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => Validate(resource, spec.Resources[resource], inputs);
-        public IReadOnlyList<DurableOperationNode> Plan(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => Plan(resource, spec.Resources[resource], inputs);
-        public bool ValidateGraph(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration, DurableOperationGraph graph)
+        public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) => Validate(inputs);
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) => Plan(inputs);
+        public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes)
         {
-            var expected = Plan(resource, spec.Resources[resource], inputs).Single();
-            return graph.Nodes.Count(x => x.ResourceId == resource) == 1 && graph.Nodes.Any(x => x.Id == expected.Id && x.Action == expected.Action &&
+            var expected = Plan(inputs).Single();
+            return nodes.Count(node => node.ResourceId == inputs.Resource) == 1 && nodes.Any(x => x.Id == expected.Id && x.Action == expected.Action &&
                 x.Input == expected.Input && x.References == expected.References && x.Dependencies.Count == 0 && x.RequiredOutput == Output);
         }
         public bool Supports(DurableOperationNode node) => node.Action == Action && Read(node.Input) is not null;
-        public bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            inputs.Acquisitions.Resource(resource).Mode == ResourceAcquisitionMode.ImportUseAndRetain && accepted.Resources.TryGetValue(resource, out var old) &&
-            target.Resources.TryGetValue(resource, out var current) && old.Type == current.Type && old.ProviderRef == current.ProviderRef &&
-            old.DeletionPolicy == current.DeletionPolicy && old.Properties.Equals(current.Properties);
-        public bool CanAdd(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
-            DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            new ResourceDelta(accepted, target).Entries.Any(x => x.Resource == resource && x.Kind == ResourceDeltaKind.Added) &&
-            inputs.Acquisitions.Resource(resource).Mode == ResourceAcquisitionMode.ImportUseAndRetain && Validate(target, resource, inputs, configuration);
+        public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration)
+        {
+            var before = accepted.Owned.Declaration;
+            var after = target.Owned.Declaration;
+            return target.Owned.Acquisition.Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
+                before.Type == after.Type && before.ProviderRef == after.ProviderRef &&
+                before.DeletionPolicy == after.DeletionPolicy && before.Properties.Equals(after.Properties);
+        }
+        public bool CanAdd(ResourceOperationInputs target, IReadOnlySet<ManifestLocalId> existingMembers,
+            PreparedProviderConfiguration configuration) =>
+            !existingMembers.Contains(target.Resource) && target.Owned.Acquisition.Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
+            Validate(target, configuration);
         public async ValueTask<DurableExecutionResult> ExecuteAsync(DurableOperation operation, CancellationToken token)
         {
             var own = await outputs.FindAcceptedAsync(operation.Key, token);
@@ -210,7 +215,7 @@ internal static class ImportAdapter
             // Synthetic external verification is read-only; accepted material is confirmed atomically below.
             var confirmations = new List<ObservationOperationConfirmation>();
             var identities = new List<ProviderResourceReservation>();
-            foreach (var id in own.Graph.ObservationGroups.Single(x => x.Operations.Contains(own.Node.Id)).Operations)
+            foreach (var id in own.ObservationGroup!.Operations)
             {
                 var key = operation.Key with { OperationId = id };
                 var (attemptId, failure) = await ResourceObservationAttempt.PrepareAsync(journal, key, clock, token);

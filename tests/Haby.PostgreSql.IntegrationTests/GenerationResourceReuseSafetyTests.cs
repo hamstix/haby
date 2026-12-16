@@ -49,7 +49,7 @@ public sealed partial class ApplicationGenerationTests
     [InlineData("multiple-additions")]
     [InlineData("resource-rename")]
     [InlineData("resource-remove")]
-    public async Task Resource_reuse_unsupported_declaration_changes_refuse_without_effects(string mutation)
+    public async Task Resource_reuse_checks_additions_and_rejects_incompatible_changes_without_effects(string mutation)
     {
         var scenario = await Prepare(full: true, render: true); await AccessReady(scenario); await AccessExecute(scenario);
         var history = await ReuseHistory(scenario.Connection);
@@ -90,9 +90,8 @@ public sealed partial class ApplicationGenerationTests
         var probe = await PrepareRefusalProbe(scenario, client, channel);
         var revision = await ImportUpdate(client, envelope);
         var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 1 };
-        var result = await client.CreatePlanAsync(proposal);
-        Assert.Equal(PlanningStatus.UnsupportedShape, result.Status); Assert.Null(result.Plan);
-        Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(proposal)).Status);
+        await VerifyPlan(client);
+        await VerifyPlan(client);
         await VerifyRefusalProbe(scenario, channel, probe);
         Assert.Equal(history, await ReuseHistory(scenario.Connection));
         await using (var verify = Context(scenario.Connection))
@@ -104,9 +103,27 @@ public sealed partial class ApplicationGenerationTests
         await using var restarted = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
         using var restartedChannel = GrpcChannel.ForAddress(restarted.Urls.Single());
-        Assert.Equal(PlanningStatus.UnsupportedShape, (await OperatorTestCredentials.Client(restartedChannel).CreatePlanAsync(proposal)).Status);
+        await VerifyPlan(OperatorTestCredentials.Client(restartedChannel));
         await VerifyRefusalProbe(scenario, restartedChannel, probe);
         await restarted.StopAsync();
+
+        async Task VerifyPlan(ManifestOperator.ManifestOperatorClient operatorClient)
+        {
+            var result = await operatorClient.CreatePlanAsync(proposal);
+            if (mutation is "two-pairs-add" or "multiple-additions")
+            {
+                Assert.Equal(PlanningStatus.Planned, result.Status);
+                Assert.Equal(mutation == "two-pairs-add" ? 10 : 2, result.Plan.Operations.Count);
+                Assert.Equal(new[] { "app-login", "db" }, result.Plan.ReusedResources.Select(r => r.ResourceId));
+                Assert.All(result.Plan.ReusedResources, resource => Assert.Equal(1, resource.SourceGeneration));
+                Assert.Equal(PlanningStatus.Current, (await operatorClient.CheckPlanAsync(new() { PlanId = result.Plan.PlanId })).Status);
+            }
+            else
+            {
+                Assert.Equal(PlanningStatus.UnsupportedShape, result.Status);
+                Assert.Null(result.Plan);
+            }
+        }
     }
 
     [Theory]

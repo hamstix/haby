@@ -89,7 +89,7 @@ public sealed partial class PostgreSqlPairImportTests
         {
             var prepared = await create.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(Guid.NewGuid(), setup.Owner.EnvironmentRecordId,
                 setup.Plan.Inputs.Revision, PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
-                { CredentialSlot = "application-password" }, default);
+            { CredentialSlot = "application-password", SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")] }, default);
             Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
             binding = Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
             using var material = Material(pair.Password);

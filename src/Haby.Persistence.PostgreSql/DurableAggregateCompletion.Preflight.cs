@@ -120,7 +120,7 @@ internal static partial class DurableAggregateCompletion
                     !ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
                         graph.Nodes.Select(x => x.ResourceId.Value), graph.ReusedResources.Select(x => x.Resource.Value)) ||
                     graph.Nodes.Count + graph.ReusedResources.Count == 0 &&
-                        !(row.InternalEffects ? InternalResourceStage.IsEmpty(inputs, graph) : DurableActionAdmission.IsExportConfigurationOnly(inputs, graph)))
+                        !(row.InternalEffects ? InternalResourceStage.IsEmpty(inputs, graph) : DurableActionAdmission.IsResourceFreeStage(inputs, graph)))
                     return null;
                 var sourceRead = completedRead || number != generation && (target.Correction is not null || target.WorkloadUpdate is not null);
                 if (row.InternalEffects) _ = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, row, token) : sourceRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, row, token) : await InternalGenerationAuthority.RequireStageAsync(db, row, token, joinFrozen);
@@ -291,7 +291,7 @@ internal static partial class DurableAggregateCompletion
                                 ? await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(db, key, token, knownSource: source.Row)
                                 : await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(db, receipt, token)) ||
                             contracts.Single(x => x.Producer == node.Action) is not IResourceObservationOutputContract observation || !observation.ValidateObservationEvidence(
-                            new(source.Inputs, source.Graph, node, source.Inputs.Configuration!.Manifest.Spec), receipt.Evidence)) return null;
+                            db.ProjectOperation(source.Inputs, source.Graph, node), receipt.Evidence)) return null;
                     }
                     var attempt = attempts.SingleOrDefault(x => x.AttemptId == operation.CurrentAttemptId && x.OperationId == node.Id.Value && x.AttemptNumber == operation.AttemptNumber);
                     if (attempt?.Outcome == nameof(DurableAttemptOutcome.Uncertain))
@@ -355,7 +355,7 @@ internal static partial class DurableAggregateCompletion
         DurablePlanningInputs inputs, DurableOperationGraph graph, IProviderConfigurationCodec[] codecs,
         DurableActionAdmission admission, CancellationToken token, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false)
     {
-        if (!source.InternalEffects && DurableActionAdmission.IsExportConfigurationOnly(inputs, graph)) return true;
+        if (!source.InternalEffects && DurableActionAdmission.IsResourceFreeStage(inputs, graph)) return true;
         if (source.InternalEffects && InternalResourceStage.IsEmpty(inputs, graph))
         {
             _ = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, source, token) : completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) : await InternalGenerationAuthority.RequireStageAsync(db, source, token);

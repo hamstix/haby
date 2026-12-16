@@ -128,7 +128,7 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
                 verifiers.Where(verifier => groupNodes.All(node => verifier.Supports(node.Action.Admission))).ToArray() is not [var verifier] ||
                 groupNodes.Any(node => verifiers.Count(candidate => candidate.Supports(node.Action.Admission)) != 1))
                 return ResourceReuseValidationStatus.InputUnavailable;
-            var members = groupNodes.Select(node => origin.Accepted with { Node = node }).ToArray();
+            var members = groupNodes.Select(node => (origin.Accepted with { Node = node }).Project(origin.Projection)).ToArray();
             var status = await verifier.VerifyGroupAsync(members, receipt, token);
             if (status != ResourceReuseValidationStatus.Confirmed) return status;
         }

@@ -59,7 +59,7 @@ internal static partial class DurableAggregateCompletion
             var inputs = source.Inputs();
             var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
             var emptyWorkloads = internalResourceStage && InternalResourceStage.IsEmpty(inputs, graph);
-            var emptyStage = emptyWorkloads || !internalResourceStage && DurableActionAdmission.IsExportConfigurationOnly(inputs, graph);
+            var emptyStage = emptyWorkloads || !internalResourceStage && DurableActionAdmission.IsResourceFreeStage(inputs, graph);
             if (emptyWorkloads) _ = await InternalGenerationAuthority.RequireStageAsync(context, source, token);
             if (source.Presence != nameof(DesiredPresence.Present) || inputs.Configuration is not { } configuration ||
                 !internalResourceStage && configuration.Manifest.Spec.Components.Values.Any(c => c.Workloads.Count != 0) ||
@@ -77,7 +77,7 @@ internal static partial class DurableAggregateCompletion
                 graph.Baseline?.Generation != owner.AppliedGeneration) return false;
             if (prepared is null && graph.Baseline is not null) return false;
             if (prepared is not null && await InspectMetadataAsync(context, deployment, generation, contracts ?? [], codecs ?? [], token, admission, internalResourceStage: internalResourceStage) is null) return false;
-            if (graph.Baseline is not null && !emptyStage)
+            if (graph.Baseline is not null && (!emptyStage || graph.RetainedResources.Count != 0))
             {
                 if (admission is null) return false;
                 await ResourceContinuity.LockAsync(context, deployment, token);
@@ -159,7 +159,7 @@ internal static partial class DurableAggregateCompletion
         {
             if (internalResourceStage && InternalResourceStage.IsEmpty(inputs, graph))
                 _ = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(context, source, token) : await InternalGenerationAuthority.RequireStageAsync(context, source, token);
-            else if (internalResourceStage || !DurableActionAdmission.IsExportConfigurationOnly(inputs, graph))
+            else if (internalResourceStage || !DurableActionAdmission.IsResourceFreeStage(inputs, graph))
                 throw new InvalidDataException("Empty stage authority unavailable.");
         }
         if (!internalResourceStage && inputs.Configuration!.Manifest.Spec.Components.Values.Any(c => c.Workloads.Count != 0) ||

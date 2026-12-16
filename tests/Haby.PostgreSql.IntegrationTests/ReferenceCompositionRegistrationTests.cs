@@ -75,8 +75,8 @@ public sealed partial class OperatorHostCompositionTests
         public ExternalOperationOutputIdentity OutputIdentity => new("test.reference-registration/v1", "access");
         public bool RequiresExternalOutput => true;
         public bool Supports(DurableOperationNode node) => node.Action == Key;
-        public bool Validate(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs) => throw new NotSupportedException();
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs) => throw new NotSupportedException();
+        public bool Validate(ResourceOperationInputs inputs) => throw new NotSupportedException();
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs) => throw new NotSupportedException();
         public ValueTask<DurableExecutionResult> ExecuteAsync(DurableOperation operation, CancellationToken token) => throw new NotSupportedException();
         public bool Validate(DurableOperationNode node, ExternalOperationOutput value) => throw new NotSupportedException();
         public bool ValidateObservationEvidence(AcceptedOperation accepted, DurableActionPayload evidence) => throw new NotSupportedException();

@@ -27,9 +27,9 @@ public sealed class IndependentPairPlanningTests
     [InlineData("two-owners")]
     [InlineData("duplicate-name")]
     [InlineData("two-pairs")]
-    public void Only_one_new_independent_pair_is_admitted(string fault)
+    public void Independent_pair_additions_validate_dependencies_names_and_all_new_groups(string fault)
     {
-        var accepted = Spec(Example()); var envelope = TwoPairs(); var resources = envelope["manifest"]!["spec"]!["resources"]!;
+        var accepted = Declaration(Example()); var envelope = TwoPairs(); var resources = envelope["manifest"]!["spec"]!["resources"]!;
         if (fault == "existing-db") { resources.AsObject().Remove("db-b"); resources["login-b"]!["properties"]!["databaseRef"] = "db"; }
         if (fault == "two-owners") { resources["third-login"] = resources["login-b"]!.DeepClone(); }
         if (fault == "duplicate-name") resources["db-b"]!["properties"]!["name"] = resources["db"]!["properties"]!["name"]!.DeepClone();
@@ -39,8 +39,24 @@ public sealed class IndependentPairPlanningTests
             resources["login-c"] = resources["login-b"]!.DeepClone(); resources["login-c"]!["properties"]!["databaseRef"] = "db-c";
         }
         var admission = new DurableActionAdmission(new(new IDurableActionAdmissionHandler[]
-            { new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id) }, []));
-        Assert.False(admission.CanReuse(accepted, Spec(envelope), Provider, Inputs(envelope), PostgreSqlPairPlanningTests.Configuration()));
+            { new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id) }, [], projection: Projection));
+        var target = Inputs(envelope);
+        var configuration = PostgreSqlPairPlanningTests.Configuration();
+        if (fault == "duplicate-name")
+            Assert.False(admission.PlannedNamesAreDistinct(target, Provider, null, []));
+        else if (fault == "two-pairs")
+        {
+            var reuse = accepted.Spec.Resources.Keys.Select(resource =>
+                new ResourceReuse(resource, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
+            var graph = admission.PlanUpdate(target.Providers.Declaration.Spec, Provider, target, configuration,
+                reuse, new(ApplicationDeploymentId.New(), 1, "v2:" + new string('A', 64)));
+            Assert.Equal(10, graph.Nodes.Count);
+            Assert.Equal(reuse.OrderBy(entry => entry.Resource.Value, StringComparer.Ordinal), graph.ReusedResources);
+        }
+        else
+            Assert.False(admission.CanAddResource(accepted.Spec, target.Providers.Declaration.Spec,
+                ManifestLocalId.Create(fault == "two-owners" ? "db-b" : "login-b"), Provider, target, configuration));
+
     }
 
     [Theory]
@@ -53,7 +69,7 @@ public sealed class IndependentPairPlanningTests
     {
         var inputs = Inputs(TwoPairs()); var config = PostgreSqlPairPlanningTests.Configuration(); var target = Spec(TwoPairs());
         var admission = new DurableActionAdmission(new(new IDurableActionAdmissionHandler[]
-            { new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id) }, []));
+            { new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id) }, [], projection: Projection));
         var reuse = Spec(Example()).Resources.Keys.Select(r => new ResourceReuse(r, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
         var graph = admission.PlanUpdate(target, Provider, inputs, config, reuse, new(ApplicationDeploymentId.New(), 1, "v2:" + new string('A', 64)));
         var nodes = graph.Nodes.ToList(); var access = nodes.Single(n => n.Id.Value == "login-b-access");
@@ -62,27 +78,30 @@ public sealed class IndependentPairPlanningTests
         else nodes[nodes.IndexOf(access)] = fault == "action" ? access with { Action = access.Action with { ActionContract = OperationContractId.Create("foreign/v1") } } :
             access with { Input = access.Input with { Json = access.Input.Json.Replace(fault == "password" ? "login-b-material" : "db-b-create", fault == "password" ? "app-login-material" : "db-create", StringComparison.Ordinal) } };
         var corrupt = new DurableOperationGraph(nodes, graph.ReusedResources, graph.Baseline);
-        Assert.False(new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id).ValidateGraph(target, ManifestLocalId.Create("login-b"), inputs, config, corrupt));
+        Assert.False(new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id).ValidateGraph(Projection.Select(inputs, ManifestLocalId.Create("login-b")), config, corrupt.Nodes));
     }
 
     [Fact]
-    public void Ambiguous_description_producer_refuses_without_throwing_or_selecting_first()
+    public void Ambiguous_graph_producer_refuses_without_selecting_first()
     {
         var inputs = Inputs(); var spec = Spec(Example()); var config = PostgreSqlPairPlanningTests.Configuration();
         var graph = Admission().Plan(spec, Provider, inputs, config);
         graph = new DurableOperationGraph(graph.Nodes.Select(n => n.Id.Value == "db-create" ? n with { Action = PostgreSqlDatabaseRestrictAction.RegistrationKey } : n));
-        Assert.Equal(PlanDescriptionStatus.UnsupportedShape, PostgreSqlPairResourceAdmission.DescribeGraph(spec, inputs, graph));
+        Assert.False(Admission().ValidateCreationGraph(spec, Provider, inputs, config, graph));
     }
 
     [Fact]
     public void Independent_pair_update_has_only_resource_scoped_five_step_chain_and_original_reuse()
     {
-        var accepted = Spec(Example()); var target = Spec(TwoPairs());
+        var accepted = Declaration(Example()); var target = Spec(TwoPairs());
         var inputs = Inputs(TwoPairs()); var configuration = PostgreSqlPairPlanningTests.Configuration();
         var admission = new DurableActionAdmission(new(new IDurableActionAdmissionHandler[]
-            { new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id) }, []));
-        Assert.True(admission.CanReuse(accepted, target, Provider, inputs, configuration));
-        var reuse = accepted.Resources.Keys.Select(r => new ResourceReuse(r, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
+            { new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id) }, [], projection: Projection));
+        var original = InputsFor(accepted, inputs);
+        Assert.All(accepted.Spec.Resources.Keys, resource =>
+            Assert.True(admission.CanReuseResource(accepted.Spec, target, resource, Provider, inputs, configuration, original)));
+        Assert.True(admission.CanAddResource(accepted.Spec, target, ManifestLocalId.Create("login-b"), Provider, inputs, configuration));
+        var reuse = accepted.Spec.Resources.Keys.Select(r => new ResourceReuse(r, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
         var graph = admission.PlanUpdate(target, Provider, inputs, configuration, reuse,
             new(ApplicationDeploymentId.New(), 1, "v2:" + new string('A', 64)));
         Assert.Equal(new[] { "db-b-create", "db-b-restrict", "login-b-access", "login-b-create", "login-b-material" }, graph.Nodes.Select(n => n.Id.Value));

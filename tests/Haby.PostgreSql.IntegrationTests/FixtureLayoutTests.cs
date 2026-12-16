@@ -13,7 +13,7 @@ public sealed class FixtureLayoutTests
         var registry = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions
             .GetRequiredService<Haby.Application.ProviderPreflightRegistry>(services);
         Assert.IsType<Haby.PostgreSql.PostgreSqlPreflightHandler>(registry.Find(new(Haby.PostgreSql.PostgreSqlProviderConfigurationCodec.Kind,
-            Haby.PostgreSql.PostgreSqlProviderConfigurationCodec.Shape, Haby.PostgreSql.PostgreSqlDatabaseProvisioner.ImplementationId)));
+            Haby.PostgreSql.PostgreSqlProviderConfigurationCodec.Shape, Haby.Application.PostgreSqlDatabaseCheckpointCapability.ImplementationId)));
         Assert.IsType<Haby.Tests.InternalKubernetesFixturePreflight>(registry.Find(new(Haby.Kubernetes.KubernetesProviderConfigurationCodec.Kind,
             Haby.Kubernetes.KubernetesProviderConfigurationCodec.Shape, Haby.Kubernetes.KubernetesProviderConfigurationCodec.Implementation)));
     }

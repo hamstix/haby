@@ -25,14 +25,25 @@ public sealed class RetainedPairPlanningTests
     }
 
     [Fact]
-    public void Pair_retention_still_refuses_removal_of_another_original_pair()
+    public void Multiple_original_pairs_can_retain_together()
     {
         var envelope = IndependentPairPlanningTests.TwoPairs(); var resources = envelope["manifest"]!["spec"]!["resources"]!;
         resources["db-c"] = resources["db-b"]!.DeepClone(); resources["db-c"]!["properties"]!["name"] = "sample_c";
         resources["login-c"] = resources["login-b"]!.DeepClone(); resources["login-c"]!["properties"]!["databaseRef"] = "db-c";
         var original = Spec(envelope); var target = Spec(Example()); var admission = PairAdmission();
-        foreach (var id in new[] { "db-b", "login-b", "db-c", "login-c" })
-            Assert.False(admission.CanRetainResource(original, target, ManifestLocalId.Create(id), Provider, Inputs(), PostgreSqlPairPlanningTests.Configuration(), Inputs(envelope)));
+        var before = Inputs(envelope);
+        var after = InputsFor(Declaration(Example()), before);
+        var configuration = PostgreSqlPairPlanningTests.Configuration();
+        var retained = original.Resources.Keys.Except(target.Resources.Keys).Select(id =>
+            new ResourceReuse(id, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
+        Assert.Equal(4, retained.Length);
+        Assert.All(retained, entry =>
+            Assert.True(admission.CanRetainResource(original, target, entry.Resource, Provider, after, configuration, before)));
+        var active = target.Resources.Keys.Select(id => new ResourceReuse(id, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
+        var graph = admission.PlanUpdate(target, Provider, after, configuration, active,
+            new(ApplicationDeploymentId.New(), 1, "v2:" + new string('A', 64)), retained);
+        Assert.Empty(graph.Nodes);
+        Assert.Equal(retained.OrderBy(entry => entry.Resource.Value, StringComparer.Ordinal), graph.RetainedResources);
     }
 
     [Fact]
@@ -65,7 +76,7 @@ public sealed class RetainedPairPlanningTests
     [InlineData("changed-peer")]
     [InlineData("delete-peer")]
     [InlineData("all-removed")]
-    public void Pair_closure_refuses_partial_removal_return_changed_peers_and_name_claims(string fault)
+    public void Pair_closure_accepts_complete_retention_and_refuses_changed_peers_and_name_claims(string fault)
     {
         var envelope = IndependentPairPlanningTests.TwoPairs(); var original = Spec(envelope); var originalInputs = Inputs(envelope);
         var spec = envelope["manifest"]!["spec"]!; var resources = spec["resources"]!.AsObject();
@@ -82,6 +93,12 @@ public sealed class RetainedPairPlanningTests
             case "all-removed": resources.Clear(); spec["components"]!.AsObject().Clear(); break;
         }
         var target = Spec(envelope); var admission = PairAdmission(); var inputs = Inputs(envelope); var configuration = PostgreSqlPairPlanningTests.Configuration();
+        if (fault == "all-removed")
+        {
+            Assert.All(original.Resources.Keys, id =>
+                Assert.True(admission.CanRetainResource(original, target, id, Provider, inputs, configuration, originalInputs)));
+            return;
+        }
         Assert.False(new[] { "db-b", "login-b" }.All(id => target.Resources.ContainsKey(ManifestLocalId.Create(id))
             ? admission.CanReuseResource(original, target, ManifestLocalId.Create(id), Provider, inputs, configuration, originalInputs)
             : admission.CanRetainResource(original, target, ManifestLocalId.Create(id), Provider, originalInputs, configuration, originalInputs)));
@@ -91,5 +108,5 @@ public sealed class RetainedPairPlanningTests
     }
 
     private static DurableActionAdmission PairAdmission() => new(new(new IDurableActionAdmissionHandler[]
-        { new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id) }, []));
+        { new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id) }, [], projection: Projection));
 }

@@ -122,8 +122,10 @@ public interface IResourceNamingStore
 /// <summary>Adapters compare physical-name semantics against the original frozen Resource inputs.</summary>
 public interface IDurableResourceNamingCompatibility
 {
-    bool SameNames(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs original,
-        DurablePlanningInputs proposed, PreparedProviderConfiguration configuration);
+    bool SameNames(ResourceOperationInputs original, ResourceOperationInputs proposed);
+
+    /// <summary>Optional pure name claim for this operation. A participating adapter refuses invalid inputs.</summary>
+    ProviderResourceReservation? PlannedName(ResourceOperationInputs inputs) => null;
 }
 
 /// <summary>Explicit opt-in to interpreting a selected naming policy for this Resource family.</summary>

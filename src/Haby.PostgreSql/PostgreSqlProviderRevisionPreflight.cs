@@ -119,7 +119,7 @@ public sealed class PostgreSqlPreflightHandler(PostgreSqlProviderConfigurationCo
     PostgreSqlProviderRevisionPreflight preflight) : ProviderPreflightHandler<PostgreSqlProviderConfiguration>(codec)
 {
     public override IReadOnlyList<ProviderAdapterKey> Keys { get; } =
-        [new(PostgreSqlProviderConfigurationCodec.Kind, PostgreSqlProviderConfigurationCodec.Shape, PostgreSqlDatabaseProvisioner.ImplementationId)];
+        [new(PostgreSqlProviderConfigurationCodec.Kind, PostgreSqlProviderConfigurationCodec.Shape, PostgreSqlDatabaseCheckpointCapability.ImplementationId)];
     public override ValueTask<ProviderPreflightResult> CheckTypedAsync(ProviderPreflightContext context,
         PostgreSqlProviderConfiguration configuration, CancellationToken cancellationToken) =>
         preflight.CheckConfigurationAsync(context.Environment, configuration, cancellationToken);

@@ -23,6 +23,8 @@ public sealed record ProvisionObservation(ProvisionObservationState State, strin
 public interface IProvisionRecoveryHandler
 {
     DurableActionExecutionKey Key { get; }
+    bool RequiresStandaloneOperation => false;
+    bool AllowsStandaloneOutputlessAcceptance => false;
     ValueTask<ProvisionObservation> InspectAsync(ProvisionRecoveryTarget target, CancellationToken cancellationToken);
 }
 
@@ -134,6 +136,8 @@ public sealed class ProvisionRecovery(IDurableOperationJournal journal, IExterna
     {
         try
         {
+            if (handler.RequiresStandaloneOperation && !target.Accepted.IsStandalone)
+                return new(ProvisionObservationState.Unknown);
             var observed = await handler.InspectAsync(target, token);
             if (!Enum.IsDefined(observed.State) || observed.Target is { } identity && !SafeText(identity, 256))
                 return new(ProvisionObservationState.Unknown);
@@ -148,7 +152,7 @@ public sealed class ProvisionRecovery(IDurableOperationJournal journal, IExterna
                         !validator.Validate(node, output))
                         return new(ProvisionObservationState.Conflict);
                 }
-                else if (node.RequiresExternalOutput && !(observed.State == ProvisionObservationState.Exists && IsOutputlessPostgreSql(target.Accepted.Graph, node)))
+                else if (node.RequiresExternalOutput && !(observed.State == ProvisionObservationState.Exists && target.Accepted.IsStandalone && handler.AllowsStandaloneOutputlessAcceptance))
                     return new(ProvisionObservationState.Unknown);
             }
             else if (observed.Output is not null) return new(ProvisionObservationState.Unknown);
@@ -188,10 +192,12 @@ public sealed class ProvisionRecovery(IDurableOperationJournal journal, IExterna
 
     // The historical PostgreSQL pilot allowed acknowledging a standalone database
     // without evidence for any additional operation or output consumer.
-    internal static bool IsOutputlessPostgreSql(DurableOperationGraph graph, DurableOperationNode node) =>
+    internal static bool IsStandalone(DurableOperationGraph graph, DurableOperationNode node) =>
         graph.Baseline is null && graph.ReusedResources.Count == 0 && graph.RetainedResources.Count == 0 &&
-        graph.Nodes is [var only] && only.Id == node.Id && node.Dependencies.Count == 0 && node.OutputReferences.Count == 0 &&
-        node.Action.Admission.ResourceContract == Haby.Manifest.PostgreSqlDatabaseContract.Id &&
+        graph.Nodes is [var only] && only.Id == node.Id && node.Dependencies.Count == 0 && node.OutputReferences.Count == 0;
+
+    internal static bool IsOutputlessPostgreSql(DurableOperationGraph graph, DurableOperationNode node) =>
+        IsStandalone(graph, node) && node.Action.Admission.ResourceContract == Haby.Manifest.PostgreSqlDatabaseContract.Id &&
         node.Action.Admission.ProviderKind.Value == "postgresql/v1" &&
         node.Action.Admission.ConfigurationContract.Value == "haby.postgresql.connection/v1" &&
         node.Action.Admission.ImplementationId.Value == PostgreSqlDatabaseCheckpointCapability.ImplementationId &&
