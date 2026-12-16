@@ -32,18 +32,18 @@ export function reconcile(state, repository, candidate, runs) {
   return state?.outcome === 'cancelled-peer' ? state : failure ? {...failure,outcome:'cancelled-peer',primary:failure.outcome,cleanup:'unconfirmed'} : null;
 }
 const peerSnapshotErrors = new WeakMap();
-function peerSnapshotError(category) {
+function peerSnapshotError(monitorCategory, details) {
   const error = new Error('Coordination snapshot unavailable.');
-  peerSnapshotErrors.set(error,category);
+  peerSnapshotErrors.set(error,{monitorCategory,...details});
   return error;
 }
-function peerReadCategory(error) {
-  return peerSnapshotErrors.get(error) ?? 'unclassified';
+function peerReadDetails(error) {
+  return peerSnapshotErrors.get(error) ?? {monitorCategory:'unclassified'};
 }
 const apiCache = new Map();
 export async function snapshot(repository, token, candidate, runId, fetcher = fetch) {
   const deadline = AbortSignal.timeout(15000);
-  const get = async path => {
+  const get = async (monitorRequest,path) => {
     const cached=apiCache.get(path);
     let response;
     try {
@@ -54,7 +54,11 @@ export async function snapshot(repository, token, candidate, runId, fetcher = fe
       throw peerSnapshotError(deadline.aborted ? 'read-deadline' : 'transport-unavailable');
     }
     if (response.status === 304 && cached) return cached.data;
-    if (!response.ok) throw peerSnapshotError('http-unavailable');
+    if (!response.ok) {
+      const status = response.status;
+      const monitorHttpStatus = Number.isInteger(status) && status >= 300 && status <= 599 ? status : undefined;
+      throw peerSnapshotError('http-unavailable',{monitorRequest,monitorHttpStatus});
+    }
     let data;
     try {
       data=await response.json();
@@ -65,12 +69,12 @@ export async function snapshot(repository, token, candidate, runId, fetcher = fe
     return data;
   };
   // Bound reads and reject truncation rather than silently miss a mandatory peer.
-  const own = await get(`actions/runs/${runId}`);
+  const own = await get('own-run',`actions/runs/${runId}`);
   const ownTitle = title.exec(own.display_title ?? '');
   if (own.repository?.full_name !== repository || !ownTitle || ownTitle[1] !== candidate ||
     ownTitle[2] === 'nightly' || !workflows.has((own.path ?? '').split('/').pop())) throw peerSnapshotError('own-run-identity');
   const earliest = new Date(new Date(own.run_started_at).getTime()-165*60000).toISOString();
-  const data = await get('actions/runs?per_page=100&created='+encodeURIComponent('>='+earliest));
+  const data = await get('run-inventory','actions/runs?per_page=100&created='+encodeURIComponent('>='+earliest));
   if (data.total_count > 100) throw peerSnapshotError('run-inventory-limit');
   const recent = (data.workflow_runs ?? []).filter(run => {
     const match = title.exec(run.display_title ?? '');
@@ -80,7 +84,7 @@ export async function snapshot(repository, token, candidate, runId, fetcher = fe
   });
   const runs = [];
   for (const run of recent) {
-    const jobs = await get(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
+    const jobs = await get('peer-jobs',`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
     if (jobs.total_count > 100) throw peerSnapshotError('job-inventory-limit');
     runs.push({...run,jobs:jobs.jobs});
   }
@@ -103,10 +107,10 @@ export async function execute({file,args,statePath,evidencePath,repository,candi
   let runs;
   try { runs = readPeers ? await readPeers() : []; }
   catch (error) {
-    const monitorCategory=peerReadCategory(error);
-    report(`monitor-unavailable peer-read ${monitorCategory}`);
+    const details=peerReadDetails(error);
+    report(`monitor-unavailable peer-read ${details.monitorCategory}`);
     writeFileSync(evidencePath,JSON.stringify({repository,candidate,outcome:'monitor-unavailable',
-      monitorStage:'peer-read',monitorCategory,cleanup:'not-started'}));
+      monitorStage:'peer-read',...details,cleanup:'not-started'}));
     return 125;
   }
   const previous = reconcile(state?.cancellation,repository,candidate,runs);
@@ -139,7 +143,7 @@ export async function execute({file,args,statePath,evidencePath,repository,candi
           }
         } catch (error) {
           outcome='monitor-unavailable';
-          monitorFailure={monitorStage:stage,monitorCategory:stage==='reconcile' ? 'reconciliation-failure' : peerReadCategory(error)};
+          monitorFailure={monitorStage:stage,...(stage==='reconcile' ? {monitorCategory:'reconciliation-failure'} : peerReadDetails(error))};
         }
       }
       if ((endedAt ?? clock())-began >= remaining) outcome='SuspectedHang';
