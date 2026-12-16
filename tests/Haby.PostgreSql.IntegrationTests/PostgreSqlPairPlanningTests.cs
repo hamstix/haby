@@ -79,7 +79,10 @@ public sealed class PostgreSqlPairPlanningTests
         var target = Spec(envelope); var inputs = Inputs(envelope); var configuration = Configuration();
         var admission = new DurableActionAdmission(new DurableActionRegistry([
             new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id)], [], projection: Projection));
-        Assert.True(admission.CanReuse(Provider, InputsFor(accepted, inputs), inputs, configuration));
+        var original = InputsFor(accepted, inputs);
+        Assert.All(accepted.Spec.Resources.Keys, resource =>
+            Assert.True(admission.CanReuseResource(accepted.Spec, target, resource, Provider, inputs, configuration, original)));
+        Assert.True(admission.CanAddResource(accepted.Spec, target, ManifestLocalId.Create(added), Provider, inputs, configuration));
         var reuse = accepted.Spec.Resources.Keys.Select(r => new ResourceReuse(r, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
         var graph = admission.PlanUpdate(target, Provider, inputs, configuration, reuse,
             new(ApplicationDeploymentId.New(), 1, "v2:" + new string('A', 64)));
@@ -110,8 +113,11 @@ public sealed class PostgreSqlPairPlanningTests
         Assert.Equal(DurablePlanStatus.Planned, admission.Admit(target, Provider, withExport, configuration));
         Assert.Equal(admission.Plan(original, Provider, baseline, configuration),
             admission.Plan(target, Provider, withExport, configuration));
-        Assert.True(admission.CanReuse(Provider, baseline, baseline, configuration));
-        Assert.True(admission.CanReuse(Provider, baseline, withExport, configuration));
+        Assert.All(original.Resources.Keys, resource =>
+        {
+            Assert.True(admission.CanReuseResource(original, original, resource, Provider, baseline, configuration, baseline));
+            Assert.True(admission.CanReuseResource(original, target, resource, Provider, withExport, configuration, baseline));
+        });
 
         DurablePlanningInputs For(JsonObject proposal)
         {
@@ -180,8 +186,6 @@ public sealed class PostgreSqlPairPlanningTests
         var baselineGraph = admission.Plan(original, Provider, baseline, configuration);
         var mixedGraph = admission.Plan(mixed.Spec, Provider, inputs, configuration, exact);
         Assert.Equal(11, mixedGraph.Nodes.Count);
-        Assert.True(admission.AllowsBoundedMembershipTransition(baseline, inputs,
-            original.Resources.Keys.ToDictionary(id => id, id => exact[id]), exact));
         Assert.Equal(baselineGraph, new DurableOperationGraph(mixedGraph.Nodes.Where(node => original.Resources.ContainsKey(node.ResourceId))));
         foreach (var resource in original.Resources)
         {

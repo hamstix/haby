@@ -52,6 +52,22 @@ not affect its decisions or behavior.**
    pair under the same alias. Local admission, planned actions and reuse must
    stay equivalent. A missing or mismatched direct dependency must still fail.
 
+## Managed UPDATE membership
+
+A managed UPDATE may add several independent groups and retain several complete
+groups in the same generation. It may retain the last group or add the first group
+to a Resource-free generation. There is no required surviving group or original
+creation order. Complete group membership and dependencies, exact original source
+evidence, current authority, and scoped name reservations still apply. Retain keeps
+physical resources and does not rotate credentials, transfer ownership or release
+names. Reintroducing an unchanged retained group reuses its direct original proof.
+
+Adapters validate the complete typed relationship inside each group. Haby checks
+that the target has no references to retained Resources and that accepted
+membership keeps exact scope, reservations and provenance. Deleting a Resource
+or the Application is outside this decision. The Reference rollout remains
+tracked separately in [#301](https://github.com/hamstix/haby/issues/301).
+
 ## Responsibility and verification
 
 Haby validates the complete graph, resolves each Binding to its source and

@@ -78,7 +78,7 @@ internal sealed class PostgreSqlDeploymentExecutionAdmission(
                 (inputs.Configuration is not { } configuration ||
                  !DurableActionAdmission.SupportsConfigurationComponents(configuration.Manifest.Spec, exports: true) ||
                  graph.Nodes.Count + graph.ReusedResources.Count == 0 &&
-                    !DurableActionAdmission.IsExportConfigurationOnly(inputs, graph)))
+                    !DurableActionAdmission.IsResourceFreeStage(inputs, graph)))
                 return null;
             if (owner.AppliedGeneration == generation)
             {

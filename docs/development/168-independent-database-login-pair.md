@@ -6,9 +6,10 @@
 > and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
 > for current commands and request shapes.
 
-The subsequent [#170 retained-pair slice](170-retained-independent-pair.md) admits
-removing and compatibly returning both Resources of an independent pair while
-another original pair remains active. Last-pair removal and deletion remain unsupported.
+The [#170 retained-pair slice](170-retained-independent-pair.md) added complete
+pair retention and compatible return. [ADR-075](../adr/0075-provider-isolation.md#managed-update-membership)
+now allows multiple independent additions in one UPDATE, including an addition
+from a Resource-free target.
 
 Issue #168 extends the [ADR-045](../adr/0045-application-generation-updates-and-resource-continuity.md)
 P2 update boundary. Start with one fully applied pair A, then add one new database
@@ -136,7 +137,7 @@ Windows/Linux Native AOT gates remain required. Exact HEAD, executed counts,
 warnings/skips and unperformed checks belong in PR evidence; this document alone
 is not a claim of production readiness.
 
-Only one new independent pair per update is admitted. New login on a managed or
+New login on a managed or
 retained database, standalone-to-pair promotion, multiple owner logins, changed old
 inputs/access policies, Provider rebinding/rotation, pair deletion, general new
 dependencies on reused outputs, name release/adoption, automatic materialization/

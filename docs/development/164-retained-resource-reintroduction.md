@@ -7,11 +7,13 @@
 > for current commands and request shapes.
 
 The subsequent [#170 pair-retention slice](170-retained-independent-pair.md) also
-admits removal/compatible return of both Resources of one independent pair while
-another original pair remains active. Its bounded policy supersedes pair-removal
+introduced removal and compatible return of both Resources of an independent pair.
+It supersedes earlier pair-removal
 refusals below; last-pair/all-Resource removal and cleanup remain unsupported.
 
-The subsequent [#168 independent-pair slice](168-independent-database-login-pair.md) also admits one new database/application-login pair per update; its Resource-scoped producer and alpha catalog boundaries supersede the earlier new-pair refusal below.
+[#168](168-independent-database-login-pair.md) introduced independent pair addition.
+The current rules for adding and retaining complete groups are in
+[ADR-075](../adr/0075-provider-isolation.md#managed-update-membership).
 
 Issue #164 implements the bounded retained lifecycle under
 [ADR-045](../adr/0045-application-generation-updates-and-resource-continuity.md).

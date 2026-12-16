@@ -332,8 +332,9 @@ internal static class ResourceContinuity
         // A corrective generation may have an explicitly empty original Resource stage.
         // Its exact original checkpoint is authenticated by the caller; continuity here
         // still requires the pinned predecessor and exact empty inventory above.
-        return graph.ReusedResources.Count > 0 ||
-            graph.Correction is not null && inventory.Count == 0 && graph.Nodes.Count == 0;
+        return requirements.Length > 0 || inventory.Count == 0 &&
+            (graph.Correction is not null && graph.Nodes.Count == 0 ||
+             !previous.InternalEffects && DurableActionAdmission.IsResourceFreeStage(accepted, previousGraph));
     }
 
     // The caller owns the document's fresh repeatable-read draft transaction.

@@ -62,7 +62,7 @@ public sealed class ResourceImportIntentTests
         Assert.Equal(DurablePlanStatus.ReferenceNotSupported, admission.Admit(Inputs.Providers.Declaration.Spec, Provider, referenced));
         Assert.Equal(DurablePlanStatus.Planned, admission.Admit(Inputs.Providers.Declaration.Spec, Provider, Inputs));
         Assert.Equal(DurablePlanStatus.ImportNotSupported, admission.Admit(Inputs.Providers.Declaration.Spec, Provider, imported));
-        Assert.False(admission.HasPlanningSupport(Inputs.Providers.Declaration.Spec, Provider, imported));
+        Assert.Equal(DurablePlanStatus.ImportNotSupported, admission.PlanningSupportStatus(Inputs.Providers.Declaration.Spec, Provider, imported));
         var different = new Admission(ResourceAcquisitionMode.ImportUseAndRetain, "sample.other/v1");
         admission = new(new([different], []));
         Assert.Equal(DurablePlanStatus.ImportNotSupported, admission.Admit(Inputs.Providers.Declaration.Spec, Provider, imported));

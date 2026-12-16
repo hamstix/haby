@@ -25,7 +25,7 @@ public sealed class RetainedPairPlanningTests
     }
 
     [Fact]
-    public void Pair_retention_still_refuses_removal_of_another_original_pair()
+    public void Multiple_original_pairs_can_retain_together()
     {
         var envelope = IndependentPairPlanningTests.TwoPairs(); var resources = envelope["manifest"]!["spec"]!["resources"]!;
         resources["db-c"] = resources["db-b"]!.DeepClone(); resources["db-c"]!["properties"]!["name"] = "sample_c";
@@ -34,10 +34,16 @@ public sealed class RetainedPairPlanningTests
         var before = Inputs(envelope);
         var after = InputsFor(Declaration(Example()), before);
         var configuration = PostgreSqlPairPlanningTests.Configuration();
-        foreach (var id in new[] { "db-b", "login-b", "db-c", "login-c" })
-            Assert.True(admission.CanRetainResource(original, target, ManifestLocalId.Create(id), Provider, after, configuration, before));
-        // Each pair independently retains correctly. Haby's existing bounded UPDATE refuses two retirements.
-        Assert.False(admission.AllowsBoundedMembershipTransition(before, after, Contexts(before, configuration), Contexts(after, configuration)));
+        var retained = original.Resources.Keys.Except(target.Resources.Keys).Select(id =>
+            new ResourceReuse(id, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
+        Assert.Equal(4, retained.Length);
+        Assert.All(retained, entry =>
+            Assert.True(admission.CanRetainResource(original, target, entry.Resource, Provider, after, configuration, before)));
+        var active = target.Resources.Keys.Select(id => new ResourceReuse(id, Guid.NewGuid(), 1, new string('B', 64))).ToArray();
+        var graph = admission.PlanUpdate(target, Provider, after, configuration, active,
+            new(ApplicationDeploymentId.New(), 1, "v2:" + new string('A', 64)), retained);
+        Assert.Empty(graph.Nodes);
+        Assert.Equal(retained.OrderBy(entry => entry.Resource.Value, StringComparer.Ordinal), graph.RetainedResources);
     }
 
     [Fact]
@@ -70,7 +76,7 @@ public sealed class RetainedPairPlanningTests
     [InlineData("changed-peer")]
     [InlineData("delete-peer")]
     [InlineData("all-removed")]
-    public void Pair_closure_refuses_partial_removal_return_changed_peers_and_name_claims(string fault)
+    public void Pair_closure_accepts_complete_retention_and_refuses_changed_peers_and_name_claims(string fault)
     {
         var envelope = IndependentPairPlanningTests.TwoPairs(); var original = Spec(envelope); var originalInputs = Inputs(envelope);
         var spec = envelope["manifest"]!["spec"]!; var resources = spec["resources"]!.AsObject();
@@ -89,7 +95,8 @@ public sealed class RetainedPairPlanningTests
         var target = Spec(envelope); var admission = PairAdmission(); var inputs = Inputs(envelope); var configuration = PostgreSqlPairPlanningTests.Configuration();
         if (fault == "all-removed")
         {
-            Assert.False(admission.AllowsBoundedMembershipTransition(originalInputs, inputs, Contexts(originalInputs, configuration), Contexts(inputs, configuration)));
+            Assert.All(original.Resources.Keys, id =>
+                Assert.True(admission.CanRetainResource(original, target, id, Provider, inputs, configuration, originalInputs)));
             return;
         }
         Assert.False(new[] { "db-b", "login-b" }.All(id => target.Resources.ContainsKey(ManifestLocalId.Create(id))
@@ -99,10 +106,6 @@ public sealed class RetainedPairPlanningTests
         if (fault is "changed-peer" or "delete-peer" or "renamed-login")
             Assert.False(admission.CanReuseResource(original, target, ManifestLocalId.Create("db-b"), Provider, inputs, configuration, originalInputs));
     }
-
-    private static Dictionary<ManifestLocalId, DurableResourceProviderContext> Contexts(DurablePlanningInputs inputs,
-        PreparedProviderConfiguration configuration) => inputs.Providers.Declaration.Spec.Resources.Keys
-        .ToDictionary(resource => resource, _ => new DurableResourceProviderContext(Provider, configuration));
 
     private static DurableActionAdmission PairAdmission() => new(new(new IDurableActionAdmissionHandler[]
         { new PostgreSqlDatabaseCreateAdmission(), new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id) }, [], projection: Projection));

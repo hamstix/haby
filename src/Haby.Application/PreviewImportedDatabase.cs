@@ -47,22 +47,15 @@ public sealed class PreviewImportedDatabase(IManifestRevisionQuery revisions, IC
             return new PreviewDatabaseResult.UnsupportedShape();
         if (selections.Count != 1) return new PreviewDatabaseResult.InvalidContext();
 
-        var selected = selections.ToDictionary(item => ProviderAlias.Create(item.Alias), item =>
-            new ProviderResolution(item.InstanceId, item.ConfigurationRevision, item.ImplementationId));
-        var resolution = CheckpointPlanningRules.Resolve(revision.Declaration,
-            alias => selected.GetValueOrDefault(alias), capability);
-        return resolution switch
-        {
-            CheckpointPlanningResolution.Blocked { Error: CheckpointPlanResult.ProviderAliasNotResolved missing } =>
-                new PreviewDatabaseResult.AliasNotResolved(missing.Alias.Value),
-            CheckpointPlanningResolution.Blocked { Error: CheckpointPlanResult.ProviderCapabilityMismatch mismatch } =>
-                new PreviewDatabaseResult.CapabilityMismatch(mismatch.Alias.Value),
-            CheckpointPlanningResolution.Resolved { Providers: { Count: 1 } providers } =>
-                new PreviewDatabaseResult.WouldCreate(environmentId, entry.Key.Value, name.Value,
-                    providers[0].Alias.Value, providers[0].Resolution.ProviderInstanceId,
-                    providers[0].Resolution.ConfigurationRevision, providers[0].Resolution.ImplementationId),
-            _ => new PreviewDatabaseResult.UnsupportedShape()
-        };
+        var selection = selections[0];
+        if (ProviderAlias.Create(selection.Alias) != resource.ProviderRef)
+            return new PreviewDatabaseResult.AliasNotResolved(resource.ProviderRef.Value);
+
+        var provider = new ProviderResolution(selection.InstanceId, selection.ConfigurationRevision, selection.ImplementationId);
+        if (!capability.Supports(provider, resource.Type))
+            return new PreviewDatabaseResult.CapabilityMismatch(resource.ProviderRef.Value);
+        return new PreviewDatabaseResult.WouldCreate(environmentId, entry.Key.Value, name.Value,
+            resource.ProviderRef.Value, provider.ProviderInstanceId, provider.ConfigurationRevision, provider.ImplementationId);
     }
 
     private static bool ValidContext(string environmentId, IReadOnlyList<PreviewProviderSelection> selections)

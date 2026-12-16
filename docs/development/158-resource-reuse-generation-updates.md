@@ -6,7 +6,9 @@
 > and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
 > for current commands and request shapes.
 
-The subsequent [#168 independent-pair slice](168-independent-database-login-pair.md) also admits one new database/application-login pair per update; its Resource-scoped producer and alpha catalog boundaries supersede the earlier new-pair refusal below.
+[#168](168-independent-database-login-pair.md) introduced independent pair addition.
+The current rules for adding and retaining complete groups are in
+[ADR-075](../adr/0075-provider-isolation.md#managed-update-membership).
 
 Issue #158 implements the first [ADR-045](../adr/0045-application-generation-updates-and-resource-continuity.md)
 slice. One fully applied Application can accept a new ManifestRevision using the

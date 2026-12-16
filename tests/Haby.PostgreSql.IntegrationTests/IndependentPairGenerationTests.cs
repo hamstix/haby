@@ -276,6 +276,126 @@ public sealed partial class ApplicationGenerationTests
         }
     }
     [Fact]
+    public async Task Independent_update_retains_and_restores_exact_pairs_through_an_empty_generation()
+    {
+        var scenario = await Prepare(full: true, render: true);
+        await AccessReady(scenario);
+        await AccessExecute(scenario);
+        var original = await ExternalIdentity(scenario);
+        var suffix = Guid.NewGuid().ToString("N");
+        var b = "update_b_" + suffix;
+        var c = "update_c_" + suffix;
+        var d = "update_d_" + suffix;
+        var args = new[] { "--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0" };
+        var deployment = scenario.Commit.DeploymentId.ToString();
+
+        async Task<GenerationExecutionReply> Apply(ManifestOperator.ManifestOperatorClient client, JsonObject envelope, long generation,
+            int nodes, string[] retained, string[] reused, string? cliEndpoint = null)
+        {
+            var revision = await ImportUpdate(client, envelope);
+            var proposed = await client.CreatePlanAsync(new()
+            {
+                EnvironmentId = "pilot",
+                Reference = revision,
+                Precondition = PlanningPrecondition.ExpectedGeneration,
+                ExpectedGeneration = generation - 1
+            });
+            Assert.Equal(PlanningStatus.Planned, proposed.Status);
+            var plan = proposed.Plan;
+            Assert.Equal(nodes, plan.Operations.Count);
+            Assert.Equal(retained, plan.RetainedResources.Select(resource => resource.ResourceId).Order(StringComparer.Ordinal));
+            Assert.Equal(reused, plan.ReusedResources.Select(resource => resource.ResourceId).Order(StringComparer.Ordinal));
+            Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.PlanId })).Status);
+            var committed = await client.CommitPlanAsync(new() { PlanId = plan.PlanId });
+            Assert.Equal(CommitStatus.Committed, committed.Status);
+            var request = new GenerationRequest { DeploymentId = deployment, Generation = generation };
+            var cli = cliEndpoint is not null ? await NativeReuseCommand(cliEndpoint, "deployment", "generation",
+                "execute", deployment, generation.ToString()) : null;
+            var applied = await client.ExecuteGenerationAsync(request);
+            AssertAppliedExecution(request, applied, cli);
+            if (cli is { } executed)
+            {
+                Assert.Equal("succeeded", executed.GetProperty("outcome"u8).GetString());
+                var progress = executed.GetProperty("data"u8).GetProperty("progress"u8);
+                Assert.True(progress.GetProperty("configurationOnly"u8).GetBoolean());
+                Assert.Equal(retained.Length, progress.GetProperty("retainedResources"u8).GetInt32());
+                var proof = progress.GetProperty("resourcesReady"u8);
+                Assert.Equal(0, proof.GetProperty("activeResources"u8).GetInt32());
+                Assert.Equal(retained.Length, proof.GetProperty("retainedResources"u8).GetInt32());
+                Assert.Equal(applied.Progress.ResourcesReady.OriginalResults, proof.GetProperty("originalResults"u8).GetInt32());
+            }
+            await using var catalog = Context(scenario.Connection);
+            Assert.Equal(generation, (await catalog.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+            Assert.Equal(nodes, await catalog.DurableOperationAttempts.AsNoTracking().CountAsync(attempt => attempt.Generation == generation));
+            Assert.Equal(original, await ExternalIdentity(scenario));
+            return applied;
+        }
+
+        JsonObject Proposal(int version, bool includeOriginal, params (string Key, string Name)[] newPairs)
+        {
+            var envelope = UpdateEnvelope(scenario, version);
+            var spec = envelope["manifest"]!["spec"]!;
+            var resources = spec["resources"]!.AsObject();
+            var components = spec["components"]!.AsObject();
+            foreach (var (key, name) in newPairs)
+            {
+                resources["db-" + key] = resources["db"]!.DeepClone();
+                resources["db-" + key]!["properties"]!["name"] = name;
+                resources["login-" + key] = resources["app-login"]!.DeepClone();
+                resources["login-" + key]!["properties"]!["databaseRef"] = "db-" + key;
+                components["consumer-" + key] = components["worker"]!.DeepClone();
+                components["consumer-" + key]!["bindings"]!["storage"]!["target"]!["resourceRef"] = "login-" + key;
+            }
+            if (!includeOriginal)
+            {
+                resources.Remove("db");
+                resources.Remove("app-login");
+                components.Remove("api");
+                components.Remove("worker");
+            }
+            return envelope;
+        }
+
+        long? beforeB;
+        long? beforeC;
+        GenerationExecutionReply empty;
+        await using (var host = OperatorHostApplication.Build(args))
+        {
+            await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+            var client = OperatorTestCredentials.Client(channel);
+            await Apply(client, Proposal(2, false, ("b", b), ("c", c)), 2, 10, ["app-login", "db"], []);
+            beforeB = await DatabaseOid(b);
+            beforeC = await DatabaseOid(c);
+            Assert.NotNull(beforeB);
+            Assert.NotNull(beforeC);
+            empty = await Apply(client, Proposal(3, false), 3, 0,
+                ["app-login", "db", "db-b", "db-c", "login-b", "login-c"], [], host.Urls.Single());
+            Assert.Equal(15, empty.Progress.ResourcesReady.OriginalResults);
+            await host.StopAsync();
+        }
+
+        await using (var restarted = OperatorHostApplication.Build(args))
+        {
+            await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
+            using var channel = GrpcChannel.ForAddress(restarted.Urls.Single());
+            var client = OperatorTestCredentials.Client(channel);
+            var repeated = await client.ExecuteGenerationAsync(new() { DeploymentId = deployment, Generation = 3 });
+            Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, repeated.Status);
+            Assert.Equal(empty.ExecutionId, repeated.ExecutionId);
+            Assert.Equal(empty.Progress, repeated.Progress);
+
+            await Apply(client, Proposal(4, false, ("d", d)), 4, 5,
+                ["app-login", "db", "db-b", "db-c", "login-b", "login-c"], []);
+            await Apply(client, Proposal(5, true, ("d", d)), 5, 0,
+                ["db-b", "db-c", "login-b", "login-c"], ["app-login", "db", "db-d", "login-d"]);
+            Assert.Equal(beforeB, await DatabaseOid(b));
+            Assert.Equal(beforeC, await DatabaseOid(c));
+            await restarted.StopAsync();
+        }
+    }
+
+    [Fact]
     public async Task Independent_pairs_coexist_with_standalone_addition_retention_and_reintroduction()
     {
         var scenario = await Prepare(full: true, render: true); await AccessReady(scenario); await AccessExecute(scenario);

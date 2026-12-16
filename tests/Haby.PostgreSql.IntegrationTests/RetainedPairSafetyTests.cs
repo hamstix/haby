@@ -105,7 +105,7 @@ public sealed partial class ApplicationGenerationTests
     [InlineData("dangling", false)]
     [InlineData("all", false)]
     [InlineData("remove-a", false)]
-    public async Task Retained_pair_invalid_closures_and_foreign_claims_refuse_before_acceptance(string fault, bool returning)
+    public async Task Retained_pair_checks_complete_removals_and_refuses_invalid_closures_and_claims(string fault, bool returning)
     {
         var scenario = await Prepare(full: true, render: true); await AccessReady(scenario); await AccessExecute(scenario);
         await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
@@ -163,9 +163,8 @@ public sealed partial class ApplicationGenerationTests
         {
             Assert.NotNull(revision);
             var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = baseline };
-            var plan = await client.CreatePlanAsync(proposal);
-            Assert.Null(plan.Plan); Assert.Equal(PlanningStatus.UnsupportedShape, plan.Status);
-            Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(proposal)).Status);
+            await VerifyPlan(client, proposal);
+            await VerifyPlan(client, proposal);
         }
         await VerifyRefusalProbe(scenario, channel, probe);
         Assert.Equal(history, await ReuseHistory(scenario.Connection)); Assert.Equal(identity, await ExternalIdentity(scenario)); Assert.Equal(oid, await DatabaseOid(name));
@@ -179,13 +178,31 @@ public sealed partial class ApplicationGenerationTests
         if (revision is not null)
         {
             var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = baseline };
-            Assert.Equal(PlanningStatus.UnsupportedShape, (await restartedClient.CreatePlanAsync(proposal)).Status);
+            await VerifyPlan(restartedClient, proposal);
         }
         else
             Assert.Equal(ImportReply.OutcomeOneofCase.InvalidManifest, (await restartedClient.ImportAsync(new()
             { OriginalEnvelope = Google.Protobuf.ByteString.CopyFrom(PostgreSqlPairPlanningTests.Bytes(envelope)) })).OutcomeCase);
         await VerifyRefusalProbe(scenario, restartedChannel, probe);
         await restarted.StopAsync();
+
+        async Task VerifyPlan(ManifestOperator.ManifestOperatorClient operatorClient, CreatePlanRequest proposal)
+        {
+            var result = await operatorClient.CreatePlanAsync(proposal);
+            if (fault is "all" or "remove-a")
+            {
+                Assert.Equal(PlanningStatus.Planned, result.Status);
+                Assert.Empty(result.Plan.Operations);
+                Assert.Equal(fault == "all" ? 4 : 2, result.Plan.RetainedResources.Count);
+                Assert.Equal(fault == "all" ? 0 : 2, result.Plan.ReusedResources.Count);
+                Assert.Equal(PlanningStatus.Current, (await operatorClient.CheckPlanAsync(new() { PlanId = result.Plan.PlanId })).Status);
+            }
+            else
+            {
+                Assert.Null(result.Plan);
+                Assert.Equal(PlanningStatus.UnsupportedShape, result.Status);
+            }
+        }
     }
 
     [Theory]

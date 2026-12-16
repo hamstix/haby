@@ -217,6 +217,41 @@ public sealed partial class CliLoopbackTests
         reply.ClearExecutionId();
         Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
         Assert.Equal(1, GenerationPresentation.Exit(new() { Status = GenerationExecutionStatus.ExecutionInProgress }));
+
+        var retained = new GenerationExecutionReply
+        {
+            Status = GenerationExecutionStatus.Succeeded,
+            ExecutionId = AdmittedExecutionId,
+            Progress = new()
+            {
+                Generation = 3,
+                DesiredGeneration = 3,
+                AppliedGeneration = 3,
+                ConfigurationOnly = true,
+                RetainedResources = 6,
+                ResourcesReady = ResourceCheckpoint()
+            }
+        };
+        var checkpoint = retained.Progress.ResourcesReady;
+        checkpoint.ActiveResources = 0;
+        checkpoint.RetainedResources = 6;
+        checkpoint.OriginalResults = 15;
+        Assert.Equal(0, GenerationPresentation.Exit(retained));
+
+        var invalid = retained.Clone();
+        invalid.Progress.ResourcesReady.RetainedResources--;
+        Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(invalid));
+        invalid = retained.Clone();
+        invalid.Progress.ResourcesReady.OriginalResults = 5;
+        Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(invalid));
+        invalid = retained.Clone();
+        invalid.Progress.RequiresSeparateWorkloadAdvance = true;
+        Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(invalid));
+        invalid = retained.Clone();
+        invalid.Progress.RetainedResources = invalid.Progress.ResourcesReady.RetainedResources = 0;
+        Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(invalid));
+        invalid.Progress.ResourcesReady.OriginalResults = 0;
+        Assert.Equal(0, GenerationPresentation.Exit(invalid));
     }
 
     [Fact]

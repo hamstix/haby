@@ -14,8 +14,6 @@ public sealed class PostgreSqlDatabaseCreateAdmission : DurableActionAdmissionHa
 {
     public bool SupportsNaming(ResourceNamingPolicy policy) => PostgreSqlResourceNaming.Supports(policy);
 
-    public bool RequiresBoundedMembershipTransition => true;
-
     public ProviderResourceReservation? PlannedName(ResourceOperationInputs inputs) =>
         PostgreSqlResourceNaming.ProvisionName(inputs);
 

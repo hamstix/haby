@@ -12,7 +12,7 @@ public sealed class PostgreSqlConnectionProbe(PostgreSqlProviderConfigurationCod
     ISharedCredentialSystemAccess? systemAccess = null, PostgreSqlProviderTransport? transport = null) : ProviderConnectionProbe<PostgreSqlProviderConfiguration>(codec)
 {
     public override IReadOnlyList<ProviderAdapterKey> Keys { get; } =
-        [new(PostgreSqlProviderConfigurationCodec.Kind, PostgreSqlProviderConfigurationCodec.Shape, PostgreSqlDatabaseProvisioner.ImplementationId)];
+        [new(PostgreSqlProviderConfigurationCodec.Kind, PostgreSqlProviderConfigurationCodec.Shape, PostgreSqlDatabaseCheckpointCapability.ImplementationId)];
     public override async ValueTask<ProviderConnectionResult> ProbeTypedAsync(ProviderConnectionContext context,
         PostgreSqlProviderConfiguration configuration, CancellationToken token)
     {

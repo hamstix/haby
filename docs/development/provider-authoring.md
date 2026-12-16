@@ -36,8 +36,10 @@ When an adapter exposes a planned name, derive it from its exact typed input
 and frozen naming rules. Haby compares the resulting reservation identities in
 their Provider scope before accepting a Plan. Planning performs no reservation
 write. Provision still checks physical availability and ownership at execution.
-For the existing bounded managed update path, Haby also checks the allowed
-membership change and the compatible original group that remains active.
+For managed UPDATE, validate each exact group and its direct dependencies. Haby
+checks retained membership, original evidence and reservations across the target.
+A complete group can be retained without another group remaining active. See
+[ADR-075](../adr/0075-provider-isolation.md#managed-update-membership).
 
 ## Port an existing adapter
 

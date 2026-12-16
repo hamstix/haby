@@ -17,9 +17,6 @@ public sealed record ResourceReuseBaseline(ApplicationDeploymentId Deployment, l
 /// <summary>Pure, exact adapter registration; common layers do not interpret Resource properties.</summary>
 public interface IDurableResourceReusePolicy
 {
-    /// <summary>Use HabyвЂ™s bounded update path for this managed Resource family.</summary>
-    bool RequiresBoundedMembershipTransition => false;
-
     bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target,
         PreparedProviderConfiguration configuration);
 }

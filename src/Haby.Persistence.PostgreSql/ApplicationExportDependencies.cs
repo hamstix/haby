@@ -7,15 +7,6 @@ namespace Haby.Persistence.PostgreSql;
 
 internal static class ApplicationExportDependencies
 {
-    internal static async Task<bool> IsConfigurationOnlyAsync(ManifestCatalogDbContext db, ApplicationDeploymentRow deployment,
-        CancellationToken token)
-    {
-        if (deployment.AppliedGeneration is not { } applied || applied != deployment.DesiredGeneration) return false;
-        var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(
-            row => row.DeploymentId == deployment.Id && row.Generation == applied, token);
-        return !source.InternalEffects && source.Inputs().Providers.Declaration.Spec.Resources.Count == 0;
-    }
-
     internal static Task LockAsync(ManifestCatalogDbContext db, EnvironmentRecordId environment, CancellationToken token)
     {
         // Adding a dependency can close a cycle through other Applications. Serialize

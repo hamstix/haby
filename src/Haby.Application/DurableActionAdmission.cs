@@ -199,86 +199,6 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
     private static DurableActionAdmissionKey AdmissionKey(ResourceTypeId type, ProviderAdapterKey provider, DurablePlanningInputs inputs, ManifestLocalId resource) =>
         new(type, provider) { Mode = inputs.Acquisitions.Resource(resource).Mode };
 
-    public bool CanReuse(ProviderAdapterKey provider, DurablePlanningInputs original,
-        DurablePlanningInputs proposed, PreparedProviderConfiguration configuration)
-    {
-        var before = original.Providers.Declaration.Spec;
-        var after = proposed.Providers.Declaration.Spec;
-        var context = new DurableResourceProviderContext(provider, configuration);
-        return before.Resources.Keys.All(resource => after.Resources.ContainsKey(resource) &&
-            CanReuseResource(before, after, resource, provider, proposed, configuration, original)) &&
-            after.Resources.Keys.Where(resource => !before.Resources.ContainsKey(resource)).All(resource =>
-                CanAddResource(before, after, resource, provider, proposed, configuration)) &&
-            AllowsBoundedMembershipTransition(original, proposed,
-                before.Resources.Keys.ToDictionary(resource => resource, _ => context),
-                after.Resources.Keys.ToDictionary(resource => resource, _ => context)) &&
-            PlannedNamesAreDistinct(proposed, provider, null, []);
-    }
-
-    // Only opted-in exact registrations participate. Different providers retain their own update rules.
-    internal bool AllowsBoundedMembershipTransition(DurablePlanningInputs accepted, DurablePlanningInputs proposed,
-        IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext> acceptedProviders,
-        IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext> proposedProviders,
-        IReadOnlyDictionary<ManifestLocalId, DurablePlanningInputs>? removedSources = null,
-        IReadOnlySet<ManifestLocalId>? newResources = null)
-    {
-        var before = accepted.Providers.Declaration.Spec;
-        var after = proposed.Providers.Declaration.Spec;
-        var delta = new ResourceDelta(before, after).Entries;
-        var unchanged = delta.Where(entry => entry.Kind == ResourceDeltaKind.Unchanged).Select(entry => entry.Resource).ToHashSet();
-        var changes = delta.Where(entry => entry.Kind == ResourceDeltaKind.Removed ||
-                entry.Kind == ResourceDeltaKind.Added && (newResources?.Contains(entry.Resource) ?? true))
-            .Select(entry =>
-            {
-                var added = entry.Kind == ResourceDeltaKind.Added;
-                return (entry.Resource, Added: added, Scope: ManagedScope(entry.Resource, added ? proposed : accepted,
-                    added ? proposedProviders : acceptedProviders));
-            })
-            .Where(change => change.Scope is not null)
-            .GroupBy(change => Binding(change.Scope!.Owned.Provider));
-
-        foreach (var binding in changes)
-        {
-            var added = binding.Where(change => change.Added).Select(change => Group(change.Scope!)).Distinct().Count();
-            var removed = binding.Where(change => !change.Added).ToArray();
-            if (added > 1 || added == 1 && removed.Length != 0 ||
-                removed.Where(change => change.Scope!.Members.Count > 1)
-                    .Select(change => Group(change.Scope!)).Distinct().Skip(1).Any())
-                return false;
-            if (added != 0 && !HasCompatibleSurvivor(accepted, binding.Key)) return false;
-            foreach (var removal in removed.DistinctBy(change => Group(change.Scope!)))
-            {
-                var source = removedSources is null ? accepted : removedSources.GetValueOrDefault(removal.Resource);
-                if (source is null || !HasCompatibleSurvivor(source, binding.Key)) return false;
-            }
-        }
-        return true;
-
-        bool HasCompatibleSurvivor(DurablePlanningInputs source,
-            (ProviderAlias, ProviderInstanceId, ProviderConfigurationRevisionNumber, ProviderImplementationId) binding) =>
-            unchanged.Any(resource => source.Providers.Declaration.Spec.Resources.ContainsKey(resource) &&
-                ManagedScope(resource, source, acceptedProviders) is { } original && original.Members.Count > 1 &&
-                Binding(original.Owned.Provider) == binding && original.Members.Keys.All(unchanged.Contains) &&
-                ManagedScope(resource, proposed, proposedProviders) is { } survivor && Binding(survivor.Owned.Provider) == binding &&
-                original.Members.Keys.ToHashSet().SetEquals(survivor.Members.Keys) &&
-                CanReuseResource(source.Providers.Declaration.Spec, after, resource, acceptedProviders[resource].Provider,
-                    proposed, acceptedProviders[resource].Configuration, source));
-
-        ResourceOperationInputs? ManagedScope(ManifestLocalId resource, DurablePlanningInputs inputs,
-            IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext> providers)
-        {
-            if (!providers.TryGetValue(resource, out var exact))
-                throw new InvalidDataException("An exact Resource Provider is unavailable during a managed transition.");
-            var type = inputs.Providers.Declaration.Spec.Resources[resource].Type;
-            return registry.Find(AdmissionKey(type, exact.Provider, inputs, resource)) is
-                IDurableResourceReusePolicy { RequiresBoundedMembershipTransition: true } ? Projection.Select(inputs, resource) : null;
-        }
-
-        static (ProviderAlias, ProviderInstanceId, ProviderConfigurationRevisionNumber, ProviderImplementationId) Binding(ExactProviderResolution pin) =>
-            (pin.Alias, pin.Instance, pin.Configuration, pin.Implementation);
-        static ManifestLocalId Group(ResourceOperationInputs scope) => scope.Members.Keys.OrderBy(id => id.Value, StringComparer.Ordinal).First();
-    }
-
     internal ProviderResourceReservation? PlannedName(DurablePlanningInputs inputs, ManifestLocalId resource, ProviderAdapterKey provider)
     {
         var declaration = inputs.Providers.Declaration.Spec.Resources[resource];
@@ -294,7 +214,7 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
         return name;
     }
 
-    internal bool PlannedNamesAreDistinct(DurablePlanningInputs inputs, ProviderAdapterKey provider,
+    internal bool PlannedNamesAreDistinct(DurablePlanningInputs inputs, ProviderAdapterKey? provider,
         IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? exact,
         IEnumerable<ProviderResourceReservation> existing)
     {
@@ -302,8 +222,11 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
         foreach (var claim in existing)
             if (!Add(claim)) return false;
         foreach (var resource in inputs.Providers.Declaration.Spec.Resources.Keys)
-            if (PlannedName(inputs, resource, exact?.GetValueOrDefault(resource)?.Provider ?? provider) is { } claim && !Add(claim))
+        {
+            var adapter = exact?.GetValueOrDefault(resource)?.Provider ?? provider;
+            if (adapter is null || PlannedName(inputs, resource, adapter) is { } claim && !Add(claim))
                 return false;
+        }
         return true;
 
         bool Add(ProviderResourceReservation claim)
@@ -325,14 +248,13 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
         spec.Resources.Count == 0 && spec.Exports.Count == 0 && SupportsConfigurationComponents(spec, exports: true) &&
         (hasAcceptedBaseline || spec.Components.Values.Any(c => c.Bindings.Values.Any(b => b.Target is NormalizedApplicationExportTarget)));
 
-    internal static bool IsExportConfigurationOnly(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
+    internal static bool IsResourceFreeStage(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
         SupportsExportConfigurationOnly(inputs.Providers.Declaration.Spec, graph.Baseline is not null) &&
-        graph.Nodes.Count == 0 && graph.ReusedResources.Count == 0 && graph.RetainedResources.Count == 0;
+        graph.Nodes.Count == 0 && graph.ReusedResources.Count == 0 &&
+        (graph.RetainedResources.Count == 0 || graph.Baseline is not null);
 
-    public bool HasPlanningSupport(NormalizedManifestSpec spec, ProviderAdapterKey provider, DurablePlanningInputs? inputs = null,
-        IReadOnlySet<ManifestLocalId>? existingResources = null) =>
-        spec.Resources.Where(r => existingResources?.Contains(r.Key) != true).All(r => registry.Find(new DurableActionAdmissionKey(r.Value.Type, provider)
-        { Mode = inputs?.Acquisitions.Resource(r.Key).Mode ?? ResourceAcquisitionMode.Provision }) is not null);
+    internal static bool IsExportConfigurationOnly(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
+        IsResourceFreeStage(inputs, graph) && graph.RetainedResources.Count == 0;
 
     internal DurablePlanStatus PlanningSupportStatus(NormalizedManifestSpec spec, ProviderAdapterKey provider,
         DurablePlanningInputs inputs, IReadOnlySet<ManifestLocalId>? existingResources = null, IReadOnlyDictionary<ManifestLocalId, ProviderAdapterKey>? exact = null)
@@ -427,15 +349,19 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
                 : handler.Plan(scope));
         }
         var graph = new DurableOperationGraph(nodes.Select(n => registry.FreezeEvidence(n, inputs))) { Import = inputs.Import, Acquisitions = inputs.Acquisitions };
-        graph.ValidateReferences(inputs);
-        if (!ValidateGraph(spec, provider, inputs, configuration, graph, exact))
+        if (!ValidateAdmittedGraph(spec, provider, inputs, configuration, graph, exact))
             throw new InvalidDataException("Graph ownership or contracts are inconsistent.");
         return graph;
     }
     public bool ValidateGraph(NormalizedManifestSpec spec, ProviderAdapterKey provider, DurablePlanningInputs inputs,
-        PreparedProviderConfiguration? configuration, DurableOperationGraph graph, IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? exact = null)
+        PreparedProviderConfiguration? configuration, DurableOperationGraph graph, IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? exact = null) =>
+        Admit(spec, provider, inputs, configuration, exact: exact) == DurablePlanStatus.Planned &&
+        ValidateAdmittedGraph(spec, provider, inputs, configuration, graph, exact);
+
+    private bool ValidateAdmittedGraph(NormalizedManifestSpec spec, ProviderAdapterKey provider, DurablePlanningInputs inputs,
+        PreparedProviderConfiguration? configuration, DurableOperationGraph graph,
+        IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? exact)
     {
-        if (Admit(spec, provider, inputs, configuration, exact: exact) != DurablePlanStatus.Planned) return false;
         graph.ValidateReferences(inputs);
         foreach (var node in graph.Nodes)
             if (!spec.Resources.TryGetValue(node.ResourceId, out var declared) ||

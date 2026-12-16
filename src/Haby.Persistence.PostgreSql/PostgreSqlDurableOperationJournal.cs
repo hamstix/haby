@@ -177,7 +177,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             Reintroduced = graph.ReusedResources.Count(x => x.Reintroduced),
             ResourcesReady = checkpoint,
             DeferredWorkloadAdvance = gen.InternalEffects && (executionStage || InternalResourceStage.IsInitialObservedAcquisition(inputs, graph)),
-            ConfigurationOnly = !gen.InternalEffects && DurableActionAdmission.IsExportConfigurationOnly(inputs, graph),
+            ConfigurationOnly = !gen.InternalEffects && DurableActionAdmission.IsResourceFreeStage(inputs, graph),
             SupersededByGeneration = supersededBy
         };
     }

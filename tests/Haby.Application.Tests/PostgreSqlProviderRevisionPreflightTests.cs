@@ -79,7 +79,7 @@ public sealed class PostgreSqlProviderRevisionPreflightTests
         {
             if (!available) throw error ?? new OperationCanceledException("private storage diagnostic");
             var configuration = new PostgreSqlProviderConfiguration(PostgreSqlProviderConfiguration.CurrentShapeVersion, "localhost", 5432, "postgres",
-                "administrator", reference, PostgreSqlDatabaseProvisioner.ImplementationId);
+                "administrator", reference, PostgreSqlDatabaseCheckpointCapability.ImplementationId);
             return ValueTask.FromResult<ProviderConfigurationRevision<TConfiguration>?>(
                 new(instanceId, revision, environment, (TConfiguration)(object)configuration));
         }
