@@ -204,7 +204,7 @@ The required sequence after #292 is delivered by merged PRs #309, #311 and #312:
 [Code and independent-review tasks](docs/development/resource-transition-composition.md)
 define acceptance. A alone is not completion. No general UPDATE, existing Provider/
 credential replacement, removal or Workloads are added by this sequence. Reference
-retirement is separately deferred to #301 and does not block #292 or this sequence.
+retirement is scheduled separately in #301 after #386 and does not block #292 or this sequence.
 Production additional Providers remain downstream. This bounded sequence does not complete P3.
 This explicit order supersedes earlier conflicting adoption queue descriptions.
 
@@ -297,9 +297,9 @@ capabilities, not prerequisites for this milestone.
 - [x] Accept [ADR-065](docs/adr/0065-explicit-resource-stage-before-workload-advance.md): one full immutable Application revision, one deployment/generation and full frozen Plan; explicit protected Import/Reference Resource stage, then separately authorized Workload advance of that same generation. ResourcesReady is not Applied. Architecture acceptance is not implementation.
 - [x] Deliver [#325 / PR #342](https://github.com/hamstix/haby/pull/342) after full #319 activation. Stage protected Import and legitimate Reference using one immutable revision, frozen Plan and deployment generation. Exact Resource proof establishes ResourcesReady with Applied unset. A separate authorized Submit advances Workloads for that generation without copying or stripping the manifest. See the [staged acquisition guide](docs/development/staged-resource-acquisition.md).
 - [x] Accept [ADR-070](docs/adr/0070-application-parameters.md) for Application parameters. One definition, Component defaults, two operator scopes, atomic object replacement and explicit JSON projections. No Liquid or Environment-wide assignments.
-- [ ] Complete [Application parameters](docs/development/application-parameters.md) before P4. Manifest declarations (#373), operator assignments (#374), Plan inputs (#375) and frozen document delivery (#376) are merged. Qualify the public lifecycle and document operator recovery in #377.
+- [x] Deliver [Application parameters](docs/development/application-parameters.md) through #373–#377. [PR #404](https://github.com/hamstix/haby/pull/404) qualified typed delivery across updates and published [operator guidance](docs/development/application-parameter-assignments.md).
 - [x] Accept [ADR-073](docs/adr/0073-declarative-resource-exports.md) for declarative Resource exports between Applications.
-- [ ] Immediately after [#377](https://github.com/hamstix/haby/issues/377), implement same-Environment exports through `spec.exports` and `application-export` Bindings. Resolve confirmed outputs from the Applied owner, pin dependencies in the consumer Plan, enforce shared application credential and delivery checks, and protect active consumers. Use ordinary automated deployments without a separate grant step.
+- [ ] [#405](https://github.com/hamstix/haby/issues/405) Implement same-Environment exports through `spec.exports` and `application-export` Bindings. Resolve confirmed outputs from the Applied owner, pin dependencies in the consumer Plan, enforce shared application credential and delivery checks, and protect active consumers. Use ordinary automated deployments without a separate grant step.
 
 ### Accepted existing Workload adoption and Resource authority
 
@@ -426,7 +426,7 @@ authorization rules. Contract acceptance never enables an incomplete executor.
 - [x] Complete #275-B explicitly compatible shared associations across Resources/Applications, preserving Import/reservation exclusion and independent authority ([PR #291](https://github.com/hamstix/haby/pull/291)).
 - [x] Deliver #275-C accepted shared-secret authority ([PR #293](https://github.com/hamstix/haby/pull/293)): Environment-owned SharedApplicationCredential, protected named intake, exact SystemAccess/ApplicationDelivery bindings atomically issued with Provider revision, irreversible per-use revocation and durable safe audit.
 - [x] Deliver and qualify #275-D bounded Reference configuration delivery ([PR #294](https://github.com/hamstix/haby/pull/294)) through existing materialization and static/runtime authorization: frozen typed options, no duplicate secret material, whole-response failure and no old-grant revival. See the [accepted credential package](docs/adr/0063-resource-capabilities-rendering-and-provider-status.md#accepted-shared-credential-and-delivery-package-2026-11-23).
-- [ ] Complete separately deferred [Reference retirement #301](https://github.com/hamstix/haby/issues/301) authority at safe recipient transition, with explicit operator confirmation for unmanaged consumers; until supported, refuse removal. Production Reference readiness remains separate from test-adapter delivery evidence.
+- [ ] After #386, [retire a removed Reference through the ordinary Application update (#301)](https://github.com/hamstix/haby/issues/301). Derive removal from the manifest. Close only the affected association after the replacement is Applied and old recipients have retired safely. Preserve peers, shared credentials, external objects and immediate administrative revocation. Reuse existing completion checks without a separate retirement command. Keep unsupported cases blocked, including unmanaged recipients without explicit confirmation under [ADR-063 §25](docs/adr/0063-resource-capabilities-rendering-and-provider-status.md#25-retirement-not-early-declaration-removal).
 - [x] Deliver [shared Reference #275](https://github.com/hamstix/haby/issues/275) through #267's common foundation: bounded typed admission, durable receipt and authority-checked delivery, with no CREATE fallback or external lifecycle authority. Sharing requires explicit adapter semantics and does not bypass ADR-062 Import conflicts.
 - [x] Preserve renderer defaults < exact Profile binding-rule options < Component Binding options, whole top-level replacement, closed typed validation and Plan-frozen effective values/origins. Reuse typed consumption contracts across supported modes, separate system access from application-deliverable exact SecretRefs and retain independent static Profile/secret projection semantics. Provider endpoint/credential and mandatory TLS are not Binding overrides.
 - [x] Deliver [Provider status #274 / PR #316](https://github.com/hamstix/haby/pull/316) as bounded operator-admin API/CLI endpoint, TLS and system-credential login observation. Resolve the current alias-bound revision once. Unbound Providers report not configured or not selected without implicit latest. Provider status grants no management authority or stronger Resource preflight claim.
@@ -434,8 +434,8 @@ authorization rules. Contract acceptance never enables an incomplete executor.
 The #275 A-E implementation is merged, including [initial downstream public
 admission](docs/development/275-public-reference-admission.md) and additive typed
 Host catalog composition in [PR #295](https://github.com/hamstix/haby/pull/295).
-The bounded AвЂ“E scope is closed as completed. Reference retirement is deferred
-to #301. Production upstream Reference Provider onboarding remains outside this
+The bounded AвЂ“E scope is closed as completed. Reference retirement is scheduled
+in #301 after #386. Production upstream Reference Provider onboarding remains outside this
 delivery. Provider status #274 remains a separate connection/authentication
 observation without stronger preflight credit.
 A private adapter cannot fabricate CREATE evidence or bypass application-delivery
@@ -462,7 +462,7 @@ under section 13. Existing bounded Workload correction remains available.
 - [x] [C / #381](https://github.com/hamstix/haby/issues/381) Bound generation execution and Direct Wait proof reads.
 - [x] [#391](https://github.com/hamstix/haby/issues/391) Replace Workload Submit with invocation-local inputs, exact grouped observation, atomic dispatch admission and direct conditional confirmation.
 - [x] [E / #383](https://github.com/hamstix/haby/issues/383) Simplify Provider authoring and document the supported paths.
-- [ ] [#340](https://github.com/hamstix/haby/issues/340) Resolve uncertain Provision attempts through inspect, explicit acceptance and safe retry under [ADR-072](docs/adr/0072-operator-assisted-provision-recovery.md).
+- [x] [#340](https://github.com/hamstix/haby/issues/340) Resolve uncertain Provision attempts through inspect, explicit acceptance and safe retry under [ADR-072](docs/adr/0072-operator-assisted-provision-recovery.md).
 - [ ] [F / #384](https://github.com/hamstix/haby/issues/384) Qualify the simplified deployment block and reconcile #327.
 
 Pause the old #327 fixture campaign without declaring success. Preserve its
@@ -548,7 +548,7 @@ A public production release must explicitly state which capabilities and
 operating profiles it supports; completing a pilot alone is insufficient.
 
 - **Operational safety:** broader resource reconciliation, additional effect-specific recovery, secret/resource rotation, audit/observability, restore/upgrade runbooks and explicit lifecycle/deletion policies. Use ADR-053 forward correction; no dedicated historical-state rollback or general inverse-effect/compensation guarantee.
-- **Recovery documentation:** [#92](https://github.com/hamstix/haby/issues/92) remains open to clarify the supported policy boundary. [ADR-025](docs/adr/0025-pilot-durable-postgresql-create-recovery.md) defines the bounded PostgreSQL database-create recovery policy.
+- **Recovery documentation** was completed in [#92](https://github.com/hamstix/haby/issues/92) through [#340 / PR #395](https://github.com/hamstix/haby/pull/395). The [Provider guide](docs/development/provider-authoring.md#recover-an-uncertain-provision-effect) and [operator guide](docs/development/alpha-operator-local.md#explicit-recovery-of-one-uncertain-operation) cover typed recovery under [ADR-072](docs/adr/0072-operator-assisted-provision-recovery.md) and the standalone PostgreSQL assignment limits of [ADR-025](docs/adr/0025-pilot-durable-postgresql-create-recovery.md).
 - **Security:** before production, implement [#386](https://github.com/hamstix/haby/issues/386) under [ADR-006](docs/adr/0006-secret-storage-and-encryption.md). MasterKey is the primary target with a replaceable protector. Plaintext remains supported with documented database and backup exposure. One policy covers all recoverable secrets per installation. #380 uses existing Plaintext without waiting for #386. Retain scoped operator/runtime authorization, OIDC/API accounts and rate limits as required by the supported deployment.
 - **Public extension SDK:** after several real Providers validate the boundaries, package versioned abstractions, explicit module/custom gRPC registration and Native AOT CLI command composition. Prove an external sample without core edits; keep the CLI API-only. This is separate from P4 standard Provider delivery.
 - **Configuration evolution:** typed parameters, selectors/groups, Profile rollout, YAML/text execution and optional publication channels. No silent latest resolution or unrestricted JSON merge.
@@ -583,6 +583,14 @@ See [CONTRIBUTING](CONTRIBUTING.md),
 
 ## Tracking and next implementation session
 
+**Functional queue** (after #377)
+
+1. [#405](https://github.com/hamstix/haby/issues/405) Declarative Resource exports between Applications.
+2. [#386](https://github.com/hamstix/haby/issues/386) One installation-wide secret protection policy with replaceable master-key encryption.
+3. [#301](https://github.com/hamstix/haby/issues/301) Remove a Reference through an ordinary manifest update.
+
+Block qualification for #384 and #327 proceeds separately.
+
 GitHub tracking follows the delivery sequence:
 
 - [P1 - Resource provisioning pilot](https://github.com/hamstix/haby/milestone/2): closed, delivered within the documented pilot boundary.
@@ -607,7 +615,7 @@ Application slot and snapshot changes. Secret declaration parsing does not autho
 | Individual PR/Merge qualification without PostgreSQL | [#337 / PR #339](https://github.com/hamstix/haby/pull/339), verified in [installed Merge run 46797316320](https://github.com/hamstix/haby/actions/runs/46797316320) | Full nightly, declared-block and release/install routes remain available. #263 closed as superseded. |
 | Explicit Resource management capability authority | [#328 / PR #343](https://github.com/hamstix/haby/pull/343) | This slice adds no management effects. |
 | Bounded adoption planning and durable execution | [#329 / PR #345](https://github.com/hamstix/haby/pull/345), [#330 / PR #346](https://github.com/hamstix/haby/pull/346) | [PR #347](https://github.com/hamstix/haby/pull/347) integrated the operator path. #327 qualification remains open. |
-| Provider connection status and shared Reference AвЂ“E | [#274 / PR #316](https://github.com/hamstix/haby/pull/316), [#275](https://github.com/hamstix/haby/issues/275) through [PR #295](https://github.com/hamstix/haby/pull/295) | [#301](https://github.com/hamstix/haby/issues/301) Reference retirement remains deferred. |
+| Provider connection status and shared Reference AвЂ“E | [#274 / PR #316](https://github.com/hamstix/haby/pull/316), [#275](https://github.com/hamstix/haby/issues/275) through [PR #295](https://github.com/hamstix/haby/pull/295) | [#301](https://github.com/hamstix/haby/issues/301) Reference retirement follows #386. |
 
 The P3.5 delivery order is A, B, D, C, #391, E, #340, F. Direct target-state adoption
 (#382) precedes execution simplification (#381). The Workload Submit replacement
@@ -615,4 +623,4 @@ The P3.5 delivery order is A, B, D, C, #391, E, #340, F. Direct target-state ado
 post-adoption measurements for comparison. After #383, unify PostgreSQL recovery
 with the public Provider contract in #340. Preserve the distinction between
 operator acceptance and proven effects. Include recovery in #384 block
-qualification. Application parameter declaration work has resumed. Mass-start rehearsal remains post-P4.
+qualification. Application parameters are complete (#377). Mass-start rehearsal remains post-P4.
