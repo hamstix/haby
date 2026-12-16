@@ -48,6 +48,21 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
         IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets = null, ParameterPlanningSnapshot? parameters = null,
         IReadOnlyList<ApplicationExportSource>? exports = null)
     {
+        var (resolved, expansion) = Resolve(revision, manifest, scopes, profiles, frozenSecrets, parameters, exports);
+        return resolved is null ? (null, expansion) : Bind(resolved, rendering, frozenPins, producers);
+    }
+
+    internal sealed record Resolved(ManifestRevisionRef Revision, NormalizedApplicationManifest Manifest,
+        ImmutableArray<ConfigurationPlanningScope> Scopes, ImmutableArray<ConfigurationProfileRevision> Profiles,
+        ProfileExpansionResult Expansion, IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> Secrets,
+        ParameterPlanningSnapshot? Parameters, ImmutableArray<ApplicationExportSource> Exports);
+
+    internal static (Resolved? Inputs, ProfileExpansionResult Expansion) Resolve(
+        ManifestRevisionRef revision, NormalizedApplicationManifest manifest,
+        IEnumerable<ConfigurationPlanningScope> scopes, IEnumerable<ConfigurationProfileRevision> profiles,
+        IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets, ParameterPlanningSnapshot? parameters,
+        IReadOnlyList<ApplicationExportSource>? exports)
+    {
         if ((parameters is null) != (manifest.Spec.Parameters.Count == 0))
             throw new InvalidDataException("Configuration parameter inputs are unavailable.");
         var exportTargets = ApplicationExportSource.Targets(manifest).ToArray();
@@ -75,6 +90,18 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
                 return new ProfileComponentInput(target.ComponentRef, manifest.Spec.Components[target.ComponentRef], x.Declaration.Decisions);
             }), frozenSecrets, sources);
         if (!result.IsSuccess) return (null, result);
+        var needed = result.Layouts!.SelectMany(x => x.Contributions).SelectMany(x => x.Contribution.SecretProjections)
+            .Select(x => x.SecretRef).Distinct();
+        return (new(revision, manifest, local, content, result,
+            needed.ToImmutableDictionary(x => x, x => frozenSecrets![x]), parameters, sources), result);
+    }
+
+    internal static (ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion) Bind(
+        Resolved inputs, ConfigurationRenderingCatalog? rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins,
+        IReadOnlyList<DurableOperationNode>? producers,
+        IReadOnlyDictionary<ProfileBindingRenderRequest, ConfigurationRenderingCatalog.PreparedOptions>? options = null)
+    {
+        var result = inputs.Expansion;
         var pins = new List<ConfigurationRenderPin>();
         var errors = new List<ProfileExpansionDiagnostic>();
         foreach (var layout in result.Layouts!)
@@ -82,27 +109,25 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
             {
                 var request = layout.BindingRequests[i];
                 var export = request.Binding.Target is NormalizedApplicationExportTarget target
-                    ? sources.Single(source => source.Matches(target)) : null;
+                    ? inputs.Exports.Single(source => source.Matches(target)) : null;
                 if (frozenPins is not null)
                 {
                     var pin = frozenPins.SingleOrDefault(x => x.Component == layout.Component && x.Request == i)
                         ?? throw new InvalidDataException();
-                    ConfigurationRenderPinCodec.ValidateFrozen(pin, request, manifest.Spec, export);
+                    ConfigurationRenderPinCodec.ValidateFrozen(pin, request, inputs.Manifest.Spec, export);
                     pins.Add(pin);
                 }
                 else
                 {
-                    var resolved = (rendering ?? ConfigurationRenderingCatalog.Empty).Prepare(layout.Component, i, request, manifest.Spec, producers ?? [], export);
+                    var resolved = (rendering ?? ConfigurationRenderingCatalog.Empty).Prepare(layout.Component, i, request, inputs.Manifest.Spec, producers ?? [], export, options?.GetValueOrDefault(request));
                     if (resolved.Pin is { } pin) pins.Add(pin);
                     else errors.Add(new(resolved.Error!, layout.Component.Value, "", "", request.BindingId.Value));
                 }
             }
         if (frozenPins is not null && frozenPins.Count != pins.Count) throw new InvalidDataException();
         if (errors.Count != 0) return (null, new([], errors));
-        var needed = result.Layouts!.SelectMany(x => x.Contributions).SelectMany(x => x.Contribution.SecretProjections)
-            .Select(x => x.SecretRef).Distinct().ToArray();
-        return (new(revision, manifest, local, content, result.Layouts, pins.ToImmutableArray(),
-            needed.ToImmutableDictionary(x => x, x => frozenSecrets![x]), parameters, sources), result);
+        return (new(inputs.Revision, inputs.Manifest, inputs.Scopes, inputs.Profiles, result.Layouts!,
+            pins.ToImmutableArray(), inputs.Secrets, inputs.Parameters, inputs.Exports), result);
     }
 
     public bool Equals(ConfigurationPlanningSnapshot? other) => other is not null &&

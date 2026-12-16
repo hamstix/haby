@@ -36,6 +36,22 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
         planner.CreateDirectPlanAsync(environment, revision, precondition, actor, handlers, token, correctiveDeployment, acquisitions, groups, management,
             workloadMode: workloadMode);
 
+    async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateDirectImportPlanAsync(EnvironmentRecordId environment,
+        ManifestRevisionRef reference, DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions,
+        IReadOnlySet<ManifestLocalId> importMembers, Func<ManifestRevision, CancellationToken, ValueTask<DurablePlanStatus>> prepare,
+        IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
+        IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
+        string actor, CancellationToken token, WorkloadAcquisitionMode? workloadMode)
+    {
+        var (revision, configuration, refusal) = await planner.PrevalidateDirectImportAsync(environment, reference, importMembers, token);
+        if (refusal is not null) return refusal;
+        var status = await prepare(revision!, token);
+        if (status != DurablePlanStatus.Planned) return new(status);
+        return await planner.CreateDirectPlanAsync(environment, reference, precondition, actor, handlers, token,
+            requestedAcquisitions: acquisitions, preparedImports: groups, management: management, workloadMode: workloadMode,
+            importConfiguration: configuration);
+    }
+
     public ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token) =>
         committer.CommitDirectPlanAsync(plan, actor, token, handlers);
 

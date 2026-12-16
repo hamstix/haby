@@ -166,6 +166,14 @@ group. Validate options through `ConfigurationRendererContract.ValidateOptions`
 when Haby constructs and revalidates the render pin. Invalid options refuse
 that configuration even when Import preparation succeeds.
 
+Keep `ValidateOptions` pure. With `complete: false`, check each fragment
+independently. With `complete: true`, also check relationships such as
+queue references to declared exchanges. Haby checks defaults as a complete
+set and checks the merged result. [ADR-076](../adr/0076-direct-import-validation.md)
+requires these checks for all affected Bindings before the first external
+read in a direct Import Plan. Haby reuses resolved options when binding
+the final graph, then checks the exact producer and Output contract.
+
 Reuse checks use confirmed original evidence. Pure validation compares the
 pinned source and target. A live verification capability performs a bounded
 read outside catalog transactions before later use under current authority.

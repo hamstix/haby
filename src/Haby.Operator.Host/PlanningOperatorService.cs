@@ -87,20 +87,34 @@ public sealed partial class ManifestOperatorService
                     { SelectedResources = selected, CredentialSlot = slot, Credentialless = credentialless }, bytes));
                 }
                 if (protectedInputs.Count != 0) return Result(PlanningStatus.InvalidRequest);
-                foreach (var group in prepared)
+                if (prepared.Count > 0)
                 {
-                    var binding = await directImportPreparation.ExecuteAsync(group.Request, token);
-                    if (binding is not { Status: ResourceImportPreparationStatus.Prepared, Binding: { } accepted })
-                        return Result(binding.Status switch
-                        {
-                            ResourceImportPreparationStatus.InvalidInput => PlanningStatus.InvalidRequest,
-                            ResourceImportPreparationStatus.RevisionNotFound => PlanningStatus.RevisionNotFound,
-                            ResourceImportPreparationStatus.ImportNotSupported => PlanningStatus.ImportNotSupported,
-                            _ => PlanningStatus.PlanInputUnavailable
-                        });
-                    var bytes = group.Material?.ToByteArray();
-                    try { groups.Add((accepted, bytes is null ? null : new SecretMaterial(bytes))); }
-                    finally { if (bytes is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+                    if (prepared.Any(x => !PrepareResourceImport.Valid(x.Request))) return Result(PlanningStatus.InvalidRequest);
+                    if (prepared.Any(x => !directImportPreparation.Supports(x.Request))) return Result(PlanningStatus.ImportNotSupported);
+                    var importMembers = prepared.SelectMany(x => x.Request.SelectedResources!).ToHashSet();
+                    var importPlan = await deploymentAdmission.CreateDirectImportPlanAsync(environment, revision, precondition, acquisitions,
+                        importMembers, PrepareAsync, groups, management, Actor, token, workloadMode);
+                    return await PlanReplyAsync(importPlan, token);
+                }
+
+                async ValueTask<DurablePlanStatus> PrepareAsync(ManifestRevision exactRevision, CancellationToken cancellationToken)
+                {
+                    foreach (var group in prepared)
+                    {
+                        var binding = await directImportPreparation.ExecuteAsync(group.Request, exactRevision, cancellationToken);
+                        if (binding is not { Status: ResourceImportPreparationStatus.Prepared, Binding: { } accepted })
+                            return binding.Status switch
+                            {
+                                ResourceImportPreparationStatus.InvalidInput => DurablePlanStatus.InvalidInput,
+                                ResourceImportPreparationStatus.RevisionNotFound => DurablePlanStatus.RevisionNotFound,
+                                ResourceImportPreparationStatus.ImportNotSupported => DurablePlanStatus.ImportNotSupported,
+                                _ => DurablePlanStatus.PlanInputUnavailable
+                            };
+                        var bytes = group.Material?.ToByteArray();
+                        try { groups.Add((accepted, bytes is null ? null : new SecretMaterial(bytes))); }
+                        finally { if (bytes is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+                    }
+                    return DurablePlanStatus.Planned;
                 }
             }
             if (workloadMode is not null && acquisitions is { Resources.Count: 0 } && groups.Count == 0)
