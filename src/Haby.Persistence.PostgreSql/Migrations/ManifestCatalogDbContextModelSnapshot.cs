@@ -62,6 +62,50 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         });
                 });
 
+            modelBuilder.Entity("Haby.Persistence.PostgreSql.ApplicationParameterAssignmentRow", b =>
+                {
+                    b.Property<Guid>("EnvironmentRecordId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("environment_record_id");
+
+                    b.Property<Guid>("ApplicationRecordId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("application_record_id");
+
+                    b.Property<string>("ActorId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)")
+                        .HasColumnName("actor_id");
+
+                    b.Property<DateTimeOffset>("ChangedAtUtc")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("changed_at_utc");
+
+                    b.Property<long>("CheckedRevisionNumber")
+                        .HasColumnType("bigint")
+                        .HasColumnName("checked_revision_number");
+
+                    b.Property<string>("Snapshot")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("snapshot");
+
+                    b.Property<Guid>("Token")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid")
+                        .HasColumnName("token");
+
+                    b.HasKey("EnvironmentRecordId", "ApplicationRecordId");
+
+                    b.HasIndex("ApplicationRecordId");
+
+                    b.ToTable("application_parameter_assignments", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_application_parameter_assignments_audit", "length(actor_id) > 0 AND checked_revision_number > 0 AND token <> '00000000-0000-0000-0000-000000000000'::uuid");
+                        });
+                });
+
             modelBuilder.Entity("Haby.Persistence.PostgreSql.ApplicationRow", b =>
                 {
                     b.Property<Guid>("Id")
@@ -3191,6 +3235,21 @@ namespace Haby.Persistence.PostgreSql.Migrations
                 });
 
             modelBuilder.Entity("Haby.Persistence.PostgreSql.ApplicationDeploymentRow", b =>
+                {
+                    b.HasOne("Haby.Persistence.PostgreSql.ApplicationRow", null)
+                        .WithMany()
+                        .HasForeignKey("ApplicationRecordId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Haby.Persistence.PostgreSql.EnvironmentRow", null)
+                        .WithMany()
+                        .HasForeignKey("EnvironmentRecordId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Haby.Persistence.PostgreSql.ApplicationParameterAssignmentRow", b =>
                 {
                     b.HasOne("Haby.Persistence.PostgreSql.ApplicationRow", null)
                         .WithMany()

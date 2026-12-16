@@ -15,6 +15,8 @@ Prove import, semantic equality, diff and snapshot round-trip with the three con
 
 ## B. Manage versioned Application and Component parameter assignments through Host and habyctl
 
+See [operator assignment commands](application-parameter-assignments.md).
+
 Depends on A. Store operator overrides independently for a single Environment/Application and optional Component. Validate writes against a concrete imported revision. Preserve logical assignments across versions. Expose authorized list/get/set/reset/apply through generated contracts and the API-only CLI. Support JSON files, explicit reset including obsolete assignments, atomic partial-batch writes, and origin-aware inspection using the same pure resolver as C. Reuse existing operator concurrency and audit conventions. No deployment effects.
 
 Test operator authorization, independent Environments and Components, all four priorities, object replacement, invalid batch rollback, concurrent stale writes, reset and restart. Include real persisted read-back and published CLI coverage where applicable. Review for cross-scope writes, default copying, lost updates and an accidental implicit reset. Document syntax and examples.

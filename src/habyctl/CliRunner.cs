@@ -50,6 +50,7 @@ internal sealed partial class CliApplication(
             parent.Subcommands.Add(ManifestCommands.Create(commands));
             parent.Subcommands.Add(Commands.Configuration.ConfigurationCommands.Create(commands));
             parent.Subcommands.Add(Commands.Profiles.ProfileCommands.Create(commands));
+            parent.Subcommands.Add(Commands.Parameters.ParameterCommands.Create(commands));
             parent.Subcommands.Add(Commands.Placements.PlacementCommands.Create(commands));
             parent.Subcommands.Add(Commands.Providers.ProviderCommands.Create(commands));
             parent.Subcommands.Add(Commands.Providers.ResourceNamingCommands.Create(commands));

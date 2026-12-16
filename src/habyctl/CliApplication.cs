@@ -72,10 +72,13 @@ internal sealed partial class CliApplication
         return seen.Count == expected.Length;
     }
 
-    internal static async Task<byte[]> ReadEnvelopeAsync(string path, CancellationToken cancellationToken = default)
+    internal static Task<byte[]> ReadEnvelopeAsync(string path, CancellationToken cancellationToken = default) =>
+        ReadInputFileAsync(path, "Manifest exceeds the client size limit.", cancellationToken);
+
+    internal static async Task<byte[]> ReadInputFileAsync(string path, string error, CancellationToken cancellationToken)
     {
         await using var stream = File.OpenRead(path);
-        if (stream.Length > MaxEnvelopeBytes) throw new InvalidDataException("Manifest exceeds the client size limit.");
+        if (stream.Length > MaxEnvelopeBytes) throw new InvalidDataException(error);
         var bytes = new byte[MaxEnvelopeBytes + 1];
         var count = 0;
         while (count < bytes.Length)
@@ -84,7 +87,7 @@ internal sealed partial class CliApplication
             if (read == 0) break;
             count += read;
         }
-        if (count > MaxEnvelopeBytes) throw new InvalidDataException("Manifest exceeds the client size limit.");
+        if (count > MaxEnvelopeBytes) throw new InvalidDataException(error);
         return bytes.AsSpan(0, count).ToArray();
     }
 

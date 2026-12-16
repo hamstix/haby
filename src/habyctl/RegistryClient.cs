@@ -41,6 +41,11 @@ internal interface IRegistryClient : IDisposable
     Task<ConfigurationDocumentReply> MaterializeConfigurationAsync(ConfigurationDocumentRequest request, CancellationToken cancellationToken);
     Task<ConfigurationDocumentReply> GetConfigurationAsync(ConfigurationDocumentRequest request, CancellationToken cancellationToken);
     Task<ConfigurationDocumentReply> PreviewConfigurationAsync(ConfigurationDocumentRequest request, CancellationToken cancellationToken);
+    Task<ApplicationParameterInspectionReply> ListApplicationParametersAsync(ApplicationParameterListRequest request, CancellationToken token);
+    Task<ApplicationParameterInspectionReply> GetApplicationParameterAsync(ApplicationParameterGetRequest request, CancellationToken token);
+    Task<ApplicationParameterWriteReply> SetApplicationParameterAsync(ApplicationParameterSetRequest request, CancellationToken token);
+    Task<ApplicationParameterWriteReply> ResetApplicationParameterAsync(ApplicationParameterResetRequest request, CancellationToken token);
+    Task<ApplicationParameterWriteReply> ApplyApplicationParametersAsync(ApplicationParameterApplyRequest request, CancellationToken token);
     Task<ProfileAssignmentReply> ValidateProfileAssignmentAsync(ProfilePayloadRequest request, CancellationToken cancellationToken);
     Task<ProfileAssignmentReply> GetProfileAssignmentAsync(GetProfileAssignmentRequest request, CancellationToken cancellationToken);
     Task<ProfileAssignmentReply> ApplyProfileAssignmentAsync(ApplyProfileAssignmentRequest request, CancellationToken cancellationToken);
@@ -139,6 +144,16 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
         await _configurationClient.GetConfigurationAsync(request, headers, cancellationToken: cancellationToken);
     public async Task<ConfigurationDocumentReply> PreviewConfigurationAsync(ConfigurationDocumentRequest request, CancellationToken cancellationToken) =>
         await _configurationClient.PreviewConfigurationAsync(request, headers, cancellationToken: cancellationToken);
+    public async Task<ApplicationParameterInspectionReply> ListApplicationParametersAsync(ApplicationParameterListRequest request, CancellationToken token) =>
+        await _client.ListApplicationParametersAsync(request, headers, cancellationToken: token);
+    public async Task<ApplicationParameterInspectionReply> GetApplicationParameterAsync(ApplicationParameterGetRequest request, CancellationToken token) =>
+        await _client.GetApplicationParameterAsync(request, headers, cancellationToken: token);
+    public async Task<ApplicationParameterWriteReply> SetApplicationParameterAsync(ApplicationParameterSetRequest request, CancellationToken token) =>
+        await _client.SetApplicationParameterAsync(request, headers, cancellationToken: token);
+    public async Task<ApplicationParameterWriteReply> ResetApplicationParameterAsync(ApplicationParameterResetRequest request, CancellationToken token) =>
+        await _client.ResetApplicationParameterAsync(request, headers, cancellationToken: token);
+    public async Task<ApplicationParameterWriteReply> ApplyApplicationParametersAsync(ApplicationParameterApplyRequest request, CancellationToken token) =>
+        await _client.ApplyApplicationParametersAsync(request, headers, cancellationToken: token);
     public async Task<ProfileAssignmentReply> ValidateProfileAssignmentAsync(ProfilePayloadRequest request, CancellationToken cancellationToken) =>
         await _client.ValidateProfileAssignmentAsync(request, headers, cancellationToken: cancellationToken);
     public async Task<ProfileAssignmentReply> GetProfileAssignmentAsync(GetProfileAssignmentRequest request, CancellationToken cancellationToken) =>

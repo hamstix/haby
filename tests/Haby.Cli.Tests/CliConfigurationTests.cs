@@ -76,6 +76,11 @@ public sealed class CliConfigurationTests
 
         public Task<ProfileReply> ValidateProfileAsync(ProfilePayloadRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProfileReply> ImportProfileAsync(ProfilePayloadRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<ApplicationParameterInspectionReply> ListApplicationParametersAsync(ApplicationParameterListRequest request, CancellationToken token) => throw new NotSupportedException();
+        public Task<ApplicationParameterInspectionReply> GetApplicationParameterAsync(ApplicationParameterGetRequest request, CancellationToken token) => throw new NotSupportedException();
+        public Task<ApplicationParameterWriteReply> SetApplicationParameterAsync(ApplicationParameterSetRequest request, CancellationToken token) => throw new NotSupportedException();
+        public Task<ApplicationParameterWriteReply> ResetApplicationParameterAsync(ApplicationParameterResetRequest request, CancellationToken token) => throw new NotSupportedException();
+        public Task<ApplicationParameterWriteReply> ApplyApplicationParametersAsync(ApplicationParameterApplyRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<ProfileAssignmentReply> ValidateProfileAssignmentAsync(ProfilePayloadRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProfileAssignmentReply> GetProfileAssignmentAsync(GetProfileAssignmentRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProfileAssignmentReply> ApplyProfileAssignmentAsync(ApplyProfileAssignmentRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();

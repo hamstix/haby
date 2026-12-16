@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using Haby.Domain;
 
@@ -12,7 +11,7 @@ internal static partial class ManifestSemanticValidator
         foreach (var (name, definition) in definitions)
         {
             var path = "/spec/parameters/" + Escape(name);
-            if (definition is StringParameterDefinition { DefaultExpression: { } source } && !IsClosedExpression(source))
+            if (definition is StringParameterDefinition { DefaultExpression: { } source } && !ParameterValueRules.IsExpression(source))
                 diagnostics.Add(Error("manifest.parameter.expression-invalid", path + "/defaultExpression",
                     "Only environment.key and application.id substitutions are supported."));
             if (definition.Default.ValueKind != JsonValueKind.Undefined && !AcceptsLiteral(definition, definition.Default))
@@ -65,7 +64,7 @@ internal static partial class ManifestSemanticValidator
 
     private static bool AcceptsLiteral(ParameterDefinition definition, JsonElement value) => definition switch
     {
-        StringParameterDefinition text when value.ValueKind == JsonValueKind.String => AcceptsString(text, value.GetString()!),
+        StringParameterDefinition text when value.ValueKind == JsonValueKind.String => ParameterValueRules.AcceptsString(value.GetString()!, text.MinLength, text.MaxLength, text.AllowedValues),
         BooleanParameterDefinition => value.ValueKind is JsonValueKind.True or JsonValueKind.False,
         ObjectParameterDefinition => value.ValueKind == JsonValueKind.Object,
         IntegerParameterDefinition integer when value.ValueKind == JsonValueKind.Number =>
@@ -75,35 +74,8 @@ internal static partial class ManifestSemanticValidator
         _ => false
     };
 
-    private static bool AcceptsString(StringParameterDefinition definition, string value)
-    {
-        var length = value.EnumerateRunes().Count();
-        return !(length < definition.MinLength || length > definition.MaxLength) &&
-            (definition.AllowedValues is null || definition.AllowedValues.Contains(value, StringComparer.Ordinal));
-    }
-
-    private static bool AcceptsNumber(JsonElement value, bool integer, string? minimum, string? maximum, IEnumerable<string>? allowed)
-    {
-        var number = ExactManifestNumber.Parse(value.GetRawText());
-        return (!integer || number.IsInteger) &&
-            (minimum is null || number.CompareTo(ExactManifestNumber.Parse(minimum)) >= 0) &&
-            (maximum is null || number.CompareTo(ExactManifestNumber.Parse(maximum)) <= 0) &&
-            (allowed is null || allowed.Any(candidate => number.Equals(ExactManifestNumber.Parse(candidate))));
-    }
-
-    private static bool IsClosedExpression(string source)
-    {
-        var remaining = source.AsSpan();
-        while (true)
-        {
-            var open = remaining.IndexOf("{{", StringComparison.Ordinal);
-            var close = remaining.IndexOf("}}", StringComparison.Ordinal);
-            if (close >= 0 && (open < 0 || close < open)) return false;
-            if (open < 0) return true;
-            if (close < 0) return false;
-            var token = remaining[(open + 2)..close].Trim();
-            if (!token.SequenceEqual("environment.key") && !token.SequenceEqual("application.id")) return false;
-            remaining = remaining[(close + 2)..];
-        }
-    }
+    private static bool AcceptsNumber(JsonElement value, bool integer, string? minimum, string? maximum, IEnumerable<string>? allowed) =>
+        ParameterValueRules.AcceptsNumber(ExactManifestNumber.Parse(value.GetRawText()), integer,
+            minimum is null ? null : ExactManifestNumber.Parse(minimum),
+            maximum is null ? null : ExactManifestNumber.Parse(maximum), allowed?.Select(ExactManifestNumber.Parse));
 }
