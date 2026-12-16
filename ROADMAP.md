@@ -300,6 +300,8 @@ capabilities, not prerequisites for this milestone.
 - [x] Deliver [Application parameters](docs/development/application-parameters.md) through #373–#377. [PR #404](https://github.com/hamstix/haby/pull/404) qualified typed delivery across updates and published [operator guidance](docs/development/application-parameter-assignments.md).
 - [x] Accept [ADR-073](docs/adr/0073-declarative-resource-exports.md) for declarative Resource exports between Applications.
 - [ ] [#405](https://github.com/hamstix/haby/issues/405) Implement same-Environment exports through `spec.exports` and `application-export` Bindings. Resolve confirmed outputs from the Applied owner, pin dependencies in the consumer Plan, enforce shared application credential and delivery checks, and protect active consumers. Use ordinary automated deployments without a separate grant step.
+- [x] Accept [ADR-074](docs/adr/0074-developer-configuration-pull.md) for developer configuration snapshots.
+- [ ] After #405, deliver [habydev pull (#408)](https://github.com/hamstix/haby/issues/408) as a Native AOT .NET Tool. Resolve only the current Applied configuration with Environment-scoped developer access. Keep personal contexts in `~/.haby/dev.yaml` and one shared Component map in `.haby/development.json`. Overwrite only Git-ignored, untracked files without printing secrets.
 
 ### Accepted existing Workload adoption and Resource authority
 
@@ -557,7 +559,7 @@ operating profiles it supports; completing a pilot alone is insufficient.
 - **Public API:** stable versioned REST/gRPC contracts and client/compatibility policy follow the mutable internal alpha operator surface.
 - **UI:** MudBlazor administration after the useful CLI/API path; navigation Folders follow stable UI views. Folders never imply identity, configuration or permission inheritance.
 - **Distribution:** versioned images/packages, installation and empty-environment rehearsals, supported-version matrix, vulnerability handling and documented upgrade/reset boundaries.
-- **Later integrations:** external secret stores, developer delivery sessions, ConfigMap/Secret/HTTP/optional Consul publication and Kubernetes CRD operator mode remain future capabilities. None is silently implemented or newly required for P2.
+- **Later integrations:** external secret stores, ConfigMap/Secret/HTTP/optional Consul publication and Kubernetes CRD operator mode remain future capabilities. None is silently implemented or newly required for P2.
 
 Detailed historical capability lists remain in the
 [archived roadmap](docs/history/roadmap-before-delivery-milestones.md).
@@ -586,8 +588,9 @@ See [CONTRIBUTING](CONTRIBUTING.md),
 **Functional queue** (after #377)
 
 1. [#405](https://github.com/hamstix/haby/issues/405) Declarative Resource exports between Applications.
-2. [#386](https://github.com/hamstix/haby/issues/386) One installation-wide secret protection policy with replaceable master-key encryption.
-3. [#301](https://github.com/hamstix/haby/issues/301) Remove a Reference through an ordinary manifest update.
+2. [#408](https://github.com/hamstix/haby/issues/408) Pull Applied configuration for local development with `habydev`.
+3. [#386](https://github.com/hamstix/haby/issues/386) One installation-wide secret protection policy with replaceable master-key encryption.
+4. [#301](https://github.com/hamstix/haby/issues/301) Remove a Reference through an ordinary manifest update.
 
 Block qualification for #384 and #327 proceeds separately.
 
