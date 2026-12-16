@@ -61,6 +61,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
         ConfigurePlacementRevisions(modelBuilder);
         ConfigurePlacementSelections(modelBuilder);
         ConfigureProfileAssignments(modelBuilder);
+        ConfigureApplicationParameterAssignments(modelBuilder);
         ConfigureProviderResourceReservations(modelBuilder);
         modelBuilder.Entity<ApplicationRow>(entity =>
         {

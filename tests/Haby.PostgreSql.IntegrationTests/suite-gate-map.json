@@ -6,8 +6,8 @@
   "nativePerPlatform": 112,
   "regularFullRetainsQualification": false,
   "nightlyAndReleaseRetainFullQualification": true,
-  "currentPostgresql": 1473,
-  "currentFast": 2364,
+  "currentPostgresql": 1474,
+  "currentFast": 2366,
   "currentKubernetesApiObjects": 29,
   "currentKubernetesDurableActions": 36,
   "currentKubernetesProviderAccess": 10,
@@ -4259,6 +4259,9 @@
     {"method":"Haby.Manifest.Tests.ApplicationParameterTests.Rejects_statically_invalid_parameter_declarations","case":"5d8a2314aa128438e55684008e0ebcd39b441ebe4d95fd60e67b8e92e370011f","suite":"fast","gate":"validate","trigger":"every-change"},
     {"method":"Haby.Manifest.Tests.ApplicationParameterTests.Rejects_statically_invalid_parameter_declarations","case":"6a41c75c3209eabd433ccbd5bcd5701b5f3210621ba422dd635c1d29b57fa924","suite":"fast","gate":"validate","trigger":"every-change"},
     {"method":"Haby.Manifest.Tests.ApplicationParameterTests.Rejects_statically_invalid_parameter_declarations","case":"b77cedf31193c6c90797a0efaf2f9e23d30eff97dab4fbbaeb5b07bb4579624f","suite":"fast","gate":"validate","trigger":"every-change"},
-    {"method":"Haby.Manifest.Tests.ApplicationParameterTests.Rejects_statically_invalid_parameter_declarations","case":"c580dabe80bd48abeae068a1f68bb1f3edc9e8bf9a4a2d3cda1d25a098eda2a8","suite":"fast","gate":"validate","trigger":"every-change"}
+    {"method":"Haby.Manifest.Tests.ApplicationParameterTests.Rejects_statically_invalid_parameter_declarations","case":"c580dabe80bd48abeae068a1f68bb1f3edc9e8bf9a4a2d3cda1d25a098eda2a8","suite":"fast","gate":"validate","trigger":"every-change"},
+    {"method":"Haby.Application.Tests.ApplicationParameterResolverTests.Resolves_four_priorities_and_replaces_objects_as_whole_values","case":"98e5fc8b74e62eed9e3c9e53e0b6c9be13680a80c0774b1f4d34e9b8590bc7e1","suite":"fast","gate":"validate","trigger":"every-change"},
+    {"method":"Haby.Application.Tests.ApplicationParameterResolverTests.Inspection_retains_obsolete_incompatible_and_literal_layers","case":"e619310a0414260390a0c93a9ed61fc4941a973b86ca6b81c8ebac7c1656bf62","suite":"fast","gate":"validate","trigger":"every-change"},
+    {"method":"Haby.PostgreSql.IntegrationTests.OperatorHostIntegrationTests.Application_parameter_assignments_are_scoped_atomic_versioned_and_restart_safe","case":"339fc19583b3e79fcd34d16fc6c89746aa26770a89c7475df0078325274c09ab","suite":"functional","gate":"postgresql-integration","trigger":"relevant-merge-nightly-full-release"}
   ]
 }

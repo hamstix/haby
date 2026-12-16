@@ -128,6 +128,8 @@ public static class ManifestCatalogServiceCollectionExtensions
         services.AddSingleton<IProfileAssignmentStore, PostgreSqlProfileAssignmentStore>();
         services.AddSingleton<IProfileAssignmentScopeQuery, PostgreSqlProfileAssignmentScopeQuery>();
         services.AddSingleton<ProfileAssignmentAdministration>();
+        services.AddSingleton<IApplicationParameterAssignmentStore, PostgreSqlApplicationParameterAssignmentStore>();
+        services.AddSingleton<ApplicationParameterAdministration>();
         services.AddSingleton<PostgreSqlConfigurationProfileStore>();
         services.AddSingleton<IProfileDiscoveryQuery, PostgreSqlProfileDiscoveryQuery>();
         services.AddSingleton<IConfigurationProfileImportStore>(provider => provider.GetRequiredService<PostgreSqlConfigurationProfileStore>());

@@ -24,6 +24,11 @@ service ManifestOperator {
   rpc ValidateProfileAssignment(ProfilePayloadRequest) returns (ProfileAssignmentReply);
   rpc ApplyProfileAssignment(ApplyProfileAssignmentRequest) returns (ProfileAssignmentReply);
   rpc GetProfileAssignment(GetProfileAssignmentRequest) returns (ProfileAssignmentReply);
+  rpc ListApplicationParameters(ApplicationParameterListRequest) returns (ApplicationParameterInspectionReply);
+  rpc GetApplicationParameter(ApplicationParameterGetRequest) returns (ApplicationParameterInspectionReply);
+  rpc SetApplicationParameter(ApplicationParameterSetRequest) returns (ApplicationParameterWriteReply);
+  rpc ResetApplicationParameter(ApplicationParameterResetRequest) returns (ApplicationParameterWriteReply);
+  rpc ApplyApplicationParameters(ApplicationParameterApplyRequest) returns (ApplicationParameterWriteReply);
   rpc ValidatePlacement(PlacementPayloadRequest) returns (PlacementReply);
   rpc ImportPlacement(PlacementPayloadRequest) returns (PlacementReply);
   rpc GetPlacementRevision(PlacementRevisionRequest) returns (PlacementReply);
@@ -72,6 +77,96 @@ service ManifestOperator {
   rpc InspectProvisionRecovery(OperationRequest) returns (ProvisionRecoveryReply);
   rpc AcceptProvisionRecovery(ProvisionRecoveryDecisionRequest) returns (ProvisionRecoveryReply);
   rpc AuthorizeProvisionRetry(ProvisionRecoveryDecisionRequest) returns (ProvisionRecoveryReply);
+}
+
+// Operator settings are scoped to one Environment and one Application. An imported version validates inputs.
+message ApplicationParameterScope {
+  string environment = 1;
+  string application_id = 2;
+  string application_version = 3;
+}
+message ApplicationParameterListRequest {
+  ApplicationParameterScope scope = 1;
+  optional string component = 2;
+}
+message ApplicationParameterGetRequest {
+  ApplicationParameterListRequest selection = 1;
+  string parameter = 2;
+}
+message ApplicationParameterWriteContext {
+  ApplicationParameterScope scope = 1;
+  oneof precondition {
+    bool expected_absence = 2;
+    string expected_concurrency_token = 3;
+  }
+}
+message ApplicationParameterSetRequest {
+  ApplicationParameterWriteContext context = 1;
+  optional string component = 2;
+  string parameter = 3;
+  bytes value_json = 4;
+}
+message ApplicationParameterResetRequest {
+  ApplicationParameterWriteContext context = 1;
+  optional string component = 2;
+  string parameter = 3;
+}
+message ApplicationParameterApplyRequest {
+  ApplicationParameterWriteContext context = 1;
+  bytes assignments_json = 2;
+}
+enum ApplicationParameterStatus {
+  APPLICATION_PARAMETER_STATUS_UNSPECIFIED = 0;
+  APPLICATION_PARAMETER_STATUS_FOUND = 1;
+  APPLICATION_PARAMETER_STATUS_CREATED = 2;
+  APPLICATION_PARAMETER_STATUS_UPDATED = 3;
+  APPLICATION_PARAMETER_STATUS_UNCHANGED = 4;
+  APPLICATION_PARAMETER_STATUS_CONFLICT = 5;
+  APPLICATION_PARAMETER_STATUS_INVALID_REQUEST = 6;
+  APPLICATION_PARAMETER_STATUS_INVALID_VALUE = 7;
+  APPLICATION_PARAMETER_STATUS_INPUT_TOO_LARGE = 8;
+  APPLICATION_PARAMETER_STATUS_ENVIRONMENT_NOT_FOUND = 9;
+  APPLICATION_PARAMETER_STATUS_REVISION_NOT_FOUND = 10;
+  APPLICATION_PARAMETER_STATUS_COMPONENT_NOT_FOUND = 11;
+  APPLICATION_PARAMETER_STATUS_PARAMETER_NOT_FOUND = 12;
+}
+enum ApplicationParameterOrigin {
+  APPLICATION_PARAMETER_ORIGIN_UNSPECIFIED = 0;
+  APPLICATION_PARAMETER_ORIGIN_APPLICATION_DEFAULT = 1;
+  APPLICATION_PARAMETER_ORIGIN_COMPONENT_DEFAULT = 2;
+  APPLICATION_PARAMETER_ORIGIN_APPLICATION_ASSIGNMENT = 3;
+  APPLICATION_PARAMETER_ORIGIN_COMPONENT_ASSIGNMENT = 4;
+}
+message ApplicationParameterLayer {
+  ApplicationParameterOrigin origin = 1;
+  optional bytes value_json = 2;
+  bool compatible = 3;
+}
+message ApplicationParameterInspection {
+  string parameter = 1;
+  bool declared = 2;
+  repeated ApplicationParameterLayer layers = 3;
+  optional int32 effective_layer = 4;
+}
+message ApplicationParameterAssignmentVersion {
+  string concurrency_token = 1;
+  string actor = 2;
+  string changed_at_utc = 3;
+  RevisionReference checked_revision = 4;
+}
+message ApplicationParameterInspectionReply {
+  ApplicationParameterStatus status = 1;
+  RevisionReference revision = 2;
+  repeated ApplicationParameterInspection parameters = 3;
+  repeated string components = 4;
+  ApplicationParameterAssignmentVersion assignment = 5;
+  ApplicationParameterScope scope = 6;
+  optional string component = 7;
+}
+message ApplicationParameterWriteReply {
+  ApplicationParameterStatus status = 1;
+  ApplicationParameterAssignmentVersion assignment = 2;
+  ApplicationParameterScope scope = 3;
 }
 
 message ResourceNamingRequest { string environment = 1; string name = 2; int64 revision = 3; }
