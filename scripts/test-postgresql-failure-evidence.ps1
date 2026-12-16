@@ -132,6 +132,16 @@ try {
     Assert-That ($e.records.Count -eq 5 -and $knownMarkers.Count -eq 2) 'Closed TLS markers were lost or unrecognized input acquired a phase.'
     Assert-That (@($knownMarkers | Where-Object { $_.phase -ceq 'host-start' -and $_.category -ceq 'transport' }).Count -eq 1) 'TLS Host failure marker changed.'
     Assert-That (@($knownMarkers | Where-Object { $_.phase -ceq 'native-plan-check' -and $_.category -ceq 'assertion' }).Count -eq 1) 'TLS native Plan failure marker changed.'
+    $firstCreate = 'HABY-IMPORT-TLS-FAILURE native-plan-create-first assertion no-disclosure'
+    $correctedCreate = 'HABY-IMPORT-TLS-FAILURE native-plan-create-corrected assertion exit-transport'
+    Write-Fixture @($firstCreate, $correctedCreate,
+        "$firstCreate $sentinel", 'HABY-IMPORT-TLS-FAILURE host-start assertion exit-other',
+        'HABY-IMPORT-TLS-FAILURE native-plan-create-first unknown exit-other') @() $tlsMethod $tlsClass
+    $e = Export-Fixture
+    $createMarkers = @($e.records | Where-Object classificationMode -ceq 'fixture-marker')
+    Assert-That ($createMarkers.Count -eq 2) 'Closed Plan-create detail was lost or assigned to an ineligible phase/category.'
+    Assert-That (@($createMarkers | Where-Object { $_.phase -ceq 'native-plan-create-first' -and $_.assertionKind -ceq 'no-disclosure' }).Count -eq 1) 'First Plan redaction assertion detail changed.'
+    Assert-That (@($createMarkers | Where-Object { $_.phase -ceq 'native-plan-create-corrected' -and $_.assertionKind -ceq 'exit-transport' }).Count -eq 1) 'Corrected Plan closed exit detail changed.'
     Write-Fixture @($marker) @() $tlsMethod
     $e = Export-Fixture
     Assert-That ($e.records[0].phase -ceq 'unavailable') 'A marker from a different case method was recognized.'

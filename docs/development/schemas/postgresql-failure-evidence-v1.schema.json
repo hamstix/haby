@@ -103,7 +103,12 @@
               "true",
               "false",
               "null",
-              "not-null"
+              "not-null",
+              "no-disclosure",
+              "exit-rejected",
+              "exit-usage",
+              "exit-transport",
+              "exit-other"
             ]
           },
           "exceptionCategory": {
@@ -144,6 +149,8 @@
               "host-start",
               "first-rpc",
               "native-plan-create",
+              "native-plan-create-first",
+              "native-plan-create-corrected",
               "native-plan-check",
               "import-flow",
               "trust-cleanup"

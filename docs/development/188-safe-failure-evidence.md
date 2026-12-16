@@ -32,8 +32,10 @@ The two public import TLS rehearsal rows can emit a fixed `fixture-marker` on
 failure. The exporter accepts the complete marker only for the exact rehearsal
 method and records the last phase entered and a closed failure category. Those
 fields describe the fixture boundary, with no claim about the root cause or the
-health of an external service. No exception message, arguments or assertion
-values are included. Existing structured Host CSV instrumentation is separate.
+health of an external service. For native Plan creation the first and corrected
+calls have separate phases. Their failed assertion can report a non-disclosure
+check or a closed exit class (rejection, usage, transport or other). No exception
+message, arguments, raw exit values or assertion values are included. Existing structured Host CSV instrumentation is separate.
 
 ## Bounds and publication
 

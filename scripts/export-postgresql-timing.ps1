@@ -52,10 +52,16 @@ function New-FailureRecord($Result, [string]$Method, [string]$Case, [string]$Row
                 }
                 if ($record.category -cne 'unknown') { $record.classificationMode = 'parsed-signature' }
                 if ($Method -ceq 'Haby.PostgreSql.IntegrationTests.PostgreSqlPairImportTests.Public_operator_import_rehearsal_preserves_tls_identity_history_and_delivery_across_correction_and_restart' -and
-                    $text -cmatch '^HABY-IMPORT-TLS-FAILURE (setup|postgresql-tls|host-certificate|catalog|native-setup|isolated-trust|provider-registration|host-start|first-rpc|native-plan-create|native-plan-check|import-flow|trust-cleanup) (unknown|assertion|timeout|cancellation|transport)\z') {
+                    $text -cmatch '^HABY-IMPORT-TLS-FAILURE (setup|postgresql-tls|host-certificate|catalog|native-setup|isolated-trust|provider-registration|host-start|first-rpc|native-plan-create|native-plan-create-first|native-plan-create-corrected|native-plan-check|import-flow|trust-cleanup) (unknown|assertion|timeout|cancellation|transport)\z') {
                     $record.classificationMode = 'fixture-marker'
                     $record.phase = $Matches[1]
                     $record.category = $Matches[2]
+                } elseif ($Method -ceq 'Haby.PostgreSql.IntegrationTests.PostgreSqlPairImportTests.Public_operator_import_rehearsal_preserves_tls_identity_history_and_delivery_across_correction_and_restart' -and
+                    $text -cmatch '^HABY-IMPORT-TLS-FAILURE (native-plan-create-first|native-plan-create-corrected) assertion (no-disclosure|exit-rejected|exit-usage|exit-transport|exit-other)\z') {
+                    $record.classificationMode = 'fixture-marker'
+                    $record.phase = $Matches[1]
+                    $record.category = 'assertion'
+                    $record.assertionKind = $Matches[2]
                 }
             }
         }

@@ -33,9 +33,14 @@ public sealed partial class PostgreSqlPairImportTests
     public async Task Public_operator_import_rehearsal_preserves_tls_identity_history_and_delivery_across_correction_and_restart(bool postCommit)
     {
         var phase = "setup";
+        string? assertion = null;
         try
         {
-            await RunPublicOperatorImportRehearsal(postCommit, entered => phase = entered);
+            await RunPublicOperatorImportRehearsal(postCommit, entered =>
+            {
+                phase = entered;
+                assertion = null;
+            }, failedAssertion => assertion = failedAssertion);
         }
         catch (Exception failure) when (Environment.GetEnvironmentVariable("HABY_AOT_CLI_REQUIRED") == "1")
         {
@@ -49,11 +54,12 @@ public sealed partial class PostgreSqlPairImportTests
                 RpcException { StatusCode: StatusCode.Unavailable } or SocketException or AuthenticationException => "transport",
                 _ => "unknown"
             };
-            Assert.Fail($"HABY-IMPORT-TLS-FAILURE {phase} {category}");
+            var detail = category == "assertion" && assertion is not null ? $" {assertion}" : "";
+            Assert.Fail($"HABY-IMPORT-TLS-FAILURE {phase} {category}{detail}");
         }
     }
 
-    private async Task RunPublicOperatorImportRehearsal(bool postCommit, Action<string> enter)
+    private async Task RunPublicOperatorImportRehearsal(bool postCommit, Action<string> enter, Action<string> recordAssertion)
     {
         var pair = await ExistingPair();
         await using var passwordGuard = await PasswordGuard(pair);
@@ -142,7 +148,7 @@ public sealed partial class PostgreSqlPairImportTests
                     Assert.Equal(GenerationExecutionStatus.Failed, (await ExecutePublic(host, client, wrong.Commit, false)).Status);
                     expected = wrong.Commit.Generation;
                 }
-                var corrected = await PlanPublic(host, client, pair.Password, expected);
+                var corrected = await PlanPublic(host, client, pair.Password, expected, corrected: true);
                 committedPlanId = corrected.Plan.PlanId;
                 Assert.NotEqual(oldPlanId, committedPlanId);
                 lose.PlanId = committedPlanId;
@@ -243,7 +249,7 @@ public sealed partial class PostgreSqlPairImportTests
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase), "Public import verification dispatched an external mutation.");
 
             async Task<PlanningReply> PlanPublic(WebApplication host, ManifestOperator.ManifestOperatorClient client,
-                string password, long? expected = null)
+                string password, long? expected = null, bool corrected = false)
             {
                 PlanningReply plan;
                 if (binary is not null)
@@ -251,10 +257,10 @@ public sealed partial class PostgreSqlPairImportTests
                     var precondition = expected is { } desired
                         ? new[] { "--expected-generation", desired.ToString(System.Globalization.CultureInfo.InvariantCulture) }
                         : new[] { "--expected-absence" };
-                    enter("native-plan-create");
+                    enter(corrected ? "native-plan-create-corrected" : "native-plan-create-first");
                     using var result = await Cli(host, ["plan", "create", reference.ApplicationRecordId,
                         reference.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture), "--environment", "pilot",
-                        "--acquisitions", inputPath, "--stdin", .. precondition], password, 0);
+                        "--acquisitions", inputPath, "--stdin", .. precondition], password, 0, describePlanCreateFailure: true);
                     plan = await client.GetPlanAsync(new() { PlanId = result.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()! });
                     enter("native-plan-check");
                     using var check = await Cli(host, ["plan", "check", plan.Plan.PlanId], null, 0);
@@ -283,7 +289,8 @@ public sealed partial class PostgreSqlPairImportTests
                 { using var result = await Cli(host, ["deployment", "generation", "execute", commit.DeploymentId, commit.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture)], null, success ? 0 : 1); }
                 return await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = commit.Generation });
             }
-            async Task<JsonDocument> Cli(WebApplication host, List<string> arguments, string? password, int expected)
+            async Task<JsonDocument> Cli(WebApplication host, List<string> arguments, string? password, int expected,
+                bool describePlanCreateFailure = false)
             {
                 await OperatorTestCredentials.WriteConfigAsync(configPath, host.Urls.Single());
                 var start = new ProcessStartInfo(binary!) { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
@@ -302,8 +309,20 @@ public sealed partial class PostgreSqlPairImportTests
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
                 await process.WaitForExitAsync(deadline.Token);
                 var text = await stdout; var error = await stderr;
-                Assert.False((text + error).Contains(pair.Password, StringComparison.Ordinal) || (text + error).Contains(rejected, StringComparison.Ordinal), "CLI disclosed password material.");
-                Assert.Equal(expected, process.ExitCode);
+                var combined = text + error;
+                var disclosed = combined.Contains(pair.Password, StringComparison.Ordinal) || combined.Contains(rejected, StringComparison.Ordinal);
+                if (describePlanCreateFailure && disclosed) recordAssertion("no-disclosure");
+                Assert.False(disclosed, "CLI disclosed password material.");
+                var exit = process.ExitCode;
+                if (describePlanCreateFailure && expected != exit)
+                    recordAssertion(exit switch
+                    {
+                        1 => "exit-rejected",
+                        2 => "exit-usage",
+                        3 => "exit-transport",
+                        _ => "exit-other"
+                    });
+                Assert.Equal(expected, exit);
                 return JsonDocument.Parse(text);
             }
         }
