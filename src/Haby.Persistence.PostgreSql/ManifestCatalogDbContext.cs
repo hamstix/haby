@@ -5,10 +5,17 @@ namespace Haby.Persistence.PostgreSql;
 /// <summary>Durable catalog schema, independent of manifest and domain objects.</summary>
 public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCatalogDbContext> options,
     PostgreSqlReuseVerificationScopes? reuseVerificationScopes = null,
-    IEnumerable<Haby.Application.IExternalOperationOutputContract>? identityOutputContracts = null) : DbContext(options)
+    IEnumerable<Haby.Application.IExternalOperationOutputContract>? identityOutputContracts = null,
+    Haby.Application.ResourceOperationProjection? resourceProjection = null) : DbContext(options)
 {
     private readonly Haby.Application.IExternalOperationOutputContract[] identityContracts = (identityOutputContracts ?? []).ToArray();
     internal PostgreSqlReuseVerificationScopes? ReuseVerificationScopes { get; } = reuseVerificationScopes;
+    internal Haby.Application.ResourceOperationProjection ResourceProjection { get; } =
+        resourceProjection ?? Haby.Application.ResourceOperationProjection.Empty;
+
+    internal Haby.Application.AcceptedOperation ProjectOperation(Haby.Application.DurablePlanningInputs inputs,
+        Haby.Application.DurableOperationGraph graph, Haby.Application.DurableOperationNode node) =>
+        new Haby.Application.AcceptedOperationSnapshot(inputs, graph, node, inputs.Providers.Declaration.Spec).Project(ResourceProjection);
     internal ResourceObservationReceiptIntegrity.WaitReadinessCapture? WaitReadinessReceipts { get; set; }
     internal DbSet<ApplicationRow> Applications => Set<ApplicationRow>();
     internal DbSet<ManifestRevisionRow> Revisions => Set<ManifestRevisionRow>();

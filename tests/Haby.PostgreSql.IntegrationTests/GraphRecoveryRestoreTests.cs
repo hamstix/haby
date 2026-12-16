@@ -27,8 +27,8 @@ public sealed partial class OperatorHostIntegrationTests
     private sealed class SiblingAction(IDurableOperationJournal journal, SiblingBoundary boundary) : DurableActionHandler<SiblingInput>
     {
         public override DurableActionExecutionKey Key => SiblingKey;
-        public override IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) =>
-            [PrepareNode(OperationId.Create("z-sibling"), resourceId, resource, inputs)];
+        public override IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs) =>
+            [PrepareNode(OperationId.Create("z-sibling"), inputs)];
         public override string InputFormat => "test.graph.sibling-input/v1";
         public override JsonTypeInfo<SiblingInput> InputTypeInfo => SiblingJsonContext.Default.SiblingInput;
         public override SiblingInput? Prepare(NormalizedResource resource, DurableActionInputReferences inputs) => new(7);
@@ -47,10 +47,11 @@ public sealed partial class OperatorHostIntegrationTests
     {
         private readonly PostgreSqlDatabaseCreateAdmission database = new();
         public DurableActionExecutionKey Key => database.Key;
-        public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => database.Validate(resourceId, resource, inputs);
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs)
+        public bool Validate(ResourceOperationInputs inputs) => database.Validate(inputs);
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var node = database.Plan(resourceId, resource, inputs).Single();
+            var resourceId = inputs.Resource;
+            var node = database.Plan(inputs).Single();
             return [node, node with { Id = OperationId.Create("z-sibling"), Action = SiblingKey,
                 RequiresExternalOutput = false,
                 RequiredOutput = null,

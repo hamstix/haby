@@ -9,32 +9,35 @@ their typed external operations, evidence and output formats.
 
 ## Validate only your Resources and their direct dependencies
 
-Follow [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md#provider-responsibility)
-even when the adapter receives a complete manifest. For example, a database
-Provider checks that an application login points to the correct database.
-A worker can also bind to an analytics database exported by another
-Application. The local Provider must not interpret that Binding as a login
-or reject the worker because it has another data source.
+Follow [ADR-075](../adr/0075-provider-isolation.md). Haby supplies
+`ResourceOperationInputs` for one Resource, its direct dependencies and any
+explicit acquisition group. The adapter verifies its typed declarations, exact
+Provider pins and acquisition inputs. It receives no Application manifest,
+Workload, Binding roster or complete operation graph. A worker can render a
+connection from its own database and another from an Application export. Haby
+validates each Binding and rechecks the exact output and delivery authority.
 
-Test the same local operation with and without an unrelated Binding. Expect
-the same local admission, planned actions and reuse decision. Then break the
-login's database reference and verify that the Provider still rejects it.
-Test an invalid export separately at the Host boundary.
+Test local admission, planned actions and reuse with and without another
+Provider or unrelated Binding. Then break a direct dependency and verify
+that the adapter refuses it. Test invalid export evidence separately at the
+Host boundary.
 
-### Current stock PostgreSQL scope
+### Stock PostgreSQL scope
 
-The initial stock pair graph covers one database and its application login
-through one exact PostgreSQL Provider alias. Local Bindings for that pair
-target a paired login. A worker can render a connection from its local pair
-and another from a foreign Application export. The Host validates the export
-and both delivery paths. Protected Import uses its exact two-member
-acquisition group and the login's protected credential.
+A standalone database owns its create action. A database with an application
+login validates that pair's exact database reference and Provider pin. Each
+pair has five actions with typed selectors within that pair. Protected Import
+uses its exact two-member acquisition group and a protected login credential.
+Other Resources and Bindings stay outside those checks. Haby retains the
+complete immutable Plan and validates ownership, operation references,
+configuration and current delivery authority.
 
-The pair shape still checks the complete local Resource roster. The
-independent-database classifier in a pair graph requires every Binding to
-target a different local Resource. Standalone checkpoint database planning
-also requires local Binding targets. These predicates bound the current stock
-adapter's supported combinations.
+When an adapter exposes a planned name, derive it from its exact typed input
+and frozen naming rules. Haby compares the resulting reservation identities in
+their Provider scope before accepting a Plan. Planning performs no reservation
+write. Provision still checks physical availability and ownership at execution.
+For the existing bounded managed update path, Haby also checks the allowed
+membership change and the compatible original group that remains active.
 
 ## Port an existing adapter
 

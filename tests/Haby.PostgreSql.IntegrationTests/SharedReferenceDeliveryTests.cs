@@ -88,10 +88,10 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
         configuration.ApplicationCredential!.SecretId.ToString(), configuration.ApplicationCredential.SecretVersionId.ToString(), configuration.Host, configuration.Port);
     private static DurableActionPayload ObservationFor(AcceptedOperation accepted)
     {
-        var group = accepted.Graph.ObservationGroups.Single(x => x.Operations.Contains(accepted.Node.Id));
+        var group = accepted.ObservationGroup!;
         return new("sample.reference-observation/v1", JsonSerializer.Serialize(new Observation(accepted.Inputs.Environment.ToString(),
             accepted.Inputs.Revision.ApplicationRecordId.ToString(), accepted.Provider.Instance.ToString(), accepted.Provider.Configuration.Value,
-            Input(accepted.Node.Input)!.Identity, accepted.Graph.Nodes.Where(x => group.Operations.Contains(x.Id)).Select(x => x.ResourceId.Value).Distinct().Order(StringComparer.Ordinal).ToArray()),
+            Input(accepted.Node.Input)!.Identity, accepted.Nodes.Where(x => group.Operations.Contains(x.Id)).Select(x => x.ResourceId.Value).Distinct().Order(StringComparer.Ordinal).ToArray()),
             AdapterJson.Default.Observation));
     }
     private sealed class Evidence(ICheckpointProviderCapability capabilities) : IResourceReferenceSharingContract
@@ -132,32 +132,32 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
         IProviderConfigurationStore configurations, ISharedCredentialSystemAccess system, Boundary boundary) :
         IDurableActionAdmissionHandler, IDurableResourcePlanComposer, IReadOnlyResourceObservationHandler, IDurableResourceReusePolicy
     {
-        public bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
-            DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            inputs.Acquisitions.Resource(resource).Mode == ResourceAcquisitionMode.Reference &&
-            accepted.Resources.TryGetValue(resource, out var original) && target.Resources.TryGetValue(resource, out var current) &&
+        public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration) =>
+            target.Owned.Acquisition.Mode == ResourceAcquisitionMode.Reference &&
+            accepted.Owned.Declaration is var original && target.Owned.Declaration is var current &&
             original.Type == current.Type && original.ProviderRef == current.ProviderRef && original.DeletionPolicy == current.DeletionPolicy &&
             original.Properties.Equals(current.Properties);
         public DurableActionExecutionKey Key => Action;
         public bool RequiresExternalOutput => true;
         public ExternalOperationOutputIdentity OutputIdentity => Output;
-        public bool Validate(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs) =>
-            Input(inputs.Acquisitions.Resource(resource).Input!) is { Identity: "verified-service" };
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs)
+        public bool Validate(ResourceOperationInputs inputs) =>
+            Input(inputs.Owned.Acquisition.Input!) is { Identity: "verified-service" };
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var provider = inputs.Providers.Resource(resource);
+            var resource = inputs.Resource;
+            var provider = inputs.Owned.Provider;
             return [new(OperationId.Create(resource.Value + "-reference"), resource, Action,
-                new(provider.Environment, provider.Instance, provider.Configuration, provider.Implementation.Value), inputs.Acquisitions.Resource(resource).Input!, [])
+                new(provider.Environment, provider.Instance, provider.Configuration, provider.Implementation.Value), inputs.Owned.Acquisition.Input!, [])
             { RequiresExternalOutput = true, RequiredOutput = Output }];
         }
-        public bool Validate(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            Validate(resource, spec.Resources[resource], inputs);
-        public IReadOnlyList<DurableOperationNode> Plan(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            Plan(resource, spec.Resources[resource], inputs);
-        public bool ValidateGraph(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration, DurableOperationGraph graph)
+        public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+            Validate(inputs);
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+            Plan(inputs);
+        public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes)
         {
-            var expected = Plan(resource, spec.Resources[resource], inputs).Single();
-            return graph.Nodes.Count(x => x.ResourceId == resource) == 1 && graph.Nodes.Any(x => x.Id == expected.Id && x.Action == expected.Action &&
+            var expected = Plan(inputs).Single();
+            return nodes.Count(x => x.ResourceId == inputs.Resource) == 1 && nodes.Any(x => x.Id == expected.Id && x.Action == expected.Action &&
                 x.Input == expected.Input && x.References == expected.References && x.Dependencies.Count == 0 && x.RequiredOutput == expected.RequiredOutput);
         }
         public bool Supports(DurableOperationNode node) => node.Action == Action && Input(node.Input) is { Identity: "verified-service" };
@@ -172,7 +172,7 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
             using var material = await system.ResolveAsync(new(accepted.Inputs.Environment, accepted.Provider.Instance, accepted.Provider.Configuration,
                 PostgreSqlProviderConfigurationCodec.SystemAccessCredentialSlot, SharedCredentialUse.SystemAccess, systemReference), 65536, token);
             if (material is null) return new(DurableExecutionOutcome.InputUnavailable, null);
-            var group = accepted.Graph.ObservationGroups.Single(x => x.Operations.Contains(accepted.Node.Id));
+            var group = accepted.ObservationGroup!;
             var confirmations = new List<ObservationOperationConfirmation>();
             var identities = new List<ProviderResourceReservation>();
             foreach (var id in group.Operations)

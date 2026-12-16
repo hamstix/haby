@@ -16,7 +16,7 @@ public sealed class PostgreSqlImportOutputContract(ResourceTypeId type, PostgreS
 
     public bool ValidateObservationEvidence(AcceptedOperation accepted, DurableActionPayload evidence) =>
         PostgreSqlImportContracts.Decode(accepted.Node) is { } input &&
-        PostgreSqlImportAdmission.Prepare(accepted.Spec, accepted.Inputs, accepted.Node.ResourceId) == input &&
+        PostgreSqlImportAdmission.Prepare(accepted.Inputs) == input &&
         PostgreSqlImportObservation.Decode(evidence) is { } observed &&
         PostgreSqlImportObservation.Verify(input.Pair, observed) == PostgreSqlImportVerificationStatus.Confirmed;
 
@@ -35,7 +35,7 @@ public sealed class PostgreSqlImportOutputContract(ResourceTypeId type, PostgreS
         IReadOnlyCollection<ProviderResourceReservation> reservations)
     {
         if (!Validate(accepted.Node, output) || PostgreSqlImportContracts.Decode(accepted.Node) is not { } input ||
-            PostgreSqlImportAdmission.Prepare(accepted.Spec, accepted.Inputs, accepted.Node.ResourceId) != input ||
+            PostgreSqlImportAdmission.Prepare(accepted.Inputs) != input ||
             configuration.ProviderKindId != PostgreSqlProviderConfigurationCodec.Kind || configuration.ShapeId != PostgreSqlProviderConfigurationCodec.Shape ||
             configuration.ImplementationId != Producer.Admission.ImplementationId.Value) return false;
         var configured = codec.DecodeTyped(configuration.PayloadJson);
@@ -48,18 +48,18 @@ public sealed class PostgreSqlImportOutputContract(ResourceTypeId type, PostgreS
         ExternalOperationOutput output, CancellationToken cancellationToken)
     {
         if (!Validate(accepted.Node, output) || PostgreSqlImportContracts.Decode(accepted.Node) is not { } input ||
-            PostgreSqlImportAdmission.Prepare(accepted.Spec, accepted.Inputs, accepted.Node.ResourceId) != input) return false;
+            PostgreSqlImportAdmission.Prepare(accepted.Inputs) != input) return false;
         return await credentials.FindAsync(new(accepted.Inputs.Environment, accepted.Inputs.Revision.ApplicationRecordId,
             ManifestLocalId.Create(input.Pair.LoginResource)), PostgreSqlImportContracts.Reference(input), cancellationToken) is
         { Provenance: ApplicationCredentialProvenance.Imported };
     }
 
-    internal static IReadOnlyList<ProviderResourceReservation> Reservations(DurablePlanningInputs inputs, PostgreSqlExistingPairInput pair)
+    internal static IReadOnlyList<ProviderResourceReservation> Reservations(ResourceOperationInputs inputs, PostgreSqlExistingPairInput pair)
     {
         var db = ManifestLocalId.Create(pair.DatabaseResource); var role = ManifestLocalId.Create(pair.LoginResource);
         ProviderResourceReservation R(ManifestLocalId resource, string ns, string value) =>
-            new(inputs.Providers.Resource(resource).Instance, inputs.Environment, inputs.Revision.ApplicationRecordId, resource, ns, value);
-        return [R(db, "postgresql.database", pair.DatabaseName), R(db, "postgresql.database.identity", pair.DatabaseOid.ToString(CultureInfo.InvariantCulture)),
+            new(inputs.Members[resource].Provider.Instance, inputs.Environment, inputs.Revision.ApplicationRecordId, resource, ns, value);
+        return [R(db, PostgreSqlResourceNaming.DatabaseReservationNamespace, pair.DatabaseName), R(db, "postgresql.database.identity", pair.DatabaseOid.ToString(CultureInfo.InvariantCulture)),
             R(role, PostgreSqlApplicationLoginAction.RoleReservationNamespace, pair.LoginName), R(role, "postgresql.role.identity", pair.LoginOid.ToString(CultureInfo.InvariantCulture))];
     }
 }

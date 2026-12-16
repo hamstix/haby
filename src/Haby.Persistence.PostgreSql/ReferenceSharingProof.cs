@@ -61,9 +61,9 @@ public sealed partial class ManifestCatalogDbContext
             foreach (var node in nodes)
             {
                 var contract = identityContracts.SingleOrDefault(x => x.Producer == node.Action);
-                var accepted = new AcceptedOperation(inputs, graph, node, inputs.Configuration!.Manifest.Spec);
+                var accepted = ProjectOperation(inputs, graph, node);
                 if (contract is not IResourceReferenceSharingContract sharing || !ReferenceSharingAuthorizationCodec.Supports(node, sharing) ||
-                    !sharing.ValidateObservationEvidence(accepted, evidence) || !sharing.ValidateReferenceIdentities(accepted, identities)) return null;
+                    !sharing.ValidateObservationEvidence(accepted, evidence) || !sharing.ValidateReferenceIdentities(accepted, accepted.RelevantReservations(identities))) return null;
             }
             if (!pending)
             {
@@ -82,7 +82,7 @@ public sealed partial class ManifestCatalogDbContext
                     x.AttemptNumber == operation.AttemptNumber && x.DispatchedAt == operation.DispatchedAt), asynchronous, token);
                 if (attempt is null) return null;
             }
-            return new(new(inputs, graph, nodes[0], inputs.Configuration!.Manifest.Spec), authorization,
+            return new(ProjectOperation(inputs, graph, nodes[0]), authorization,
                 new(provider.Instance, inputs.Environment, inputs.Revision.ApplicationRecordId, resource, claim.Namespace, claim.Value), evidence);
         }
         catch (Exception e) when (e is ArgumentException or InvalidDataException or InvalidOperationException or System.Text.Json.JsonException) { return null; }

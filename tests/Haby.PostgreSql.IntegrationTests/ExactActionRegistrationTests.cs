@@ -55,8 +55,8 @@ public sealed class ExactActionRegistrationTests
     {
         public DurableActionExecutionKey Key => key;
         public bool Supports(DurableOperationNode node) => true;
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => throw new NotSupportedException();
-        public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => throw new NotSupportedException();
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs) => throw new NotSupportedException();
+        public bool Validate(ResourceOperationInputs inputs) => throw new NotSupportedException();
         public ValueTask<DurableExecutionResult> ExecuteAsync(DurableOperation operation,
             CancellationToken cancellationToken) => throw new NotSupportedException();
     }

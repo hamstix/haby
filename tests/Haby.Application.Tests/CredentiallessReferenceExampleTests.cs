@@ -43,7 +43,6 @@ public sealed class CredentiallessReferenceExampleTests
              "metadata":{"id":"status-consumer"},"spec":{"resources":{"status":{"type":"sample.status/v1","providerRef":"status.primary","properties":{}}}}}}
             """), new(services.GetServices<ResourceTypeDefinition>(), [], services.GetServices<OutputContractDefinition>(), []))).Candidate.Declaration;
         var resource = ManifestLocalId.Create("status");
-        var selected = manifest.Spec.Resources[resource];
         var target = new DurableActionPayload("sample.status-input/v1", """{"Name":"service-status"}""");
         var request = new ResourceAcquisitionRequest(resource, ResourceAcquisitionMode.Reference, target);
         var provider = ProviderInstanceId.New();
@@ -52,10 +51,10 @@ public sealed class CredentiallessReferenceExampleTests
             ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1)),
             provider, revision, configuration.ImplementationId) with
         { Acquisitions = new([request]) };
-        Assert.True(admission.Validate(resource, selected, inputs));
-        Assert.False(admission.Validate(resource, selected,
-            inputs with { Acquisitions = new([request with { Input = target with { Format = "unsupported/v1" } }]) }));
-        var node = Assert.Single(admission.Plan(resource, selected, inputs));
+        Assert.True(admission.Validate(ResourceOperationProjection.Empty.Select(inputs, resource)));
+        Assert.False(admission.Validate(ResourceOperationProjection.Empty.Select(
+            inputs with { Acquisitions = new([request with { Input = target with { Format = "unsupported/v1" } }]) }, resource)));
+        var node = Assert.Single(admission.Plan(ResourceOperationProjection.Empty.Select(inputs, resource)));
         Assert.Equal(provider, node.References.ProviderInstance);
         Assert.Equal(revision, node.References.ConfigurationRevision);
         Assert.Equal(evidence.Identity, node.RequiredOutput);

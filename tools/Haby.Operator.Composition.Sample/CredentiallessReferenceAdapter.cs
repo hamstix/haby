@@ -114,15 +114,16 @@ internal static class CredentiallessReferenceAdapter
     private sealed class Admission : IDurableActionAdmissionHandler
     {
         public DurableActionExecutionKey Key => Action;
-        public bool Validate(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs) =>
-            ReadTarget(inputs.Acquisitions.Resource(resource).Input) is not null;
+        public bool Validate(ResourceOperationInputs inputs) =>
+            ReadTarget(inputs.Owned.Acquisition.Input) is not null;
 
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs)
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var provider = inputs.Providers.Resource(resource);
+            var resource = inputs.Resource;
+            var provider = inputs.Owned.Provider;
             return [new(OperationId.Create(resource.Value + "-reference"), resource, Key,
                 new(provider.Environment, provider.Instance, provider.Configuration, provider.Implementation.Value),
-                inputs.Acquisitions.Resource(resource).Input!, []) { RequiresExternalOutput = true, RequiredOutput = Output }];
+                inputs.Owned.Acquisition.Input!, []) { RequiresExternalOutput = true, RequiredOutput = Output }];
         }
     }
 
@@ -138,7 +139,7 @@ internal static class CredentiallessReferenceAdapter
         {
             var own = await outputs.FindAcceptedAsync(operation.Key, token);
             if (own is null || ReadTarget(own.Node) is not { } target ||
-                own.Graph.ObservationGroups.SingleOrDefault(x => x.Operations.Contains(own.Node.Id)) is not
+                own.ObservationGroup is not
                 { Mode: ResourceAcquisitionMode.Reference, Operations.Count: 1 } ||
                 await configurations.FindRevisionAsync<Configuration>(own.Inputs.Environment, own.Provider.Instance, own.Provider.Configuration, token)
                 is not { Configuration.Site: "demo" })

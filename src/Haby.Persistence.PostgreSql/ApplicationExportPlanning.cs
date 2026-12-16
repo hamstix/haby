@@ -54,7 +54,7 @@ public sealed partial class PostgreSqlExternalOperationOutputs
             !await ConfirmAsync(db, key, attempt, output, token, validateAccepted: false, associationResource: export.ResourceRef)) return null;
 
         var contract = contracts.SingleOrDefault(x => x.Producer == producer.Action);
-        var delivery = contract?.ExportApplicationDelivery(accepted, output, export.AccessProfile);
+        var delivery = contract?.ExportApplicationDelivery(accepted.Project(db.ResourceProjection), output, export.AccessProfile);
         if (delivery is null || delivery.Environment != environment || delivery.Provider != accepted.Provider.Instance ||
             delivery.Revision != accepted.Provider.Configuration ||
             !await PostgreSqlConfigurationApplicationAuthorization.HasUseAsync(db, delivery, token))

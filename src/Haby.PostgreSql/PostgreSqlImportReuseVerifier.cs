@@ -20,7 +20,7 @@ public sealed class PostgreSqlImportReuseVerifier(PostgreSqlImportVerifier verif
             first.Provider.Instance != second.Provider.Instance || first.Provider.Configuration != second.Provider.Configuration ||
             first.Provider.Implementation != second.Provider.Implementation ||
             PostgreSqlImportContracts.Decode(first.Node) is not { } pair || PostgreSqlImportContracts.Decode(second.Node) != pair ||
-            PostgreSqlImportAdmission.Prepare(second.Spec, second.Inputs, second.Node.ResourceId) != pair)
+            PostgreSqlImportAdmission.Prepare(second.Inputs) != pair)
             return ValueTask.FromResult(ResourceReuseValidationStatus.InputUnavailable);
         return VerifyAsync(first, receipt, cancellationToken);
     }

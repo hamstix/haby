@@ -114,12 +114,11 @@ public sealed class DurablePlanDescriptionTests
     private sealed class TopicActionDescriber : IPlanActionDescriber
     {
         public string ImplementationId => "example.queue/v1";
-        public DurablePlanDescription Describe(ManifestRevision revision, DurablePlanningInputs inputs, DurableOperationGraph graph)
+        public DurablePlanDescription Describe(ManifestLocalId resource, NormalizedResource declaration, IReadOnlyList<DurableOperationNode> nodes)
         {
-            var resource = revision.Declaration.Spec.Resources.Single();
-            var detail = new TopicActionDetail(((ConfigurationString)resource.Value.Properties.Members["name"]).Value);
+            var detail = new TopicActionDetail(((ConfigurationString)declaration.Properties.Members["name"]).Value);
             return new(PlanDescriptionStatus.Available, new IntendedPlanAction(IntendedActionKind.Create,
-                resource.Key, resource.Value.Type, new IntendedResourceTarget(detail.TopicName)));
+                resource, declaration.Type, new IntendedResourceTarget(detail.TopicName)));
         }
         private sealed record TopicActionDetail(string TopicName);
     }

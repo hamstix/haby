@@ -114,11 +114,12 @@ internal static class ProvisionRecoveryAdapter
     private sealed class Admission(bool includeConsumer) : IDurableActionAdmissionHandler, IDurableResourcePlanComposer
     {
         public DurableActionExecutionKey Key => Create;
-        public bool Validate(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs) =>
-            declaration.Type == Resource && inputs.Acquisitions.Resource(resource).Mode == ResourceAcquisitionMode.Provision;
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs)
+        public bool Validate(ResourceOperationInputs inputs) =>
+            inputs.Owned.Declaration.Type == Resource && inputs.Owned.Acquisition.Mode == ResourceAcquisitionMode.Provision;
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var provider = inputs.Providers.Resource(resource);
+            var resource = inputs.Resource;
+            var provider = inputs.Owned.Provider;
             var references = new DurableActionInputReferences(provider.Environment, provider.Instance, provider.Configuration, provider.Implementation.Value);
             var input = new DurableActionPayload(InputFormat, JsonSerializer.Serialize(new AccountInput(TargetName), AccountJson.Default.AccountInput));
             var producer = OperationId.Create(resource.Value + "-create");
@@ -130,13 +131,13 @@ internal static class ProvisionRecoveryAdapter
                     { OutputReferences = [new(producer, Output.Contract, Output.Key)] }
             ];
         }
-        public bool Validate(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            Validate(resource, spec.Resources[resource], inputs);
-        public IReadOnlyList<DurableOperationNode> Plan(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            Plan(resource, spec.Resources[resource], inputs);
-        public bool ValidateGraph(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration, DurableOperationGraph graph) =>
-            new DurableOperationGraph(Plan(resource, spec.Resources[resource], inputs))
-                .Equals(new DurableOperationGraph(graph.Nodes.Where(node => node.ResourceId == resource)));
+        public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+            Validate(inputs);
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+            Plan(inputs);
+        public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes) =>
+            new DurableOperationGraph(Plan(inputs))
+                .Equals(new DurableOperationGraph(nodes));
     }
 
     private sealed class Evidence : IExternalOperationOutputContract

@@ -176,7 +176,8 @@ public sealed partial class PostgreSqlPairImportTests
         EnvironmentRecordId environment, ManifestRevisionRef target, DeploymentPrecondition? precondition = null)
     {
         var args = new ResourceImportPreparationRequest(Guid.CreateVersion7(), environment, target,
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))) { CredentialSlot = "application-password" };
+            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
+        { CredentialSlot = "application-password", SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")] };
         var prepared = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(args, default);
         using var material = Material(pair.Password);
         var result = await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateDirectPlanAsync(
@@ -239,7 +240,8 @@ public sealed partial class PostgreSqlPairImportTests
             ? await CorrectedRevision(services, previousRevision)
             : previousRevision;
         var prepared = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(Guid.CreateVersion7(), environment, revision,
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))) { CredentialSlot = "application-password" }, default);
+            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
+        { CredentialSlot = "application-password", SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")] }, default);
         var binding = Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
         if (fault == "other-application")
             binding = binding with { Revision = ManifestRevisionRef.Create(ApplicationRecordId.New(), revision.RevisionNumber) };

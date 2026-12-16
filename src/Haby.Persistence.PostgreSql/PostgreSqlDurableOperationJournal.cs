@@ -55,7 +55,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var status = await verifiers.Single(x => x.Supports(original.Accepted.Node.Action.Admission))
-                    .VerifyAsync(original.Accepted, original.Receipt, cancellationToken);
+                    .VerifyAsync(original.Accepted.Project(original.Projection), original.Receipt, cancellationToken);
                 if (status != ResourceReuseValidationStatus.Confirmed) return new(status);
             }
             cancellationToken.ThrowIfCancellationRequested();

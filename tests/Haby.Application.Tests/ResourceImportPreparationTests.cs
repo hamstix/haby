@@ -59,7 +59,7 @@ public sealed class ResourceImportPreparationTests
     private sealed class NoPrepare : IResourceImportPreparer
     {
         public string InputFormat => "fixture.names/v1";
-        public ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request, NormalizedManifestSpec spec, CancellationToken token) =>
+        public ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request, IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token) =>
             throw new InvalidOperationException("Preparation must not reach an adapter on this path.");
     }
 }

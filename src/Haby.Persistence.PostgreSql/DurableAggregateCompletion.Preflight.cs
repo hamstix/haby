@@ -291,7 +291,7 @@ internal static partial class DurableAggregateCompletion
                                 ? await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(db, key, token, knownSource: source.Row)
                                 : await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(db, receipt, token)) ||
                             contracts.Single(x => x.Producer == node.Action) is not IResourceObservationOutputContract observation || !observation.ValidateObservationEvidence(
-                            new(source.Inputs, source.Graph, node, source.Inputs.Configuration!.Manifest.Spec), receipt.Evidence)) return null;
+                            db.ProjectOperation(source.Inputs, source.Graph, node), receipt.Evidence)) return null;
                     }
                     var attempt = attempts.SingleOrDefault(x => x.AttemptId == operation.CurrentAttemptId && x.OperationId == node.Id.Value && x.AttemptNumber == operation.AttemptNumber);
                     if (attempt?.Outcome == nameof(DurableAttemptOutcome.Uncertain))

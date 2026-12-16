@@ -5,6 +5,7 @@ using Haby.Domain;
 using Haby.Manifest;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using ApplicationId = Haby.Domain.ApplicationId;
 
 namespace Haby.Persistence.PostgreSql;
@@ -121,6 +122,7 @@ public static class ManifestCatalogServiceCollectionExtensions
     {
         services.AddSingleton<PostgreSqlReuseVerificationScopes>();
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        services.TryAddSingleton<ResourceOperationProjection>();
         services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.UseNpgsql(connectionString));
         services.AddSingleton<PostgreSqlManifestImportStore>();
         services.AddSingleton<IManifestImportStore>(provider => provider.GetRequiredService<PostgreSqlManifestImportStore>());

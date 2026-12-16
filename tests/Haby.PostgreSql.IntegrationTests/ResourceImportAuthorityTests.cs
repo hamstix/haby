@@ -275,21 +275,22 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
             try { return JsonSerializer.Deserialize(payload.Json, ImportJsonContext.Default.ImportInput); }
             catch (JsonException) { return null; }
         }
-        public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) =>
-            inputs.Acquisitions.Resource(resourceId) is { Mode: ResourceAcquisitionMode.ImportUseAndRetain, Input: { } input } && Decode(input)?.Identity == "external-42";
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs)
+        public bool Validate(ResourceOperationInputs inputs) =>
+            inputs.Owned.Acquisition is { Mode: ResourceAcquisitionMode.ImportUseAndRetain, Input: { } input } && Decode(input)?.Identity == "external-42";
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var provider = inputs.Providers.Resource(resourceId);
+            var resourceId = inputs.Resource;
+            var provider = inputs.Owned.Provider;
             return [new(OperationId.Create("verify-existing"), resourceId, Key,
                 new(provider.Environment, provider.Instance, provider.Configuration, provider.Implementation.Value),
-                inputs.Acquisitions.Resource(resourceId).Input!, [])
+                inputs.Owned.Acquisition.Input!, [])
                 { RequiresExternalOutput = true, RequiredOutput = Receipt }];
         }
         public bool Supports(DurableOperationNode node) => node.Action == Key && Decode(node.Input)?.Identity == "external-42";
-        public bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            target.Resources.ContainsKey(resource);
-        public bool CanRetain(NormalizedManifestSpec original, NormalizedManifestSpec target, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            !target.Resources.ContainsKey(resource);
+        public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration) =>
+            target.Members.ContainsKey(accepted.Resource);
+        public bool CanRetain(ResourceOperationInputs original, IReadOnlySet<ManifestLocalId> remainingMembers, PreparedProviderConfiguration configuration) =>
+            !remainingMembers.Contains(original.Resource);
         public async ValueTask<DurableExecutionResult> ExecuteAsync(DurableOperation operation, CancellationToken cancellationToken)
         {
             var started = Assert.IsType<DurableBeginAttemptResult.Started>(await journal.TryBeginAttemptAsync(operation.Key, DateTimeOffset.UtcNow, cancellationToken));

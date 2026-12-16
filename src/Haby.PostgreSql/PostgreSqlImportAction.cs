@@ -31,12 +31,12 @@ public sealed class PostgreSqlImportAction(ResourceTypeId type, IDurableOperatio
     public async ValueTask<DurableExecutionResult> ExecuteAsync(DurableOperation operation, CancellationToken cancellationToken)
     {
         var accepted = await outputs.FindAcceptedAsync(operation.Key, cancellationToken);
-        if (accepted is null || PostgreSqlImportAdmission.Prepare(accepted.Spec, accepted.Inputs, accepted.Node.ResourceId) is not { } input ||
+        if (accepted is null || PostgreSqlImportAdmission.Prepare(accepted.Inputs) is not { } input ||
             PostgreSqlImportContracts.Decode(accepted.Node) != input)
             return new(DurableExecutionOutcome.InputUnavailable, operation);
         if (await acceptance.FindAsync(operation.Key, cancellationToken) is not null) return await Observed(DurableExecutionOutcome.Succeeded, operation.Key);
-        var group = accepted.Graph.ObservationGroups.SingleOrDefault(x => x.Operations.Contains(accepted.Node.Id));
-        var members = group is null ? [] : accepted.Graph.Nodes.Where(x => group.Operations.Contains(x.Id)).ToArray();
+        var group = accepted.ObservationGroup;
+        var members = group is null ? [] : accepted.Nodes.Where(x => group.Operations.Contains(x.Id)).ToArray();
         if (group?.Mode != ResourceAcquisitionMode.ImportUseAndRetain || members.Length != 2 || members.Any(x => PostgreSqlImportContracts.Decode(x) != input))
             return new(DurableExecutionOutcome.InputUnavailable, operation);
         var attempts = new Dictionary<OperationId, Guid>();

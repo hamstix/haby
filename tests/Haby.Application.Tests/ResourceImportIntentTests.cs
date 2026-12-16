@@ -73,7 +73,7 @@ public sealed class ResourceImportIntentTests
     {
         var imported = Inputs with { Import = Intent() };
         var handler = new Admission(ResourceAcquisitionMode.ImportUseAndRetain);
-        var node = Assert.Single(handler.Plan(ManifestLocalId.Create("one-resource"), Inputs.Providers.Declaration.Spec.Resources.Values.Single(), imported));
+        var node = Assert.Single(handler.Plan(ResourceOperationProjection.Empty.Select(imported, ManifestLocalId.Create("one-resource"))));
         var graph = new DurableOperationGraph([node]) { Import = imported.Import };
         graph.ValidateReferences(imported);
         var frozen = DurableOperationGraphCodec.Decode(DurableOperationGraphCodec.Encode(graph));
@@ -96,7 +96,7 @@ public sealed class ResourceImportIntentTests
     {
         var imported = Inputs with { Import = Intent() };
         var handler = new Admission(ResourceAcquisitionMode.ImportUseAndRetain);
-        var node = Assert.Single(handler.Plan(ManifestLocalId.Create("one-resource"), Inputs.Providers.Declaration.Spec.Resources.Values.Single(), imported));
+        var node = Assert.Single(handler.Plan(ResourceOperationProjection.Empty.Select(imported, ManifestLocalId.Create("one-resource"))));
         var graph = new DurableOperationGraph([node], baseline: new(ApplicationDeploymentId.New(), 1, "v6:" + new string('A', 64))) { Import = imported.Import };
         Assert.Throws<InvalidDataException>(() => graph.ValidateReferences(imported));
     }
@@ -104,13 +104,13 @@ public sealed class ResourceImportIntentTests
     private sealed class Admission(ResourceAcquisitionMode mode, string type = "sample.resource/v1") : IDurableActionAdmissionHandler
     {
         public DurableActionExecutionKey Key { get; } = new(new(ResourceTypeId.Create(type), Provider) { Mode = mode }, OperationContractId.Create("sample.verify/v1"));
-        public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => true;
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs)
+        public bool Validate(ResourceOperationInputs inputs) => true;
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var provider = inputs.Providers.Resource(resourceId);
-            return [new(OperationId.Create("verify"), resourceId, Key,
+            var provider = inputs.Owned.Provider;
+            return [new(OperationId.Create("verify"), inputs.Resource, Key,
                 new(provider.Environment, provider.Instance, provider.Configuration, provider.Implementation.Value),
-                inputs.Import?.Resources.Single().Input ?? new("sample.provision/v1", "{}"), [])
+                inputs.Owned.Acquisition.Input ?? new("sample.provision/v1", "{}"), [])
                 { RequiresExternalOutput = true, RequiredOutput = new("sample.receipt/v1", "verified") }];
         }
     }

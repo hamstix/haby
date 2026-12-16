@@ -29,14 +29,15 @@ public sealed partial class PostgreSqlRestrictTests(PostgreSqlFixture fixture) :
     private sealed class Admission : IDurableActionAdmissionHandler, IDurableResourcePlanComposer
     {
         public DurableActionExecutionKey Key => PostgreSqlDatabaseCreateAction.RegistrationKey;
-        public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => true;
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => throw new NotSupportedException();
-        public bool Validate(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            spec.Resources.Count == 1 && spec.Components.Count == 0 && spec.Resources[resource].Type == PostgreSqlDatabaseContract.Id;
-        public IReadOnlyList<DurableOperationNode> Plan(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration)
+        public bool Validate(ResourceOperationInputs inputs) => true;
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs) => throw new NotSupportedException();
+        public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+            inputs.Members.Count == 1 && inputs.Owned.Declaration.Type == PostgreSqlDatabaseContract.Id;
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration)
         {
-            var references = new DurableActionInputReferences(inputs.Environment, inputs.Providers.RequireUniformResourceProvider().Instance, inputs.Providers.RequireUniformResourceProvider().Configuration, inputs.Providers.RequireUniformResourceProvider().Implementation.Value);
-            var name = ((ConfigurationString)spec.Resources[resource].Properties.Members["name"]).Value;
+            var resource = inputs.Resource;
+            var references = new DurableActionInputReferences(inputs.Environment, inputs.Owned.Provider.Instance, inputs.Owned.Provider.Configuration, inputs.Owned.Provider.Implementation.Value);
+            var name = ((ConfigurationString)inputs.Owned.Declaration.Properties.Members["name"]).Value;
             var admin = JsonDocument.Parse(configuration.PayloadJson).RootElement.GetProperty("AdministratorUserName"u8).GetString()!;
             return [new(OperationId.Create("db-create"), resource, Key, references, new(PostgreSqlDatabaseCreateAction.Format,
                 "{\"DatabaseName\":\"" + name + "\"}"), [])
@@ -46,8 +47,8 @@ public sealed partial class PostgreSqlRestrictTests(PostgreSqlFixture fixture) :
                     Selector.OutputContract + "\",\"outputKey\":\"database\"},\"expectedOwnerUserName\":\"" + admin + "\"}"), [Selector.ProducerOperationId])
                 { OutputReferences = [Selector] }];
         }
-        public bool ValidateGraph(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs,
-            PreparedProviderConfiguration configuration, DurableOperationGraph graph) => new DurableOperationGraph(Plan(spec, resource, inputs, configuration)).Equals(graph);
+        public bool ValidateGraph(ResourceOperationInputs inputs,
+            PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes) => new DurableOperationGraph(Plan(inputs, configuration)).Equals(new DurableOperationGraph(nodes));
     }
 
     private static ServiceProvider Services(string connection, IPostgreSqlRestrictFaultHooks? fault = null, bool standalone = false)

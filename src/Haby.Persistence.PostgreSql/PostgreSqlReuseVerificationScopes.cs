@@ -11,7 +11,8 @@ namespace Haby.Persistence.PostgreSql;
 public sealed class PostgreSqlReuseVerificationScopes
 {
     internal enum Transition { Begin, Marker, Completion, Aggregate }
-    internal sealed record Original(DurableOperationKey Key, AcceptedOperation Accepted, ResourceObservationReceipt Receipt);
+    internal sealed record Original(DurableOperationKey Key, AcceptedOperationSnapshot Accepted,
+        ResourceObservationReceipt Receipt, ResourceOperationProjection Projection);
     internal sealed record OperationState(string Id, string State, Guid? Attempt, long Number, DateTimeOffset? Dispatched,
         DateTimeOffset? Finalized, string? Reason, string? Outcome, DateTimeOffset? AttemptFinished);
     internal sealed record Capture(string Fingerprint, OperationState? Operation, IReadOnlyList<Original> Originals,
@@ -182,7 +183,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                 var receiptRow = receipt is null ? null : await db.ResourceObservationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == receipt.Id, token);
                 if (receipt is null || receiptRow is null) return null;
                 fields.AddRange([receipt.Id.ToString(), receiptRow.Fingerprint]);
-                originals.Add(new(key, new(originalInputs, originalGraph, node, originalInputs.Configuration!.Manifest.Spec), receipt));
+                originals.Add(new(key, new(originalInputs, originalGraph, node, originalInputs.Configuration!.Manifest.Spec), receipt, db.ResourceProjection));
             }
             if (initialAcquisition)
             {
@@ -196,7 +197,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                     if (receipt is null || persisted is null) return null;
                     fields.AddRange([receipt.Id.ToString(), persisted.Fingerprint]);
                     if (node.Action.Admission.Mode == ResourceAcquisitionMode.ImportUseAndRetain)
-                        originals.Add(new(key, new(stageInputs, stageGraph, node, stageInputs.Configuration!.Manifest.Spec), receipt));
+                        originals.Add(new(key, new(stageInputs, stageGraph, node, stageInputs.Configuration!.Manifest.Spec), receipt, db.ResourceProjection));
                     else if (!await HasCurrentReferenceAuthorityAsync(db, row, node, codecs, token)) return null;
                 }
             }

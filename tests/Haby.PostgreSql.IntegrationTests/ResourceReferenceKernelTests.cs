@@ -164,7 +164,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
             members.Add(new(key, attempt!.Value, new(Output.Contract, Output.Key, node.Input.Json)));
         }
         var payload = item.Plan.Inputs.Acquisitions.Resource(resource).Input!;
-        return new(members, [], [Identity(item, resource, Decode(payload)!.Identity)], Observation(new(item.Plan.Inputs, item.Plan.Graph, item.Plan.Graph.Nodes.First(x => x.ResourceId == resource), item.Plan.Inputs.Configuration!.Manifest.Spec)));
+        return new(members, [], [Identity(item, resource, Decode(payload)!.Identity)], Observation(new AcceptedOperationSnapshot(item.Plan.Inputs, item.Plan.Graph, item.Plan.Graph.Nodes.First(x => x.ResourceId == resource), item.Plan.Inputs.Configuration!.Manifest.Spec).Project(ResourceOperationProjection.Empty)));
     }
     private static async Task<ExternalOperationOutput?> ReadAsync(ServiceProvider services, Prepared item, string operation = "referenced-first", ManagedResourceKey? owner = null) =>
         await services.GetRequiredService<IConfigurationOutputEvidence>().ReadAsync(Operation(item, operation), owner ?? new(item.Environment,
@@ -590,37 +590,43 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
     private sealed class Handler(ResourceAcquisitionMode mode, IDurableOperationJournal journal, IExternalOperationOutputs outputs,
         IResourceObservationAcceptance acceptance, IProviderConfigurationStore configurations, Boundary boundary) : IDurableActionAdmissionHandler, IDurableResourcePlanComposer, IReadOnlyResourceObservationHandler, IDurableResourceReusePolicy, IDurableResourceAdditionPolicy
     {
-        public bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
-            DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => new ResourceDelta(accepted, target).Entries.Any(x => x.Resource == resource && x.Kind == ResourceDeltaKind.Unchanged);
-        public bool CanAdd(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
-            DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => mode == ResourceAcquisitionMode.Reference &&
-            new ResourceDelta(accepted, target).Entries.Any(x => x.Resource == resource && x.Kind == ResourceDeltaKind.Added);
+        public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration)
+        {
+            var before = accepted.Owned.Declaration;
+            var after = target.Owned.Declaration;
+            return before.Type == after.Type && before.ProviderRef == after.ProviderRef && before.DeletionPolicy == after.DeletionPolicy &&
+                before.Properties.Equals(after.Properties);
+        }
+        public bool CanAdd(ResourceOperationInputs target, IReadOnlySet<ManifestLocalId> existingMembers,
+            PreparedProviderConfiguration configuration) => mode == ResourceAcquisitionMode.Reference &&
+            !existingMembers.Contains(target.Resource);
         public DurableActionExecutionKey Key => boundary.CredentiallessAction ?? ResourceReferenceKernelTests.Key(mode);
         public bool RequiresExternalOutput => true;
         public ExternalOperationOutputIdentity OutputIdentity => Output;
-        public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => Decode(inputs.Acquisitions.Resource(resourceId).Input!) is not null;
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs)
+        public bool Validate(ResourceOperationInputs inputs) => Decode(inputs.Owned.Acquisition.Input!) is not null;
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var p = inputs.Providers.Resource(resourceId);
+            var resourceId = inputs.Resource;
+            var p = inputs.Owned.Provider;
             DurableOperationNode Node(string suffix, IReadOnlyList<OperationId> dependencies) => new(OperationId.Create(resourceId.Value + suffix), resourceId, Key,
-                new(p.Environment, p.Instance, p.Configuration, p.Implementation.Value), inputs.Acquisitions.Resource(resourceId).Input!, dependencies)
+                new(p.Environment, p.Instance, p.Configuration, p.Implementation.Value), inputs.Owned.Acquisition.Input!, dependencies)
             { RequiresExternalOutput = true, RequiredOutput = Output };
             return mode == ResourceAcquisitionMode.Reference
                 ? [Node("-first", []), Node("-second", boundary.SecondMemberDependsOnImport ? [OperationId.Create("imported-verify")] : [])]
                 : [Node("-verify", [])];
         }
-        public bool Validate(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => Validate(resource, spec.Resources[resource], inputs);
-        public IReadOnlyList<DurableOperationNode> Plan(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => Plan(resource, spec.Resources[resource], inputs);
-        public bool ValidateGraph(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration, DurableOperationGraph graph) =>
-            graph.Nodes.Count(x => x.ResourceId == resource) == Plan(resource, spec.Resources[resource], inputs).Count &&
-            Plan(resource, spec.Resources[resource], inputs).All(expected => graph.Nodes.Any(actual => actual.ResourceId == resource && actual.Id == expected.Id && actual.Action == expected.Action &&
+        public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) => Validate(inputs);
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) => Plan(inputs);
+        public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes) =>
+            nodes.Count(x => x.ResourceId == inputs.Resource) == Plan(inputs).Count &&
+            Plan(inputs).All(expected => nodes.Any(actual => actual.ResourceId == inputs.Resource && actual.Id == expected.Id && actual.Action == expected.Action &&
                 actual.Input == expected.Input && actual.References == expected.References && actual.Dependencies.SequenceEqual(expected.Dependencies) && actual.RequiredOutput == expected.RequiredOutput));
         public bool Supports(DurableOperationNode node) => node.Action == Key && Decode(node.Input) is not null;
         public async ValueTask<DurableExecutionResult> ExecuteAsync(DurableOperation operation, CancellationToken token)
         {
             Interlocked.Increment(ref boundary.HandlerCalls);
             var accepted = (await outputs.FindAcceptedAsync(operation.Key, token))!;
-            var members = accepted.Graph.ObservationGroups.Single(x => x.Operations.Contains(operation.Node.Id));
+            var members = accepted.ObservationGroup!;
             var confirmations = new List<ObservationOperationConfirmation>();
             foreach (var id in members.Operations)
             {

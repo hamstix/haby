@@ -19,14 +19,12 @@ public sealed record DurablePlanDescription(PlanDescriptionStatus Status, Intend
 public interface IPlanActionDescriber
 {
     string ImplementationId { get; }
-    DurablePlanDescription Describe(ManifestRevision revision, DurablePlanningInputs inputs, DurableOperationGraph graph);
+    DurablePlanDescription Describe(ManifestLocalId resource, NormalizedResource declaration,
+        IReadOnlyList<DurableOperationNode> nodes);
+    PlannedOperationTarget? DescribeTarget(DurableOperationNode node) => null;
 }
 
 public sealed record PlannedOperationTarget(OperationId Operation, string Name);
-public interface IPlanOperationTargetDescriber
-{
-    IReadOnlyList<PlannedOperationTarget> DescribeTargets(DurableOperationGraph graph);
-}
 
 /// <summary>Reads the exact revision from trusted immutable storage and dispatches by the pinned implementation.
 /// Structural validation does not authenticate historical content or detect arbitrary valid-content mutation.</summary>
@@ -38,13 +36,13 @@ public sealed class DescribeDurablePlan(IManifestRevisionQuery revisions, IEnume
     public IReadOnlyList<PlannedOperationTarget> Targets(DurablePlanningInputs inputs, DurableOperationGraph graph)
     {
         graph.ValidateReferences(inputs);
-        return graph.Nodes.GroupBy(n => inputs.Providers.Resource(n.ResourceId).Implementation.Value)
-            .SelectMany(group => Targets(group.Key, graph).Where(t => group.Any(n => n.Id == t.Operation)))
-            .OrderBy(t => t.Operation.Value, StringComparer.Ordinal).ToArray();
+        return graph.Nodes.Select(node =>
+        {
+            var implementation = inputs.Providers.Resource(node.ResourceId).Implementation.Value;
+            return _describers.Where(describer => describer.ImplementationId == implementation).Take(2).ToArray() is [var match] &&
+                match.DescribeTarget(node) is { } target && target.Operation == node.Id ? target : null;
+        }).OfType<PlannedOperationTarget>().OrderBy(target => target.Operation.Value, StringComparer.Ordinal).ToArray();
     }
-    private IReadOnlyList<PlannedOperationTarget> Targets(string implementation, DurableOperationGraph graph) =>
-        _describers.Where(d => d.ImplementationId == implementation).Take(2).ToArray() is [IPlanOperationTargetDescriber names]
-            ? names.DescribeTargets(graph) : [];
 
     public async ValueTask<DurablePlanDescription> ExecuteAsync(DurablePlan plan, CancellationToken cancellationToken)
     {
@@ -66,6 +64,8 @@ public sealed class DescribeDurablePlan(IManifestRevisionQuery revisions, IEnume
         if (implementations is not [var implementation]) return new(PlanDescriptionStatus.OperationGraph);
         var matches = _describers.Where(item => item.ImplementationId == implementation).Take(2).ToArray();
         if (matches.Length != 1) return new(PlanDescriptionStatus.ActionDescriberUnavailable);
-        return matches[0].Describe(revision, plan.Inputs, plan.Graph!);
+        var resource = revision.Declaration.Spec.Resources.Single();
+        return matches[0].Describe(resource.Key, resource.Value,
+            plan.Graph!.Nodes.Where(node => node.ResourceId == resource.Key).ToArray());
     }
 }

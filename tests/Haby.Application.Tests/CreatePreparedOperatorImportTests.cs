@@ -82,7 +82,10 @@ public sealed class CreatePreparedOperatorImportTests
                 imported = next;
             }
             var calls = new List<string>();
-            var request = new ResourceImportPreparationRequest(Guid.NewGuid(), EnvironmentRecordId.New(), imported.ManifestRevisionRef, new("fixture.names/v1", "{}"));
+            var request = new ResourceImportPreparationRequest(Guid.NewGuid(), EnvironmentRecordId.New(), imported.ManifestRevisionRef, new("fixture.names/v1", "{}"))
+            {
+                SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("login")]
+            };
             var binding = new PreparedResourceImportGroup(request.RequestId, request.Environment, request.Revision, ManifestLocalId.Create("login"),
                 new([new(ManifestLocalId.Create("db"), new("fixture.prepared/v1", "{}")), new(ManifestLocalId.Create("login"), new("fixture.prepared/v1", "{}"))]));
             var query = new Query(calls, revisions);
@@ -105,9 +108,10 @@ public sealed class CreatePreparedOperatorImportTests
         public ImportCredentialSlot? CredentialSlot => new("application-password", SecretPurpose.ApplicationLogin);
 
         public ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
-            NormalizedManifestSpec spec, CancellationToken token)
+            IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
         {
             calls.Add("prepare");
+            Assert.Equal(request.SelectedResources!.OrderBy(id => id.Value), resources.Keys.OrderBy(id => id.Value));
             return ValueTask.FromResult(new ResourceImportPreparationResult(ResourceImportPreparationStatus.Prepared, binding));
         }
     }

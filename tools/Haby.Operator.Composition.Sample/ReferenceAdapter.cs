@@ -49,7 +49,7 @@ internal static class ReferenceAdapter
         config.Endpoint, config.Application.SecretId.ToString(), config.Application.SecretVersionId.ToString());
     private static DurableActionPayload Observation(AcceptedOperation own) => new("sample.observation/v1", JsonSerializer.Serialize(
         new Observed(own.Inputs.Environment.ToString(), own.Inputs.Revision.ApplicationRecordId.ToString(), own.Provider.Instance.ToString(),
-            own.Provider.Configuration.Value, Read(own.Node.Input)!.Identity, own.Graph.ObservationGroups.Single(x => x.Operations.Contains(own.Node.Id)).Operations.Select(x => x.Value).ToArray()), SampleJson.Default.Observed));
+            own.Provider.Configuration.Value, Read(own.Node.Input)!.Identity, own.ObservationGroup!.Operations.Select(x => x.Value).ToArray()), SampleJson.Default.Observed));
     private static Access? Decode(string json)
     {
         try { return JsonSerializer.Deserialize(json, SampleJson.Default.Access); }
@@ -140,30 +140,35 @@ internal static class ReferenceAdapter
         public DurableActionExecutionKey Key => Action;
         public bool RequiresExternalOutput => true;
         public ExternalOperationOutputIdentity OutputIdentity => Output;
-        public bool Validate(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs) => Read(inputs.Acquisitions.Resource(resource).Input!) is not null;
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resource, NormalizedResource declaration, DurablePlanningInputs inputs)
+        public bool Validate(ResourceOperationInputs inputs) => Read(inputs.Owned.Acquisition.Input!) is not null;
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var p = inputs.Providers.Resource(resource);
+            var resource = inputs.Resource;
+            var p = inputs.Owned.Provider;
             return [new(OperationId.Create(resource.Value + "-reference"), resource, Action, new(p.Environment, p.Instance, p.Configuration, p.Implementation.Value),
-                inputs.Acquisitions.Resource(resource).Input!, []) { RequiresExternalOutput = true, RequiredOutput = Output }];
+                inputs.Owned.Acquisition.Input!, []) { RequiresExternalOutput = true, RequiredOutput = Output }];
         }
-        public bool Validate(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => Validate(resource, spec.Resources[resource], inputs);
-        public IReadOnlyList<DurableOperationNode> Plan(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => Plan(resource, spec.Resources[resource], inputs);
-        public bool ValidateGraph(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration, DurableOperationGraph graph)
+        public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) => Validate(inputs);
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) => Plan(inputs);
+        public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes)
         {
-            var expected = Plan(resource, spec.Resources[resource], inputs).Single();
-            return graph.Nodes.Count(x => x.ResourceId == resource) == 1 && graph.Nodes.Any(x => x.Id == expected.Id && x.Action == expected.Action &&
+            var expected = Plan(inputs).Single();
+            return nodes.Count(node => node.ResourceId == inputs.Resource) == 1 && nodes.Any(x => x.Id == expected.Id && x.Action == expected.Action &&
                 x.Input == expected.Input && x.References == expected.References && x.Dependencies.Count == 0 && x.RequiredOutput == Output);
         }
         public bool Supports(DurableOperationNode node) => node.Action == Action && Read(node.Input) is not null;
-        public bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            inputs.Acquisitions.Resource(resource).Mode == ResourceAcquisitionMode.Reference && accepted.Resources.TryGetValue(resource, out var old) &&
-            target.Resources.TryGetValue(resource, out var current) && old.Type == current.Type && old.ProviderRef == current.ProviderRef &&
-            old.DeletionPolicy == current.DeletionPolicy && old.Properties.Equals(current.Properties);
-        public bool CanAdd(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
-            DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            new ResourceDelta(accepted, target).Entries.Any(x => x.Resource == resource && x.Kind == ResourceDeltaKind.Added) &&
-            inputs.Acquisitions.Resource(resource).Mode == ResourceAcquisitionMode.Reference && Validate(target, resource, inputs, configuration);
+        public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration)
+        {
+            var before = accepted.Owned.Declaration;
+            var after = target.Owned.Declaration;
+            return target.Owned.Acquisition.Mode == ResourceAcquisitionMode.Reference &&
+                before.Type == after.Type && before.ProviderRef == after.ProviderRef &&
+                before.DeletionPolicy == after.DeletionPolicy && before.Properties.Equals(after.Properties);
+        }
+        public bool CanAdd(ResourceOperationInputs target, IReadOnlySet<ManifestLocalId> existingMembers,
+            PreparedProviderConfiguration configuration) =>
+            !existingMembers.Contains(target.Resource) && target.Owned.Acquisition.Mode == ResourceAcquisitionMode.Reference &&
+            Validate(target, configuration);
         public async ValueTask<DurableExecutionResult> ExecuteAsync(DurableOperation operation, CancellationToken token)
         {
             var own = await outputs.FindAcceptedAsync(operation.Key, token);
@@ -178,7 +183,7 @@ internal static class ReferenceAdapter
             // Synthetic external read occurs only after exact SystemAccess authorization; never CREATE.
             var confirmations = new List<ObservationOperationConfirmation>();
             var identities = new List<ProviderResourceReservation>();
-            foreach (var id in own.Graph.ObservationGroups.Single(x => x.Operations.Contains(own.Node.Id)).Operations)
+            foreach (var id in own.ObservationGroup!.Operations)
             {
                 var key = operation.Key with { OperationId = id };
                 var (attemptId, failure) = await ResourceObservationAttempt.PrepareAsync(journal, key, clock, token);

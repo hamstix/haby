@@ -8,7 +8,7 @@ namespace Haby.Application.Tests;
 public sealed class PostgreSqlImportReplayTests
 {
     [Fact]
-    public async Task Unsupported_workloads_refuse_preparation_before_provider_access_or_private_ownership()
+    public async Task Missing_direct_import_members_refuse_preparation_before_provider_access_or_private_ownership()
     {
         var candidate = Assert.IsType<ManifestCandidateResult.Valid>(ManifestCandidatePipeline.Prepare("""
             {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"sample"},
@@ -20,7 +20,9 @@ public sealed class PostgreSqlImportReplayTests
         var provider = new NoProvider();
         var result = await new PostgreSqlImportPreparer(provider, null!).PrepareAsync(new(Guid.NewGuid(), EnvironmentRecordId.New(),
             ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1)),
-            PostgreSqlImportPreparer.Encode(new("legacy_db", "legacy_login", "public"))), candidate.Candidate.Declaration.Spec, default);
+            PostgreSqlImportPreparer.Encode(new("legacy_db", "legacy_login", "public")))
+        { CredentialSlot = "application-password" },
+            candidate.Candidate.Declaration.Spec.Resources.Where(resource => resource.Key.Value == "db").ToDictionary(), default);
         Assert.Equal(ResourceImportPreparationStatus.ImportNotSupported, result.Status);
         Assert.Equal(0, provider.Reads);
         Assert.Null(result.Binding);
@@ -55,7 +57,7 @@ public sealed class PostgreSqlImportReplayTests
         var provider = new NoProvider();
         var result = await new PostgreSqlImportPreparer(provider, null!).PrepareAsync(new(Guid.NewGuid(), EnvironmentRecordId.New(),
             ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1)), input),
-            candidate.Candidate.Declaration.Spec, default);
+            candidate.Candidate.Declaration.Spec.Resources, default);
 
         Assert.Equal(ResourceImportPreparationStatus.InvalidInput, result.Status);
         Assert.Null(result.Binding);

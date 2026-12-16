@@ -57,7 +57,7 @@ public interface IResourceImportPreparer
     bool SupportsCredentialless => false;
     // Pure replay comparison against a trusted durable binding, never a client attestation.
     ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
-        NormalizedManifestSpec spec, CancellationToken token);
+        IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token);
 }
 
 /// <summary>Trusted callers authenticate and derive actor identity at the public transport boundary.</summary>
@@ -92,7 +92,10 @@ public sealed class PrepareResourceImport(IManifestRevisionQuery revisions, IEnu
         if (revision is null) return new(ResourceImportPreparationStatus.RevisionNotFound);
         if (selectedSet is not null && !selectedSet.IsSubsetOf(revision.Declaration.Spec.Resources.Keys))
             return new(ResourceImportPreparationStatus.ImportNotSupported);
-        var result = await preparer.PrepareAsync(request, revision.Declaration.Spec, token);
+        if (selectedSet is null) return new(ResourceImportPreparationStatus.ImportNotSupported);
+        var resources = revision.Declaration.Spec.Resources
+            .Where(item => selectedSet.Contains(item.Key)).ToDictionary();
+        var result = await preparer.PrepareAsync(request, resources, token);
         if (result.Status != ResourceImportPreparationStatus.Prepared) return result with { Binding = null };
         try
         {

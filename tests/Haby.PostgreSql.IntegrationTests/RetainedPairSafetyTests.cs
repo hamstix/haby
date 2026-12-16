@@ -71,7 +71,8 @@ public sealed partial class ApplicationGenerationTests
             if (missing is "creation" or "output")
                 services.AddSingleton<DurableActionRegistry>(p => new(p.GetServices<IDurableActionAdmissionHandler>(),
                     p.GetServices<IDurableActionHandler>().Where(h => missing != "creation" || h.Key != PostgreSqlApplicationLoginAction.RegistrationKey),
-                    p.GetServices<IExternalOperationOutputContract>().Where(o => missing != "output" || o.Producer != PostgreSqlApplicationAccessAction.RegistrationKey)));
+                    p.GetServices<IExternalOperationOutputContract>().Where(o => missing != "output" || o.Producer != PostgreSqlApplicationAccessAction.RegistrationKey),
+                    projection: p.GetRequiredService<ResourceOperationProjection>()));
         });
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
         using var restartedChannel = GrpcChannel.ForAddress(restarted.Urls.Single());

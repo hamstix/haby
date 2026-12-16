@@ -17,20 +17,23 @@ public sealed record ResourceReuseBaseline(ApplicationDeploymentId Deployment, l
 /// <summary>Pure, exact adapter registration; common layers do not interpret Resource properties.</summary>
 public interface IDurableResourceReusePolicy
 {
-    bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target,
-        ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration);
+    /// <summary>Use HabyвЂ™s bounded update path for this managed Resource family.</summary>
+    bool RequiresBoundedMembershipTransition => false;
+
+    bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target,
+        PreparedProviderConfiguration configuration);
 }
 
 /// <summary>Explicit adapter-owned admission of a new stable key in an additive update.</summary>
 public interface IDurableResourceAdditionPolicy
 {
-    bool CanAdd(NormalizedManifestSpec accepted, NormalizedManifestSpec target,
-        ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration);
+    bool CanAdd(ResourceOperationInputs target, IReadOnlySet<ManifestLocalId> existingMembers,
+        PreparedProviderConfiguration configuration);
 }
 
 /// <summary>Adapter-owned retained membership and namespace compatibility; no external effects.</summary>
 public interface IDurableResourceRetentionPolicy
 {
-    bool CanRetain(NormalizedManifestSpec original, NormalizedManifestSpec target,
-        ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration);
+    bool CanRetain(ResourceOperationInputs original, IReadOnlySet<ManifestLocalId> remainingMembers,
+        PreparedProviderConfiguration configuration);
 }

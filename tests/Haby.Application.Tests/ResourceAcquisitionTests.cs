@@ -123,6 +123,47 @@ public sealed class ResourceAcquisitionTests
     }
 
     [Fact]
+    public void Operation_projection_pins_direct_members_without_leaking_foreign_import_credentials()
+    {
+        var ownerType = ResourceTypeId.Create("sample.owner/v1");
+        var dependencyType = ResourceTypeId.Create("sample.dependency/v1");
+        ResourceTypeDefinition[] contracts = [
+            new(ownerType, """{"type":"object","properties":{"source":{"type":"string"}}}""",
+                Dependency: new("source", dependencyType)),
+            new(dependencyType, "{}")];
+        var manifest = Assert.IsType<ManifestCandidateResult.Valid>(ManifestCandidatePipeline.Prepare("""
+            {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"scope"},
+             "spec":{"resources":{"first":{"type":"sample.owner/v1","providerRef":"own","properties":{"source":"second"}},
+             "second":{"type":"sample.dependency/v1","providerRef":"foreign","properties":{}}}}}}
+            """u8.ToArray(), new(contracts, [], [], []))).Candidate.Declaration;
+        var owner = Inputs.Providers.Resource(First) with { Alias = ProviderAlias.Create("own") };
+        var foreign = Inputs.Providers.Resource(Second) with { Alias = ProviderAlias.Create("foreign"), Instance = ProviderInstanceId.New() };
+        var ownedGroup = Guid.NewGuid();
+        var credential = new ProtectedCredentialReference(Guid.NewGuid(), new(SecretId.New(), SecretVersionId.New()));
+        var imported = new ResourceAcquisitionRequest(Second, ResourceAcquisitionMode.ImportUseAndRetain, Input, credential)
+        { ImportGroupId = ownedGroup };
+        var inputs = Inputs with
+        {
+            Providers = new(manifest, Inputs.Environment, [owner, foreign]),
+            Acquisitions = new([new(First, ResourceAcquisitionMode.Provision), imported])
+        };
+        var projection = new ResourceOperationProjection(contracts);
+        var scoped = projection.Select(inputs, First);
+        Assert.Equal(2, scoped.Members.Count);
+        Assert.Equal(owner, scoped.Owned.Provider);
+        Assert.Equal(foreign, scoped.Members[Second].Provider);
+        Assert.Null(scoped.Members[Second].Acquisition.Credential);
+        Assert.Equal(credential, projection.Select(inputs, Second).Owned.Acquisition.Credential);
+
+        var crossProviderGroup = inputs with
+        {
+            Acquisitions = new([
+            new(First, ResourceAcquisitionMode.ImportUseAndRetain, Input) { ImportGroupId = ownedGroup }, imported])
+        };
+        Assert.Throws<InvalidDataException>(() => projection.Select(crossProviderGroup, First));
+    }
+
+    [Fact]
     public void Management_requires_exact_capability_registration_and_never_admits_delete()
     {
         var fixture = new FixtureManagement();
@@ -154,8 +195,8 @@ public sealed class ResourceAcquisitionTests
         { Mode = ResourceAcquisitionMode.ImportUseAndRetain };
         public OperationContractId Capability { get; } = OperationContractId.Create("sample.fixture-management/v1");
         public DurableActionExecutionKey Key => new(ImportAdapter, OperationContractId.Create("sample.import/v1"));
-        public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => true;
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => [];
+        public bool Validate(ResourceOperationInputs inputs) => true;
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs) => [];
         public bool Supports(ManifestLocalId resource, NormalizedResource declaration, DurableActionInputReferences provider,
             PreparedProviderConfiguration configuration) => true;
     }

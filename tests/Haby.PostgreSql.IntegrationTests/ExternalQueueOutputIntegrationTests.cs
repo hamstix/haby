@@ -45,9 +45,9 @@ public sealed partial class ExactActionAdmissionTests
             ExternalOperationOutput output, CancellationToken cancellationToken)
         {
             var configuration = await configurations.FindRevisionAsync<SampleConfiguration>(accepted.Inputs.Environment,
-                accepted.Inputs.Providers.RequireUniformResourceProvider().Instance, accepted.Inputs.Providers.RequireUniformResourceProvider().Configuration, cancellationToken);
+                accepted.Provider.Instance, accepted.Provider.Configuration, cancellationToken);
             return !boundary.RejectAcceptedOutput && Validate(accepted.Node, output) &&
-                accepted.Spec.Resources[accepted.Node.ResourceId].Type == QueueContract &&
+                accepted.Inputs.Owned.Declaration.Type == QueueContract &&
                 Decode(output)?.BrokerTarget == configuration?.Configuration.Target &&
                 Decode(output)?.CredentialSecretId == boundary.DeliveryCredential?.SecretId.ToString() &&
                 Decode(output)?.CredentialVersionId == boundary.DeliveryCredential?.SecretVersionId.ToString();
@@ -59,40 +59,27 @@ public sealed partial class ExactActionAdmissionTests
         IProviderConfigurationStore configurations, QueueBoundary boundary)
         : DurableActionHandler<QueueCreateInput>, IDurableResourcePlanComposer, IDurableResourceReusePolicy, IDurableResourceAdditionPolicy, IDurableResourceRetentionPolicy
     {
-        public bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
-            DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            Validate(accepted, resource, inputs, configuration) && Validate(target, resource, inputs, configuration) &&
-            accepted.Resources[resource].Properties.Equals(target.Resources[resource].Properties) &&
-            accepted.Resources[resource].DeletionPolicy == target.Resources[resource].DeletionPolicy &&
-            (!boundary.DependentResources || RelatedClosure(accepted, target, resource, retain: false));
+        public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration) =>
+            Validate(accepted, configuration) && Validate(target, configuration) &&
+            accepted.Members.Count == target.Members.Count && accepted.Members.All(member =>
+                target.Members.TryGetValue(member.Key, out var next) && Same(member.Value.Declaration, next.Declaration));
 
-        private static bool RelatedClosure(NormalizedManifestSpec original, NormalizedManifestSpec target, ManifestLocalId resource, bool retain)
-        {
-            if (resource.Value == "jobs") return true;
-            var parent = ManifestLocalId.Create("extra"); var peer = ManifestLocalId.Create("extra-peer");
-            if (!original.Resources.ContainsKey(parent) || !original.Resources.ContainsKey(peer)) return false;
-            return retain ? !target.Resources.ContainsKey(parent) && !target.Resources.ContainsKey(peer) &&
-                original.Resources[parent].DeletionPolicy == ResourceDeletionPolicy.Retain && original.Resources[peer].DeletionPolicy == ResourceDeletionPolicy.Retain :
-                target.Resources.ContainsKey(parent) && target.Resources.ContainsKey(peer) &&
-                Same(parent) && Same(peer);
+        private static bool Same(NormalizedResource before, NormalizedResource after) =>
+            before.Type == after.Type && before.ProviderRef == after.ProviderRef && before.DeletionPolicy == after.DeletionPolicy &&
+            before.Properties.Equals(after.Properties);
 
-            bool Same(ManifestLocalId key) => original.Resources[key].Type == target.Resources[key].Type &&
-                original.Resources[key].ProviderRef == target.Resources[key].ProviderRef &&
-                original.Resources[key].Properties.Equals(target.Resources[key].Properties) &&
-                original.Resources[key].DeletionPolicy == target.Resources[key].DeletionPolicy;
-        }
+        public bool CanRetain(ResourceOperationInputs original, IReadOnlySet<ManifestLocalId> remainingMembers,
+            PreparedProviderConfiguration configuration) => IsExtra(original.Resource) &&
+            ValidShape(original, configuration) &&
+            original.Members.All(member => !remainingMembers.Contains(member.Key) &&
+                member.Value.Declaration.DeletionPolicy == ResourceDeletionPolicy.Retain);
 
-        public bool CanRetain(NormalizedManifestSpec original, NormalizedManifestSpec target, ManifestLocalId resource,
-            DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => (resource.Value == "extra" || boundary.DependentResources && resource.Value == "extra-peer") &&
-            original.Resources[resource].DeletionPolicy == ResourceDeletionPolicy.Retain &&
-            ValidShape(original, resource, configuration) && !target.Resources.ContainsKey(resource) &&
-            target.Resources.ContainsKey(ManifestLocalId.Create("jobs")) &&
-            (!boundary.DependentResources || RelatedClosure(original, target, resource, retain: true));
+        public bool CanAdd(ResourceOperationInputs target, IReadOnlySet<ManifestLocalId> existingMembers,
+            PreparedProviderConfiguration configuration) => IsExtra(target.Resource) &&
+            target.Members.Keys.All(member => !existingMembers.Contains(member)) && Validate(target, configuration);
 
-        public bool CanAdd(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
-            DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => (resource.Value == "extra" || boundary.DependentResources && resource.Value == "extra-peer") &&
-            !accepted.Resources.ContainsKey(resource) && Validate(target, resource, inputs, configuration) &&
-            (!boundary.DependentResources || RelatedClosure(target, target, resource, retain: false));
+        private bool IsExtra(ManifestLocalId resource) =>
+            resource.Value == "extra" || boundary.DependentResources && resource.Value == "extra-peer";
 
         public override bool RequiresExternalOutput => true;
         public override ExternalOperationOutputIdentity OutputIdentity => new(QueueEvidenceContract.Contract, "receipt");
@@ -103,9 +90,10 @@ public sealed partial class ExactActionAdmissionTests
             resource.Type == QueueContract && resource.Properties.Members.Count == 1 &&
             resource.Properties.Members.TryGetValue("queueName", out var name) && name is ConfigurationString { Value: "jobs" }
                 ? new("jobs") : null;
-        public override IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs)
+        public override IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var producer = PrepareNode(resourceId.Value == "jobs" ? QueueEvidenceProducerId : OperationId.Create(resourceId.Value + "-create"), resourceId, resource, inputs);
+            var resourceId = inputs.Resource;
+            var producer = PrepareNode(resourceId.Value == "jobs" ? QueueEvidenceProducerId : OperationId.Create(resourceId.Value + "-create"), inputs);
             if (resourceId.Value != "jobs" || boundary.ExternalEvidenceOnly) return [producer];
             return [producer, producer with
             {
@@ -116,33 +104,38 @@ public sealed partial class ExactActionAdmissionTests
                 Dependencies = [producer.Id], OutputReferences = [QueueEvidenceSelector]
             }];
         }
-        public bool Validate(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-            ValidShape(spec, resource, configuration) &&
-            (boundary.DependentResources && resource.Value == "extra-peer" || Validate(resource, spec.Resources[resource], inputs));
+        public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+            ValidShape(inputs, configuration) &&
+            (boundary.DependentResources && inputs.Resource.Value == "extra-peer" || Validate(inputs));
 
-        // Retention checks the original declaration's shape. A removed Resource has no
-        // entry in the target set; production continuity validates its original inputs.
-        private bool ValidShape(NormalizedManifestSpec spec, ManifestLocalId resource, PreparedProviderConfiguration configuration) =>
-            spec.Resources.Count > 0 && spec.Resources.Count <= (boundary.DependentResources ? 3 : 2) && spec.Components.Values.All(x => x.Workloads.Count == 0) && spec.Resources.TryGetValue(resource, out var declared) && declared.Type == QueueContract &&
-            (boundary.DependentResources && resource.Value == "extra-peer"
-                ? declared.Properties.Members.Count == 1 && declared.Properties.Members.GetValueOrDefault("parentRef") is ConfigurationString { Value: "extra" } && spec.Resources.ContainsKey(ManifestLocalId.Create("extra"))
+        private bool ValidShape(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+            inputs.Owned.Declaration is { } declared && declared.Type == QueueContract &&
+            (boundary.DependentResources && inputs.Resource.Value == "extra-peer"
+                ? declared.Properties.Members.Count == 1 && declared.Properties.Members.GetValueOrDefault("parentRef") is ConfigurationString { Value: "extra" } &&
+                    inputs.Members.ContainsKey(ManifestLocalId.Create("extra"))
                 : declared.Properties.Members.Count == 1 && declared.Properties.Members.GetValueOrDefault("queueName") is ConfigurationString { Value: "jobs" }) &&
             configuration.ProviderKindId == "sample/v1" && configuration.ShapeId == "sample.configuration/v1" && configuration.ImplementationId == "sample.impl/v1";
-        public IReadOnlyList<DurableOperationNode> Plan(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs,
-            PreparedProviderConfiguration configuration) => boundary.DependentResources && resource.Value == "extra-peer"
-                ? [new(OperationId.Create("extra-peer-subscribe"), resource, QueueSubscribeKey,
-                    new(inputs.Environment, inputs.Providers.RequireUniformResourceProvider().Instance, inputs.Providers.RequireUniformResourceProvider().Configuration, inputs.Providers.RequireUniformResourceProvider().Implementation.Value),
+
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs,
+            PreparedProviderConfiguration configuration) => boundary.DependentResources && inputs.Resource.Value == "extra-peer"
+                ? [new(OperationId.Create("extra-peer-subscribe"), inputs.Resource, QueueSubscribeKey,
+                    new(inputs.Environment, inputs.Owned.Provider.Instance, inputs.Owned.Provider.Configuration, inputs.Owned.Provider.Implementation.Value),
                     new("sample.queue-subscribe/v1", JsonSerializer.Serialize(new QueueSubscribeInput("jobs"), QueueEvidenceJsonContext.Default.QueueSubscribeInput)),
                     [OperationId.Create("extra-create")]) { OutputReferences = [new(OperationId.Create("extra-create"), QueueEvidenceContract.Contract, "receipt")] }]
-                : Plan(resource, spec.Resources[resource], inputs);
-        public bool ValidateGraph(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs,
-            PreparedProviderConfiguration configuration, DurableOperationGraph graph) =>
-            Validate(spec, resource, inputs, configuration) && (boundary.DependentResources && resource.Value == "extra-peer"
-                ? graph.Nodes.SingleOrDefault(n => n.ResourceId == resource) is { } node &&
-                    node.Action == QueueSubscribeKey && node.Dependencies.SequenceEqual([OperationId.Create("extra-create")]) &&
-                    node.OutputReferences.SequenceEqual([new(OperationId.Create("extra-create"), QueueEvidenceContract.Contract, "receipt")]) &&
-                    node.Input == Plan(spec, resource, inputs, configuration).Single().Input
-                : new DurableOperationGraph(Plan(spec, resource, inputs, configuration)).Equals(new DurableOperationGraph(graph.Nodes.Where(n => n.ResourceId == resource))));
+                : Plan(inputs);
+
+        public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes)
+        {
+            if (!Validate(inputs, configuration)) return false;
+            var expected = Plan(inputs, configuration);
+            var owned = nodes.Where(node => node.ResourceId == inputs.Resource).ToArray();
+            if (!boundary.DependentResources || inputs.Resource.Value != "extra-peer")
+                return new DurableOperationGraph(expected).Equals(new DurableOperationGraph(owned));
+            return owned is [var node] && node.Action == QueueSubscribeKey &&
+                node.Dependencies.SequenceEqual([OperationId.Create("extra-create")]) &&
+                node.OutputReferences.SequenceEqual([new(OperationId.Create("extra-create"), QueueEvidenceContract.Contract, "receipt")]) &&
+                node.Input == expected.Single().Input;
+        }
 
         public override async ValueTask<DurableExecutionResult> ExecuteTypedAsync(DurableOperation operation, QueueCreateInput? input, CancellationToken token)
         {

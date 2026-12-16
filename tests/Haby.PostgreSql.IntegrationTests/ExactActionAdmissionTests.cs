@@ -134,6 +134,11 @@ public sealed partial class ExactActionAdmissionTests(PostgreSqlFixture fixture)
                 p.GetRequiredService<IDurableOperationJournal>(), p.GetRequiredService<IGeneratedCredentialSlots>(),
                 p.GetRequiredService<IGeneratedCredentialOperations>(), p.GetRequiredService<TimeProvider>()));
         }
+        if (boundary.DependentResources)
+            services.AddSingleton(new ResourceTypeDefinition(QueueContract, "{\"type\":\"object\"}")
+            {
+                Dependency = new("parentRef", QueueContract)
+            });
         if (codec) services.AddSingleton<IProviderConfigurationCodec, SampleConfigurationCodec>();
         if (installed && boundary.ExternalEvidence)
         {
@@ -187,9 +192,10 @@ public sealed partial class ExactActionAdmissionTests(PostgreSqlFixture fixture)
     private sealed class QueueAction(IDurableOperationJournal journal, IProviderConfigurationStore configurations,
         QueueBoundary boundary, IServiceProvider services) : DurableActionHandler<QueueCreateInput>, IResourceNamingPolicyHandler
     {
-        public override IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs)
+        public override IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
-            var single = PrepareNode(OperationId.Create(resourceId.Value + "-create"), resourceId, resource, inputs);
+            var resourceId = inputs.Resource;
+            var single = PrepareNode(OperationId.Create(resourceId.Value + "-create"), inputs);
             if (boundary.Generated)
             {
                 var producer = single with

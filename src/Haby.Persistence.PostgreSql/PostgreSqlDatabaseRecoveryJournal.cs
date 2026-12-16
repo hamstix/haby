@@ -46,7 +46,7 @@ public sealed partial class PostgreSqlDatabaseRecoveryJournal(IDbContextFactory<
             return Rejected();
         var request = new ProvisionRecoveryRequest(key, command.Environment, command.ExpectedAttemptId,
             ResourcesReadyCheckpointCodec.Hash(observedTarget), ProvisionRecoveryBasis.OperatorAccepted, command.Acknowledged, command.Note, command.TechnicalActor);
-        var result = await RecordAsync(request, new(operation, accepted, attempt), new(ProvisionObservationState.Exists, observedTarget), at, token);
+        var result = await RecordAsync(request, new(operation, accepted.Project(catalog.ResourceProjection), attempt), new(ProvisionObservationState.Exists, observedTarget), at, token);
         return result.Receipt is not { } receipt ? Rejected() : new(
             result.Status == ProvisionRecoveryStatus.Recorded ? PostgreSqlDatabaseAssignmentOutcome.Assigned : PostgreSqlDatabaseAssignmentOutcome.AlreadyAssigned,
             new(receipt.Id, receipt.Key, receipt.AttemptId, PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase,

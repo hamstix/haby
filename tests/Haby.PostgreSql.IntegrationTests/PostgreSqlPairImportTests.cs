@@ -143,7 +143,8 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         using var material = Material(password ?? pair.Password);
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var prepared = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(request, environment, revision,
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))) { CredentialSlot = "application-password" }, default);
+            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
+        { CredentialSlot = "application-password", SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")] }, default);
         Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
         var binding = Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
         var result = await planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
@@ -211,7 +212,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         async Task<PreparedResourceImportGroup> PrepareBinding()
         {
             var prepared = await preparer.ExecuteAsync(new(Guid.NewGuid(), environment, revision, names)
-            { SelectedResources = selected }, default);
+            { CredentialSlot = "application-password", SelectedResources = selected }, default);
             Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
             return Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
         }
@@ -335,7 +336,8 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         var (catalog, environment, revision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
         await using var inspect = Services(catalog);
         var prepared = await inspect.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(Guid.NewGuid(), environment, revision,
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))) { CredentialSlot = "application-password" }, default);
+            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
+        { CredentialSlot = "application-password", SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")] }, default);
         var binding = Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
         var fault = new CandidateTransactionFault(binding.GroupId, afterCommit);
         await using var act = Services(catalog, configure: services => services.AddSingleton<IDbContextFactory<ManifestCatalogDbContext>>(

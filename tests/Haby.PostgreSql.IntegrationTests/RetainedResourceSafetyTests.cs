@@ -17,12 +17,12 @@ public abstract partial class ApplicationLoginScenario
     {
         private readonly IDurableActionAdmissionHandler inner = handler ?? new PostgreSqlDatabaseCreateAdmission();
         public DurableActionExecutionKey Key => inner.Key;
-        public bool Validate(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) => inner.Validate(resourceId, resource, inputs);
-        public IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resource, NormalizedResource value, DurablePlanningInputs inputs) => inner.Plan(resource, value, inputs);
-        public bool Validate(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => ((IDurableResourcePlanComposer)inner).Validate(spec, resource, inputs, configuration);
-        public IReadOnlyList<DurableOperationNode> Plan(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => ((IDurableResourcePlanComposer)inner).Plan(spec, resource, inputs, configuration);
-        public bool ValidateGraph(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration, DurableOperationGraph graph) => ((IDurableResourcePlanComposer)inner).ValidateGraph(spec, resource, inputs, configuration, graph);
-        public bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => ((IDurableResourceReusePolicy)inner).CanReuse(accepted, target, resource, inputs, configuration);
+        public bool Validate(ResourceOperationInputs inputs) => inner.Validate(inputs);
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs) => inner.Plan(inputs);
+        public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) => ((IDurableResourcePlanComposer)inner).Validate(inputs, configuration);
+        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) => ((IDurableResourcePlanComposer)inner).Plan(inputs, configuration);
+        public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes) => ((IDurableResourcePlanComposer)inner).ValidateGraph(inputs, configuration, nodes);
+        public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration) => ((IDurableResourceReusePolicy)inner).CanReuse(accepted, target, configuration);
     }
     private protected async Task EstablishRetained(Scenario scenario, ManifestOperator.ManifestOperatorClient client, string name, int through = 3, bool pair = false)
     {

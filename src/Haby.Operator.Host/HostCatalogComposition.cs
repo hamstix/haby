@@ -10,8 +10,6 @@ internal static class HostCatalogComposition
 {
     internal static void Register(IServiceCollection services)
     {
-        services.AddSingleton(PostgreSqlDatabaseContract.Definition);
-        services.AddSingleton(PostgreSqlApplicationLoginContract.Definition);
         services.AddSingleton(Haby.Kubernetes.Contracts.KubernetesContract.Definition);
         services.AddSingleton(new OutputContractDefinition(OutputContractId.Create(PostgreSqlApplicationConnectionContract.Contract), PostgreSqlConsumerOptions.Schema));
         services.AddSingleton<ConfigurationRendererContract>(new PostgreSqlConnectionRendererContract());

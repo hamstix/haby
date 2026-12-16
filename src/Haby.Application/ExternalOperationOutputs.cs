@@ -41,10 +41,39 @@ public interface IResourceReferenceOutputContract : IResourceObservationOutputCo
     bool ValidateReferenceIdentities(AcceptedOperation accepted, IReadOnlyList<ProviderResourceReservation> identities);
 }
 
-public sealed record AcceptedOperation(DurablePlanningInputs Inputs, DurableOperationGraph Graph,
+public sealed record AcceptedOperation(ResourceOperationInputs Inputs, DurableOperationNode Node,
+    IReadOnlyList<DurableOperationNode> Nodes, ResourceObservationGroup? ObservationGroup = null)
+{
+    public ExactProviderResolution Provider => Inputs.Owned.Provider;
+    internal bool IsStandalone { get; init; }
+    public bool IsInitial { get; internal init; }
+
+    internal ConfirmedOperationOutput[] RelevantOutputs(IEnumerable<ConfirmedOperationOutput> outputs) =>
+        outputs.Where(output => Nodes.Any(node => node.Id == output.Producer)).ToArray();
+
+    internal ProviderResourceReservation[] RelevantReservations(IEnumerable<ProviderResourceReservation> reservations) =>
+        reservations.Where(reservation => Inputs.Members.TryGetValue(reservation.ResourceLocalId, out var member) &&
+            member.Provider.Instance == reservation.ProviderInstanceId).ToArray();
+}
+
+internal sealed record AcceptedOperationSnapshot(DurablePlanningInputs Inputs, DurableOperationGraph Graph,
     DurableOperationNode Node, NormalizedManifestSpec Spec)
 {
-    public ExactProviderResolution Provider => Inputs.Providers.Resource(Node.ResourceId);
+    internal ExactProviderResolution Provider => Inputs.Providers.Resource(Node.ResourceId);
+
+    internal AcceptedOperation Project(ResourceOperationProjection projection)
+    {
+        var scope = projection.Select(Inputs, Node.ResourceId);
+        var nodes = Graph.Nodes.Where(node => scope.Members.ContainsKey(node.ResourceId)).ToArray();
+        var group = Graph.ObservationGroups.SingleOrDefault(candidate => candidate.Operations.Contains(Node.Id));
+        if (group is not null && group.Operations.Any(operation => !nodes.Any(node => node.Id == operation)))
+            throw new InvalidDataException("An observation group is outside the operation scope.");
+        return new(scope, Node, Array.AsReadOnly(nodes), group)
+        {
+            IsStandalone = ProvisionRecovery.IsStandalone(Graph, Node),
+            IsInitial = Graph.Baseline is null
+        };
+    }
 }
 
 /// <summary>Trusted catalog boundary; no current aliases, inferred evidence or external calls.</summary>

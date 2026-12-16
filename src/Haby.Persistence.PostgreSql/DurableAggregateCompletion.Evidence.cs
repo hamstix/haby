@@ -91,7 +91,7 @@ internal static partial class DurableAggregateCompletion
                         var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(db, new(Haby.Domain.ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
                             Haby.Domain.DeploymentGeneration.Create(generation), node.Id), token);
                         if (receipt is null || validators is not [IResourceObservationOutputContract observation] || !observation.ValidateObservationEvidence(
-                            new(inputs, original, node, inputs.Configuration!.Manifest.Spec), receipt.Evidence)) return null;
+                            db.ProjectOperation(inputs, original, node), receipt.Evidence)) return null;
                     }
                 }
                 foreach (var selector in original.Nodes.SelectMany(n => n.OutputReferences).Where(x => x.ProducerOperationId == node.Id))
@@ -168,10 +168,12 @@ internal static partial class DurableAggregateCompletion
             inputs = InternalResourceStage.Project(inputs);
             graph = InternalResourceStage.Project(graph);
         }
-        var accepted = new AcceptedOperation(inputs, graph, node, inputs.Configuration!.Manifest.Spec);
+        var accepted = db.ProjectOperation(inputs, graph, node);
         var evidence = new ExternalOperationOutput(output.Contract, output.Key, output.Payload);
-        return publication ? validator.ValidatePublicationMetadata(key, accepted, evidence, references, prepared, reservations)
-            : validator.ValidateReuse(key, accepted, evidence, references, prepared, reservations);
+        var scopedReferences = accepted.RelevantOutputs(references);
+        var scopedReservations = accepted.RelevantReservations(reservations);
+        return publication ? validator.ValidatePublicationMetadata(key, accepted, evidence, scopedReferences, prepared, scopedReservations)
+            : validator.ValidateReuse(key, accepted, evidence, scopedReferences, prepared, scopedReservations);
     }
 
     internal sealed record ProviderValidationInputs(IReadOnlyList<ConfirmedOperationOutput> References,

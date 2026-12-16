@@ -267,10 +267,10 @@ public sealed partial class ResourceReferenceKernelTests
         public string InputFormat => Format;
         public bool SupportsCredentialless => true;
         public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
-            NormalizedManifestSpec spec, CancellationToken token)
+            IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
         {
             var input = new DurableActionPayload("test.capability-input/v1", request.Input.Json);
-            if (!spec.Resources.ContainsKey(Referenced) || Decode(input) is not { Identity: "sample-owned", PhysicalFingerprint: null })
+            if (!resources.ContainsKey(Referenced) || Decode(input) is not { Identity: "sample-owned", PhysicalFingerprint: null })
                 return new(ResourceImportPreparationStatus.InvalidInput);
             var fingerprint = await observe(request, token);
             if (fingerprint is null) return new(ResourceImportPreparationStatus.SecretUnavailable);

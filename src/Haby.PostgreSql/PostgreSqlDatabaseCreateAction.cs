@@ -14,71 +14,59 @@ public sealed class PostgreSqlDatabaseCreateAdmission : DurableActionAdmissionHa
 {
     public bool SupportsNaming(ResourceNamingPolicy policy) => PostgreSqlResourceNaming.Supports(policy);
 
-    public bool SameNames(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs original,
-        DurablePlanningInputs proposed, PreparedProviderConfiguration configuration) =>
-        PostgreSqlResourceNaming.SameNames(spec, resource, original.Providers.Resource(resource).ResourceNaming().Policy, proposed.Providers.Resource(resource).ResourceNaming().Policy);
+    public bool RequiresBoundedMembershipTransition => true;
 
-    public bool CanReuse(NormalizedManifestSpec accepted, NormalizedManifestSpec target,
-        ManifestLocalId resource, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-        (Standalone(accepted) && Standalone(target) ||
-            PostgreSqlPairResourceAdmission.SupportsShape(accepted, inputs, configuration) &&
-            PostgreSqlPairResourceAdmission.SupportsShape(target, inputs, configuration)) &&
-        accepted.Resources.TryGetValue(resource, out var before) && target.Resources.TryGetValue(resource, out var after) &&
-        before.Type == after.Type && before.ProviderRef == after.ProviderRef && before.Properties.Equals(after.Properties) &&
-        before.DeletionPolicy == after.DeletionPolicy &&
-        PostgreSqlPairResourceAdmission.IsIndependentDatabase(accepted, resource) == PostgreSqlPairResourceAdmission.IsIndependentDatabase(target, resource) &&
-        (Standalone(accepted) || PostgreSqlPairResourceAdmission.IsIndependentDatabase(accepted, resource) ||
-            pair.CanReuse(accepted, target, resource, inputs, configuration));
+    public ProviderResourceReservation? PlannedName(ResourceOperationInputs inputs) =>
+        PostgreSqlResourceNaming.ProvisionName(inputs);
 
-    public bool CanAdd(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
-        DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-        PostgreSqlPairResourceAdmission.CanAddPair(accepted, target, resource, inputs, configuration) ||
-        target.Resources.Count == accepted.Resources.Count + 1 &&
-        PostgreSqlPairResourceAdmission.SupportsShape(accepted, inputs, configuration) &&
-        PostgreSqlPairResourceAdmission.SupportsShape(target, inputs, configuration) &&
-        PostgreSqlPairResourceAdmission.IsIndependentDatabase(target, resource);
+    public bool SameNames(ResourceOperationInputs original, ResourceOperationInputs proposed) =>
+        PostgreSqlResourceNaming.SameNames(original.Owned.Declaration,
+            original.Owned.Provider.ResourceNaming().Policy, proposed.Owned.Provider.ResourceNaming().Policy);
 
-    public bool CanRetain(NormalizedManifestSpec original, NormalizedManifestSpec target, ManifestLocalId resource,
-        DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) =>
-        PostgreSqlPairResourceAdmission.CanRetainPair(original, target, resource, inputs, configuration) ||
-        PostgreSqlPairResourceAdmission.SupportsShape(original, inputs, configuration) &&
-        PostgreSqlPairResourceAdmission.SupportsShape(target, inputs, configuration) &&
-        PostgreSqlPairResourceAdmission.IsIndependentDatabase(original, resource) &&
-        original.Resources[resource].DeletionPolicy == ResourceDeletionPolicy.Retain &&
-        !target.Resources.ContainsKey(resource) &&
-        target.Resources.Values.Where(r => r.Type == PostgreSqlDatabaseContract.Id).All(r =>
-            PostgreSqlDatabaseCreateValidation.Name(r) != PostgreSqlDatabaseCreateValidation.Name(original.Resources[resource]));
+    public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target,
+        PreparedProviderConfiguration configuration)
+    {
+        if (accepted.Members.Count != 1 || target.Members.Count != 1)
+            return pair.CanReuse(accepted, target, configuration);
+        var before = accepted.Owned.Declaration;
+        var after = target.Owned.Declaration;
+        return before.Type == after.Type && before.ProviderRef == after.ProviderRef &&
+            before.Properties.Equals(after.Properties) && before.DeletionPolicy == after.DeletionPolicy;
+    }
+
+    public bool CanAdd(ResourceOperationInputs target, IReadOnlySet<ManifestLocalId> existingMembers,
+        PreparedProviderConfiguration configuration) => target.Members.Count == 1
+        ? existingMembers.Count == 0 && Validate(target)
+        : pair.CanAdd(target, existingMembers, configuration);
+
+    public bool CanRetain(ResourceOperationInputs original, IReadOnlySet<ManifestLocalId> remainingMembers,
+        PreparedProviderConfiguration configuration) => original.Members.Count == 1
+        ? remainingMembers.Count == 0 && original.Owned.Declaration.DeletionPolicy == ResourceDeletionPolicy.Retain
+        : pair.CanRetain(original, remainingMembers, configuration);
 
     public override DurableActionExecutionKey Key => PostgreSqlDatabaseCreateAction.RegistrationKey;
     public override PostgreSqlDatabaseActionInput? Prepare(NormalizedResource resource, DurableActionInputReferences inputs) =>
         PostgreSqlDatabaseCreateValidation.Name(resource) is { } name && PostgreSqlResourceNaming.Database(name, inputs.Naming.Policy) is { } physical ? new(physical) : null;
-    public override IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs)
+    public override IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
     {
-        var provider = inputs.Providers.Resource(resourceId);
+        var provider = inputs.Owned.Provider;
         var references = new DurableActionInputReferences(provider.Environment, provider.Instance, provider.Configuration, provider.Implementation.Value);
-        var input = Prepare(resource, references with { Naming = provider.ResourceNaming() }) ?? throw new InvalidDataException("Invalid database input.");
-        return [new(OperationId.Create(resourceId.Value + "-create"), resourceId, Key, references,
+        var input = Prepare(inputs.Owned.Declaration, references with { Naming = provider.ResourceNaming() })
+            ?? throw new InvalidDataException("Invalid database input.");
+        return [new(OperationId.Create(inputs.Resource.Value + "-create"), inputs.Resource, Key, references,
             new(PostgreSqlDatabaseCreateAction.Format, JsonSerializer.Serialize(input, PostgreSqlActionJsonContext.Default.PostgreSqlDatabaseActionInput)), [])
             { RequiresExternalOutput = true, RequiredOutput = new(PostgreSqlDatabaseOutputContract.Contract, PostgreSqlDatabaseOutputContract.Key) }];
     }
 
     private readonly PostgreSqlPairResourceAdmission pair = new(PostgreSqlDatabaseContract.Id);
-    private static bool Standalone(NormalizedManifestSpec spec) => CheckpointDatabaseShape.IsResourcePlanSupported(spec);
-    private static bool StandaloneResource(NormalizedManifestSpec spec, ManifestLocalId resource,
-        DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => Standalone(spec) ||
-        PostgreSqlPairResourceAdmission.SupportsShape(spec, inputs, configuration) &&
-        PostgreSqlPairResourceAdmission.IsIndependentDatabase(spec, resource);
-    public bool Validate(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs,
-        PreparedProviderConfiguration configuration) => StandaloneResource(spec, resource, inputs, configuration)
-            ? spec.Resources.ContainsKey(resource) && Validate(resource, spec.Resources[resource], inputs)
-            : pair.Validate(spec, resource, inputs, configuration);
-    public IReadOnlyList<DurableOperationNode> Plan(NormalizedManifestSpec spec, ManifestLocalId resource,
-        DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => StandaloneResource(spec, resource, inputs, configuration)
-            ? Plan(resource, spec.Resources[resource], inputs) : pair.Plan(spec, resource, inputs, configuration);
-    public bool ValidateGraph(NormalizedManifestSpec spec, ManifestLocalId resource, DurablePlanningInputs inputs,
-        PreparedProviderConfiguration configuration, DurableOperationGraph graph) => StandaloneResource(spec, resource, inputs, configuration)
-            ? new DurableOperationGraph(Plan(resource, spec.Resources[resource], inputs)).Equals(new DurableOperationGraph(graph.Nodes.Where(n => n.ResourceId == resource)))
-            : pair.ValidateGraph(spec, resource, inputs, configuration, graph);
+    public bool Validate(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+        inputs.Members.Count == 1 ? Validate(inputs) : pair.Validate(inputs, configuration);
+    public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration) =>
+        inputs.Members.Count == 1 ? Plan(inputs) : pair.Plan(inputs, configuration);
+    public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration,
+        IReadOnlyList<DurableOperationNode> nodes) => inputs.Members.Count == 1
+        ? new DurableOperationGraph(Plan(inputs)).Equals(new DurableOperationGraph(nodes))
+        : pair.ValidateGraph(inputs, configuration, nodes);
 }
 
 public sealed class PostgreSqlDatabaseCreateAction(PostgreSqlDurableOperationExecutor executor)
@@ -92,8 +80,8 @@ public sealed class PostgreSqlDatabaseCreateAction(PostgreSqlDurableOperationExe
     public override ExternalOperationOutputIdentity OutputIdentity => new(PostgreSqlDatabaseOutputContract.Contract, PostgreSqlDatabaseOutputContract.Key);
     public override DurableActionExecutionKey Key => RegistrationKey;
 
-    public override IReadOnlyList<DurableOperationNode> Plan(ManifestLocalId resourceId, NormalizedResource resource, DurablePlanningInputs inputs) =>
-        [PrepareNode(OperationId.Create(resourceId.Value + "-create"), resourceId, resource, inputs)];
+    public override IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs) =>
+        [PrepareNode(OperationId.Create(inputs.Resource.Value + "-create"), inputs)];
     public const string Format = "haby.postgresql.database-create/v1";
     public override string InputFormat => Format;
     public override JsonTypeInfo<PostgreSqlDatabaseActionInput> InputTypeInfo => PostgreSqlActionJsonContext.Default.PostgreSqlDatabaseActionInput;
@@ -125,6 +113,8 @@ public static class DurableActionServiceCollectionExtensions
 {
     public static IServiceCollection AddPostgreSqlDatabaseCreateAction(this IServiceCollection services)
     {
+        services.AddSingleton(PostgreSqlDatabaseContract.Definition);
+        services.AddSingleton(PostgreSqlApplicationLoginContract.Definition);
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IDurableActionAdmissionHandler, PostgreSqlDatabaseCreateAdmission>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IExternalOperationOutputContract, PostgreSqlDatabaseOutputContract>());
         services.TryAddSingleton<DurableActionRegistry>();
