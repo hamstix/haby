@@ -175,7 +175,8 @@ internal static class ConfiguredCorrectiveWaitControls
             var text = writer.ToString();
             var lines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
             if (lines.Length != expected || lines.Length > 3 || text.Contains("protected", StringComparison.Ordinal) ||
-                lines.Any(x => x.Length > 160) || lines.Any(x => x.Contains(" Failure ", StringComparison.Ordinal)) != failed)
+                lines.Any(x => x.Length > 160) || lines.Any(x => x.Contains(" Failure ", StringComparison.Ordinal) ||
+                    x.StartsWith("Q243 configured corrective InitialFailure ", StringComparison.Ordinal)) != failed)
                 throw new InvalidOperationException("Corrective wait record/privacy bound failed.");
             Console.WriteLine("CASE " + name); Console.Write(text);
         }
@@ -271,6 +272,36 @@ internal static class ConfiguredCorrectiveWaitControls
             using var value = new ConfiguredCorrectiveWaitDiagnostics(CancellationToken.None);
             value.Failed(new RpcException(new((StatusCode)999, "protected-details")), WaitRpc);
         }, 2, true);
+        void InitialDocumentFailure(string name, ConfiguredCorrectiveDiagnostics.InitialDocument.Step step, string? reply,
+            Exception error, CancellationToken outer = default, CancellationToken recipient = default) =>
+            Scenario(name, () =>
+            {
+                using var phase = new ConfiguredCorrectiveDiagnostics();
+                phase.Enter(ConfiguredCorrectiveDiagnostics.Phase.BadSubmitWait);
+                var document = new ConfiguredCorrectiveDiagnostics.InitialDocument(outer);
+                document.Enter(step, recipient);
+                if (reply is not null) document.SubmitReply(reply);
+                document.Failed(error);
+            }, 2, true);
+        InitialDocumentFailure("documentOid", ConfiguredCorrectiveDiagnostics.InitialDocument.Step.DatabaseOid, null,
+            new InvalidOperationException("protected-OID"));
+        InitialDocumentFailure("documentSubmit", ConfiguredCorrectiveDiagnostics.InitialDocument.Step.Submit, "stopped",
+            new InvalidOperationException("protected-stop"));
+        InitialDocumentFailure("documentUnknown", ConfiguredCorrectiveDiagnostics.InitialDocument.Step.Submit, "protected-outcome",
+            new RpcException(new(StatusCode.Unavailable, "protected-details")));
+        using (var outer = new CancellationTokenSource())
+        using (var recipient = new CancellationTokenSource())
+        {
+            recipient.Cancel();
+            InitialDocumentFailure("documentRecipient", ConfiguredCorrectiveDiagnostics.InitialDocument.Step.ReadyPod, "submitted",
+                new OperationCanceledException("protected-recipient"), outer.Token, recipient.Token);
+            outer.Cancel();
+            InitialDocumentFailure("documentOuter", ConfiguredCorrectiveDiagnostics.InitialDocument.Step.PodToken, "submitted",
+                new OperationCanceledException("protected-outer"), outer.Token, recipient.Token);
+        }
+        InitialDocumentFailure("documentDelivery", ConfiguredCorrectiveDiagnostics.InitialDocument.Step.Delivery, "submitted",
+            new RpcException(new(StatusCode.PermissionDenied, "protected-credential")));
+
         // Reporting IO must not replace a primary result, even while unwinding.
         var primaryIO = new InvalidOperationException("protected-primary"); Exception? observedIO = null;
         try

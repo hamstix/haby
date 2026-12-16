@@ -237,7 +237,7 @@ public static class ManifestPayloadParser
             if (keyword == "type")
                 yield return Diagnostic(path.StartsWith("/spec/parameters/", StringComparison.Ordinal) && path.EndsWith("/default", StringComparison.Ordinal)
                     ? "manifest.parameter.default-type-mismatch" : "manifest.schema.type-mismatch", path,
-                    "A manifest member has the wrong type.", ("expectedType", SchemaNode(schemaPath)?.GetValue<string>() ?? "contract type"));
+                    "A manifest member has the wrong type.", ("expectedType", SchemaNode(schemaPath) is JsonValue expected && expected.TryGetValue<string>(out var type) ? type : "contract type"));
             else if (keyword is "pattern" or "maxLength" &&
                 schemaPath.Contains("/$defs/", StringComparison.Ordinal) && IdKind(path) is { } idKind)
                 yield return Diagnostic("manifest.id.invalid", path, "An identifier is invalid.", ("idKind", idKind));
@@ -253,8 +253,8 @@ public static class ManifestPayloadParser
     }
 
     private static bool IsProjectionPath(string path) =>
-        path.Contains("/bindings/", StringComparison.Ordinal) &&
-        path.Contains("/documentProjections/", StringComparison.Ordinal) &&
+        (path.Contains("/bindings/", StringComparison.Ordinal) && path.Contains("/documentProjections/", StringComparison.Ordinal) ||
+         path.Contains("/documents/", StringComparison.Ordinal) && path.Contains("/parameterProjections/", StringComparison.Ordinal)) &&
         path.EndsWith("/path", StringComparison.Ordinal);
 
     private static IEnumerable<ManifestDiagnostic> DuplicateProjections(JsonElement manifest, string path)
@@ -284,6 +284,7 @@ public static class ManifestPayloadParser
         ("type", "boolean") => "booleanParameter",
         ("type", "integer") => "integerParameter",
         ("type", "number") => "numberParameter",
+        ("type", "object") => "objectParameter",
         ("format", "json" or "yaml") => "structuredDocument",
         ("format", "text") => "textDocument",
         ("kind", "local-resource") => "localTarget",

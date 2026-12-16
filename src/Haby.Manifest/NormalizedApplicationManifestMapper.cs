@@ -34,6 +34,7 @@ internal static class NormalizedApplicationManifestMapper
                 item.MinLength, item.MaxLength,
                 item.AllowedValues is null ? null : item.AllowedValues.Order(StringComparer.Ordinal).ToImmutableArray()),
             BooleanParameterDefinition item => new NormalizedBooleanParameter(item.Description, defaultValue),
+            ObjectParameterDefinition item => new NormalizedObjectParameter(item.Description, (NormalizedObjectDefault?)defaultValue),
             IntegerParameterDefinition item => new NormalizedIntegerParameter(item.Description, defaultValue,
                 OptionalNumber(item.Minimum?.RawText), OptionalNumber(item.Maximum?.RawText),
                 item.AllowedValues is null ? null : Numbers(item.AllowedValues.Select(x => x.RawText))),
@@ -46,8 +47,9 @@ internal static class NormalizedApplicationManifestMapper
 
     private static NormalizedParameterDefault? Default(ParameterDefinition value)
     {
-        if (value.DefaultExpression is not null) return new NormalizedExpressionDefault(value.DefaultExpression);
+        if (value is StringParameterDefinition { DefaultExpression: { } source }) return new NormalizedExpressionDefault(source);
         if (value.Default.ValueKind == JsonValueKind.Undefined) return null;
+        if (value is ObjectParameterDefinition) return new NormalizedObjectDefault(OpenObject(value.Default));
         var literal = value switch
         {
             StringParameterDefinition => new NormalizedStringScalar(value.Default.GetString()!),
@@ -77,7 +79,8 @@ internal static class NormalizedApplicationManifestMapper
         value.DisplayName, Labels(value.Labels),
         Entries(value.Bindings, Binding),
         Entries(value.Documents, Document),
-        Entries(value.Workloads, Workload));
+        Entries(value.Workloads, Workload),
+        Entries(value.ParameterDefaults, ConfigurationValueMapper.FromValidatedJson));
 
     private static NormalizedBinding Binding(BindingDeclaration value) => new(
         Target(value.Target), OpenObject(value.Options),
@@ -103,7 +106,10 @@ internal static class NormalizedApplicationManifestMapper
     private static NormalizedConfigurationDocument Document(ConfigurationDocument value) => value switch
     {
         JsonConfigurationDocument item => new NormalizedStructuredDocument(item.FileName,
-            StructuredDocumentFormat.Json, ConfigurationValueMapper.FromValidatedJson(item.Template)),
+            StructuredDocumentFormat.Json, ConfigurationValueMapper.FromValidatedJson(item.Template),
+            item.ParameterProjections.OrderBy(x => x.Path, StringComparer.Ordinal)
+                .Select(x => new NormalizedParameterProjection(ManifestLocalId.Create(x.ParameterRef),
+                    ProjectionPath.FromValidated(x.Path))).ToImmutableArray()),
         YamlConfigurationDocument item => new NormalizedStructuredDocument(item.FileName,
             StructuredDocumentFormat.Yaml, ConfigurationValueMapper.FromValidatedJson(item.Template)),
         TextConfigurationDocument item => new NormalizedTextDocument(item.FileName, item.Template),

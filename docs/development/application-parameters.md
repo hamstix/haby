@@ -1,8 +1,9 @@
 # Application parameters before P4
 
 [ADR-070](../adr/0070-application-parameters.md) is accepted. Implementation
-(#373–377) is paused pending an explicit decision to resume. Follow the direct
-Plan model in [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md).
+resumes with [declaration support](application-parameter-declarations.md) (#373)
+under the direct Plan model in [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md).
+The remaining cards follow in dependency order.
 
 The cards describe one end-to-end feature. Keep unsupported execution closed until its inputs can be carried through delivery.
 

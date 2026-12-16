@@ -297,7 +297,7 @@ capabilities, not prerequisites for this milestone.
 - [x] Accept [ADR-065](docs/adr/0065-explicit-resource-stage-before-workload-advance.md): one full immutable Application revision, one deployment/generation and full frozen Plan; explicit protected Import/Reference Resource stage, then separately authorized Workload advance of that same generation. ResourcesReady is not Applied. Architecture acceptance is not implementation.
 - [x] Deliver [#325 / PR #342](https://github.com/hamstix/haby/pull/342) after full #319 activation. Stage protected Import and legitimate Reference using one immutable revision, frozen Plan and deployment generation. Exact Resource proof establishes ResourcesReady with Applied unset. A separate authorized Submit advances Workloads for that generation without copying or stripping the manifest. See the [staged acquisition guide](docs/development/staged-resource-acquisition.md).
 - [x] Accept [ADR-070](docs/adr/0070-application-parameters.md) for Application parameters. One definition, Component defaults, two operator scopes, atomic object replacement and explicit JSON projections. No Liquid or Environment-wide assignments.
-- [ ] Resume [Application parameter implementation](docs/development/application-parameters.md) (#373–377, draft PR #378) only after explicit release of the pause. Resolve assignments in direct Plans under ADR-071 before P4.
+- [ ] Implement [Application parameters](docs/development/application-parameters.md) in order (#373–377), starting with manifest declarations and preserving draft PR #378. Resolve assignments in direct Plans under ADR-071 before P4.
 
 ### Accepted existing Workload adoption and Resource authority
 
@@ -467,7 +467,6 @@ Pause the old #327 fixture campaign without declaring success. Preserve its
 evidence and classify every outstanding failure. Carry retained checks into the
 new path, retire superseded fixtures with their implementation and require full
 block qualification before closure. Keep #337 routing and independent review.
-Do not restart Application parameter development automatically.
 
 ## P4 - Standard Providers
 
@@ -614,4 +613,4 @@ The P3.5 delivery order is A, B, D, C, #391, E, #340, F. Direct target-state ado
 post-adoption measurements for comparison. After #383, unify PostgreSQL recovery
 with the public Provider contract in #340. Preserve the distinction between
 operator acceptance and proven effects. Include recovery in #384 block
-qualification. Application parameters are paused. Mass-start rehearsal remains post-P4.
+qualification. Application parameter declaration work has resumed. Mass-start rehearsal remains post-P4.

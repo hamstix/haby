@@ -86,7 +86,8 @@ internal static class InternalResourceStage
             new(spec.Parameters.ToImmutableDictionary(), spec.Resources.ToImmutableDictionary(),
                 spec.Exports.ToImmutableDictionary(), spec.Components.ToImmutableDictionary(x => x.Key,
                     x => new NormalizedComponent(x.Value.DisplayName, x.Value.Labels.ToImmutableDictionary(),
-                        x.Value.Bindings.ToImmutableDictionary(), x.Value.Documents.ToImmutableDictionary(), []))));
+                        x.Value.Bindings.ToImmutableDictionary(), x.Value.Documents.ToImmutableDictionary(), [],
+                        x.Value.ParameterDefaults.ToImmutableDictionary()))));
         return inputs with
         {
             Configuration = null,
