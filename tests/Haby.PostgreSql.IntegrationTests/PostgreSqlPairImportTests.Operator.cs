@@ -259,7 +259,7 @@ public sealed partial class PostgreSqlPairImportTests
                         : new[] { "--expected-absence" };
                     enter(corrected ? "native-plan-create-corrected" : "native-plan-create-first");
                     using var result = await Cli(host, ["plan", "create", reference.ApplicationRecordId,
-                        reference.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture), "--environment", "pilot",
+                        reference.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
                         "--acquisitions", inputPath, "--stdin", .. precondition], password, 0, describePlanCreateFailure: true);
                     plan = await client.GetPlanAsync(new() { PlanId = result.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()! });
                     enter("native-plan-check");
@@ -280,6 +280,7 @@ public sealed partial class PostgreSqlPairImportTests
                 }
                 enter("import-flow");
                 Assert.NotNull(plan.Plan);
+                Assert.Equal("pilot", plan.Plan.EnvironmentId);
                 Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
                 return plan;
             }
