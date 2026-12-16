@@ -28,7 +28,7 @@ public sealed class CreatePreparedOperatorImportTests
         var f = await Fixture.Create(true);
         var result = await new PrepareResourceImport(f.Query, [f.Adapter]).ExecuteAsync(f.Request, default);
         Assert.Equal(ResourceImportPreparationStatus.Prepared, result.Status);
-        Assert.Equal(f.Binding, result.Binding);
+        Assert.Equal(f.Binding with { InputSlot = "application-password" }, result.Binding);
         Assert.Equal(new[] { "revision", "prepare" }, f.Calls);
     }
 
@@ -44,7 +44,9 @@ public sealed class CreatePreparedOperatorImportTests
         var result = await new PrepareResourceImport(fixture.Query, [fixture.Adapter]).ExecuteAsync(request, default);
 
         Assert.Equal(expected, result.Status);
-        Assert.Equal(expected == ResourceImportPreparationStatus.Prepared ? fixture.Binding : null, result.Binding);
+        Assert.Equal(expected == ResourceImportPreparationStatus.Prepared
+            ? fixture.Binding with { InputSlot = "application-password" }
+            : null, result.Binding);
         Assert.Equal(new[] { "revision", "prepare" }, fixture.Calls);
     }
 
@@ -71,7 +73,9 @@ public sealed class CreatePreparedOperatorImportTests
         var result = await new PrepareResourceImport(fixture.Query, [fixture.Adapter]).ExecuteAsync(request, default);
 
         Assert.Equal(expected, result.Status);
-        Assert.Equal(expected == ResourceImportPreparationStatus.Prepared ? fixture.Binding : null, result.Binding);
+        Assert.Equal(expected == ResourceImportPreparationStatus.Prepared
+            ? fixture.Binding with { InputSlot = "application-password" }
+            : null, result.Binding);
         Assert.Equal(selection == "duplicate" ? Array.Empty<string>() : new[] { "revision", "prepare" }, fixture.Calls);
     }
 

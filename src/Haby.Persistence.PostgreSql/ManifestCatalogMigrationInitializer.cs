@@ -5,7 +5,9 @@ namespace Haby.Persistence.PostgreSql;
 /// <summary>Apply reviewed catalog migrations before a single-instance host accepts requests.</summary>
 public sealed class ManifestCatalogMigrationInitializer(IDbContextFactory<ManifestCatalogDbContext> contexts)
 {
-    public async Task MigrateAsync(CancellationToken cancellationToken = default)
+    public Task MigrateAsync(CancellationToken cancellationToken = default) => MigrateAsync(true, cancellationToken);
+
+    internal async Task MigrateAsync(bool allowFreshMasterKey, CancellationToken cancellationToken)
     {
         await using var context = await contexts.CreateDbContextAsync(cancellationToken);
         var applied = (await context.Database.GetAppliedMigrationsAsync(cancellationToken)).ToArray();
@@ -68,7 +70,13 @@ public sealed class ManifestCatalogMigrationInitializer(IDbContextFactory<Manife
              await context.DurablePlans.AsNoTracking().AnyAsync(cancellationToken) ||
              await context.DeploymentGenerations.AsNoTracking().AnyAsync(cancellationToken)))
             throw new InvalidOperationException("Superseded Reference authorization requires an explicitly initialized fresh catalog; external resources remain unchanged.");
+        var protectionInstalled = applied.Any(x => x.EndsWith("_BindInstallationSecretProtection", StringComparison.Ordinal));
+        if (protectionInstalled)
+            await context.SecretProtection.BindAsync(context, initialize: false, fresh: false, cancellationToken);
+        else if (context.SecretProtection.Encrypted && (applied.Length != 0 || !allowFreshMasterKey))
+            throw new InvalidOperationException("MasterKey requires a newly initialized catalog.");
         await context.Database.MigrateAsync(cancellationToken);
+        await context.SecretProtection.BindAsync(context, initialize: true, fresh: applied.Length == 0, cancellationToken);
         if (await context.DurablePlans.AsNoTracking().AnyAsync(x => x.SnapshotFormatVersion != DurableInputStorage.Version, cancellationToken) ||
             await context.DeploymentGenerations.AsNoTracking().AnyAsync(x => x.SnapshotFormatVersion != DurableInputStorage.Version, cancellationToken))
             throw new InvalidOperationException("Unsupported durable input format. Explicitly initialize a fresh catalog; external resources remain unchanged.");

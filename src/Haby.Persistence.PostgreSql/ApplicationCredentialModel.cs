@@ -38,7 +38,7 @@ public sealed partial class ManifestCatalogDbContext
         model.Entity<ProtectedApplicationCredentialRow>(e =>
         {
             e.ToTable("protected_application_credentials", t =>
-                t.HasCheckConstraint("CK_protected_application_credentials_material", "octet_length(material) BETWEEN 1 AND 65536"));
+                t.HasCheckConstraint("CK_protected_application_credentials_material", "octet_length(material) BETWEEN 1 AND 131072"));
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasColumnName("id");
             e.Property(x => x.Request).HasColumnName("request_id");
@@ -50,6 +50,9 @@ public sealed partial class ManifestCatalogDbContext
             e.Property(x => x.Secret).HasColumnName("secret_id");
             e.Property(x => x.Version).HasColumnName("version_id");
             e.Property(x => x.Material).HasColumnName("material");
+            e.Property(x => x.ProtectionFormat).HasColumnName("protection_format").HasMaxLength(32).HasDefaultValue("Plaintext");
+            e.Property(x => x.FormatVersion).HasColumnName("format_version").HasDefaultValue(1);
+            e.Property(x => x.InputSlot).HasColumnName("input_slot").HasMaxLength(63);
             e.Property(x => x.ConfirmedReceipt).HasColumnName("confirmed_receipt_id");
             e.HasIndex(x => x.Request).IsUnique();
             e.HasIndex(x => x.Secret).IsUnique();
@@ -81,6 +84,9 @@ internal sealed class ProtectedApplicationCredentialRow
     public Guid Secret { get; set; }
     public Guid Version { get; set; }
     public byte[] Material { get; set; } = [];
+    public string ProtectionFormat { get; set; } = "Plaintext";
+    public int FormatVersion { get; set; } = 1;
+    public string? InputSlot { get; set; }
     public Guid? ConfirmedReceipt { get; set; }
 }
 

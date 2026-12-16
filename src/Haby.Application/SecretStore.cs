@@ -11,6 +11,18 @@ public sealed class SecretMaterial : IDisposable
 
     public SecretMaterial(byte[] bytes) => _bytes = (byte[])(bytes ?? throw new ArgumentNullException(nameof(bytes))).Clone();
 
+    internal int Length
+    {
+        get
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return _bytes.Length;
+            }
+        }
+    }
+
     public byte[] CopyBytes()
     {
         lock (_gate)

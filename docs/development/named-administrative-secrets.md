@@ -34,8 +34,8 @@ only operation, RequestId, Environment identity, name, exact Secret/version
 identities, actor and timestamp. They retain no value or secret-derived hash
 and do not expire. Missing or unsupported material fails closed.
 
-The current transactional writer supports the explicitly registered PostgreSQL
-Plaintext backend. An unsupported registration returns
+The transactional PostgreSQL writer uses the installation-wide
+[protection policy](../adr/0077-installation-secret-protection-and-recovery.md). An unsupported registration returns
 `SecretStorageUnavailable`; it never falls back to plaintext or calls an
 independently committing store write. Adding another backend requires its own
 atomic writer under this boundary. Shared contracts contain no Provider
@@ -133,9 +133,8 @@ transport buffers remain subject to managed-runtime memory lifetime.
 
 **Plaintext is not encryption. Database-row and backup readers can recover
 secret values.** Restrict database and backup access and handle both as
-secret-bearing assets. Prefer encrypted protection where available; this slice
-does not implement an encrypted backend. The Host retains its explicit
-Plaintext registration and existing loopback/TLS boundaries.
+secret-bearing assets. Fresh catalogs can use `MasterKey` through the same
+operator secret API. The Host retains its existing loopback and TLS boundaries.
 
 `AddNamedAdministrativeSecrets` adds nullable name, version number and creation
 timestamps plus the receipt table. Existing unnamed rows retain every SecretId,

@@ -6,9 +6,12 @@ namespace Haby.Persistence.PostgreSql;
 public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCatalogDbContext> options,
     PostgreSqlReuseVerificationScopes? reuseVerificationScopes = null,
     IEnumerable<Haby.Application.IExternalOperationOutputContract>? identityOutputContracts = null,
-    Haby.Application.ResourceOperationProjection? resourceProjection = null) : DbContext(options)
+    Haby.Application.ResourceOperationProjection? resourceProjection = null,
+    PostgreSqlSecretProtection? secretProtection = null) : DbContext(options)
 {
     private readonly Haby.Application.IExternalOperationOutputContract[] identityContracts = (identityOutputContracts ?? []).ToArray();
+    internal PostgreSqlSecretProtection SecretProtection { get; } = secretProtection ?? PostgreSqlSecretProtection.Plaintext;
+    internal DbSet<SecretProtectionPolicyRow> SecretProtectionPolicies => Set<SecretProtectionPolicyRow>();
     internal PostgreSqlReuseVerificationScopes? ReuseVerificationScopes { get; } = reuseVerificationScopes;
     internal Haby.Application.ResourceOperationProjection ResourceProjection { get; } =
         resourceProjection ?? Haby.Application.ResourceOperationProjection.Empty;
@@ -46,6 +49,17 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<SecretProtectionPolicyRow>(entity =>
+        {
+            entity.ToTable("secret_protection_policy", table => table.HasCheckConstraint("CK_secret_protection_policy", "singleton = 1 AND installation_id <> '00000000-0000-0000-0000-000000000000'::uuid AND format_version > 0 AND ((mode = 'Plaintext' AND format_id = 'Plaintext' AND format_version = 1 AND key_check IS NULL) OR (mode = 'MasterKey' AND lower(format_id) <> 'plaintext' AND key_check IS NOT NULL AND octet_length(key_check) BETWEEN 1 AND 131072))"));
+            entity.HasKey(x => x.Singleton);
+            entity.Property(x => x.Singleton).HasColumnName("singleton").ValueGeneratedNever();
+            entity.Property(x => x.Installation).HasColumnName("installation_id");
+            entity.Property(x => x.Mode).HasColumnName("mode").HasMaxLength(16);
+            entity.Property(x => x.Format).HasColumnName("format_id").HasMaxLength(32);
+            entity.Property(x => x.Version).HasColumnName("format_version");
+            entity.Property(x => x.KeyCheck).HasColumnName("key_check");
+        });
         ConfigureManagedObjectStates(modelBuilder);
         ConfigureGenerationObservations(modelBuilder);
         ConfigureRuntimeIdentities(modelBuilder);
@@ -144,6 +158,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
             entity.Property(row => row.SecretId).HasColumnName("secret_id");
             entity.Property(row => row.ProtectionFormat).HasColumnName("protection_format").HasMaxLength(32).IsRequired();
             entity.Property(row => row.FormatVersion).HasColumnName("format_version");
+            entity.Property(row => row.MaterialLength).HasColumnName("material_length");
             entity.HasOne<SecretRow>().WithMany().HasForeignKey(row => row.SecretId).OnDelete(DeleteBehavior.Restrict);
             entity.HasAlternateKey(row => new { row.SecretId, row.Id });
         });
@@ -718,6 +733,7 @@ internal sealed class SecretVersionRow
     public DateTimeOffset? CreatedAt { get; set; }
     public Guid Id { get; set; }
     public Guid SecretId { get; set; }
+    public int? MaterialLength { get; set; }
     public required string ProtectionFormat { get; set; }
     public int FormatVersion { get; set; }
 }

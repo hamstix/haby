@@ -33,8 +33,9 @@ public sealed class PostgreSqlApplicationCredentialReader(IDbContextFactory<Mani
         var receipt = await db.ResourceObservationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == receiptId, token);
         if (receipt is null) return false;
         var document = ResourceObservationReceiptIntegrity.Decode(receipt.Document);
+        var maximumOpaque = db.SecretProtection.Encrypted ? PostgreSqlSecretProtection.MaximumOpaqueBytes : SecretAdministration.MaxBytes;
         return await ResourceObservationReceiptIntegrity.ReadAsync(db, new(ApplicationDeploymentId.Parse(receipt.Deployment.ToString()),
             DeploymentGeneration.Create(receipt.Generation), OperationId.Create(document.Operations[0].Operation)), token) is not null &&
-            await db.SecretPayloads.AsNoTracking().AnyAsync(x => x.SecretVersionId == version && x.Bytes.Length > 0 && x.Bytes.Length <= 65536, token);
+            await db.SecretPayloads.AsNoTracking().AnyAsync(x => x.SecretVersionId == version && x.Bytes.Length > 0 && x.Bytes.Length <= maximumOpaque, token);
     }
 }

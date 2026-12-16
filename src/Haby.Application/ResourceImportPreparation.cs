@@ -26,6 +26,7 @@ public sealed record PreparedResourceImportGroup(Guid GroupId, EnvironmentRecord
     ManifestRevisionRef Revision, ManifestLocalId? CredentialResource, ResourceImportIntent Input)
 {
     public bool Credentialless { get; init; }
+    internal string? InputSlot { get; init; }
     public string? CredentiallessInputFormat { get; init; }
 
     internal void Validate()
@@ -127,7 +128,7 @@ public sealed class PrepareResourceImport(IManifestRevisionQuery revisions, IEnu
                 binding.Credentialless != request.Credentialless ||
                 !selectedSet.SetEquals(binding.Input.Resources.Select(x => x.Resource)))
                 return new(ResourceImportPreparationStatus.ImportNotSupported);
-            return result with { Binding = binding };
+            return result with { Binding = binding with { InputSlot = request.Credentialless ? null : preparer.CredentialSlot?.Name } };
         }
         catch (Exception error) when (error is ArgumentException or InvalidDataException)
         { return new(ResourceImportPreparationStatus.ImportNotSupported); }

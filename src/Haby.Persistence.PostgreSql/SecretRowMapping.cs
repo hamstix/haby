@@ -5,7 +5,7 @@ namespace Haby.Persistence.PostgreSql;
 /// <summary>Explicit typed-to-column mapping; no polymorphic JSON or reflection.</summary>
 internal static class SecretRowMapping
 {
-    internal static SecretRow Create(SecretDefinition definition, Guid id)
+    internal static SecretRow Create(SecretDefinition definition, Guid id, string backend = "PostgreSqlPlaintext")
     {
         if (!definition.IsSupported) throw new ArgumentException("Unsupported secret owner or purpose.");
         var resource = definition.Owner as SecretOwner.Resource;
@@ -26,26 +26,26 @@ internal static class SecretRowMapping
             },
             Sensitivity = "Credential",
             ContentType = "application/octet-stream",
-            StorageBackend = "PostgreSqlPlaintext",
+            StorageBackend = backend,
             OwnershipPolicy = "Managed"
         };
     }
 
-    internal static bool IsAdministrative(SecretRow row) => row.Owner == "Environment" &&
+    internal static bool IsAdministrative(SecretRow row, string backend) => row.Owner == "Environment" &&
         row.Purpose == "ProviderAdministrator" && row.ApplicationRecordId is null && row.ResourceLocalId is null &&
         row.Sensitivity == "Credential" && row.ContentType == "application/octet-stream" &&
-        row.OwnershipPolicy == "Managed" && row.StorageBackend == "PostgreSqlPlaintext";
+        row.OwnershipPolicy == "Managed" && row.StorageBackend == backend;
 
-    internal static bool IsNamedEnvironment(SecretRow row, SecretPurpose purpose) => row.Owner == "Environment" &&
+    internal static bool IsNamedEnvironment(SecretRow row, SecretPurpose purpose, string backend) => row.Owner == "Environment" &&
         row.Purpose == purpose.ToString() &&
         row.ApplicationRecordId is null && row.ResourceLocalId is null && row.Name is not null &&
         row.Sensitivity == "Credential" && row.ContentType == "application/octet-stream" &&
-        row.OwnershipPolicy == "Managed" && row.StorageBackend == "PostgreSqlPlaintext";
+        row.OwnershipPolicy == "Managed" && row.StorageBackend == backend;
 
-    internal static bool Matches(SecretDefinition definition, SecretRow row)
+    internal static bool Matches(SecretDefinition definition, SecretRow row, string backend)
     {
         if (!definition.IsSupported) return false;
-        var expected = Create(definition, row.Id);
+        var expected = Create(definition, row.Id, backend);
         return row.EnvironmentRecordId == expected.EnvironmentRecordId && row.Owner == expected.Owner &&
             row.ApplicationRecordId == expected.ApplicationRecordId && row.ResourceLocalId == expected.ResourceLocalId &&
             row.Purpose == expected.Purpose && row.Sensitivity == expected.Sensitivity && row.ContentType == expected.ContentType &&

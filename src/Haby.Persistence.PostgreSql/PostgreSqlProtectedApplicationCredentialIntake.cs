@@ -35,8 +35,28 @@ public sealed class PostgreSqlProtectedApplicationCredentialIntake(IDbContextFac
         var row = await db.ProtectedApplicationCredentials.AsNoTracking().SingleOrDefaultAsync(x => x.Id == reference.Id &&
             x.Environment == environment && x.Application == application && x.Resource == owner.ResourceLocalId.Value, cancellationToken);
         if (row is null) return null;
-        try { return Reference(row) == reference && Valid(row.Material) ? new(row.Material) : null; }
+        try { return Reference(row) == reference ? await ReadMaterialAsync(db, row, cancellationToken) : null; }
         finally { CryptographicOperations.ZeroMemory(row.Material); }
+    }
+
+    internal static async ValueTask<SecretMaterial?> ReadMaterialAsync(ManifestCatalogDbContext catalog,
+        ProtectedApplicationCredentialRow row, CancellationToken token)
+    {
+        try
+        {
+            var protection = catalog.SecretProtection;
+            var material = await protection.UnprotectAsync(protection.Candidate(row), row.ProtectionFormat, row.FormatVersion,
+                row.Material, null, token);
+            var clear = material.CopyBytes();
+            try
+            {
+                if (Valid(clear)) return material;
+                material.Dispose();
+                return null;
+            }
+            finally { CryptographicOperations.ZeroMemory(clear); }
+        }
+        catch (InvalidDataException) { return null; }
     }
 
     internal static ProtectedCredentialReference Reference(ProtectedApplicationCredentialRow row) =>

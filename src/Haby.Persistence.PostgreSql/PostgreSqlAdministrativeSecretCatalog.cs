@@ -17,6 +17,7 @@ public sealed class PostgreSqlAdministrativeSecretCatalog(
         if (purpose is not (SecretPurpose.ProviderAdministrator or SecretPurpose.Configuration or SecretPurpose.SharedApplicationCredential))
             return new(SecretOutcome.InvalidRequest, RequestId: requestId);
         var bytes = material.CopyBytes();
+        byte[]? protectedBytes = null;
         try
         {
             await using var context = await contexts.CreateDbContextAsync(cancellationToken);
@@ -39,14 +40,14 @@ public sealed class PostgreSqlAdministrativeSecretCatalog(
             var clock = DateTimeOffset.UtcNow;
             // PostgreSQL timestamps have microsecond precision; return exactly what retries will read.
             var now = new DateTimeOffset(clock.Ticks - clock.Ticks % 10, TimeSpan.Zero);
+            var definition = new SecretDefinition(new SecretOwner.Environment(environment), purpose);
             if (created)
             {
-                // The registered backend must explicitly support transactional PostgreSQL plaintext writes.
+                // The registered backend must explicitly support transactional PostgreSQL protected writes.
                 // Never compose the independently committing ISecretStore.CreateAsync operation here.
                 if (store is not PostgreSqlPlaintextSecretStore)
                     return new(SecretOutcome.SecretStorageUnavailable, RequestId: requestId);
-                secret = SecretRowMapping.Create(new SecretDefinition(new SecretOwner.Environment(environment),
-                    purpose), Guid.Parse(SecretId.New().ToString()));
+                secret = SecretRowMapping.Create(definition, Guid.Parse(SecretId.New().ToString()), context.SecretProtection.Backend);
                 secret.Name = name;
                 secret.CreatedAt = now;
                 version = new SecretVersionRow
@@ -55,27 +56,25 @@ public sealed class PostgreSqlAdministrativeSecretCatalog(
                     SecretId = secret.Id,
                     Number = 1,
                     CreatedAt = now,
-                    ProtectionFormat = PlaintextProtectionFormat.Name,
-                    FormatVersion = PlaintextProtectionFormat.Version
+                    ProtectionFormat = context.SecretProtection.Format
                 };
                 context.Secrets.Add(secret);
-                context.SecretVersions.Add(version);
-                context.SecretPayloads.Add(new SecretPayloadRow { SecretVersionId = version.Id, Bytes = bytes });
+                protectedBytes = await context.SecretProtection.AddVersionAsync(context, definition, version, bytes, cancellationToken);
                 await context.SaveChangesAsync(cancellationToken);
                 secret.CurrentVersionId = version.Id;
             }
             else
             {
                 if (secret is null) return new(SecretOutcome.SecretStorageUnavailable, RequestId: requestId);
-                if (secret.Name != name || !SecretRowMapping.IsNamedEnvironment(secret, purpose))
+                if (secret.Name != name || !SecretRowMapping.IsNamedEnvironment(secret, purpose, context.SecretProtection.Backend))
                     return new(SecretOutcome.RequestContentConflict, RequestId: requestId);
                 version = await context.SecretVersions.SingleOrDefaultAsync(x => x.SecretId == secret.Id &&
                     (receipt == null ? x.Number == 1 : x.Id == receipt.VersionId), cancellationToken);
                 if (version is null) return new(SecretOutcome.SecretStorageUnavailable, RequestId: requestId);
                 var reference = new SecretRef(SecretId.Parse(secret.Id.ToString()), SecretVersionId.Parse(version.Id.ToString()));
                 using var accepted = store is PostgreSqlPlaintextSecretStore postgres
-                    ? await postgres.ResolveAsync(context, new SecretDefinition(new SecretOwner.Environment(environment), purpose), reference, cancellationToken)
-                    : await store.ResolveAsync(new SecretDefinition(new SecretOwner.Environment(environment), purpose), reference, cancellationToken);
+                    ? await postgres.ResolveAsync(context, definition, reference, cancellationToken)
+                    : await store.ResolveAsync(definition, reference, cancellationToken);
                 if (accepted is null) return new(SecretOutcome.SecretStorageUnavailable, RequestId: requestId);
                 var original = accepted.CopyBytes();
                 try
@@ -107,7 +106,11 @@ public sealed class PostgreSqlAdministrativeSecretCatalog(
             cancellationToken.ThrowIfCancellationRequested();
             return new(SecretOutcome.SecretStorageUnavailable, RequestId: requestId);
         }
-        finally { Array.Clear(bytes); }
+        finally
+        {
+            Array.Clear(bytes);
+            if (protectedBytes is not null) Array.Clear(protectedBytes);
+        }
     }
 
     public async ValueTask<SecretMetadata?> GetAsync(EnvironmentRecordId environment, string? name, SecretId? id, CancellationToken cancellationToken)

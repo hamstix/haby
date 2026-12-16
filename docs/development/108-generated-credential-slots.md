@@ -89,6 +89,7 @@ an administrator can grant an existing non-owner `catalog_writer` role:
 ```sql
 GRANT USAGE ON SCHEMA public TO catalog_writer;
 GRANT SELECT ON environments, applications TO catalog_writer;
+GRANT SELECT (singleton, mode, format_id, format_version) ON secret_protection_policy TO catalog_writer;
 GRANT SELECT (id, environment_record_id, application_record_id, desired_generation,
     applied_generation, concurrency_token) ON application_deployments TO catalog_writer;
 GRANT SELECT, INSERT ON secrets, secret_versions, secret_payloads,

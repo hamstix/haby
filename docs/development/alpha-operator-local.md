@@ -544,11 +544,11 @@ attribution, not authenticated human identity.
 
 ### Explicit operation execution and read-only observation
 
-The Host explicitly composes the implemented PostgreSQL `Plaintext` SecretStore
-mode under [ADR-006](../adr/0006-secret-storage-and-encryption.md). Secret payloads
-are recoverable by readers of the corresponding database rows and backups.
-Restrict catalog access, protect backup copies and use this profile only when
-that exposure is accepted. The planned installation-wide `MasterKey` mode is tracked in [#386](https://github.com/hamstix/haby/issues/386). This Host does not implement it yet.
+The Host uses PostgreSQL `Plaintext` by default. Readers of the corresponding
+database rows and backups can recover the material. Restrict catalog access and
+protect backup copies. Fresh catalogs may select `MasterKey` for all recoverable
+secrets, with a separately mounted key file. Follow the [installation and
+restore procedure](../adr/0077-installation-secret-protection-and-recovery.md).
 Secret creation and safe metadata discovery are documented in
 [named administrative secrets](named-administrative-secrets.md). Named Provider
 declarations and immutable revisions are available through

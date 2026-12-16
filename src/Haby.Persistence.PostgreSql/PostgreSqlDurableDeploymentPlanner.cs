@@ -195,7 +195,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                                 Resource = binding.CredentialResource!.Value,
                                 Secret = Guid.CreateVersion7(),
                                 Version = Guid.CreateVersion7(),
-                                Material = material.CopyBytes()
+                                Material = material.CopyBytes(),
+                                InputSlot = binding.InputSlot,
+                                ProtectionFormat = db.SecretProtection.Format,
+                                FormatVersion = db.SecretProtection.Version
                             };
                             candidates.Add(candidate);
                             if (!PostgreSqlProtectedApplicationCredentialIntake.Valid(candidate.Material)) return new(DurablePlanStatus.InvalidInput);
@@ -233,7 +236,15 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             {
                 var planId = Guid.Parse(result.Plan!.Id.ToString());
                 foreach (var group in preparedGroups) group.Plan = planId;
-                foreach (var candidate in candidates) candidate.CandidatePlan = planId;
+                foreach (var candidate in candidates)
+                {
+                    candidate.CandidatePlan = planId;
+                    if (!db.SecretProtection.Encrypted) continue;
+                    using var material = new SecretMaterial(candidate.Material);
+                    var clear = candidate.Material;
+                    try { candidate.Material = await db.SecretProtection.ProtectAsync(db.SecretProtection.Candidate(candidate), material, token); }
+                    finally { CryptographicOperations.ZeroMemory(clear); }
+                }
                 db.DirectPlanImportGroups.AddRange(preparedGroups);
                 db.ProtectedApplicationCredentials.AddRange(candidates);
                 try { await db.SaveChangesAsync(token); }
