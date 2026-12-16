@@ -137,7 +137,11 @@ test('monitor receipts distinguish snapshot and reconciliation failures without 
  const broken=()=>{throw new Error(privateValue);};
  const variants=[
    ['peer-read','transport-unavailable',broken],
-   ['peer-read','http-unavailable',async()=>new Response(null,{status:503})],
+   ['peer-read','http-unavailable',async()=>new Response(privateValue,{status:503}),{monitorRequest:'own-run',monitorHttpStatus:503}],
+   ['peer-read','http-unavailable',async url=>url.includes('/88')?response(own):new Response(privateValue,{status:429}),
+     {monitorRequest:'run-inventory',monitorHttpStatus:429}],
+   ['peer-read','http-unavailable',async url=>url.includes('/jobs?')?new Response(privateValue,{status:403}):
+     url.includes('/88')?response(own):response({total_count:1,workflow_runs:[own]}),{monitorRequest:'peer-jobs',monitorHttpStatus:403}],
    ['peer-read','response-decode',async()=>new Response(privateValue)],
    ['peer-read','own-run-identity',async()=>response({...own,display_title:privateValue})],
    ['peer-read','run-inventory-limit',async url=>url.includes('/88')?response(own):response({total_count:101})],
@@ -146,12 +150,23 @@ test('monitor receipts distinguish snapshot and reconciliation failures without 
    ['reconcile','reconciliation-failure',async url=>url.includes('/jobs?')?response({total_count:1,jobs:{unexpected:privateValue}}):
      url.includes('/88')?response(own):response({total_count:1,workflow_runs:[own]})],
  ];
- for(const [stage,category,fetcher] of variants) await check(stage,category,fetcher);
+ for(const [stage,category,fetcher,details] of variants) await check(stage,category,fetcher,details);
  const deadline=context.mock.method(AbortSignal,'timeout',()=>AbortSignal.abort());
  try { await check('peer-read','read-deadline',broken); }
  finally { deadline.mock.restore(); }
 
- async function check(monitorStage,monitorCategory,fetcher){
+ await fixture(async options=>{
+   let starts=0;
+   assert.equal(await execute({...options,start:()=>{starts++;},
+     readPeers:()=>snapshot(repository,privateValue,candidate,88,async()=>new Response(privateValue,{status:503}))}),125);
+   assert.equal(starts,0);
+   const raw=readFileSync(options.evidencePath,'utf8');
+   assert(!raw.includes(privateValue));
+   assert.deepEqual(JSON.parse(raw),{repository,candidate,outcome:'monitor-unavailable',monitorStage:'peer-read',
+     monitorCategory:'http-unavailable',monitorRequest:'own-run',monitorHttpStatus:503,cleanup:'not-started'});
+ });
+
+ async function check(monitorStage,monitorCategory,fetcher,details){
    await fixture(async options=>{
      let reads=0,stops=0;
      const reports=[];
@@ -164,7 +179,7 @@ test('monitor receipts distinguish snapshot and reconciliation failures without 
      const raw=readFileSync(options.evidencePath,'utf8');
      assert(!raw.includes(privateValue));
      assert.deepEqual(JSON.parse(raw),{repository,candidate,outcome:'monitor-unavailable',primary:null,elapsedMs:0,
-       cleanup:'unconfirmed',monitorStage,monitorCategory,terminationConfirmed:true});
+       cleanup:'unconfirmed',monitorStage,monitorCategory,...details,terminationConfirmed:true});
    });
  }
 });
