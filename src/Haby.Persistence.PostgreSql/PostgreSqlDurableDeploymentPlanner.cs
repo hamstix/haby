@@ -598,6 +598,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         if (frozen.RenderPins.Any(p => !_rendering.Supports(p))) return (DurablePlanStatus.PlanInputUnavailable, null);
         var captured = await ConfigurationPlanningCapture.CaptureAsync(context,
             new(environmentId, inputs.EnvironmentKey), revision, manifest.Declaration, cancellationToken, _rendering, frozen.RenderPins);
+        if (ConfigurationPlanningCapture.ParametersChanged(frozen.Parameters, captured.Snapshot, captured.Expansion))
+            return (DurablePlanStatus.Planned, inputs);
         if (captured.Snapshot is null || !captured.Snapshot.Equals(frozen)) return (DurablePlanStatus.PlanInputUnavailable, null);
         inputs = inputs with { Configuration = frozen };
         var admitted = await AdmitAsync(context, manifest.Declaration.Spec, providerRevision, inputs, cancellationToken);

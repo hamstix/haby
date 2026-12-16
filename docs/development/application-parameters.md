@@ -23,6 +23,19 @@ Test operator authorization, independent Environments and Components, all four p
 
 ## C. Resolve and freeze parameter inputs once per Plan
 
+A direct Plan freezes typed values and their origins for Components with
+parameter projections. It records the applicable Application and Component
+assignments, including absence, and the exact Environment and manifest revision.
+Check and Commit detect changed inputs for those consumers. A valid assignment to
+an unused key or inactive Component preserves the same Plan inputs. Orphaned or
+incompatible assignments still require an explicit reset or correction.
+The first-insert and update writer shares the exact Environment/Application
+transaction lock with Check and Commit, including scopes with no current row.
+
+Accepted inputs survive restart and later assignment changes. This slice accepts
+the desired generation while execution and parameter document delivery stay
+closed pending card D. Resource and Workload properties remain unchanged.
+
 Depends on B. Use the same resolver for planning and inspection. Load the scoped assignments in one bounded set. Evaluate the two allowed substitutions, validate consuming Components and capture typed values, origins and exact dependencies in existing planning inputs. Cover Check, locked Commit, restart and stale additions, changes and resets. Include paths with newly imported and reused Resources. Keep incomplete execution closed until D.
 
 Prove precedence and diagnostics with fast tests. Demonstrate that increasing the number of parameters does not issue one assignment query per parameter. Test a real competing write between Plan and Commit and persisted snapshot equality. Review missing-assignment freshness, inactive consumers, stable no-op behavior, and the absence of mutable reads after acceptance. No parameter-driven changes to Resource or Workload properties.

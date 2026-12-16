@@ -177,7 +177,7 @@ public sealed class PostgreSqlPairResourceAdmission(ResourceTypeId contract) : I
 
     private static Pair? TryShape(NormalizedManifestSpec spec, DurablePlanningInputs inputs, string administrator, ManifestLocalId? resource = null)
     {
-        if (!HasSingleOwner(spec) || spec.Resources.Count < 2 || spec.Exports.Count != 0 || spec.Parameters.Count != 0 ||
+        if (!HasSingleOwner(spec) || spec.Resources.Count < 2 || spec.Exports.Count != 0 ||
             inputs.Providers.RequireUniformResourceProvider().Implementation.Value != Provider.ImplementationId || string.IsNullOrWhiteSpace(administrator) ||
             spec.Resources.Values.Any(r => r.ProviderRef != inputs.Providers.RequireUniformResourceProvider().Alias)) return null;
         var databases = spec.Resources.Where(r => r.Value.Type == PostgreSqlDatabaseContract.Id).ToArray();

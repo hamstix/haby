@@ -28,6 +28,7 @@ internal sealed class PostgreSqlApplicationParameterAssignmentStore(IDbContextFa
         {
             await using var catalog = await contexts.CreateDbContextAsync(token);
             await using var transaction = await catalog.Database.BeginTransactionAsync(token);
+            await LockAsync(catalog, environment, application, shared: false, token);
             var row = await Query(catalog, environment, application).SingleOrDefaultAsync(token);
             var current = row is null ? null : Rehydrate(row, application);
             var matches = precondition switch
@@ -84,6 +85,23 @@ internal sealed class PostgreSqlApplicationParameterAssignmentStore(IDbContextFa
         catch (DbUpdateException error) when (error.InnerException is PostgresException
         { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "PK_application_parameter_assignments" })
         { return new(ApplicationParameterStatus.Conflict); }
+    }
+
+    internal static async Task<ApplicationParameterAssignmentState?> ReadForPlanningAsync(ManifestCatalogDbContext catalog,
+        EnvironmentRecordId environment, ApplicationRecordId application, CancellationToken token)
+    {
+        await LockAsync(catalog, environment, application, shared: true, token);
+        var row = await Query(catalog, environment, application).AsNoTracking().SingleOrDefaultAsync(token);
+        return row is null ? null : Rehydrate(row, application);
+    }
+
+    private static Task LockAsync(ManifestCatalogDbContext catalog, EnvironmentRecordId environment, ApplicationRecordId application,
+        bool shared, CancellationToken token)
+    {
+        var key = $"haby-parameters:{environment}:{application}";
+        return shared
+            ? catalog.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock_shared(hashtextextended({key}, 0))", token)
+            : catalog.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({key}, 0))", token);
     }
 
     private static IQueryable<ApplicationParameterAssignmentRow> Query(ManifestCatalogDbContext catalog,

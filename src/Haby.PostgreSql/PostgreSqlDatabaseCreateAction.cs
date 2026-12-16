@@ -63,7 +63,7 @@ public sealed class PostgreSqlDatabaseCreateAdmission : DurableActionAdmissionHa
     }
 
     private readonly PostgreSqlPairResourceAdmission pair = new(PostgreSqlDatabaseContract.Id);
-    private static bool Standalone(NormalizedManifestSpec spec) => CheckpointDatabaseShape.IsSupported(spec);
+    private static bool Standalone(NormalizedManifestSpec spec) => CheckpointDatabaseShape.IsResourcePlanSupported(spec);
     private static bool StandaloneResource(NormalizedManifestSpec spec, ManifestLocalId resource,
         DurablePlanningInputs inputs, PreparedProviderConfiguration configuration) => Standalone(spec) ||
         PostgreSqlPairResourceAdmission.SupportsShape(spec, inputs, configuration) &&

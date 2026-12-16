@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -56,6 +57,11 @@ internal static class ConfigurationPlanningCapture
         ManifestCatalogDbContext context, EnvironmentMetadata environment, ManifestRevisionRef revision,
         NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null)
     {
+        var state = await PostgreSqlApplicationParameterAssignmentStore.ReadForPlanningAsync(context, environment.RecordId,
+            revision.ApplicationRecordId, token);
+        var parameters = ParameterPlanningSnapshot.Resolve(manifest, environment.Name,
+            state?.Values ?? ImmutableDictionary<ApplicationParameterKey, ConfigurationValue>.Empty);
+        if (parameters.Diagnostics.Count > 0) return (null, new([], parameters.Diagnostics));
         var scopes = await ReadScopesAsync(context, environment, manifest, token);
         var profiles = new List<ConfigurationProfileRevision>();
         foreach (var reference in scopes.SelectMany(x => x.Declaration.Decisions).OfType<ProfileDecision.Use>()
@@ -79,7 +85,19 @@ internal static class ConfigurationPlanningCapture
                              select new { secret.Id, Version = version.Id }).SingleOrDefaultAsync(token);
             if (row is not null) secrets.Add(named, new(SecretId.Parse(row.Id.ToString()), SecretVersionId.Parse(row.Version.ToString())));
         }
-        return ConfigurationPlanningSnapshot.PrepareCore(revision, manifest, scopes, profiles, rendering, frozenPins, producers, secrets);
+        return ConfigurationPlanningSnapshot.PrepareCore(revision, manifest, scopes, profiles, rendering, frozenPins, producers, secrets, parameters.Snapshot);
+    }
+
+    internal static bool ParametersChanged(ParameterPlanningSnapshot? frozen, ConfigurationPlanningSnapshot? current,
+        ProfileExpansionResult expansion)
+    {
+        if (expansion.Diagnostics.Any(x => x.Code is "parameter.assignment.incompatible" or "parameter.value.required"))
+            return true;
+        if (current is null) return false;
+        var observed = current.Parameters;
+        if (frozen is null || observed is null) return frozen is not null || observed is not null;
+        return frozen.Environment != observed.Environment || frozen.Dependencies.Count != observed.Dependencies.Count ||
+            frozen.Dependencies.Any(x => !observed.Dependencies.TryGetValue(x.Key, out var value) || !x.Value.Equals(value));
     }
 
     internal static bool SameScopes(IReadOnlyList<ConfigurationPlanningScope> left, IReadOnlyList<ConfigurationPlanningScope> right) =>
