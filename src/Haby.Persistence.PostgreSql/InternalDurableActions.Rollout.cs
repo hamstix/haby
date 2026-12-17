@@ -35,7 +35,7 @@ internal sealed partial class InternalDurableActions
         await using var tx = await db.Database.BeginTransactionAsync(token);
         await DurableAggregateCompletion.LockAsync(db, Guid.Parse(accepted.DeploymentId.ToString()), token);
         var source = await InternalGenerationAuthority.RequireStageReadAsync(db, accepted, token);
-        var targets = Targets(source);
+        var targets = Targets(source, out var retainedWorkloads);
         var members = resumes ?? targets.Select(x => new RolloutResume(x, Guid.Empty)).ToArray();
         var input = RolloutJson.Encode(new RolloutRequest(resumes is null ? "Observe" : "Resume", actor, options, members, recipientOptions));
         if (Encoding.UTF8.GetByteCount(input) > 131072) throw new InvalidDataException("Observation request too large.");
@@ -46,20 +46,20 @@ internal sealed partial class InternalDurableActions
         {
             if (previous.InputJson != input) throw publicRequest ? new RolloutRequestConflictException() : new InvalidDataException("Conflicting observation idempotency request.");
             var completed = await InitialRetirementCompletion.RequireProofAsync(db, source, token);
-            var historical = previous.Payload is not null ? RolloutJson.Decode(previous.Payload) : new RolloutResult(false, completed.Submitted,
+            var historical = previous.Payload is not null ? RolloutJson.Decode(previous.Payload, retainedWorkloads, targets.Length) : new RolloutResult(false, completed.Submitted,
                 completed.SavedReady, RolloutStop.Interrupted, targets.Select(x => new RolloutMember(x, null, null, RolloutBudget.Active,
-                    new(RolloutOutcome.NotObserved, "not-observed"))).ToArray(), Retirement: completed.Id, AppliedGeneration: source.Generation);
+                    new(RolloutOutcome.NotObserved, "not-observed"))).ToArray(), Retirement: completed.Id, AppliedGeneration: source.Generation, RetainedWorkloads: retainedWorkloads);
             if (historical.Submitted is { } submitted && submitted != completed.Submitted || historical.SavedReady is { } ready && ready != completed.SavedReady ||
                 historical.Applied && (historical.Retirement != completed.Id || historical.AppliedGeneration != source.Generation))
                 throw new InvalidDataException("Historical completion reference mismatch.");
-            return new(new(source, targets, [], historical.Submitted), previous, historical with { Replayed = true }, 0);
+            return new(new(source, targets, [], historical.Submitted, retainedWorkloads), previous, historical with { Replayed = true }, 0);
         }
         var set = await CaptureWaitSubmittedAsync(db, source, proof, token);
         if (previous is not null)
         {
             if (previous.InputJson != input) throw publicRequest ? new RolloutRequestConflictException() : new InvalidDataException("Conflicting observation idempotency request.");
             var saved = await SavedReadyAsync(db, set, token);
-            var replay = previous.Payload is null ? Result(set, saved?.Id, RolloutStop.Interrupted, new Dictionary<string, RolloutObservation>()) : RolloutJson.Decode(previous.Payload);
+            var replay = previous.Payload is null ? Result(set, saved?.Id, RolloutStop.Interrupted, new Dictionary<string, RolloutObservation>()) : RolloutJson.Decode(previous.Payload, retainedWorkloads, targets.Length);
             return new(set, previous, replay with { Replayed = true }, 0); // No duplicate network work, including interrupted reservations.
         }
         if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == source.DeploymentId && x.DesiredGeneration == source.Generation, token))
@@ -77,7 +77,7 @@ internal sealed partial class InternalDurableActions
         };
         db.ObservationRecords.Add(row);
         await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested(); await CommitRolloutAsync(tx, token, batch);
-        return new(set, row, null, calls % set.Targets.Length, publicRequest, token, updateWait);
+        return new(set, row, null, set.Targets.Length == 0 ? 0 : calls % set.Targets.Length, publicRequest, token, updateWait);
     }
     private RolloutResult Result(SubmittedSet set, Guid? ready, RolloutStop stop, IReadOnlyDictionary<string, RolloutObservation> observations)
     {
@@ -90,7 +90,7 @@ internal sealed partial class InternalDurableActions
                 observations.TryGetValue(subject, out var value) ? value : new(member is null ? RolloutOutcome.NotSubmitted : RolloutOutcome.NotObserved,
                     member is null ? "not-submitted" : "not-observed"));
         }).ToArray();
-        return new(set.Checkpoint is not null && members.All(x => x.Observation.Outcome == RolloutOutcome.Ready), set.Checkpoint, ready, stop, members);
+        return new(set.Checkpoint is not null && members.All(x => x.Observation.Outcome == RolloutOutcome.Ready), set.Checkpoint, ready, stop, members, RetainedWorkloads: set.RetainedWorkloads);
     }
     private async ValueTask<RolloutResult> ObserveRolloutCoreAsync(DurablePlanCommit accepted, string request,
         RolloutOptions options, long started, CancellationToken callerToken, CancellationToken callToken,
@@ -120,6 +120,31 @@ internal sealed partial class InternalDurableActions
         if (call.Replay is not null) return call.Replay;
         var set = call.Set;
         var observations = new Dictionary<string, RolloutObservation>(StringComparer.Ordinal);
+        if (set.Targets.Length == 0)
+        {
+            if (!updateWait || set.Checkpoint is null)
+                return await FinishObservationCallAsync(call, observations, RolloutStop.Complete, callToken, batch?.Budget);
+            using var verification = await VerifyReadPromotionAsync(call, callToken, callToken);
+            if (verification.Status != ResourceReuseValidationStatus.Confirmed)
+                return await FinishObservationCallAsync(call, observations, RolloutStop.Complete, callToken, batch?.Budget);
+            RolloutResult? ready;
+            await using (var db = await contexts.CreateDbContextAsync(callToken))
+            await using (var tx = await db.Database.BeginTransactionAsync(callToken))
+            {
+                await DurableAggregateCompletion.LockAsync(db, call.Set.Source.DeploymentId, callToken);
+                ready = null;
+                if (await db.ApplicationDeployments.AsNoTracking().AnyAsync(row => row.Id == set.Source.DeploymentId &&
+                    row.DesiredGeneration == set.Source.Generation, callToken))
+                {
+                    await RequireRetainedPublicationAuthorityAsync(db, set.Source, callToken);
+                    ready = await FinishRoundAsync(db, call, [], observations, callToken, verification);
+                }
+                await CommitRolloutAsync(tx, callToken, batch?.Budget);
+            }
+            return ready is not null
+                ? await CompleteUpdateGuardedAsync(call, ready, options, recipientOptions!, callToken)
+                : await FinishObservationCallAsync(call, observations, RolloutStop.Complete, callToken, batch?.Budget);
+        }
         var reads = 0; var stop = RolloutStop.CallLimit;
         var finished = new HashSet<string>(StringComparer.Ordinal);
         var expiredMembers = set.Members.Where(x => x.Expired).Select(x => x.Subject).ToHashSet(StringComparer.Ordinal);
@@ -467,7 +492,7 @@ internal sealed partial class InternalDurableActions
             if (old is not null)
             {
                 if (old.InputJson != input || old.Payload is null) throw publicRequest ? new RolloutRequestConflictException() : new InvalidDataException("Conflicting resume request.");
-                return RolloutJson.Decode(old.Payload) with { Replayed = true };
+                return RolloutJson.Decode(old.Payload, set.RetainedWorkloads, set.Targets.Length) with { Replayed = true };
             }
             try { _ = publicRequest ? await InternalGenerationAuthority.RequireStageAsync(db, accepted, token) : await InternalGenerationAuthority.RequireStageReadAsync(db, accepted, token); }
             catch (InvalidDataException) when (publicRequest) { throw new RolloutPermissionException(); }

@@ -396,6 +396,8 @@ enum PlanningStatus {
   PLANNING_STATUS_CONFIGURATION_REFUSED = 22;
   PLANNING_STATUS_IMPORT_NOT_SUPPORTED = 23;
   PLANNING_STATUS_REFERENCE_NOT_SUPPORTED = 24;
+  PLANNING_STATUS_DEPLOYMENT_PENDING = 25;
+  PLANNING_STATUS_NO_APPLIED_DEPLOYMENT = 26;
 }
 enum PlanningPrecondition {
   PLANNING_PRECONDITION_UNSPECIFIED = 0;
@@ -457,6 +459,7 @@ message CreatePlanRequest {
   oneof revision_selector {
     RevisionReference reference = 2;
     PlanRevisionVersion version = 7;
+    string installed_application_id = 8;
   }
   PlanningPrecondition precondition = 3;
   optional int64 expected_generation = 4;
@@ -1420,6 +1423,7 @@ message WorkloadSubmissionProgress {
   repeated WorkloadSubmissionMember members = 8;
   int32 completed = 9;
   int32 total = 10;
+  int32 retained_workloads = 12;
 }
 message WorkloadSubmissionReply {
   string outcome = 1;
@@ -1547,6 +1551,7 @@ message GenerationReadinessReply {
   optional int64 applied_generation = 14;
   string completion_reason = 15;
   bool retirement_completed = 16;
+  int32 retained_workloads = 17;
 }
 
 // Protected operator-admin metadata/revocation only. No shared material delivery RPC.

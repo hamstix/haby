@@ -96,16 +96,32 @@ habyctl profile effective --application orders
 habyctl profile preview serilog debug --application orders
 habyctl profile use serilog debug --application orders
 habyctl profile assignment get --application orders
+habyctl reconfigure orders
 
 # Restore inheritance when the previous choice was inherited.
 habyctl profile inherit serilog --application orders
+habyctl reconfigure orders -o json
 ```
 
-Editing a decision does not change running Workloads. To apply either the
-new selection or its reversal to a running Application, use the
-ordinary rollout path in [#420](https://github.com/hamstix/haby/issues/420),
-`habyctl reconfigure orders`. After rollout, verify its Applied generation and
-the effective Profile for the affected Components.
+The assignment edit updates the desired inputs. `habyctl reconfigure orders`
+uses the installed Applied manifest and ordinary Plan, Commit and generation
+commands in the selected Environment. Review `profile effective` or
+`profile preview` before applying. Reconfigure reports an existing pending
+generation so you can inspect its progress using the ordinary generation
+commands.
+
+Changed effective documents are published before Workload rollout. Existing
+Deployment UIDs and authorized delivery to unchanged Pods are preserved.
+Unchanged effective documents keep their publication, including when a new
+assignment pin requires recording a generation without patching Workloads.
+Obsolete publication is retired after the affected rollout reaches readiness
+and old recipients have left. Configuration-only Applications complete
+through Execute. An exact unchanged Plan retains the installed generation.
+
+Reconfigure reports one stable text or JSON result with the Application,
+status, affected Workloads and known Plan or deployment identifiers. After an
+interrupted or unavailable response, use those identifiers to inspect the
+ordinary Plan and generation state before deciding how to continue.
 
 `profile effective` shows the exact Applied and desired Profile pins
 alongside current assignments for each Component. `profile preview` also shows a hypothetical

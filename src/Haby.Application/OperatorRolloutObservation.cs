@@ -13,7 +13,7 @@ public sealed record GenerationReadinessMember(string Subject, Guid? Attempt, Da
 public sealed record GenerationReadinessResult(GenerationReadinessOutcome Outcome, string RequestId,
     bool CurrentReady = false, bool OriginalRequestReady = false, bool Replayed = false, Guid? Submitted = null,
     Guid? SavedReady = null, string? Stop = null, IReadOnlyList<GenerationReadinessMember>? Members = null, bool CurrentApplied = false, bool OriginalRequestApplied = false,
-    Guid? Retirement = null, long? AppliedGeneration = null, string CompletionReason = "not-ready");
+    Guid? Retirement = null, long? AppliedGeneration = null, string CompletionReason = "not-ready", int RetainedWorkloads = 0);
 
 /// <summary>Authenticated exact-generation readiness, bounded initial completion and observation-only expired renewal.</summary>
 public interface IOperatorRolloutObservation

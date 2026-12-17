@@ -142,7 +142,9 @@ internal sealed partial class InternalDurableActions
         InternalActionContext context, CancellationToken token)
     {
         var update = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document ?? throw new InvalidDataException("Applied UPDATE baseline required.");
-        var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == update.BaselineGeneration, token);
+        var member = update.Members.Single(x => x.ManagedIdentity == context.ManagedIdentity && !x.RetainsDeployment);
+        var origin = member.OriginGeneration ?? update.BaselineGeneration;
+        var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == origin, token);
         var frozen = (await UpdateRetirementCompletion.FrozenCurrentObjectsAsync(db, baseline, token)).Where(x => x.ManagedWorkloadId == context.ManagedIdentity)
             .OrderBy(x => x.Role, StringComparer.Ordinal).ToArray();
         var current = await db.ManagedObjectStates.AsNoTracking().Where(x => x.ManagedWorkloadId == context.ManagedIdentity).OrderBy(x => x.Role).Take(2).ToArrayAsync(token);
@@ -177,7 +179,7 @@ internal sealed partial class InternalDurableActions
             var graph = DurableOperationGraphCodec.Decode(previous.GraphJson);
             var previousUpdate = graph.WorkloadUpdate?.Document.Members.SingleOrDefault(x => x.ManagedIdentity == state.ManagedWorkloadId);
             var previousCorrection = graph.Correction?.Document.Members.SingleOrDefault(x => x.ManagedIdentity == state.ManagedWorkloadId);
-            var generation = previousUpdate is not null ? graph.WorkloadUpdate!.Document.BaselineGeneration : previousCorrection?.OriginGeneration;
+            var generation = previousUpdate is not null ? previousUpdate.OriginGeneration ?? graph.WorkloadUpdate!.Document.BaselineGeneration : previousCorrection?.OriginGeneration;
             var operation = previousUpdate?.Operation ?? previousCorrection?.Operation;
             if (generation != state.OriginGeneration || operation != state.OriginOperation)
                 throw new InvalidDataException("Corrective current-object original action mismatch.");

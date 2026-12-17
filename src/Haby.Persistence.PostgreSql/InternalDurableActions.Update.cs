@@ -56,7 +56,9 @@ internal sealed partial class InternalDurableActions
         var inventory = graph.WorkloadUpdate?.Document ?? throw new InvalidDataException("Update inventory required.");
         var subject = context.Subject as ProviderInput.Workload ?? throw new InvalidDataException("Update Workload required.");
         var member = inventory.Members.Single(x => x.Component == subject.Component.Value && x.Workload == subject.Id.Value);
-        var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == inventory.BaselineGeneration, token);
+        if (member.RetainsDeployment) throw new InvalidDataException("Retained Workload has no update action.");
+        var origin = member.OriginGeneration ?? inventory.BaselineGeneration;
+        var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == origin, token);
         var original = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == baseline.Generation && x.OperationId == member.Operation, token);
         var output = await db.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == baseline.Generation && x.OperationId == member.Operation, token);
         var version = await db.Revisions.AsNoTracking().Where(x => x.ApplicationRecordId == baseline.ApplicationRecordId && x.LocalRevisionNumber == baseline.RevisionNumber).Select(x => x.ApplicationVersion).SingleAsync(token);
@@ -102,7 +104,12 @@ internal sealed partial class InternalDurableActions
             ReferenceRemovals = inventory.ReferenceRetirements?.Select(x => x.Resource).ToArray(),
             ReferenceReintroductions = inventory.ReferenceReintroductions?.Select(x => x.Resource).ToArray()
         };
-        return context with { ManagedIdentity = member.ManagedIdentity, Update = new(prior, member.Delta, original.Payload, output.Payload, Replacement: replacement) };
+        return context with
+        {
+            ManagedIdentity = member.ManagedIdentity,
+            Update = new(prior, member.Delta, original.Payload, output.Payload, Replacement: replacement,
+                RetainedThrough: member.OriginGeneration is null ? null : inventory.BaselineGeneration)
+        };
     }
 
     private static async Task<InternalActionContext> CorrectiveUpdateContextAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,

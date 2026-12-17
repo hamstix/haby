@@ -21,7 +21,14 @@ internal sealed class WorkloadUpdateRefusedException(WorkloadUpdateRefusal reaso
 // Target documents are obligations, never invented revision IDs or permissions.
 internal sealed record WorkloadUpdateMember(string Component, string Workload, Guid ManagedIdentity,
     string TargetContract, int TargetFormat, string TargetPayload, string Operation, Guid Attempt,
-    Guid? Observation, DurableActionPayload Delta, string[] PrepareDocuments);
+    Guid? Observation, DurableActionPayload Delta, string[] PrepareDocuments)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool RetainsDeployment { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? OriginGeneration { get; init; }
+}
 internal sealed record WorkloadUpdateObject(Guid ManagedIdentity, string Role, string Contract, int Format,
     string Payload, long OriginGeneration, string OriginOperation);
 internal sealed record WorkloadUpdateBinding(Guid Id, Guid ManagedIdentity, Guid Token, string Contract, int Format, string Payload);
@@ -55,7 +62,9 @@ internal sealed class WorkloadUpdateInventory
             !InitialRetirementInventory.Hash(document.CompletionHash) || document.Fingerprint is not { Length: 67 } ||
             document.Members is not { Length: > 0 and <= 512 } || document.RetainedObjects is not { Length: <= 1024 } ||
             document.RetainedBindings is not { Length: <= 512 } || document.RetainedPublications is not { Length: <= 512 } || document.ObsoletePublications is not { Length: <= 512 } ||
-            document.Members.Any(x => x.ManagedIdentity == Guid.Empty || x.Attempt == Guid.Empty || x.Delta is null || x.PrepareDocuments is null) ||
+            document.Members.Any(x => x.ManagedIdentity == Guid.Empty || x.Attempt == Guid.Empty || x.Delta is null || x.PrepareDocuments is null ||
+                x.RetainsDeployment && x.PrepareDocuments.Length != 0 ||
+                x.OriginGeneration is { } origin && (origin < 1 || origin >= document.BaselineGeneration)) ||
             document.Members.Select(x => (x.Component, x.Workload)).Distinct().Count() != document.Members.Length)
             throw new InvalidDataException("Invalid Workload update inventory.");
         if (document.ReferenceRetirements is not null && document.ReferenceReintroductions is not null ||

@@ -1,0 +1,208 @@
+using System.Net;
+using System.Text.Json;
+using Grpc.Core;
+using Haby.Operator.Contracts;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace Haby.Cli.Tests;
+
+public sealed partial class CliLoopbackTests
+{
+    [Fact]
+    public async Task Reconfigure_uses_the_installed_revision_and_stops_before_any_uncertain_repeat()
+    {
+        var registry = new ReconfigureRegistry();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0,
+            listen => listen.Protocols = HttpProtocols.Http2));
+        builder.Services.AddGrpc();
+        builder.Services.AddSingleton(registry);
+        await using var host = builder.Build();
+        host.MapGrpcService<ReconfigureRegistry>();
+        await host.StartAsync();
+        var config = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(config, $"""
+                formatVersion: 1
+                currentContext: chosen
+                instances:
+                  local:
+                    endpoint: {host.Urls.Single()}
+                contexts:
+                  chosen:
+                    instance: local
+                    environmentId: pilot
+                """);
+            var binary = AotBinary();
+            foreach (var executable in binary is null ? new string?[] { null } : [null, binary])
+            {
+                var desired = await Invoke("workload");
+                Assert.Equal(0, desired.Exit);
+                Assert.Equal(["plan", "commit", "execute", "submit", "wait"], registry.Calls);
+                using (var json = JsonDocument.Parse(desired.Output))
+                    Assert.Equal("applied", json.RootElement.GetProperty("data"u8).GetProperty("status"u8).GetString());
+
+                var current = await Invoke("unchanged");
+                Assert.Equal(0, current.Exit);
+                Assert.Equal(["plan", "commit"], registry.Calls);
+
+                var configured = await Invoke("configuration-only");
+                Assert.Equal(0, configured.Exit);
+                Assert.Equal(["plan", "commit", "execute"], registry.Calls);
+
+                var retained = await Invoke("retained-only");
+                Assert.Equal(0, retained.Exit);
+                Assert.Equal(["plan", "commit", "execute", "submit", "wait"], registry.Calls);
+                using (var json = JsonDocument.Parse(retained.Output))
+                    Assert.Equal(2, json.RootElement.GetProperty("data"u8).GetProperty("retainedWorkloads"u8).GetInt32());
+
+                var pending = await Invoke("pending");
+                Assert.Equal(1, pending.Exit);
+                Assert.Equal(["plan"], registry.Calls);
+
+                var stale = await Invoke("stale");
+                Assert.Equal(1, stale.Exit);
+                Assert.Equal(["plan", "commit"], registry.Calls);
+
+                var lost = await Invoke("lost");
+                Assert.Equal(CliApplication.TransportError, lost.Exit);
+                Assert.Equal(["plan", "commit", "execute", "submit"], registry.Calls);
+                Assert.DoesNotContain("private-transport-detail", lost.Error);
+                Assert.DoesNotContain("private-transport-detail", lost.Output);
+
+                async Task<(int Exit, string Output, string Error)> Invoke(string scenario)
+                {
+                    registry.Scenario = scenario;
+                    registry.Calls.Clear();
+                    return await RunProfileCommandAsync(["reconfigure", "orders", "--config", config, "-o", "json"], executable);
+                }
+            }
+        }
+        finally { File.Delete(config); }
+    }
+
+    private sealed class ReconfigureRegistry : ManifestOperator.ManifestOperatorBase
+    {
+        private const string Plan = "019a2b70-1234-7123-8123-123456789ab1";
+        private const string Deployment = "019a2b70-1234-7123-8123-123456789ab2";
+        private const string Application = "019a2b70-1234-7123-8123-123456789ab3";
+        internal string Scenario { get; set; } = "";
+        internal List<string> Calls { get; } = [];
+
+        public override Task<PlanningReply> CreatePlan(CreatePlanRequest request, ServerCallContext context)
+        {
+            Calls.Add("plan");
+            Assert.Equal("pilot", request.EnvironmentId);
+            Assert.Null(request.Reference);
+            Assert.Null(request.Version);
+            Assert.Equal("orders", request.InstalledApplicationId);
+            Assert.Equal(PlanningPrecondition.Unspecified, request.Precondition);
+            Assert.False(request.HasExpectedGeneration);
+            if (Scenario == "pending") return Task.FromResult(new PlanningReply { Status = PlanningStatus.DeploymentPending });
+            return Task.FromResult(new PlanningReply
+            {
+                Status = PlanningStatus.Planned,
+                Plan = new()
+                {
+                    PlanId = Plan,
+                    EnvironmentId = "pilot",
+                    Reference = new() { ApplicationRecordId = Application, RevisionNumber = 4 },
+                    Precondition = PlanningPrecondition.ExpectedGeneration,
+                    ExpectedGeneration = 6
+                }
+            });
+        }
+
+        public override Task<CommitReply> CommitPlan(PlanRequest request, ServerCallContext context)
+        {
+            Calls.Add("commit");
+            Assert.Equal(Plan, request.PlanId);
+            if (Scenario == "stale") return Task.FromResult(new CommitReply { Status = CommitStatus.PlanStale });
+            return Task.FromResult(new CommitReply
+            {
+                Status = CommitStatus.Committed,
+                Commit = new() { PlanId = Plan, DeploymentId = Deployment, Generation = Scenario == "unchanged" ? 6 : 7 }
+            });
+        }
+
+        public override Task<GenerationExecutionReply> ExecuteGeneration(GenerationRequest request, ServerCallContext context)
+        {
+            Calls.Add("execute");
+            Assert.Equal(Deployment, request.DeploymentId);
+            Assert.Equal(7, request.Generation);
+            var configurationOnly = Scenario == "configuration-only";
+            var progress = new GenerationProgress
+            {
+                DeploymentId = Deployment,
+                Generation = 7,
+                DesiredGeneration = 7,
+                RequiresSeparateWorkloadAdvance = !configurationOnly
+            };
+            if (configurationOnly) progress.AppliedGeneration = 7;
+            return Task.FromResult(new GenerationExecutionReply
+            {
+                Status = configurationOnly ? GenerationExecutionStatus.Succeeded : GenerationExecutionStatus.ResourcesReady,
+                Progress = progress
+            });
+        }
+
+        public override Task<WorkloadSubmissionReply> SubmitGeneration(GenerationRequest request, ServerCallContext context)
+        {
+            Calls.Add("submit");
+            Assert.Equal(Deployment, request.DeploymentId);
+            Assert.Equal(7, request.Generation);
+            if (Scenario == "lost") throw new RpcException(new Status(StatusCode.Unavailable, "private-transport-detail"));
+            return Task.FromResult(new WorkloadSubmissionReply
+            {
+                Outcome = "submitted",
+                Progress = new()
+                {
+                    DeploymentId = Deployment,
+                    Generation = 7,
+                    DesiredGeneration = 7,
+                    Submission = "submitted",
+                    SubmittedId = Plan,
+                    ResourcesReadyId = Deployment,
+                    Members = { Scenario == "retained-only" ? [] : new[] { new WorkloadSubmissionMember
+                        { Component = "api", Workload = "main", Submission = "confirmed" } } },
+                    Completed = Scenario == "retained-only" ? 0 : 1,
+                    Total = Scenario == "retained-only" ? 0 : 1,
+                    RetainedWorkloads = Scenario == "retained-only" ? 2 : 1
+                }
+            });
+        }
+
+        public override Task<GenerationReadinessReply> WaitGeneration(GenerationWaitRequest request, ServerCallContext context)
+        {
+            Calls.Add("wait");
+            Assert.Equal(Deployment, request.DeploymentId);
+            Assert.Equal(7, request.Generation);
+            return Task.FromResult(new GenerationReadinessReply
+            {
+                RequestId = request.RequestId,
+                CurrentApplied = true,
+                AppliedGeneration = 7,
+                CurrentReady = true,
+                Outcome = "observed",
+                CompletionReason = "applied",
+                RetirementCompleted = true,
+                OriginalRequestReady = true,
+                OriginalRequestApplied = true,
+                Stop = "Complete",
+                RetirementId = Application,
+                SubmittedId = Plan,
+                SavedReadyId = Deployment,
+                RetainedWorkloads = Scenario == "retained-only" ? 2 : 1,
+                Total = Scenario == "retained-only" ? 0 : 1,
+                Members = { Scenario == "retained-only" ? [] : new[] { new GenerationReadinessMember
+                    { Subject = "Workload/api/main", AttemptId = Plan, DeadlineUtc = "2026-12-17T00:00:00Z",
+                        Outcome = "Ready", Budget = "Active", Code = "ready" } } }
+            });
+        }
+    }
+}
