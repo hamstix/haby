@@ -54,6 +54,29 @@ ID. Omission inherits. Use replaces the inherited whole Profile revision; Disabl
 suppresses it. Set `decisions` to `[]` to restore inheritance. This retains a
 persisted empty record with its token/audit. There is no delete API.
 
+## Selecting a named variant
+
+A portable `use` decision can specify
+`"profileRef":{"profileId":"logging","variant":"debug"}`. Haby resolves it
+when the assignment is applied and stores both the exact immutable revision
+and the variant name. Add `revision` to the same object to require an exact
+revision of that variant. A mismatched revision or unknown name is refused.
+Two choices for the same Profile are invalid at one scope.
+
+To replace all local decisions with one variant from the CLI, supply an
+explicit precondition:
+
+```powershell
+habyctl profile assignment apply --application orders --profile logging --variant debug --if-match <concurrency-token>
+```
+
+Use a declaration file to replace the entire scope with several decisions at
+once. `profile assignment get` includes the selected name, exact revision and
+whether a newer revision of that variant is available. To take newer content,
+select the variant again explicitly. Plans and execution continue to use their
+exact Profile pins. The existing top-level replacement, override and disable
+semantics still apply.
+
 ## Concurrency and uncertain outcomes
 
 Default apply asks the server to validate the portable declaration, reads exact

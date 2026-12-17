@@ -14,7 +14,7 @@ public static class ConfigurationProfileDeclaration
     {
         ApiVersion = "haby.dev/v1alpha1",
         Kind = "ConfigurationProfile",
-        Metadata = new() { Id = profile.Reference.ProfileId.Value, Revision = profile.Reference.Revision },
+        Metadata = new() { Id = profile.Reference.ProfileId.Value, Revision = profile.Reference.Revision, Variant = profile.Variant?.Value },
         Spec = new()
         {
             Documents = profile.Documents.OrderBy(x => x.Id.Value, StringComparer.Ordinal).ToDictionary(x => x.Id.Value,

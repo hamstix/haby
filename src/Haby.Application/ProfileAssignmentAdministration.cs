@@ -28,7 +28,10 @@ public enum AssignmentOutcome
     InvalidContext, EnvironmentNotFound, ApplicationNotFound, ApplicationVersionNotFound, ComponentNotFound, ProfileRevisionNotFound
 }
 public sealed record AssignmentResult(AssignmentOutcome Outcome, PersistedProfileAssignment? Assignment = null,
-    ProfileWireResult<ConfigurationProfileAssignment>? Report = null);
+    ProfileWireResult<ConfigurationProfileAssignment>? Report = null)
+{
+    public IReadOnlySet<ProfileId>? NewerVariants { get; init; }
+}
 
 /// <summary>Exact accepted scope validation, with no latest-version selection.</summary>
 public interface IProfileAssignmentScopeQuery
@@ -46,7 +49,8 @@ public interface IProfileAssignmentStore
 
 /// <summary>Trusted assignment administration; deliberately has no SecretStore or Provider dependency.</summary>
 public sealed class ProfileAssignmentAdministration(IEnvironmentCatalog environments, IProfileAssignmentScopeQuery scopes,
-    IConfigurationProfileRevisionQuery profiles, IProfileAssignmentStore assignments, TimeProvider clock)
+    IConfigurationProfileRevisionQuery profiles, IProfileAssignmentStore assignments, TimeProvider clock,
+    IConfigurationProfileVariantQuery? variants = null)
 {
     public static ProfileWireResult<ConfigurationProfileAssignment> Validate(ReadOnlyMemory<byte> payload, CancellationToken token = default)
     {
@@ -63,7 +67,8 @@ public sealed class ProfileAssignmentAdministration(IEnvironmentCatalog environm
         var scope = await environments.GetAsync(name, token);
         if (scope is null) return new(AssignmentOutcome.EnvironmentNotFound);
         var found = await assignments.FindAsync(scope, target, token);
-        return found is null ? new(AssignmentOutcome.NotFound) : new(AssignmentOutcome.Found, found);
+        return found is null ? new(AssignmentOutcome.NotFound) :
+            await WithFreshnessAsync(new(AssignmentOutcome.Found, found), token);
     }
 
     public async ValueTask<AssignmentResult> ApplyAsync(ReadOnlyMemory<byte> payload, string environment, string? applicationVersion,
@@ -105,8 +110,43 @@ public sealed class ProfileAssignmentAdministration(IEnvironmentCatalog environm
             if (!revision.Declaration.Spec.Components.ContainsKey(component.ComponentRef)) return new(AssignmentOutcome.ComponentNotFound);
             checkedRevision = revision.Reference;
         }
-        foreach (var use in declaration.Decisions.OfType<ProfileDecision.Use>())
-            if (await profiles.FindAsync(use.Reference, token) is null) return new(AssignmentOutcome.ProfileRevisionNotFound);
-        return await assignments.ApplyAsync(scope, declaration, precondition, new(actor, clock.GetUtcNow(), checkedRevision), token);
+        var named = declaration.Decisions.OfType<ProfileDecision.SelectVariant>().ToArray();
+        var resolved = named.Length == 0 || variants is null ? null : await variants.ResolveAsync(named, token);
+        var pinned = new List<ProfileDecision>(declaration.Decisions.Count);
+        foreach (var decision in declaration.Decisions)
+        {
+            switch (decision)
+            {
+                case ProfileDecision.SelectVariant selected:
+                    if (resolved is null || !resolved.TryGetValue(selected.ProfileId, out var exact) || exact.ProfileId != selected.ProfileId ||
+                        selected.ExpectedRevision is { } revisionNumber && exact.Revision != revisionNumber)
+                        return new(AssignmentOutcome.ProfileRevisionNotFound);
+                    pinned.Add(new ProfileDecision.Use(exact, selected.Variant));
+                    break;
+                case ProfileDecision.Use explicitUse:
+                    if (await profiles.FindAsync(explicitUse.Reference, token) is not { } accepted)
+                        return new(AssignmentOutcome.ProfileRevisionNotFound);
+                    pinned.Add(new ProfileDecision.Use(explicitUse.Reference, accepted.Declaration.Variant));
+                    break;
+                case ProfileDecision.Disable:
+                    pinned.Add(decision);
+                    break;
+            }
+        }
+        return await assignments.ApplyAsync(scope, new(declaration.Target, pinned), precondition,
+            new(actor, clock.GetUtcNow(), checkedRevision), token);
+    }
+
+    private async ValueTask<AssignmentResult> WithFreshnessAsync(AssignmentResult result, CancellationToken token)
+    {
+        if (variants is null || result.Assignment is not { } assignment) return result;
+        var named = assignment.Declaration.Decisions.OfType<ProfileDecision.Use>().Where(x => x.Variant is not null).ToArray();
+        if (named.Length == 0) return result;
+        var latest = await variants.ReadLatestAsync(named.Select(use => new ProfileDecision.SelectVariant(use.ProfileId, use.Variant!)).ToArray(), token);
+        return result with
+        {
+            NewerVariants = named.Where(use => latest.TryGetValue(use.ProfileId, out var revision) && revision > use.Reference.Revision)
+                .Select(use => use.ProfileId).ToHashSet()
+        };
     }
 }

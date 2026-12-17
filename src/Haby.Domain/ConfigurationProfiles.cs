@@ -11,6 +11,15 @@ public sealed record ProfileId
     public override string ToString() => Value;
 }
 
+/// <summary>A portable behavior name within one Profile.</summary>
+public sealed record ProfileVariantName
+{
+    private ProfileVariantName(string value) => Value = value;
+    public string Value { get; }
+    public static ProfileVariantName Create(string value) => new(ManifestLocalId.Create(value).Value);
+    public override string ToString() => Value;
+}
+
 public sealed record ProfileRevisionRef
 {
     public ProfileRevisionRef(ProfileId profileId, int revision)
@@ -29,9 +38,17 @@ public abstract record ProfileDecision
     public ProfileId ProfileId { get; }
     public sealed record Use : ProfileDecision
     {
-        public Use(ProfileRevisionRef reference) : base(reference.ProfileId) => Reference = reference;
+        public Use(ProfileRevisionRef reference, ProfileVariantName? variant = null) : base(reference.ProfileId)
+        {
+            Reference = reference;
+            Variant = variant;
+        }
         public ProfileRevisionRef Reference { get; }
+        public ProfileVariantName? Variant { get; }
     }
+
+    /// <summary>Portable operator input. Resolve it before persisting an assignment.</summary>
+    public sealed record SelectVariant(ProfileId Profile, ProfileVariantName Variant, int? ExpectedRevision = null) : ProfileDecision(Profile);
     public sealed record Disable : ProfileDecision
     {
         public Disable(ProfileId profileId) : base(profileId) { }
@@ -221,22 +238,24 @@ public sealed class ProfileBindingRule : IEquatable<ProfileBindingRule>
 public sealed class ConfigurationProfileRevision : IEquatable<ConfigurationProfileRevision>
 {
     public ConfigurationProfileRevision(ProfileRevisionRef reference, IEnumerable<ProfileDocument> documents,
-        IEnumerable<ProfileStaticContribution> contributions, IEnumerable<ProfileBindingRule> rules)
+        IEnumerable<ProfileStaticContribution> contributions, IEnumerable<ProfileBindingRule> rules, ProfileVariantName? variant = null)
     {
         Reference = reference ?? throw new ArgumentNullException(nameof(reference));
+        Variant = variant;
         Documents = ProfileCollections.Copy(documents);
         Contributions = ProfileCollections.Copy(contributions);
         Rules = ProfileCollections.Copy(rules);
     }
     public ProfileRevisionRef Reference { get; }
+    public ProfileVariantName? Variant { get; }
     public IReadOnlyList<ProfileDocument> Documents { get; }
     public IReadOnlyList<ProfileStaticContribution> Contributions { get; }
     public IReadOnlyList<ProfileBindingRule> Rules { get; }
-    public bool Equals(ConfigurationProfileRevision? other) => other is not null && Reference == other.Reference &&
+    public bool Equals(ConfigurationProfileRevision? other) => other is not null && Reference == other.Reference && Variant == other.Variant &&
         ProfileCollections.Equal(Documents, other.Documents) && ProfileCollections.Equal(Contributions, other.Contributions) &&
         ProfileCollections.Equal(Rules, other.Rules);
     public override bool Equals(object? obj) => obj is ConfigurationProfileRevision other && Equals(other);
-    public override int GetHashCode() => HashCode.Combine(Reference, ProfileCollections.Hash(Documents),
+    public override int GetHashCode() => HashCode.Combine(Reference, Variant, ProfileCollections.Hash(Documents),
         ProfileCollections.Hash(Contributions), ProfileCollections.Hash(Rules));
 }
 

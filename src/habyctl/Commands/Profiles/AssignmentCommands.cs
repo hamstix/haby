@@ -12,14 +12,19 @@ internal static class AssignmentCommands
         var validate = new Command("validate", "Validate only the portable declaration.") { validationFile };
         validate.SetAction((p, ct) => context.ValidateAssignmentAsync(p.GetRequiredValue(validationFile), ct));
         group.Subcommands.Add(validate);
-        var file = new Argument<string>("file");
+        var file = new Argument<string?>("file") { Arity = ArgumentArity.ZeroOrOne };
         var environment = new Option<string?>("--environment");
         var version = new Option<string?>("--application-version");
         var absent = new Option<bool>("--if-absent");
         var match = new Option<string?>("--if-match");
-        var apply = new Command("apply", "Replace local decisions conditionally; no automatic conflict retry.") { file, environment, version, absent, match };
-        apply.SetAction((p, ct) => context.ApplyAssignmentAsync(p.GetRequiredValue(file), p.GetValue(environment), p.GetValue(version),
-            p.GetValue(absent), p.GetValue(match), ct));
+        var profile = new Option<string?>("--profile");
+        var variant = new Option<string?>("--variant");
+        var applyApplication = new Option<string?>("--application");
+        var applyComponent = new Option<string?>("--component");
+        var apply = new Command("apply", "Replace local decisions from a file or with one named variant.")
+        { file, environment, version, absent, match, profile, variant, applyApplication, applyComponent };
+        apply.SetAction((p, ct) => context.ApplyAssignmentAsync(p.GetValue(file), p.GetValue(environment), p.GetValue(version),
+            p.GetValue(absent), p.GetValue(match), p.GetValue(profile), p.GetValue(variant), p.GetValue(applyApplication), p.GetValue(applyComponent), ct));
         group.Subcommands.Add(apply);
         var getEnvironment = new Option<string?>("--environment");
         var application = new Option<string?>("--application");

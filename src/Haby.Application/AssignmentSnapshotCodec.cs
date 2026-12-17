@@ -18,8 +18,19 @@ internal static class AssignmentSnapshotCodec
             foreach (var decision in declaration.Decisions.OrderBy(x => x.ProfileId.Value, StringComparer.Ordinal))
             {
                 writer.WriteStartObject(); writer.WriteString("id"u8, decision.ProfileId.Value);
-                writer.WriteString("kind"u8, decision is ProfileDecision.Use ? "use" : "disable");
-                if (decision is ProfileDecision.Use use) writer.WriteNumber("revision"u8, use.Reference.Revision);
+                switch (decision)
+                {
+                    case ProfileDecision.Use use:
+                        writer.WriteString("kind"u8, "use"u8);
+                        writer.WriteNumber("revision"u8, use.Reference.Revision);
+                        if (use.Variant is { } variant) writer.WriteString("variant"u8, variant.Value);
+                        break;
+                    case ProfileDecision.Disable:
+                        writer.WriteString("kind"u8, "disable"u8);
+                        break;
+                    default:
+                        throw new InvalidDataException("A Profile selection requires an immutable revision.");
+                }
                 writer.WriteEndObject();
             }
             writer.WriteEndArray(); writer.WriteEndObject();
@@ -41,11 +52,13 @@ internal static class AssignmentSnapshotCodec
             foreach (var item in decisions.EnumerateArray())
             {
                 var kind = item.GetProperty("kind"u8).GetString();
-                Exact(item, kind == "use" ? ["id", "kind", "revision"] : ["id", "kind"]);
+                var named = item.TryGetProperty("variant"u8, out var variant);
+                Exact(item, kind == "use" ? named ? ["id", "kind", "revision", "variant"] : ["id", "kind", "revision"] : ["id", "kind"]);
                 var id = ProfileId.Create(item.GetProperty("id"u8).GetString()!);
                 list.Add(kind switch
                 {
-                    "use" => new ProfileDecision.Use(new(id, item.GetProperty("revision"u8).GetInt32())),
+                    "use" => new ProfileDecision.Use(new(id, item.GetProperty("revision"u8).GetInt32()),
+                        named ? ProfileVariantName.Create(variant.GetString()!) : null),
                     "disable" => new ProfileDecision.Disable(id),
                     _ => throw new InvalidDataException()
                 });

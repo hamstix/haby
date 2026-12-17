@@ -19,7 +19,18 @@ public sealed partial class CliLoopbackTests
         public override Task<ListProfilesReply> ListProfiles(ListProfilesRequest request, ServerCallContext context)
         { Calls++; Assert.Equal(1, request.PageSize); Assert.Equal("a", request.AfterProfileId); return Task.FromResult(Profiles); }
         public override Task<ListProfileRevisionsReply> ListProfileRevisions(ListProfileRevisionsRequest request, ServerCallContext context)
-        { Calls++; Assert.Equal("layout", request.ProfileId); Assert.Equal(1, request.PageSize); Assert.Equal(2, request.AfterRevision); return Task.FromResult(Revisions); }
+        {
+            Calls++;
+            Assert.Equal("layout", request.ProfileId);
+            Assert.Equal(1, request.PageSize);
+            if (request.NamedVariantsOnly)
+            {
+                Assert.False(request.HasAfterRevision);
+                Assert.Equal("debug", request.AfterVariant);
+            }
+            else Assert.Equal(2, request.AfterRevision);
+            return Task.FromResult(Revisions);
+        }
     }
 
     private static ProfileMetadata DiscoveryItem(string id = "layout", int revision = 10) => new()
@@ -64,6 +75,14 @@ public sealed partial class CliLoopbackTests
             registry.Revisions = revisions.Clone(); mutate(registry.Revisions);
             await Check(["profile", "revision", "list", "layout", "--page-size", "1", "--after-revision", "2"], 2);
         }
+        var variants = new ListProfileRevisionsReply { ProfileId = "layout", NextAfterVariant = "normal" };
+        var named = DiscoveryItem();
+        named.Variant = "normal";
+        variants.Items.Add(named);
+        registry.Revisions = variants;
+        await Check(["profile", "variants", "layout", "--page-size", "1", "--after-variant", "debug"], 0);
+        variants.Items[0].Variant = "debug";
+        await Check(["profile", "variants", "layout", "--page-size", "1", "--after-variant", "debug"], 2);
         var calls = registry.Calls;
         foreach (var command in new[]
         {

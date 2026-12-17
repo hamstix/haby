@@ -185,7 +185,11 @@ internal static class ConfigurationPlanningSnapshotCodec
             {
                 w.WriteStartObject(); w.WriteString("scope"u8, d.Scope.ToString()); w.WriteString("id"u8, d.Decision.ProfileId.Value);
                 w.WriteString("kind"u8, d.Decision is ProfileDecision.Use ? "use" : "disable");
-                if (d.Decision is ProfileDecision.Use use) w.WriteNumber("revision"u8, use.Reference.Revision);
+                if (d.Decision is ProfileDecision.Use use)
+                {
+                    w.WriteNumber("revision"u8, use.Reference.Revision);
+                    if (use.Variant is { } variant) w.WriteString("variant"u8, variant.Value);
+                }
                 w.WriteEndObject();
             }
             w.WriteEndArray(); w.WriteStartArray("documents"u8);

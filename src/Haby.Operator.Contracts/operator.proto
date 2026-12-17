@@ -1064,8 +1064,19 @@ message GenerationExecutionReply {
 message ProfilePayloadRequest { bytes payload = 1; }
 message ListProfilesRequest { optional int32 page_size = 1; optional string after_profile_id = 2; }
 message ListProfilesReply { repeated ProfileMetadata items = 1; optional string next_after_profile_id = 2; }
-message ListProfileRevisionsRequest { string profile_id = 1; optional int32 page_size = 2; optional int32 after_revision = 3; }
-message ListProfileRevisionsReply { string profile_id = 1; repeated ProfileMetadata items = 2; optional int32 next_after_revision = 3; }
+message ListProfileRevisionsRequest {
+  string profile_id = 1;
+  optional int32 page_size = 2;
+  optional int32 after_revision = 3;
+  bool named_variants_only = 4;
+  optional string after_variant = 5;
+}
+message ListProfileRevisionsReply {
+  string profile_id = 1;
+  repeated ProfileMetadata items = 2;
+  optional int32 next_after_revision = 3;
+  optional string next_after_variant = 4;
+}
 message ProfileRevisionRequest { string profile_id = 1; int32 revision = 2; }
 enum ProfileStatus {
   PROFILE_STATUS_UNSPECIFIED = 0;
@@ -1081,6 +1092,7 @@ message ProfileMetadata {
   ProfileRevisionRequest reference = 1;
   string technical_actor_id = 2;
   string imported_at_utc = 3;
+  optional string variant = 4;
 }
 message ProfileDiagnostic { string code = 1; string path = 2; }
 message ProfileReply {
@@ -1127,6 +1139,8 @@ enum ProfileAssignmentStatus {
 message ProfileAssignmentDecision {
   string profile_id = 1;
   oneof decision { int32 use_revision = 2; bool disable = 3; }
+  optional string variant = 4;
+  optional bool newer_variant_available = 5;
 }
 message ProfileAssignmentState {
   string environment = 1;

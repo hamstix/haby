@@ -35,6 +35,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var worker = new Haby.Operator.Contracts.ProfileAssignmentTarget { Kind = "component", ApplicationId = "operator-example", ComponentRef = "worker" };
         var source = Node(false);
         source["metadata"]!["revision"] = 2;
+        source["metadata"]!["variant"] = "debug";
         source["spec"]!["bindingRules"]!["connection"]!["documentProjections"]!.AsArray().RemoveAt(1);
         source["spec"]!["staticContributions"]!["logging"]!["value"]!["Level"] = "private-config-value";
         Assert.Equal(ProfileStatus.Created, (await client.ImportProfileAsync(new() { Payload = ByteString.CopyFrom(Bytes(source)) })).Status);
@@ -50,15 +51,19 @@ public sealed partial class DurableDeploymentPlanningTests
         checkedVersion["applicationVersion"] = "3";
         checkedVersion["manifest"]!["spec"]!["components"] = new JsonObject { ["worker"] = new JsonObject() };
         Assert.NotNull((await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFrom(Bytes(checkedVersion)) })).Created);
-        await Apply(worker, 2, "3");
+        await Apply(worker, 2, "3", variant: "debug");
         var proposal = new CreatePlanRequest
         {
             EnvironmentId = "pilot",
             Precondition = PlanningPrecondition.ExpectedAbsence,
             Reference = new() { ApplicationRecordId = setup.Revision.ApplicationRecordId.ToString(), RevisionNumber = setup.Revision.RevisionNumber.Value }
         };
+        var beforeReads = trap.ProfileBatches;
+        var beforeNameReads = trap.VariantReads;
         var created = await client.CreatePlanAsync(proposal);
         Assert.Equal(PlanningStatus.Planned, created.Status);
+        Assert.Equal(beforeReads + 1, trap.ProfileBatches);
+        Assert.Equal(beforeNameReads, trap.VariantReads);
         Assert.DoesNotContain("private-config-value", created.ToString()); Assert.DoesNotContain("template", created.ToString());
         var planner = host.Services.GetRequiredService<IDurableDeploymentPlanner>();
         var saved = (await planner.FindPlanAsync(DeploymentPlanId.Parse(created.Plan.PlanId), default))!;
@@ -66,6 +71,13 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(new[] { "api", "worker" }, frozen.Layouts.Select(x => x.Component.Value));
         Assert.Equal(1, frozen.Layouts.Single(x => x.Component.Value == "api").Documents.Single().Origin.Profile!.Revision);
         Assert.Equal(2, frozen.Layouts.Single(x => x.Component.Value == "worker").Documents.Single().Origin.Profile!.Revision);
+        var higher = source.DeepClone();
+        higher["metadata"]!["revision"] = 4;
+        higher["spec"]!["staticContributions"]!["logging"]!["value"]!["Level"] = "later-debug-value";
+        Assert.Equal(ProfileStatus.Created, (await client.ImportProfileAsync(new() { Payload = ByteString.CopyFrom(Bytes(higher)) })).Status);
+        Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = created.Plan.PlanId })).Status);
+        Assert.Equal(beforeNameReads, trap.VariantReads);
+        Assert.Equal(frozen, (await planner.FindPlanAsync(saved.Id, default))!.Inputs.Configuration);
         await Native("current", 0, "plan", "check", created.Plan.PlanId);
         await Apply(app, 2);
         Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = created.Plan.PlanId })).Status);
@@ -108,7 +120,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(PlanningStatus.ConfigurationRefused, (await client.CreatePlanAsync(renamedProposal)).Status);
         await host.StopAsync();
 
-        async Task Apply(Haby.Operator.Contracts.ProfileAssignmentTarget target, int? revision, string? version = null, bool disable = false)
+        async Task Apply(Haby.Operator.Contracts.ProfileAssignmentTarget target, int? revision, string? version = null, bool disable = false, string? variant = null)
         {
             var prior = await client.GetProfileAssignmentAsync(new() { Environment = "pilot", Target = target });
             var t = new JsonObject { ["kind"] = target.Kind };
@@ -122,7 +134,9 @@ public sealed partial class DurableDeploymentPlanningTests
                 {
                     ["target"] = t,
                     ["decisions"] = disable ? new JsonArray(new JsonObject { ["kind"] = "disable", ["profileId"] = "layout" }) : revision is null ? new JsonArray() :
-                    new JsonArray(new JsonObject { ["kind"] = "use", ["profileRef"] = new JsonObject { ["profileId"] = "layout", ["revision"] = revision } })
+                    new JsonArray(new JsonObject { ["kind"] = "use", ["profileRef"] = variant is null
+                        ? new JsonObject { ["profileId"] = "layout", ["revision"] = revision }
+                        : new JsonObject { ["profileId"] = "layout", ["variant"] = variant } })
                 }
             };
             var request = new ApplyProfileAssignmentRequest { Environment = "pilot", Payload = ByteString.CopyFrom(Bytes(declaration)) };
@@ -158,10 +172,19 @@ public sealed partial class DurableDeploymentPlanningTests
 
     private sealed class ConfigurationSecretReadTrap : DbCommandInterceptor
     {
+        private int _profileBatches;
+        private int _variantReads;
+        internal int ProfileBatches => _profileBatches;
+        internal int VariantReads => _variantReads;
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData,
             InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
             Assert.DoesNotContain("secret_payloads", command.CommandText);
+            if (command.CommandText.Contains("SELECT profile.*", StringComparison.Ordinal))
+                Interlocked.Increment(ref _profileBatches);
+            if (command.CommandText.Contains("CROSS JOIN LATERAL", StringComparison.Ordinal) &&
+                command.CommandText.Contains("configuration_profile_revisions", StringComparison.Ordinal))
+                Interlocked.Increment(ref _variantReads);
             return ValueTask.FromResult(result);
         }
     }

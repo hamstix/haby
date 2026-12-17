@@ -71,15 +71,9 @@ internal static class ConfigurationPlanningCapture
         var parameters = ResolveParameters(manifest, environment, state);
         if (parameters.Diagnostics.Count > 0) return (null, new([], parameters.Diagnostics), state?.Token);
         var scopes = await ReadScopesAsync(context, environment, manifest, token);
-        var profiles = new List<ConfigurationProfileRevision>();
-        foreach (var reference in scopes.SelectMany(x => x.Declaration.Decisions).OfType<ProfileDecision.Use>()
-            .Select(x => x.Reference).Distinct())
-        {
-            var row = await context.ProfileRevisions.AsNoTracking().SingleOrDefaultAsync(x =>
-                x.ProfileId == reference.ProfileId.Value && x.Revision == reference.Revision, token);
-            if (row is null) throw new InvalidDataException("Selected Profile revision is unavailable.");
-            profiles.Add(ProfileSnapshotCodec.Decode(row.Snapshot, row.ProfileId, row.Revision, row.SnapshotFormatVersion, row.ModelVersion));
-        }
+        var references = scopes.SelectMany(x => x.Declaration.Decisions).OfType<ProfileDecision.Use>()
+            .Select(x => x.Reference).Distinct().ToArray();
+        var profiles = await PostgreSqlConfigurationProfileStore.ReadExactAsync(context, references, token);
         var names = profiles.SelectMany(x => x.Contributions).SelectMany(x => x.SecretProjections).Select(x => x.SecretRef).Distinct().ToArray();
         var secrets = new Dictionary<ProfileNamedSecretRef, SecretRef>();
         foreach (var named in names)

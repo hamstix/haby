@@ -54,12 +54,7 @@ public sealed partial class ManifestOperatorService
     {
         Status = status,
         Reference = ProfileReference(accepted.Reference),
-        Metadata = new Haby.Operator.Contracts.ProfileMetadata
-        {
-            Reference = ProfileReference(accepted.Reference),
-            TechnicalActorId = accepted.AuditMetadata.ActorId,
-            ImportedAtUtc = accepted.AuditMetadata.ImportedAt.ToUniversalTime().ToString("O")
-        }
+        Metadata = DiscoveryMetadata(new(accepted.Reference, accepted.AuditMetadata, accepted.Declaration.Variant))
     };
 
     private static ProfileRevisionRequest ProfileReference(ProfileRevisionRef reference) => new()
@@ -77,7 +72,7 @@ public sealed partial class ManifestOperatorService
     // fixed contract paths; root still identifies a rejected declaration without echoing input.
     private static string SafeProfilePath(string path) => path.Length <= 1024 && path.Split('/').All(segment =>
         segment is "" or "apiVersion" or "kind" or "metadata" or "id" or "revision" or "spec" or
-            "documents" or "staticContributions" or "bindingRules" or "fileName" or "format" or "template" or
+            "variant" or "documents" or "staticContributions" or "bindingRules" or "fileName" or "format" or "template" or
             "documentRef" or "path" or "value" or "secretProjections" or "secretRef" or "name" or "version" or
             "slot" or "rendererRef" or "options" or "documentProjections" ||
         segment.Length <= 3 && segment.All(char.IsAsciiDigit)) ? path : "";
