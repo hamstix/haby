@@ -146,6 +146,7 @@ public sealed class CliCommandTests
         public Task<ApplicationParameterWriteReply> ApplyApplicationParametersAsync(ApplicationParameterApplyRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<ProfileAssignmentReply> ValidateProfileAssignmentAsync(ProfilePayloadRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProfileAssignmentReply> GetProfileAssignmentAsync(GetProfileAssignmentRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InspectProfilesReply> InspectProfilesAsync(InspectProfilesRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProfileAssignmentReply> ApplyProfileAssignmentAsync(ApplyProfileAssignmentRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProfileReply> GetProfileRevisionAsync(ProfileRevisionRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
 

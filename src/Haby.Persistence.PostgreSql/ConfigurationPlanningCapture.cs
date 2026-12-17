@@ -53,6 +53,25 @@ internal static class ConfigurationPlanningCapture
         return result;
     }
 
+    internal static async Task<IReadOnlyList<ConfigurationPlanningScope>> ReadInspectionScopesAsync(ManifestCatalogDbContext context,
+        EnvironmentMetadata environment, NormalizedApplicationManifest manifest, CancellationToken token)
+    {
+        var targets = ConfigurationPlanningSnapshot.Targets(manifest);
+        var components = manifest.Spec.Components.Keys.Select(id => id.Value).ToArray();
+        var application = manifest.ApplicationId.Value;
+        var id = Guid.Parse(environment.RecordId.ToString());
+        var rows = await context.ProfileAssignments.AsNoTracking().Where(row => row.EnvironmentRecordId == id &&
+            (row.TargetKind == "environment" || row.ApplicationId == application &&
+                (row.TargetKind == "application" || row.TargetKind == "component" && components.Contains(row.ComponentRef))))
+            .ToArrayAsync(token);
+        var index = rows.ToDictionary(row => (row.TargetKind, row.ApplicationId, row.ComponentRef));
+        return [.. targets.Select(target =>
+        {
+            var stored = index.TryGetValue(Key(target), out var row) ? PostgreSqlProfileAssignmentStore.Rehydrate(row, environment, target) : null;
+            return new ConfigurationPlanningScope(target, stored?.Token, stored?.Declaration ?? new(target, []));
+        })];
+    }
+
     internal static async Task<(ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion)> CaptureAsync(
         ManifestCatalogDbContext context, EnvironmentMetadata environment, ManifestRevisionRef revision,
         NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null,

@@ -70,18 +70,25 @@ public sealed class PostgreSqlConfigurationProfileStore(IDbContextFactory<Manife
     {
         if (choices.Count == 0) return new Dictionary<ProfileId, ProfileRevisionRef>();
         await using var context = await contexts.CreateDbContextAsync(cancellationToken);
+        var resolved = await ReadVariantsAsync(context, choices, cancellationToken);
+        return resolved.ToDictionary(profile => profile.Reference.ProfileId, profile => profile.Reference);
+    }
+
+    internal static async Task<ConfigurationProfileRevision[]> ReadVariantsAsync(ManifestCatalogDbContext context,
+        IReadOnlyList<ProfileDecision.SelectVariant> choices, CancellationToken cancellationToken)
+    {
         var matches = await VariantCandidates(context, choices).ToArrayAsync(cancellationToken);
         var requested = choices.ToDictionary(choice => choice.ProfileId);
-        var resolved = new Dictionary<ProfileId, ProfileRevisionRef>(matches.Length);
+        var resolved = new Dictionary<ProfileId, ConfigurationProfileRevision>(matches.Length);
         foreach (var row in matches)
         {
             var accepted = Rehydrate(row);
             var id = accepted.Reference.ProfileId;
             if (!requested.TryGetValue(id, out var choice) || accepted.Declaration.Variant != choice.Variant ||
-                !resolved.TryAdd(id, accepted.Reference))
+                !resolved.TryAdd(id, accepted.Declaration))
                 throw new InvalidDataException("Profile variant resolution is ambiguous or inconsistent.");
         }
-        return resolved;
+        return [.. resolved.Values];
     }
 
     public async ValueTask<IReadOnlyDictionary<ProfileId, int>> ReadLatestAsync(
