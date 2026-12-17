@@ -63,7 +63,7 @@ internal sealed partial class CliCommandContext
                     ApplicationId = application ?? "",
                     ComponentRef = component ?? ""
                 };
-                payload = VariantAssignment(profile!, variant!, target);
+                payload = AssignmentPayload(target, [new(profile!, null, null, variant!, null)]);
             }
             else
             {
@@ -101,11 +101,78 @@ internal sealed partial class CliCommandContext
             }
         }, token);
         if (writeStarted && result == CliApplication.TransportError)
-            error.WriteLine("Assignment outcome is uncertain. Read the exact scope with profile assignment get and compare decisions. Equality proves current state, not which request wrote it. Do not blindly resubmit; no automatic retry was performed.");
+            PrintUncertainAssignment();
         return result;
     }
 
-    private static ByteString VariantAssignment(string profile, string variant, ProfileAssignmentTarget target)
+    internal async Task<int> EditAssignmentAsync(string action, string profile, string? variant, int? revision,
+        string? environment, string? application, string? component, string? version, CancellationToken token)
+    {
+        if (!ProfilePresentation.ValidProfileId(profile) || action == "use" && (variant is null && revision is null ||
+                variant is not null && !ProfilePresentation.ValidVariant(variant) || revision is <= 0) ||
+            application is not null && !ProfilePresentation.ValidProfileId(application) ||
+            component is not null && (application is null || !ProfilePresentation.ValidVariant(component)))
+        {
+            error.WriteLine("Supply a valid Profile and scope. Use requires a variant or a positive exact --revision.");
+            return CliApplication.UsageError;
+        }
+        if ((component is null) != (version is null))
+        {
+            error.WriteLine("Component edits require --application-version. Other scopes do not accept it.");
+            return CliApplication.UsageError;
+        }
+
+        var target = new ProfileAssignmentTarget
+        {
+            Kind = component is not null ? "component" : application is not null ? "application" : "environment",
+            ApplicationId = application ?? "",
+            ComponentRef = component ?? ""
+        };
+        var command = "profile " + action;
+        var writeStarted = false;
+        var result = await ExecuteSecretAsync(environment, async (client, env, ct) =>
+        {
+            var current = await client.GetProfileAssignmentAsync(new() { Environment = env, Target = target }, ct);
+            AssignmentPresentation.Check("profile assignment get", current);
+            AssignmentPresentation.CheckScope(current, env, target);
+            if (current.Status is not (ProfileAssignmentStatus.Found or ProfileAssignmentStatus.NotFound))
+                return PrintAssignment(command, current);
+            var decisions = current.Assignment?.Decisions.Select(AssignmentPresentation.MapDecision).ToArray() ?? [];
+            var prior = decisions.SingleOrDefault(x => x.ProfileId == profile);
+            var replacement = decisions.Where(x => x.ProfileId != profile).ToList();
+            if (action == "use") replacement.Add(new(profile, revision, null, variant, null));
+            else if (action == "disable") replacement.Add(new(profile, null, true, null, null));
+            var request = new ApplyProfileAssignmentRequest { Payload = AssignmentPayload(target, replacement), Environment = env };
+            if (version is not null) request.ApplicationVersion = version;
+            if (current.Assignment is { } currentAssignment) request.ExpectedConcurrencyToken = currentAssignment.ConcurrencyToken;
+            else request.ExpectedAbsence = true;
+
+            writeStarted = true;
+            try
+            {
+                var reply = await client.ApplyProfileAssignmentAsync(request, ct);
+                AssignmentPresentation.CheckScope(reply, env, target);
+                var previous = reply.Status is ProfileAssignmentStatus.Created or ProfileAssignmentStatus.Updated or ProfileAssignmentStatus.Unchanged
+                    ? new CliPreviousAssignment(profile, prior?.Disable == true ? "disabled" : prior is null ? "inherit" : "use", prior?.Variant, prior?.UseRevision)
+                    : null;
+                return jsonOutput() ? jsonPresenter.PrintAssignment(command, reply, previous) :
+                    presenter.PrintAssignment(command, reply, previous);
+            }
+            catch (Exception failure) when (failure is RpcException or HttpRequestException or OperationCanceledException or IOException or InvalidDataException)
+            {
+                error.WriteLine(CliApplication.SafeError(failure));
+                return CliApplication.TransportError;
+            }
+        }, token);
+        if (writeStarted && result == CliApplication.TransportError)
+            PrintUncertainAssignment();
+        return result;
+    }
+
+    private void PrintUncertainAssignment() =>
+        error.WriteLine("Assignment outcome is uncertain. Read the exact scope with profile assignment get and compare decisions. Equality proves current state, not which request wrote it. Do not blindly resubmit; no automatic retry was performed.");
+
+    private static ByteString AssignmentPayload(ProfileAssignmentTarget target, IEnumerable<CliAssignmentDecision> decisions)
     {
         using var buffer = new MemoryStream();
         using (var json = new Utf8JsonWriter(buffer))
@@ -120,13 +187,25 @@ internal sealed partial class CliCommandContext
             if (target.ComponentRef.Length > 0) json.WriteString("componentRef"u8, target.ComponentRef);
             json.WriteEndObject();
             json.WriteStartArray("decisions"u8);
-            json.WriteStartObject();
-            json.WriteString("kind"u8, "use"u8);
-            json.WriteStartObject("profileRef"u8);
-            json.WriteString("profileId"u8, profile);
-            json.WriteString("variant"u8, variant);
-            json.WriteEndObject();
-            json.WriteEndObject();
+            foreach (var decision in decisions)
+            {
+                json.WriteStartObject();
+                if (decision.Disable == true)
+                {
+                    json.WriteString("kind"u8, "disable"u8);
+                    json.WriteString("profileId"u8, decision.ProfileId);
+                }
+                else
+                {
+                    json.WriteString("kind"u8, "use"u8);
+                    json.WriteStartObject("profileRef"u8);
+                    json.WriteString("profileId"u8, decision.ProfileId);
+                    if (decision.UseRevision is { } exact) json.WriteNumber("revision"u8, exact);
+                    if (decision.Variant is { } name) json.WriteString("variant"u8, name);
+                    json.WriteEndObject();
+                }
+                json.WriteEndObject();
+            }
             json.WriteEndArray();
             json.WriteEndObject();
             json.WriteEndObject();
