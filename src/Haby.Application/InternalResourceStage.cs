@@ -72,6 +72,25 @@ internal static class InternalResourceStage
         IsInitialAcquisition(inputs, graph) ||
         graph.AdoptionProof.Count > 0 && graph.Retirement?.Document is { Shape: "Initial" } && IsInitialReferenceAdoptionPreview(inputs, graph);
 
+    internal static bool HasReferenceReintroductions(DurablePlanningInputs inputs, DurableOperationGraph graph,
+        IReadOnlyList<WorkloadReferenceRetirement>? reintroductions = null)
+    {
+        reintroductions ??= graph.WorkloadUpdate?.Document.ReferenceReintroductions;
+        if (reintroductions is not { Count: > 0 } || graph.Baseline is null || graph.Correction is not null ||
+            graph.RetainedResources.Count != 0 || graph.ReusedResources.Any(x => x.Reintroduced) ||
+            !inputs.Providers.Declaration.Spec.Components.Values.Any(c => c.Workloads.Count > 0)) return false;
+        var added = reintroductions.Select(x => x.Resource).ToHashSet(StringComparer.Ordinal);
+        return added.SetEquals(graph.Nodes.Select(x => x.ResourceId.Value)) &&
+            !graph.ReusedResources.Any(x => added.Contains(x.Resource.Value)) &&
+            graph.Nodes.All(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Reference &&
+                inputs.Acquisitions.Resource(x.ResourceId).Mode == ResourceAcquisitionMode.Reference) &&
+            ResourceReadinessCoverage.IsComplete(inputs.Providers.Declaration.Spec.Resources.Keys.Select(x => x.Value),
+                graph.Nodes.Select(x => x.ResourceId.Value), graph.ReusedResources.Select(x => x.Resource.Value));
+    }
+
+    internal static bool HasResourceOperations(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
+        IsInitialWithResources(inputs, graph) || HasReferenceReintroductions(inputs, graph);
+
     internal static DurableOperationGraph Project(DurableOperationGraph graph) =>
         new(graph.Nodes, graph.ReusedResources, graph.Baseline, graph.RetainedResources)
         { Import = graph.Import, Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups };

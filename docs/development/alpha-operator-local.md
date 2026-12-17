@@ -619,6 +619,31 @@ covers operation, attempt and recovery history through a fresh Host after real
 pg_dump/pg_restore. Broader pilot readiness remains separate. TLS/loopback isolation, one instance,
 operator authentication and server-derived grant attribution follow ADR-043.
 
+### Remove a Reference from a managed Workload
+
+Import a revision that removes the local Reference and removes or retargets its
+affected Bindings. Keep peer Resources, unrelated Bindings and the Workload
+target unchanged. Create a Plan against the current Applied generation. The
+Plan lists each exact Reference association it will retire. An active unmanaged
+document grant consuming the association blocks the transition until the grant
+expires or an administrator explicitly revokes it.
+
+Commit the Plan and use the ordinary Execute, Submit and Wait commands. Old
+managed recipients can still receive their authorized configuration until the
+rollout proves they are absent, including terminating Pods. A failed or pending
+rollout leaves the previous generation Applied. The final Applied transition
+closes the removed association and preserves the peer Resources, historical
+receipts and documents. The external Resource and its shared credential remain
+in place.
+
+Reintroducing the same scoped Reference requires explicit acquisition input and
+a new read-only observation. It establishes a new association and fresh
+delivery authority for current recipients. Historical grants and documents do
+not gain access again. Upgrade the catalog before reintroducing a retired
+Reference. The index migration preserves existing claims and records the new
+claim under the new association. Downgrading the index after a reintroduction
+would conflict with the preserved claim history.
+
 ### Explicit recovery of one uncertain operation
 
 Use [ADR-072](../adr/0072-operator-assisted-provision-recovery.md) on the original

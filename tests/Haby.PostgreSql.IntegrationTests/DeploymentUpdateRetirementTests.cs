@@ -11,7 +11,7 @@ public sealed partial class DurableDeploymentPlanningTests
 {
     private sealed partial class UpdateSubmissionFixture
     {
-        internal bool OldRecipients, PendingReadiness;
+        internal bool OldRecipients, PendingReadiness, ProgressDeadlineExceeded;
         internal int ReadinessReads, RecipientReads;
         internal int ObservedReplicas = 1;
         internal int? ObservedAvailableReplicas;
@@ -35,6 +35,9 @@ public sealed partial class DurableDeploymentPlanningTests
                 ["availableReplicas"] = ObservedAvailableReplicas ?? ObservedReplicas
             };
             if (PendingReadiness) obj["status"]!["observedGeneration"] = 1;
+            if (ProgressDeadlineExceeded) obj["status"]!["conditions"] = System.Text.Json.Nodes.JsonNode.Parse("""
+                [{"type":"Progressing","status":"False","reason":"ProgressDeadlineExceeded"}]
+                """);
             return ValueTask.FromResult(DeploymentReadiness.Evaluate(obj, intent, saved));
         }
         public async ValueTask<RecipientObservation> ObserveRecipientsAsync(InternalActionContext context, string intent, string receipt, RecipientObservationOptions options, CancellationToken token)

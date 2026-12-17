@@ -43,6 +43,18 @@ internal static class DeploymentImageUpdate
                     actual is not null && actual with { PreviousFingerprint = document.PreviousFingerprint } != document)
                     throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             }
+            else if (previous.ReferenceRemovals is { Count: > 0 } removals)
+            {
+                if (correctiveSettings || old.ImageReference != next.ImageReference ||
+                    !WorkloadUpdateInputs.SameAfterReferenceRemoval(previous.Inputs, target, removals))
+                    throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+            }
+            else if (previous.ReferenceReintroductions is { Count: > 0 } reintroductions)
+            {
+                if (correctiveSettings || old.ImageReference != next.ImageReference ||
+                    !WorkloadUpdateInputs.SameAfterReferenceRemoval(target, previous.Inputs, reintroductions))
+                    throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+            }
             else if (!WorkloadUpdateInputs.Same(previous.Inputs, target, correctiveSettings: correctiveSettings) &&
                 (correctiveSettings || previous.ApplicationVersion != targetVersion || old.ImageReference != next.ImageReference ||
                  !WorkloadUpdateInputs.ParameterConfigurationChanged(previous.Inputs, target)))

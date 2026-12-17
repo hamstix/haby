@@ -21,13 +21,19 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     internal async Task<WorkloadUpdateInventory> CaptureWorkloadUpdateAsync(ManifestCatalogDbContext db,
         ApplicationDeploymentRow owner, DurablePlanningInputs inputs, DurableOperationGraph graph,
         string version, IReadOnlyList<IInternalActionHandler> handlers,
-        IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> selected, CancellationToken token, long? replacedDesired = null)
+        IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> selected, CancellationToken token, long? replacedDesired = null,
+        IReadOnlyList<WorkloadReferenceRetirement>? referenceRetirements = null,
+        IReadOnlyList<WorkloadReferenceRetirement>? referenceReintroductions = null)
     {
+        referenceRetirements ??= graph.WorkloadUpdate?.Document.ReferenceRetirements;
+        referenceReintroductions ??= graph.WorkloadUpdate?.Document.ReferenceReintroductions;
+        var reintroducing = InternalResourceStage.HasReferenceReintroductions(inputs, graph, referenceReintroductions);
         var baselineGeneration = replacedDesired is null ? owner.DesiredGeneration : owner.AppliedGeneration;
         if (owner.AppliedGeneration != baselineGeneration || baselineGeneration is null ||
             replacedDesired is not null && (replacedDesired != owner.DesiredGeneration || baselineGeneration != replacedDesired - 1) ||
-            graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
-            graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count || graph.ReusedResources.Any(x => x.Reintroduced) ||
+            graph.RetainedResources.Count != 0 ||
+            !reintroducing && (graph.Nodes.Count != 0 || graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count) ||
+            graph.ReusedResources.Any(x => x.Reintroduced) ||
             graph.Baseline?.Generation != baselineGeneration || graph.Baseline.Deployment.ToString() != owner.Id.ToString())
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.BaselineUnavailable);
         var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == owner.Id && x.Generation == baselineGeneration, token);
@@ -73,7 +79,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (match.Handler.ManagedTarget(oldContext) != new InternalManagedTarget(stable.TargetContract, stable.TargetFormat, stable.TargetPayload) ||
                 output.Contract != intent.OutputContract) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
             var adapter = (IInternalWorkloadUpdatePlanner)match.Handler;
-            var delta = adapter.CaptureUpdate(oldContext, inputs, version, intent.Payload, output.Payload);
+            var delta = adapter.CaptureUpdate(oldContext with
+            {
+                ReferenceRemovals = referenceRetirements?.Select(x => x.Resource).ToArray(),
+                ReferenceReintroductions = referenceReintroductions?.Select(x => x.Resource).ToArray()
+            }, inputs, version, intent.Payload, output.Payload);
             members.Add(new(stable.Component, stable.Workload, stable.Id, stable.TargetContract, stable.TargetFormat,
                 stable.TargetPayload, intent.OperationId, operation.CurrentAttemptId.Value, observation?.Id, delta,
                 equivalent ? [] : selected[subject].Select(x => x.Value).Order(StringComparer.Ordinal).ToArray()));
@@ -105,6 +115,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 x.Role, x.Contract, x.Format, x.Payload, x.Generation, x.OperationId)).ToArray(),
             bindings.Select(x => new WorkloadUpdateBinding(x.Id, x.ManagedWorkloadId, x.ConcurrencyToken, x.Contract, x.Format, x.ValidationPayload)).ToArray(),
             equivalent ? publicationInventory : [], equivalent ? [] : publicationInventory)
-        { ReplacedDesiredGeneration = replacedDesired });
+        {
+            ReplacedDesiredGeneration = replacedDesired,
+            ReferenceRetirements = referenceRetirements is { Count: > 0 } ? referenceRetirements.ToArray() : null,
+            ReferenceReintroductions = referenceReintroductions is { Count: > 0 } ? referenceReintroductions.ToArray() : null
+        });
     }
 }

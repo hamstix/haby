@@ -72,7 +72,7 @@ internal static partial class InternalGenerationAuthority
             await RequireAcceptedWorkloadDescendantAsync(db, source, desired, token);
             return await RequireCoreAsync(db, accepted, true, token, true, referenceHistory: true);
         }
-        var row = await RequireCoreAsync(db, accepted, true, token);
+        var row = await RequireCoreAsync(db, accepted, true, token, referenceHistory: applied > accepted.Generation.Value);
         _ = await InitialRetirementCompletion.RequireProofAsync(db, row, token);
         if (db.Database.CurrentTransaction is not null) db.CompletedInitialReads[(db.Database.CurrentTransaction.TransactionId, id, accepted.Generation.Value)] = row;
         return row;

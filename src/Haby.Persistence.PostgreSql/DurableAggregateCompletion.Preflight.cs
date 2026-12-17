@@ -57,7 +57,7 @@ internal static partial class DurableAggregateCompletion
             var root = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
             var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == deployment, token);
             if (root is null || owner is null || root.InternalEffects != (purpose == EvidencePurpose.InternalResourceStage) &&
-                !(root.InternalEffects && purpose == EvidencePurpose.Publication && InternalResourceStage.IsInitialWithResources(root.Inputs(), DurableOperationGraphCodec.Decode(root.GraphJson)))) return null;
+                !(root.InternalEffects && purpose == EvidencePurpose.Publication && InternalResourceStage.HasResourceOperations(root.Inputs(), DurableOperationGraphCodec.Decode(root.GraphJson)))) return null;
             var target = DurableOperationGraphCodec.Decode(root.GraphJson);
             if (pending is not null && (pending.Key.DeploymentId.ToString() != deployment.ToString() || pending.Key.Generation.Value != generation ||
                 target.Nodes.All(x => x.Id != pending.Key.OperationId))) return null;
@@ -160,6 +160,19 @@ internal static partial class DurableAggregateCompletion
                     var groups = graph.ObservationGroups.Where(x => x.Operations.Any(ids.Contains)).ToArray();
                     if (ids.Count == 0 || !groups.SelectMany(x => x.Operations).ToHashSet().SetEquals(ids) ||
                         groups.Any(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain)) return null;
+                }
+                if (closure is null && number != generation && !confirmedImportSource)
+                {
+                    // A reuse proof binds this generation's exact still-selected Resources.
+                    // An independent Reference group for an unselected peer is never part of that proof.
+                    var selectedResources = managed.Where(item => item.SourceGeneration == number)
+                        .Select(item => item.Resource).ToHashSet(StringComparer.Ordinal);
+                    var unusedReferences = graph.ObservationGroups.Where(group => group.Mode == ResourceAcquisitionMode.Reference &&
+                        group.Operations.All(id => graph.Nodes.Any(node => node.Id == id && !selectedResources.Contains(node.ResourceId.Value))))
+                        .SelectMany(group => group.Operations).ToHashSet();
+                    if (unusedReferences.Count != 0 && !selected.Any(node => !unusedReferences.Contains(node.Id) &&
+                        (node.Dependencies.Any(unusedReferences.Contains) || node.OutputReferences.Any(output => unusedReferences.Contains(output.ProducerOperationId)))))
+                        selected = selected.Where(node => !unusedReferences.Contains(node.Id)).ToArray();
                 }
                 foreach (var node in selected)
                 {

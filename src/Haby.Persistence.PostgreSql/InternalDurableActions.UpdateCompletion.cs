@@ -95,6 +95,9 @@ internal sealed partial class InternalDurableActions
                 await CloseRequestAsync(db, call.Request, result, token); await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested();
                 await tx.CommitAsync(CancellationToken.None); return result;
             }
+            if (inventory.ReferenceRetirements.Length > 0 &&
+                !await ReferenceRetirementAuthority.CanCloseAsync(db, source, inventory.ReferenceRetirements, Now(), token))
+                return await BlockReferenceRetirementAsync(db, tx, owner.AppliedGeneration);
             if (inventory.ObsoletePublications.Length > 0 && !await db.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == source.DeploymentId &&
                 x.Generation == source.Generation && x.Stage == UpdateRetirementCompletion.Started, token))
             {
@@ -140,6 +143,9 @@ internal sealed partial class InternalDurableActions
                 await tx.CommitAsync(CancellationToken.None); return result;
             }
             if (owner.AppliedGeneration != inventory.PriorApplied) throw new InvalidDataException("Update expected Applied changed.");
+            if (inventory.ReferenceRetirements.Length > 0 &&
+                !await ReferenceRetirementAuthority.CanCloseAsync(db, source, inventory.ReferenceRetirements, Now(), token))
+                return await BlockReferenceRetirementAsync(db, tx, owner.AppliedGeneration);
             var resourceProof = await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true)
                 ?? throw new InvalidDataException("Exact Resource-stage evidence unavailable.");
             var resources = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Id == resourceProof.Id && x.Stage == "ResourcesReady", token);
@@ -187,12 +193,24 @@ internal sealed partial class InternalDurableActions
                 x.AppliedGeneration == inventory.PriorApplied && x.ConcurrencyToken == owner.ConcurrencyToken)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.AppliedGeneration, source.Generation).SetProperty(x => x.ConcurrencyToken, x => x.ConcurrencyToken + 1), token) != 1)
                 throw new InvalidDataException("Update Applied compare-and-swap failed.");
+            if (inventory.ReferenceRetirements.Length > 0)
+                await ReferenceRetirementAuthority.CloseAsync(db, source, inventory.ReferenceRetirements, token);
             result = result with { Applied = true, Retirement = proof.Id, AppliedGeneration = source.Generation, CompletionReason = "applied" };
             Trace(UpdateCompletionStage.CloseRequest);
             await CloseRequestAsync(db, call.Request, result, token); await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested();
             await tx.CommitAsync(CancellationToken.None);
         }
         fault?.Invoke(InternalActionFault.AfterUpdateApplied); return result;
+
+        async Task<RolloutResult> BlockReferenceRetirementAsync(ManifestCatalogDbContext db,
+            Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction tx, long? applied)
+        {
+            var blocked = result with { AppliedGeneration = applied, CompletionReason = "reference-retirement-blocked" };
+            await CloseRequestAsync(db, call.Request, blocked, token);
+            token.ThrowIfCancellationRequested();
+            await tx.CommitAsync(CancellationToken.None);
+            return blocked;
+        }
 
         async Task<RolloutResult> CloseUpdateAsync(RolloutResult unfinished)
         {

@@ -27,10 +27,7 @@ internal sealed partial class InternalDurableActions
                 throw new InvalidDataException("Confirmed runtime identity cannot be recreated.");
             }
             binding = retained;
-            var stable = managed ?? throw new InvalidDataException("Retained identity owner unavailable.");
-            await RequireIdentityOriginCoreAsync(db, binding, OriginPurpose.HistoricalRead, token);
-            var inventory = await db.OwnedObjects.AsNoTracking().SingleAsync(x => x.ManagedWorkloadId == stable.Id && x.Role == binding.Role, token);
-            original = await LoadReadAsync(db, new(accepted.DeploymentId, DeploymentGeneration.Create(inventory.Generation), OperationId.Create(inventory.OperationId)), token);
+            original = await RequireIdentityOriginCoreAsync(db, binding, OriginPurpose.HistoricalRead, token);
             saved = await TerminalAsync(db, original, token);
         }
         InternalActionResult observed;
@@ -100,6 +97,11 @@ internal sealed partial class InternalDurableActions
                 throw new InvalidDataException("Update replacement provenance mismatch.");
             replacement = new(replaced);
         }
+        prior = prior with
+        {
+            ReferenceRemovals = inventory.ReferenceRetirements?.Select(x => x.Resource).ToArray(),
+            ReferenceReintroductions = inventory.ReferenceReintroductions?.Select(x => x.Resource).ToArray()
+        };
         return context with { ManagedIdentity = member.ManagedIdentity, Update = new(prior, member.Delta, original.Payload, output.Payload, Replacement: replacement) };
     }
 

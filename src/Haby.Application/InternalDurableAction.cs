@@ -8,7 +8,11 @@ internal sealed record InternalActionContext(DurableOperationKey Key, DurablePla
     ProviderInput Subject, ExactProviderResolution Provider, PreparedProviderConfiguration Configuration,
     string ApplicationVersion, Guid Marker, Guid ManagedIdentity, PlacementDeclaration? Placement, Guid InstallationId = default,
     InternalPreparedRuntime? Runtime = null, InternalUpdatePreparation? Update = null, DurableActionPayload? Adoption = null, IReadOnlyDictionary<string, string>? AdoptionReceipts = null,
-    WorkloadAdoptionMember? RetainedAdoption = null);
+    WorkloadAdoptionMember? RetainedAdoption = null)
+{
+    internal IReadOnlyList<string>? ReferenceRemovals { get; init; }
+    internal IReadOnlyList<string>? ReferenceReintroductions { get; init; }
+}
 internal sealed record InternalUpdatePreparation(InternalActionContext Original, DurableActionPayload Delta, string Intent, string Receipt,
     InternalCorrectiveUpdateOrigin? Correction = null, InternalWorkloadReplacementOrigin? Replacement = null);
 internal sealed record InternalWorkloadReplacementOrigin(long ReplacedDesiredGeneration);

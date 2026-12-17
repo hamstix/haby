@@ -552,6 +552,8 @@ message DurablePlanSummary {
   PlanningPrecondition precondition = 27;
   optional int64 expected_generation = 28;
   repeated PlanApplicationExport application_exports = 29;
+  // Exact Reference associations scheduled for safe delivery retirement.
+  repeated ReusedResourceSummary retiring_references = 30;
 }
 message PlanApplicationExport {
   string owner_application_id = 1;

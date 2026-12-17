@@ -23,19 +23,50 @@ public sealed class PostgreSqlConfigurationAccessStore(IDbContextFactory<Manifes
         var id = Guid.CreateVersion7();
         var credential = ConfigurationDeliveryCredential.Create(id);
         await using var db = await contexts.CreateDbContextAsync(token);
-        var row = new ConfigurationAccessRow
+        var document = Guid.Parse(artifact.Metadata.Id.ToString());
+        var references = db.ConfigurationSharedUses.AsNoTracking().Where(use => use.Document == document &&
+            db.ResourceManagement.Any(resource => resource.Id == use.Association && resource.Origin == ResourceOrigin.Referenced &&
+                resource.Authority == ResourceLifecycleAuthority.ConsumptionOnly));
+        if (!await references.AnyAsync(token))
+            return await WriteAsync();
+        await using var transaction = await db.Database.BeginTransactionAsync(token);
+        var deployment = Guid.Parse(artifact.Metadata.Target.Deployment.ToString());
+        await DurableAggregateCompletion.LockAsync(db, deployment, token);
+        if (await references.AnyAsync(use => !db.ResourceManagementHeads.Any(head => head.Management == use.Association &&
+            head.Environment == use.Environment && head.Application == use.Application && head.Resource == use.Resource), token)) return null;
+        var pending = await (from owner in db.ApplicationDeployments.AsNoTracking()
+                             join generation in db.DeploymentGenerations.AsNoTracking()
+                                 on new { DeploymentId = owner.Id, Generation = owner.DesiredGeneration }
+                                 equals new { generation.DeploymentId, generation.Generation }
+                             where owner.Id == deployment && owner.AppliedGeneration != owner.DesiredGeneration
+                             select generation.GraphJson).SingleOrDefaultAsync(token);
+        if (pending is not null &&
+            DurableOperationGraphCodec.Decode(pending).WorkloadUpdate?.Document.ReferenceRetirements is { } retirements)
         {
-            Id = id,
-            RevisionId = Guid.Parse(artifact.Metadata.Id.ToString()),
-            Scope = ScopeCodec.Encode(artifact.Metadata),
-            CredentialHash = ConfigurationDeliveryCredential.Hash(credential),
-            Actor = actor,
-            CreatedAt = now,
-            ExpiresAt = expiresAt
-        };
-        db.ConfigurationAccess.Add(row);
-        await db.SaveChangesAsync(token);
-        return new(Metadata(row), credential);
+            var closing = retirements.Select(retirement => retirement.Association).ToArray();
+            if (await references.AnyAsync(use => closing.Contains(use.Association), token)) return null;
+        }
+        var issued = await WriteAsync();
+        token.ThrowIfCancellationRequested();
+        await transaction.CommitAsync(CancellationToken.None);
+        return issued;
+
+        async Task<ConfigurationAccessCreated> WriteAsync()
+        {
+            var row = new ConfigurationAccessRow
+            {
+                Id = id,
+                RevisionId = document,
+                Scope = ScopeCodec.Encode(artifact.Metadata),
+                CredentialHash = ConfigurationDeliveryCredential.Hash(credential),
+                Actor = actor,
+                CreatedAt = now,
+                ExpiresAt = expiresAt
+            };
+            db.ConfigurationAccess.Add(row);
+            await db.SaveChangesAsync(token);
+            return new(Metadata(row), credential);
+        }
     }
 
     public async ValueTask<ConfigurationAccessGrant?> GetAsync(Guid id, CancellationToken token)

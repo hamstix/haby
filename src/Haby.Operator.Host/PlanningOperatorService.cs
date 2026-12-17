@@ -349,6 +349,8 @@ public sealed partial class ManifestOperatorService
         { ResourceId = x.Resource.Value, ManagementId = x.ManagementId.ToString(), SourceGeneration = x.SourceGeneration, Reintroduced = x.Reintroduced }));
         result.RetainedResources.AddRange(value.Graph.RetainedResources.Select(x => new ReusedResourceSummary
         { ResourceId = x.Resource.Value, ManagementId = x.ManagementId.ToString(), SourceGeneration = x.SourceGeneration }));
+        result.RetiringReferences.AddRange((value.Graph.WorkloadUpdate?.Document.ReferenceRetirements ?? []).Select(x => new ReusedResourceSummary
+        { ResourceId = x.Resource, ManagementId = x.Association.ToString(), SourceGeneration = x.SourceGeneration }));
         return result;
     }
 

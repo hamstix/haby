@@ -151,6 +151,11 @@ internal static class ResourceContinuity
             return await ReplacementEvidenceAsync();
         if (requireApplied)
         {
+            // Validate the immutable source without requiring obsolete peer Reference heads.
+            // Every current caller still resolves its own exact active management row.
+            if (!referenceHistory && inputs.Acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Reference))
+                referenceHistory = await db.ApplicationDeployments.AsNoTracking().AnyAsync(row => row.Id == management.Deployment &&
+                    row.AppliedGeneration > management.SourceGeneration, token);
             if (source.InternalEffects)
             {
                 if (await db.GenerationStageCheckpoints.AsNoTracking().AnyAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation &&
@@ -303,6 +308,22 @@ internal static class ResourceContinuity
         var previousGraph = DurableOperationGraphCodec.Decode(previous.GraphJson);
         var inventory = accepted.Configuration!.Manifest.Spec.Resources.Keys.Concat(previousGraph.RetainedResources.Select(x => x.Resource)).ToHashSet();
         var requirements = graph.ReusedResources.Concat(graph.RetainedResources).ToArray();
+        if (graph.WorkloadUpdate?.Document is { ReferenceRetirements: { } retired } update)
+        {
+            var completed = owner.AppliedGeneration >= update.TargetGeneration;
+            foreach (var item in retired)
+            {
+                if (!inventory.Remove(ManifestLocalId.Create(item.Resource)) || requirements.Any(x => x.Resource.Value == item.Resource)) return false;
+                var history = await db.ResourceManagement.AsNoTracking().SingleOrDefaultAsync(row =>
+                    row.Id == item.Association && row.Deployment == deployment && row.Environment == owner.EnvironmentRecordId &&
+                    row.Application == owner.ApplicationRecordId && row.Resource == item.Resource &&
+                    row.SourceGeneration == item.SourceGeneration && row.Origin == ResourceOrigin.Referenced &&
+                    row.Authority == ResourceLifecycleAuthority.ConsumptionOnly, token);
+                if (history is null ||
+                    await db.ResourceManagementHeads.AnyAsync(row => row.Management == item.Association, token) == completed ||
+                    await EvidenceAsync(db, history, token, referenceHistory: completed) != item.EvidenceFingerprint) return false;
+            }
+        }
         foreach (var reuse in requirements)
         {
             var managed = referenceHistory

@@ -79,9 +79,12 @@ internal static partial class InternalGenerationAuthority
         if (graph.Retirement is not null || update.Deployment != source.DeploymentId || update.TargetGeneration != source.Generation ||
             update.TargetGeneration != (update.ReplacedDesiredGeneration ?? update.BaselineGeneration) + 1 || (!readOnly && owner.AppliedGeneration != update.BaselineGeneration || readOnly && owner.AppliedGeneration != update.BaselineGeneration && owner.AppliedGeneration < source.Generation) ||
             graph.Baseline?.Generation != update.BaselineGeneration || graph.Baseline.Deployment.ToString() != source.DeploymentId.ToString() ||
-            graph.Baseline.Fingerprint != update.Fingerprint || graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
-            graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count || graph.ReusedResources.Any(x => x.Reintroduced) ||
-            graph.ReusedResources.Count > 0 && !await ResourceContinuity.ValidateAsync(db, source.DeploymentId, graph, token))
+            graph.Baseline.Fingerprint != update.Fingerprint || graph.RetainedResources.Count != 0 ||
+            !InternalResourceStage.HasReferenceReintroductions(inputs, graph) &&
+                (graph.Nodes.Count != 0 || graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count) ||
+            graph.ReusedResources.Any(x => x.Reintroduced) ||
+            graph.ReusedResources.Count > 0 && !await ResourceContinuity.ValidateAsync(db, source.DeploymentId, graph, token,
+                referenceHistory: readOnly && owner.AppliedGeneration > source.Generation))
             throw new InvalidDataException("Update baseline authority mismatch.");
         var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == update.BaselineGeneration, token);
         baseline = await RequireReadAsync(db, baseline, token);
