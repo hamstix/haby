@@ -26,6 +26,7 @@ service ManifestOperator {
   rpc ValidateProfileAssignment(ProfilePayloadRequest) returns (ProfileAssignmentReply);
   rpc ApplyProfileAssignment(ApplyProfileAssignmentRequest) returns (ProfileAssignmentReply);
   rpc GetProfileAssignment(GetProfileAssignmentRequest) returns (ProfileAssignmentReply);
+  rpc InspectProfiles(InspectProfilesRequest) returns (InspectProfilesReply);
   rpc ListApplicationParameters(ApplicationParameterListRequest) returns (ApplicationParameterInspectionReply);
   rpc GetApplicationParameter(ApplicationParameterGetRequest) returns (ApplicationParameterInspectionReply);
   rpc SetApplicationParameter(ApplicationParameterSetRequest) returns (ApplicationParameterWriteReply);
@@ -1248,6 +1249,69 @@ message ConfigurationApplicationRequest {
   string environment = 1;
   string application_id = 2;
   optional int64 generation = 3;
+}
+message InspectProfilesRequest {
+  string environment = 1;
+  string application_id = 2;
+  ProfilePreviewEdit edit = 3;
+}
+message ProfilePreviewEdit {
+  string profile_id = 1;
+  string component_ref = 2;
+  oneof choice {
+    string variant = 3;
+    bool disable = 4;
+    bool inherit = 5;
+  }
+}
+enum InspectProfilesStatus {
+  INSPECT_PROFILES_STATUS_UNSPECIFIED = 0;
+  INSPECT_PROFILES_STATUS_FOUND = 1;
+  INSPECT_PROFILES_STATUS_NO_BASELINE = 2;
+  INSPECT_PROFILES_STATUS_INVALID_REQUEST = 3;
+  INSPECT_PROFILES_STATUS_VARIANT_NOT_FOUND = 4;
+  INSPECT_PROFILES_STATUS_COMPONENT_NOT_FOUND = 5;
+  INSPECT_PROFILES_STATUS_INPUT_UNAVAILABLE = 6;
+}
+message InspectProfilesReply {
+  InspectProfilesStatus status = 1;
+  optional int64 applied_generation = 2;
+  optional int64 desired_generation = 3;
+  bool pending = 4;
+  repeated ProfileComponentInspection components = 5;
+  string environment = 6;
+  string application_id = 7;
+  optional int64 applied_revision = 8;
+  optional int64 desired_revision = 9;
+}
+message ProfileComponentInspection {
+  string component = 1;
+  ProfileInspectionState applied = 2;
+  ProfileInspectionState current = 3;
+  ProfileInspectionState proposed = 4;
+  repeated string changed_documents = 5;
+  repeated string proposed_documents = 6;
+  string current_action = 7;
+  string proposed_action = 8;
+  ProfileInspectionState desired = 9;
+}
+message ProfileInspectionState {
+  repeated ProfileInspectionSelection selections = 1;
+  repeated string documents = 2;
+  repeated ProfileInspectionDiagnostic diagnostics = 3;
+  repeated string unresolved_checks = 4;
+}
+message ProfileInspectionDiagnostic {
+  string code = 1;
+  optional string document = 2;
+}
+message ProfileInspectionSelection {
+  string profile_id = 1;
+  string scope = 2;
+  bool winning = 3;
+  optional int32 revision = 4;
+  optional string variant = 5;
+  bool disabled = 6;
 }
 message ConfigurationApplicationIdentity { string deployment_id = 1; int64 generation = 2; }
 enum ConfigurationApplicationStatus {

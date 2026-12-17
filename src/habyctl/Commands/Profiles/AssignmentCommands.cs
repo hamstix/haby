@@ -4,6 +4,33 @@ namespace Haby.Cli.Commands.Profiles;
 
 internal static class AssignmentCommands
 {
+    internal static Command CreateInspection(CliCommandContext context, bool preview)
+    {
+        var application = new Option<string>("--application") { Required = true };
+        var environment = new Option<string?>("--environment");
+        var command = new Command(preview ? "preview" : "effective", preview ?
+            "Explain a proposed local decision without writing it." : "Show Applied and current Profile choices per Component.")
+            { application, environment };
+        if (!preview)
+        {
+            command.SetAction((p, ct) => context.InspectProfilesAsync(p.GetValue(environment), p.GetRequiredValue(application), null, ct));
+            return command;
+        }
+        var profile = new Argument<string>("profile-id");
+        var variant = new Argument<string?>("variant") { Arity = ArgumentArity.ZeroOrOne };
+        var component = new Option<string?>("--component");
+        var disable = new Option<bool>("--disable");
+        var inherit = new Option<bool>("--inherit");
+        command.Arguments.Add(profile);
+        command.Arguments.Add(variant);
+        command.Options.Add(component);
+        command.Options.Add(disable);
+        command.Options.Add(inherit);
+        command.SetAction((p, ct) => context.PreviewProfilesAsync(p.GetValue(environment), p.GetRequiredValue(application),
+            p.GetRequiredValue(profile), p.GetValue(variant), p.GetValue(component), p.GetValue(disable), p.GetValue(inherit), ct));
+        return command;
+    }
+
     internal static Command CreateEdit(CliCommandContext context, string action)
     {
         var profile = new Argument<string>("profile-id");

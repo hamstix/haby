@@ -13,6 +13,8 @@ internal static class ProfileCommands
         group.Subcommands.Add(AssignmentCommands.Create(context));
         foreach (var action in new[] { "use", "disable", "inherit" })
             group.Subcommands.Add(AssignmentCommands.CreateEdit(context, action));
+        group.Subcommands.Add(AssignmentCommands.CreateInspection(context, false));
+        group.Subcommands.Add(AssignmentCommands.CreateInspection(context, true));
         var list = new Command("list", "List imported Profiles with their maximum numeric revision (discovery only).");
         var pageSize = new Option<int>("--page-size") { DefaultValueFactory = _ => 50 };
         var afterId = new Option<string?>("--after-profile-id");

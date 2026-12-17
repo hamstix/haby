@@ -214,17 +214,17 @@ public sealed partial class CliLoopbackTests
                 _ => ["profile", "inherit", "layout", "--application", "orders"]
             };
             var before = (service.Reads, service.Validations, service.Writes);
-            CheckResult(await RunSingleProfileEditAsync([.. args, "--config", config, "-o", "json"], null), before);
+            CheckResult(await RunProfileCommandAsync([.. args, "--config", config, "-o", "json"], null), before);
             var binary = Environment.GetEnvironmentVariable("HABY_AOT_CLI_PATH");
             if (Environment.GetEnvironmentVariable("HABY_AOT_CLI_REQUIRED") == "1") Assert.False(string.IsNullOrWhiteSpace(binary));
             if (binary is not null)
             {
                 before = (service.Reads, service.Validations, service.Writes);
-                CheckResult(await RunSingleProfileEditAsync([.. args, "--config", config, "-o", "json"], binary), before);
+                CheckResult(await RunProfileCommandAsync([.. args, "--config", config, "-o", "json"], binary), before);
             }
             if (action == "restore")
             {
-                var (exit, output, error) = await RunSingleProfileEditAsync([.. args, "--config", config], null);
+                var (exit, output, error) = await RunProfileCommandAsync([.. args, "--config", config], null);
                 Assert.Equal(0, exit);
                 Assert.Equal("", error);
                 Assert.Contains("Restore: habyctl profile use layout normal --revision 3 --environment edit", output);
@@ -272,7 +272,7 @@ public sealed partial class CliLoopbackTests
         }
     }
 
-    private static async Task<(int Exit, string Output, string Error)> RunSingleProfileEditAsync(string[] args, string? binary)
+    private static async Task<(int Exit, string Output, string Error)> RunProfileCommandAsync(string[] args, string? binary)
     {
         if (binary is null)
         {

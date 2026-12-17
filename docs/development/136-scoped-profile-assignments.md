@@ -91,7 +91,9 @@ habyctl profile import serilog-debug.json
 habyctl profile use serilog normal
 habyctl profile variants serilog
 
-# After previewing the proposed change, select debug for orders.
+# Inspect and preview before selecting debug for orders.
+habyctl profile effective --application orders
+habyctl profile preview serilog debug --application orders
 habyctl profile use serilog debug --application orders
 habyctl profile assignment get --application orders
 
@@ -99,13 +101,29 @@ habyctl profile assignment get --application orders
 habyctl profile inherit serilog --application orders
 ```
 
-Editing a decision does not change running Workloads. Preview a proposed
-selection with `habyctl profile preview serilog debug --application orders`
-when [#428](https://github.com/hamstix/haby/issues/428) is available. To apply
-either the new selection or its reversal to a running Application, use the
+Editing a decision does not change running Workloads. To apply either the
+new selection or its reversal to a running Application, use the
 ordinary rollout path in [#420](https://github.com/hamstix/haby/issues/420),
 `habyctl reconfigure orders`. After rollout, verify its Applied generation and
 the effective Profile for the affected Components.
+
+`profile effective` shows the exact Applied and desired Profile pins
+alongside current assignments for each Component. `profile preview` also shows a hypothetical
+local edit. Add `--component api` to preview a Component override, or use
+`--disable` or `--inherit` in place of a variant. A pending generation or
+missing Applied baseline is explicit. The report labels the manifest used for
+Current and Proposed. It uses the Applied manifest when available, or the
+desired manifest before first Apply. A Component outside that manifest has
+no Current or Proposed result. Current changes compare with Applied.
+Proposed changes compare with the current assignment calculation.
+
+The report includes Profile names, revisions, winning and shadowed scopes,
+affected document IDs and diagnostic codes. It contains no configuration
+values. An unresolved check requires normal planning or fresh observation.
+For example, the report can identify a changed document while Workload use
+and rollout remain unknown.
+Neither command writes assignments, creates a Plan or contacts an external
+Resource.
 
 Each edit reads the exact local scope and replaces it conditionally. Unrelated
 Profiles keep their exact pins, and other scopes keep their decisions.
