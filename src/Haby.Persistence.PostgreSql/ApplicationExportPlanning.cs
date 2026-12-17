@@ -7,7 +7,7 @@ namespace Haby.Persistence.PostgreSql;
 public sealed partial class PostgreSqlExternalOperationOutputs
 {
     internal async Task<ApplicationExportSource?> FindExportAsync(ManifestCatalogDbContext db, EnvironmentRecordId environment,
-        NormalizedApplicationExportTarget target, CancellationToken token)
+        NormalizedApplicationExportTarget target, CancellationToken token, bool requireCurrentUse = true)
     {
         var scope = Guid.Parse(environment.ToString());
         var owner = await (from application in db.Applications.AsNoTracking()
@@ -54,15 +54,22 @@ public sealed partial class PostgreSqlExternalOperationOutputs
             !await ConfirmAsync(db, key, attempt, output, token, validateAccepted: false, associationResource: export.ResourceRef)) return null;
 
         var contract = contracts.SingleOrDefault(x => x.Producer == producer.Action);
-        var delivery = contract?.ExportApplicationDelivery(accepted.Project(db.ResourceProjection), output, export.AccessProfile);
-        if (delivery is null || delivery.Environment != environment || delivery.Provider != accepted.Provider.Instance ||
-            delivery.Revision != accepted.Provider.Configuration ||
-            !await PostgreSqlConfigurationApplicationAuthorization.HasUseAsync(db, delivery, token))
+        var pin = inputs.Providers.Resource(export.ResourceRef);
+        var projected = inputs.Configuration!.ConnectionFor(export.ResourceRef);
+        var effective = projected is null ? output : projected.Apply(output);
+        if (effective is null || projected?.Replacement is not null || !ResourceContinuity.SameProviderScope(accepted.Provider, pin)) return null;
+        var historical = accepted.Project(db.ResourceProjection);
+        var delivery = projected is null ? contract?.ExportApplicationDelivery(historical, output, export.AccessProfile) :
+            contract?.ExportRefreshedApplicationDelivery(historical, output, effective, pin, export.AccessProfile);
+        if (delivery is null || delivery.Environment != environment || delivery.Provider != pin.Instance ||
+            delivery.Revision != pin.Configuration || delivery.Use != SharedCredentialUse.ApplicationDelivery ||
+            requireCurrentUse && !await PostgreSqlConfigurationApplicationAuthorization.HasUseAsync(db, delivery, token))
             return null;
 
         var binding = new ApplicationExportSource(target.ApplicationId, target.ExportRef, target.Contract,
             export.AccessProfile, inputs.Revision, DeploymentGeneration.Create(applied), key, export.ResourceRef, producer.Action,
-            identity.Key, attempt, association.Id, delivery, ApplicationExportSource.Fingerprint(output));
+            identity.Key, attempt, association.Id, delivery, ApplicationExportSource.Fingerprint(output))
+        { EffectivePayload = projected?.Effective.Payload };
         if (owner.DesiredGeneration != applied)
         {
             var pending = await db.DeploymentGenerations.AsNoTracking().SingleAsync(
@@ -84,8 +91,13 @@ public sealed partial class PostgreSqlExternalOperationOutputs
             !spec.Resources.TryGetValue(source.Resource, out var resource) ||
             !previous.Resources.TryGetValue(source.Resource, out var prior) ||
             resource.Type != prior.Type || resource.ProviderRef != prior.ProviderRef || resource.DeletionPolicy != prior.DeletionPolicy ||
-            !resource.Properties.Equals(prior.Properties) || proposed.Providers.Resource(source.Resource) != applied.Providers.Resource(source.Resource))
-            return false;
+            !resource.Properties.Equals(prior.Properties)) return false;
+        var proposedProvider = proposed.Providers.Resource(source.Resource);
+        var currentProvider = applied.Providers.Resource(source.Resource);
+        if (proposedProvider != currentProvider && (!ResourceContinuity.SameProviderScope(currentProvider, proposedProvider) ||
+            proposed.Configuration!.ConnectionFor(source.Resource) is not { Replacement: null } refreshed ||
+            refreshed.OriginalFingerprint != source.OutputFingerprint || refreshed.Effective.Contract != source.Contract.Value ||
+            refreshed.Effective.Key != source.OutputKey)) return false;
         return graph.ReusedResources.Any(reuse => reuse.Resource == source.Resource && reuse.ManagementId == source.Association &&
             reuse.SourceGeneration == source.Producer.Generation.Value);
     }

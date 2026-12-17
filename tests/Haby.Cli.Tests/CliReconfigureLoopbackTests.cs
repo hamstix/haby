@@ -55,6 +55,15 @@ public sealed partial class CliLoopbackTests
                 Assert.Equal(0, configured.Exit);
                 Assert.Equal(["plan", "commit", "execute"], registry.Calls);
 
+                var replacement = await Invoke("replacement");
+                Assert.Equal(0, replacement.Exit);
+                Assert.Equal(["plan", "commit", "execute"], registry.Calls);
+                Assert.DoesNotContain("private-renewal-input", replacement.Output + replacement.Error);
+                var ignored = await Invoke("replacement-ignored");
+                Assert.Equal(CliApplication.TransportError, ignored.Exit);
+                Assert.Equal(["plan", "commit"], registry.Calls);
+                Assert.DoesNotContain("private-renewal-input", ignored.Output + ignored.Error);
+
                 var retained = await Invoke("retained-only");
                 Assert.Equal(0, retained.Exit);
                 Assert.Equal(["plan", "commit", "execute", "submit", "wait"], registry.Calls);
@@ -79,7 +88,11 @@ public sealed partial class CliLoopbackTests
                 {
                     registry.Scenario = scenario;
                     registry.Calls.Clear();
-                    return await RunProfileCommandAsync(["reconfigure", "orders", "--config", config, "-o", "json"], executable);
+                    string[] args = ["reconfigure", "orders", "--config", config, "-o", "json"];
+                    return scenario.StartsWith("replacement", StringComparison.Ordinal)
+                        ? await RunProfileCommandAsync([.. args, "--replace-imported-login", "app-login", "--expected-applied-generation", "6", "--stdin"],
+                            executable, "private-renewal-input"u8.ToArray())
+                        : await RunProfileCommandAsync(args, executable);
                 }
             }
         }
@@ -103,6 +116,13 @@ public sealed partial class CliLoopbackTests
             Assert.Equal("orders", request.InstalledApplicationId);
             Assert.Equal(PlanningPrecondition.Unspecified, request.Precondition);
             Assert.False(request.HasExpectedGeneration);
+            if (Scenario.StartsWith("replacement", StringComparison.Ordinal))
+            {
+                Assert.Equal("app-login", request.CredentialReplacement.Resource);
+                Assert.Equal(6L, request.CredentialReplacement.ExpectedAppliedGeneration);
+                Assert.True(request.CredentialReplacement.ProtectedMaterial.Span.SequenceEqual("private-renewal-input"u8));
+            }
+            else Assert.Null(request.CredentialReplacement);
             if (Scenario == "pending") return Task.FromResult(new PlanningReply { Status = PlanningStatus.DeploymentPending });
             return Task.FromResult(new PlanningReply
             {
@@ -126,7 +146,7 @@ public sealed partial class CliLoopbackTests
             return Task.FromResult(new CommitReply
             {
                 Status = CommitStatus.Committed,
-                Commit = new() { PlanId = Plan, DeploymentId = Deployment, Generation = Scenario == "unchanged" ? 6 : 7 }
+                Commit = new() { PlanId = Plan, DeploymentId = Deployment, Generation = Scenario is "unchanged" or "replacement-ignored" ? 6 : 7 }
             });
         }
 
@@ -135,7 +155,7 @@ public sealed partial class CliLoopbackTests
             Calls.Add("execute");
             Assert.Equal(Deployment, request.DeploymentId);
             Assert.Equal(7, request.Generation);
-            var configurationOnly = Scenario == "configuration-only";
+            var configurationOnly = Scenario is "configuration-only" or "replacement";
             var progress = new GenerationProgress
             {
                 DeploymentId = Deployment,

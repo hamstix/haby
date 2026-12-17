@@ -29,6 +29,10 @@ internal static class ResourceContinuity
     }
     internal static DurablePlanningInputs Inputs(DeploymentGenerationRow row) => row.Inputs();
 
+    internal static bool SameProviderScope(ExactProviderResolution original, ExactProviderResolution target) =>
+        original.Input == target.Input && original.Environment == target.Environment && original.Alias == target.Alias &&
+        original.Instance == target.Instance && original.Implementation == target.Implementation;
+
     internal static bool HasAcquisitionAuthority(ResourceManagementRow management, DurablePlanningInputs inputs) =>
         management.Environment == Guid.Parse(inputs.Environment.ToString()) &&
         management.Application == Guid.Parse(inputs.Revision.ApplicationRecordId.ToString()) &&
@@ -39,9 +43,16 @@ internal static class ResourceContinuity
 
     internal static async Task<bool> ValidateOutputsAsync(ManifestCatalogDbContext db, Guid deployment,
         DurableOperationGraph reuse, IEnumerable<IExternalOperationOutputContract> registrations,
-        IEnumerable<IProviderConfigurationCodec> codecs, DurableActionAdmission admission, DurablePlanningInputs target, CancellationToken token, bool validateMaterial = false, long? creationGeneration = null, DeploymentGenerationRow? partialSource = null)
+        IEnumerable<IProviderConfigurationCodec> codecs, DurableActionAdmission admission, DurablePlanningInputs target, CancellationToken token,
+        bool validateMaterial = false, long? creationGeneration = null, DeploymentGenerationRow? partialSource = null,
+        List<FrozenResourceConnection>? capturedConnections = null,
+        IReadOnlyDictionary<ManifestLocalId, ImportedCredentialReplacementProof>? replacements = null)
     {
         var contracts = registrations.ToArray();
+        var connections = new List<FrozenResourceConnection>();
+        replacements ??= target.Configuration!.Connections.Where(item => item.Replacement is not null)
+            .ToDictionary(item => item.Resource, item => item.Replacement!);
+        IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? targetProviders = null;
         // Adapter validation consumes this transaction's snapshot, never rents another
         // connection while completion holds the aggregate/continuity locks.
         var environment = Guid.Parse(target.Environment.ToString());
@@ -127,9 +138,37 @@ internal static class ResourceContinuity
                         !validators[0].ValidateReuse(new(ApplicationDeploymentId.Parse(deployment.ToString()), DeploymentGeneration.Create(generation), node.Id),
                             accepted, value, accepted.RelevantOutputs(references), contexts[node.ResourceId].Configuration,
                             accepted.RelevantReservations(reservations))) return false;
+                    if (reuse.ReusedResources.Any(item => item.Resource == node.ResourceId && item.SourceGeneration == generation))
+                    {
+                        var pin = target.Providers.Resource(node.ResourceId);
+                        if (!SameProviderScope(accepted.Provider, pin)) return false;
+                        var replacement = replacements.GetValueOrDefault(node.ResourceId);
+                        if (accepted.Provider.Configuration != pin.Configuration || replacement is not null)
+                        {
+                            targetProviders ??= await ResourceProviderDispatch.CaptureAsync(db, target, codecs, token);
+                            var proposed = validators[0].ProjectConnection(accepted, value, pin, targetProviders[node.ResourceId].Configuration,
+                                replacement?.Candidate.Reference);
+                            if (proposed is null || proposed.Contract != value.Contract || proposed.Key != value.Key) return false;
+                            foreach (var export in target.Providers.Declaration.Spec.Exports.Values.Where(item =>
+                                item.ResourceRef == node.ResourceId && item.Contract.Value == value.Contract))
+                            {
+                                if (validators[0].ExportApplicationDelivery(accepted, value, export.AccessProfile) is null) continue;
+                                var scope = validators[0].ExportRefreshedApplicationDelivery(accepted, value, proposed, pin, export.AccessProfile);
+                                if (replacement is not null || scope is null || scope.Provider != pin.Instance || scope.Revision != pin.Configuration ||
+                                    !await PostgreSqlConfigurationApplicationAuthorization.HasUseAsync(db, scope, token)) return false;
+                            }
+                            if (proposed != value)
+                                connections.Add(new(node.ResourceId, ApplicationExportSource.Fingerprint(value), proposed) { Replacement = replacement });
+                        }
+                    }
                 }
             }
         }
+        var ordered = connections.OrderBy(item => item.Resource.Value, StringComparer.Ordinal).ToArray();
+        if (ordered.Select(item => item.Resource).Distinct().Count() != ordered.Length ||
+            !replacements.Keys.ToHashSet().SetEquals(ordered.Where(item => item.Replacement is not null).Select(item => item.Resource))) return false;
+        if (capturedConnections is null) return ordered.SequenceEqual(target.Configuration!.Connections);
+        capturedConnections.AddRange(ordered);
         return true;
     }
     internal static async Task<string?> EvidenceAsync(ManifestCatalogDbContext db, ResourceManagementRow management,
@@ -346,8 +385,11 @@ internal static class ResourceContinuity
             var originalInputs = Inputs(original);
             var originalProvider = originalInputs.Providers.Resource(reuse.Resource);
             var previousProvider = accepted.Providers.Declaration.Spec.Resources.ContainsKey(reuse.Resource) ? accepted.Providers.Resource(reuse.Resource) : originalProvider;
-            if (originalProvider.Instance != previousProvider.Instance || originalProvider.Configuration != previousProvider.Configuration ||
-                originalProvider.Implementation != previousProvider.Implementation) return false;
+            if (!SameProviderScope(originalProvider, previousProvider) || originalProvider.Configuration != previousProvider.Configuration &&
+                (managed.Origin != ResourceOrigin.Imported || managed.Authority != ResourceLifecycleAuthority.UseAndRetain ||
+                    !previousGraph.ReusedResources.Any(prior => prior.Resource == reuse.Resource && prior.ManagementId == reuse.ManagementId &&
+                        prior.SourceGeneration == reuse.SourceGeneration && prior.EvidenceFingerprint == reuse.EvidenceFingerprint) ||
+                    DurableOperationGraphCodec.Fingerprint(Inputs(previous), previousGraph) != previous.Fingerprint)) return false;
         }
         if (!inventory.SetEquals(requirements.Select(x => x.Resource))) return false;
         // A corrective generation may have an explicitly empty original Resource stage.

@@ -339,3 +339,35 @@ evidence and no published CLI credit. An isolated Linux probe can instead supply
 `HABY_IMPORT_REHEARSAL_CLI_PATH` for an explicitly managed published CLI; that does
 not qualify Native AOT. Focused local and managed evidence never replaces required
 hosted gates or installed-final qualification.
+
+## Refresh an Applied connection
+
+After selecting a newer configuration revision of the same Provider instance with an
+alias compare-and-swap, run `habyctl reconfigure <application>`. For a changed endpoint,
+explicitly confirm logical identity against the previous Provider revision when applying
+it. The refresh compares the endpoint with the exact Applied revision and verifies the
+existing physical database, login, ownership and access through read-only observation.
+A management-only revision leaves the delivered connection unchanged. An endpoint change
+updates affected documents and Workloads through the ordinary generation path.
+
+When PostgreSQL administrators have already changed the password of an Applied protected
+imported login, select that exact generation and the Resource local ID:
+
+```powershell
+habyctl reconfigure orders --replace-imported-login app-login --expected-applied-generation 12
+```
+
+Enter the existing new password at the hidden prompt. For automation, add `--stdin` and
+supply its exact bytes over a protected stream. A newline on that stream is part of the
+credential. The Host verifies the candidate against the same physical pair and promotes
+its exact reference only when the ordinary Plan commits. An uncommitted candidate expires
+with its Plan. A stale Plan requires a fresh explicit request. Historical receipts,
+credential references and documents retain their original contents.
+
+The stock refresh route supports already confirmed retained PostgreSQL Import. A stock
+provisioned login has a different physical receipt contract and refuses revision refresh.
+A private imported login retains Resource-owned delivery scope. An adapter that already
+opts into Application exports can refresh shared delivery only under the exact new
+ApplicationDelivery authorization. Explicitly reconfigure the consumer after the owner has
+Applied. Existing consumer documents retain their exact prior authorization until revoked
+or retired. Haby does not rotate passwords, acquire Resources again, or move data.

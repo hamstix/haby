@@ -115,6 +115,28 @@ internal static partial class WorkloadUpdateInputs
         return Canonical(baseline) == Canonical(successor);
     }
 
+    internal static bool ResourceConnectionInputsChanged(DurablePlanningInputs previous, DurablePlanningInputs target)
+    {
+        previous.Validate(); target.Validate();
+        if (!previous.SameProvidersApartFromImportedRevisions(target) ||
+            !previous.Acquisitions.Resources.SequenceEqual(target.Acquisitions.Resources) ||
+            previous.Configuration is not { } before || target.Configuration is not { } after) return false;
+        var sameExports = before.Exports.SequenceEqual(after.Exports);
+        if (previous.Providers.Equals(target.Providers) && before.Connections.SequenceEqual(after.Connections) && sameExports ||
+            !sameExports && (before.Exports.Count != after.Exports.Count || before.Exports.Zip(after.Exports).Any(pair =>
+                pair.First != pair.Second && (pair.Second.EffectivePayload is null || !pair.First.SameProducer(pair.Second)))))
+            return false;
+
+        // Haby independently verifies each exact local or exported connection before accepting the generation.
+        var baseline = Snapshot(previous);
+        var successor = Snapshot(target);
+        baseline.Remove("connections");
+        successor.Remove("connections");
+        baseline.Remove("exportSources");
+        successor.Remove("exportSources");
+        return Canonical(baseline) == Canonical(successor);
+    }
+
     internal static bool ProfileConfigurationChanged(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         if (previous.Revision != target.Revision ||

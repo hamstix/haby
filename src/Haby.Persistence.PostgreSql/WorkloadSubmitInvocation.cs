@@ -108,7 +108,7 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
 
     internal static async Task<ResourceReuseValidationStatus> ObserveGroupsAsync(
         IReadOnlyList<PostgreSqlReuseVerificationScopes.Original> imported, IDurableResourceReuseVerifier[] verifiers,
-        CancellationToken token)
+        CancellationToken token, (ProtectedCredentialReference Reference, SecretMaterial Material)? candidate = null)
     {
         foreach (var group in imported.GroupBy(original => original.Receipt.Id))
         {
@@ -129,7 +129,22 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
                 groupNodes.Any(node => verifiers.Count(candidate => candidate.Supports(node.Action.Admission)) != 1))
                 return ResourceReuseValidationStatus.InputUnavailable;
             var members = groupNodes.Select(node => (origin.Accepted with { Node = node }).Project(origin.Projection)).ToArray();
-            var status = await verifier.VerifyGroupAsync(members, receipt, token);
+            ResourceReuseValidationStatus status;
+            if (origin.Target is { } target)
+            {
+                if (!acceptedGroup.Operations.ToHashSet().SetEquals(group.Select(item => item.Key.OperationId)) ||
+                    group.Any(item => item.Target is not { } exact || exact.Instance != target.Instance || exact.Alias != target.Alias ||
+                        exact.Environment != target.Environment || exact.Configuration != target.Configuration || exact.Implementation != target.Implementation ||
+                        item.Credential != origin.Credential || !verifier.SupportsProviderRevision(item.Accepted.Node.Action.Admission)))
+                    return ResourceReuseValidationStatus.InputUnavailable;
+                status = await verifier.VerifyProviderRevisionAsync(members, receipt, target, token, origin.Credential?.Reference,
+                    candidate is { } material && material.Reference == origin.Credential ? material.Material : null);
+            }
+            else
+            {
+                if (group.Any(item => item.Target is not null)) return ResourceReuseValidationStatus.InputUnavailable;
+                status = await verifier.VerifyGroupAsync(members, receipt, token);
+            }
             if (status != ResourceReuseValidationStatus.Confirmed) return status;
         }
         return ResourceReuseValidationStatus.Confirmed;

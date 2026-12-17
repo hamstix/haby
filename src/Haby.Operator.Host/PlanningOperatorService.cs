@@ -26,9 +26,21 @@ public sealed partial class ManifestOperatorService
                 var application = Haby.Domain.ApplicationId.Create(request.InstalledApplicationId);
                 var installedEnvironment = await environments.FindAsync(key, token);
                 if (installedEnvironment is null) return Result(PlanningStatus.EnvironmentNotFound);
-                var installed = await deploymentAdmission.CreateInstalledPlanAsync(installedEnvironment, application, Actor, token);
-                return await PlanReplyAsync(installed, token);
+                if (request.CredentialReplacement is not { } replacement)
+                    return await PlanReplyAsync(await deploymentAdmission.CreateInstalledPlanAsync(installedEnvironment, application, Actor, token), token);
+                if (replacement.ExpectedAppliedGeneration <= 0 || replacement.ProtectedMaterial.Length is < 1 or > SecretAdministration.MaxBytes)
+                    return Result(PlanningStatus.InvalidRequest);
+                var bytes = replacement.ProtectedMaterial.ToByteArray();
+                try
+                {
+                    using var material = new SecretMaterial(bytes);
+                    var intake = new InstalledCredentialReplacement(DeploymentGeneration.Create(replacement.ExpectedAppliedGeneration),
+                        ManifestLocalId.Create(replacement.Resource), material);
+                    return await PlanReplyAsync(await deploymentAdmission.CreateInstalledPlanAsync(installedEnvironment, application, Actor, token, intake), token);
+                }
+                finally { Array.Clear(bytes); }
             }
+            if (request.CredentialReplacement is not null) return Result(PlanningStatus.InvalidRequest);
             DeploymentPrecondition precondition;
             if (request.Precondition == PlanningPrecondition.ExpectedAbsence && !request.HasExpectedGeneration)
                 precondition = new DeploymentPrecondition.ExpectedAbsence();

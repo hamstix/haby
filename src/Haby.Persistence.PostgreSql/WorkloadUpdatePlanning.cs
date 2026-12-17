@@ -44,8 +44,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         var equivalent = replacedDesired is null && previous.Revision == inputs.Revision && previous.Configuration!.Equals(inputs.Configuration) && previous.Providers.Equals(inputs.Providers);
         if (source.Fingerprint != graph.Baseline.Fingerprint)
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
-        var selective = replacedDesired is null && previous.Revision == inputs.Revision &&
-            previous.Providers.Equals(inputs.Providers) && previous.Acquisitions.Resources.SequenceEqual(inputs.Acquisitions.Resources);
+        var selective = replacedDesired is null && previous.SameProvidersApartFromImportedRevisions(inputs) &&
+            previous.Acquisitions.Resources.SequenceEqual(inputs.Acquisitions.Resources);
         var priorUpdate = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document;
         var managed = await db.ManagedWorkloads.AsNoTracking().Where(x => x.DeploymentId == owner.Id).OrderBy(x => x.Component).ThenBy(x => x.Workload).ToArrayAsync(token);
         if (managed.Length != selected.Count || managed.Any(x => x.EnvironmentId != source.EnvironmentRecordId || x.ApplicationId != source.ApplicationRecordId) ||

@@ -197,6 +197,27 @@ public sealed partial class ResourceReferenceKernelTests
                     SharedCredentialUse.ApplicationDelivery, Secret(database.Secret, database.Version))
                 : null;
 
+        public ExternalOperationOutput? ProjectConnection(AcceptedOperation historical, ExternalOperationOutput output,
+            ExactProviderResolution target, PreparedProviderConfiguration configuration, SecretRef? credential = null)
+        {
+            if (credential is not null || !Validate(historical.Node, output) || DecodeSharedOutput(output) is not { } original ||
+                configuration.ProviderKindId != DeliveryProvider.ProviderKind || configuration.ShapeId != DeliveryProvider.ConfigurationContract ||
+                configuration.ImplementationId != DeliveryProvider.ImplementationId) return null;
+            var current = new SharedDatabaseCodec().DecodeTyped(configuration.PayloadJson);
+            if (current.Settings.User != original.User) return null;
+            var projected = original with { Host = current.Settings.Host, Port = current.Settings.Port, Revision = target.Configuration.Value,
+                Secret = current.ApplicationSecret, Version = current.ApplicationVersion };
+            return new(output.Contract, output.Key, JsonSerializer.Serialize(projected, SharedDatabaseJson.Default.SharedDatabaseOutput));
+        }
+
+        public SharedCredentialScope? ExportRefreshedApplicationDelivery(AcceptedOperation historical, ExternalOperationOutput original,
+            ExternalOperationOutput effective, ExactProviderResolution target, ManifestLocalId? accessProfile) =>
+            accessProfile is null && Validate(historical.Node, original) && DecodeSharedOutput(original) is { } before &&
+            DecodeSharedOutput(effective) is { } next && next.Name == before.Name && next.Oid == before.Oid && next.User == before.User &&
+            next.Environment == target.Environment.ToString() && next.Provider == target.Instance.ToString() && next.Revision == target.Configuration.Value
+                ? new(target.Environment, target.Instance, target.Configuration, DeliverySlot, SharedCredentialUse.ApplicationDelivery,
+                    Secret(next.Secret, next.Version)) : null;
+
         public bool ValidateObservationEvidence(AcceptedOperation accepted, DurableActionPayload evidence) =>
             evidence.Format == "test.shared-database-observed/v1" &&
             Validate(accepted.Node, new(DeliveryOutput.Contract, DeliveryOutput.Key, evidence.Json));

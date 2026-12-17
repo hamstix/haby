@@ -263,7 +263,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                 ConfigurationRenderingCatalog.Empty, inputs.Configuration.RenderPins, exports: inputs.Configuration.Exports);
             if (ConfigurationPlanningCapture.ParametersChanged(inputs.Configuration.Parameters, captured.Snapshot, captured.Expansion))
                 return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
-            if (captured.Snapshot is null || !captured.Snapshot.Equals(inputs.Configuration)) return new DurableCommitResult.PlanInputUnavailable();
+            if (captured.Snapshot?.WithConnections(inputs.Configuration.Connections).Equals(inputs.Configuration) != true)
+                return new DurableCommitResult.PlanInputUnavailable();
         }
         catch (InvalidDataException) { return new DurableCommitResult.PlanInputUnavailable(); }
 
@@ -317,6 +318,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         var deploymentId = actual is null ? ApplicationDeploymentId.New() : ApplicationDeploymentId.Parse(actual.Id.ToString());
         var deploymentGuid = Guid.Parse(deploymentId.ToString());
         var committedAt = clock.GetUtcNow();
+        if (committedAt >= plan.ExpiresAt) return new DurableCommitResult.Expired();
         committedAt = committedAt.AddTicks(-(committedAt.Ticks % TimeSpan.TicksPerMicrosecond));
         var generation = actual is null ? 1 : checked(actual.DesiredGeneration + 1);
         var unchanged = false;
@@ -384,6 +386,10 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         {
             var candidates = await PostgreSqlDurableDeploymentPlanner.ReadPrivateCandidateOwnersAsync(context, plan.Id, inputs, graph, cancellationToken);
             if (candidates is null || unchanged && candidates.Length > 0) return new DurableCommitResult.PlanInputUnavailable();
+            var replacement = await ImportedCredentialRefresh.FindNewAsync(context, inputs, graph, cancellationToken);
+            if (replacement is not null && (unchanged ||
+                !await ImportedCredentialRefresh.PromoteAsync(context, plan.Id, inputs, replacement, committedAt, cancellationToken)))
+                return new DurableCommitResult.PlanInputUnavailable();
             foreach (var candidate in candidates)
             {
                 if (replaced is { InternalEffects: false })

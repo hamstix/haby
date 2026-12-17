@@ -8,11 +8,19 @@ internal sealed record CliReconfigureResult(string Application, string Environme
 
 internal sealed partial class CliCommandContext
 {
-    internal Task<int> ReconfigureAsync(string application, CancellationToken token)
+    internal Task<int> ReconfigureAsync(string application, CancellationToken token,
+        string? importedLogin = null, long? expectedApplied = null, bool stdin = false)
     {
         if (!ProfilePresentation.ValidProfileId(application))
         {
             error.WriteLine("Choose one valid installed Application.");
+            return Task.FromResult(CliApplication.UsageError);
+        }
+
+        if (importedLogin is null ? expectedApplied is not null || stdin :
+            !ProfilePresentation.ValidVariant(importedLogin) || expectedApplied is null or < 1)
+        {
+            error.WriteLine("Credential replacement requires a valid imported Resource ID and an exact Applied generation.");
             return Task.FromResult(CliApplication.UsageError);
         }
 
@@ -25,12 +33,36 @@ internal sealed partial class CliCommandContext
             var retained = 0;
             try
             {
-                var proposed = await client.CreatePlanAsync(new() { EnvironmentId = environment, InstalledApplicationId = application }, ct);
+                var request = new CreatePlanRequest { EnvironmentId = environment, InstalledApplicationId = application };
+                PlanningReply proposed;
+                if (importedLogin is null) proposed = await client.CreatePlanAsync(request, ct);
+                else
+                {
+                    byte[] material;
+                    try { material = await SecretInput.ReadAsync(secretTerminal, stdin, error, ct); }
+                    catch (InvalidDataException)
+                    {
+                        error.WriteLine("Secret input requires 1..65,536 bytes; redirected input requires --stdin.");
+                        return CliApplication.UsageError;
+                    }
+                    try
+                    {
+                        request.CredentialReplacement = new()
+                        {
+                            ExpectedAppliedGeneration = expectedApplied!.Value,
+                            Resource = importedLogin,
+                            ProtectedMaterial = Google.Protobuf.ByteString.CopyFrom(material)
+                        };
+                        proposed = await client.CreatePlanAsync(request, ct);
+                    }
+                    finally { request.CredentialReplacement = null; Array.Clear(material); }
+                }
                 if (proposed.Status != PlanningStatus.Planned)
                     return Report(proposed.Status == PlanningStatus.DeploymentPending ? "pending" : "blocked", PlanningPresentation.Outcome(proposed.Status));
                 var plan = proposed.Plan;
                 if (plan is null || plan.EnvironmentId != environment || !ExactId(plan.PlanId) ||
                     plan.Precondition != PlanningPrecondition.ExpectedGeneration || !plan.HasExpectedGeneration || plan.ExpectedGeneration < 1 ||
+                    expectedApplied is { } exact && plan.ExpectedGeneration != exact ||
                     plan.Reference is not { RevisionNumber: > 0 } revision || !ExactId(revision.ApplicationRecordId))
                     return Report("blocked", "invalid-reply", CliApplication.TransportError);
                 planId = plan.PlanId;
@@ -42,7 +74,8 @@ internal sealed partial class CliCommandContext
                         Enum.IsDefined(accepted.Status) ? accepted.Status.ToString() : "invalid-reply");
                 var commit = accepted.Commit;
                 if (commit is null || commit.PlanId != plan.PlanId || !ExactId(commit.DeploymentId) ||
-                    commit.Generation < plan.ExpectedGeneration || commit.Generation - plan.ExpectedGeneration > 1)
+                    commit.Generation < plan.ExpectedGeneration || commit.Generation - plan.ExpectedGeneration > 1 ||
+                    importedLogin is not null && commit.Generation == plan.ExpectedGeneration)
                     return Report("unknown", "invalid-reply", CliApplication.TransportError);
                 target = new() { DeploymentId = commit.DeploymentId, Generation = commit.Generation };
                 if (target.Generation == plan.ExpectedGeneration) return Report("current", "unchanged", CliApplication.Success);

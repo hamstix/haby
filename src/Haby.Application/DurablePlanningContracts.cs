@@ -15,6 +15,13 @@ public sealed record DurablePlanningInputs(EnvironmentRecordId Environment, Envi
         init { import = value; if (value is not null) Acquisitions = ResourceAcquisitionIntent.Import(value); }
     }
 
+    internal bool SameProvidersApartFromImportedRevisions(DurablePlanningInputs target) =>
+        Environment == target.Environment && EnvironmentKey == target.EnvironmentKey && Revision == target.Revision &&
+        Providers.Entries.Count == target.Providers.Entries.Count && Providers.Entries.All(pair =>
+            target.Providers.Entries.TryGetValue(pair.Key, out var selected) && (selected == pair.Value ||
+                pair.Key is ProviderInput.Resource resource && Acquisitions.Resource(resource.Id).Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
+                selected == pair.Value with { Configuration = selected.Configuration }));
+
     public void Validate()
     {
         Acquisitions.Validate(Providers.Declaration.Spec);

@@ -17,7 +17,11 @@ public sealed partial class PostgreSqlImportVerifier(IProviderConfigurationStore
     IProtectedApplicationCredentialIntake protectedInputs, PostgreSqlProviderTransport? transport = null)
 {
     internal const string ApplicationName = "haby-resource-import-verification";
-    public async ValueTask<PostgreSqlImportVerificationResult> VerifyAsync(AcceptedOperation accepted, CancellationToken cancellationToken)
+    public ValueTask<PostgreSqlImportVerificationResult> VerifyAsync(AcceptedOperation accepted, CancellationToken cancellationToken) =>
+        VerifyAsync(accepted, accepted.Inputs.Owned.Provider, cancellationToken);
+
+    internal async ValueTask<PostgreSqlImportVerificationResult> VerifyAsync(AcceptedOperation original,
+        ExactProviderResolution target, CancellationToken cancellationToken, SecretRef? credential = null, SecretMaterial? candidate = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
@@ -26,19 +30,26 @@ public sealed partial class PostgreSqlImportVerifier(IProviderConfigurationStore
         NpgsqlConnectionStringBuilder? admin = null, application = null;
         try
         {
-            var input = PostgreSqlImportAdmission.Prepare(accepted.Inputs);
-            if (input is null || PostgreSqlImportContracts.Decode(accepted.Node) != input) return new(PostgreSqlImportVerificationStatus.InputUnavailable);
-            var configuration = (await providers.FindRevisionAsync<PostgreSqlProviderConfiguration>(accepted.Inputs.Environment,
-                accepted.Provider.Instance, accepted.Provider.Configuration, token))?.Configuration;
-            if (configuration is null || configuration.ImplementationId != accepted.Provider.Implementation.Value)
+            var input = PostgreSqlImportAdmission.Prepare(original.Inputs);
+            var pinned = original.Inputs.Owned.Provider;
+            if (input is null || PostgreSqlImportContracts.Decode(original.Node) != input || target.Input != pinned.Input ||
+                target.Environment != pinned.Environment || target.Alias != pinned.Alias || target.Instance != pinned.Instance ||
+                target.Implementation != pinned.Implementation)
                 return new(PostgreSqlImportVerificationStatus.InputUnavailable);
-            var owner = new ManagedResourceKey(accepted.Inputs.Environment, accepted.Inputs.Revision.ApplicationRecordId,
+            var configuration = (await providers.FindRevisionAsync<PostgreSqlProviderConfiguration>(original.Inputs.Environment,
+                target.Instance, target.Configuration, token))?.Configuration;
+            if (configuration is null || configuration.ImplementationId != target.Implementation.Value)
+                return new(PostgreSqlImportVerificationStatus.InputUnavailable);
+            var owner = new ManagedResourceKey(original.Inputs.Environment, original.Inputs.Revision.ApplicationRecordId,
                 ManifestLocalId.Create(input.Pair.LoginResource));
-            using var adminMaterial = await secrets.ResolveAsync(new(new SecretOwner.Environment(accepted.Inputs.Environment),
+            using var adminMaterial = await secrets.ResolveAsync(new(new SecretOwner.Environment(original.Inputs.Environment),
                 SecretPurpose.ProviderAdministrator), configuration.AdministratorPassword, token);
-            using var appMaterial = await protectedInputs.ResolveStagedAsync(new(input.Staged, PostgreSqlImportContracts.Reference(input)), owner, token);
-            if (adminMaterial is null || appMaterial is null) return new(PostgreSqlImportVerificationStatus.SecretUnavailable);
-            adminBytes = adminMaterial.CopyBytes(); appBytes = appMaterial.CopyBytes();
+            using var savedMaterial = candidate is not null ? null : credential is { } exact
+                ? await secrets.ResolveAsync(new(new SecretOwner.Resource(owner), SecretPurpose.ApplicationLogin), exact, token)
+                : await protectedInputs.ResolveStagedAsync(new(input.Staged, PostgreSqlImportContracts.Reference(input)), owner, token);
+            var applicationMaterial = candidate ?? savedMaterial;
+            if (adminMaterial is null || applicationMaterial is null) return new(PostgreSqlImportVerificationStatus.SecretUnavailable);
+            adminBytes = adminMaterial.CopyBytes(); appBytes = applicationMaterial.CopyBytes();
             var utf8 = new UTF8Encoding(false, true);
             admin = Builder(configuration, input.Pair.DatabaseName, configuration.AdministratorUserName, utf8.GetString(adminBytes));
             application = Builder(configuration, input.Pair.DatabaseName, input.Pair.LoginName, utf8.GetString(appBytes));
