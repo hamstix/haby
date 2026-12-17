@@ -18,6 +18,17 @@ public sealed partial class ManifestOperatorService
         try
         {
             var key = EnvironmentId.Create(request.EnvironmentId);
+            if (request.RevisionSelectorCase == CreatePlanRequest.RevisionSelectorOneofCase.InstalledApplicationId)
+            {
+                if (request.Precondition != PlanningPrecondition.Unspecified || request.HasExpectedGeneration ||
+                    request.HasCorrectiveDeploymentId || request.Acquisitions is not null)
+                    return Result(PlanningStatus.InvalidRequest);
+                var application = Haby.Domain.ApplicationId.Create(request.InstalledApplicationId);
+                var installedEnvironment = await environments.FindAsync(key, token);
+                if (installedEnvironment is null) return Result(PlanningStatus.EnvironmentNotFound);
+                var installed = await deploymentAdmission.CreateInstalledPlanAsync(installedEnvironment, application, Actor, token);
+                return await PlanReplyAsync(installed, token);
+            }
             DeploymentPrecondition precondition;
             if (request.Precondition == PlanningPrecondition.ExpectedAbsence && !request.HasExpectedGeneration)
                 precondition = new DeploymentPrecondition.ExpectedAbsence();
@@ -150,6 +161,8 @@ public sealed partial class ManifestOperatorService
                 DurablePlanStatus.PlanInputUnavailable => PlanningStatus.PlanInputUnavailable,
                 DurablePlanStatus.ImportNotSupported => PlanningStatus.ImportNotSupported,
                 DurablePlanStatus.ReferenceNotSupported => PlanningStatus.ReferenceNotSupported,
+                DurablePlanStatus.DeploymentPending => PlanningStatus.DeploymentPending,
+                DurablePlanStatus.NoAppliedDeployment => PlanningStatus.NoAppliedDeployment,
                 _ => throw new InvalidOperationException("Unknown Plan outcome.")
             },
             Plan = result.Plan is null ? null : await PlanSummaryAsync(

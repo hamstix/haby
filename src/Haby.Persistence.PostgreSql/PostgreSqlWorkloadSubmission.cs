@@ -234,6 +234,8 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                             var result = await owner.Actions.SubmitActionAsync(submission!, subject, action, request, actor, token, deploymentTiming: timing);
                             if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject), true);
                         }
+                        if (subjects.Length == 0)
+                            await owner.Actions.CaptureRetainedSubmissionAsync(submission!, token);
                         deploymentPrepared = true;
                         return new();
                     }

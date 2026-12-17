@@ -466,7 +466,11 @@ public sealed class DeploymentImageUpdateTests
         var receiptJson = DeploymentIntents.Encode(Receipt(prior));
         var proof = adapter.CaptureCorrectiveUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson, delta);
         Assert.Equal("original-uid", JsonSerializer.Deserialize(proof.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Uid);
-        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
+        var ordinary = adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson);
+        var ordinaryUpdate = JsonSerializer.Deserialize(ordinary.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
+        Assert.Equal("original-uid", ordinaryUpdate.Uid);
+        Assert.Equal(ordinaryUpdate.PreviousImage, ordinaryUpdate.TargetImage);
+        Assert.Equal("UnchangedImage", ordinaryUpdate.Classification);
         Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureCorrectiveUpdate(
             current with { Inputs = Profile(1, new ConfigurationString("old")) }, target,
             current.ApplicationVersion, intentJson, receiptJson, delta));

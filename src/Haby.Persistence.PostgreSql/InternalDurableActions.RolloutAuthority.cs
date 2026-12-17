@@ -10,7 +10,7 @@ internal sealed partial class InternalDurableActions
 {
     private sealed record SubmittedMember(string Subject, Loaded Loaded, string Receipt, RolloutOrigin Origin,
         GenerationObservationAttemptRow Attempt, bool Expired = false);
-    private sealed record SubmittedSet(DeploymentGenerationRow Source, string[] Targets, SubmittedMember[] Members, Guid? Checkpoint);
+    private sealed record SubmittedSet(DeploymentGenerationRow Source, string[] Targets, SubmittedMember[] Members, Guid? Checkpoint, int RetainedWorkloads);
     private sealed record WaitReadinessProof(SubmittedSet Set, OwnedObjectRow[] Objects, WaitDependency[] Dependencies, RuntimeIdentityBindingRow? Binding);
     private sealed record WaitDependency(long Generation, string Operation, Guid Marker, Guid Managed, Guid Checkpoint, string Action, string Intent, Guid? Attempt, long Number,
         DateTimeOffset? Dispatched, DateTimeOffset? Finalized, string? Reason, string? Outcome, DateTimeOffset? AttemptFinished,
@@ -178,7 +178,7 @@ internal sealed partial class InternalDurableActions
             row.Authenticator, row.Audience, row.Role, row.Contract, row.Format, row.ValidationPayload);
 
     private static string Logical(ProviderInput.Workload value) => "Workload/" + value.Component.Value + "/" + value.Id.Value;
-    private static string[] Targets(DeploymentGenerationRow source)
+    private static string[] Targets(DeploymentGenerationRow source, out int retainedWorkloads)
     {
         var inputs = source.Inputs();
         var targets = inputs.Configuration!.Manifest.Spec.Components.SelectMany(c => c.Value.Workloads.Keys.Select(w =>
@@ -186,7 +186,11 @@ internal sealed partial class InternalDurableActions
         // Retain the accepted configuration-preparation recipient bound; never silently truncate a set.
         if (targets.Length is 0 or > 512 || !targets.SequenceEqual(inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>()
             .Select(Logical).Order(StringComparer.Ordinal))) throw new InvalidDataException("Unsupported observation target set.");
-        return targets;
+        var members = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members;
+        var retained = members?.Where(x => x.RetainsDeployment).Select(x => "Workload/" + x.Component + "/" + x.Workload)
+            .ToHashSet(StringComparer.Ordinal);
+        retainedWorkloads = retained?.Count ?? 0;
+        return retainedWorkloads == 0 ? targets : targets.Where(x => !retained!.Contains(x)).ToArray();
     }
     private Task<SubmittedSet> CaptureSubmittedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token, bool completedRead = false) =>
         InspectSubmittedAsync(db, source, true, token, completedRead);
@@ -196,11 +200,11 @@ internal sealed partial class InternalDurableActions
         InspectSubmittedAsync(db, source, true, token, completedRead: true, waitProof: proof);
 
     private async Task<SubmittedSet> InspectSubmittedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, bool persist, CancellationToken token,
-        bool completedRead = false, WaitSubmissionProof? waitProof = null, WorkloadSubmitInvocation? submission = null, Loaded? provisional = null)
+        bool completedRead = false, WaitSubmissionProof? waitProof = null, WorkloadSubmitInvocation? submission = null, Loaded? provisional = null, bool authorizeRetained = false)
     {
         source = submission is null ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) :
             await submission.RequireSourceAsync(db, token);
-        var targets = Targets(source); var confirmed = new List<SubmittedMember>();
+        var targets = Targets(source, out var retainedWorkloads); var confirmed = new List<SubmittedMember>();
         var intents = await SubmittedIntentsAsync(db, source, token);
         foreach (var subject in targets)
         {
@@ -247,7 +251,7 @@ internal sealed partial class InternalDurableActions
         {
             var evidence = RolloutJson.Encode(new SubmittedProof(1, "WorkloadsSubmitted", source.DeploymentId, source.Generation,
                 source.Fingerprint, confirmed.Select(x => x.Origin).ToArray()));
-            if (persist)
+            if (persist && (targets.Length != 0 || authorizeRetained))
             {
                 checkpoint = await CheckpointAsync(db, source, "WorkloadsSubmitted", evidence, token);
                 await PostgreSqlDeploymentExecutionAdmission.ReleaseAsync(db, source.DeploymentId, source.Generation,
@@ -265,7 +269,7 @@ internal sealed partial class InternalDurableActions
                 }
             }
         }
-        return new(source, targets, confirmed.ToArray(), checkpoint);
+        return new(source, targets, confirmed.ToArray(), checkpoint, retainedWorkloads);
     }
     private sealed record WaitSubmissionProof(DeploymentGenerationRow Source, Loaded Target,
         OwnedObjectRow[] Objects, WaitDependency[] Dependencies, RuntimeIdentityBindingRow? Binding);
@@ -287,7 +291,7 @@ internal sealed partial class InternalDurableActions
             if (source is null || source.PlanId.ToString() != accepted.PlanId.ToString() ||
                 source.ActorId != accepted.ActorId || source.AcceptedAt != accepted.CommittedAt ||
                 DurableOperationGraphCodec.Decode(source.GraphJson).Acquisitions.WorkloadDependencies is not { Members: [var member] } ||
-                !IsDirectConfirmationRoster(member) || Targets(source) is not [var subject])
+                !IsDirectConfirmationRoster(member) || Targets(source, out _) is not [var subject])
                 return null;
             if (replayRequest is not null && await catalog.ObservationRecords.AsNoTracking().AnyAsync(row => row.DeploymentId == id &&
                 row.Generation == source.Generation && row.Kind == "Request" && row.Request == replayRequest, token))

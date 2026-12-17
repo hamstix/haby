@@ -1,4 +1,5 @@
 using Haby.Domain;
+using ApplicationId = Haby.Domain.ApplicationId;
 
 namespace Haby.Application;
 
@@ -12,6 +13,8 @@ public interface IOperatorDeploymentAdmission
         IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
         ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
         WorkloadAcquisitionMode? workloadMode = null);
+    internal ValueTask<DurablePlanResult> CreateInstalledPlanAsync(EnvironmentRecordId environment, ApplicationId application,
+        string actor, CancellationToken token) => ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.UnsupportedShape));
     internal ValueTask<DurablePlanResult> CreateDirectImportPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
         DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions, IReadOnlySet<ManifestLocalId> importMembers,
         Func<ManifestRevision, CancellationToken, ValueTask<DurablePlanStatus>> prepare,

@@ -41,7 +41,8 @@ public sealed record DurablePlan(DeploymentPlanId Id,
 public enum DurablePlanStatus
 {
     Planned, InvalidInput, EnvironmentNotFound, PlanStale, RevisionNotFound, AliasNotResolved,
-    ProviderRevisionUnavailable, ProviderCapabilityMismatch, UnsupportedShape, ConfigurationRefused, PlanInputUnavailable, ImportNotSupported, ReferenceNotSupported
+    ProviderRevisionUnavailable, ProviderCapabilityMismatch, UnsupportedShape, ConfigurationRefused, PlanInputUnavailable, ImportNotSupported, ReferenceNotSupported,
+    DeploymentPending, NoAppliedDeployment
 }
 
 public sealed record DurablePlanResult(DurablePlanStatus Status, DurablePlan? Plan = null, ProfileExpansionResult? ConfigurationReport = null)

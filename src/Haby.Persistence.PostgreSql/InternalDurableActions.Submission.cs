@@ -87,6 +87,21 @@ internal sealed partial class InternalDurableActions
             x.Contract.Implementation == exact.Implementation.Value), role);
     }
 
+    internal async Task CaptureRetainedSubmissionAsync(WorkloadSubmitInvocation submission, CancellationToken token)
+    {
+        await using var db = await contexts.CreateDbContextAsync(token);
+        await using var tx = await db.Database.BeginTransactionAsync(token);
+        if (submission.Graph.WorkloadUpdate?.Document.Members.All(member => member.RetainsDeployment) != true ||
+            !await submission.HasCurrentAuthorityAsync(db, typedCodecs, token))
+            throw new InvalidDataException("A retained submission requires the exact accepted Resource stage.");
+        var source = await submission.RequireSourceAsync(db, token);
+        if ((await InspectSubmittedAsync(db, source, persist: true, token, submission: submission, authorizeRetained: true)).Checkpoint is null)
+            throw new InvalidDataException("Retained submission proof unavailable.");
+        await db.SaveChangesAsync(token);
+        token.ThrowIfCancellationRequested();
+        await tx.CommitAsync(CancellationToken.None);
+    }
+
     internal async Task<WorkloadSubmissionProgress> ReadSubmissionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         InternalWorkloadConfiguration preparation, CancellationToken token, WorkloadSubmitInvocation? submission = null)
     {
@@ -164,6 +179,6 @@ internal sealed partial class InternalDurableActions
         }
         var evidence = await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation, token) || rows.Length > 0;
         return new(source.DeploymentId.ToString(), source.Generation, owner.DesiredGeneration, owner.AppliedGeneration,
-            set.Checkpoint is not null ? "submitted" : evidence ? "partial" : "notSubmitted", resources?.Id, set.Checkpoint, members);
+            set.Checkpoint is not null ? "submitted" : evidence ? "partial" : "notSubmitted", resources?.Id, set.Checkpoint, members, set.RetainedWorkloads);
     }
 }

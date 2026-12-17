@@ -57,7 +57,8 @@ internal static class DeploymentImageUpdate
             }
             else if (!WorkloadUpdateInputs.Same(previous.Inputs, target, correctiveSettings: correctiveSettings) &&
                 (correctiveSettings || previous.ApplicationVersion != targetVersion || old.ImageReference != next.ImageReference ||
-                 !WorkloadUpdateInputs.ParameterConfigurationChanged(previous.Inputs, target)))
+                 !WorkloadUpdateInputs.ParameterConfigurationChanged(previous.Inputs, target) &&
+                 !WorkloadUpdateInputs.ProfileConfigurationChanged(previous.Inputs, target)))
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             DeploymentIntents.ValidatePreparation(next, previous.Adoption is not null || previous.RetainedAdoption is not null);
             // Reconstruct the accepted old managed projection with its original bootstrap.

@@ -115,6 +115,29 @@ internal static partial class WorkloadUpdateInputs
         return Canonical(baseline) == Canonical(successor);
     }
 
+    internal static bool ProfileConfigurationChanged(DurablePlanningInputs previous, DurablePlanningInputs target)
+    {
+        if (previous.Revision != target.Revision ||
+            previous.Configuration is not { } before || target.Configuration is not { } after ||
+            !before.Manifest.Equals(after.Manifest) || !SameProviders(previous, target) ||
+            !previous.Acquisitions.Resources.SequenceEqual(target.Acquisitions.Resources) ||
+            !before.Exports.SequenceEqual(after.Exports))
+            return false;
+
+        // A renderer's defaults may change only with its implementation contract.
+        var oldDefaults = before.RenderPins.ToLookup(pin => (pin.Renderer, pin.RendererImplementation));
+        if (after.RenderPins.Any(pin => oldDefaults[(pin.Renderer, pin.RendererImplementation)]
+            .Any(saved => !saved.Defaults.Equals(pin.Defaults))))
+            return false;
+
+        // Parameter selection continues to use its existing separate UPDATE admission.
+        if (before.Parameters is not { } oldParameters) return after.Parameters is null;
+        return after.Parameters is { } newParameters && oldParameters.Environment == newParameters.Environment &&
+            oldParameters.Values.SequenceEqual(newParameters.Values) &&
+            oldParameters.Dependencies.Count == newParameters.Dependencies.Count &&
+            oldParameters.Dependencies.All(pair => newParameters.Dependencies.TryGetValue(pair.Key, out var value) && pair.Value.Equals(value));
+    }
+
     private static bool SameProviders(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         previous.Validate(); target.Validate();

@@ -130,6 +130,60 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
             pins.ToImmutableArray(), inputs.Secrets, inputs.Parameters, inputs.Exports), result);
     }
 
+    // Compare the frozen inputs that produce a recipient's documents. Assignment
+    // and option origins are audit pins and do not by themselves change delivery.
+    internal bool SameDocuments(ConfigurationPlanningSnapshot other, ManifestLocalId component,
+        IReadOnlyList<ManifestLocalId> documents)
+    {
+        if (documents.Count == 0) return true;
+        var before = Layouts.Single(layout => layout.Component == component);
+        var after = other.Layouts.Single(layout => layout.Component == component);
+        var selected = documents.ToHashSet();
+        if (!before.Documents.Select(x => x.Definition).Where(x => selected.Contains(x.Id))
+            .SequenceEqual(after.Documents.Select(x => x.Definition).Where(x => selected.Contains(x.Id))))
+            return false;
+
+        var oldStatic = before.Contributions.Select(x => x.Contribution).Where(x => selected.Contains(x.Document)).ToArray();
+        var newStatic = after.Contributions.Select(x => x.Contribution).Where(x => selected.Contains(x.Document)).ToArray();
+        if (oldStatic.Length != newStatic.Length || oldStatic.Zip(newStatic).Any(pair =>
+            pair.First.Document != pair.Second.Document || pair.First.Path != pair.Second.Path ||
+            !pair.First.Value.Equals(pair.Second.Value) ||
+            !pair.First.SecretProjections.Select(projection => (projection.Path, projection.Format, FrozenSecrets[projection.SecretRef]))
+                .SequenceEqual(pair.Second.SecretProjections.Select(projection => (projection.Path, projection.Format, other.FrozenSecrets[projection.SecretRef])))))
+            return false;
+
+        var manifest = Manifest.Spec.Components[component];
+        var parameters = manifest.Documents.Where(pair => selected.Contains(pair.Key)).Select(pair => pair.Value)
+            .OfType<NormalizedStructuredDocument>().SelectMany(document => document.ParameterProjections)
+            .Select(projection => projection.ParameterRef).ToHashSet();
+        if (!(Parameters?.Values ?? []).Where(x => x.Component == component && parameters.Contains(x.Parameter))
+            .Select(x => (x.Parameter, x.Value)).SequenceEqual((other.Parameters?.Values ?? [])
+                .Where(x => x.Component == component && parameters.Contains(x.Parameter)).Select(x => (x.Parameter, x.Value))))
+            return false;
+
+        var oldRenders = Renders(this, before).ToArray();
+        var newRenders = Renders(other, after).ToArray();
+        return oldRenders.Length == newRenders.Length && oldRenders.Zip(newRenders).All(pair =>
+            pair.First.Binding == pair.Second.Binding && pair.First.Pin == pair.Second.Pin &&
+            pair.First.Projections.SequenceEqual(pair.Second.Projections) &&
+            (pair.First.Export is { } origin
+                ? pair.Second.Export is { } target && origin.SameConnection(target)
+                : pair.Second.Export is null));
+
+        IEnumerable<(ManifestLocalId Binding, ConfigurationRenderPin Pin, ProfileProjection[] Projections, ApplicationExportSource? Export)>
+            Renders(ConfigurationPlanningSnapshot snapshot, EffectiveComponentLayout layout)
+        {
+            foreach (var (request, index) in layout.BindingRequests.Select((value, index) => (value, index)))
+            {
+                var projections = request.Projections.Where(x => selected.Contains(x.Document)).ToArray();
+                if (projections.Length == 0) continue;
+                var pin = snapshot.RenderPins.Single(x => x.Component == component && x.Request == index);
+                yield return (request.BindingId, pin with { Request = 0, OptionOrigins = ImmutableDictionary<string, ProfileOptionScope>.Empty },
+                    projections, snapshot.ExportFor(request.Binding.Target));
+            }
+        }
+    }
+
     public bool Equals(ConfigurationPlanningSnapshot? other) => other is not null &&
         ConfigurationPlanningSnapshotCodec.Encode(this) == ConfigurationPlanningSnapshotCodec.Encode(other);
     public override bool Equals(object? obj) => obj is ConfigurationPlanningSnapshot other && Equals(other);

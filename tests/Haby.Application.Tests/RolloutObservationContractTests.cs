@@ -46,6 +46,10 @@ public sealed class RolloutObservationContractTests
             {
                 Assert.Throws<InvalidDataException>(() => RolloutJson.Decode(RolloutJson.Encode(value with { Applied = true, CompletionReason = "applied" })));
                 Assert.Throws<InvalidDataException>(() => RolloutJson.Decode(RolloutJson.Encode(value with { CompletionReason = "future-success" })));
+                var retained = value with { Members = [], RetainedWorkloads = 2 };
+                Assert.Throws<InvalidDataException>(() => RolloutJson.Decode(RolloutJson.Encode(retained)));
+                Assert.Empty(RolloutJson.Decode(RolloutJson.Encode(retained), retainedWorkloads: 2, affectedWorkloads: 0).Members);
+                Assert.Throws<InvalidDataException>(() => RolloutJson.Decode(json, retainedWorkloads: 2));
             }
         }
     }

@@ -1,5 +1,6 @@
 using Haby.Application;
 using Haby.Domain;
+using ApplicationId = Haby.Domain.ApplicationId;
 using Microsoft.EntityFrameworkCore;
 
 namespace Haby.Persistence.PostgreSql;
@@ -35,6 +36,38 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
         WorkloadAcquisitionMode? workloadMode = null) =>
         planner.CreateDirectPlanAsync(environment, revision, precondition, actor, handlers, token, correctiveDeployment, acquisitions, groups, management,
             workloadMode: workloadMode);
+
+    async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateInstalledPlanAsync(EnvironmentRecordId environment,
+        ApplicationId application, string actor, CancellationToken token)
+    {
+        await using var db = await contexts.CreateDbContextAsync(token);
+        var environmentRecord = Guid.Parse(environment.ToString());
+        var installed = await (from owner in db.ApplicationDeployments.AsNoTracking()
+                               join app in db.Applications.AsNoTracking() on owner.ApplicationRecordId equals app.Id
+                               join source in db.DeploymentGenerations.AsNoTracking()
+                                    on new { owner.EnvironmentRecordId, owner.ApplicationRecordId, Deployment = owner.Id, Generation = owner.AppliedGeneration }
+                                    equals new { source.EnvironmentRecordId, source.ApplicationRecordId, Deployment = source.DeploymentId, Generation = (long?)source.Generation }
+                                    into sources
+                               from source in sources.DefaultIfEmpty()
+                               where owner.EnvironmentRecordId == environmentRecord && app.ApplicationId == application.Value
+                               select new
+                               {
+                                   owner.ApplicationRecordId,
+                                   owner.AppliedGeneration,
+                                   owner.DesiredGeneration,
+                                   Revision = (long?)source.RevisionNumber,
+                                   source.Presence
+                               }).SingleOrDefaultAsync(token);
+        if (installed is null) return new(DurablePlanStatus.NoAppliedDeployment);
+        if (installed.AppliedGeneration != installed.DesiredGeneration) return new(DurablePlanStatus.DeploymentPending);
+        if (installed.Revision is not { } revision) return new(DurablePlanStatus.PlanInputUnavailable);
+        if (installed.Presence != nameof(DesiredPresence.Present)) return new(DurablePlanStatus.NoAppliedDeployment);
+        var reference = ManifestRevisionRef.Create(ApplicationRecordId.Parse(installed.ApplicationRecordId.ToString()),
+            ManifestRevisionNumber.Create(revision));
+        // The ordinary planner repeats the generation precondition under its existing aggregate lock.
+        return await planner.CreateDirectPlanAsync(environment, reference,
+            new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(installed.DesiredGeneration)), actor, handlers, token);
+    }
 
     async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateDirectImportPlanAsync(EnvironmentRecordId environment,
         ManifestRevisionRef reference, DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions,

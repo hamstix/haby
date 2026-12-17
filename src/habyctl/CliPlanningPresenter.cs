@@ -55,6 +55,8 @@ internal static partial class PlanningPresentation
         PlanningStatus.Expired => "expired",
         PlanningStatus.PlanStale => "planStale",
         PlanningStatus.PlanInputUnavailable => "planInputUnavailable",
+        PlanningStatus.DeploymentPending => "deploymentPending",
+        PlanningStatus.NoAppliedDeployment => "noAppliedDeployment",
         PlanningStatus.ImportNotSupported => "importNotSupported",
         PlanningStatus.ReferenceNotSupported => "referenceNotSupported",
         _ => throw new InvalidDataException("Unknown server outcome.")

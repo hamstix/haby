@@ -618,9 +618,62 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.False(await read.DurableOperationAttempts.AnyAsync(x => x.DeploymentId == Guid.Parse(consumerCommit.Commit.DeploymentId)));
             }
             var afterRestart = OperatorTestCredentials.Client(restartedChannel, operatorCredential);
+            var activeGeneration = consumerCommit.Commit.Generation;
+            if (!withWorkload)
+            {
+                const string profile = """
+                    {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfile","metadata":{"id":"worker-timeout","revision":1,"variant":"steady"},
+                     "spec":{"staticContributions":{"timeout":{"documentRef":"settings","path":"/TimeoutSeconds","value":30}}}}
+                    """;
+                Assert.Equal(ProfileStatus.Created, (await afterRestart.ImportProfileAsync(new()
+                { Payload = ByteString.CopyFromUtf8(profile) })).Status);
+                const string assignment = """
+                    {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfileAssignment",
+                     "spec":{"target":{"kind":"application","applicationId":"events-worker"},
+                             "decisions":[{"kind":"use","profileRef":{"profileId":"worker-timeout","variant":"steady"}}]}}
+                    """;
+                Assert.Equal(ProfileAssignmentStatus.Created, (await afterRestart.ApplyProfileAssignmentAsync(new()
+                { Environment = "pilot", ExpectedAbsence = true, Payload = ByteString.CopyFromUtf8(assignment) })).Status);
+                var refresh = await afterRestart.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker" });
+                Assert.Equal(PlanningStatus.Planned, refresh.Status);
+                Assert.Equal(consumer, refresh.Plan.Reference);
+                Assert.Equal(export, Assert.Single(refresh.Plan.ApplicationExports));
+                Assert.Empty(refresh.Plan.Operations);
+                var accepted = await afterRestart.CommitPlanAsync(new() { PlanId = refresh.Plan.PlanId });
+                Assert.Equal(CommitStatus.Committed, accepted.Status);
+                Assert.Equal(consumerCommit.Commit.DeploymentId, accepted.Commit.DeploymentId);
+                Assert.Equal(activeGeneration + 1, accepted.Commit.Generation);
+                var refreshedExecution = await afterRestart.ExecuteGenerationAsync(new()
+                { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation });
+                Assert.Equal(GenerationExecutionStatus.Succeeded, refreshedExecution.Status);
+                Assert.False(refreshedExecution.Progress.RequiresSeparateWorkloadAdvance);
+                Assert.Equal(accepted.Commit.Generation, refreshedExecution.Progress.AppliedGeneration);
+                activeGeneration = accepted.Commit.Generation;
+                var refreshedSelector = selector.Clone();
+                refreshedSelector.Generation = activeGeneration;
+                Assert.Equal(Haby.Operator.Contracts.ConfigurationDocumentStatus.Created,
+                    (await afterRestart.MaterializeConfigurationAsync(refreshedSelector)).Status);
+                var refreshedGrant = await afterRestart.CreateConfigurationAccessAsync(new() { Selector = refreshedSelector });
+                Assert.Equal(ConfigurationAccessStatus.Created, refreshedGrant.Status);
+                var refreshedResult = await delivery.DeliverAsync(new() { RevisionId = refreshedGrant.Grant.Document.RevisionId },
+                    new Metadata { { "authorization", "Bearer " + refreshedGrant.Credential } });
+                using var refreshedJson = JsonDocument.Parse(refreshedResult.Json.Memory);
+                Assert.Equal(30, refreshedJson.RootElement.GetProperty("TimeoutSeconds"u8).GetInt32());
+                Assert.True(string.Equals(json.RootElement.GetProperty("ConnectionString"u8).GetString(),
+                    refreshedJson.RootElement.GetProperty("ConnectionString"u8).GetString(), StringComparison.Ordinal),
+                    "A configuration-only refresh must preserve the exact authorized connection.");
+                await using var verify = await factory.CreateDbContextAsync();
+                var id = Guid.Parse(consumerCommit.Commit.DeploymentId);
+                Assert.Equal(activeGeneration, await verify.ApplicationDeployments.AsNoTracking().Where(row => row.Id == id)
+                    .Select(row => row.AppliedGeneration).SingleAsync());
+                Assert.False(await verify.DurableOperationAttempts.AnyAsync(row => row.DeploymentId == id));
+                Assert.False(await verify.ActionIntents.AnyAsync(row => row.DeploymentId == id));
+                Assert.Equal(originalResourceAttempt, await ResourceAttemptAsync(verify));
+                Assert.Equal(ownership, await Ownership());
+            }
             var followup = Proposal(consumer);
             followup.Precondition = PlanningPrecondition.ExpectedGeneration;
-            followup.ExpectedGeneration = consumerCommit.Commit.Generation;
+            followup.ExpectedGeneration = activeGeneration;
             var beforeRevoke = await afterRestart.CreatePlanAsync(followup);
             Assert.Equal(PlanningStatus.Planned, beforeRevoke.Status);
             Assert.Equal(SharedCredentialRevocationOutcome.Revoked, await restarted.Services.GetRequiredService<ISharedCredentialAdministration>()

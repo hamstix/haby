@@ -3,20 +3,20 @@ using Haby.Operator.Contracts;
 namespace Haby.Cli;
 
 internal sealed record CliSubmissionMember(string Component, string Workload, string Documents, string Identity, string Publication, string Submission, string RuntimeAuthority, string? OperationId);
-internal sealed record CliSubmissionProgress(string DeploymentId, long Generation, long DesiredGeneration, long? AppliedGeneration, string Submission, string? ResourcesReadyId, string? SubmittedId, CliSubmissionMember[] Members, int Completed, int Total);
+internal sealed record CliSubmissionProgress(string DeploymentId, long Generation, long DesiredGeneration, long? AppliedGeneration, string Submission, string? ResourcesReadyId, string? SubmittedId, CliSubmissionMember[] Members, int Completed, int Total, int RetainedWorkloads);
 internal sealed record CliSubmissionData(CliSubmissionProgress? Progress, string? Stage, string? Subject, string? Reason, bool RequiresInspection);
 internal static class SubmissionPresentation
 {
     internal static CliSubmissionProgress? Progress(WorkloadSubmissionProgress? value) => value is null ? null : new(value.DeploymentId,
         value.Generation, value.DesiredGeneration, value.HasAppliedGeneration ? value.AppliedGeneration : null, value.Submission,
         value.HasResourcesReadyId ? value.ResourcesReadyId : null, value.HasSubmittedId ? value.SubmittedId : null,
-        [.. value.Members.Select(x => new CliSubmissionMember(x.Component, x.Workload, x.Documents, x.Identity, x.Publication, x.Submission, x.RuntimeAuthority, x.HasOperationId ? x.OperationId : null))], value.Completed, value.Total);
+        [.. value.Members.Select(x => new CliSubmissionMember(x.Component, x.Workload, x.Documents, x.Identity, x.Publication, x.Submission, x.RuntimeAuthority, x.HasOperationId ? x.OperationId : null))], value.Completed, value.Total, value.RetainedWorkloads);
     internal static int Exit(WorkloadSubmissionReply value)
     {
         if (value.Outcome == "submitted")
         {
             if (value.Progress is not { Submission: "submitted", HasSubmittedId: true, HasResourcesReadyId: true } p ||
-                p.Members.Count is 0 or > 512 || p.Total != p.Members.Count || p.Completed != p.Total || p.Members.Any(x => x.Submission != "confirmed") ||
+                p.RetainedWorkloads < 0 || p.Members.Count + (long)p.RetainedWorkloads is < 1 or > 512 || p.Total != p.Members.Count || p.Completed != p.Total || p.Members.Any(x => x.Submission != "confirmed") ||
                 !Guid.TryParse(p.SubmittedId, out var submitted) || submitted == Guid.Empty ||
                 !Guid.TryParse(p.ResourcesReadyId, out var resources) || resources == Guid.Empty)
                 throw new InvalidDataException("Incomplete whole-set submission proof.");

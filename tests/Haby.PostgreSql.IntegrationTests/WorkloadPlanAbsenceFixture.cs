@@ -22,7 +22,7 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
 {
     internal const string ProjectedToken = "fixture-projected-worker-token";
     private const string TokenReviewPath = "/apis/authentication.k8s.io/v1/tokenreviews";
-    private sealed record ExpectedTokenReview(string Audience, string Namespace, string Name, string Uid);
+    private sealed record ExpectedTokenReview(string Audience, string Namespace, string Name, string Uid, string Token, string Pod);
 
     private readonly WebApplication backend;
     private readonly X509Certificate2 certificate;
@@ -74,8 +74,9 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
 
     internal void ExpectMissing(string path) => Assert.True(namedReads.TryAdd(path, 0));
 
-    internal void ExpectTokenReview(string audience, string accountNamespace, string accountName, string accountUid) =>
-        Assert.Null(Interlocked.CompareExchange(ref expectedTokenReview, new(audience, accountNamespace, accountName, accountUid), null));
+    internal void ExpectTokenReview(string audience, string accountNamespace, string accountName, string accountUid,
+        string token = ProjectedToken, string pod = "fixture-worker-pod") =>
+        Assert.Null(Interlocked.CompareExchange(ref expectedTokenReview, new(audience, accountNamespace, accountName, accountUid, token, pod), null));
 
     internal void AssertTokenReviewed(int expected = 1)
     {
@@ -157,7 +158,7 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
         catch (JsonException) { return false; }
 
         if (request is not { ApiVersion: "authentication.k8s.io/v1", Kind: "TokenReview", Spec: { } spec } ||
-            spec.Token != ProjectedToken || spec.Audiences is not [var audience] || audience != expected.Audience ||
+            spec.Token != expected.Token || spec.Audiences is not [var audience] || audience != expected.Audience ||
             !ReferenceEquals(Interlocked.CompareExchange(ref expectedTokenReview, null, expected), expected))
             return false;
 
@@ -176,8 +177,8 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
                     Uid = expected.Uid,
                     Extra = new Dictionary<string, IList<string>>
                     {
-                        ["authentication.kubernetes.io/pod-name"] = ["fixture-worker-pod"],
-                        ["authentication.kubernetes.io/pod-uid"] = ["fixture-worker-pod-uid"]
+                        ["authentication.kubernetes.io/pod-name"] = [expected.Pod],
+                        ["authentication.kubernetes.io/pod-uid"] = [expected.Pod + "-uid"]
                     }
                 }
             }

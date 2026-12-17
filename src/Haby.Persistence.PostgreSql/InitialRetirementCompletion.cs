@@ -22,7 +22,7 @@ internal static class InitialRetirementCompletion
     {
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
         if (graph.Retirement is { } initial) return initial.Document.Targets;
-        var members = graph.WorkloadUpdate?.Document.Members.Select(x => (x.Component, x.Workload, Documents: x.PrepareDocuments)) ??
+        var members = graph.WorkloadUpdate?.Document.Members.Where(x => !x.RetainsDeployment).Select(x => (x.Component, x.Workload, Documents: x.PrepareDocuments)) ??
             graph.Correction?.Document.Members.Select(x => (x.Component, x.Workload, x.Documents)) ?? throw new InvalidDataException("Frozen completion inventory required.");
         var inputs = source.Inputs();
         return members.Select(member =>
