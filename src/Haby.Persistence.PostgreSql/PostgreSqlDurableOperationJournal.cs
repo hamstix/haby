@@ -32,6 +32,15 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         {
             var id = Guid.Parse(deployment.ToString());
             var registrations = outputContracts.ToArray(); var typedCodecs = (codecs ?? []).ToArray();
+            if (!internalResourceStage && DeploymentExecutionScope.Current is not null)
+            {
+                await using var exact = await contexts.CreateDbContextAsync(cancellationToken);
+                var source = await exact.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(row =>
+                    row.DeploymentId == id && row.Generation == generation.Value, cancellationToken);
+                if (source is { InternalEffects: true } &&
+                    InternalResourceStage.HasReferenceReintroductions(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson)))
+                    internalResourceStage = true;
+            }
             if (internalResourceStage)
             {
                 await using var check = await contexts.CreateDbContextAsync(cancellationToken);
@@ -88,7 +97,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             var internalStage = source.InternalEffects;
             var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
             var inputs = source.Inputs();
-            var usualStage = InternalResourceStage.IsInitialWithResources(inputs, graph);
+            var usualStage = InternalResourceStage.HasResourceOperations(inputs, graph);
             var executionStage = internalStage && ScopedWorkloadExecution(source, inputs, graph);
             if (internalStage && !usualStage && !executionStage) return false;
             if (owner?.AppliedGeneration >= generation.Value)
@@ -121,7 +130,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         if (gen is null) return null;
         var inputs = gen.Inputs();
         var graph = DurableOperationGraphCodec.Decode(gen.GraphJson);
-        var resourceStage = InternalResourceStage.IsInitialWithResources(inputs, graph);
+        var resourceStage = InternalResourceStage.HasResourceOperations(inputs, graph);
         var executionStage = ScopedWorkloadExecution(gen, inputs, graph);
         var directSuccessor = await context.Set<UnusedWorkloadSupersessionRow>().AsNoTracking()
             .Where(x => x.DeploymentId == id && x.Generation == generation.Value)
@@ -187,7 +196,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
     private static bool ScopedWorkloadExecution(DeploymentGenerationRow source, DurablePlanningInputs inputs, DurableOperationGraph graph) =>
         DeploymentExecutionScope.Current is { } scope && scope.DeploymentId == source.DeploymentId &&
         scope.Generation == source.Generation && source.InternalEffects &&
-        (InternalResourceStage.IsInitialWithResources(inputs, graph) ||
+        (InternalResourceStage.HasResourceOperations(inputs, graph) ||
             InternalResourceStage.IsEmpty(inputs, graph) || graph.Retirement?.Document.Shape == "ResourceBaseline" ||
             graph.WorkloadUpdate is not null || graph.Correction is not null);
 
@@ -402,7 +411,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         if (joined is null) return null;
         var graph = DurableOperationGraphCodec.Decode(joined.gen.GraphJson);
         var inputs = joined.gen.Inputs();
-        if (joined.gen.InternalEffects && (!InternalResourceStage.IsInitialWithResources(inputs, graph) || graph.Nodes.All(n => n.Id != key.OperationId))) return null;
+        if (joined.gen.InternalEffects && (!InternalResourceStage.HasResourceOperations(inputs, graph) || graph.Nodes.All(n => n.Id != key.OperationId))) return null;
         var node = graph.Nodes.Single(n => n.Id == key.OperationId);
         // Historical metadata retains its original provenance; active execution is fenced separately.
         var management = await context.ResourceManagement.AsNoTracking().SingleOrDefaultAsync(x => x.Deployment == deployment &&

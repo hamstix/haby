@@ -32,7 +32,7 @@ public sealed partial class ManifestCatalogDbContext
             e.Property(x => x.Resource).HasColumnName("resource_local_id").HasMaxLength(63);
             e.Property(x => x.Association).HasColumnName("association_id");
             e.Property(x => x.SharingJson).HasColumnName("sharing_json");
-            e.HasIndex(x => new { x.Provider, x.Environment, x.Application, x.Resource, x.Namespace }).IsUnique();
+            e.HasIndex(x => new { x.Provider, x.Environment, x.Application, x.Resource, x.Namespace, x.Association }).IsUnique();
             e.HasOne<ProviderInstanceRow>().WithMany().HasForeignKey(x => x.Provider).OnDelete(DeleteBehavior.Restrict);
             e.HasOne<ResourceManagementRow>().WithMany().HasForeignKey(x => x.Association).OnDelete(DeleteBehavior.Restrict);
         });
@@ -81,11 +81,33 @@ public sealed partial class ManifestCatalogDbContext
             var own = claim.SharingJson is null ? null : await ReadSharingParticipantAsync(claim, true, asynchronous, token);
             if (claim.SharingJson is not null && own is null) throw new ResourceIdentityConflictException();
             var stored = asynchronous ? await duplicates.ToArrayAsync(token) : duplicates.ToArray();
+            var graph = DurableOperationGraphCodec.Decode(source!.GraphJson);
+            var prior = graph.WorkloadUpdate?.Document.ReferenceReintroductions?.SingleOrDefault(item => item.Resource == claim.Resource);
+            if (prior is not null)
+            {
+                if (!asynchronous || !InternalResourceStage.HasReferenceReintroductions(original, graph))
+                    throw new ResourceIdentityConflictException();
+                var frozen = await ResourceIdentityClaims.AsNoTracking().Where(item => item.Association == prior.Association)
+                    .Take(1025).ToArrayAsync(token);
+                var proposed = claims.Where(item => item.Association == claim.Association).ToArray();
+                if (frozen.Length is 0 or > 1024 || frozen.Length != proposed.Length ||
+                    frozen.Any(old => proposed.Count(item => item.Provider == old.Provider && item.Environment == old.Environment &&
+                        item.Application == old.Application && item.Resource == old.Resource && item.Namespace == old.Namespace &&
+                        item.Value == old.Value && item.SharingJson == old.SharingJson) != 1))
+                    throw new ResourceIdentityConflictException();
+            }
             foreach (var peer in stored.Concat(claims.Where(x => !ReferenceEquals(x, claim) && x.Provider == claim.Provider && x.Namespace == claim.Namespace &&
                 (x.Value == claim.Value || x.Environment == claim.Environment && x.Application == claim.Application && x.Resource == claim.Resource))))
             {
-                if (peer.Environment == claim.Environment && peer.Application == claim.Application && peer.Resource == claim.Resource ||
-                    own is null || peer.SharingJson is null || peer.Environment != claim.Environment)
+                if (peer.Environment == claim.Environment && peer.Application == claim.Application && peer.Resource == claim.Resource)
+                {
+                    if (asynchronous && prior is not null && !claims.Contains(peer) && peer.Value == claim.Value &&
+                        peer.SharingJson == claim.SharingJson &&
+                        await IsSupersededReferenceClaimAsync(association, peer.Association, prior, source.Generation, token))
+                        continue;
+                    throw new ResourceIdentityConflictException();
+                }
+                if (own is null || peer.SharingJson is null || peer.Environment != claim.Environment)
                     throw new ResourceIdentityConflictException();
                 var other = await ReadSharingParticipantAsync(peer, claims.Contains(peer), asynchronous, token);
                 if (other is null || !CompatibleSharing(own, other)) throw new ResourceIdentityConflictException();
@@ -97,6 +119,23 @@ public sealed partial class ManifestCatalogDbContext
                 (x.Value == reservation.Value || x.Environment == reservation.EnvironmentRecordId && x.Application == reservation.ApplicationRecordId && x.Resource == reservation.ResourceLocalId));
             if (asynchronous ? await conflicts.AnyAsync(token) : conflicts.Any()) throw new ResourceIdentityConflictException();
         }
+    }
+
+    private async Task<bool> IsSupersededReferenceClaimAsync(ResourceManagementRow current,
+        Guid previousAssociation, WorkloadReferenceRetirement prior, long targetGeneration, CancellationToken token)
+    {
+        var owner = await ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(row => row.Id == current.Deployment &&
+            row.DesiredGeneration == targetGeneration && row.EnvironmentRecordId == current.Environment &&
+            row.ApplicationRecordId == current.Application, token);
+        if (owner?.AppliedGeneration is not { } applied || applied >= targetGeneration ||
+            !await ResourceManagementHeads.AnyAsync(row => row.Management == current.Id && row.Environment == current.Environment &&
+                row.Application == current.Application && row.Resource == current.Resource, token)) return false;
+        var old = await ResourceManagement.AsNoTracking().SingleOrDefaultAsync(row => row.Id == previousAssociation &&
+            row.Deployment == current.Deployment && row.Environment == current.Environment && row.Application == current.Application &&
+            row.Resource == current.Resource && row.SourceGeneration <= prior.SourceGeneration, token);
+        if (old is null || old.SourceGeneration == prior.SourceGeneration && old.Id != prior.Association) return false;
+        var retired = await ReferenceRetirementAuthority.CompletedRetirementAsync(this, old, applied, token);
+        return retired is not null && (old.Id != prior.Association || retired == prior);
     }
 }
 

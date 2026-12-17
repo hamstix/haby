@@ -89,26 +89,38 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     }
 
     internal async Task<bool> OperatorWorkloadShapeAsync(ManifestCatalogDbContext db, DeploymentPlanningProposal change,
-        ApplicationDeploymentRow? owner, DurablePlanningInputs inputs, DurableOperationGraph graph, CancellationToken token, bool unusedReplacement = false)
+        ApplicationDeploymentRow? owner, DurablePlanningInputs inputs, DurableOperationGraph graph, CancellationToken token, bool unusedReplacement = false,
+        IReadOnlyList<WorkloadReferenceRetirement>? referenceRetirements = null,
+        IReadOnlyList<WorkloadReferenceRetirement>? referenceReintroductions = null)
     {
         var spec = inputs.Providers.Declaration.Spec;
         if (!spec.Components.Values.Any(x => x.Workloads.Count > 0) || graph.RetainedResources.Count != 0 || graph.Correction is not null) return false;
         if (owner is null)
             return (unusedReplacement || change.ExpectedAbsence && change.ExpectedGeneration is null) && (InternalResourceStage.IsEmpty(inputs, graph) || InternalResourceStage.IsInitialWithResources(inputs, graph)) &&
                 !await db.CurrentResourceManagement.AnyAsync(x => x.Environment == change.EnvironmentRecordId && x.Application == change.ApplicationRecordId, token);
-        if (graph.Nodes.Count != 0) return false;
+        var reintroducing = InternalResourceStage.HasReferenceReintroductions(inputs, graph, referenceReintroductions);
+        if (graph.Nodes.Count != 0 && !reintroducing) return false;
         var sourceGeneration = unusedReplacement ? owner.AppliedGeneration : owner.DesiredGeneration;
         if (change.ExpectedAbsence || change.ExpectedGeneration != owner.DesiredGeneration || owner.AppliedGeneration != sourceGeneration || sourceGeneration is null ||
             graph.Baseline is not { } baseline || baseline.Deployment.ToString() != owner.Id.ToString() || baseline.Generation != sourceGeneration ||
-            graph.ReusedResources.Count != spec.Resources.Count || graph.ReusedResources.Any(x => x.Reintroduced)) return false;
+            !reintroducing && graph.ReusedResources.Count != spec.Resources.Count || graph.ReusedResources.Any(x => x.Reintroduced)) return false;
         var previous = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == owner.Id && x.Generation == sourceGeneration, token);
         if (previous is null || baseline.Fingerprint != previous.Fingerprint) return false;
         // Initial planning calls this before the immutable UPDATE inventory is attached.
         // The exact persisted Applied Workload baseline establishes the mode; the
         // typed image-only comparator below remains mandatory before storing a Plan.
         if (previous.InternalEffects)
-            return previous.Inputs().Providers.Declaration.Spec.Resources.Keys.ToHashSet().SetEquals(spec.Resources.Keys) &&
+        {
+            referenceRetirements ??= graph.WorkloadUpdate?.Document.ReferenceRetirements;
+            referenceReintroductions ??= graph.WorkloadUpdate?.Document.ReferenceReintroductions;
+            var remaining = previous.Inputs().Providers.Declaration.Spec.Resources.Keys.ToHashSet();
+            foreach (var retirement in referenceRetirements ?? [])
+                if (!remaining.Remove(ManifestLocalId.Create(retirement.Resource))) return false;
+            foreach (var reintroduction in referenceReintroductions ?? [])
+                if (!remaining.Add(ManifestLocalId.Create(reintroduction.Resource))) return false;
+            return remaining.SetEquals(spec.Resources.Keys) &&
                 await HasAppliedBaselineProofAsync(db, owner.Id, sourceGeneration.Value, token);
+        }
         if (graph.WorkloadUpdate is not null || spec.Resources.Count == 0) return false;
         var old = previous.Inputs().Providers.Declaration.Spec;
         var oldGraph = DurableOperationGraphCodec.Decode(previous.GraphJson);

@@ -16,6 +16,8 @@ internal sealed record CliPlan(string PlanId, string EnvironmentRecordId, string
     public CliApplicationExport[]? ApplicationExports { get; init; }
     public CliReusedResource[] ReusedResources { get; init; } = [];
     public CliReusedResource[] RetainedResources { get; init; } = [];
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public CliReusedResource[]? RetiringReferences { get; init; }
 }
 internal sealed record CliApplicationExport(string OwnerApplicationId, string ExportId, string Contract, string Access);
 internal sealed record CliWorkloadAcquisition(string Format, JsonElement Preview);
@@ -91,6 +93,7 @@ internal static partial class PlanningPresentation
             WorkloadDescription = WorkloadReview(plan.WorkloadDescription),
             ReusedResources = Reuse(plan.ReusedResources),
             RetainedResources = Reuse(plan.RetainedResources),
+            RetiringReferences = plan.RetiringReferences.Count == 0 ? null : Reuse(plan.RetiringReferences),
             Correction = Correction(plan.Correction),
             WorkloadAcquisitions = WorkloadAcquisitions(plan.WorkloadAdoption),
             ApplicationExports = plan.ApplicationExports.Count == 0 ? null : plan.ApplicationExports.Select(export =>
@@ -192,6 +195,9 @@ internal sealed partial class CliTextPresenter
                 _output.WriteLine($"Reuse Resource: {resource.ResourceId}; reintroduced: {resource.Reintroduced}; management: {resource.ManagementId}; original generation: {resource.SourceGeneration}");
             foreach (var resource in plan.RetainedResources)
                 _output.WriteLine($"Retain Resource: {resource.ResourceId}; management: {resource.ManagementId}; original generation: {resource.SourceGeneration}; no external deletion or drift check");
+            if (plan.RetiringReferences is { } retiring)
+                foreach (var resource in retiring)
+                    _output.WriteLine($"Retire Reference: {resource.ResourceId}, association {resource.ManagementId}, original generation {resource.SourceGeneration}, at safe Applied completion");
             if (plan.ApplicationExports is { } exports)
                 foreach (var export in exports)
                     _output.WriteLine($"Application export: {export.OwnerApplicationId}/{export.ExportId}; contract: {export.Contract}; access: {export.Access}");

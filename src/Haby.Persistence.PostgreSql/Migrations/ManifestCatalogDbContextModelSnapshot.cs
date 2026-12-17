@@ -2529,7 +2529,7 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
                     b.HasIndex("Association");
 
-                    b.HasIndex("Provider", "Environment", "Application", "Resource", "Namespace")
+                    b.HasIndex("Provider", "Environment", "Application", "Resource", "Namespace", "Association")
                         .IsUnique();
 
                     b.ToTable("resource_identity_claims", (string)null);

@@ -27,6 +27,7 @@ internal sealed record WorkloadUpdateObject(Guid ManagedIdentity, string Role, s
 internal sealed record WorkloadUpdateBinding(Guid Id, Guid ManagedIdentity, Guid Token, string Contract, int Format, string Payload);
 internal sealed record WorkloadUpdatePublication(Guid Permission, Guid Binding, Guid Revision, Guid PermissionToken,
     Guid BindingToken, string Request, Guid Receipt, string ReceiptHash);
+internal sealed record WorkloadReferenceRetirement(string Resource, Guid Association, long SourceGeneration, string EvidenceFingerprint);
 internal sealed record WorkloadUpdateDocument(int Version, Guid Deployment, long BaselineGeneration, long TargetGeneration, Guid Plan,
     string Fingerprint, Guid Completion, string CompletionHash, WorkloadUpdateMember[] Members,
     WorkloadUpdateObject[] RetainedObjects, WorkloadUpdateBinding[] RetainedBindings,
@@ -34,6 +35,10 @@ internal sealed record WorkloadUpdateDocument(int Version, Guid Deployment, long
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? ReplacedDesiredGeneration { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkloadReferenceRetirement[]? ReferenceRetirements { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkloadReferenceRetirement[]? ReferenceReintroductions { get; init; }
 }
 
 internal sealed class WorkloadUpdateInventory
@@ -53,6 +58,16 @@ internal sealed class WorkloadUpdateInventory
             document.Members.Any(x => x.ManagedIdentity == Guid.Empty || x.Attempt == Guid.Empty || x.Delta is null || x.PrepareDocuments is null) ||
             document.Members.Select(x => (x.Component, x.Workload)).Distinct().Count() != document.Members.Length)
             throw new InvalidDataException("Invalid Workload update inventory.");
+        if (document.ReferenceRetirements is not null && document.ReferenceReintroductions is not null ||
+            (document.ReferenceRetirements ?? document.ReferenceReintroductions) is { } references &&
+            (references.Length is < 1 or > 256 || document.ReplacedDesiredGeneration is not null ||
+                document.TargetGeneration != document.BaselineGeneration + 1 ||
+                references.Any(x => x is null || x.Association == Guid.Empty || x.SourceGeneration < 1 ||
+                    x.SourceGeneration > document.BaselineGeneration || !InitialRetirementInventory.Hash(x.EvidenceFingerprint) ||
+                    x.Resource != ManifestLocalId.Create(x.Resource).Value) ||
+                references.Select(x => x.Association).Distinct().Count() != references.Length ||
+                !references.Select(x => x.Resource).SequenceEqual(references.Select(x => x.Resource).Distinct().Order(StringComparer.Ordinal))))
+            throw new InvalidDataException("Invalid Reference retirement inventory.");
         json = JsonSerializer.Serialize(document, WorkloadUpdateMetadata.Default.WorkloadUpdateDocument);
         if (Encoding.UTF8.GetByteCount(json) > 1_048_576) throw new InvalidDataException("Workload update inventory exceeds bound.");
     }

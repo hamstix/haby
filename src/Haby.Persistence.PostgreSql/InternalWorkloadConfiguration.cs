@@ -36,7 +36,9 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
             selection = await SelectAsync(db, source, token); // Validate ALL subjects before preparing any document.
             if (submission is null && await DurableAggregateCompletion.ReadAsync(db, source, token, true) is null)
             {
-                if (InternalResourceStage.IsInitialObservedAcquisition(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson)))
+                var inputs = source.Inputs();
+                var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+                if (InternalResourceStage.IsInitialObservedAcquisition(inputs, graph) || InternalResourceStage.HasReferenceReintroductions(inputs, graph))
                     throw new InvalidDataException("Explicit Resource-stage proof is required before Workload advance.");
                 // Reuse the ordinary completion boundary, including bounded Resource validation.
                 var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, source.DeploymentId, source.Generation,

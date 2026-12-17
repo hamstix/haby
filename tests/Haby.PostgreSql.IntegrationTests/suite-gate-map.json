@@ -6,7 +6,7 @@
   "nativePerPlatform": 112,
   "regularFullRetainsQualification": false,
   "nightlyAndReleaseRetainFullQualification": true,
-  "currentPostgresql": 1489,
+  "currentPostgresql": 1490,
   "currentFast": 2358,
   "currentKubernetesApiObjects": 29,
   "currentKubernetesDurableActions": 36,
@@ -233,6 +233,7 @@
     {"method":"Haby.PostgreSql.IntegrationTests.PostgreSqlPairImportTests.Cross_revision_cancelled_commit_rolls_back_owner_and_supersession_before_retry","case":"ffd67cd43bca9e225b954568e8343a79a8cc75ee03f030a71df29ea1f07a51c3","suite":"functional","gate":"postgresql-integration","trigger":"relevant-merge-nightly-full-release","addedFor296":true},
 
     {"method":"Haby.PostgreSql.IntegrationTests.PostgreSqlPairImportTests.Public_precommit_import_correction_accepts_corrected_revision_after_failed_plan_and_preserves_history","case":"ee85a234c8e1fd6e93fbbe05cab46654da6506b71778a7d344b98d813888929f","suite":"functional","gate":"postgresql-integration","trigger":"relevant-merge-nightly-full-release","addedFor296":true},
+    {"method":"Haby.PostgreSql.IntegrationTests.SharedReferenceDeliveryTests.Public_managed_Workload_can_plan_removing_one_of_two_References","case":"253e2c5552ec35bff50960285f1ae186feee4badb361a1278e5f0f9b95261597","suite":"functional","gate":"postgresql-integration","trigger":"relevant-merge-nightly-full-release","addedFor301":true},
     {"method":"Haby.PostgreSql.IntegrationTests.SharedReferenceDeliveryTests.Exact_Reference_preparation_inspection_preserves_target_proof_after_interruption","case":"a95710afe7fcb4e2968fdc145e972477c68943da11d409c8091d13fdac2b6080","suite":"functional","gate":"postgresql-integration","trigger":"relevant-merge-nightly-full-release","addedFor275":true},
     {"method":"Haby.PostgreSql.IntegrationTests.SharedReferenceDeliveryTests.Exact_Reference_preparation_inspection_preserves_target_proof_after_interruption","case":"dace6f74fad7cd9fe9a35224c5f64239fc27c6c05c444cf80a160e433b942400","suite":"functional","gate":"postgresql-integration","trigger":"relevant-merge-nightly-full-release","addedFor275":true},
 

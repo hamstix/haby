@@ -71,6 +71,8 @@ internal static class InitialRetirementAuthority
             throw new InvalidDataException("Combined retirement history payload exceeds bound.");
         var rows = await query.OrderBy(x => x.Generation).Take(InitialRetirementInventory.MaximumHistory + 1).ToArrayAsync(token);
         if (rows.Length != through || rows.Where((x, i) => x.Generation != i + 1).Any()) throw new InvalidDataException("Complete prior history required.");
+        var applied = await db.ApplicationDeployments.AsNoTracking().Where(owner => owner.Id == deployment)
+            .Select(owner => owner.AppliedGeneration).SingleAsync(token);
         var result = new List<InitialRetirementHistory>();
         foreach (var row in rows)
         {
@@ -84,7 +86,10 @@ internal static class InitialRetirementAuthority
                 plan.RevisionNumber != row.RevisionNumber || commit.PlanId != row.PlanId || commit.DeploymentId != row.DeploymentId ||
                 commit.Generation != row.Generation || commit.ActorId != row.ActorId || commit.CommittedAt != row.AcceptedAt)
                 throw new InvalidDataException("Accepted Resource-only history mismatch.");
-            var proof = await DurableAggregateCompletion.ReadAsync(db, row, token) ?? throw new InvalidDataException("Applied baseline proof required.");
+            // The original Resource-only checkpoint is immutable. Its historical Reference
+            // associations prove provenance here, while delivery requires the exact active head.
+            var proof = await DurableAggregateCompletion.ReadAsync(db, row, token, referenceHistory: applied > row.Generation)
+                ?? throw new InvalidDataException("Applied baseline proof required.");
             result.Add(new(row.Generation, row.PlanId, row.RevisionNumber, row.Fingerprint, proof.Id,
                 ResourcesReadyCheckpointCodec.Hash(ResourcesReadyCheckpointCodec.Encode(proof))));
         }

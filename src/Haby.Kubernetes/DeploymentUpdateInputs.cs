@@ -20,6 +20,83 @@ internal static partial class WorkloadUpdateInputs
             Semantic(Snapshot(target), correctiveSettings);
     }
 
+    internal static bool SameAfterReferenceRemoval(DurablePlanningInputs previous, DurablePlanningInputs target,
+        IReadOnlyList<string> removed)
+    {
+        previous.Validate();
+        target.Validate();
+        var ids = removed.Select(ManifestLocalId.Create).ToHashSet();
+        var providerEntries = previous.Providers.Entries.Where(x => x.Key is not ProviderInput.Resource resource || !ids.Contains(resource.Id)).ToArray();
+        if (previous.Environment != target.Environment || previous.EnvironmentKey != target.EnvironmentKey ||
+            previous.Revision.ApplicationRecordId != target.Revision.ApplicationRecordId ||
+            providerEntries.Length != target.Providers.Entries.Count ||
+            providerEntries.Any(x => !target.Providers.Entries.TryGetValue(x.Key, out var actual) || actual != x.Value) ||
+            !previous.Acquisitions.Resources.Where(x => !ids.Contains(x.Resource)).SequenceEqual(target.Acquisitions.Resources) ||
+            ids.Any(x => previous.Acquisitions.Resource(x).Mode != ResourceAcquisitionMode.Reference ||
+                target.Providers.Declaration.Spec.Resources.ContainsKey(x)))
+            return false;
+
+        var before = Snapshot(previous);
+        var after = Snapshot(target);
+        var previousSpec = previous.Providers.Declaration.Spec;
+        var targetSpec = target.Providers.Declaration.Spec;
+        var deletedBindings = new HashSet<(string Component, string Binding)>();
+        var replacedBindings = new HashSet<(string Component, string Binding)>();
+        foreach (var id in ids) before["manifest"]!["spec"]!["resources"]!.AsObject().Remove(id.Value);
+        foreach (var (componentId, component) in previousSpec.Components)
+        {
+            if (!targetSpec.Components.TryGetValue(componentId, out var next)) return false;
+            foreach (var (bindingId, binding) in component.Bindings)
+            {
+                if (binding.Target is not NormalizedLocalResourceTarget local || !ids.Contains(local.ResourceRef)) continue;
+                var beforeBinding = before["manifest"]!["spec"]!["components"]![componentId.Value]!["bindings"]!.AsObject();
+                if (!next.Bindings.TryGetValue(bindingId, out var replacement))
+                {
+                    beforeBinding.Remove(bindingId.Value);
+                    deletedBindings.Add((componentId.Value, bindingId.Value));
+                    continue;
+                }
+                if (replacement.Target is not NormalizedLocalResourceTarget selected ||
+                    target.Acquisitions.Resource(selected.ResourceRef).Mode != ResourceAcquisitionMode.Reference) return false;
+                var afterBinding = after["manifest"]!["spec"]!["components"]![componentId.Value]!["bindings"]![bindingId.Value]!;
+                beforeBinding[bindingId.Value]!["target"] = afterBinding["target"]!.DeepClone();
+                replacedBindings.Add((componentId.Value, bindingId.Value));
+            }
+        }
+        NormalizeReferenceRequests(before, deletedBindings, replacedBindings);
+        NormalizeReferenceRequests(after, deletedBindings, replacedBindings);
+        // Keep ordinary Workload properties, document definitions, expansions and unaffected renderer pins exact.
+        return Canonical(before) == Canonical(after);
+    }
+
+    private static void NormalizeReferenceRequests(JsonObject root, HashSet<(string Component, string Binding)> deleted,
+        HashSet<(string Component, string Binding)> replaced)
+    {
+        var pins = root["renderPins"]!.AsArray();
+        foreach (var layout in root["layouts"]!.AsArray())
+        {
+            var component = (string)layout!["component"]!;
+            var requests = layout["requests"]!.AsArray();
+            var identities = requests.Select(request => (string)request!["binding"]!).ToArray();
+            foreach (var pin in pins.Where(pin => (string?)pin!["component"] == component).ToArray())
+            {
+                var binding = identities[(int)pin!["request"]!];
+                if (deleted.Contains((component, binding))) pins.Remove(pin);
+                else
+                {
+                    pin["request"] = binding;
+                    if (replaced.Contains((component, binding)))
+                    {
+                        pin.AsObject().Remove("resourceLocalId");
+                        pin.AsObject().Remove("producer");
+                    }
+                }
+            }
+            foreach (var request in requests.Where(request => deleted.Contains((component, (string)request!["binding"]!))).ToArray())
+                requests.Remove(request);
+        }
+    }
+
     internal static bool ParameterConfigurationChanged(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         if (previous.Revision != target.Revision ||

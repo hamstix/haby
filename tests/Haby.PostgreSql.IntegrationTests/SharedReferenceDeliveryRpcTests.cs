@@ -17,7 +17,8 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class SharedReferenceDeliveryTests
 {
-    private static async Task<WebApplication> DeliveryHost(Scenario scenario, InternalDurableActions actions, bool ordinary = false)
+    private static async Task<WebApplication> DeliveryHost(Scenario scenario, InternalDurableActions? actions, bool ordinary = false,
+        Action<IServiceCollection>? configure = null)
     {
         var rendering = new Rendering(scenario.Boundary);
         var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection,
@@ -40,8 +41,10 @@ public sealed partial class SharedReferenceDeliveryTests
             services.RemoveAll<IRuntimeAuthenticator>();
             services.AddSingleton<IRuntimeAuthenticator, ExactRuntimeIdentity>();
             // Real catalog origin verification, with the same closed test-only identity I/O backend.
-            services.AddSingleton<IRuntimeIdentityStore>(p => new PostgreSqlRuntimeIdentityStore(p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), actions));
+            services.AddSingleton<IRuntimeIdentityStore>(p => new PostgreSqlRuntimeIdentityStore(
+                p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), actions ?? p.GetRequiredService<InternalDurableActions>()));
             services.AddDbContextFactory<ManifestCatalogDbContext>(o => o.AddInterceptors(scenario.Boundary));
+            configure?.Invoke(services);
         });
         try { await OperatorTestCredentials.StartWithIssuedOperatorAsync(host); return host; }
         catch { await host.DisposeAsync(); throw; }

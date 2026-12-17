@@ -35,11 +35,11 @@ public sealed partial class DurableDeploymentPlanningTests
         public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) => adapter.CaptureConfirmedObject(previous, intent, receipt);
         public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string version, ProviderInput.Workload subject) =>
             adapter.CaptureCorrection(previous, previousVersion, target, version, subject);
-        private static InternalActionResult Confirm(string payload, bool observation)
+        private InternalActionResult Confirm(string payload, bool observation)
         {
             var intent = DeploymentIntents.Decode(payload);
             return new(InternalActionOutcome.Confirmed, "fixture-confirmed", DeploymentIntents.Encode(new DeploymentReceipt(4, intent.Binding,
-                intent.Namespace, intent.Name, intent.Owner, intent.ManagedWorkload, intent.TargetGeneration, intent.Operation, intent.ExpectedUid!, 2,
+                intent.Namespace, intent.Name, intent.Owner, intent.ManagedWorkload, intent.TargetGeneration, intent.Operation, intent.ExpectedUid!, checked(Writes + 1),
                 intent.Target, observation ? ConfirmationSource.Observation : ConfirmationSource.Response)));
         }
         public ValueTask<InternalActionResult> ExecuteAsync(InternalActionContext context, string payload, CancellationToken token)

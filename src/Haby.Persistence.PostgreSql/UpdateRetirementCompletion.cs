@@ -13,7 +13,7 @@ internal sealed record RetirementCatalog(ManagedObjectStateRow[] Objects, Runtim
 internal sealed record ObjectTransitionSnapshot(int Version, Guid Deployment, long Generation, string InputFingerprint,
     ManagedObjectStateRow[] Objects);
 internal sealed record WorkloadRetirementInputs(string Fingerprint, long? PriorApplied, int MemberCount,
-    WorkloadUpdatePublication[] ObsoletePublications);
+    WorkloadUpdatePublication[] ObsoletePublications, WorkloadReferenceRetirement[] ReferenceRetirements);
 
 /// <summary>Immutable update completion evidence. No current-rights inference from historical proof.</summary>
 internal static partial class UpdateRetirementCompletion
@@ -22,12 +22,16 @@ internal static partial class UpdateRetirementCompletion
     {
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
         if (graph.WorkloadUpdate is { } update)
-            return new(update.Fingerprint, update.Document.BaselineGeneration, update.Document.Members.Length, update.Document.ObsoletePublications);
+        {
+            var workload = update.Document;
+            return new(update.Fingerprint, workload.BaselineGeneration, workload.Members.Length, workload.ObsoletePublications,
+                workload.ReferenceRetirements ?? []);
+        }
         var correction = graph.Correction ?? throw new InvalidDataException("Frozen Workload transition inventory required.");
         var document = correction.Document;
         return new(correction.Fingerprint, document.LastApplied, document.Members.Length,
             document.Publications.Where(x => x.Status == "Published").Select(x => new WorkloadUpdatePublication(x.Permission, x.Binding, x.Revision, x.Token,
-                document.Bindings.Single(binding => binding.Id == x.Binding).Token, x.LastRequest, x.Receipt, x.ReceiptHash)).ToArray());
+                document.Bindings.Single(binding => binding.Id == x.Binding).Token, x.LastRequest, x.Receipt, x.ReceiptHash)).ToArray(), []);
     }
     internal const string Started = "RetirementStarted";
     private const string ObjectTransitions = "ObjectTransitions";
@@ -50,6 +54,12 @@ internal static partial class UpdateRetirementCompletion
             proof.Recipients is null || !proof.Recipients.Select(x => x.Subject).SequenceEqual(InitialRetirementCompletion.CompletionTargets(source).Select(x => x.Subject)) ||
             proof.Recipients.Any(x => !x.Observation.Absent || x.Observation.Evidence is null))
             throw new InvalidDataException("Update completion origin mismatch.");
+        if (inventory.ReferenceRetirements.Length > 0)
+        {
+            var closed = inventory.ReferenceRetirements.Select(item => item.Association).ToArray();
+            if (await db.ResourceManagementHeads.AnyAsync(row => closed.Contains(row.Management), token))
+                throw new InvalidDataException("A completed Reference retirement still has an active association.");
+        }
         await InitialRetirementCompletion.RequireResourcesAsync(db, source, proof.ResourcesReady, proof.ResourcesHash, token);
         await InitialRetirementCompletion.RequireCheckpointAsync(db, source, "WorkloadsSubmitted", proof.Submitted, proof.SubmittedHash, token);
         await InitialRetirementCompletion.RequireCheckpointAsync(db, source, "RolloutReady", proof.SavedReady, proof.SavedReadyHash, token);

@@ -434,6 +434,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             return new(DurablePlanStatus.ReferenceNotSupported);
         var resourceSpec = internalEffects ? resourceInputs.Providers.Declaration.Spec : spec;
         DurableOperationGraph graph;
+        List<WorkloadReferenceRetirement>? referenceRetirements = workloadUpdate && replaced is null ? [] : null;
+        List<WorkloadReferenceRetirement>? referenceReintroductions = workloadUpdate && replaced is null ? [] : null;
         try
         {
             if (emptyStage && (baseline is null || internalEffects))
@@ -444,7 +446,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             }
             else graph = baseline is null ? await PlanGraphAsync(context, resourceSpec, resourceInputs, cancellationToken) :
                 await ReuseGraphAsync(context, baseline, resourceSpec, resourceInputs, cancellationToken,
-                    replaced is { InternalEffects: false } ? replaced : null)
+                    replaced is { InternalEffects: false } ? replaced : null, referenceRetirements, referenceReintroductions)
                     ?? throw new NotSupportedException();
         }
         catch (NotSupportedException) { return new(DurablePlanStatus.UnsupportedShape); }
@@ -455,10 +457,12 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             !admission.Supports(node)) is { } unsupported)
             return new(unsupported.Action.Admission.Mode == ResourceAcquisitionMode.Reference
                 ? DurablePlanStatus.ReferenceNotSupported : DurablePlanStatus.ProviderCapabilityMismatch);
-        if (internalEffects && !referencePreview && !InternalResourceStage.IsInitialWithResources(inputs, graph) && (graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
+        if (internalEffects && !referencePreview && !InternalResourceStage.IsInitialWithResources(inputs, graph) &&
+            !InternalResourceStage.HasReferenceReintroductions(inputs, graph, referenceReintroductions) && (graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
             graph.ReusedResources.Count != spec.Resources.Count)) return new(DurablePlanStatus.UnsupportedShape);
         if (mode == DeploymentAdmissionMode.Operator && internalEffects && !planAdoption &&
-            !await OperatorWorkloadShapeAsync(context, row, baseline, inputs, graph, cancellationToken, unusedReplacement: replaced is not null))
+            !await OperatorWorkloadShapeAsync(context, row, baseline, inputs, graph, cancellationToken, unusedReplacement: replaced is not null,
+                referenceRetirements: referenceRetirements, referenceReintroductions: referenceReintroductions))
             return new(DurablePlanStatus.UnsupportedShape);
         if (planAdoption)
         {
@@ -516,7 +520,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             try
             {
                 var selected = await SelectInternalDocumentsAsync(context, inputs, revision.ApplicationVersion.Value, handlers, cancellationToken, graph);
-                graph = workloadUpdate ? graph.WithWorkloadUpdate(await CaptureWorkloadUpdateAsync(context, baseline!, inputs, graph, revision.ApplicationVersion.Value, handlers, selected, cancellationToken, replaced?.Generation)) :
+                graph = workloadUpdate ? graph.WithWorkloadUpdate(await CaptureWorkloadUpdateAsync(context, baseline!, inputs, graph, revision.ApplicationVersion.Value, handlers, selected, cancellationToken, replaced?.Generation, referenceRetirements, referenceReintroductions)) :
                     graph.WithRetirement(await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, baseline, selected, cancellationToken));
             }
             catch (WorkloadUpdateRefusedException error) { return new(DurablePlanStatus.UnsupportedShape) { UpdateRefusal = error.Reason }; }
@@ -833,9 +837,15 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 return false;
             var replaced = owner.DesiredGeneration != baseline.Generation && directProposal is not null
                 ? await ImportCorrectionRules.CaptureMixedDirectReplacementAsync(context, owner, directProposal, token) : null;
+            var transition = graph.WorkloadUpdate?.Document;
+            List<WorkloadReferenceRetirement>? capturedRetirements = transition?.ReferenceRetirements is null ? null : [];
+            List<WorkloadReferenceRetirement>? capturedReintroductions = transition?.ReferenceReintroductions is null ? null : [];
             return (owner.DesiredGeneration == baseline.Generation || replaced is not null) &&
-                (await ReuseGraphAsync(context, owner, spec, inputs, token, replaced))?.Equals(new DurableOperationGraph(graph.Nodes, graph.ReusedResources, graph.Baseline, graph.RetainedResources)
-                { Import = graph.Import, Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups }) == true;
+                (await ReuseGraphAsync(context, owner, spec, inputs, token, replaced, capturedRetirements, capturedReintroductions))?.Equals(
+                    new DurableOperationGraph(graph.Nodes, graph.ReusedResources, graph.Baseline, graph.RetainedResources)
+                    { Import = graph.Import, Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups }) == true &&
+                (capturedRetirements is null || capturedRetirements.SequenceEqual(transition!.ReferenceRetirements!)) &&
+                (capturedReintroductions is null || capturedReintroductions.SequenceEqual(transition!.ReferenceReintroductions!));
         }
         if (spec.Resources.Count == 0) return DurableActionAdmission.IsResourceFreeStage(inputs, graph);
         var exact = await ResourceProviderDispatch.CaptureAsync(context, inputs, _codecs, token);
@@ -849,7 +859,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
 
     internal async Task<DurableOperationGraph?> ReuseGraphAsync(ManifestCatalogDbContext db, ApplicationDeploymentRow owner,
         NormalizedManifestSpec target, DurablePlanningInputs inputs, CancellationToken token,
-        DeploymentGenerationRow? replaced = null)
+        DeploymentGenerationRow? replaced = null, List<WorkloadReferenceRetirement>? referenceRetirements = null,
+        List<WorkloadReferenceRetirement>? referenceReintroductions = null)
     {
         var baselineGeneration = replaced is null ? owner.DesiredGeneration : owner.AppliedGeneration;
         var baseline = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == owner.Id && x.Generation == baselineGeneration, token)
@@ -943,14 +954,31 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             }
             else
             {
+                if (managed.Origin == ResourceOrigin.Referenced && managed.Authority == ResourceLifecycleAuthority.ConsumptionOnly)
+                {
+                    if (referenceRetirements is null || !baseline.InternalEffects || replaced is not null ||
+                        await ReferenceRetirementAuthority.HasUnmanagedGrantAsync(db, managed.Id, clock.GetUtcNow(), token)) return null;
+                    referenceRetirements.Add(new(managed.Resource, managed.Id, managed.SourceGeneration, evidence));
+                    continue;
+                }
                 if (!admission.CanRetainResource(originalResourceInputs.Configuration.Manifest.Spec, target, resource, adapter, inputs, configuration, originalResourceInputs)) return null;
                 retained.Add(new(resource, managed.Id, managed.SourceGeneration, evidence));
                 if (admission.PlannedName(originalResourceInputs, resource, adapter) is { } retainedName)
                     retainedNames.Add(retainedName);
             }
         }
-        foreach (var added in target.Resources.Keys.Where(resource => !expected.Contains(resource.Value)))
-            if (!admission.CanAddResource(accepted.Manifest.Spec, target, added, exact[added].Provider, inputs, exact[added].Configuration)) return null;
+        foreach (var added in target.Resources.Keys.Where(resource => !expected.Contains(resource.Value)).OrderBy(x => x.Value, StringComparer.Ordinal))
+        {
+            if (baseline.InternalEffects && inputs.Acquisitions.Resource(added).Mode == ResourceAcquisitionMode.Reference)
+            {
+                if (referenceReintroductions is null || referenceRetirements is { Count: > 0 } ||
+                    await ReferenceRetirementAuthority.FindClosedAsync(db, owner, baseline.Generation, added, inputs, token) is not { } prior)
+                    return null;
+                referenceReintroductions.Add(prior);
+            }
+            else if (!admission.CanAddResource(accepted.Manifest.Spec, target, added, exact[added].Provider, inputs, exact[added].Configuration))
+                return null;
+        }
         var basis = new ResourceReuseBaseline(ApplicationDeploymentId.Parse(owner.Id.ToString()), baseline.Generation, baseline.Fingerprint)
         { ConfirmedImportGeneration = replaced?.Generation };
         if (!admission.PlannedNamesAreDistinct(inputs, representative?.Provider, exact, retainedNames)) return null;

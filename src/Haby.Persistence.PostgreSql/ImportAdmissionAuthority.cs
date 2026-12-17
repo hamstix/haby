@@ -50,7 +50,8 @@ internal static class ImportAdmissionAuthority
         if (source is null) return false;
         var inputs = source.Inputs();
         var graph = source.InternalEffects ? DurableOperationGraphCodec.Decode(source.GraphJson) : null;
-        var stagedAcquisition = graph is not null && InternalResourceStage.IsInitialObservedAcquisition(inputs, graph);
+        var stagedAcquisition = graph is not null && (InternalResourceStage.IsInitialObservedAcquisition(inputs, graph) ||
+            InternalResourceStage.HasReferenceReintroductions(inputs, graph));
         var stagedResource = stagedAcquisition && graph!.Nodes.Any(x => x.Id == operation);
         // Resource observation acceptance owns these same locks in this order.
         if (stagedResource) await ImportMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);

@@ -143,9 +143,10 @@ public sealed class PostgreSqlReuseVerificationScopes
                     !(internalResourceStage && await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation && x.OperationId == operation.Value, token))) return null;
             var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, deployment, generation, contracts, codecs, token, admission,
                 internalResourceStage: internalResourceStage, completedRead: internalResourceStage, captureContinuity: validateMaterial);
-            var initialAcquisition = internalResourceStage && InternalResourceStage.IsInitialObservedAcquisition(inputs, graph);
+            var observedResourceStage = internalResourceStage &&
+                (InternalResourceStage.IsInitialObservedAcquisition(inputs, graph) || InternalResourceStage.HasReferenceReintroductions(inputs, graph));
             if (metadata is null || !await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token)) return null;
-            if (initialAcquisition)
+            if (observedResourceStage)
             {
                 if (await DurableAggregateCompletion.ReadAsync(db, row, token, internalResourceStage: true) is null)
                     return null;
@@ -185,7 +186,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                 fields.AddRange([receipt.Id.ToString(), receiptRow.Fingerprint]);
                 originals.Add(new(key, new(originalInputs, originalGraph, node, originalInputs.Configuration!.Manifest.Spec), receipt, db.ResourceProjection));
             }
-            if (initialAcquisition)
+            if (observedResourceStage)
             {
                 var stageInputs = InternalResourceStage.Project(inputs);
                 var stageGraph = InternalResourceStage.Project(graph);
@@ -201,7 +202,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                     else if (!await HasCurrentReferenceAuthorityAsync(db, row, node, codecs, token)) return null;
                 }
             }
-            var inventory = initialAcquisition ? await LoadOperationInventoryAsync(db, deployment, generation, token) : null;
+            var inventory = observedResourceStage ? await LoadOperationInventoryAsync(db, deployment, generation, token) : null;
             if (internalResourceStage)
             {
                 var intents = inventory is null
@@ -290,7 +291,9 @@ public sealed class PostgreSqlReuseVerificationScopes
         DurableOperationGraph? validatedGraph = null)
     {
         var graph = validatedGraph ?? DurableOperationGraphCodec.Decode(row.GraphJson);
-        if (!InternalResourceStage.IsInitialObservedAcquisition(validatedInputs ?? row.Inputs(), graph)) return true;
+        var inputs = validatedInputs ?? row.Inputs();
+        if (!InternalResourceStage.IsInitialObservedAcquisition(inputs, graph) &&
+            !InternalResourceStage.HasReferenceReintroductions(inputs, graph)) return true;
         var references = graph.Nodes.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Reference)
             .GroupBy(x => Guid.Parse(x.References.ProviderInstance.ToString())).OrderBy(x => x.Key);
         foreach (var provider in references)

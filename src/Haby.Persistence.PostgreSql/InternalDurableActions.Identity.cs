@@ -136,16 +136,30 @@ internal sealed partial class InternalDurableActions
     internal Task RequireAuthenticationIdentityOriginAsync(ManifestCatalogDbContext db, RuntimeIdentityBindingRow binding, CancellationToken token) =>
         RequireIdentityOriginCoreAsync(db, binding, OriginPurpose.AuthenticationIdentity, token);
 
-    private async Task RequireIdentityOriginCoreAsync(ManifestCatalogDbContext db, RuntimeIdentityBindingRow binding, OriginPurpose purpose, CancellationToken token)
+    private async Task<Loaded> RequireIdentityOriginCoreAsync(ManifestCatalogDbContext db, RuntimeIdentityBindingRow binding, OriginPurpose purpose, CancellationToken token)
     {
         var inventory = await db.OwnedObjects.AsNoTracking().SingleOrDefaultAsync(x => x.ManagedWorkloadId == binding.ManagedWorkloadId && x.Role == binding.Role, token)
             ?? throw new InvalidDataException("Runtime inventory unavailable.");
         var key = new DurableOperationKey(ApplicationDeploymentId.Parse(inventory.DeploymentId.ToString()),
             DeploymentGeneration.Create(inventory.Generation), OperationId.Create(inventory.OperationId));
-        var loaded = purpose == OriginPurpose.AuthenticationIdentity
-            ? await LoadAuthenticationIdentityAsync(db, key, token) : await LoadReadAsync(db, key, token);
+        var historicalReference = purpose == OriginPurpose.AuthenticationIdentity;
+        if (!historicalReference && await db.ApplicationDeployments.AsNoTracking().AnyAsync(row =>
+            row.Id == inventory.DeploymentId && row.AppliedGeneration > inventory.Generation, token))
+        {
+            // Validate only immutable identity provenance for an already Completed predecessor.
+            // Current preparation, permission and exact document associations are checked separately.
+            var completed = await (from source in db.DeploymentGenerations.AsNoTracking()
+                                   join checkpoint in db.GenerationStageCheckpoints.AsNoTracking()
+                                       on new { source.DeploymentId, source.Generation } equals new { checkpoint.DeploymentId, checkpoint.Generation }
+                                   where source.DeploymentId == inventory.DeploymentId && source.Generation == inventory.Generation &&
+                                       checkpoint.Stage == InitialRetirementCompletion.Stage
+                                   select source).SingleOrDefaultAsync(token);
+            historicalReference = completed?.Inputs().Acquisitions.Resources.Any(resource => resource.Mode == ResourceAcquisitionMode.Reference) == true;
+        }
+        var loaded = historicalReference ? await LoadAuthenticationIdentityAsync(db, key, token) : await LoadReadAsync(db, key, token);
         if (loaded.Operation.State != nameof(DurableOperationState.Succeeded) || loaded.Intent.ManagedIdentity != binding.ManagedWorkloadId ||
             !loaded.Handler.EstablishesIdentity) throw new InvalidDataException("Confirmed identity origin unavailable.");
         await TerminalAsync(db, loaded, token);
+        return loaded;
     }
 }

@@ -61,11 +61,17 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
                 group.Operations.Count != acceptance.Operations.Count ||
                 acceptance.Operations.Any(x => x.Key.DeploymentId != first.DeploymentId || x.Key.Generation != first.Generation) ||
                 !new DurableActionAdmission(registry).Supports(graph)) return new(ResourceObservationAcceptanceStatus.InputUnavailable);
+            var reintroducedReference = source.InternalEffects && group.Mode == ResourceAcquisitionMode.Reference &&
+                InternalResourceStage.HasReferenceReintroductions(inputs, graph);
+            if (reintroducedReference) _ = await InternalGenerationAuthority.RequireStageAsync(db, source, cancellationToken);
             if (graph.Baseline is not null && (group.Mode != ResourceAcquisitionMode.Reference &&
                 (group.Mode != ResourceAcquisitionMode.ImportUseAndRetain || graph.Nodes.Where(x => group.Operations.Contains(x.Id)).Any(x => inputs.Acquisitions.Resource(x.ResourceId).ImportGroupId is null)) ||
-                inputs.Providers.Declaration.Spec.Components.Values.Any(x => x.Workloads.Count != 0) ||
+                !reintroducedReference && inputs.Providers.Declaration.Spec.Components.Values.Any(x => x.Workloads.Count != 0) ||
                 !await ResourceContinuity.ValidateAsync(db, deployment, graph, cancellationToken) ||
-                !await ResourceProviderDispatch.ValidateCreationAsync(db, inputs, graph, codecs, new DurableActionAdmission(registry), cancellationToken)))
+                !await ResourceProviderDispatch.ValidateCreationAsync(db,
+                    reintroducedReference ? InternalResourceStage.Project(inputs) : inputs,
+                    reintroducedReference ? InternalResourceStage.Project(graph) : graph,
+                    codecs, new DurableActionAdmission(registry), cancellationToken)))
                 return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             groupId = group.Id;
             var members = graph.Nodes.Where(x => group.Operations.Contains(x.Id)).ToArray();
