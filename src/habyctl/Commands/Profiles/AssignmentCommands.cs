@@ -4,6 +4,32 @@ namespace Haby.Cli.Commands.Profiles;
 
 internal static class AssignmentCommands
 {
+    internal static Command CreateEdit(CliCommandContext context, string action)
+    {
+        var profile = new Argument<string>("profile-id");
+        var variant = new Argument<string?>("variant") { Arity = ArgumentArity.ZeroOrOne };
+        var revision = new Option<int?>("--revision") { Description = "Restore an exact previously pinned revision." };
+        var environment = new Option<string?>("--environment");
+        var application = new Option<string?>("--application");
+        var component = new Option<string?>("--component");
+        var version = new Option<string?>("--application-version");
+        var command = new Command(action, action switch
+        {
+            "use" => "Select a Profile variant or restore an exact revision.",
+            "disable" => "Suppress one Profile at this scope.",
+            _ => "Follow the parent selection for one Profile."
+        }) { profile, environment, application, component, version };
+        if (action == "use")
+        {
+            command.Arguments.Add(variant);
+            command.Options.Add(revision);
+        }
+        command.SetAction((p, ct) => context.EditAssignmentAsync(action, p.GetRequiredValue(profile),
+            action == "use" ? p.GetValue(variant) : null, action == "use" ? p.GetValue(revision) : null,
+            p.GetValue(environment), p.GetValue(application), p.GetValue(component), p.GetValue(version), ct));
+        return command;
+    }
+
     internal static Command Create(CliCommandContext context)
     {
         var group = new Command("assignment", "Administer conditional local Profile decisions.");

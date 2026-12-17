@@ -77,6 +77,53 @@ select the variant again explicitly. Plans and execution continue to use their
 exact Profile pins. The existing top-level replacement, override and disable
 semantics still apply.
 
+## Editing one local decision
+
+Select the Environment in the current context. Use `--application orders`
+for the Application or add `--component api` to edit only that Component.
+Component edits require `--application-version` for the same version check as
+file apply. Leave both scope flags out to edit the Environment assignment.
+
+```powershell
+# Start with normal at Environment scope. Both files declare Profile ID serilog.
+habyctl profile import serilog-normal.json
+habyctl profile import serilog-debug.json
+habyctl profile use serilog normal
+habyctl profile variants serilog
+
+# After previewing the proposed change, select debug for orders.
+habyctl profile use serilog debug --application orders
+habyctl profile assignment get --application orders
+
+# Restore inheritance when the previous choice was inherited.
+habyctl profile inherit serilog --application orders
+```
+
+Editing a decision does not change running Workloads. Preview a proposed
+selection with `habyctl profile preview serilog debug --application orders`
+when [#428](https://github.com/hamstix/haby/issues/428) is available. To apply
+either the new selection or its reversal to a running Application, use the
+ordinary rollout path in [#420](https://github.com/hamstix/haby/issues/420),
+`habyctl reconfigure orders`. After rollout, verify its Applied generation and
+the effective Profile for the affected Components.
+
+Each edit reads the exact local scope and replaces it conditionally. Unrelated
+Profiles keep their exact pins, and other scopes keep their decisions.
+`disable` suppresses the Profile. `inherit` removes only its local decision and
+follows whatever the parent selects now. A successful edit reports the previous
+local choice. If it was explicit, restore the exact pinned revision or
+suppression at the same scope:
+
+```powershell
+habyctl profile use serilog normal --revision 3 --application orders
+habyctl profile disable serilog --application orders
+```
+
+For an unnamed historical choice, omit the variant and keep `--revision`.
+JSON reports the previous choice as `data.previous`. A `conflict` requires
+readback and reconciliation before another edit. After a lost response, use
+`profile assignment get` at the same scope to check the current decision.
+
 ## Concurrency and uncertain outcomes
 
 Default apply asks the server to validate the portable declaration, reads exact
@@ -88,8 +135,8 @@ habyctl profile assignment apply component.json --environment production --appli
 habyctl profile assignment apply component.json --environment production --application-version 2.4.0 --if-match <concurrency-token>
 ```
 
-The flags are mutually exclusive and bypass only the Get used to acquire a
-precondition. Every apply first uses server-side portable validation to obtain
+The flags are mutually exclusive and bypass the Get used to acquire a
+precondition. File apply first uses server-side portable validation to obtain
 its authoritative target. Accepted replies must match that target and Environment
 before any output, including with explicit flags. The server still performs all
 authoritative checks. A matching token with equal decisions returns `unchanged`,
