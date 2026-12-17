@@ -330,6 +330,8 @@ public sealed partial class OperatorHostIntegrationTests
         internal int SecretReads { get; private set; }
         private int _count;
         internal int Count => _count;
+        private int _variantReads;
+        internal int VariantReads => _variantReads;
         private readonly TaskCompletionSource<bool> _initialPlanExpiryRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal async Task WaitForInitialPlanExpiryReadAsync()
@@ -356,6 +358,9 @@ public sealed partial class OperatorHostIntegrationTests
         {
             // Authentication may read its verifier table; validation must still touch no business persistence.
             if (!result.CommandText.Contains("operator_access_grants", StringComparison.Ordinal)) Interlocked.Increment(ref _count);
+            if (result.CommandText.Contains("FROM unnest", StringComparison.Ordinal) &&
+                result.CommandText.Contains("configuration_profile_revisions", StringComparison.Ordinal))
+                Interlocked.Increment(ref _variantReads);
             if (result.CommandText.Contains("FROM secrets", StringComparison.Ordinal) || result.CommandText.Contains("FROM secret_", StringComparison.Ordinal)) SecretReads++;
             return result;
         }

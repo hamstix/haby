@@ -132,6 +132,28 @@ and content explicitly. There is no client retry loop. Confirmed import uses the
 store's original audit and commit semantics. Corrupt/unavailable storage fails
 with a fixed safe Internal status, never not-found or a repaired declaration.
 
+## Named Profile variants
+
+A Profile keeps one inheritance key. Name the behavior in the declaration
+metadata, for example `{"id":"logging","revision":4,"variant":"debug"}`.
+Revision numbers remain unique within each Profile. Importing another
+`debug` declaration with a higher revision makes it available for explicit
+selection without changing any saved assignment.
+
+```powershell
+habyctl profile variants logging
+habyctl profile variants logging -o json
+```
+
+Discovery lists one current revision for each name, ordered by name. Use
+`--after-variant` with the returned cursor to read the next page. Use
+`profile revision list` for the immutable revision history. Existing unnamed
+definitions keep their exact numeric references. They are excluded from named
+discovery and no behavior name is inferred for them.
+
+See [scoped assignments](136-scoped-profile-assignments.md#selecting-a-named-variant)
+to select a variant.
+
 ## Profile discovery and revision history
 
 Authenticated operators can read one bounded metadata page without selecting an

@@ -17,6 +17,13 @@ internal static class ProfileCommands
         list.Options.Add(pageSize); list.Options.Add(afterId);
         list.SetAction((parse, ct) => context.ListProfilesAsync(parse.GetValue(pageSize), parse.GetValue(afterId), ct));
         group.Subcommands.Add(list);
+        var variantProfile = new Argument<string>("profile-id");
+        var variantSize = new Option<int>("--page-size") { DefaultValueFactory = _ => 50 };
+        var variantAfter = new Option<string?>("--after-variant");
+        var variants = new Command("variants", "List named variants of a Profile.") { variantProfile, variantSize, variantAfter };
+        variants.SetAction((parse, ct) => context.ListProfileVariantsAsync(parse.GetRequiredValue(variantProfile),
+            parse.GetValue(variantSize), parse.GetValue(variantAfter), ct));
+        group.Subcommands.Add(variants);
         foreach (var import in new[] { false, true })
         {
             var name = import ? "import" : "validate";

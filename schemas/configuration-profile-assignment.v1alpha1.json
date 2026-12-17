@@ -43,11 +43,15 @@
         },
         "revision": {
           "$ref": "#/$defs/revision"
+        },
+        "variant": {
+          "$ref": "#/$defs/localId"
         }
       },
-      "required": [
-        "profileId",
-        "revision"
+      "required": ["profileId"],
+      "anyOf": [
+        { "required": ["variant"] },
+        { "required": ["revision"] }
       ],
       "additionalProperties": false
     },

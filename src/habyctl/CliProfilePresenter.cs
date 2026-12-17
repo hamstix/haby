@@ -7,7 +7,7 @@ namespace Haby.Cli;
 
 internal sealed record CliProfileReference(string ProfileId, int Revision);
 internal sealed record CliProfileData(CliProfileReference? Reference, string? TechnicalActorId, string? ImportedAtUtc,
-    int ErrorCount, bool DiagnosticsTruncated,
+    int ErrorCount, bool DiagnosticsTruncated, string? Variant,
     [property: JsonConverter(typeof(ProfileDeclarationElementConverter))] JsonElement? Declaration);
 
 internal static class ProfilePresentation
@@ -28,6 +28,8 @@ internal static class ProfilePresentation
         value.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '-') &&
         !value.Contains("..", StringComparison.Ordinal) && !value.Contains(".-", StringComparison.Ordinal) &&
         !value.Contains("-.", StringComparison.Ordinal) && !value.Contains("--", StringComparison.Ordinal);
+
+    internal static bool ValidVariant(string value) => value.Length <= 63 && ValidProfileId(value) && !value.Contains('.');
 
     internal static (string Outcome, int Exit, JsonElement? Declaration) Check(string command, ProfileReply reply)
     {
@@ -51,6 +53,7 @@ internal static class ProfilePresentation
                 reply.ErrorCount != 0 || reply.Diagnostics.Count != 0 || reply.DiagnosticsTruncated)
             throw new InvalidDataException("Incomplete Profile result.");
         if (audited ? reply.Metadata is null || !Equals(reply.Metadata.Reference, reply.Reference) ||
+                reply.Metadata.HasVariant && !ValidVariant(reply.Metadata.Variant) ||
                 string.IsNullOrWhiteSpace(reply.Metadata.TechnicalActorId) || reply.Metadata.TechnicalActorId.Length > 256 ||
                 reply.Metadata.TechnicalActorId.Any(char.IsControl) ||
                 !DateTimeOffset.TryParseExact(reply.Metadata.ImportedAtUtc, "O", CultureInfo.InvariantCulture,
@@ -86,7 +89,8 @@ internal sealed partial class CliJsonPresenter
     {
         var (outcome, exit, declaration) = ProfilePresentation.Check(command, reply);
         Write(command, outcome, new CliProfileData(reply.Reference is { } r ? new(r.ProfileId, r.Revision) : null,
-            reply.Metadata?.TechnicalActorId, reply.Metadata?.ImportedAtUtc, reply.ErrorCount, reply.DiagnosticsTruncated, declaration),
+            reply.Metadata?.TechnicalActorId, reply.Metadata?.ImportedAtUtc, reply.ErrorCount, reply.DiagnosticsTruncated,
+            reply.Metadata is { HasVariant: true } named ? named.Variant : null, declaration),
             [.. reply.Diagnostics.Select(x => new CliDiagnostic(x.Code, x.Path, "", "Error", [], null))],
             ProfileJsonContext.CliEnvelopeCliProfileData);
         return exit;
@@ -99,7 +103,9 @@ internal sealed partial class CliTextPresenter
     {
         var (outcome, exit, _) = ProfilePresentation.Check(command, reply);
         _output.WriteLine(outcome);
-        if (reply.Reference is { } r) _output.WriteLine($"{r.ProfileId} revision {r.Revision}");
+        if (reply.Reference is { } r)
+            _output.WriteLine(reply.Metadata is { HasVariant: true } named
+                ? $"{r.ProfileId} {named.Variant} (revision {r.Revision})" : $"{r.ProfileId} revision {r.Revision}");
         if (reply.Metadata is { } m) _output.WriteLine($"technicalActorId: {m.TechnicalActorId} importedAtUtc: {m.ImportedAtUtc}");
         foreach (var diagnostic in reply.Diagnostics) _output.WriteLine($"{diagnostic.Code} {diagnostic.Path}");
         if (reply.DiagnosticsTruncated) _output.WriteLine($"Diagnostics truncated; {reply.ErrorCount} errors.");

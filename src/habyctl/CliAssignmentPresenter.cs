@@ -4,7 +4,7 @@ using Haby.Operator.Contracts;
 namespace Haby.Cli;
 
 internal sealed record CliAssignmentTarget(string Kind, string? ApplicationId, string? ComponentRef);
-internal sealed record CliAssignmentDecision(string ProfileId, int? UseRevision, bool? Disable);
+internal sealed record CliAssignmentDecision(string ProfileId, int? UseRevision, bool? Disable, string? Variant, bool? NewerVariantAvailable);
 internal sealed record CliAssignmentState(string Environment, string EnvironmentRecordId, CliAssignmentTarget Target,
     CliAssignmentDecision[] Decisions, string ConcurrencyToken, string TechnicalActorId, string ChangedAtUtc, CliReference? CheckedRevision);
 internal sealed record CliAssignmentData(CliAssignmentTarget? Target, CliAssignmentState? Assignment, int ErrorCount, bool DiagnosticsTruncated);
@@ -55,8 +55,9 @@ internal static class AssignmentPresentation
                 state.Decisions.Count > 64 || state.Decisions.Select(x => x.ProfileId).Distinct(StringComparer.Ordinal).Count() != state.Decisions.Count ||
                 state.Decisions.Any(x => !ProfilePresentation.ValidProfileId(x.ProfileId) || x.DecisionCase switch
                 {
-                    ProfileAssignmentDecision.DecisionOneofCase.UseRevision => x.UseRevision <= 0,
-                    ProfileAssignmentDecision.DecisionOneofCase.Disable => !x.Disable,
+                    ProfileAssignmentDecision.DecisionOneofCase.UseRevision => x.UseRevision <= 0 ||
+                        x.HasVariant && !ProfilePresentation.ValidVariant(x.Variant) || x.HasNewerVariantAvailable && !x.HasVariant,
+                    ProfileAssignmentDecision.DecisionOneofCase.Disable => !x.Disable || x.HasVariant || x.HasNewerVariantAvailable,
                     _ => true
                 }) || (state.Target.Kind == "component" ? state.CheckedRevision is null || !ValidToken(state.CheckedRevision.ApplicationRecordId) || state.CheckedRevision.RevisionNumber <= 0 : state.CheckedRevision is not null))
                 throw new InvalidDataException("Invalid assignment state.");
@@ -70,7 +71,8 @@ internal static class AssignmentPresentation
         reply.Assignment is { } a ? new(a.Environment, a.EnvironmentRecordId, Map(a.Target),
             [.. a.Decisions.Select(x => new CliAssignmentDecision(x.ProfileId,
                 x.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.UseRevision ? x.UseRevision : null,
-                x.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.Disable ? true : null))],
+                x.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.Disable ? true : null,
+                x.HasVariant ? x.Variant : null, x.HasNewerVariantAvailable ? x.NewerVariantAvailable : null))],
             a.ConcurrencyToken, a.TechnicalActorId, a.ChangedAtUtc,
             a.CheckedRevision is { } r ? new(r.ApplicationRecordId, r.RevisionNumber) : null) : null,
         reply.ErrorCount, reply.DiagnosticsTruncated);
@@ -95,7 +97,12 @@ internal sealed partial class CliTextPresenter
         if (reply.Assignment is { } a)
         {
             _output.WriteLine($"Environment: {a.Environment} ({a.EnvironmentRecordId}) target: {a.Target.Kind} {a.Target.ApplicationId} {a.Target.ComponentRef}");
-            foreach (var d in a.Decisions) _output.WriteLine($"{d.ProfileId}: {(d.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.UseRevision ? "use " + d.UseRevision : "disable")}");
+            foreach (var d in a.Decisions)
+            {
+                if (d.HasVariant)
+                    _output.WriteLine($"{d.ProfileId} {d.Variant} (revision {d.UseRevision}){(d.NewerVariantAvailable ? ", update available" : "")}");
+                else _output.WriteLine($"{d.ProfileId}: {(d.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.UseRevision ? "use " + d.UseRevision : "disable")}");
+            }
             _output.WriteLine($"concurrencyToken: {a.ConcurrencyToken}");
             _output.WriteLine($"technicalActorId: {a.TechnicalActorId} changedAtUtc: {a.ChangedAtUtc}");
             if (a.CheckedRevision is { } r) _output.WriteLine($"checkedRevision: {r.ApplicationRecordId}/{r.RevisionNumber}");

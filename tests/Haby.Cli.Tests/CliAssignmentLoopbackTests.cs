@@ -35,6 +35,20 @@ public sealed partial class CliLoopbackTests
         public override Task<ProfileAssignmentReply> ApplyProfileAssignment(ApplyProfileAssignmentRequest request, ServerCallContext context)
         {
             Interlocked.Increment(ref Writes);
+            if (request.Payload.Span.StartsWith("{"u8))
+            {
+                Assert.Equal(Token, request.ExpectedConcurrencyToken);
+                using var json = JsonDocument.Parse(request.Payload.Memory);
+                var spec = json.RootElement.GetProperty("spec"u8);
+                Assert.Equal("environment", spec.GetProperty("target"u8).GetProperty("kind"u8).GetString());
+                var selected = Assert.Single(spec.GetProperty("decisions"u8).EnumerateArray()).GetProperty("profileRef"u8);
+                Assert.Equal("layout", selected.GetProperty("profileId"u8).GetString());
+                Assert.Equal("debug", selected.GetProperty("variant"u8).GetString());
+                Assert.False(selected.TryGetProperty("revision"u8, out _));
+                var named = Reply(request.Environment, ProfileAssignmentStatus.Updated);
+                named.Assignment.Decisions.Add(new ProfileAssignmentDecision { ProfileId = "layout", UseRevision = 7, Variant = "debug" });
+                return Task.FromResult(named);
+            }
             Assert.Equal("sensitive-assignment-source", request.Payload.ToStringUtf8());
             if (ForeignReplyTarget is { } foreign)
             {
@@ -184,6 +198,8 @@ public sealed partial class CliLoopbackTests
                         (["apply", file, "--environment", "new"], "created", 0, 1, 1, 1),
                         (["apply", file, "--if-absent"], "conflict", 1, 0, 1, 1),
                         (["apply", file, "--if-match", AssignmentRegistry.Token], "unchanged", 0, 0, 1, 1),
+                        (["apply", "--profile", "layout", "--variant", "debug", "--if-match", AssignmentRegistry.Token], "updated", 0, 0, 0, 1),
+                        (["apply", "--profile", "layout", "--variant", "debug"], null, 2, 0, 0, 0),
                         (["apply", file, "--if-match", Guid.NewGuid().ToString()], "conflict", 1, 0, 1, 1),
                         (["apply", file, "--if-absent", "--if-match", AssignmentRegistry.Token], null, 2, 0, 0, 0),
                         (["apply", file, "--if-match", "bad"], null, 2, 0, 0, 0),
@@ -215,6 +231,7 @@ public sealed partial class CliLoopbackTests
                         if (outcome is not null)
                         {
                             Assert.Equal("", stderr); Assert.Contains(outcome, stdout);
+                            if (command.Contains("--variant")) Assert.Contains("debug", stdout);
                             if (format == "json") { using var json = JsonDocument.Parse(stdout); Assert.Equal(outcome, json.RootElement.GetProperty("outcome"u8).GetString()); }
                         }
                         else { Assert.Equal("", stdout); Assert.NotEqual("", stderr); }

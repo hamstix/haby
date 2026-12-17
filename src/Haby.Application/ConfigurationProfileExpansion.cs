@@ -159,10 +159,20 @@ public sealed class ConfigurationProfileExpander(ConfigurationProfileCatalog cat
             var requests = new List<ProfileBindingRenderRequest>();
             foreach (var decision in effective.Values.OrderBy(x => x.Decision.ProfileId.Value, StringComparer.Ordinal))
             {
+                if (decision.Decision is ProfileDecision.SelectVariant)
+                {
+                    Error("profile.variant.unresolved", source: decision.Decision.ProfileId.Value);
+                    continue;
+                }
                 if (decision.Decision is not ProfileDecision.Use use) continue;
                 if (_catalog.Find(use.Reference) is not { } profile)
                 {
                     Error("profile.revision.not-found", source: use.Reference.ProfileId.Value);
+                    continue;
+                }
+                if (use.Variant is not null && use.Variant != profile.Variant)
+                {
+                    Error("profile.variant.mismatch", source: use.Reference.ProfileId.Value);
                     continue;
                 }
                 foreach (var document in profile.Documents) documents.Add(new(document, new(profile.Reference, document.Id)));

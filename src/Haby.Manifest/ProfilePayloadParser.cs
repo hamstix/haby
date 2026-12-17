@@ -105,13 +105,16 @@ public static class ProfilePayloadParser
                 StructuredDocumentFormat.Json, ConfigurationValueMapper.FromValidatedJson(x.Value.Template))), contributions,
             spec.BindingRules.Select(x => new ProfileBindingRule(ManifestLocalId.Create(x.Key), ManifestLocalId.Create(x.Value.Slot),
                 ConfigurationRendererId.Create(x.Value.RendererRef), (ConfigurationObject)ConfigurationValueMapper.FromValidatedJson(x.Value.Options),
-                x.Value.DocumentProjections.Select(p => new ProfileProjection(ManifestLocalId.Create(p.DocumentRef), p.Path)))));
+                x.Value.DocumentProjections.Select(p => new ProfileProjection(ManifestLocalId.Create(p.DocumentRef), p.Path)))),
+            dto.Metadata.Variant is { } variant ? ProfileVariantName.Create(variant) : null);
     }
 
     private static ConfigurationProfileAssignment? MapAssignment(ConfigurationProfileAssignmentDocument dto, List<ProfileWireDiagnostic> errors)
     {
         var decisions = dto.Spec.Decisions.Select<ProfileDecisionDocument, ProfileDecision>(x => x switch
         {
+            ProfileUseDocument { ProfileRef: { Variant: { } variant } choice } => new ProfileDecision.SelectVariant(
+                ProfileId.Create(choice.ProfileId), ProfileVariantName.Create(variant), choice.Revision == 0 ? null : choice.Revision),
             ProfileUseDocument use => new ProfileDecision.Use(new(ProfileId.Create(use.ProfileRef.ProfileId), use.ProfileRef.Revision)),
             ProfileDisableDocument disable => new ProfileDecision.Disable(ProfileId.Create(disable.ProfileId)),
             _ => throw new InvalidOperationException("Unsupported validated decision.")
