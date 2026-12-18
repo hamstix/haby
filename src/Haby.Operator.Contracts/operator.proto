@@ -68,6 +68,7 @@ service ManifestOperator {
   rpc CheckPlan(PlanRequest) returns (PlanningReply);
   // Accepts desired state and Pending work only; never executes a Provider.
   rpc GetGeneration(GenerationRequest) returns (CommitReply);
+  rpc LookupDesiredDeployment(DesiredDeploymentLookupRequest) returns (DesiredDeploymentLookupReply);
   rpc ExecuteGeneration(GenerationRequest) returns (GenerationExecutionReply);
   rpc SubmitGeneration(GenerationRequest) returns (WorkloadSubmissionReply);
   rpc WaitGeneration(GenerationWaitRequest) returns (GenerationReadinessReply);
@@ -81,6 +82,25 @@ service ManifestOperator {
   rpc InspectProvisionRecovery(OperationRequest) returns (ProvisionRecoveryReply);
   rpc AcceptProvisionRecovery(ProvisionRecoveryDecisionRequest) returns (ProvisionRecoveryReply);
   rpc AuthorizeProvisionRetry(ProvisionRecoveryDecisionRequest) returns (ProvisionRecoveryReply);
+}
+
+// Exact authorized catalog scope, before staging first-install credentials. This reserves nothing.
+message DesiredDeploymentLookupRequest {
+  string environment_record_id = 1;
+  string application_record_id = 2;
+}
+enum DesiredDeploymentLookupStatus {
+  DESIRED_DEPLOYMENT_LOOKUP_STATUS_UNSPECIFIED = 0;
+  DESIRED_DEPLOYMENT_LOOKUP_STATUS_ABSENT = 1;
+  DESIRED_DEPLOYMENT_LOOKUP_STATUS_PRESENT = 2;
+  DESIRED_DEPLOYMENT_LOOKUP_STATUS_SCOPE_UNAVAILABLE = 3;
+  DESIRED_DEPLOYMENT_LOOKUP_STATUS_INVALID_REQUEST = 4;
+  DESIRED_DEPLOYMENT_LOOKUP_STATUS_UNAVAILABLE = 5;
+}
+message DesiredDeploymentLookupReply {
+  DesiredDeploymentLookupStatus status = 1;
+  optional string deployment_id = 2;
+  optional int64 desired_generation = 3;
 }
 
 // Operator settings are scoped to one Environment and one Application. An imported version validates inputs.
