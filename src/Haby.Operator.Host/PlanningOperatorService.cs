@@ -391,6 +391,26 @@ public sealed partial class ManifestOperatorService
         { ResourceId = x.Resource.Value, ManagementId = x.ManagementId.ToString(), SourceGeneration = x.SourceGeneration }));
         result.RetiringReferences.AddRange((value.Graph.WorkloadUpdate?.Document.ReferenceRetirements ?? []).Select(x => new ReusedResourceSummary
         { ResourceId = x.Resource, ManagementId = x.Association.ToString(), SourceGeneration = x.SourceGeneration }));
+        foreach (var member in value.Graph.WorkloadUpdate?.Document.Members ?? [])
+            foreach (var change in member.CompanionUpdates ?? [])
+            {
+                var item = new WorkloadCompanionReview
+                {
+                    Component = member.Component,
+                    Workload = member.Workload,
+                    Member = change.Member,
+                    Action = change.Transition switch
+                    {
+                        Haby.Application.WorkloadCompanionTransition.Acquire => change.RequiresHandoff ? "Adopt" : "Create",
+                        Haby.Application.WorkloadCompanionTransition.Update => "Update",
+                        Haby.Application.WorkloadCompanionTransition.Retire => "Retire",
+                        _ => throw new InvalidDataException("Unknown Workload companion transition.")
+                    },
+                    TargetName = change.TargetName
+                };
+                if (change.TargetIdentity is { } identity) item.TargetIdentity = identity;
+                result.WorkloadCompanions.Add(item);
+            }
         return result;
     }
 

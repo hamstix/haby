@@ -13,7 +13,7 @@ internal sealed partial class InternalDurableActions
 
     internal async ValueTask<InternalActionResult> SubmitActionAsync(WorkloadSubmitInvocation submission, ProviderInput.Workload subject,
         string action, string request, string actor, CancellationToken token, PublicationFailureTiming? identityTiming = null,
-        PublicationFailureTiming? deploymentTiming = null)
+        PublicationFailureTiming? deploymentTiming = null, string actionMember = "")
     {
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);
         _ = OperationId.Create(request);
@@ -24,7 +24,7 @@ internal sealed partial class InternalDurableActions
         {
             await DurableAggregateCompletion.LockAsync(db, submission.Source.DeploymentId, token);
             var source = await submission.RequireSourceAsync(db, token);
-            var prepared = await ReadOrPrepareIntentAsync(db, source, submission.ResourceProof, key, subject, action, request, actor, token, submission);
+            var prepared = await ReadOrPrepareIntentAsync(db, source, submission.ResourceProof, key, subject, action, request, actor, token, submission, actionMember);
             if (prepared.Operation is null)
             {
                 // Only an existing intent can enter this branch. Marked and unresolved
@@ -42,6 +42,7 @@ internal sealed partial class InternalDurableActions
                     deploymentTiming?.CompleteDeployment();
                     return terminal;
                 }
+                if (dispatched.Context.CompanionUpdate is not null) await RequireCurrentCompanionOriginAsync(db, source, dispatched.Context, token);
                 await RequireCurrentRuntimeAsync(db, dispatched.Context, token);
             }
             else
@@ -147,9 +148,10 @@ internal sealed partial class InternalDurableActions
         CancellationToken token, SubmitDependencySource? dependencySource)
     {
         var handler = await AdoptionSubmissionActionAsync(db, source, subject, role, token, dependencySource?.Inputs ?? submission.Inputs);
+        var member = WorkloadAdoptionAction.Member(role);
         var choices = await db.ActionIntents.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId &&
             row.Generation == source.Generation && row.SubjectKind == "Workload" && row.Component == subject.Component.Value &&
-            row.LocalId == subject.Id.Value && row.ActionContract == handler.Contract.Action).Take(2).ToArrayAsync(token);
+            row.LocalId == subject.Id.Value && row.ActionContract == handler.Contract.Action && row.ActionMember == member).Take(2).ToArrayAsync(token);
         if (choices is not [var intent]) throw new InvalidDataException("Exact Workload Submit dependency unavailable.");
         var key = new DurableOperationKey(submission.Accepted.DeploymentId, DeploymentGeneration.Create(source.Generation), OperationId.Create(intent.OperationId));
         var state = await ReadActionStateAsync(db, key, token);
@@ -169,7 +171,7 @@ internal sealed partial class InternalDurableActions
         // is assembled from those receipts, never by loading its predecessors again.
         var exact = await ContextAsync(db, source, key, subject, intent.ActionContract, intent.Marker, intent.ManagedIdentity, token,
             completedRead: dependencySource is not null, joinFrozen: true, submission: submission,
-            verifiedDependencies: dependencies ?? new Dictionary<string, string>(StringComparer.Ordinal), dependencySource: dependencySource);
+            verifiedDependencies: dependencies ?? new Dictionary<string, string>(StringComparer.Ordinal), dependencySource: dependencySource, actionMember: intent.ActionMember);
         if (!ReferenceEquals(exact.Handler, handler) ||
             (await ManagedAsync(db, source, subject, exact.Context, handler, false, token)).Id != intent.ManagedIdentity)
             throw new InvalidDataException("Workload Submit dependency ownership mismatch.");
@@ -191,7 +193,7 @@ internal sealed partial class InternalDurableActions
     {
         RequireActionIntent(intent, source, submission.ResourceProof.Id);
         var exact = await ContextAsync(db, source, key, Subject(intent), intent.ActionContract, intent.Marker, intent.ManagedIdentity,
-            token, joinFrozen: true, submission: submission);
+            token, joinFrozen: true, submission: submission, actionMember: intent.ActionMember);
         if (exact.Context.Subject is not ProviderInput.Workload workload ||
             (await ManagedAsync(db, source, workload, exact.Context, exact.Handler, false, token)).Id != intent.ManagedIdentity)
             throw new InvalidDataException("Workload Submit intent lost its exact managed identity.");
@@ -224,8 +226,8 @@ internal sealed partial class InternalDurableActions
         var intent = dispatched.Intent;
         var captured = dispatched.Context;
         var (current, handler) = await ReadActionContextPinsAsync(db, source, captured.Key, Subject(intent), intent.ActionContract,
-            intent.Marker, intent.ManagedIdentity, submission.Inputs, submission.Graph, token, joinFrozen: true, requireInstallation: true);
-        if (!ReferenceEquals(handler, dispatched.Handler) || current.Subject is not ProviderInput.Workload workload ||
+            intent.Marker, intent.ManagedIdentity, submission.Inputs, submission.Graph, token, joinFrozen: true, requireInstallation: true, actionMember: intent.ActionMember);
+        if (captured.ActionMember != intent.ActionMember || !WorkloadCompanionUpdate.Same(current.CompanionUpdate, captured.CompanionUpdate) || !ReferenceEquals(handler, dispatched.Handler) || current.Subject is not ProviderInput.Workload workload ||
             current.Configuration.PayloadJson != captured.Configuration.PayloadJson || current.ApplicationVersion != captured.ApplicationVersion ||
             current.Placement != captured.Placement || handler.RequiresInstallationIdentity && current.InstallationId != captured.InstallationId ||
             (await ManagedAsync(db, source, workload, captured, handler, false, token)).Id != intent.ManagedIdentity)
@@ -296,6 +298,7 @@ internal sealed partial class InternalDurableActions
         // Observation records the original marked effect. Only a new action result
         // depends on current runtime permission here. Readiness and delivery check it independently.
         if (!observation) await RequireCurrentRuntimeAsync(db, loaded.Context, token);
+        if (loaded.Context.CompanionUpdate is not null) await RequireCurrentCompanionOriginAsync(db, submission.Source, loaded.Context, token, observation);
         if (!await DurableOperationTransitions.ConfirmSubmitActionAsync(db, key, attempt, submission, at, observation, typedCodecs, token))
             throw new InvalidDataException("Workload Submit confirmation refused.");
         if (observation) await RecordActionObservationAsync(db, key, intent, attempt, result, at, observationActor, token);

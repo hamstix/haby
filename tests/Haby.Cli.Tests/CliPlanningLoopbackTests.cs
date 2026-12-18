@@ -145,7 +145,12 @@ public sealed partial class CliLoopbackTests
             var planned = request.HasCorrectiveDeploymentId ? Corrective() : Plan;
             if (request.HasCorrectiveDeploymentId) Assert.Equal(ChangeId, request.CorrectiveDeploymentId);
             planned.Precondition = request.Precondition;
-            if (request.HasExpectedGeneration) planned.ExpectedGeneration = request.ExpectedGeneration;
+            if (request.HasExpectedGeneration)
+            {
+                planned.ExpectedGeneration = request.ExpectedGeneration;
+                if (!request.HasCorrectiveDeploymentId) planned.WorkloadCompanions.Add(new WorkloadCompanionReview
+                { Component = "api", Workload = "main", Member = "service:old", Action = "Retire", TargetName = "orders-api-main-old", TargetIdentity = "old-service-uid" });
+            }
             planned.Reference = request.Reference;
             return Task.FromResult(new PlanningReply { Status = PlanningStatus.Planned, Plan = planned });
         }
@@ -280,6 +285,19 @@ public sealed partial class CliLoopbackTests
                             Assert.Contains("sample_db", text);
                             Assert.Contains("postgresql.database/v1alpha1", text);
                             if (format == "text") Assert.Contains("Intended action: Create; Resource: database", text);
+                        }
+                        if (command == "plan create" && args.Contains("--expected-generation") && !args.Contains("--corrective-deployment") && outcome == "planned")
+                        {
+                            Assert.Contains("service:old", text);
+                            Assert.Contains("orders-api-main-old", text);
+                            Assert.Contains("old-service-uid", text);
+                            Assert.Contains(format == "json" ? "workloadCompanions" : "physical deletion", text);
+                            if (format == "json")
+                            {
+                                using var planJson = JsonDocument.Parse(text);
+                                var companion = Assert.Single(planJson.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("workloadCompanions"u8).EnumerateArray());
+                                Assert.Equal("Retire", companion.GetProperty("action"u8).GetString());
+                            }
                         }
                         if ((command == "plan get" && args.Contains(PlanningRegistry.CorrectivePlanId)) || args.Contains("--corrective-deployment"))
                         {

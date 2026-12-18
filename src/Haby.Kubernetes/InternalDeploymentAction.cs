@@ -17,12 +17,29 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         if (update || adoption) throw new InvalidDataException("Workload acquisition planning capability unavailable.");
         var effective = Resolve(context);
         var configuration = new KubernetesProviderConfigurationCodec().DecodeTyped(context.Configuration.PayloadJson);
-        using var access = await KubernetesClientFactory.CreateAccess(context.Provider.Environment, configuration, secrets, token);
+        using var access = await KubernetesClientFactory.CreateAccess(context.Provider.Environment, configuration, secrets, token,
+            handlers: effective.Declaration.Services is null ? [] : [new BoundedRecipientResponse(NamedServiceExclusivity.MaximumResponseBytes)]);
         return await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(access.Client, effective, mode, token);
     }
 
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt) =>
-        DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt));
+        CaptureUpdate(previous, target, targetVersion, intent, receipt, null);
+    public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt, DurablePlanningInputs? applied) =>
+        DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt, applied: applied));
+    public bool UsesCompanionTransitions(InternalActionContext deployment) => Resolve(deployment).Declaration.Services is not null;
+    public WorkloadCompanionUpdate[]? CaptureCompanionUpdates(InternalActionContext deployment, DurablePlanningInputs previous,
+        string previousVersion, DurablePlanningInputs target, string targetVersion, string deploymentReceipt,
+        IReadOnlyList<WorkloadUpdateObject> objects, IReadOnlyList<WorkloadCompanionUpdate>? frozen = null) => NamedNetworkChanges.CaptureServiceUpdates(deployment, previous, previousVersion, target, targetVersion, deploymentReceipt, objects, frozen);
+    public async ValueTask<WorkloadCompanionUpdate[]> ObserveCompanionUpdatesAsync(InternalActionContext deployment, DurablePlanningInputs target,
+        string targetVersion, WorkloadCompanionUpdate[] updates, WorkloadAcquisitionMode mode, CancellationToken token)
+    {
+        var configuration = new KubernetesProviderConfigurationCodec().DecodeTyped(deployment.Configuration.PayloadJson);
+        using var access = await KubernetesClientFactory.CreateAccess(deployment.Provider.Environment, configuration, secrets, token,
+            handlers: [new BoundedRecipientResponse(NamedServiceExclusivity.MaximumResponseBytes)]);
+        try { return await NamedNetworkChanges.ObserveAsync(access.Client, Resolve(target, targetVersion, (ProviderInput.Workload)deployment.Subject), updates, mode, token); }
+        catch (Exception error) when (error is k8s.Autorest.HttpOperationException or HttpRequestException or System.Text.Json.JsonException or InvalidOperationException or NullReferenceException)
+        { throw new InvalidDataException("Companion observation unavailable."); }
+    }
     public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
         string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null) =>
         DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt, correctiveSettings: true, document: document, selection: selection));
@@ -80,6 +97,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         var original = context;
         while (original.Adoption is null && original.Update is { } previous) original = previous.Original;
         if (original.Adoption is null) return null;
+        if (context.Update?.CurrentCompanions is not null)
+            return (client, ct) => KubernetesAdoptionObjects.ConfirmCurrentDependenciesAsync(client, context, original, ct, admission);
         return (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, original, ct, admission);
     }
     public InternalManagedTarget ManagedTarget(InternalActionContext context) => RuntimeIdentityCodec.Target(Resolve(context));
@@ -160,7 +179,7 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         var authority = context.Update ?? throw new InvalidDataException("Verified update preparation required.");
         var captured = DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(authority.Original, context.Inputs,
             context.ApplicationVersion, authority.Intent, authority.Receipt, remaining, correctiveSettings: authority.Correction is not null,
-            document: authority.Correction?.Document, selection: authority.Correction?.Selection));
+            document: authority.Correction?.Document, selection: authority.Correction?.Selection, applied: authority.AppliedInputs));
         var previous = DeploymentIntents.DecodeReceipt(authority.Receipt);
         var originalGeneration = authority.Original.Key.Generation.Value;
         var baselineGeneration = authority.RetainedThrough ?? originalGeneration;
@@ -195,7 +214,7 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
             _ = InternalAdoptionTakeoverAction.Proof(context);
         }
         else if (context.RetainedAdoption is { } inherited)
-            KubernetesAdoptionPlanning.ValidateRequest(workload, inherited);
+            KubernetesAdoptionPlanning.ValidateRequest(workload, inherited, retainedNamedMembership: true);
         else DeploymentIntents.ValidatePreparation(workload);
         var layout = context.Inputs.Configuration?.Layouts.Single(x => x.Component == workload.Input.Component)
             ?? throw new InvalidDataException("Frozen configuration unavailable.");
@@ -270,7 +289,7 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         var binding = new KubernetesBinding(context.Provider.Environment.ToString(), context.Provider.Instance.ToString(),
             context.Provider.Configuration.Value, context.Provider.Implementation.Value);
         var connection = new KubernetesConnection(binding, config.Endpoint, config.ServerCaPem, config.BearerToken, config.ClientCertificate, config.ClientPrivateKey, config.Tls);
-        return fixtureKernel?.Invoke(connection) ?? new(connection, secrets);
+        return fixtureKernel?.Invoke(connection) ?? new(connection, secrets, Resolve(context).Declaration.Services is not null);
     }
     private static InternalActionResult Result(KernelResult result) => new(result.Outcome switch
     {

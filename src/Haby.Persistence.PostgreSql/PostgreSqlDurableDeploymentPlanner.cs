@@ -235,7 +235,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 return new(DurablePlanStatus.InvalidInput);
             }
             var result = await CapturePlanAsync(db, proposal, actor, mode, handlers, workloadMode, ObserveOutsideTransactionAsync,
-                VerifyRefreshOutsideTransactionAsync, token, importConfiguration, replacement is null ? null : (replacement, replacementReference!), expectation);
+                VerifyRefreshOutsideTransactionAsync, ObserveCompanionsOutsideTransactionAsync, token, importConfiguration, replacement is null ? null : (replacement, replacementReference!), expectation);
             if (result.Status != DurablePlanStatus.Planned) return result;
             if (replacement is not null)
             {
@@ -297,9 +297,26 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 (reuseVerifiers ?? []).ToArray(), cancellationToken,
                 replacement is null ? null : (replacementReference!, replacement.Material)), cancellationToken);
 
+        Task<WorkloadCompanionUpdate[][]> ObserveCompanionsOutsideTransactionAsync(CompanionPlanningObservation[] prepared,
+            DurablePlanningInputs inputs, string version, WorkloadAcquisitionMode selection, CancellationToken cancellationToken) =>
+            OutsideTransactionAsync(async () =>
+            {
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                budget.CancelAfter(TimeSpan.FromSeconds(20));
+                var result = new WorkloadCompanionUpdate[prepared.Length][];
+                for (var index = 0; index < prepared.Length; index++)
+                {
+                    var item = prepared[index];
+                    try { result[index] = await item.Adapter.ObserveCompanionUpdatesAsync(item.Context, inputs, version, item.Updates, selection, budget.Token); }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { throw new InvalidDataException("Companion observation budget expired."); }
+                }
+                return result;
+            }, cancellationToken);
+
         async Task<T> OutsideTransactionAsync<T>(Func<Task<T>> observe, CancellationToken cancellationToken)
         {
-            await transaction.RollbackAsync(cancellationToken);
+            await (resumed ?? transaction).RollbackAsync(cancellationToken);
+            if (resumed is not null) { await resumed.DisposeAsync(); resumed = null; }
             var observed = await observe();
             resumed = await db.Database.BeginTransactionAsync(cancellationToken);
             return observed;
@@ -339,6 +356,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         WorkloadAcquisitionMode? workloadMode,
         Func<AdoptionObservation[], WorkloadAcquisitionMode, CancellationToken, Task<ObservedWorkloadAcquisition[]>> observe,
         Func<IReadOnlyList<PostgreSqlReuseVerificationScopes.Original>, CancellationToken, Task<ResourceReuseValidationStatus>> verifyRefresh,
+        Func<CompanionPlanningObservation[], DurablePlanningInputs, string, WorkloadAcquisitionMode, CancellationToken, Task<WorkloadCompanionUpdate[][]>> observeCompanions,
         CancellationToken cancellationToken, DirectImportConfiguration? importConfiguration,
         (InstalledCredentialReplacement Input, ProtectedCredentialReference Reference)? replacement, ReconfigurePlanExpectation? expectation)
     {
@@ -514,44 +532,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         {
             if (await verifyRefresh(refreshed, cancellationToken) != ResourceReuseValidationStatus.Confirmed)
                 return new(DurablePlanStatus.PlanInputUnavailable);
-            try
-            {
-                // The read-only Provider call held no catalog locks. Rebind the exact same
-                // installed generation, alias and proposed graph before storing the Plan.
-                await context.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({retirementGate}, 0))", cancellationToken);
-                var currentOwner = await context.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(item => item.Id == baseline!.Id, cancellationToken);
-                if (currentOwner is null || !Matches(row, currentOwner) || currentOwner.AppliedGeneration != baseline!.AppliedGeneration ||
-                    currentOwner.DesiredGeneration != currentOwner.AppliedGeneration) return new(DurablePlanStatus.PlanStale);
-                if (workloadUpdate)
-                    await context.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM application_deployments WHERE id = {currentOwner.Id} FOR SHARE", cancellationToken);
-                var current = await CaptureResourceProvidersAsync(context, revision.Declaration, environmentId, cancellationToken);
-                if (current.Status != DurablePlanStatus.Planned || !resourceProviders.SequenceEqual(current.Resources) ||
-                    internalEffects && !await ValidateInternalProvidersAsync(context, inputs, cancellationToken)) return new(DurablePlanStatus.PlanStale);
-                var frozen = inputs.Configuration!;
-                var exports = await CaptureExportsAsync(context, environmentId, frozen.Manifest, cancellationToken);
-                if (exports is null || !frozen.Exports.SequenceEqual(exports)) return new(DurablePlanStatus.PlanStale);
-                var configuration = await ConfigurationPlanningCapture.CaptureWithParameterTokenAsync(context,
-                    new(environmentId, inputs.EnvironmentKey), reference, frozen.Manifest, cancellationToken, _rendering,
-                    frozen.RenderPins, exports: exports);
-                if (configuration.Snapshot?.Equals(frozen) != true || expectation is not null &&
-                    ReconfigureSelectionToken.Compute(environmentId, expectation.Deployment, expectation.AppliedGeneration, configuration.Snapshot,
-                        providers.Entries.Values.Select(ReconfigureSelectionToken.From), configuration.ParameterToken) != expectation.SelectionToken)
-                    return new(DurablePlanStatus.PlanStale);
-                referenceRetirements?.Clear();
-                referenceReintroductions?.Clear();
-                if (replacement is { } requested)
-                {
-                    var applied = await context.DeploymentGenerations.AsNoTracking().SingleAsync(item => item.DeploymentId == currentOwner.Id &&
-                        item.Generation == requested.Input.Applied.Value, cancellationToken);
-                    if (await ImportedCredentialRefresh.BindAsync(context, applied, requested.Input.Resource, requested.Reference, cancellationToken) != replacementBinding)
-                        return new(DurablePlanStatus.PlanStale);
-                }
-                var currentConnections = new List<FrozenResourceConnection>();
-                var currentGraph = await ReuseGraphAsync(context, currentOwner, resourceSpec, resourceInputs, cancellationToken,
-                    referenceRetirements: referenceRetirements, referenceReintroductions: referenceReintroductions, capturedConnections: currentConnections,
-                    replacement: replacementBinding);
-                if (currentGraph?.Equals(graph) != true || !currentConnections.SequenceEqual(connections)) return new(DurablePlanStatus.PlanStale);
-            }
+            try { if (await RebindInstalledAsync(withConnections: false) is null) return new(DurablePlanStatus.PlanStale); }
             catch (InvalidDataException) { return new(DurablePlanStatus.PlanInputUnavailable); }
         }
         if (connections.Count != 0) inputs = inputs with { Configuration = inputs.Configuration!.WithConnections(connections) };
@@ -624,8 +605,30 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             try
             {
                 var selected = await SelectInternalDocumentsAsync(context, inputs, revision.ApplicationVersion.Value, handlers, cancellationToken, graph);
-                graph = workloadUpdate ? graph.WithWorkloadUpdate(await CaptureWorkloadUpdateAsync(context, baseline!, inputs, graph, revision.ApplicationVersion.Value, handlers, selected, cancellationToken, replaced?.Generation, referenceRetirements, referenceReintroductions)) :
-                    graph.WithRetirement(await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, baseline, selected, cancellationToken));
+                if (workloadUpdate)
+                {
+                    var prepared = new List<CompanionPlanningObservation>();
+                    var inventory = await CaptureWorkloadUpdateCoreAsync(context, baseline!, inputs, graph, revision.ApplicationVersion.Value, handlers, selected,
+                        cancellationToken, replaced?.Generation, referenceRetirements, referenceReintroductions, prepared);
+                    if (prepared.Count > 0)
+                    {
+                        var observed = await observeCompanions(prepared.ToArray(), inputs, revision.ApplicationVersion.Value, workloadMode ?? WorkloadAcquisitionMode.Create, cancellationToken);
+                        var members = inventory.Document.Members.Select(member =>
+                        {
+                            var index = prepared.FindIndex(item => item.Context.ManagedIdentity == member.ManagedIdentity);
+                            return index < 0 ? member : member with { CompanionUpdates = observed[index] };
+                        }).ToArray();
+                        inventory = new(inventory.Document with { Members = members });
+                        var currentOwner = await RebindInstalledAsync(withConnections: true);
+                        if (currentOwner is null) return new(DurablePlanStatus.PlanStale);
+                        var candidateGraph = graph.WithWorkloadUpdate(inventory);
+                        var currentInventory = await CaptureWorkloadUpdateAsync(context, currentOwner, inputs, candidateGraph, revision.ApplicationVersion.Value, handlers,
+                            selected, cancellationToken, replaced?.Generation, referenceRetirements, referenceReintroductions);
+                        if (currentInventory.Fingerprint != inventory.Fingerprint) return new(DurablePlanStatus.PlanStale);
+                    }
+                    graph = graph.WithWorkloadUpdate(inventory);
+                }
+                else graph = graph.WithRetirement(await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, baseline, selected, cancellationToken));
             }
             catch (WorkloadUpdateRefusedException error) { return new(DurablePlanStatus.UnsupportedShape) { UpdateRefusal = error.Reason }; }
             catch (InvalidDataException) { return new(DurablePlanStatus.PlanInputUnavailable); }
@@ -659,6 +662,46 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         }
         await context.SaveChangesAsync(cancellationToken);
         return new(DurablePlanStatus.Planned, ToPlan(planRow));
+        // Both read-only Provider paths release catalog locks and must rebind the same
+        // desired/Applied owner, exact Provider pins, configuration and Resource graph.
+        async Task<ApplicationDeploymentRow?> RebindInstalledAsync(bool withConnections)
+        {
+            await context.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({retirementGate}, 0))", cancellationToken);
+            if (workloadUpdate)
+                await context.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM application_deployments WHERE id = {baseline!.Id} FOR SHARE", cancellationToken);
+            var currentOwner = await context.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(item => item.Id == baseline!.Id, cancellationToken);
+            if (currentOwner is null || !Matches(row, currentOwner) || currentOwner.AppliedGeneration != baseline!.AppliedGeneration ||
+                currentOwner.DesiredGeneration != baseline.DesiredGeneration || !withConnections && currentOwner.DesiredGeneration != currentOwner.AppliedGeneration ||
+                internalEffects && !await ValidateInternalProvidersAsync(context, inputs, cancellationToken)) return null;
+            if (!emptyStage)
+            {
+                var current = await CaptureResourceProvidersAsync(context, revision.Declaration, environmentId, cancellationToken);
+                if (current.Status != DurablePlanStatus.Planned || !resourceProviders.SequenceEqual(current.Resources)) return null;
+            }
+            var frozen = inputs.Configuration!;
+            var exports = await CaptureExportsAsync(context, environmentId, frozen.Manifest, cancellationToken);
+            if (exports is null || !frozen.Exports.SequenceEqual(exports)) return null;
+            var configuration = await ConfigurationPlanningCapture.CaptureWithParameterTokenAsync(context,
+                new(environmentId, inputs.EnvironmentKey), reference, frozen.Manifest, cancellationToken, _rendering,
+                frozen.RenderPins, exports: exports);
+            if (configuration.Snapshot is null || !(withConnections && connections.Count != 0 ? configuration.Snapshot.WithConnections(connections) : configuration.Snapshot).Equals(frozen) ||
+                expectation is not null && ReconfigureSelectionToken.Compute(environmentId, expectation.Deployment, expectation.AppliedGeneration, configuration.Snapshot,
+                    providers.Entries.Values.Select(ReconfigureSelectionToken.From), configuration.ParameterToken) != expectation.SelectionToken) return null;
+            if (emptyStage) return currentOwner;
+            referenceRetirements?.Clear();
+            referenceReintroductions?.Clear();
+            if (replacement is { } requested)
+            {
+                var applied = await context.DeploymentGenerations.AsNoTracking().SingleAsync(item => item.DeploymentId == currentOwner.Id &&
+                    item.Generation == requested.Input.Applied.Value, cancellationToken);
+                if (await ImportedCredentialRefresh.BindAsync(context, applied, requested.Input.Resource, requested.Reference, cancellationToken) != replacementBinding) return null;
+            }
+            var currentConnections = new List<FrozenResourceConnection>();
+            var currentGraph = await ReuseGraphAsync(context, currentOwner, resourceSpec, resourceInputs, cancellationToken,
+                referenceRetirements: referenceRetirements, referenceReintroductions: referenceReintroductions, capturedConnections: currentConnections,
+                replacement: replacementBinding);
+            return currentGraph?.Equals(graph) == true && currentConnections.SequenceEqual(connections) ? currentOwner : null;
+        }
     }
 
     public async ValueTask<DurablePlan?> FindPlanAsync(DeploymentPlanId id, CancellationToken cancellationToken)

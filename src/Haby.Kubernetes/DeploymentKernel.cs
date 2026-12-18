@@ -22,10 +22,15 @@ public sealed partial class DeploymentKernel
     private readonly KubernetesBinding _binding;
     private readonly Func<RecipientObservationOptions, CancellationToken, ValueTask<KernelClient>> _connectRecipients;
     private readonly Func<CancellationToken, ValueTask<KernelClient>> _connect;
-    public DeploymentKernel(KubernetesConnection connection, ISecretStore secrets)
+    public DeploymentKernel(KubernetesConnection connection, ISecretStore secrets) : this(connection, secrets, false) { }
+
+    internal DeploymentKernel(KubernetesConnection connection, ISecretStore secrets, bool boundedNetworkObservation)
     {
         connection.Validate(); ArgumentNullException.ThrowIfNull(secrets);
-        _binding = connection.Binding; _connect = token => KubernetesClientFactory.Create(connection, secrets, token);
+        _binding = connection.Binding;
+        _connect = boundedNetworkObservation
+            ? token => KubernetesClientFactory.CreateRuntime(connection, secrets, [new BoundedRecipientResponse(NamedServiceExclusivity.MaximumResponseBytes)], token)
+            : token => KubernetesClientFactory.Create(connection, secrets, token);
         _connectRecipients = (options, token) => KubernetesClientFactory.CreateRuntime(connection, secrets, [new BoundedRecipientResponse(options.MaximumResponseBytes)], token);
     }
     internal DeploymentKernel(KubernetesBinding binding, Func<CancellationToken, ValueTask<KernelClient>> connect) { _binding = binding; _connect = connect; _connectRecipients = (_, token) => connect(token); }

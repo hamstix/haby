@@ -76,8 +76,13 @@ and retirement. Refuse unresolved physical name collisions.
 
 Prepare new dependencies and documents, create or adopt new members, update
 changed members and wait for required replacements. Retire only exact owned
-objects explicitly listed in the Plan. Adoption alone grants no deletion
-authority. Keep old delivery until recipients retire, then revoke obsolete
+objects explicitly listed in the Plan. Successful explicit Adopt transfers
+full lifecycle ownership of a Resource or Workload under the same type-specific
+retention or deletion policy as Haby-created objects. The current ownership,
+identity, authorization and dependency guards apply equally to both origins.
+Recorded provenance remains audit evidence. Observation and incomplete adoption,
+Import UseAndRetain and Reference do not transfer this lifecycle ownership.
+Keep old delivery until recipients retire, then revoke obsolete
 access and record Applied. Protect peers, unmanaged recipients and
 [export consumers](0073-declarative-resource-exports.md). Preserve prior
 effects for recovery and issue fresh grants on reintroduction.

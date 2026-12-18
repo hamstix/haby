@@ -10,12 +10,14 @@ internal sealed record InternalActionContext(DurableOperationKey Key, DurablePla
     InternalPreparedRuntime? Runtime = null, InternalUpdatePreparation? Update = null, DurableActionPayload? Adoption = null, IReadOnlyDictionary<string, string>? AdoptionReceipts = null,
     WorkloadAdoptionMember? RetainedAdoption = null)
 {
+    internal string ActionMember { get; init; } = "";
+    internal WorkloadCompanionUpdate? CompanionUpdate { get; init; }
     internal IReadOnlyList<string>? ReferenceRemovals { get; init; }
     internal IReadOnlyList<string>? ReferenceReintroductions { get; init; }
 }
 internal sealed record InternalUpdatePreparation(InternalActionContext Original, DurableActionPayload Delta, string Intent, string Receipt,
     InternalCorrectiveUpdateOrigin? Correction = null, InternalWorkloadReplacementOrigin? Replacement = null,
-    long? RetainedThrough = null);
+    long? RetainedThrough = null, DurablePlanningInputs? AppliedInputs = null, WorkloadUpdateObject[]? CurrentCompanions = null);
 internal sealed record InternalWorkloadReplacementOrigin(long ReplacedDesiredGeneration);
 // Catalog-derived origin for a confirmed member of an explicitly superseded incomplete
 // generation. This is never accepted from an RPC or substituted for the original receipt.
@@ -38,6 +40,7 @@ internal interface IInternalActionHandler
     bool UpdatesObject => false;
     string? AdoptionEffectRole => null;
     string? AdoptionIdentityRole => null;
+    int CompanionObservationCalls(InternalActionContext context) => 0;
     InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt) => null;
     InternalIdentityConfirmation? IdentityConfirmation(InternalActionContext context, string payload, string receipt) => null;
     // Pure preparation admission is distinct from permission to create an executable intent.

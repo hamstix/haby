@@ -118,18 +118,161 @@ internal static class AdoptionDefaultingCases
         }
     }
 
-    private static (EffectiveWorkload Workload, DurablePlanningInputs Inputs, PlacementDeclaration Placement) Target(string scope)
+    internal static async Task NamedNetwork(Kubernetes client, Uri endpoint, string directory, string scope, CancellationToken token)
     {
-        var candidate = ManifestCandidatePipeline.Prepare("""
+        const string prefix = "named-preview";
+        var properties = JsonNode.Parse("""
+            {"nameOverride":"named-preview","image":{"reference":"registry.k8s.io/pause:3.10"},
+             "ports":{"web":{"containerPort":8080},"rpc":{"containerPort":8081}},
+             "services":{"primary":{"type":"ClusterIP","ports":{"http-local":{"port":80,"targetPort":"web"},"rpc-local":{"port":8081,"targetPort":"rpc"}}},
+               "web-discovery":{"type":"Headless","ports":{"web":{"port":8080}}},"rpc-discovery":{"type":"Headless","ports":{"rpc":{"port":8081}}}},
+             "ingresses":{"external":{"routes":[{"hostLabel":"named","path":"/","serviceRef":"primary","port":"http-local"}]}}}
+            """u8)!.AsObject();
+        var (target, inputs, placement) = Target(scope, properties);
+        var deployment = KubernetesJson.Deserialize<V1Deployment>("""
+            {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"named-preview"},
+             "spec":{"replicas":0,"selector":{"matchLabels":{"app":"named-preview","role":"main"}},
+             "template":{"metadata":{"labels":{"app":"named-preview","role":"main"}},
+             "spec":{"containers":[{"name":"app","image":"registry.k8s.io/pause:3.10","ports":[{"name":"web","containerPort":8080},{"name":"rpc","containerPort":8081}]}]}}}}
+            """);
+        var primary = KubernetesJson.Deserialize<V1Service>("""
+            {"apiVersion":"v1","kind":"Service","metadata":{"name":"named-preview-primary"},
+             "spec":{"selector":{"app":"named-preview"},"ports":[{"name":"http-local","port":80,"targetPort":"web"},{"name":"rpc-local","port":8081,"targetPort":"rpc"}]}}
+            """);
+        var discovery = KubernetesJson.Deserialize<V1Service>("""
+            {"apiVersion":"v1","kind":"Service","metadata":{"name":"named-preview-web-discovery"},
+             "spec":{"clusterIP":"None","selector":{"app":"named-preview","role":"main"},"ports":[{"name":"web","port":8080,"targetPort":"web"}]}}
+            """);
+        var originalDeployment = await client.AppsV1.CreateNamespacedDeploymentAsync(deployment, scope, cancellationToken: token);
+        var originalPrimary = await client.CoreV1.CreateNamespacedServiceAsync(primary, scope, cancellationToken: token);
+        var originalDiscovery = await client.CoreV1.CreateNamespacedServiceAsync(discovery, scope, cancellationToken: token);
+        var peer = KubernetesJson.Deserialize<V1Deployment>(KubernetesJson.Serialize(deployment));
+        peer.Metadata.Name = "named-preview-peer";
+        peer.Spec.Selector.MatchLabels["role"] = "peer";
+        peer.Spec.Template.Metadata.Labels["role"] = "peer";
+        var competing = await client.AppsV1.CreateNamespacedDeploymentAsync(peer, scope, cancellationToken: token);
+        var refused = false;
+        try { await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, target, WorkloadAcquisitionMode.AdoptOrCreate, token); }
+        catch (InvalidDataException) { refused = true; }
+        if (!refused) throw new InvalidDataException("Competing scaled-zero template was accepted.");
+        await client.AppsV1.DeleteNamespacedDeploymentAsync(competing.Metadata.Name, scope,
+            new V1DeleteOptions { Preconditions = new V1Preconditions { Uid = competing.Metadata.Uid }, PropagationPolicy = "Foreground" }, cancellationToken: token);
+        // Observe exact namespace membership before selecting the surviving compatible selector.
+        for (var attempt = 0; ; attempt++)
+        {
+            var deployments = await client.AppsV1.ListNamespacedDeploymentAsync(scope, cancellationToken: token);
+            if (deployments.Items.All(item => item.Metadata.Uid != competing.Metadata.Uid)) break;
+            if (attempt == 19) throw new InvalidDataException("Competing controller retirement not observed.");
+            await Task.Delay(TimeSpan.FromMilliseconds(250), token);
+        }
+        var observed = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, target, WorkloadAcquisitionMode.AdoptOrCreate, token);
+        var replay = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, target, WorkloadAcquisitionMode.AdoptOrCreate, token);
+        var proof = KubernetesAdoptionObjects.Decode(observed.Proof);
+        if (replay.Proof != observed.Proof || proof.Objects.Single(item => item.Role == "service:primary").Uid != originalPrimary.Metadata.Uid ||
+            proof.Objects.Single(item => item.Role == "service:web-discovery").Uid != originalDiscovery.Metadata.Uid ||
+            proof.Objects.Single(item => item.Role == "service:rpc-discovery").Action != AdoptionObjectAction.Create ||
+            proof.Objects.Single(item => item.Role == "ingress:external").Action != AdoptionObjectAction.Create ||
+            proof.NamedServices!.Single(item => item.Role == "service:primary").ExclusiveSelector is not { Count: 1 } ||
+            proof.NamedIngresses!.Single().Routes.Single().Service != prefix + "-primary" || proof.NamedIngresses!.Single().Routes.Single().Port != "http-local")
+            throw new InvalidDataException("Exact named observation differed.");
+        Console.WriteLine("PASS named network exact selector proof and competing scaled-zero refusal");
+
+        var adopted = inputs with { Acquisitions = new([], new([observed.Member])) };
+        var configuration = new KubernetesProviderConfigurationCodec().Encode(new(endpoint, null, new(SecretId.New(), SecretVersionId.New()), null, null));
+        var deploymentId = ApplicationDeploymentId.New();
+        var managed = Guid.NewGuid();
+        var installation = Guid.NewGuid();
+        var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
+        var objects = new List<WorkloadUpdateObject>();
+        ValueTask<KernelClient> Fresh(CancellationToken _) => ValueTask.FromResult(new KernelClient(ClientFactory.Create(endpoint, directory)));
+        InternalActionContext Context(string role) => new(new(deploymentId, DeploymentGeneration.Create(1), OperationId.Create(WorkloadAdoptionAction.Request(target.Input, role))),
+            adopted, target.Input, target.Provider, configuration, "1", Guid.NewGuid(), managed, placement, installation,
+            Adoption: observed.Proof, AdoptionReceipts: receipts)
+        { ActionMember = role.Contains(':') ? role : "" };
+        foreach (var role in new[] { "service:primary", "service:web-discovery", "service:rpc-discovery", "ingress:external" })
+            await Execute(Context(role), role, new InternalAdoptionTakeoverAction(null!, WorkloadAdoptionAction.Kind(role), Fresh));
+        var deploymentContext = Context("target");
+        await Execute(deploymentContext, "target", new InternalDeploymentAction(null!, connection => new(connection.Binding, Fresh), adoption: true));
+        var confirmed = await client.AppsV1.ReadNamespacedDeploymentAsync(prefix, scope, cancellationToken: token);
+        var service = await client.CoreV1.ReadNamespacedServiceAsync(prefix + "-primary", scope, cancellationToken: token);
+        var web = await client.CoreV1.ReadNamespacedServiceAsync(prefix + "-web-discovery", scope, cancellationToken: token);
+        var rpc = await client.CoreV1.ReadNamespacedServiceAsync(prefix + "-rpc-discovery", scope, cancellationToken: token);
+        var ingress = await client.NetworkingV1.ReadNamespacedIngressAsync(prefix + "-external", scope, cancellationToken: token);
+        var backend = ingress.Spec.Rules.Single().Http.Paths.Single().Backend.Service;
+        if (confirmed.Metadata.Uid != originalDeployment.Metadata.Uid || service.Metadata.Uid != originalPrimary.Metadata.Uid ||
+            service.Spec.ClusterIP != originalPrimary.Spec.ClusterIP || service.Spec.ClusterIP is null or "None" ||
+            web.Metadata.Uid != originalDiscovery.Metadata.Uid || web.Spec.ClusterIP != "None" || rpc.Spec.ClusterIP != "None" ||
+            rpc.Metadata.Uid == web.Metadata.Uid || service.Spec.Ports.Single(p => p.Name == "http-local").TargetPort.ToString() != "web" ||
+            web.Spec.Ports.Count != 1 || rpc.Spec.Ports.Count != 1 || backend.Name != service.Metadata.Name || backend.Port.Name != "http-local")
+            throw new InvalidDataException("Real named member identity/network/route differs.");
+        Console.WriteLine("PASS named network mixed acquisition and exact assigned IP headless identity and route");
+
+        properties["services"]!["primary"]!["ports"]!["http-local"]!["port"] = 81;
+        properties["services"]!.AsObject().Remove("web-discovery");
+        var (successor, desired, _) = Target(scope, properties, inputs);
+        var updates = NamedNetworkChanges.CaptureServiceUpdates(deploymentContext, adopted, "1", desired, "1", receipts["target"], objects)
+            ?? throw new InvalidDataException("Network update unavailable.");
+        updates = await NamedNetworkChanges.ObserveAsync(client, successor, updates, WorkloadAcquisitionMode.Create, token);
+        if (updates.Length != 2 || updates[0].Member != "service:primary" || updates[1].Member != "service:web-discovery" ||
+            updates[1].Transition != WorkloadCompanionTransition.Retire) throw new InvalidDataException("Named update roster differs.");
+        foreach (var update in updates)
+        {
+            var context = new InternalActionContext(new(deploymentId, DeploymentGeneration.Create(2), OperationId.Create(WorkloadAdoptionAction.Request(successor.Input, update.Member))),
+                desired, successor.Input, successor.Provider, configuration, "1", Guid.NewGuid(), managed, placement, installation)
+            { ActionMember = update.Member, CompanionUpdate = update };
+            var handler = new InternalAdoptionTakeoverAction(null!, WorkloadAdoptionAction.Kind(update.Member), Fresh);
+            var action = handler.Prepare(context);
+            var result = await handler.ExecuteAsync(context, action, token);
+            if (result.Outcome != InternalActionOutcome.Confirmed || result.Receipt is null || !handler.ValidateReceipt(context, action, result.Receipt, false))
+                throw new InvalidDataException("Conditional named transition failed.");
+            var recovered = await handler.ObserveAsync(context, action, token);
+            if (recovered.Outcome != InternalActionOutcome.Confirmed || recovered.Receipt is null || !handler.ValidateReceipt(context, action, recovered.Receipt, true))
+                throw new InvalidDataException("Named transition read-only replay failed.");
+        }
+        var final = await client.AppsV1.ReadNamespacedDeploymentAsync(prefix, scope, cancellationToken: token);
+        var changed = await client.CoreV1.ReadNamespacedServiceAsync(prefix + "-primary", scope, cancellationToken: token);
+        var retained = await client.CoreV1.ReadNamespacedServiceAsync(prefix + "-rpc-discovery", scope, cancellationToken: token);
+        var stable = await client.NetworkingV1.ReadNamespacedIngressAsync(prefix + "-external", scope, cancellationToken: token);
+        try
+        {
+            await client.CoreV1.ReadNamespacedServiceAsync(prefix + "-web-discovery", scope, cancellationToken: token);
+            throw new InvalidDataException("Retired Service remains present.");
+        }
+        catch (k8s.Autorest.HttpOperationException error) when (error.Response.StatusCode == System.Net.HttpStatusCode.NotFound) { }
+        if (final.Metadata.Uid != confirmed.Metadata.Uid || final.Metadata.Generation != confirmed.Metadata.Generation ||
+            !JsonNode.DeepEquals(JsonNode.Parse(KubernetesJson.Serialize(final.Spec.Template)), JsonNode.Parse(KubernetesJson.Serialize(confirmed.Spec.Template))) ||
+            changed.Metadata.Uid != service.Metadata.Uid || changed.Spec.ClusterIP != service.Spec.ClusterIP || changed.Spec.Ports.Single(p => p.Name == "http-local").Port != 81 ||
+            retained.Metadata.Uid != rpc.Metadata.Uid || retained.Spec.ClusterIP != "None" || stable.Metadata.Uid != ingress.Metadata.Uid ||
+            stable.Spec.Rules.Single().Http.Paths.Single().Backend.Service.Port.Name != "http-local")
+            throw new InvalidDataException("Network transition changed unrelated identity or template.");
+        Console.WriteLine("PASS named network conditional update and adopted Service retirement retain Deployment template");
+
+        async Task Execute(InternalActionContext context, string role, IInternalActionHandler handler)
+        {
+            var action = handler.Prepare(context);
+            var result = await handler.ExecuteAsync(context, action, token);
+            if (result.Outcome != InternalActionOutcome.Confirmed || result.Receipt is null || !handler.ValidateReceipt(context, action, result.Receipt, false))
+                throw new InvalidDataException("Named acquisition failed.");
+            receipts.Add(role, result.Receipt);
+            var confirmation = handler.ObjectConfirmation(context, action, result.Receipt) ?? throw new InvalidDataException("Named object confirmation missing.");
+            objects.Add(new(managed, confirmation.Role, confirmation.Contract, confirmation.Format, confirmation.Payload, 1, context.Key.OperationId.Value));
+        }
+    }
+
+    private static (EffectiveWorkload Workload, DurablePlanningInputs Inputs, PlacementDeclaration Placement) Target(string scope, JsonObject? named = null, DurablePlanningInputs? previous = null)
+    {
+        var envelope = JsonNode.Parse("""
             {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"fixture"},
              "spec":{"components":{"api":{"workloads":{"main":{"providerRef":"kubernetes.primary","type":"kubernetes.workload/v1alpha1","properties":{
                "nameOverride":"adoption-preview","image":{"reference":"registry.k8s.io/pause:3.10"},"ports":{"web":{"containerPort":8080}},
                "routes":[{"hostLabel":"adoption","path":"/","pathType":"Prefix","port":"web"}]
              }}}}}}}}
-            """u8.ToArray(), new([], [KubernetesContract.Definition], [], []));
+            """u8)!;
+        if (named is not null) envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"] = named.DeepClone();
+        var candidate = ManifestCandidatePipeline.Prepare(Encoding.UTF8.GetBytes(envelope.ToJsonString()), new([], [KubernetesContract.Definition], [], []));
         var declaration = (candidate as ManifestCandidateResult.Valid)?.Candidate.Declaration ?? throw new InvalidDataException("Adoption fixture declaration invalid.");
-        var environment = EnvironmentRecordId.New();
-        var provider = ProviderInstanceId.New();
+        var environment = previous?.Environment ?? EnvironmentRecordId.New();
+        var provider = previous?.Providers.Entries.Values.Single().Instance ?? ProviderInstanceId.New();
         var configuration = ProviderConfigurationRevisionNumber.Create(1);
         var alias = ProviderAlias.Create("kubernetes.primary");
         var implementation = ProviderImplementationId.Create(KubernetesProviderConfigurationCodec.Implementation);
@@ -143,18 +286,18 @@ internal static class AdoptionDefaultingCases
             ["spec"] = new JsonObject
             {
                 ["namespace"] = scope,
-                ["service"] = new JsonObject { ["enabled"] = true },
-                ["headlessService"] = new JsonObject { ["enabled"] = true },
+                ["service"] = new JsonObject { ["enabled"] = named is null },
+                ["headlessService"] = new JsonObject { ["enabled"] = named is null },
                 ["ingress"] = new JsonObject { ["enabled"] = true, ["domain"] = "example.test", ["className"] = "fixture" }
             }
         }.ToJsonString()));
         var placement = KubernetesPlacementCodec.ToTyped(placementDeclaration);
-        var exact = new ExactProviderResolution(subject, environment, alias, provider, configuration, implementation,
+        var exact = previous?.Providers.Entries.Values.Single() ?? new ExactProviderResolution(subject, environment, alias, provider, configuration, implementation,
             Placement: InternalPlacementInput.Encode(Guid.NewGuid(), placementDeclaration));
         var resolved = new ExactProviderResolutionSet(declaration, environment, [exact]);
         var workload = KubernetesWorkloadPlanner.Resolve(declaration, ApplicationVersion.Create("1"), resolved,
             new([new(environment, alias, provider, configuration, implementation, placement)], [new(new(environment, alias), placement.Reference)])).Single();
-        var revision = ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1));
+        var revision = ManifestRevisionRef.Create(previous?.Revision.ApplicationRecordId ?? ApplicationRecordId.New(), ManifestRevisionNumber.Create(previous is null ? 1 : 2));
         var scopes = ConfigurationPlanningSnapshot.Targets(declaration).Select(t => new ConfigurationPlanningScope(t, null, new(t, [])));
         var snapshot = ConfigurationPlanningSnapshot.Prepare(revision, declaration, scopes, []).Snapshot
             ?? throw new InvalidDataException("Fixture configuration unavailable.");

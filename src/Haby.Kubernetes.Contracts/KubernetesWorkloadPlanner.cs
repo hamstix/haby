@@ -29,10 +29,13 @@ public sealed class PlacementInputs
     public ImmutableArray<PlacementAssignment> Assignments { get; }
 }
 public sealed record ObjectName(ProviderInstanceId Provider, string Namespace, string Group, string Kind, string Name);
+public sealed record EffectiveService(string Key, string Name, bool Headless, ImmutableDictionary<string, ServicePort> Ports);
+public sealed record EffectiveIngress(string Key, string Name, ImmutableArray<IngressRoute> Routes);
 public sealed record EffectiveWorkload(ProviderInput.Workload Input, ExactProviderResolution Provider,
     PlacementRevisionInput Placement, KubernetesWorkload Declaration, string ImageReference,
     OperationalSettings Settings, ImmutableArray<ObjectName> Objects,
-    ImmutableDictionary<string, ContainerPort> Ports, Probes Probes);
+    ImmutableDictionary<string, ContainerPort> Ports, Probes Probes,
+    ImmutableArray<EffectiveService> Services = default, ImmutableArray<EffectiveIngress> Ingresses = default);
 
 /// <summary>Pure immutable effective resolution; this result cannot be passed to durable Commit/Execute.</summary>
 public static class KubernetesWorkloadPlanner
@@ -79,10 +82,12 @@ public static class KubernetesWorkloadPlanner
                 var probes = declaration.HasProbes ? declaration.Probes : selected.Probes ?? new Probes(null, null, null);
                 ValidateReferences(ports, probes, declaration.Routes);
                 var settings = Effective(selected.Settings, declaration.Overrides);
-                Require(settings.Ingress!.Enabled == false || settings.Service == true && declaration.Routes.Length > 0, "ingress.routes-service");
-                Require(settings.Service != true && settings.HeadlessService != true || ports.Count > 0, "service.ports");
-                foreach (var route in declaration.Routes)
-                    if (settings.Ingress.Enabled) Dns(route.HostLabel + "." + settings.Ingress.Domain);
+                var named = declaration.Services is not null;
+                if (!named)
+                {
+                    Require(settings.Ingress!.Enabled == false || settings.Service == true && declaration.Routes.Length > 0, "ingress.routes-service");
+                    Require(settings.Service != true && settings.HeadlessService != true || ports.Count > 0, "service.ports");
+                }
                 var image = declaration.Image switch
                 {
                     WorkloadImage.Complete c => c.Reference,
@@ -99,12 +104,42 @@ public static class KubernetesWorkloadPlanner
                     var key = new ObjectName(exact.Instance, selected.Namespace, group, kind, name);
                     Require(names.Add(key), "name.collision"); objects.Add(key);
                 }
+                var services = ImmutableArray.CreateBuilder<EffectiveService>();
+                var ingresses = ImmutableArray.CreateBuilder<EffectiveIngress>();
+                if (named)
+                {
+                    foreach (var (key, service) in declaration.Services!.OrderBy(item => item.Key, StringComparer.Ordinal))
+                    {
+                        Require(service.Ports.Values.All(port => ports.ContainsKey(port.TargetPort)), "service.target-port");
+                        services.Add(new(key, service.NameOverride ?? baseName + "-" + key, service.Type == "Headless", service.Ports));
+                    }
+                    foreach (var (key, ingress) in declaration.Ingresses!.OrderBy(item => item.Key, StringComparer.Ordinal))
+                    {
+                        Require(settings.Ingress!.Enabled, "ingress.placement-disabled");
+                        ingresses.Add(new(key, ingress.NameOverride ?? baseName + "-" + key, ingress.Routes));
+                    }
+                }
+                else
+                {
+                    var servicePorts = ports.ToImmutableDictionary(item => item.Key, item => new ServicePort(item.Value.Number, item.Key), StringComparer.Ordinal);
+                    if (settings.Service == true) services.Add(new("service", baseName, false, servicePorts));
+                    if (settings.HeadlessService == true) services.Add(new("headless", baseName + "-headless", true, servicePorts));
+                    if (settings.Ingress!.Enabled) ingresses.Add(new("ingress", baseName, declaration.Routes.Select(route =>
+                        new IngressRoute(route.HostLabel, route.Path, "service", route.Port, route.PathType)).ToImmutableArray()));
+                }
+                Require(services.Count + ingresses.Count + (declaration.Documents.IsEmpty ? 1 : 2) <= 16, "network.inventory-bound");
+                foreach (var route in ingresses.SelectMany(item => item.Routes))
+                {
+                    var service = services.SingleOrDefault(item => item.Key == route.ServiceRef);
+                    Require(service is { Headless: false } && service.Ports.TryGetValue(route.Port, out var target) &&
+                        ports[target.TargetPort].Protocol == "TCP", "ingress.service-port");
+                    Dns(route.HostLabel + "." + settings.Ingress!.Domain);
+                }
                 Add("apps", "Deployment", baseName);
-                if (settings.Service == true) Add("", "Service", baseName);
-                if (settings.HeadlessService == true) Add("", "Service", baseName + "-headless");
-                if (settings.Ingress.Enabled) Add("networking.k8s.io", "Ingress", baseName);
+                foreach (var service in services) Add("", "Service", service.Name);
+                foreach (var ingress in ingresses) Add("networking.k8s.io", "Ingress", ingress.Name);
                 if (!declaration.Documents.IsEmpty) Add("", "ServiceAccount", baseName + "-runtime");
-                results.Add(new(input, exact, placement, declaration, image, settings, objects.ToImmutable(), ports, probes));
+                results.Add(new(input, exact, placement, declaration, image, settings, objects.ToImmutable(), ports, probes, services.ToImmutable(), ingresses.ToImmutable()));
             }
         return results.ToImmutable();
     }

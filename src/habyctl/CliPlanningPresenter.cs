@@ -13,6 +13,8 @@ internal sealed record CliPlan(string PlanId, string EnvironmentRecordId, string
     public CliCorrectivePlan? Correction { get; init; }
     public CliWorkloadAcquisition[]? WorkloadAcquisitions { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public CliWorkloadCompanion[]? WorkloadCompanions { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public CliApplicationExport[]? ApplicationExports { get; init; }
     public CliReusedResource[] ReusedResources { get; init; } = [];
     public CliReusedResource[] RetainedResources { get; init; } = [];
@@ -21,6 +23,7 @@ internal sealed record CliPlan(string PlanId, string EnvironmentRecordId, string
 }
 internal sealed record CliApplicationExport(string OwnerApplicationId, string ExportId, string Contract, string Access);
 internal sealed record CliWorkloadAcquisition(string Format, JsonElement Preview);
+internal sealed record CliWorkloadCompanion(string Component, string Workload, string Member, string Action, string TargetName, string? TargetIdentity);
 internal sealed record CliReusedResource(string ResourceId, string ManagementId, long SourceGeneration, bool Reintroduced);
 internal sealed record CliPlannedOperation(string OperationId, string ResourceId, string ActionContract, string[] Dependencies)
 { public string? TargetName { get; init; } }
@@ -85,6 +88,15 @@ internal static partial class PlanningPresentation
             ? CliApplication.Success : CliApplication.Rejected;
     }
 
+    private static CliWorkloadCompanion Companion(WorkloadCompanionReview value)
+    {
+        if (value.Component is not { Length: > 0 and <= 63 } || value.Workload is not { Length: > 0 and <= 63 } ||
+            value.Member is not { Length: > 0 and <= 80 } || value.TargetName is not { Length: > 0 and <= 253 } ||
+            value.Action is not ("Create" or "Adopt" or "Update" or "Retire") || value.HasTargetIdentity != (value.Action != "Create") ||
+            value.HasTargetIdentity && value.TargetIdentity is not { Length: > 0 and <= 128 })
+            throw new InvalidDataException("Invalid Workload companion review.");
+        return new(value.Component, value.Workload, value.Member, value.Action, value.TargetName, value.HasTargetIdentity ? value.TargetIdentity : null);
+    }
     internal static CliPlanningData Data(PlanningReply reply) => new(
         reply.Plan is not { } plan ? null : new CliPlan(plan.PlanId, plan.EnvironmentRecordId,
             plan.EnvironmentId, new CliReference(plan.Reference.ApplicationRecordId, plan.Reference.RevisionNumber),
@@ -98,6 +110,7 @@ internal static partial class PlanningPresentation
             RetiringReferences = plan.RetiringReferences.Count == 0 ? null : Reuse(plan.RetiringReferences),
             Correction = Correction(plan.Correction),
             WorkloadAcquisitions = WorkloadAcquisitions(plan.WorkloadAdoption),
+            WorkloadCompanions = plan.WorkloadCompanions.Count == 0 ? null : plan.WorkloadCompanions.Select(Companion).ToArray(),
             ApplicationExports = plan.ApplicationExports.Count == 0 ? null : plan.ApplicationExports.Select(export =>
                 ProfilePresentation.ValidProfileId(export.OwnerApplicationId) && ProfilePresentation.ValidProfileId(export.ExportId) &&
                 export.Contract.Length is > 0 and <= 256 && !export.Contract.Any(char.IsControl) && export.Access == "shared"
@@ -207,11 +220,14 @@ internal sealed partial class CliTextPresenter
             if (plan.WorkloadAcquisitions is { } acquisitions)
                 foreach (var acquisition in acquisitions)
                     _output.WriteLine($"Workload acquisition ({acquisition.Format}): {acquisition.Preview}");
+            if (plan.WorkloadCompanions is { } companions)
+                foreach (var companion in companions)
+                    _output.WriteLine($"Workload companion: {companion.Component}/{companion.Workload}/{companion.Member}; action: {companion.Action}; name: {companion.TargetName}; identity: {companion.TargetIdentity}; {(companion.Action == "Retire" ? "physical deletion" : "")}");
             if (plan.Correction is { } correction) PrintCorrection(correction);
             if (plan.RequiresSeparateWorkloadAdvance)
                 _output.WriteLine("Execute proves ResourcesReady. Workload advance requires a separate authorized Submit for this exact generation.");
             foreach (var provider in plan.ProviderInputs) PrintProviderInput(provider);
-            _output.WriteLine(plan.WorkloadAcquisitions is null
+            _output.WriteLine(plan.WorkloadAcquisitions is null && plan.WorkloadCompanions is null
                 ? "Intended work only; no Provider preflight, proof of absence or execution guarantee. Commit validation still applies."
                 : "Plan-time observations do not guarantee execution. Commit and execution validation still apply.");
             if (plan.IntendedWork.Action is { } action)

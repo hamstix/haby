@@ -67,13 +67,34 @@ public static class KubernetesContract
         var routes = Items(root, "routes").Select(r => new Route(Text(r, "hostLabel")!, Text(r, "path")!, Text(r, "port")!, Text(r, "pathType") ?? "Prefix")).ToImmutableArray();
         Require(routes.Select(x => (x.HostLabel, x.Path)).Distinct().Count() == routes.Length, "route.duplicate");
         foreach (var r in routes) { Label(r.HostLabel); RoutePath(r.Path); }
+        var named = root.TryGetProperty("services"u8, out _) || root.TryGetProperty("ingresses"u8, out _);
+        var settings = root.TryGetProperty("overrides"u8, out var overrides) ? Settings(overrides) : EmptySettings;
+        Require(!named || !root.TryGetProperty("routes"u8, out _) && settings.Service is null && settings.HeadlessService is null,
+            "network.mixed-syntax");
+        var services = named ? Map(root, "services", item => new NamedService(Text(item, "type")!, Text(item, "nameOverride"),
+            item.GetProperty("ports"u8).EnumerateObject().ToImmutableDictionary(port => port.Name,
+                port => new ServicePort(Int(port.Value, "port")!.Value, Text(port.Value, "targetPort") ?? port.Name), StringComparer.Ordinal))) : null;
+        var ingresses = named ? Map(root, "ingresses", item => new NamedIngress(Text(item, "nameOverride"),
+            Items(item, "routes").Select(route => new IngressRoute(Text(route, "hostLabel")!, Text(route, "path")!,
+                Text(route, "serviceRef")!, Text(route, "port")!, Text(route, "pathType") ?? "Prefix")).ToImmutableArray())) : null;
+        if (named)
+        {
+            foreach (var (key, service) in services!) { Label(key); if (service.NameOverride is not null) Dns(service.NameOverride); }
+            foreach (var (key, ingress) in ingresses!)
+            {
+                Label(key); if (ingress.NameOverride is not null) Dns(ingress.NameOverride);
+                foreach (var route in ingress.Routes) { Label(route.HostLabel); RoutePath(route.Path); }
+            }
+            Require(ingresses.Values.SelectMany(item => item.Routes).Select(route => (route.HostLabel, route.Path)).Distinct().Count() ==
+                ingresses.Values.Sum(item => item.Routes.Length), "route.duplicate");
+        }
         var probes = ReadProbes(root);
         var documents = root.TryGetProperty("configuration"u8, out var config)
             ? config.GetProperty("documents"u8).EnumerateArray().Select(d => ManifestLocalId.Create(d.GetString()!)).ToImmutableArray() : [];
         var nameOverride = Text(root, "nameOverride"); if (nameOverride is not null) Dns(nameOverride);
         return new(parsedImage, Label(Text(root, "containerName") ?? "app"), nameOverride, ports, env, probes, volumes, mounts,
-            routes, documents, root.TryGetProperty("overrides"u8, out var overrides) ? Settings(overrides) : EmptySettings,
-            root.TryGetProperty("ports"u8, out _), root.TryGetProperty("probes"u8, out _));
+            routes, documents, settings,
+            root.TryGetProperty("ports"u8, out _), root.TryGetProperty("probes"u8, out _), services, ingresses);
     }
 
     public static KubernetesPlacement DecodePlacement(ReadOnlyMemory<byte> bytes)

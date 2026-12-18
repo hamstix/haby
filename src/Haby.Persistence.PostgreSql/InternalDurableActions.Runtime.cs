@@ -90,6 +90,30 @@ internal sealed partial class InternalDurableActions
         var value = loaded.Handler.ObjectConfirmation(loaded.Context, loaded.Intent.Payload, receipt);
         if (value is null) return;
         Bound(value.Contract, 128); Bound(value.Role, 128); Bound(value.Payload, 1048576);
+        if (loaded.Context.CompanionUpdate is { } companion)
+        {
+            if (value.Role != "adopted-" + companion.Member || value.Format <= 0) throw new InvalidDataException("Confirmed companion role differs.");
+            var old = companion.Previous;
+            var current = await db.ManagedObjectStates.SingleOrDefaultAsync(row => row.ManagedWorkloadId == loaded.Intent.ManagedIdentity && row.Role == value.Role, token);
+            if (current is null)
+            {
+                current = new ManagedObjectStateRow
+                {
+                    ManagedWorkloadId = loaded.Intent.ManagedIdentity,
+                    Role = value.Role,
+                    DeploymentId = loaded.Intent.DeploymentId,
+                    OriginOperation = old?.OriginOperation ?? loaded.Intent.OperationId,
+                    OperationId = loaded.Intent.OperationId,
+                    Contract = value.Contract,
+                    Payload = value.Payload
+                };
+                db.ManagedObjectStates.Add(current);
+            }
+            current.OriginGeneration = old?.OriginGeneration ?? loaded.Intent.Generation; current.OriginOperation = old?.OriginOperation ?? loaded.Intent.OperationId;
+            current.Generation = loaded.Intent.Generation; current.OperationId = loaded.Intent.OperationId;
+            current.Contract = value.Contract; current.Format = value.Format; current.Payload = value.Payload;
+            return;
+        }
         if (loaded.Handler.UpdatesObject)
         {
             var prior = loaded.Context.Update ?? throw new InvalidDataException("Original update authority required.");
@@ -98,7 +122,9 @@ internal sealed partial class InternalDurableActions
             if (prior.Correction is not null) await RequireCorrectiveProjectionAsync(db, source, loaded.Context, token);
             else await RequireOrdinaryProjectionAsync(db, source, loaded.Context, token);
             var current = await db.ManagedObjectStates.SingleOrDefaultAsync(x => x.ManagedWorkloadId == loaded.Intent.ManagedIdentity && x.Role == value.Role, token);
-            if (current is null && await db.ManagedObjectStates.AnyAsync(x => x.ManagedWorkloadId == loaded.Intent.ManagedIdentity, token))
+            var namedCompanions = prior.CurrentCompanions is not null;
+            if (current is null && await db.ManagedObjectStates.AnyAsync(x => x.ManagedWorkloadId == loaded.Intent.ManagedIdentity &&
+                (!namedCompanions || !x.Role.StartsWith("adopted-")), token))
                 throw new InvalidDataException("Confirmed object role cannot change.");
             if (current is not null)
             {
@@ -145,9 +171,19 @@ internal sealed partial class InternalDurableActions
         var member = update.Members.Single(x => x.ManagedIdentity == context.ManagedIdentity && !x.RetainsDeployment);
         var origin = member.OriginGeneration ?? update.BaselineGeneration;
         var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == origin, token);
-        var frozen = (await UpdateRetirementCompletion.FrozenCurrentObjectsAsync(db, baseline, token)).Where(x => x.ManagedWorkloadId == context.ManagedIdentity)
+        var named = member.CurrentCompanions is not null;
+        if (named)
+        {
+            var applied = await db.DeploymentGenerations.AsNoTracking().SingleAsync(item => item.DeploymentId == source.DeploymentId && item.Generation == update.BaselineGeneration, token);
+            var originals = await db.OwnedObjects.AsNoTracking().Where(item => item.DeploymentId == source.DeploymentId).ToArrayAsync(token);
+            var originalObjects = originals.Select(item => new WorkloadUpdateObject(item.ManagedWorkloadId, item.Role, item.Contract, item.Format, item.Payload, item.Generation, item.OperationId)).ToArray();
+            var currentObjects = await PostgreSqlDurableDeploymentPlanner.CurrentCompanionObjectsAsync(db, applied, originalObjects, token);
+            if (!PostgreSqlDurableDeploymentPlanner.LiveCompanions(currentObjects, context.ManagedIdentity).SequenceEqual(member.CurrentCompanions!))
+                throw new InvalidDataException("Applied named companion projection changed.");
+        }
+        var frozen = (await UpdateRetirementCompletion.FrozenCurrentObjectsAsync(db, baseline, token)).Where(x => x.ManagedWorkloadId == context.ManagedIdentity && (!named || !x.Role.StartsWith("adopted-", StringComparison.Ordinal)))
             .OrderBy(x => x.Role, StringComparer.Ordinal).ToArray();
-        var current = await db.ManagedObjectStates.AsNoTracking().Where(x => x.ManagedWorkloadId == context.ManagedIdentity).OrderBy(x => x.Role).Take(2).ToArrayAsync(token);
+        var current = await db.ManagedObjectStates.AsNoTracking().Where(x => x.ManagedWorkloadId == context.ManagedIdentity && (!named || !x.Role.StartsWith("adopted-"))).OrderBy(x => x.Role).Take(2).ToArrayAsync(token);
         if (frozen.Length > 1 || current.Length != frozen.Length || !current.Select(Projection).SequenceEqual(frozen.Select(Projection)))
             throw new InvalidDataException("Applied baseline current-object projection changed.");
     }
@@ -189,6 +225,16 @@ internal sealed partial class InternalDurableActions
     {
         var value = loaded.Handler.ObjectConfirmation(loaded.Context, loaded.Intent.Payload, receipt);
         if (value is null) return;
+        if (loaded.Context.CompanionUpdate is { } companion)
+        {
+            var desired = await db.ApplicationDeployments.AsNoTracking().Where(row => row.Id == loaded.Intent.DeploymentId).Select(row => row.DesiredGeneration).SingleAsync(token);
+            if (desired > loaded.Intent.Generation) return;
+            var state = await db.ManagedObjectStates.AsNoTracking().SingleOrDefaultAsync(row => row.ManagedWorkloadId == loaded.Intent.ManagedIdentity && row.Role == value.Role, token);
+            if (state is null || state.OriginGeneration != (companion.Previous?.OriginGeneration ?? loaded.Intent.Generation) || state.OriginOperation != (companion.Previous?.OriginOperation ?? loaded.Intent.OperationId) ||
+                state.Generation != loaded.Intent.Generation || state.OperationId != loaded.Intent.OperationId || state.Contract != value.Contract || state.Format != value.Format || state.Payload != value.Payload)
+                throw new InvalidDataException("Confirmed companion projection differs.");
+            return;
+        }
         if (loaded.Handler.UpdatesObject)
         {
             var prior = loaded.Context.Update ?? throw new InvalidDataException("Original update authority required.");

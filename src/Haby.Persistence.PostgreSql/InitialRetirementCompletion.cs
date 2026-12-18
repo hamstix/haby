@@ -190,7 +190,7 @@ internal static class InitialRetirementCompletion
             var confirmation = await db.ActionObservations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation && x.OperationId == intent.OperationId && x.Confirmed, token);
             var output = await db.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == generation && x.OperationId == intent.OperationId, token);
             if (operation.State != nameof(DurableOperationState.Succeeded) || output.Payload.Length > 1048576) throw new InvalidDataException("Complete action evidence required.");
-            actions.Add(new(intent, operation, attempt, confirmation, output));
+            actions.Add(new(intent, operation, attempt, confirmation, output, intent.ActionMember.Length == 0 ? null : intent.ActionMember));
         }
         var managed = await db.ManagedWorkloads.AsNoTracking().Where(x => x.EnvironmentId == source.EnvironmentRecordId && x.ApplicationId == source.ApplicationRecordId)
             .OrderBy(x => x.Id).Take(513).ToArrayAsync(token);
@@ -256,7 +256,8 @@ internal static class InitialRetirementCompletion
 
 internal sealed record CompletedSamplesEvidence(GenerationObservationRecordRow[] Samples, GenerationObservationAttemptRow[] Attempts);
 internal sealed record CompletedActionEvidence(DurableActionIntentRow Intent, DurableOperationRow Operation,
-    DurableOperationAttemptRow Attempt, DurableActionObservationRow? Confirmation, OperationOutputRow Output);
+    DurableOperationAttemptRow Attempt, DurableActionObservationRow? Confirmation, OperationOutputRow Output,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ActionMember = null);
 internal sealed record CompletedBindingEvidence(Guid Id, Guid Installation, Guid Environment, Guid Managed, Guid Provider,
     long Configuration, string Authenticator, string Audience, string Role, string Contract, int Format, string Payload);
 internal sealed record CompletedCatalogEvidence(CompletedActionEvidence[] Actions, ManagedWorkloadRow[] Managed,

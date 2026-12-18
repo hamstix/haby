@@ -46,15 +46,17 @@ internal sealed partial class InternalDurableActions
     {
         if (graph.Acquisitions.WorkloadDependencies is not { } adoption)
         {
-            if (handler.AdoptionEffectRole is not null) throw new InvalidDataException("Adoption action outside adoption generation.");
+            if (context.CompanionUpdate is not null) return await CompanionDependencyContextAsync(db, source, context, token, submission);
+            if (handler.AdoptionEffectRole is not null || context.ActionMember.Length != 0) throw new InvalidDataException("Adoption action outside adoption generation.");
             return context;
         }
         var (member, index) = adoption.RequireMember(context.Subject);
         if (graph.AdoptionProof.Count != adoption.Members.Length)
             throw new InvalidDataException("Exact adoption proof unavailable.");
-        var role = handler.AdoptionEffectRole ??
+        var role = context.ActionMember.Length != 0 ? context.ActionMember : handler.AdoptionEffectRole ??
             (handler.EstablishesIdentity ? handler.AdoptionIdentityRole : null);
-        if (role is null ||
+        if (role is null || context.ActionMember.Length != 0 && (!WorkloadAdoptionAction.ValidRole(role) ||
+            WorkloadAdoptionAction.Member(role) != role || WorkloadAdoptionAction.Kind(role) != handler.AdoptionEffectRole) ||
             role != "target" && (!WorkloadAdoptionAction.IsDependency(role) || !member.Objects.Any(x => x.Role == role)))
             throw new InvalidDataException("Action is outside the frozen adoption inventory.");
         context = context with { Adoption = graph.AdoptionProof[index] };
@@ -147,9 +149,10 @@ internal sealed partial class InternalDurableActions
     {
         var handler = await AdoptionSubmissionActionAsync(db, source, subject, role, token);
         var contract = handler.Contract.Action;
+        var member = WorkloadAdoptionAction.Member(role);
         var rows = await db.ActionIntents.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId &&
             x.Generation == source.Generation && x.Component == subject.Component.Value && x.LocalId == subject.Id.Value &&
-            x.ActionContract == contract).Take(2).ToArrayAsync(token);
+            x.ActionContract == contract && x.ActionMember == member).Take(2).ToArrayAsync(token);
         if (rows is not [var row]) throw new InvalidDataException("Adoption predecessor receipt unavailable.");
         var key = new DurableOperationKey(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()), DeploymentGeneration.Create(source.Generation),
             OperationId.Create(row.OperationId));
@@ -178,7 +181,7 @@ internal sealed partial class InternalDurableActions
             throw new InvalidDataException("Adoption predecessor subject mismatch.");
         var selected = await ContextAsync(db, source, key, subject, intent.ActionContract, intent.Marker, intent.ManagedIdentity,
             token, completedRead: historical, joinFrozen: !historical && DeploymentExecutionScope.Current?.ResourceHistory is not null,
-            predecessors: predecessors);
+            predecessors: predecessors, actionMember: intent.ActionMember);
         if (!ReferenceEquals(handler, selected.Handler))
             throw new InvalidDataException("Adoption predecessor handler mismatch.");
         await RefuseUnboundHistoryAsync(db, source.DeploymentId, token);
