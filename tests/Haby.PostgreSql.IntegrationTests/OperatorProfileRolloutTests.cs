@@ -136,7 +136,26 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Empty(unaffected.Workloads);
         Assert.Empty(unaffected.Documents);
         Assert.Equal(0, update.Writes);
-        var installedRequest = new CreatePlanRequest { EnvironmentId = environmentKey, InstalledApplicationId = application! };
+        var expectedSelection = new Haby.Operator.Contracts.ReconfigurePlanExpectation
+        {
+            DeploymentId = applicationImpact.DeploymentId,
+            AppliedGeneration = applicationImpact.AppliedGeneration,
+            Revision = applicationImpact.TargetRevision.Clone(),
+            SelectionToken = applicationImpact.SelectionToken
+        };
+        Assert.Equal(64, expectedSelection.SelectionToken.Length);
+        var installedRequest = new CreatePlanRequest { EnvironmentId = environmentKey, InstalledApplicationId = application!, ReconfigureExpectation = expectedSelection };
+        var changedSelection = await Choose(current, environmentKey, appScope, "normal", expectedToken: debug);
+        var beforeStale = await catalog.DurablePlans.CountAsync();
+        Assert.Equal(PlanningStatus.PlanStale, (await current.CreatePlanAsync(installedRequest)).Status);
+        Assert.Equal(beforeStale, await catalog.DurablePlans.CountAsync());
+        Assert.Equal(0, update.Writes);
+        debug = await Choose(current, environmentKey, appScope, "debug", expectedToken: changedSelection);
+        // A new explicit selection is required even if the choices return to the same effective values.
+        Assert.Equal(PlanningStatus.PlanStale, (await current.CreatePlanAsync(installedRequest)).Status);
+        var selectedAgain = Assert.Single((await current.PreviewReconfigureAsync(new() { Environment = environmentKey, Applications = { application! } })).Applications);
+        Assert.NotEqual(expectedSelection.SelectionToken, selectedAgain.SelectionToken);
+        installedRequest.ReconfigureExpectation.SelectionToken = selectedAgain.SelectionToken;
         var proposed = await current.CreatePlanAsync(installedRequest);
         Assert.Equal(PlanningStatus.Planned, proposed.Status);
         Assert.Equal(Reference(scenario.Revision), proposed.Plan.Reference);

@@ -467,6 +467,7 @@ message CreatePlanRequest {
   DirectPlanAcquisitions acquisitions = 5;
   optional string corrective_deployment_id = 6;
   InstalledPlanCredentialReplacement credential_replacement = 9;
+  ReconfigurePlanExpectation reconfigure_expectation = 10;
 }
 // Explicitly rebinds one already Applied, resource-owned imported login.
 message InstalledPlanCredentialReplacement {
@@ -1685,6 +1686,25 @@ message ReconfigureApplicationImpact {
   ReconfigureImpactAction action = 4;
   repeated ReconfigureComponentImpact components = 5;
   repeated string reasons = 6;
+  string deployment_id = 7;
+  RevisionReference target_revision = 8;
+  string selection_token = 9;
+  repeated ReconfigureOwnerExpectation owners = 10;
+}
+
+// Exact metadata-only selection. The Host recaptures it under ordinary Plan authority.
+message ReconfigurePlanExpectation {
+  string deployment_id = 1;
+  int64 applied_generation = 2;
+  RevisionReference revision = 3;
+  string selection_token = 4;
+  repeated ReconfigureOwnerExpectation owners = 5;
+}
+message ReconfigureOwnerExpectation {
+  string application_id = 1;
+  string deployment_id = 2;
+  int64 applied_generation = 3;
+  bool requires_refresh = 4;
 }
 
 message ReconfigureComponentImpact {

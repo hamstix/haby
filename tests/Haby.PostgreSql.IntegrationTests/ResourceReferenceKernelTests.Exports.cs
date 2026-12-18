@@ -193,6 +193,7 @@ public sealed partial class ResourceReferenceKernelTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);
+            Haby.Operator.Contracts.ReconfigurePlanExpectation? refreshedConsumerExpectation = null;
             var environment = stockEnvironment;
             if (environment is null)
             {
@@ -375,7 +376,7 @@ public sealed partial class ResourceReferenceKernelTests
                 {
                     _ = await RefreshSharedOwnerAsync(client);
                     await VerifyImpactAsync(client, ReconfigureImpactAction.Restart);
-                    updateRequest = new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker" };
+                    updateRequest = new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker", ReconfigureExpectation = refreshedConsumerExpectation };
                 }
                 else
                 {
@@ -662,7 +663,7 @@ public sealed partial class ResourceReferenceKernelTests
                 var stillAuthorized = await delivery.DeliverAsync(request, recipient);
                 Assert.True(delivered.Json.Equals(stillAuthorized.Json), "The historical authorized consumer document changed.");
 
-                var consumerPlan = await afterRestart.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker" });
+                var consumerPlan = await afterRestart.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker", ReconfigureExpectation = refreshedConsumerExpectation });
                 Assert.Equal(PlanningStatus.Planned, consumerPlan.Status);
                 Assert.Empty(consumerPlan.Plan.Operations);
                 var consumerUpdate = await afterRestart.CommitPlanAsync(new() { PlanId = consumerPlan.Plan.PlanId });
@@ -867,6 +868,17 @@ public sealed partial class ResourceReferenceKernelTests
             async Task<SecretRef> RefreshSharedOwnerAsync(ManifestOperator.ManifestOperatorClient ownerClient, IServiceProvider? configuredHost = null)
             {
                 configuredHost ??= host.Services;
+                var earlierImpact = await ownerClient.PreviewReconfigureAsync(new() { Environment = "pilot", Applications = { "events-worker" } });
+                Assert.Equal(ReconfigureImpactStatus.Found, earlierImpact.Status);
+                var earlierExpectation = Expectation(Assert.Single(earlierImpact.Applications));
+                Assert.False(Assert.Single(earlierExpectation.Owners).RequiresRefresh);
+                var earlier = await ownerClient.CreatePlanAsync(new()
+                {
+                    EnvironmentId = "pilot",
+                    InstalledApplicationId = "events-worker",
+                    ReconfigureExpectation = earlierExpectation
+                });
+                Assert.Equal(PlanningStatus.Planned, earlier.Status);
                 var replacement = await ownerClient.CreateSecretAsync(new()
                 {
                     Environment = "pilot", Name = "shared-successor", Purpose = "SharedApplicationCredential",
@@ -896,7 +908,14 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.Equal(ReconfigureImpactStatus.Found, beforeOwner.Status);
                 Assert.Equal(ReconfigureImpactAction.Unknown, beforeOwner.Applications.Single(item => item.ApplicationId == "events-worker").Action);
                 Assert.Contains("export-owner-refresh-required", beforeOwner.Applications.Single(item => item.ApplicationId == "events-worker").Reasons);
-                var ownerPlan = await ownerClient.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-api" });
+                var expectedOwner = Expectation(beforeOwner.Applications.Single(item => item.ApplicationId == "events-api"));
+                var expectedConsumer = Expectation(beforeOwner.Applications.Single(item => item.ApplicationId == "events-worker"));
+                var prerequisite = Assert.Single(expectedConsumer.Owners);
+                Assert.Equal("events-api", prerequisite.ApplicationId);
+                Assert.Equal(committed.Commit.DeploymentId, prerequisite.DeploymentId);
+                Assert.Equal(committed.Commit.Generation, prerequisite.AppliedGeneration);
+                Assert.True(prerequisite.RequiresRefresh);
+                var ownerPlan = await ownerClient.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-api", ReconfigureExpectation = expectedOwner });
                 Assert.Equal(PlanningStatus.Planned, ownerPlan.Status);
                 Assert.Empty(ownerPlan.Plan.Operations);
                 var ownerUpdate = await ownerClient.CommitPlanAsync(new() { PlanId = ownerPlan.Plan.PlanId });
@@ -905,7 +924,39 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.Equal(committed.Commit.Generation + 1, ownerUpdate.Commit.Generation);
                 Assert.Equal(GenerationExecutionStatus.Succeeded, (await ownerClient.ExecuteGenerationAsync(new()
                 { DeploymentId = ownerUpdate.Commit.DeploymentId, Generation = ownerUpdate.Commit.Generation })).Status);
+                // The original batch expectation cannot silently follow the owner's new Applied generation.
+                // Only the exact successful owner result supplies the revised prerequisite for the next Plan.
+                var earlierCommit = await ownerClient.CommitPlanAsync(new() { PlanId = earlier.Plan.PlanId });
+                Assert.Equal(CommitStatus.PlanStale, earlierCommit.Status);
+                Assert.Equal(CommitPlanStaleReason.FrozenInputsChanged, earlierCommit.StaleReason);
+                var staleExpectation = expectedConsumer.Clone();
+                staleExpectation.Owners[0].RequiresRefresh = false;
+                await using (var read = await configuredHost.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+                {
+                    var plans = await read.DurablePlans.CountAsync();
+                    var attempts = await read.DurableOperationAttempts.CountAsync();
+                    var staleConsumer = await ownerClient.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker", ReconfigureExpectation = staleExpectation });
+                    Assert.Equal(PlanningStatus.PlanStale, staleConsumer.Status);
+                    Assert.Equal(plans, await read.DurablePlans.CountAsync());
+                    Assert.Equal(attempts, await read.DurableOperationAttempts.CountAsync());
+                }
+                refreshedConsumerExpectation = staleExpectation.Clone();
+                refreshedConsumerExpectation.Owners[0].AppliedGeneration = ownerUpdate.Commit.Generation;
                 return newReference;
+            }
+
+            static Haby.Operator.Contracts.ReconfigurePlanExpectation Expectation(Haby.Operator.Contracts.ReconfigureApplicationImpact impact)
+            {
+                Assert.Equal(64, impact.SelectionToken.Length);
+                var result = new Haby.Operator.Contracts.ReconfigurePlanExpectation
+                {
+                    DeploymentId = impact.DeploymentId,
+                    AppliedGeneration = impact.AppliedGeneration,
+                    Revision = impact.TargetRevision.Clone(),
+                    SelectionToken = impact.SelectionToken
+                };
+                result.Owners.AddRange(impact.Owners.Select(owner => owner.Clone()));
+                return result;
             }
 
             async Task RaceRemovalAsync(bool acceptConsumerFirst, string consumerPlan)

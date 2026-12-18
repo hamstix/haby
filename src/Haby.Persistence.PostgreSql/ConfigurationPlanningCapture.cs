@@ -83,8 +83,18 @@ internal static class ConfigurationPlanningCapture
         NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null,
         IReadOnlyList<ApplicationExportSource>? exports = null)
     {
-        var (resolved, expansion, _) = await ResolveAsync(context, environment, revision, manifest, exports, token);
-        return resolved is null ? (null, expansion) : ConfigurationPlanningSnapshot.Bind(resolved, rendering, frozenPins, producers);
+        var (snapshot, expansion, _) = await CaptureWithParameterTokenAsync(context, environment, revision, manifest, token, rendering, frozenPins, producers, exports);
+        return (snapshot, expansion);
+    }
+
+    internal static async Task<(ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion, AssignmentToken? ParameterToken)> CaptureWithParameterTokenAsync(
+        ManifestCatalogDbContext context, EnvironmentMetadata environment, ManifestRevisionRef revision,
+        NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null,
+        IReadOnlyList<DurableOperationNode>? producers = null, IReadOnlyList<ApplicationExportSource>? exports = null)
+    {
+        var (resolved, expansion, parameterToken) = await ResolveAsync(context, environment, revision, manifest, exports, token);
+        var result = resolved is null ? (Snapshot: (ConfigurationPlanningSnapshot?)null, Expansion: expansion) : ConfigurationPlanningSnapshot.Bind(resolved, rendering, frozenPins, producers);
+        return (result.Snapshot, result.Expansion, parameterToken);
     }
 
     internal static async Task<(ConfigurationPlanningSnapshot.Resolved? Inputs, ProfileExpansionResult Expansion, AssignmentToken? ParameterToken)> ResolveAsync(

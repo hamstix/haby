@@ -157,10 +157,27 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
         foreach (var item in candidates)
         {
             var reasons = new List<string>();
-            if (item.Owner.AppliedGeneration != item.Owner.DesiredGeneration)
+            var deployment = ApplicationDeploymentId.Parse(item.Owner.Id.ToString());
+            var desired = desiredInputs.GetValueOrDefault(item.Owner.Id);
+            var pending = item.Owner.AppliedGeneration != item.Owner.DesiredGeneration;
+            var ownerDependencies = (desired?.Configuration?.Exports ?? []).GroupBy(export => export.Owner).Select(group =>
             {
-                result.Add(new(item.Application, item.Owner.AppliedGeneration, item.Owner.DesiredGeneration, ReconfigureImpactAction.Pending,
-                    ["generation-pending"], []));
+                var original = group.First();
+                var owner = byApplication.GetValueOrDefault(group.Key);
+                var refresh = owner is null || owner.Owner.AppliedGeneration != owner.Owner.DesiredGeneration ||
+                    group.Any(export => !owner.Inputs.Providers.Entries.TryGetValue(new ProviderInput.Resource(export.Resource), out var pin) ||
+                        !SameProvider(pin, aliasIndex.GetValueOrDefault(pin.Alias.Value)) ||
+                        pending && export.AppliedGeneration.Value != owner.Owner.AppliedGeneration);
+                var generation = pending ? original.AppliedGeneration.Value : owner?.Owner.AppliedGeneration ?? original.AppliedGeneration.Value;
+                return new ReconfigureOwner(group.Key, original.Producer.DeploymentId, generation, refresh);
+            }).OrderBy(owner => owner.Application.Value, StringComparer.Ordinal).ToArray();
+            ReconfigureApplicationImpact Describe(ReconfigureImpactAction action, IReadOnlyList<string> why,
+                IReadOnlyList<ReconfigureComponentImpact> components, string? expectation = null) =>
+                new(item.Application, item.Owner.AppliedGeneration, item.Owner.DesiredGeneration, action, why, components)
+                { Deployment = deployment, TargetRevision = desired?.Revision, SelectionToken = expectation, Owners = ownerDependencies };
+            if (pending)
+            {
+                result.Add(Describe(ReconfigureImpactAction.Pending, ["generation-pending"], []));
                 continue;
             }
             var frozen = item.Snapshot;
@@ -174,7 +191,7 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
                 state?.Values ?? ImmutableDictionary<ApplicationParameterKey, ConfigurationValue>.Empty);
             if (parameter.Diagnostics.Count != 0)
             {
-                result.Add(new(item.Application, item.Owner.AppliedGeneration, item.Owner.DesiredGeneration, ReconfigureImpactAction.Blocked, ["parameter-inputs"], []));
+                result.Add(Describe(ReconfigureImpactAction.Blocked, ["parameter-inputs"], []));
                 continue;
             }
             var producerNodes = item.Graph.Nodes.ToList();
@@ -186,20 +203,26 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
             }
             var impact = CompareConnections(db, item, byApplication, originIndex, aliasIndex, connections);
             reasons.AddRange(impact.Reasons);
+            var selectedProviders = new List<ReconfigureSelectionToken.Provider>();
             foreach (var pin in item.Inputs.Providers.Entries.Values)
             {
-                if (pin.Input is ProviderInput.Resource && pin.ResourceNaming() != naming.GetValueOrDefault(pin.Alias.Value, ResourceNamingSnapshot.Default))
+                var selectedProvider = aliasIndex.GetValueOrDefault(pin.Alias.Value);
+                var selectedNaming = pin.Input is ProviderInput.Resource ? naming.GetValueOrDefault(pin.Alias.Value, ResourceNamingSnapshot.Default) : null;
+                var selectedPlacement = pin.Input is ProviderInput.Workload subject ? PostgreSqlDurableDeploymentPlanner.SelectPlacement(placements[pin.Alias.Value],
+                    item.Application.Value, subject.Component.Value, frozen.Manifest.Spec.Components[subject.Component].Workloads[subject.Id].PlacementRef?.Value) : null;
+                if (selectedProvider is not null)
+                    selectedProviders.Add(new(ReconfigureSelectionToken.Subject(pin.Input), pin.Alias.Value, selectedProvider.Alias.ProviderInstanceId.ToString(),
+                        selectedProvider.Alias.RevisionNumber, selectedProvider.Revision.ImplementationId, selectedNaming?.SelectionToken, selectedPlacement));
+                if (pin.Input is ProviderInput.Resource && pin.ResourceNaming() != selectedNaming)
                     reasons.Add("resource-naming-changed");
-                if (pin.Input is ProviderInput.Workload workload && (pin.Placement is null ||
-                    PostgreSqlDurableDeploymentPlanner.SelectPlacement(placements[pin.Alias.Value], item.Application.Value, workload.Component.Value,
-                        frozen.Manifest.Spec.Components[workload.Component].Workloads[workload.Id].PlacementRef?.Value) != InternalPlacementInput.Decode(pin.Placement).Id))
+                if (pin.Input is ProviderInput.Workload && (pin.Placement is null || selectedPlacement != InternalPlacementInput.Decode(pin.Placement).Id))
                     reasons.Add("placement-changed");
             }
             var captured = ConfigurationPlanningSnapshot.PrepareCore(frozen.Revision, frozen.Manifest, currentScopes, exactProfiles,
                 rendering, producers: producerNodes, frozenSecrets: secrets, parameters: parameter.Snapshot, exports: impact.Exports);
             if (captured.Snapshot is not { } configuration)
             {
-                result.Add(new(item.Application, item.Owner.AppliedGeneration, item.Owner.DesiredGeneration, ReconfigureImpactAction.Blocked, ["configuration-invalid"], []));
+                result.Add(Describe(ReconfigureImpactAction.Blocked, ["configuration-invalid"], []));
                 continue;
             }
             configuration = configuration.WithConnections(impact.Connections);
@@ -242,7 +265,9 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
             var applicationAction = impact.Blocked || reasons.Any(reason => reason is "resource-naming-changed" or "placement-changed") ? ReconfigureImpactAction.Blocked : impact.Unknown || components.Any(component => component.Action == ReconfigureImpactAction.Unknown) ? ReconfigureImpactAction.Unknown :
                 components.Any(component => component.Action == ReconfigureImpactAction.Restart) ? ReconfigureImpactAction.Restart :
                 impact.PinsChanged || !frozen.Equals(configuration) ? ReconfigureImpactAction.Refresh : ReconfigureImpactAction.Current;
-            result.Add(new(item.Application, item.Owner.AppliedGeneration, item.Owner.DesiredGeneration, applicationAction, reasons, components));
+            var expectation = selectedProviders.Count == item.Inputs.Providers.Entries.Count
+                ? ReconfigureSelectionToken.Compute(metadata.RecordId, deployment, item.Owner.AppliedGeneration!.Value, configuration, selectedProviders, state?.Token) : null;
+            result.Add(Describe(applicationAction, reasons, components, expectation));
         }
         return result;
     }

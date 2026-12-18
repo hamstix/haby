@@ -14,7 +14,7 @@ public interface IOperatorDeploymentAdmission
         ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
         WorkloadAcquisitionMode? workloadMode = null);
     internal ValueTask<DurablePlanResult> CreateInstalledPlanAsync(EnvironmentRecordId environment, ApplicationId application,
-        string actor, CancellationToken token, InstalledCredentialReplacement? replacement = null) =>
+        string actor, CancellationToken token, InstalledCredentialReplacement? replacement = null, ReconfigurePlanExpectation? expectation = null) =>
         ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.UnsupportedShape));
     internal ValueTask<DurablePlanResult> CreateDirectImportPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
         DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions, IReadOnlySet<ManifestLocalId> importMembers,
