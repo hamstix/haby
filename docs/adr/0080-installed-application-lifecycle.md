@@ -82,7 +82,7 @@ access and record Applied. Protect peers, unmanaged recipients and
 [export consumers](0073-declarative-resource-exports.md). Preserve prior
 effects for recovery and issue fresh grants on reintroduction.
 
-### 4. Check first installation before staging credentials
+### 4. Check first installation before staging credentials (#439)
 
 Provide an authorized read-only Host lookup by exact `EnvironmentRecordId`
 and `ApplicationRecordId`. Read only catalog metadata. Return Present with the
@@ -156,7 +156,7 @@ or recovery engine in the example. Follow [the PostgreSQL qualification
 policy](../development/postgresql-block-qualification.md). This scenario
 does not depend on physical deletion.
 
-### 8. Implement physical deletion last
+### 8. Implement physical deletion last (#440 and #441)
 
 First define the Provider-neutral policy and guarded commands. Then implement
 the stock PostgreSQL adapter and update the Provider guide. Keep physical

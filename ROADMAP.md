@@ -67,20 +67,20 @@ Batch catalog reads and measure repeated work before adding infrastructure.
 ### 2. Operate an existing installation
 
 Implementation order follows [ADR-080](docs/adr/0080-installed-application-lifecycle.md).
-The first-install lookup is a small companion to adoption. The final two
-items are separate follow-ups after the operator walkthrough.
+After the current Deployment scaling work, prioritize first-install checks,
+network adoption and maintenance updates. Physical deletion comes last.
 
 | Order | Work | Acceptance boundary |
 | --- | --- | --- |
 | 1 | [#422](https://github.com/hamstix/haby/issues/422) Deployment changes | Separate scaling and policy edits from template rollouts. Preserve UID and unchanged configuration delivery. |
-| 2 | [#423](https://github.com/hamstix/haby/issues/423) Named network objects | Mix creation and adoption of multiple ClusterIP and headless Services and Ingresses. Preserve network identity and prove selector safety. |
-| 2a | First-install lookup | Check exact desired Deployment presence before staging credentials. Keep atomic absence checks at Commit. |
-| 3 | [#424](https://github.com/hamstix/haby/issues/424) Release composition | Add, change and retire members together, including the first and last Workload. Preserve peers and retire obsolete access safely. |
+| 2 | [#439](https://github.com/hamstix/haby/issues/439) First-install lookup | Check exact desired Deployment presence before staging credentials. Keep atomic absence checks at Commit. |
+| 3 | [#423](https://github.com/hamstix/haby/issues/423) Named network objects | Mix creation and adoption of multiple ClusterIP and headless Services and Ingresses. Preserve network identity and prove selector safety. |
 | 4 | [#425](https://github.com/hamstix/haby/issues/425) Stop, Start and Restart | Save live desired replicas once. Update at zero, allow external migrations and explicitly resume the updated version with the same stop reference. |
-| 5 | [#426](https://github.com/hamstix/haby/issues/426) Uninstall and reinstall | Preview effects, protect consumers, retain data and reconnect with fresh grants. |
-| 6 | [#427](https://github.com/hamstix/haby/issues/427) Operator walkthrough | Run one public CLI scenario on disposable PostgreSQL and Kubernetes, including interruption and recovery. No purge prerequisite. |
-| 7 | Resource deletion policy and purge | Default to Retain. Guard explicit purge and supported automatic deletion against live use and concurrent claims. |
-| 8 | PostgreSQL deletion and Provider guide | Implement verified physical deletion for eligible provisioned assets and document the adapter contract. |
+| 5 | [#424](https://github.com/hamstix/haby/issues/424) Release composition | Add, change and retire members together, including the first and last Workload. Preserve peers and retire obsolete access safely. |
+| 6 | [#426](https://github.com/hamstix/haby/issues/426) Uninstall and reinstall | Preview effects, protect consumers, retain data and reconnect with fresh grants. |
+| 7 | [#427](https://github.com/hamstix/haby/issues/427) Operator walkthrough | Run one public CLI scenario on disposable PostgreSQL and Kubernetes, including interruption and recovery. No purge prerequisite. |
+| 8 | [#440](https://github.com/hamstix/haby/issues/440) Resource deletion policy and purge | Default to Retain. Guard explicit purge and supported automatic deletion against live use and concurrent claims. |
+| 9 | [#441](https://github.com/hamstix/haby/issues/441) PostgreSQL deletion and Provider guide | Implement verified physical deletion for eligible provisioned assets and document the adapter contract. |
 
 Use the [Kubernetes ownership rules](docs/adr/0049-kubernetes-object-ownership-and-uncertain-writes.md)
 and [readiness and retirement rules](docs/adr/0051-workload-readiness-wait-and-retirement.md).
