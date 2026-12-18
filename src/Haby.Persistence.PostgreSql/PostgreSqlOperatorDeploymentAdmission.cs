@@ -20,6 +20,44 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
             throw new InvalidOperationException("Ambiguous operator admission registration.");
         return values;
     }
+    public async ValueTask<DesiredDeploymentLookup> LookupDesiredDeploymentAsync(EnvironmentRecordId environment, ApplicationRecordId application, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(environment);
+        ArgumentNullException.ThrowIfNull(application);
+        await using var db = await contexts.CreateDbContextAsync(token);
+        var environmentId = Guid.Parse(environment.ToString());
+        var applicationId = Guid.Parse(application.ToString());
+        // Both scope records must exist. The left joins retain the distinction between no owner
+        // and an owner whose exact desired generation is missing or inconsistent.
+        var saved = await (from scope in db.Environments.AsNoTracking().Where(row => row.Id == environmentId)
+                           from app in db.Applications.AsNoTracking().Where(row => row.Id == applicationId)
+                           join owner in db.ApplicationDeployments.AsNoTracking()
+                               on new { Environment = scope.Id, Application = app.Id }
+                               equals new { Environment = owner.EnvironmentRecordId, Application = owner.ApplicationRecordId } into owners
+                           from owner in owners.DefaultIfEmpty()
+                           join generation in db.DeploymentGenerations.AsNoTracking()
+                               on new { Deployment = (Guid?)owner.Id, Generation = (long?)owner.DesiredGeneration }
+                               equals new { Deployment = (Guid?)generation.DeploymentId, Generation = (long?)generation.Generation } into generations
+                           from generation in generations.DefaultIfEmpty()
+                           select new
+                           {
+                               Deployment = (Guid?)owner.Id,
+                               Desired = (long?)owner.DesiredGeneration,
+                               owner.AppliedGeneration,
+                               Actual = (long?)generation.Generation,
+                               Environment = (Guid?)generation.EnvironmentRecordId,
+                               Application = (Guid?)generation.ApplicationRecordId,
+                               generation.Presence
+                           }).SingleOrDefaultAsync(token);
+        if (saved is null) return new DesiredDeploymentLookup.ScopeUnavailable();
+        if (saved.Deployment is null) return new DesiredDeploymentLookup.Absent();
+        if (saved.Desired is not { } desired || desired <= 0 || saved.Actual != desired || saved.Environment != environmentId ||
+            saved.Application != applicationId || saved.Presence != nameof(DesiredPresence.Present) ||
+            saved.AppliedGeneration is { } applied && (applied <= 0 || applied > desired))
+            return new DesiredDeploymentLookup.Unavailable();
+        return new DesiredDeploymentLookup.Present(ApplicationDeploymentId.Parse(saved.Deployment.Value.ToString()), DeploymentGeneration.Create(desired));
+    }
+
     public async ValueTask<DurablePlan?> FindPlanAsync(DeploymentPlanId plan, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(plan);

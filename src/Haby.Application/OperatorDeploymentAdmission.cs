@@ -7,6 +7,8 @@ namespace Haby.Application;
 public interface IOperatorDeploymentAdmission
 {
     ValueTask<DurablePlan?> FindPlanAsync(DeploymentPlanId plan, CancellationToken token);
+    ValueTask<DesiredDeploymentLookup> LookupDesiredDeploymentAsync(EnvironmentRecordId environment, ApplicationRecordId application, CancellationToken token) =>
+        ValueTask.FromResult<DesiredDeploymentLookup>(new DesiredDeploymentLookup.Unavailable());
     ValueTask<DurablePlanResult> CreateDirectPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
         DeploymentPrecondition precondition, ResourceAcquisitionIntent? acquisitions,
         IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
@@ -26,6 +28,16 @@ public interface IOperatorDeploymentAdmission
     ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token);
     ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId plan, CancellationToken token);
     ValueTask<OperatorGenerationStage?> ReadStageAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token);
+}
+
+/// <summary>Catalog-only desired presence under an authorized exact scope. Absence is explicit.</summary>
+public abstract record DesiredDeploymentLookup
+{
+    private DesiredDeploymentLookup() { }
+    public sealed record Absent : DesiredDeploymentLookup;
+    public sealed record Present(ApplicationDeploymentId Deployment, DeploymentGeneration DesiredGeneration) : DesiredDeploymentLookup;
+    public sealed record ScopeUnavailable : DesiredDeploymentLookup;
+    public sealed record Unavailable : DesiredDeploymentLookup;
 }
 
 internal sealed record InstalledCredentialReplacement(DeploymentGeneration Applied, ManifestLocalId Resource, SecretMaterial Material);

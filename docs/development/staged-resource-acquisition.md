@@ -13,26 +13,45 @@ Use the generated ManifestOperator client and existing operator-admin access.
 1. Call `Import` with the complete original envelope, including its Workloads.
    Keep the returned exact application revision. Repeat registration with the
    same bytes only. Changing bytes under the same application version conflicts.
-2. Call `CreatePlan` with `ExpectedAbsence` and the exact Environment and
+2. Before staging first-install credentials, call `LookupDesiredDeployment` using
+   the exact `EnvironmentRecordId` from Environment administration and
+   `ApplicationRecordId` from the imported revision. Only `Absent` permits
+   continuing with first-install staging. `Present` returns the exact deployment
+   ID and desired generation, including a pending installation; stop and inspect
+   that installation. Unknown scope, invalid input, denial, unavailable storage
+   or a canceled/incomplete reply must also stop staging. The lookup is authorized
+   catalog metadata only and reserves nothing. It does not create a Plan or resolve
+   Provider or credential material.
+3. Call `CreatePlan` with `ExpectedAbsence` and the exact Environment and
    revision. Declare each acquisition, including the exact members of each
    Import group, its typed adapter input and credential slot. Bind protected
    material to the named input in the request. Supply typed Reference inputs
    and any required sharing authority. No material belongs in the manifest
    or returned Plan.
-3. Review the frozen Resource operations and Workload pins and call
+4. Review the frozen Resource operations and Workload pins and call
    `CheckPlan`. The Plan identifies when Workload advance is required.
-4. Call `CommitPlan` with that exact Plan ID.
+5. Call `CommitPlan` with that exact Plan ID.
 
-5. Call `ExecuteGeneration` with the returned deployment and generation. A
+6. Call `ExecuteGeneration` with the returned deployment and generation. A
    `ResourcesReady` result confirms the Resource stage. The progress contains
    its durable checkpoint, and this result leaves Applied unset. Use
    `GetGeneration` to inspect accepted progress and incomplete operations; use
    existing recovery when observation is uncertain.
-6. Call `SubmitGeneration` as a separate operator action with the same deployment
+7. Call `SubmitGeneration` as a separate operator action with the same deployment
    and generation IDs. The server resolves the checkpoint and validates current
    Resource authority. The submission response reports Workload progress and
    the submitted checkpoint when available. `WaitGeneration` reports readiness
    and Applied according to the existing readiness and retirement checks.
+
+Keep staged inputs temporary and under the integration's ownership. A competing
+installation may appear after the lookup. `ExpectedAbsence` is checked when
+creating the Plan and atomically again at Commit. On a conflict or expiry, discard
+only temporary caller-owned material for the unaccepted attempt and stop. The Host
+collects expired uncommitted Plans and their Plan-owned candidates; do not treat a
+failed or uncertain Commit as proof that no installation was accepted. Inspect the
+exact durable receipt and desired deployment before any cleanup that might affect
+accepted credentials. Do not retry staging automatically or delete existing physical
+credentials as part of this lookup.
 
 The pure configured Staged contour runs in its own owned cluster and catalog.
 Its restarted fixture Host allows 75 seconds for each Submit. The initial
