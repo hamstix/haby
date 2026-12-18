@@ -56,7 +56,6 @@ internal static class ConfigurationPlanningCapture
     internal static async Task<IReadOnlyList<ConfigurationPlanningScope>> ReadInspectionScopesAsync(ManifestCatalogDbContext context,
         EnvironmentMetadata environment, NormalizedApplicationManifest manifest, CancellationToken token)
     {
-        var targets = ConfigurationPlanningSnapshot.Targets(manifest);
         var components = manifest.Spec.Components.Keys.Select(id => id.Value).ToArray();
         var application = manifest.ApplicationId.Value;
         var id = Guid.Parse(environment.RecordId.ToString());
@@ -65,6 +64,13 @@ internal static class ConfigurationPlanningCapture
                 (row.TargetKind == "application" || row.TargetKind == "component" && components.Contains(row.ComponentRef))))
             .ToArrayAsync(token);
         var index = rows.ToDictionary(row => (row.TargetKind, row.ApplicationId, row.ComponentRef));
+        return MaterializeInspectionScopes(environment, manifest, index);
+    }
+
+    internal static IReadOnlyList<ConfigurationPlanningScope> MaterializeInspectionScopes(EnvironmentMetadata environment,
+        NormalizedApplicationManifest manifest, IReadOnlyDictionary<(string, string, string), ProfileAssignmentRow> index)
+    {
+        var targets = ConfigurationPlanningSnapshot.Targets(manifest);
         return [.. targets.Select(target =>
         {
             var stored = index.TryGetValue(Key(target), out var row) ? PostgreSqlProfileAssignmentStore.Rehydrate(row, environment, target) : null;

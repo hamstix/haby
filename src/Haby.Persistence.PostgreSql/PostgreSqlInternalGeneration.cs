@@ -54,10 +54,15 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", token);
         await db.Database.ExecuteSqlInterpolatedAsync($"SELECT environment_record_id FROM placement_selections WHERE environment_record_id = {environment} AND provider_alias = {alias} FOR SHARE", token);
         var rows = await db.PlacementSelections.AsNoTracking().Where(x => x.EnvironmentRecordId == environment && x.ProviderAlias == alias).ToArrayAsync(token);
+        return SelectPlacement(rows, application, component, selector) ?? throw new InvalidDataException("Placement selection unavailable.");
+    }
+
+    internal static Guid? SelectPlacement(IEnumerable<PlacementSelectionRow> rows, string application, string component, string? selector)
+    {
         var selected = selector is not null ? rows.SingleOrDefault(x => x.TargetKind == "named" && x.Selector == selector) :
             rows.SingleOrDefault(x => x.TargetKind == "component" && x.ApplicationId == application && x.ComponentRef == component) ??
             rows.SingleOrDefault(x => x.TargetKind == "application" && x.ApplicationId == application) ?? rows.SingleOrDefault(x => x.TargetKind == "environment");
-        return selected?.RevisionId ?? throw new InvalidDataException("Placement selection unavailable.");
+        return selected?.RevisionId;
     }
 
     internal async Task<bool> ValidateInternalProvidersAsync(ManifestCatalogDbContext db, DurablePlanningInputs inputs, CancellationToken token)

@@ -17,7 +17,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 /// <summary>Real catalog/dispatch semantics with a closed test-only observational adapter. No production Provider claim.</summary>
 [Collection("Catalog database group")]
-public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fixture) : CatalogTestCase(fixture)
+public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fixture, Xunit.Abstractions.ITestOutputHelper output) : CatalogTestCase(fixture)
 {
     private static readonly ProviderAdapterKey Provider = new("sample/v1", "sample.configuration/v1", "sample.impl/v1");
     private static readonly ResourceTypeId Type = ResourceTypeId.Create("test.capability/v1");

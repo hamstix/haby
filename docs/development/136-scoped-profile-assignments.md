@@ -110,6 +110,27 @@ commands in the selected Environment. Review `profile effective` or
 generation so you can inspect its progress using the ordinary generation
 commands.
 
+Use the read-only impact preview to select deployed Applications before rollout:
+
+```sh
+habyctl reconfigure --all --preview
+habyctl reconfigure orders shipping --preview
+habyctl reconfigure --provider database.primary --preview
+habyctl reconfigure --profile serilog --preview -o json
+```
+
+The preview compares confirmed installed inputs with current selections in the
+selected Environment. It reports affected Components, documents and Workloads
+where known, including the winning Profile scope. `Current` means no known
+change, `Refresh` records changed inputs without a known restart, and `Restart`
+identifies changed documents consumed by a Workload. `Pending` refers to an
+existing accepted generation, `Blocked` to unavailable or incompatible inputs,
+and `Unknown` identifies a comparison needing ordinary verification. Preview
+never creates a Plan, observes external Resources or changes desired state.
+Provider connection changes still require ordinary Plan and Commit verification
+of the exact physical target. Applying reconfiguration still selects one
+Application per invocation.
+
 Changed effective documents are published before Workload rollout. Existing
 Deployment UIDs and authorized delivery to unchanged Pods are preserved.
 Unchanged effective documents keep their publication, including when a new

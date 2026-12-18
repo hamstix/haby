@@ -41,6 +41,25 @@ public sealed partial class CliLoopbackTests
             var binary = AotBinary();
             foreach (var executable in binary is null ? new string?[] { null } : [null, binary])
             {
+                foreach (var selector in new[] { new[] { "--all" }, new[] { "--profile", "logging" }, new[] { "--provider", "primary" }, new[] { "orders", "orders" } })
+                {
+                    registry.Calls.Clear();
+                    var preview = await RunProfileCommandAsync(["reconfigure", .. selector, "--preview", "--config", config, "-o", "json"], executable);
+                    Assert.Equal(0, preview.Exit);
+                    Assert.Equal(["preview"], registry.Calls);
+                    using var document = JsonDocument.Parse(preview.Output);
+                    Assert.Equal("refresh", document.RootElement.GetProperty("data"u8).GetProperty("applications"u8)[0].GetProperty("action"u8).GetString());
+                }
+                registry.Calls.Clear();
+                var textPreview = await RunProfileCommandAsync(["reconfigure", "orders", "--preview", "--config", config], executable);
+                Assert.Equal(0, textPreview.Exit);
+                Assert.Equal(["preview"], registry.Calls);
+                Assert.Contains("logging (component) normal", textPreview.Output);
+                registry.Calls.Clear();
+                var unsupported = await RunProfileCommandAsync(["reconfigure", "--all", "--config", config], executable);
+                Assert.Equal(CliApplication.UsageError, unsupported.Exit);
+                Assert.Empty(registry.Calls);
+
                 var desired = await Invoke("workload");
                 Assert.Equal(0, desired.Exit);
                 Assert.Equal(["plan", "commit", "execute", "submit", "wait"], registry.Calls);
@@ -106,6 +125,21 @@ public sealed partial class CliLoopbackTests
         private const string Application = "019a2b70-1234-7123-8123-123456789ab3";
         internal string Scenario { get; set; } = "";
         internal List<string> Calls { get; } = [];
+
+        public override Task<PreviewReconfigureReply> PreviewReconfigure(PreviewReconfigureRequest request, ServerCallContext context)
+        {
+            Calls.Add("preview");
+            Assert.Equal("pilot", request.Environment);
+            Assert.Equal(1, (request.All ? 1 : 0) + (request.Applications.Count > 0 ? 1 : 0) + (request.Profile.Length > 0 ? 1 : 0) + (request.Provider.Length > 0 ? 1 : 0));
+            Assert.True(request.All || request.Applications.SequenceEqual(["orders"]) || request.Profile == "logging" || request.Provider == "primary");
+            return Task.FromResult(new PreviewReconfigureReply
+            {
+                Status = ReconfigureImpactStatus.Found,
+                Applications = { new ReconfigureApplicationImpact { ApplicationId = "orders", AppliedGeneration = 6, DesiredGeneration = 6, Action = ReconfigureImpactAction.Refresh,
+                    Components = { new ReconfigureComponentImpact { Component = "api", Action = ReconfigureImpactAction.Current,
+                        CurrentProfiles = { new ProfileInspectionSelection { ProfileId = "logging", Scope = "component", Variant = "normal", Revision = 1, Winning = true } } } } } }
+            });
+        }
 
         public override Task<PlanningReply> CreatePlan(CreatePlanRequest request, ServerCallContext context)
         {

@@ -27,6 +27,7 @@ service ManifestOperator {
   rpc ApplyProfileAssignment(ApplyProfileAssignmentRequest) returns (ProfileAssignmentReply);
   rpc GetProfileAssignment(GetProfileAssignmentRequest) returns (ProfileAssignmentReply);
   rpc InspectProfiles(InspectProfilesRequest) returns (InspectProfilesReply);
+  rpc PreviewReconfigure(PreviewReconfigureRequest) returns (PreviewReconfigureReply);
   rpc ListApplicationParameters(ApplicationParameterListRequest) returns (ApplicationParameterInspectionReply);
   rpc GetApplicationParameter(ApplicationParameterGetRequest) returns (ApplicationParameterInspectionReply);
   rpc SetApplicationParameter(ApplicationParameterSetRequest) returns (ApplicationParameterWriteReply);
@@ -1645,4 +1646,53 @@ message ProviderConnectionObservation {
 message ProviderConnectionStatusReply {
   ProviderConnectionStatusCode status = 1;
   repeated ProviderConnectionObservation items = 2;
+}
+
+message PreviewReconfigureRequest {
+  string environment = 1;
+  repeated string applications = 2;
+  bool all = 3;
+  string provider = 4;
+  string profile = 5;
+}
+
+enum ReconfigureImpactStatus {
+  RECONFIGURE_IMPACT_STATUS_UNSPECIFIED = 0;
+  RECONFIGURE_IMPACT_STATUS_FOUND = 1;
+  RECONFIGURE_IMPACT_STATUS_INVALID_REQUEST = 2;
+  RECONFIGURE_IMPACT_STATUS_INPUT_UNAVAILABLE = 3;
+}
+
+enum ReconfigureImpactAction {
+  RECONFIGURE_IMPACT_ACTION_UNSPECIFIED = 0;
+  RECONFIGURE_IMPACT_ACTION_CURRENT = 1;
+  RECONFIGURE_IMPACT_ACTION_REFRESH = 2;
+  RECONFIGURE_IMPACT_ACTION_RESTART = 3;
+  RECONFIGURE_IMPACT_ACTION_PENDING = 4;
+  RECONFIGURE_IMPACT_ACTION_BLOCKED = 5;
+  RECONFIGURE_IMPACT_ACTION_UNKNOWN = 6;
+}
+
+message PreviewReconfigureReply {
+  ReconfigureImpactStatus status = 1;
+  repeated ReconfigureApplicationImpact applications = 2;
+}
+
+message ReconfigureApplicationImpact {
+  string application_id = 1;
+  optional int64 applied_generation = 2;
+  int64 desired_generation = 3;
+  ReconfigureImpactAction action = 4;
+  repeated ReconfigureComponentImpact components = 5;
+  repeated string reasons = 6;
+}
+
+message ReconfigureComponentImpact {
+  string component = 1;
+  ReconfigureImpactAction action = 2;
+  repeated string documents = 3;
+  repeated string reasons = 4;
+  repeated ProfileInspectionSelection applied_profiles = 5;
+  repeated ProfileInspectionSelection current_profiles = 6;
+  repeated string workloads = 7;
 }

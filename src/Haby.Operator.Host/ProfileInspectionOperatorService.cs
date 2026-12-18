@@ -76,21 +76,26 @@ public sealed partial class ManifestOperatorService
 
     private static string InspectionAction(ProfileInspectionAction action) => action.ToString().ToLowerInvariant();
 
+    private static Haby.Operator.Contracts.ProfileInspectionSelection InspectionSelection(Haby.Application.ProfileInspectionSelection selection)
+    {
+        var row = new Haby.Operator.Contracts.ProfileInspectionSelection
+        {
+            ProfileId = selection.Profile.Value,
+            Scope = selection.Scope.ToString().ToLowerInvariant(),
+            Winning = selection.Winning,
+            Disabled = selection.Disabled
+        };
+        if (selection.Revision is { } revision) row.Revision = revision;
+        if (selection.Variant is { } variant) row.Variant = variant.Value;
+        return row;
+    }
+
     private static Haby.Operator.Contracts.ProfileInspectionState InspectionState(Haby.Application.ProfileInspectionState state)
     {
         var wire = new Haby.Operator.Contracts.ProfileInspectionState();
         foreach (var selection in state.Selections)
         {
-            var row = new Haby.Operator.Contracts.ProfileInspectionSelection
-            {
-                ProfileId = selection.Profile.Value,
-                Scope = selection.Scope.ToString().ToLowerInvariant(),
-                Winning = selection.Winning,
-                Disabled = selection.Disabled
-            };
-            if (selection.Revision is { } revision) row.Revision = revision;
-            if (selection.Variant is { } variant) row.Variant = variant.Value;
-            wire.Selections.Add(row);
+            wire.Selections.Add(InspectionSelection(selection));
         }
         wire.Documents.AddRange(state.Documents);
         foreach (var diagnostic in state.Diagnostics)

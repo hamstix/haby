@@ -11,6 +11,7 @@ using Haby.Domain;
 using Haby.Manifest;
 using Haby.Kubernetes;
 using Haby.Operator.Contracts;
+using ReconfigureImpactAction = Haby.Operator.Contracts.ReconfigureImpactAction;
 using Haby.Operator.Host;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql;
@@ -65,6 +66,7 @@ public sealed partial class ResourceReferenceKernelTests
         var source = new NpgsqlConnectionStringBuilder(await CreateDatabaseAsync("export_source_"));
         var rendering = new SharedDatabaseRendering();
         var gate = new ExportCommitGate();
+        var impactReads = new ImpactReadCounter();
         await using var kubernetes = withWorkload || stockConsumer ? new WorkloadPlanAbsenceFixture() : null;
         var workload = withWorkload || stockConsumer ? DurableDeploymentPlanningTests.ImportedWorkloadHandlers() : null;
         if (kubernetes is not null)
@@ -88,7 +90,7 @@ public sealed partial class ResourceReferenceKernelTests
             """, administrator))
             await setup.ExecuteNonQueryAsync();
 
-        var stock = stockConsumer || firstStockUpdate ? new PostgreSqlPairImportTests(fixture) : null;
+        var stock = stockConsumer || firstStockUpdate || refreshExport ? new PostgreSqlPairImportTests(fixture) : null;
         try
         {
             var pair = stockImport is true ? await stock!.ExistingPair() : null;
@@ -164,7 +166,7 @@ public sealed partial class ResourceReferenceKernelTests
             services.AddSingleton<IConfigurationFormatter>(rendering);
             services.AddSingleton<IConfigurationResolutionBinding>(rendering);
             services.AddSingleton<IDurableResourceReuseVerifier>(sp => new ExportImportReuseVerifier(sp, Observe));
-            services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(gate));
+            services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(gate, impactReads));
             if (kubernetes is not null)
             {
                 services.Remove(Assert.Single(services, registration =>
@@ -372,6 +374,7 @@ public sealed partial class ResourceReferenceKernelTests
                 if (refreshExport)
                 {
                     _ = await RefreshSharedOwnerAsync(client);
+                    await VerifyImpactAsync(client, ReconfigureImpactAction.Restart);
                     updateRequest = new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker" };
                 }
                 else
@@ -655,6 +658,7 @@ public sealed partial class ResourceReferenceKernelTests
             if (refreshExport)
             {
                 var newReference = await RefreshSharedOwnerAsync(afterRestart, restarted.Services);
+                await VerifyImpactAsync(afterRestart, ReconfigureImpactAction.Refresh);
                 var stillAuthorized = await delivery.DeliverAsync(request, recipient);
                 Assert.True(delivered.Json.Equals(stillAuthorized.Json), "The historical authorized consumer document changed.");
 
@@ -698,6 +702,9 @@ public sealed partial class ResourceReferenceKernelTests
                 { Slot = DeliverySlot, Use = SharedCredentialUse.ApplicationDelivery, Reference = newReference }, "current-use-revoker", default));
                 var newDenied = await Assert.ThrowsAsync<RpcException>(async () => await delivery.DeliverAsync(refreshedRequest, refreshedRecipient));
                 Assert.Equal(StatusCode.PermissionDenied, newDenied.StatusCode);
+                var revokedImpact = await afterRestart.PreviewReconfigureAsync(new() { Environment = "pilot", Applications = { "events-worker" } });
+                Assert.Equal(ReconfigureImpactStatus.Found, revokedImpact.Status);
+                Assert.Equal(ReconfigureImpactAction.Blocked, Assert.Single(revokedImpact.Applications).Action);
                 return;
             }
             var activeGeneration = consumerCommit.Commit.Generation;
@@ -770,6 +777,93 @@ public sealed partial class ResourceReferenceKernelTests
             var afterRevocation = await Assert.ThrowsAsync<RpcException>(async () => await delivery.DeliverAsync(request, recipient));
             Assert.Equal(StatusCode.PermissionDenied, afterRevocation.StatusCode);
 
+            async Task VerifyImpactAsync(ManifestOperator.ManifestOperatorClient previewClient, ReconfigureImpactAction expected)
+            {
+                var imported = await previewClient.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(PostgreSqlPairImportTests.Declaration("unrelated").ToJsonString()) });
+                Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+                var unrelated = imported.Created.Revision.Reference;
+                await stock!.PrepareCatalog(PostgreSqlTransportMode.Disable, null, catalog, "other");
+                foreach (var target in new[] { "pilot", "other" })
+                {
+                    var existing = await stock.ExistingPair();
+                    var input = PostgreSqlPairImportTests.DirectImportPlan(unrelated, existing);
+                    input.EnvironmentId = target;
+                    var proposed = await previewClient.CreatePlanAsync(input);
+                    Assert.Equal(PlanningStatus.Planned, proposed.Status);
+                    var committed = await previewClient.CommitPlanAsync(new() { PlanId = proposed.Plan.PlanId });
+                    Assert.Equal(CommitStatus.Committed, committed.Status);
+                    Assert.Equal(GenerationExecutionStatus.Succeeded, (await previewClient.ExecuteGenerationAsync(new()
+                    { DeploymentId = committed.Commit.DeploymentId, Generation = committed.Commit.Generation })).Status);
+                }
+                var observations = Volatile.Read(ref reads);
+                var single = await Timed(new() { Environment = "pilot", Applications = { "events-worker", "events-worker" } });
+                Assert.Equal("events-worker", Assert.Single(single.Reply.Applications).ApplicationId);
+                Assert.Equal(expected, Assert.Single(single.Reply.Applications).Action);
+                var batch = await Timed(new() { Environment = "pilot", Provider = "shared.primary" });
+                Assert.Equal(new[] { "events-api", "events-worker" }, batch.Reply.Applications.Select(item => item.ApplicationId));
+                var consumer = batch.Reply.Applications.Single(item => item.ApplicationId == "events-worker");
+                Assert.Equal(expected, consumer.Action);
+                Assert.Contains("export-connection-changed", consumer.Reasons);
+                Assert.Equal(ReconfigureImpactAction.Current, batch.Reply.Applications.Single(item => item.ApplicationId == "events-api").Action);
+                Assert.Equal(single.Count, batch.Count);
+                var byProviderName = await Timed(new() { Environment = "pilot", Provider = "shared" });
+                Assert.Equal(batch.Reply, byProviderName.Reply);
+                var warmSingle = await Timed(new() { Environment = "pilot", Applications = { "events-worker" } });
+                var warmBatch = await Timed(new() { Environment = "pilot", Provider = "shared.primary" });
+                Assert.Equal(warmSingle.Count, warmBatch.Count);
+                output.WriteLine(FormattableString.Invariant($"Impact preview initial single: {single.Count} SQL commands, {single.Elapsed.TotalMilliseconds:F3} ms; owner+consumer: {batch.Count} commands, {batch.Elapsed.TotalMilliseconds:F3} ms."));
+                output.WriteLine(FormattableString.Invariant($"Impact preview warm single: {warmSingle.Count} SQL commands, {warmSingle.Elapsed.TotalMilliseconds:F3} ms; owner+consumer: {warmBatch.Count} commands, {warmBatch.Elapsed.TotalMilliseconds:F3} ms."));
+                var all = await Timed(new() { Environment = "pilot", All = true });
+                Assert.Equal(new[] { "events-api", "events-worker", "unrelated" }, all.Reply.Applications.Select(item => item.ApplicationId));
+                var other = await Timed(new() { Environment = "other", All = true });
+                Assert.Equal("unrelated", Assert.Single(other.Reply.Applications).ApplicationId);
+                Assert.Empty((await Timed(new() { Environment = "other", Provider = "shared.primary" })).Reply.Applications);
+                Assert.Equal(observations, Volatile.Read(ref reads));
+                if (stockConsumer)
+                {
+                    // A distinct Applied local-pair Application now accepts its first exported Binding.
+                    // Its pending desired export, absent from Applied, must be included by Provider selection.
+                    var firstExport = PostgreSqlPairImportTests.Declaration("unrelated");
+                    firstExport["applicationVersion"] = "v2";
+                    firstExport["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!["store"] =
+                        JsonNode.Parse(consumerManifest)!["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!["store"]!.DeepClone();
+                    var pendingSource = await previewClient.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(firstExport.ToJsonString()) });
+                    Assert.Equal(ImportReply.OutcomeOneofCase.Created, pendingSource.OutcomeCase);
+                    var pendingPlan = await previewClient.CreatePlanAsync(new()
+                    {
+                        EnvironmentId = "pilot",
+                        Reference = pendingSource.Created.Revision.Reference,
+                        Precondition = PlanningPrecondition.ExpectedGeneration,
+                        ExpectedGeneration = 1
+                    });
+                    Assert.Equal(PlanningStatus.Planned, pendingPlan.Status);
+                    Assert.Single(pendingPlan.Plan.ApplicationExports);
+                    var pendingCommit = await previewClient.CommitPlanAsync(new() { PlanId = pendingPlan.Plan.PlanId });
+                    Assert.Equal(CommitStatus.Committed, pendingCommit.Status);
+                    var preparedReads = Volatile.Read(ref reads);
+                    var pendingImpact = await Timed(new() { Environment = "pilot", Provider = "shared.primary" });
+                    var pendingConsumer = Assert.Single(pendingImpact.Reply.Applications, item => item.ApplicationId == "unrelated");
+                    Assert.Equal(ReconfigureImpactAction.Pending, pendingConsumer.Action);
+                    Assert.Equal((1L, 2L), (pendingConsumer.AppliedGeneration, pendingConsumer.DesiredGeneration));
+                    Assert.Equal(preparedReads, Volatile.Read(ref reads));
+                }
+
+                async Task<(PreviewReconfigureReply Reply, int Count, TimeSpan Elapsed)> Timed(PreviewReconfigureRequest query)
+                {
+                    impactReads.Count = 0;
+                    impactReads.Active = true;
+                    var started = System.Diagnostics.Stopwatch.StartNew();
+                    try
+                    {
+                        var response = await previewClient.PreviewReconfigureAsync(query);
+                        Assert.Equal(ReconfigureImpactStatus.Found, response.Status);
+                        Assert.False(response.ToString().Contains(password, StringComparison.Ordinal), "Impact disclosed credential material.");
+                        return (response, impactReads.Count, started.Elapsed);
+                    }
+                    finally { impactReads.Active = false; }
+                }
+            }
+
             async Task<SecretRef> RefreshSharedOwnerAsync(ManifestOperator.ManifestOperatorClient ownerClient, IServiceProvider? configuredHost = null)
             {
                 configuredHost ??= host.Services;
@@ -798,6 +892,10 @@ public sealed partial class ResourceReferenceKernelTests
                     { Slot = DeliverySlot, Use = SharedCredentialUse.ApplicationDelivery }, default));
                 using (var systemMaterial = await configuredHost.GetRequiredService<ISharedCredentialSystemAccess>()
                     .ResolveAsync(refreshedSystemAccess!, 128, default)) Assert.NotNull(systemMaterial);
+                var beforeOwner = await ownerClient.PreviewReconfigureAsync(new() { Environment = "pilot", Provider = "shared.primary" });
+                Assert.Equal(ReconfigureImpactStatus.Found, beforeOwner.Status);
+                Assert.Equal(ReconfigureImpactAction.Unknown, beforeOwner.Applications.Single(item => item.ApplicationId == "events-worker").Action);
+                Assert.Contains("export-owner-refresh-required", beforeOwner.Applications.Single(item => item.ApplicationId == "events-worker").Reasons);
                 var ownerPlan = await ownerClient.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-api" });
                 Assert.Equal(PlanningStatus.Planned, ownerPlan.Status);
                 Assert.Empty(ownerPlan.Plan.Operations);
@@ -937,6 +1035,30 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
                 return imported.Created.Revision.Reference;
             }
+        }
+    }
+
+    private sealed class ImpactReadCounter : DbCommandInterceptor
+    {
+        internal bool Active;
+        internal int Count;
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (Active)
+            {
+                Count++;
+                Assert.StartsWith("SELECT", command.CommandText.TrimStart(), StringComparison.Ordinal);
+                Assert.DoesNotContain("secret_payloads", command.CommandText);
+                Assert.DoesNotContain("configuration_documents", command.CommandText);
+            }
+            return ValueTask.FromResult(result);
+        }
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            Assert.False(Active, "Impact issued a non-query command.");
+            return ValueTask.FromResult(result);
         }
     }
 
