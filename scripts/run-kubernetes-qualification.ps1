@@ -325,13 +325,26 @@ try {
     $launch=Call $Runtime $launchArguments 180
     if($launch.ExitCode -ne 0){$reason='nonzero';throw 'Launch refused.'}
     $record.Add('Stage: launch-complete'); $stage='readiness'; $record.Add('Stage: readiness-start'); $record.Add('Readiness budget seconds: '+$ReadinessTimeoutSeconds)
-    $timer=[Diagnostics.Stopwatch]::StartNew(); $ready=$false; $readinessPredicate='not-started'
+    $timer=[Diagnostics.Stopwatch]::StartNew(); $ready=$false; $readinessPredicate='not-started'; $containerStateObserved=$false
     while($timer.Elapsed.TotalSeconds -lt $ReadinessTimeoutSeconds){
         $remaining=[Math]::Max(1,[int][Math]::Ceiling($ReadinessTimeoutSeconds-$timer.Elapsed.TotalSeconds))
         $record.Add('Stage: readiness-probe')
         $readinessPredicate='api-ready-command'
         $probe=$null
         $probe=Call $Runtime @('exec',$run,'/bin/kubectl','--kubeconfig','/etc/rancher/k3s/k3s.yaml','--request-timeout=3s','get','--raw=/readyz') ([Math]::Min($CommandTimeoutSeconds,$remaining))
+        if($Runtime -ceq 'docker' -and !$containerStateObserved -and (Get-QualificationApiReadyFailure $probe 'unknown') -ceq 'container-unavailable'){
+            $containerStateObserved=$true; $containerState='unavailable'
+            # Reserve the existing five-second owned process termination/output drain allowance.
+            $inspectSeconds=[Math]::Min($CommandTimeoutSeconds,[int][Math]::Floor($ReadinessTimeoutSeconds-$timer.Elapsed.TotalSeconds-5))
+            if($inspectSeconds -ge 1){
+                try{
+                    $format='[{{json .Name}},{{json .Id}},{{json (index .Config.Labels "haby.qualification")}},{{json .State.Status}}]'
+                    $inspection=Call $Runtime @('inspect','--format',$format,$run) $inspectSeconds
+                    $containerState=Get-QualificationReadinessContainerState $inspection $run
+                }catch{$containerState='unavailable'}
+            }
+            $record.Add('Readiness container state: '+$containerState)
+        }
         if($probe.ExitCode -eq 0){
             if(!$ConfiguredDeployment){$ready=$true;break}
             $readinessPredicate='node-query'
