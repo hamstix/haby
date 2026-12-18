@@ -30,6 +30,14 @@ public interface IDurableResourceReuseVerifier
 
     bool Supports(DurableActionAdmissionKey admission) => Key == admission;
 
+    bool SupportsProviderRevision(DurableActionAdmissionKey admission) => false;
+
+    /// <summary>Reobserve exact historical evidence through a different, explicitly selected revision.</summary>
+    ValueTask<ResourceReuseValidationStatus> VerifyProviderRevisionAsync(IReadOnlyList<AcceptedOperation> members,
+        ResourceObservationReceipt receipt, ExactProviderResolution target, CancellationToken cancellationToken,
+        SecretRef? credential = null, SecretMaterial? candidate = null) =>
+        ValueTask.FromResult(ResourceReuseValidationStatus.InputUnavailable);
+
     /// <summary>Observe one exact declared group together. A single-member adapter does not authorize a larger group.</summary>
     ValueTask<ResourceReuseValidationStatus> VerifyGroupAsync(IReadOnlyList<AcceptedOperation> members,
         ResourceObservationReceipt receipt, CancellationToken cancellationToken) => members is [var member] && Supports(member.Node.Action.Admission)

@@ -72,6 +72,9 @@ internal sealed record ConfigurationResolutionPlan(
                 throw new InvalidDataException();
             var export = frozen.ExportFor(request.Binding.Target);
             if (export is not null && (export.Attempt != output.Attempt || !export.Matches(output.Output))) throw new InvalidDataException();
+            var connection = export is null ? frozen.ConnectionFor(pin.ResourceLocalId) : null;
+            var effective = (export is not null ? export.Apply(output.Output) : connection is null ? output.Output : connection.Apply(output.Output))
+                ?? throw new InvalidDataException();
             var target = revision.Metadata.Target;
             var key = (export?.Producer ?? new(target.Deployment, target.Generation, pin.Producer), pin.OutputContract, pin.OutputKey);
             if (confirmed.TryGetValue(key, out var prior) && (prior.Attempt != output.Attempt || prior.Output != output.Output))
@@ -91,7 +94,7 @@ internal sealed record ConfigurationResolutionPlan(
             foreach (var projection in projections)
             {
                 if (At(revision.Tree, projection.Path) is not ConfigurationDeferredValue deferred) throw new InvalidDataException();
-                var bound = adapters[0].Bind(pin, output.Output, deferred) ?? throw new InvalidDataException();
+                var bound = adapters[0].Bind(pin, effective, deferred) ?? throw new InvalidDataException();
                 SecretDefinition definition;
                 if (export is null && bound.Purpose == SecretPurpose.ApplicationLogin && bound.SharedUse is null &&
                     pin.ProducerAction.Admission.Mode != ResourceAcquisitionMode.Reference)

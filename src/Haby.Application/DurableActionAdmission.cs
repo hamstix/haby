@@ -216,12 +216,12 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
 
     internal bool PlannedNamesAreDistinct(DurablePlanningInputs inputs, ProviderAdapterKey? provider,
         IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? exact,
-        IEnumerable<ProviderResourceReservation> existing)
+        IEnumerable<ProviderResourceReservation> existing, IReadOnlySet<ManifestLocalId>? existingResources = null)
     {
         var names = new Dictionary<(ProviderInstanceId, string, string), ProviderResourceReservation>();
         foreach (var claim in existing)
             if (!Add(claim)) return false;
-        foreach (var resource in inputs.Providers.Declaration.Spec.Resources.Keys)
+        foreach (var resource in inputs.Providers.Declaration.Spec.Resources.Keys.Where(resource => existingResources?.Contains(resource) != true))
         {
             var adapter = exact?.GetValueOrDefault(resource)?.Provider ?? provider;
             if (adapter is null || PlannedName(inputs, resource, adapter) is { } claim && !Add(claim))
@@ -316,7 +316,7 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
             if (handler is IResourceNamingPolicyHandler naming && !naming.SupportsNaming(names.Policy))
                 return DurablePlanStatus.UnsupportedShape;
         }
-        return PlannedNamesAreDistinct(inputs, provider, exact, []) ? DurablePlanStatus.Planned : DurablePlanStatus.UnsupportedShape;
+        return PlannedNamesAreDistinct(inputs, provider, exact, [], existingResources) ? DurablePlanStatus.Planned : DurablePlanStatus.UnsupportedShape;
     }
     public IReadOnlyList<DurableOperationNode> DescribeProducers(NormalizedManifestSpec spec, ProviderAdapterKey provider,
         DurablePlanningInputs inputs, PreparedProviderConfiguration configuration, IReadOnlySet<ManifestLocalId>? existingResources = null,

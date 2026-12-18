@@ -9,6 +9,8 @@ internal sealed record ApplicationExportSource(ApplicationId Owner, ManifestLoca
     DurableOperationKey Producer, ManifestLocalId Resource, DurableActionExecutionKey Action, string OutputKey,
     Guid Attempt, Guid Association, SharedCredentialScope Delivery, string OutputFingerprint)
 {
+    internal string? EffectivePayload { get; init; }
+
     internal bool Matches(NormalizedApplicationExportTarget target) =>
         Owner == target.ApplicationId && Export == target.ExportRef && Contract == target.Contract;
 
@@ -22,6 +24,20 @@ internal sealed record ApplicationExportSource(ApplicationId Owner, ManifestLoca
     internal bool SameConnection(ApplicationExportSource current) =>
         (this with { Revision = current.Revision, AppliedGeneration = current.AppliedGeneration }) == current &&
         Revision.ApplicationRecordId == current.Revision.ApplicationRecordId;
+
+    internal bool SameProducer(ApplicationExportSource current) =>
+        (this with
+        {
+            Revision = current.Revision,
+            AppliedGeneration = current.AppliedGeneration,
+            Delivery = current.Delivery,
+            EffectivePayload = current.EffectivePayload
+        }) == current && Revision.ApplicationRecordId == current.Revision.ApplicationRecordId &&
+        Delivery.Environment == current.Delivery.Environment && Delivery.Provider == current.Delivery.Provider && Delivery.Slot == current.Delivery.Slot;
+
+    internal ExternalOperationOutput? Apply(ExternalOperationOutput original) => Matches(original)
+        ? EffectivePayload is null ? original : original with { Payload = EffectivePayload }
+        : null;
 
     internal bool Matches(ExternalOperationOutput output) =>
         output.Contract == Contract.Value && output.Key == OutputKey &&

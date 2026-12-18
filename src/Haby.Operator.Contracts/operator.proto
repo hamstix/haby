@@ -465,6 +465,13 @@ message CreatePlanRequest {
   optional int64 expected_generation = 4;
   DirectPlanAcquisitions acquisitions = 5;
   optional string corrective_deployment_id = 6;
+  InstalledPlanCredentialReplacement credential_replacement = 9;
+}
+// Explicitly rebinds one already Applied, resource-owned imported login.
+message InstalledPlanCredentialReplacement {
+  int64 expected_applied_generation = 1;
+  string resource = 2;
+  bytes protected_material = 3;
 }
 message PlanRevisionVersion { string application_id = 1; string application_version = 2; }
 message DirectPlanAcquisitions {

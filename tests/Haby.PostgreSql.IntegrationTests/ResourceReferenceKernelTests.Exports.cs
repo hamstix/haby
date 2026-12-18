@@ -49,8 +49,16 @@ public sealed partial class ResourceReferenceKernelTests
     public Task Applied_export_consumer_adds_its_first_local_pair_on_update() =>
         ExerciseExportAsync(null, firstStockUpdate: true);
 
+    [Fact]
+    public Task Applied_export_consumer_refreshes_an_independently_authorized_owner_connection() =>
+        ExerciseExportAsync(null, refreshExport: true);
+
+    [Fact]
+    public Task Applied_Workload_consumer_rolls_out_a_shared_connection_without_changing_its_stock_pair() =>
+        ExerciseExportAsync(null, stockImport: false, refreshExport: true);
+
     private async Task ExerciseExportAsync(bool? consumerFirst, bool withWorkload = false, bool? stockImport = null,
-        bool firstStockUpdate = false)
+        bool firstStockUpdate = false, bool refreshExport = false)
     {
         var stockConsumer = stockImport.HasValue;
         var catalog = await CreateDatabaseAsync("export_catalog_");
@@ -67,6 +75,7 @@ public sealed partial class ResourceReferenceKernelTests
             kubernetes.ExpectMissing("/api/v1/namespaces/test/serviceaccounts/" + application + "-worker-main-runtime");
         }
         SharedCredentialScope? systemAccess = null;
+        SharedCredentialScope? refreshedSystemAccess = null;
         var reads = 0;
         var login = "export_" + Guid.NewGuid().ToString("N");
         var password = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
@@ -106,7 +115,7 @@ public sealed partial class ResourceReferenceKernelTests
 
         async Task<uint?> Observe(string name, SharedCredentialScope scope, IServiceProvider services, CancellationToken token)
         {
-            if (name != source.Database || scope != systemAccess) return null;
+            if (name != source.Database || scope != systemAccess && scope != refreshedSystemAccess) return null;
             Interlocked.Increment(ref reads);
             using var material = await services.GetRequiredService<ISharedCredentialSystemAccess>().ResolveAsync(scope, 128, token);
             if (material is null) return null;
@@ -359,16 +368,26 @@ public sealed partial class ResourceReferenceKernelTests
 
                 var initial = await ReadLocalAttemptsAsync(accepted.Commit);
                 Assert.NotEmpty(initial);
-                stockEnvelope["applicationVersion"] = "v2";
-                stockEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =
-                    "registry.example/app:v2";
-                var update = await client.CreatePlanAsync(new()
+                CreatePlanRequest updateRequest;
+                if (refreshExport)
                 {
-                    EnvironmentId = "pilot",
-                    Reference = await Import(stockEnvelope.ToJsonString()),
-                    Precondition = PlanningPrecondition.ExpectedGeneration,
-                    ExpectedGeneration = accepted.Commit.Generation
-                });
+                    _ = await RefreshSharedOwnerAsync(client);
+                    updateRequest = new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker" };
+                }
+                else
+                {
+                    stockEnvelope["applicationVersion"] = "v2";
+                    stockEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =
+                        "registry.example/app:v2";
+                    updateRequest = new()
+                    {
+                        EnvironmentId = "pilot",
+                        Reference = await Import(stockEnvelope.ToJsonString()),
+                        Precondition = PlanningPrecondition.ExpectedGeneration,
+                        ExpectedGeneration = accepted.Commit.Generation
+                    };
+                }
+                var update = await client.CreatePlanAsync(updateRequest);
                 Assert.True(update.Status == PlanningStatus.Planned, $"{acquisition} Update Plan {update.Status}");
                 Assert.Empty(update.Plan.Operations);
                 Assert.Equal(2, update.Plan.ReusedResources.Count);
@@ -383,6 +402,21 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.Equal(initial, await ReadLocalAttemptsAsync(accepted.Commit));
                 Assert.Equal(1, workload!.CreateWrites());
                 Assert.Equal(1, workload.UpdateWrites());
+                if (refreshExport)
+                {
+                    await using var verify = await factory.CreateDbContextAsync();
+                    var deploymentId = Guid.Parse(accepted.Commit.DeploymentId);
+                    var originalDeployment = await verify.OperationOutputs.AsNoTracking().SingleAsync(row => row.DeploymentId == deploymentId &&
+                        row.Generation == accepted.Commit.Generation && row.Contract == workload.Create.Contract.OutputContract);
+                    var nextDeployment = await verify.OperationOutputs.AsNoTracking().SingleAsync(row => row.DeploymentId == deploymentId &&
+                        row.Generation == updated.Commit.Generation && row.Contract == workload.Update.Contract.OutputContract);
+                    var before = DeploymentIntents.DecodeReceipt(originalDeployment.Payload);
+                    var after = DeploymentIntents.DecodeReceipt(nextDeployment.Payload);
+                    Assert.Equal(before.Uid, after.Uid);
+                    Assert.Equal(before.Projection.Image, after.Projection.Image);
+                    Assert.True(await verify.ConfigurationSharedUses.AsNoTracking().AnyAsync(row => row.Provider == Guid.Parse(systemAccess!.Provider.ToString()) &&
+                        row.Revision == 2 && row.Version == Guid.Parse(refreshedSystemAccess!.Reference.SecretVersionId.ToString())));
+                }
                 Assert.Equal(ownership, await Ownership());
                 return;
 
@@ -618,6 +652,54 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.False(await read.DurableOperationAttempts.AnyAsync(x => x.DeploymentId == Guid.Parse(consumerCommit.Commit.DeploymentId)));
             }
             var afterRestart = OperatorTestCredentials.Client(restartedChannel, operatorCredential);
+            if (refreshExport)
+            {
+                var newReference = await RefreshSharedOwnerAsync(afterRestart, restarted.Services);
+                var stillAuthorized = await delivery.DeliverAsync(request, recipient);
+                Assert.True(delivered.Json.Equals(stillAuthorized.Json), "The historical authorized consumer document changed.");
+
+                var consumerPlan = await afterRestart.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker" });
+                Assert.Equal(PlanningStatus.Planned, consumerPlan.Status);
+                Assert.Empty(consumerPlan.Plan.Operations);
+                var consumerUpdate = await afterRestart.CommitPlanAsync(new() { PlanId = consumerPlan.Plan.PlanId });
+                Assert.Equal(CommitStatus.Committed, consumerUpdate.Status);
+                Assert.Equal(consumerCommit.Commit.DeploymentId, consumerUpdate.Commit.DeploymentId);
+                Assert.Equal(consumerCommit.Commit.Generation + 1, consumerUpdate.Commit.Generation);
+                Assert.Equal(GenerationExecutionStatus.Succeeded, (await afterRestart.ExecuteGenerationAsync(new()
+                { DeploymentId = consumerUpdate.Commit.DeploymentId, Generation = consumerUpdate.Commit.Generation })).Status);
+                selector.Generation = consumerUpdate.Commit.Generation;
+                Assert.Equal(Haby.Operator.Contracts.ConfigurationDocumentStatus.Created, (await afterRestart.MaterializeConfigurationAsync(selector)).Status);
+                var refreshedGrant = await afterRestart.CreateConfigurationAccessAsync(new() { Selector = selector });
+                Assert.Equal(ConfigurationAccessStatus.Created, refreshedGrant.Status);
+                var refreshedRequest = new DeliverConfigurationRequest { RevisionId = refreshedGrant.Grant.Document.RevisionId };
+                var refreshedRecipient = new Metadata { { "authorization", "Bearer " + refreshedGrant.Credential } };
+                var refreshed = await delivery.DeliverAsync(refreshedRequest, refreshedRecipient);
+                Assert.True(delivered.Json.Equals(refreshed.Json), "Equal authorized material changed the rendered connection.");
+                await using (var read = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+                {
+                    var pins = await read.ConfigurationSharedUses.AsNoTracking().Where(row => row.Provider == Guid.Parse(systemAccess.Provider.ToString()))
+                        .OrderBy(row => row.Revision).ToArrayAsync();
+                    Assert.Equal(2, pins.Length);
+                    Assert.Equal((1L, Guid.Parse(systemAccess.Reference.SecretVersionId.ToString())), (pins[0].Revision, pins[0].Version));
+                    Assert.Equal((2L, Guid.Parse(newReference.SecretVersionId.ToString())), (pins[1].Revision, pins[1].Version));
+                    Assert.Equal(pins[0].Association, pins[1].Association);
+                    Assert.Equal(pins[0].Attempt, pins[1].Attempt);
+                    Assert.Equal(originalResourceAttempt, await ResourceAttemptAsync(read));
+                    Assert.False(await read.DurableOperationAttempts.AnyAsync(row => row.Generation > committed.Commit.Generation));
+                }
+                Assert.Equal(ownership, await Ownership());
+                var authority = restarted.Services.GetRequiredService<ISharedCredentialAdministration>();
+                Assert.Equal(SharedCredentialRevocationOutcome.Revoked, await authority.RevokeAsync(systemAccess with
+                { Slot = DeliverySlot, Use = SharedCredentialUse.ApplicationDelivery }, "original-use-revoker", default));
+                var oldDenied = await Assert.ThrowsAsync<RpcException>(async () => await delivery.DeliverAsync(request, recipient));
+                Assert.Equal(StatusCode.PermissionDenied, oldDenied.StatusCode);
+                _ = await delivery.DeliverAsync(refreshedRequest, refreshedRecipient);
+                Assert.Equal(SharedCredentialRevocationOutcome.Revoked, await authority.RevokeAsync(refreshedSystemAccess! with
+                { Slot = DeliverySlot, Use = SharedCredentialUse.ApplicationDelivery, Reference = newReference }, "current-use-revoker", default));
+                var newDenied = await Assert.ThrowsAsync<RpcException>(async () => await delivery.DeliverAsync(refreshedRequest, refreshedRecipient));
+                Assert.Equal(StatusCode.PermissionDenied, newDenied.StatusCode);
+                return;
+            }
             var activeGeneration = consumerCommit.Commit.Generation;
             if (!withWorkload)
             {
@@ -687,6 +769,46 @@ public sealed partial class ResourceReferenceKernelTests
             Assert.Equal(CommitStatus.PlanStale, stale.Status);
             var afterRevocation = await Assert.ThrowsAsync<RpcException>(async () => await delivery.DeliverAsync(request, recipient));
             Assert.Equal(StatusCode.PermissionDenied, afterRevocation.StatusCode);
+
+            async Task<SecretRef> RefreshSharedOwnerAsync(ManifestOperator.ManifestOperatorClient ownerClient, IServiceProvider? configuredHost = null)
+            {
+                configuredHost ??= host.Services;
+                var replacement = await ownerClient.CreateSecretAsync(new()
+                {
+                    Environment = "pilot", Name = "shared-successor", Purpose = "SharedApplicationCredential",
+                    RequestId = Guid.NewGuid().ToString("D"), Material = ByteString.CopyFromUtf8(password)
+                });
+                Assert.Equal(SecretStatus.Created, replacement.Status);
+                var nextDeclaration = declaration.DeepClone();
+                nextDeclaration["spec"]!["revision"] = 2;
+                nextDeclaration["spec"]!["secretRefs"]!["application"]!["secretName"] = "shared-successor";
+                nextDeclaration["spec"]!["secretRefs"]!["system"]!["secretName"] = "shared-successor";
+                var providerUpdate = await ownerClient.ApplyProviderAsync(new() { Declaration = ByteString.CopyFromUtf8(nextDeclaration.ToJsonString()) });
+                Assert.Equal(ProviderStatus.Created, providerUpdate.Status);
+                var revisionTwo = ProviderConfigurationRevisionNumber.Create(2);
+                var newReference = Secret(replacement.Secret.SecretId, Assert.Single(replacement.Secret.Versions).VersionId);
+                refreshedSystemAccess = systemAccess! with { Revision = revisionTwo, Reference = newReference };
+                Assert.Equal(ProviderAccessStatus.Changed, (await ownerClient.SetProviderAliasAsync(new()
+                {
+                    Environment = "pilot", Alias = "shared.primary", Expected = new() { Name = "shared", Revision = 1 },
+                    Target = new() { Name = "shared", Revision = 2 }
+                })).Status);
+                await using (var read = await configuredHost.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+                    Assert.True(await PostgreSqlConfigurationApplicationAuthorization.HasUseAsync(read, refreshedSystemAccess! with
+                    { Slot = DeliverySlot, Use = SharedCredentialUse.ApplicationDelivery }, default));
+                using (var systemMaterial = await configuredHost.GetRequiredService<ISharedCredentialSystemAccess>()
+                    .ResolveAsync(refreshedSystemAccess!, 128, default)) Assert.NotNull(systemMaterial);
+                var ownerPlan = await ownerClient.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-api" });
+                Assert.Equal(PlanningStatus.Planned, ownerPlan.Status);
+                Assert.Empty(ownerPlan.Plan.Operations);
+                var ownerUpdate = await ownerClient.CommitPlanAsync(new() { PlanId = ownerPlan.Plan.PlanId });
+                Assert.Equal(CommitStatus.Committed, ownerUpdate.Status);
+                Assert.Equal(committed.Commit.DeploymentId, ownerUpdate.Commit.DeploymentId);
+                Assert.Equal(committed.Commit.Generation + 1, ownerUpdate.Commit.Generation);
+                Assert.Equal(GenerationExecutionStatus.Succeeded, (await ownerClient.ExecuteGenerationAsync(new()
+                { DeploymentId = ownerUpdate.Commit.DeploymentId, Generation = ownerUpdate.Commit.Generation })).Status);
+                return newReference;
+            }
 
             async Task RaceRemovalAsync(bool acceptConsumerFirst, string consumerPlan)
             {
@@ -856,14 +978,24 @@ public sealed partial class ResourceReferenceKernelTests
         Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe) : IDurableResourceReuseVerifier
     {
         public DurableActionAdmissionKey Key => DeliveryAction(ResourceAcquisitionMode.ImportUseAndRetain).Admission;
+        public bool SupportsProviderRevision(DurableActionAdmissionKey admission) => admission == Key;
 
-        public async ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original,
-            ResourceObservationReceipt receipt, CancellationToken cancellationToken)
+        public ValueTask<ResourceReuseValidationStatus> VerifyProviderRevisionAsync(IReadOnlyList<AcceptedOperation> members,
+            ResourceObservationReceipt receipt, ExactProviderResolution target, CancellationToken cancellationToken,
+            SecretRef? credential = null, SecretMaterial? candidate = null) =>
+            members is [var original] && credential is null && candidate is null && original.Provider.Instance == target.Instance &&
+                original.Provider.Alias == target.Alias && original.Provider.Environment == target.Environment && original.Provider.Implementation == target.Implementation
+                ? VerifyAsync(original, receipt, target, cancellationToken) : ValueTask.FromResult(ResourceReuseValidationStatus.InputUnavailable);
+
+        public ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original,
+            ResourceObservationReceipt receipt, CancellationToken cancellationToken) => VerifyAsync(original, receipt, original.Provider, cancellationToken);
+
+        private async ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original,
+            ResourceObservationReceipt receipt, ExactProviderResolution provider, CancellationToken cancellationToken)
         {
             if (!new SharedDatabaseEvidence(ResourceAcquisitionMode.ImportUseAndRetain).ValidateObservationEvidence(original, receipt.Evidence) ||
                 DecodeSharedOutput(new(DeliveryOutput.Contract, DeliveryOutput.Key, receipt.Evidence.Json)) is not { } expected)
                 return ResourceReuseValidationStatus.InputUnavailable;
-            var provider = original.Provider;
             var store = services.GetRequiredService<IProviderConfigurationStore>();
             var configuration = await store.FindRevisionAsync<SharedDatabaseConfiguration>(provider.Environment,
                 provider.Instance, provider.Configuration, cancellationToken);

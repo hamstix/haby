@@ -11,7 +11,7 @@ public sealed record ConfigurationPlanningScope(ProfileAssignmentTarget Target, 
 public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlanningSnapshot>
 {
     private ConfigurationPlanningSnapshot(ManifestRevisionRef revision, NormalizedApplicationManifest manifest,
-        ImmutableArray<ConfigurationPlanningScope> scopes, ImmutableArray<ConfigurationProfileRevision> profiles,
+        IReadOnlyList<ConfigurationPlanningScope> scopes, IReadOnlyList<ConfigurationProfileRevision> profiles,
         IReadOnlyList<EffectiveComponentLayout> layouts, IReadOnlyList<ConfigurationRenderPin> pins,
         IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> secrets, ParameterPlanningSnapshot? parameters, IReadOnlyList<ApplicationExportSource> exports)
     {
@@ -22,6 +22,18 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
     public IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> FrozenSecrets { get; }
     public ParameterPlanningSnapshot? Parameters { get; }
     internal IReadOnlyList<ApplicationExportSource> Exports { get; }
+    internal IReadOnlyList<FrozenResourceConnection> Connections { get; private init; } = [];
+
+    internal ConfigurationPlanningSnapshot WithConnections(IEnumerable<FrozenResourceConnection> connections)
+    {
+        var exact = connections.OrderBy(item => item.Resource.Value, StringComparer.Ordinal).ToImmutableArray();
+        if (exact.Any(item => !Manifest.Spec.Resources.ContainsKey(item.Resource)) || exact.Select(item => item.Resource).Distinct().Count() != exact.Length)
+            throw new InvalidDataException("Invalid frozen Resource connection inventory.");
+        return exact.SequenceEqual(Connections) ? this :
+            new(Revision, Manifest, Scopes, Profiles, Layouts, RenderPins, FrozenSecrets, Parameters, Exports) { Connections = exact };
+    }
+
+    internal FrozenResourceConnection? ConnectionFor(ManifestLocalId resource) => Connections.SingleOrDefault(item => item.Resource == resource);
 
     internal ApplicationExportSource? ExportFor(NormalizedBindingTarget target) => target is NormalizedApplicationExportTarget export
         ? Exports.Single(source => source.Matches(export)) : null;
@@ -168,7 +180,7 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
             pair.First.Projections.SequenceEqual(pair.Second.Projections) &&
             (pair.First.Export is { } origin
                 ? pair.Second.Export is { } target && origin.SameConnection(target)
-                : pair.Second.Export is null));
+                : pair.Second.Export is null && ConnectionFor(pair.First.Pin.ResourceLocalId) == other.ConnectionFor(pair.Second.Pin.ResourceLocalId)));
 
         IEnumerable<(ManifestLocalId Binding, ConfigurationRenderPin Pin, ProfileProjection[] Projections, ApplicationExportSource? Export)>
             Renders(ConfigurationPlanningSnapshot snapshot, EffectiveComponentLayout layout)

@@ -24,6 +24,29 @@ if((Get-QualificationApiReadyFailure $null 'command-deadline') -cne 'command-dea
     (Get-QualificationApiReadyFailure ([pscustomobject]@{ExitCode=1;Output='ambiguous';Error=($probeRefusals.Keys|Select-Object -First 1)}) 'unknown') -cne 'unknown'){
     throw 'API readiness process or ambiguous classification differs'
 }
+$ownedRun='haby179-synthetic'
+$ownedIdentity='a'*64
+$inspection=[ordered]@{
+    running=@{ExitCode=0;Output="[`"/$ownedRun`",`"$ownedIdentity`",`"$ownedRun`",`"running`"]";Error=''}
+    exited=@{ExitCode=0;Output="[`"/$ownedRun`",`"$ownedIdentity`",`"$ownedRun`",`"exited`"]";Error=''}
+    missing=@{ExitCode=1;Output='';Error="Error: No such object: $ownedRun"}
+}
+foreach($entry in $inspection.GetEnumerator()){
+    if((Get-QualificationReadinessContainerState ([pscustomobject]$entry.Value) $ownedRun) -cne $entry.Key){throw 'Owned readiness state differs'}
+}
+foreach($invalid in @(
+    @{ExitCode=0;Output=$inspection.running.Output.Replace($ownedRun,'foreign');Error=''},
+    @{ExitCode=0;Output=$inspection.running.Output.Replace('running','protected-state-sentinel');Error=''},
+    @{ExitCode=0;Output='protected-malformed';Error=''},
+    @{ExitCode=1;Output='';Error='protected-timeout-sentinel'},
+    @{ExitCode=0;Output=$inspection.running.Output;Error='protected-error-sentinel'}
+)){
+    if((Get-QualificationReadinessContainerState ([pscustomobject]$invalid) $ownedRun) -cne 'unavailable'){throw 'Untrusted readiness state disclosed'}
+}
+foreach($other in @('created','restarting','paused','dead','removing')){
+    $result=[pscustomobject]@{ExitCode=0;Output=$inspection.running.Output.Replace('running',$other);Error=''}
+    if((Get-QualificationReadinessContainerState $result $ownedRun) -cne 'unavailable'){throw 'Unapproved readiness state published'}
+}
 # Frozen rev2 wire transcripts are synthetic controls, never runtime case evidence.
 function Test-QualificationCallerJournalControls([string]$PrivateDirectory) {
     $journal=Join-Path $PrivateDirectory 'diagnostic-progress.txt'
@@ -1258,12 +1281,12 @@ if($IsLinux){
         New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($binding))|Out-Null
         [ordered]@{format=1;package=$HabyConsumerPackage;inputKey=$inputModel.key;digest=('sha256:'+('a'*64));builtSource=('b'*40);publisherSource=('c'*40);publisherRunId=1;proofArtifactSha256=('d'*64)}|ConvertTo-Json|Set-Content -LiteralPath $binding -Encoding utf8
         $readinessFailures=[ordered]@{
-            'readyz-refused'='api-ready-command'; 'readyz-stalled'='api-ready-command'; 'readyz-api-unavailable'='api-ready-command'
+            'readyz-refused'='api-ready-command'; 'readyz-stalled'='api-ready-command'; 'readyz-api-unavailable'='api-ready-command'; 'readyz-container-exited'='api-ready-command'
             'nodes-refused'='node-query'; 'nodes-stalled'='node-query'
             'nodes-malformed'='node-response-decode'; 'node-not-ready'='node-ready-condition'
         }
         foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','staged-missing-operator-update','migration-old-image-unready','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order'))){
-            $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;HarnessStarted=$false;DirectStarted=$false;UnexpectedImagePreparation=$false}
+            $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;ReadinessInspects=0;HarnessStarted=$false;DirectStarted=$false;UnexpectedImagePreparation=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
                 if($file -ceq 'chmod'){$state.Private=$arguments[1];return $result}
@@ -1361,6 +1384,7 @@ if($IsLinux){
                             if($operation -ceq 'readyz-stalled'){throw [TimeoutException]::new('protected-api-timeout-sentinel')}
                             if($operation -ceq 'readyz-refused'){$result.ExitCode=1; $result.Output='protected-api-sentinel'}
                             elseif($operation -ceq 'readyz-api-unavailable'){$result.ExitCode=1; $result.Error='Error from server (ServiceUnavailable): protected-api-sentinel'}
+                            elseif($operation -ceq 'readyz-container-exited'){$result.ExitCode=1; $result.Error='Error response from daemon: container 0123456789ab is not running'}
                             else{$result.Output='ok'}
                         }else{throw 'Forbidden consumer archive/import call'}
                     }
@@ -1371,6 +1395,9 @@ if($IsLinux){
                         }
                     }
                     'inspect' {
+                        if('--format' -cin $arguments){
+                            $state.ReadinessInspects++; $result.Output=ConvertTo-Json -Compress @(('/'+$state.Name),('a'*64),$state.Name,'exited');break
+                        }
                         $networkRead=!$state.NetworkInspected;$state.NetworkInspected=$true
                         if($networkRead -and $operation -ceq 'inspect-bridge-gateway'){$result.ExitCode=17;break}
                         if($networkRead -and $operation -ceq 'write-bridge-address'){New-Item -ItemType Directory (Join-Path $state.Private 'pod-host-address')|Out-Null}
@@ -1390,13 +1417,17 @@ if($IsLinux){
                 $operation -cnotin @('migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order')){
                 @{AdoptionMigration='direct'}
             }else{@{}}
-            if($readinessFailures.Contains($operation)){$migration.ReadinessTimeoutSeconds=1}
+            if($readinessFailures.Contains($operation)){$migration.ReadinessTimeoutSeconds=if($operation -ceq 'readyz-container-exited'){8}else{1}}
             try{& (Join-Path $fixture 'scripts/run-kubernetes-qualification.ps1') -Runtime docker -ConfiguredDeployment -CommandRunner $runner -EvidencePath $evidence @migration|Out-Null}catch{$caught=$true}
             $lines=@(Get-Content -LiteralPath $evidence)
             $readiness=@($lines -cmatch '^Readiness failure: predicate=')
             $apiClass=@($lines -cmatch '^Readiness API probe:')
+            $containerState=@($lines -cmatch '^Readiness container state:')
+            if($operation -ceq 'readyz-container-exited'){
+                if($state.ReadinessInspects -ne 1 -or $containerState.Count -ne 1 -or $containerState[0] -cne 'Readiness container state: exited'){throw 'Single owned readiness state differs'}
+            }elseif($state.ReadinessInspects -ne 0 -or $containerState.Count){throw 'Unrelated readiness diagnostic ran'}
             if($readinessFailures[$operation] -ceq 'api-ready-command'){
-                $expectedApi=if($operation -ceq 'readyz-api-unavailable'){'api-unavailable'}else{'unknown'}
+                $expectedApi=if($operation -ceq 'readyz-api-unavailable'){'api-unavailable'}elseif($operation -ceq 'readyz-container-exited'){'container-unavailable'}else{'unknown'}
                 if($apiClass.Count -ne 1 -or $apiClass[0] -cne ('Readiness API probe: '+$expectedApi)){throw 'API readiness category differs'}
             }elseif($apiClass.Count){throw 'Unrelated launcher outcome emitted API readiness category'}
             if($readinessFailures.Contains($operation)){

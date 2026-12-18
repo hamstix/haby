@@ -11,9 +11,20 @@ public sealed class PostgreSqlImportReuseVerifier(PostgreSqlImportVerifier verif
     public DurableActionAdmissionKey Key => PostgreSqlImportContracts.Database.Admission;
 
     public bool Supports(DurableActionAdmissionKey admission) => admission == Key || admission == PostgreSqlImportContracts.Login.Admission;
+    public bool SupportsProviderRevision(DurableActionAdmissionKey admission) => Supports(admission);
 
     public ValueTask<ResourceReuseValidationStatus> VerifyGroupAsync(IReadOnlyList<AcceptedOperation> members,
-        ResourceObservationReceipt receipt, CancellationToken cancellationToken)
+        ResourceObservationReceipt receipt, CancellationToken cancellationToken) =>
+        VerifyGroupAsync(members, receipt, null, cancellationToken);
+
+    public ValueTask<ResourceReuseValidationStatus> VerifyProviderRevisionAsync(IReadOnlyList<AcceptedOperation> members,
+        ResourceObservationReceipt receipt, ExactProviderResolution target, CancellationToken cancellationToken,
+        SecretRef? credential = null, SecretMaterial? candidate = null) =>
+        VerifyGroupAsync(members, receipt, target, cancellationToken, credential, candidate);
+
+    private ValueTask<ResourceReuseValidationStatus> VerifyGroupAsync(IReadOnlyList<AcceptedOperation> members,
+        ResourceObservationReceipt receipt, ExactProviderResolution? target, CancellationToken cancellationToken,
+        SecretRef? credential = null, SecretMaterial? candidate = null)
     {
         if (members is not [var first, var second] || first.Node.Action == second.Node.Action ||
             !Supports(first.Node.Action.Admission) || !Supports(second.Node.Action.Admission) ||
@@ -22,15 +33,24 @@ public sealed class PostgreSqlImportReuseVerifier(PostgreSqlImportVerifier verif
             PostgreSqlImportContracts.Decode(first.Node) is not { } pair || PostgreSqlImportContracts.Decode(second.Node) != pair ||
             PostgreSqlImportAdmission.Prepare(second.Inputs) != pair)
             return ValueTask.FromResult(ResourceReuseValidationStatus.InputUnavailable);
+        if (target is not null)
+        {
+            var matching = members.SingleOrDefault(member => member.Provider.Input == target.Input);
+            return matching is null ? ValueTask.FromResult(ResourceReuseValidationStatus.InputUnavailable) :
+                VerifyAsync(matching, receipt, target, cancellationToken, credential, candidate);
+        }
         return VerifyAsync(first, receipt, cancellationToken);
     }
 
-    public async ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original, ResourceObservationReceipt receipt,
-        CancellationToken cancellationToken)
+    public ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original, ResourceObservationReceipt receipt,
+        CancellationToken cancellationToken) => VerifyAsync(original, receipt, original.Provider, cancellationToken);
+
+    private async ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original, ResourceObservationReceipt receipt,
+        ExactProviderResolution target, CancellationToken cancellationToken, SecretRef? credential = null, SecretMaterial? candidate = null)
     {
         if (!Supports(original.Node.Action.Admission) || PostgreSqlImportObservation.Decode(receipt.Evidence) is not { } previous)
             return ResourceReuseValidationStatus.InputUnavailable;
-        var result = await verifier.VerifyAsync(original, cancellationToken);
+        var result = await verifier.VerifyAsync(original, target, cancellationToken, credential, candidate);
         if (result.Status != PostgreSqlImportVerificationStatus.Confirmed || result.Observation is not { } current)
             return result.Status switch
             {

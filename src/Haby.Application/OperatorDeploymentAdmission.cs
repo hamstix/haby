@@ -14,7 +14,8 @@ public interface IOperatorDeploymentAdmission
         ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
         WorkloadAcquisitionMode? workloadMode = null);
     internal ValueTask<DurablePlanResult> CreateInstalledPlanAsync(EnvironmentRecordId environment, ApplicationId application,
-        string actor, CancellationToken token) => ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.UnsupportedShape));
+        string actor, CancellationToken token, InstalledCredentialReplacement? replacement = null) =>
+        ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.UnsupportedShape));
     internal ValueTask<DurablePlanResult> CreateDirectImportPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
         DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions, IReadOnlySet<ManifestLocalId> importMembers,
         Func<ManifestRevision, CancellationToken, ValueTask<DurablePlanStatus>> prepare,
@@ -26,6 +27,8 @@ public interface IOperatorDeploymentAdmission
     ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId plan, CancellationToken token);
     ValueTask<OperatorGenerationStage?> ReadStageAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token);
 }
+
+internal sealed record InstalledCredentialReplacement(DeploymentGeneration Applied, ManifestLocalId Resource, SecretMaterial Material);
 
 /// <summary>Catalog-only admission evidence; no live readiness or external health assertion.</summary>
 public enum OperatorWorkloadSubmission { NotSubmitted, Unknown }

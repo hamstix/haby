@@ -128,9 +128,14 @@ public sealed class PostgreSqlImportAdmission(ResourceTypeId type) : IDurableAct
 
     public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target,
         PreparedProviderConfiguration configuration) =>
-        Prepare(accepted) is { } original && Prepare(target) == original &&
+        Prepare(accepted) is not null &&
         accepted.Members.Count == target.Members.Count &&
         accepted.Members.All(member => target.Members.TryGetValue(member.Key, out var value) &&
+            member.Value.Acquisition == value.Acquisition &&
+            member.Value.Provider.Environment == value.Provider.Environment &&
+            member.Value.Provider.Alias == value.Provider.Alias &&
+            member.Value.Provider.Instance == value.Provider.Instance &&
+            member.Value.Provider.Implementation == value.Provider.Implementation &&
             member.Value.Declaration.Type == value.Declaration.Type &&
             member.Value.Declaration.ProviderRef == value.Declaration.ProviderRef &&
             member.Value.Declaration.Properties.Equals(value.Declaration.Properties) &&

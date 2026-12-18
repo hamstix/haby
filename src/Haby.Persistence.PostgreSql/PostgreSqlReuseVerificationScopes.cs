@@ -12,7 +12,8 @@ public sealed class PostgreSqlReuseVerificationScopes
 {
     internal enum Transition { Begin, Marker, Completion, Aggregate }
     internal sealed record Original(DurableOperationKey Key, AcceptedOperationSnapshot Accepted,
-        ResourceObservationReceipt Receipt, ResourceOperationProjection Projection);
+        ResourceObservationReceipt Receipt, ResourceOperationProjection Projection, ExactProviderResolution? Target = null,
+        ProtectedCredentialReference? Credential = null);
     internal sealed record OperationState(string Id, string State, Guid? Attempt, long Number, DateTimeOffset? Dispatched,
         DateTimeOffset? Finalized, string? Reason, string? Outcome, DateTimeOffset? AttemptFinished);
     internal sealed record Capture(string Fingerprint, OperationState? Operation, IReadOnlyList<Original> Originals,
@@ -162,6 +163,8 @@ public sealed class PostgreSqlReuseVerificationScopes
             var fields = new List<string> { deployment.ToString(), generation.ToString(CultureInfo.InvariantCulture), row.Fingerprint,
                 row.GraphJson, owner.DesiredGeneration.ToString(CultureInfo.InvariantCulture), owner.AppliedGeneration?.ToString(CultureInfo.InvariantCulture) ?? "-" };
             var originals = new List<Original>();
+            IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? targetProviders = null;
+            var refreshPins = new HashSet<(ProviderInstanceId, ProviderConfigurationRevisionNumber)>();
             foreach (var reuse in graph.ReusedResources.OrderBy(x => x.Resource.Value, StringComparer.Ordinal))
             {
                 var managed = await db.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(x => x.Id == reuse.ManagementId, token);
@@ -184,7 +187,21 @@ public sealed class PostgreSqlReuseVerificationScopes
                 var receiptRow = receipt is null ? null : await db.ResourceObservationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == receipt.Id, token);
                 if (receipt is null || receiptRow is null) return null;
                 fields.AddRange([receipt.Id.ToString(), receiptRow.Fingerprint]);
-                originals.Add(new(key, new(originalInputs, originalGraph, node, originalInputs.Configuration!.Manifest.Spec), receipt, db.ResourceProjection));
+                var target = inputs.Providers.Resource(reuse.Resource);
+                if (!ResourceContinuity.SameProviderScope(pinned, target)) return null;
+                if (pinned.Configuration != target.Configuration)
+                {
+                    targetProviders ??= await ResourceProviderDispatch.CaptureAsync(db, inputs, codecs, token);
+                    if (refreshPins.Add((target.Instance, target.Configuration)))
+                    {
+                        var candidate = targetProviders[reuse.Resource].Configuration;
+                        fields.AddRange([target.Instance.ToString(), target.Configuration.Value.ToString(CultureInfo.InvariantCulture), candidate.PayloadJson]);
+                    }
+                }
+                var replacement = inputs.Configuration!.Connections.SingleOrDefault(item => item.Replacement?.Receipt == receipt.Id)?.Replacement;
+                if (replacement is not null) fields.Add(replacement.Candidate.Id.ToString());
+                originals.Add(new(key, new(originalInputs, originalGraph, node, originalInputs.Configuration!.Manifest.Spec), receipt,
+                    db.ResourceProjection, pinned.Configuration == target.Configuration && replacement is null ? null : target, replacement?.Candidate));
             }
             if (observedResourceStage)
             {

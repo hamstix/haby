@@ -61,8 +61,11 @@ public sealed class ComposeConfigurationDocument(ConfigurationRenderingCatalog r
             var key = export?.Producer ?? new(target.Deployment, target.Generation, pin.Producer);
             var owner = new ManagedResourceKey(environment, export?.Revision.ApplicationRecordId ?? frozen.Revision.ApplicationRecordId, pin.ResourceLocalId);
             var output = await evidence.ReadAsync(key, owner, pin.ProducerAction, pin.OutputContract, pin.OutputKey, token);
-            if (output is null || export is not null && !export.Matches(output) ||
-                rendering.Render(pin, output) is not { } fragment || export is not null && fragment.Value is not ConfigurationDeferredValue) return null;
+            if (output is null || export is not null && !export.Matches(output)) return null;
+            var connection = export is null ? frozen.ConnectionFor(pin.ResourceLocalId) : null;
+            var effective = export is not null ? export.Apply(output) : connection is null ? output : connection.Apply(output);
+            if (effective is null || rendering.Render(pin, effective) is not { } fragment ||
+                export is not null && fragment.Value is not ConfigurationDeferredValue) return null;
             ConfigurationDocumentCodec.ValidateTree(fragment.Value);
             outputs.Add(new(pin, output) { Export = export });
             foreach (var projection in targets) projections.Add(new(projection.Path, fragment, request.BindingId));

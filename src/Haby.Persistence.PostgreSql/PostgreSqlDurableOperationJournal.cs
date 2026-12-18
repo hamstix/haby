@@ -60,7 +60,13 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
             var verifiers = (reuseVerifiers ?? []).ToArray();
             if (before.Originals.Any(x => verifiers.Count(v => v.Supports(x.Accepted.Node.Action.Admission)) != 1))
                 return new(ResourceReuseValidationStatus.InputUnavailable);
-            foreach (var original in before.Originals)
+            var refreshed = before.Originals.Where(original => original.Target is not null).ToArray();
+            if (refreshed.Length != 0)
+            {
+                var status = await WorkloadSubmitInvocation.ObserveGroupsAsync(refreshed, verifiers, cancellationToken);
+                if (status != ResourceReuseValidationStatus.Confirmed) return new(status);
+            }
+            foreach (var original in before.Originals.Where(original => original.Target is null))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var status = await verifiers.Single(x => x.Supports(original.Accepted.Node.Action.Admission))

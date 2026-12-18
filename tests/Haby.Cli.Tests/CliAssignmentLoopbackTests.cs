@@ -272,17 +272,30 @@ public sealed partial class CliLoopbackTests
         }
     }
 
-    private static async Task<(int Exit, string Output, string Error)> RunProfileCommandAsync(string[] args, string? binary)
+    private static async Task<(int Exit, string Output, string Error)> RunProfileCommandAsync(string[] args, string? binary,
+        byte[]? protectedInput = null)
     {
         if (binary is null)
         {
             using var output = new StringWriter(); using var error = new StringWriter();
-            var cli = new CliApplication(new FixedEndpoint("http://localhost:1"), new GrpcRegistryClientFactory(), output, error);
+            var cli = new CliApplication(new FixedEndpoint("http://localhost:1"), new GrpcRegistryClientFactory(), output, error,
+                secretTerminal: protectedInput is null ? null : new SecretInputTests.Terminal(protectedInput));
             return (await cli.RunAsync(args), output.ToString(), error.ToString());
         }
-        var start = new ProcessStartInfo(binary) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        var start = new ProcessStartInfo(binary)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = protectedInput is not null
+        };
         foreach (var arg in args) start.ArgumentList.Add(arg);
         using var process = Process.Start(start)!;
+        if (protectedInput is not null)
+        {
+            await process.StandardInput.BaseStream.WriteAsync(protectedInput);
+            process.StandardInput.Close();
+        }
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));

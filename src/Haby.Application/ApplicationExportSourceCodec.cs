@@ -41,6 +41,11 @@ internal static class ApplicationExportSourceCodec
         w.WriteString("secret"u8, source.Delivery.Reference.SecretId.ToString());
         w.WriteString("version"u8, source.Delivery.Reference.SecretVersionId.ToString());
         w.WriteString("fingerprint"u8, source.OutputFingerprint);
+        if (source.EffectivePayload is { } effective)
+        {
+            if (effective.Length is < 1 or > 65536) throw new InvalidDataException("Invalid frozen export connection.");
+            w.WriteString("effective"u8, effective);
+        }
         w.WriteEndObject();
     }
 
@@ -58,6 +63,7 @@ internal static class ApplicationExportSourceCodec
             e.GetProperty("attempt"u8).GetGuid(), e.GetProperty("association"u8).GetGuid(),
             new(EnvironmentRecordId.Parse(Text("environment")), ProviderInstanceId.Parse(Text("provider")),
                 ProviderConfigurationRevisionNumber.Create(Number("providerRevision")), Text("slot"), SharedCredentialUse.ApplicationDelivery,
-                new(SecretId.Parse(Text("secret")), SecretVersionId.Parse(Text("version")))), Text("fingerprint"));
+                new(SecretId.Parse(Text("secret")), SecretVersionId.Parse(Text("version")))), Text("fingerprint"))
+        { EffectivePayload = e.TryGetProperty("effective"u8, out var saved) ? saved.GetString() : null };
     }
 }
