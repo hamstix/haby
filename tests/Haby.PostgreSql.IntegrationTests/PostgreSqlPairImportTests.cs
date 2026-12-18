@@ -159,7 +159,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
     }
 
     internal async Task<(string Catalog, EnvironmentRecordId Environment, ManifestRevisionRef Revision)> PrepareCatalog(
-        PostgreSqlTransportMode mode, PostgreSqlProviderTransport? transport, string? existingCatalog)
+        PostgreSqlTransportMode mode, PostgreSqlProviderTransport? transport, string? existingCatalog, string environmentName = "pilot")
     {
         var catalog = existingCatalog;
         if (catalog is null)
@@ -171,7 +171,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         await using var services = Services(catalog, transport: transport);
         await services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
         var secrets = services.GetRequiredService<ISecretStore>();
-        var environment = await secrets.CreateEnvironmentAsync(EnvironmentId.Create("pilot"), default);
+        var environment = await secrets.CreateEnvironmentAsync(EnvironmentId.Create(environmentName), default);
         var configurations = services.GetRequiredService<IProviderConfigurationStore>();
         var alias = ProviderAlias.Create("postgresql.primary");
         var previous = await services.GetRequiredService<IProviderAliasStore>().ResolveAsync(environment, alias, default);
@@ -401,7 +401,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    private static JsonObject Declaration(string application)
+    internal static JsonObject Declaration(string application)
     {
         var envelope = PostgreSqlPairPlanningTests.Example();
         envelope["manifest"]!["metadata"]!["id"] = application;

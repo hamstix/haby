@@ -44,6 +44,7 @@ internal sealed record CliCurrentContextData([property: JsonIgnore(Condition = J
 [JsonSerializable(typeof(CliEnvelope<CliAssignmentData>))]
 [JsonSerializable(typeof(CliEnvelope<CliProfileInspection>))]
 [JsonSerializable(typeof(CliEnvelope<CliReconfigureResult>))]
+[JsonSerializable(typeof(CliEnvelope<CliReconfigureImpact>))]
 [JsonSerializable(typeof(CliEnvelope<CliParameterData>))]
 [JsonSerializable(typeof(JsonElement))]
 [JsonSerializable(typeof(CliEnvelope<CliProviderAccessData>))]

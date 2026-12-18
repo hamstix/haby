@@ -188,9 +188,73 @@ public sealed partial class ApplicationConfigurationTests
         }
     }
 
+    [Fact]
+    public async Task Public_reconfigure_impact_reports_pending_and_effective_profile_changes_without_writes()
+    {
+        var normal = JsonNode.Parse(RenderingProfile)!;
+        normal["metadata"]!["variant"] = "normal";
+        var scenario = await Prepare(full: true, render: true, renderingProfile: normal.ToJsonString(), configureManifest: envelope =>
+        {
+            var components = envelope["manifest"]!["spec"]!["components"]!;
+            components["batch"] = components["worker"]!.DeepClone();
+            components["worker"] = new JsonObject();
+        });
+        var trap = new InspectionReadTrap { Impact = true };
+        await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection,
+            "--Haby:Tls:Enabled=false", "--Haby:Port=0"], services =>
+                services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(trap)));
+        await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+        using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+        var client = OperatorTestCredentials.Client(channel);
+        var app = DocumentRequest(scenario).ApplicationId;
+        var query = new PreviewReconfigureRequest { Environment = "pilot", All = true };
+        var anonymous = new ManifestOperator.ManifestOperatorClient(channel);
+        var denied = await Assert.ThrowsAsync<RpcException>(async () => await anonymous.PreviewReconfigureAsync(query));
+        Assert.Equal(StatusCode.Unauthenticated, denied.StatusCode);
+        var pending = Assert.Single((await client.PreviewReconfigureAsync(query)).Applications);
+        Assert.Equal(app, pending.ApplicationId);
+        Assert.Equal(ReconfigureImpactAction.Pending, pending.Action);
+        Assert.False(pending.HasAppliedGeneration);
+        Assert.Equal(1, pending.DesiredGeneration);
+        await AccessReady(scenario);
+        await AccessExecute(scenario);
+        await AssertComplete(scenario);
+        await SelectConfigurationRevision(client, scenario, 2, profile => profile["metadata"]!["variant"] = "debug");
+        var overrideReply = await client.ApplyProfileAssignmentAsync(new()
+        {
+            Environment = "pilot",
+            ApplicationVersion = "v1",
+            ExpectedAbsence = true,
+            Payload = ByteString.CopyFromUtf8($$$"""
+                {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfileAssignment","spec":{
+                "target":{"kind":"component","applicationId":"{{{app}}}","componentRef":"worker"},
+                "decisions":[{"kind":"use","profileRef":{"profileId":"connection-layout","variant":"normal"}}]}}
+                """)
+        });
+        Assert.Equal(ProfileAssignmentStatus.Created, overrideReply.Status);
+        trap.Active = true;
+        var selected = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Profile = "connection-layout" });
+        trap.Active = false;
+        Assert.Equal(ReconfigureImpactStatus.Found, selected.Status);
+        var impact = Assert.Single(selected.Applications);
+        Assert.Equal(app, impact.ApplicationId);
+        Assert.Equal((1L, 1L), (impact.AppliedGeneration, impact.DesiredGeneration));
+        Assert.Contains(impact.Components, item => item.Component == "batch" && item.Action != ReconfigureImpactAction.Current);
+        var worker = Assert.Single(impact.Components, item => item.Component == "worker");
+        Assert.Equal(ReconfigureImpactAction.Refresh, worker.Action);
+        Assert.Empty(worker.Documents);
+        Assert.Equal("component", Assert.Single(worker.CurrentProfiles, choice => choice.Winning).Scope);
+        await AssertComplete(scenario);
+        var duplicate = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Applications = { app, app } });
+        Assert.Equal(app, Assert.Single(duplicate.Applications).ApplicationId);
+        var unrelated = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Profile = "other" });
+        Assert.Empty(unrelated.Applications);
+        await host.StopAsync();
+    }
+
     private sealed class InspectionReadTrap : DbCommandInterceptor
     {
-        internal bool Active;
+        internal bool Active, Impact;
         internal int ScopeReads, ExactProfileReads, VariantReads, GenerationReads;
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData,
             InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
@@ -199,7 +263,7 @@ public sealed partial class ApplicationConfigurationTests
             var sql = command.CommandText.TrimStart();
             Assert.StartsWith("SELECT", sql, StringComparison.Ordinal);
             foreach (var forbidden in new[] { "secret_payloads", "generated_credential_slots", "operation_outputs", "configuration_documents", "provider_configuration_revisions" })
-                Assert.DoesNotContain(forbidden, sql);
+                if (!Impact || forbidden is not ("provider_configuration_revisions" or "operation_outputs")) Assert.DoesNotContain(forbidden, sql);
             if (sql.Contains("profile_assignments", StringComparison.Ordinal)) ScopeReads++;
             if (sql.Contains("FROM application_deployment_generations", StringComparison.Ordinal)) GenerationReads++;
             if (sql.Contains("CROSS JOIN LATERAL", StringComparison.Ordinal)) VariantReads++;

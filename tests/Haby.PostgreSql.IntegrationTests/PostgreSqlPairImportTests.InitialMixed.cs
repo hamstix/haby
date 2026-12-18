@@ -51,7 +51,7 @@ public sealed partial class PostgreSqlPairImportTests
 
     internal Task RunStagedWorkloadAsync(StagedWorkloadCluster cluster) => RunInitialMixedAsync("staged-workload", cluster);
 
-    private static CreatePlanRequest DirectImportPlan(RevisionReference revision, Pair pair) => new()
+    internal static CreatePlanRequest DirectImportPlan(RevisionReference revision, Pair pair) => new()
     {
         EnvironmentId = "pilot",
         Reference = revision,

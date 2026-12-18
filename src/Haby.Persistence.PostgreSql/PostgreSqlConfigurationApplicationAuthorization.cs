@@ -115,17 +115,19 @@ public sealed class PostgreSqlConfigurationApplicationAuthorization(IDbContextFa
         if (scope.Use != SharedCredentialUse.ApplicationDelivery) return Task.FromResult(false);
         var environment = Guid.Parse(scope.Environment.ToString()); var provider = Guid.Parse(scope.Provider.ToString());
         var secret = Guid.Parse(scope.Reference.SecretId.ToString()); var version = Guid.Parse(scope.Reference.SecretVersionId.ToString());
-        return (from binding in db.SharedCredentialBindings.AsNoTracking()
-                join revision in db.ProviderConfigurationRevisions.AsNoTracking() on
-                    new { binding.ProviderInstanceId, binding.RevisionNumber, binding.EnvironmentRecordId } equals
-                    new { revision.ProviderInstanceId, revision.RevisionNumber, revision.EnvironmentRecordId }
-                join metadata in db.Secrets.AsNoTracking() on binding.SecretId equals metadata.Id
-                join materialVersion in db.SecretVersions.AsNoTracking() on binding.SecretVersionId equals materialVersion.Id
-                where binding.EnvironmentRecordId == environment && binding.ProviderInstanceId == provider && binding.RevisionNumber == scope.Revision.Value &&
-                    binding.Slot == scope.Slot && binding.Use == "ApplicationDelivery" && binding.SecretId == secret && binding.SecretVersionId == version && revision.IsSealed &&
-                    metadata.EnvironmentRecordId == environment && metadata.Owner == "Environment" && metadata.Purpose == "SharedApplicationCredential" && metadata.Name != null &&
-                    metadata.ApplicationRecordId == null && metadata.ResourceLocalId == null && materialVersion.SecretId == secret &&
-                    !db.SharedCredentialRevocations.Any(x => x.ProviderInstanceId == provider && x.RevisionNumber == scope.Revision.Value && x.Slot == scope.Slot)
-                select binding.Slot).AnyAsync(token);
+        return ActiveApplicationUses(db, environment).AnyAsync(binding => binding.ProviderInstanceId == provider && binding.RevisionNumber == scope.Revision.Value &&
+            binding.Slot == scope.Slot && binding.SecretId == secret && binding.SecretVersionId == version, token);
     }
+    internal static IQueryable<SharedCredentialBindingRow> ActiveApplicationUses(ManifestCatalogDbContext db, Guid environment) =>
+        from binding in db.SharedCredentialBindings.AsNoTracking()
+        join revision in db.ProviderConfigurationRevisions.AsNoTracking() on
+            new { binding.ProviderInstanceId, binding.RevisionNumber, binding.EnvironmentRecordId } equals
+            new { revision.ProviderInstanceId, revision.RevisionNumber, revision.EnvironmentRecordId }
+        join metadata in db.Secrets.AsNoTracking() on binding.SecretId equals metadata.Id
+        join materialVersion in db.SecretVersions.AsNoTracking() on binding.SecretVersionId equals materialVersion.Id
+        where binding.EnvironmentRecordId == environment && binding.Use == "ApplicationDelivery" && revision.IsSealed &&
+            metadata.EnvironmentRecordId == environment && metadata.Owner == "Environment" && metadata.Purpose == "SharedApplicationCredential" && metadata.Name != null &&
+            metadata.ApplicationRecordId == null && metadata.ResourceLocalId == null && materialVersion.SecretId == binding.SecretId &&
+            !db.SharedCredentialRevocations.Any(x => x.ProviderInstanceId == binding.ProviderInstanceId && x.RevisionNumber == binding.RevisionNumber && x.Slot == binding.Slot)
+        select binding;
 }

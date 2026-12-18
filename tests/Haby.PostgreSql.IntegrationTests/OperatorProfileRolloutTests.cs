@@ -106,6 +106,13 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(2, priorDocuments.Count);
         await ExpectDeliveryAsync(nextChannel, "worker", priorDocuments["worker"], "Information");
         await ExpectDeliveryAsync(nextChannel, "api", priorDocuments["api"], "Information");
+        await ImportProfileAsync(current, "logging", 3, "trace", "/Logging", new JsonObject
+        { ["Level"] = "Trace", ["TimeoutSeconds"] = 30 });
+        var unchangedImpact = await current.PreviewReconfigureAsync(new() { Environment = environmentKey, Profile = "logging" });
+        Assert.Equal(ReconfigureImpactStatus.Found, unchangedImpact.Status);
+        Assert.Equal(Haby.Operator.Contracts.ReconfigureImpactAction.Current, Assert.Single(unchangedImpact.Applications).Action);
+        Assert.All(Assert.Single(unchangedImpact.Applications).Components, component =>
+            Assert.Equal("normal", Assert.Single(component.CurrentProfiles, choice => choice.Winning && choice.ProfileId == "logging").Variant));
         var appScope = new JsonObject { ["kind"] = "application", ["applicationId"] = application };
         var debug = await Choose(current, environmentKey, appScope, "debug");
         var laterManifest = installedManifest!;
@@ -116,6 +123,19 @@ public sealed partial class DurableDeploymentPlanningTests
             var laterRevision = await ImportUpdate(importer, laterManifest, "uninstalled-rollout-test");
             Assert.NotEqual(scenario.Revision.RevisionNumber, laterRevision.RevisionNumber);
         }
+        var impact = await current.PreviewReconfigureAsync(new() { Environment = environmentKey, Profile = "logging" });
+        Assert.Equal(ReconfigureImpactStatus.Found, impact.Status);
+        var applicationImpact = Assert.Single(impact.Applications);
+        Assert.Equal(application, applicationImpact.ApplicationId);
+        Assert.Equal(Haby.Operator.Contracts.ReconfigureImpactAction.Restart, applicationImpact.Action);
+        var affected = Assert.Single(applicationImpact.Components, component => component.Component == "api");
+        Assert.Equal(Haby.Operator.Contracts.ReconfigureImpactAction.Restart, affected.Action);
+        Assert.Equal("main", Assert.Single(affected.Workloads));
+        var unaffected = Assert.Single(applicationImpact.Components, component => component.Component == "worker");
+        Assert.Equal(Haby.Operator.Contracts.ReconfigureImpactAction.Current, unaffected.Action);
+        Assert.Empty(unaffected.Workloads);
+        Assert.Empty(unaffected.Documents);
+        Assert.Equal(0, update.Writes);
         var installedRequest = new CreatePlanRequest { EnvironmentId = environmentKey, InstalledApplicationId = application! };
         var proposed = await current.CreatePlanAsync(installedRequest);
         Assert.Equal(PlanningStatus.Planned, proposed.Status);

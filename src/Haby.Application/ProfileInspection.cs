@@ -101,16 +101,19 @@ internal static class ProfileInspection
                         [.. layout.BindingRequests.SelectMany(x => x.Projections.Where(p => p.Document == id)
                             .Select(p => new RenderedProjection(x.BindingId, x.Renderer, p.Path, options[x])))]);
                 }, StringComparer.Ordinal);
-            var selections = layout.ScopeDecisions.Select(x =>
-            {
-                var use = x.Decision as ProfileDecision.Use;
-                return new ProfileInspectionSelection(x.Decision.ProfileId, x.Scope, layout.Decisions.Contains(x), use?.Reference.Revision,
-                    use?.Variant ?? (use is null ? null : catalog.Find(use.Reference)?.Variant), x.Decision is ProfileDecision.Disable);
-            }).ToArray();
+            var selections = Selections(layout, catalog);
             return new Component(new(selections, [.. documents.Keys.Order(StringComparer.Ordinal)],
                 [.. diagnostics.Distinct().OrderBy(x => x.Code, StringComparer.Ordinal).ThenBy(x => x.Document, StringComparer.Ordinal)],
                 [.. checks]), documents, component.Workloads.Count != 0);
         });
+
+    internal static ProfileInspectionSelection[] Selections(EffectiveComponentLayout layout, ConfigurationProfileCatalog catalog) =>
+        layout.ScopeDecisions.Select(x =>
+        {
+            var use = x.Decision as ProfileDecision.Use;
+            return new ProfileInspectionSelection(x.Decision.ProfileId, x.Scope, layout.Decisions.Contains(x), use?.Reference.Revision,
+                use?.Variant ?? (use is null ? null : catalog.Find(use.Reference)?.Variant), x.Decision is ProfileDecision.Disable);
+        }).ToArray();
 
     private static string[] Changed(Component? before, Component after) => before is null ? [] :
         [.. before.Documents.Keys.Union(after.Documents.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal)

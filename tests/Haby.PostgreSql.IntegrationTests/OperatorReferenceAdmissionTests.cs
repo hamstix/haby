@@ -152,6 +152,10 @@ public sealed partial class OperatorHostIntegrationTests
                     var use = shared.Bindings.Single(x => x.Use == "ApplicationDelivery");
                     Assert.Equal(4, use.Dependencies.Count);
                     Assert.DoesNotContain("sample-shared-test-material", shared.ToString());
+                    var impact = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Applications = { "reference-peer" } });
+                    Assert.Equal(ReconfigureImpactStatus.Found, impact.Status);
+                    Assert.Equal(Haby.Operator.Contracts.ReconfigureImpactAction.Current, Assert.Single(impact.Applications).Action);
+                    Assert.DoesNotContain("sample-shared-test-material", impact.ToString());
                     if (startup == 1)
                     {
                         diagnostic.At(PublicReferenceCheckpoint.ClosedUpdate);
@@ -175,6 +179,11 @@ public sealed partial class OperatorHostIntegrationTests
                             SecretVersionId = use.SecretVersionId
                         })).Status);
                         Assert.Equal(StatusCode.PermissionDenied, (await Assert.ThrowsAsync<RpcException>(async () => await delivery.DeliverAsync(document, headers))).StatusCode);
+                        var denied = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Applications = { "reference-peer" } });
+                        Assert.Equal(ReconfigureImpactStatus.Found, denied.Status);
+                        Assert.Equal(Haby.Operator.Contracts.ReconfigureImpactAction.Blocked, Assert.Single(denied.Applications).Action);
+                        Assert.Contains("shared-authority-unavailable", Assert.Single(denied.Applications).Reasons);
+                        Assert.DoesNotContain("sample-shared-test-material", denied.ToString());
                     }
                     diagnostic.At(PublicReferenceCheckpoint.Stop);
                     await child.SendAsync("stop");

@@ -51,6 +51,7 @@ internal interface IRegistryClient : IDisposable
     Task<ProfileAssignmentReply> ValidateProfileAssignmentAsync(ProfilePayloadRequest request, CancellationToken cancellationToken);
     Task<ProfileAssignmentReply> GetProfileAssignmentAsync(GetProfileAssignmentRequest request, CancellationToken cancellationToken);
     Task<InspectProfilesReply> InspectProfilesAsync(InspectProfilesRequest request, CancellationToken cancellationToken);
+    Task<PreviewReconfigureReply> PreviewReconfigureAsync(PreviewReconfigureRequest request, CancellationToken cancellationToken);
     Task<ProfileAssignmentReply> ApplyProfileAssignmentAsync(ApplyProfileAssignmentRequest request, CancellationToken cancellationToken);
     Task<ProfileReply> GetProfileRevisionAsync(ProfileRevisionRequest request, CancellationToken cancellationToken);
     Task<ProfileReply> ImportProfileAsync(ProfilePayloadRequest request, CancellationToken cancellationToken);
@@ -165,6 +166,8 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
         await _client.GetProfileAssignmentAsync(request, headers, cancellationToken: cancellationToken);
     public async Task<InspectProfilesReply> InspectProfilesAsync(InspectProfilesRequest request, CancellationToken cancellationToken) =>
         await _client.InspectProfilesAsync(request, headers, cancellationToken: cancellationToken);
+    public async Task<PreviewReconfigureReply> PreviewReconfigureAsync(PreviewReconfigureRequest request, CancellationToken cancellationToken) =>
+        await _client.PreviewReconfigureAsync(request, headers, cancellationToken: cancellationToken);
     public async Task<ProfileAssignmentReply> ApplyProfileAssignmentAsync(ApplyProfileAssignmentRequest request, CancellationToken cancellationToken) =>
         await _client.ApplyProfileAssignmentAsync(request, headers, cancellationToken: cancellationToken);
     public async Task<ProfileReply> GetProfileRevisionAsync(ProfileRevisionRequest request, CancellationToken cancellationToken) =>

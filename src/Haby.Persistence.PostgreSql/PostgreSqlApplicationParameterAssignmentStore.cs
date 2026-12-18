@@ -112,7 +112,7 @@ internal sealed class PostgreSqlApplicationParameterAssignmentStore(IDbContextFa
         return catalog.ApplicationParameterAssignments.Where(row => row.EnvironmentRecordId == scopeId && row.ApplicationRecordId == appId);
     }
 
-    private static ApplicationParameterAssignmentState Rehydrate(ApplicationParameterAssignmentRow row, ApplicationRecordId application)
+    internal static ApplicationParameterAssignmentState Rehydrate(ApplicationParameterAssignmentRow row, ApplicationRecordId application)
     {
         try
         {

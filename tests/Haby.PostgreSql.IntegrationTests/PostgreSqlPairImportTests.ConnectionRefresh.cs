@@ -109,6 +109,13 @@ public sealed partial class PostgreSqlPairImportTests
         await ApplyRefreshProviderRevisionAsync(client, admin, 2, "replacement-admin");
         await SelectRefreshProviderRevisionAsync(client, "postgresql.primary", 1, 2);
         var reconfigure = new CreatePlanRequest { EnvironmentId = "pilot", InstalledApplicationId = application };
+        var managementPreview = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Provider = "postgresql.primary" });
+        Assert.Equal(ReconfigureImpactStatus.Found, managementPreview.Status);
+        var managementImpact = Assert.Single(managementPreview.Applications);
+        Assert.Equal(application, managementImpact.ApplicationId);
+        Assert.Equal(ReconfigureImpactAction.Refresh, managementImpact.Action);
+        Assert.Contains("provider-management-only", managementImpact.Reasons);
+        Assert.All(managementImpact.Components, component => Assert.Empty(component.Documents));
         var refresh = await client.CreatePlanAsync(reconfigure);
 
         var stillDelivered = await delivery.DeliverAsync(boundDocument, headers);
@@ -171,6 +178,12 @@ public sealed partial class PostgreSqlPairImportTests
         using (var originalJson = JsonDocument.Parse(originalState))
         using (var replacementJson = JsonDocument.Parse(replacement))
             Assert.NotEqual(originalJson.RootElement[0][0].GetString(), replacementJson.RootElement[0][0].GetString());
+        var endpointPreview = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Provider = "postgresql.primary" });
+        Assert.Equal(ReconfigureImpactStatus.Found, endpointPreview.Status);
+        var endpointImpact = Assert.Single(endpointPreview.Applications);
+        Assert.Equal(ReconfigureImpactAction.Unknown, endpointImpact.Action);
+        Assert.Contains("provider-connection-changed", endpointImpact.Reasons);
+        Assert.Contains(endpointImpact.Components, component => component.Documents.Contains("settings"));
         var blocked = await client.CreatePlanAsync(reconfigure);
         Assert.Equal(PlanningStatus.PlanInputUnavailable, blocked.Status);
         Assert.Null(blocked.Plan);
