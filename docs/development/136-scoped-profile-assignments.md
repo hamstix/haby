@@ -128,8 +128,27 @@ existing accepted generation, `Blocked` to unavailable or incompatible inputs,
 and `Unknown` identifies a comparison needing ordinary verification. Preview
 never creates a Plan, observes external Resources or changes desired state.
 Provider connection changes still require ordinary Plan and Commit verification
-of the exact physical target. Applying reconfiguration still selects one
-Application per invocation.
+of the exact physical target. Apply an explicit selection with either names,
+`--provider`, `--profile` or `--all`:
+
+```sh
+habyctl reconfigure orders shipping
+habyctl reconfigure --provider database.primary
+habyctl reconfigure --profile serilog -o json
+```
+
+The CLI keeps the selected installed generations and current configuration
+expectations in memory. It applies ordinary Plans independently, waits for
+confirmed Applied owner generations before planning their selected consumers,
+and continues unrelated Applications if another fails. An unmet owner outside
+the selection is reported without adding it to the update. A changed input is
+stale rather than silently selecting a new target. The output shows each
+Application's intended action and result, including partial success; an
+outstanding result causes a nonzero exit. Re-run the explicit selection to
+continue outstanding work. Current Applications are left unchanged, and an
+unfinished generation advances only when ordinary persisted progress proves a
+safe next stage. Uncertain effects require inspection. Protected imported-login
+replacement remains an explicit single-Application command.
 
 Changed effective documents are published before Workload rollout. Existing
 Deployment UIDs and authorized delivery to unchanged Pods are preserved.

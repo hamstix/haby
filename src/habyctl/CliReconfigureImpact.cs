@@ -17,12 +17,12 @@ internal sealed partial class CliCommandContext
         var selectors = (applications.Length != 0 ? 1 : 0) + (all ? 1 : 0) + (provider is null ? 0 : 1) + (profile is null ? 0 : 1);
         if (selectors != 1 || applications.Any(application => !ProfilePresentation.ValidProfileId(application)) ||
             provider is not null && !ProfilePresentation.ValidProfileId(provider) || profile is not null && !ProfilePresentation.ValidProfileId(profile) ||
-            preview && (importedLogin is not null || expectedApplied is not null || stdin) || !preview && applications.Length != 1)
+            (preview || applications.Length != 1) && (importedLogin is not null || expectedApplied is not null || stdin))
         {
-            error.WriteLine("Choose one selector. Preview accepts names, --all, --provider or --profile without protected input. Apply accepts one Application.");
+            error.WriteLine("Choose one selector: names, --all, --provider or --profile. Protected replacement requires one Application without --preview.");
             return Task.FromResult(CliApplication.UsageError);
         }
-        if (!preview) return ReconfigureAsync(applications[0], token, importedLogin, expectedApplied, stdin);
+        if (!preview && applications.Length == 1) return ReconfigureAsync(applications[0], token, importedLogin, expectedApplied, stdin);
         return ExecutePlanningAsync(async (client, environment, ct) =>
         {
             var request = new PreviewReconfigureRequest { Environment = environment, All = all, Provider = provider ?? "", Profile = profile ?? "" };
@@ -33,6 +33,7 @@ internal sealed partial class CliCommandContext
                 error.WriteLine("Impact inputs unavailable.");
                 return CliApplication.Rejected;
             }
+            if (!preview) return await ExecuteReconfigureBatchAsync(client, environment, request, reply, ct);
             CliReconfigureImpact result;
             try
             {

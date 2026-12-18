@@ -38,6 +38,17 @@ public sealed partial class ManifestOperatorService
                 };
                 if (application.AppliedGeneration is { } applied) item.AppliedGeneration = applied;
                 item.Reasons.AddRange(application.Reasons);
+                if (application.Deployment is { } deployment) item.DeploymentId = deployment.ToString();
+                if (application.TargetRevision is { } revision) item.TargetRevision = new()
+                { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value };
+                item.SelectionToken = application.SelectionToken ?? "";
+                item.Owners.AddRange(application.Owners.Select(owner => new ReconfigureOwnerExpectation
+                {
+                    ApplicationId = owner.Application.Value,
+                    DeploymentId = owner.Deployment.ToString(),
+                    AppliedGeneration = owner.AppliedGeneration,
+                    RequiresRefresh = owner.RequiresRefresh
+                }));
                 foreach (var component in application.Components)
                 {
                     var details = new Haby.Operator.Contracts.ReconfigureComponentImpact { Component = component.Component.Value, Action = ImpactWire(component.Action) };

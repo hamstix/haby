@@ -56,7 +56,7 @@ public sealed partial class CliLoopbackTests
                 Assert.Equal(["preview"], registry.Calls);
                 Assert.Contains("logging (component) normal", textPreview.Output);
                 registry.Calls.Clear();
-                var unsupported = await RunProfileCommandAsync(["reconfigure", "--all", "--config", config], executable);
+                var unsupported = await RunProfileCommandAsync(["reconfigure", "orders", "--all", "--config", config], executable);
                 Assert.Equal(CliApplication.UsageError, unsupported.Exit);
                 Assert.Empty(registry.Calls);
 

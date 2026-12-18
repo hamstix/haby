@@ -120,7 +120,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         IReadOnlyDictionary<ManifestLocalId, OperationContractId>? management = null,
         DeploymentAdmissionMode mode = DeploymentAdmissionMode.Operator,
         WorkloadAcquisitionMode? workloadMode = null, DirectImportConfiguration? importConfiguration = null,
-        InstalledCredentialReplacement? replacement = null)
+        InstalledCredentialReplacement? replacement = null, ReconfigurePlanExpectation? expectation = null)
     {
         ValidateActor(actor);
         token.ThrowIfCancellationRequested();
@@ -235,7 +235,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 return new(DurablePlanStatus.InvalidInput);
             }
             var result = await CapturePlanAsync(db, proposal, actor, mode, handlers, workloadMode, ObserveOutsideTransactionAsync,
-                VerifyRefreshOutsideTransactionAsync, token, importConfiguration, replacement is null ? null : (replacement, replacementReference!));
+                VerifyRefreshOutsideTransactionAsync, token, importConfiguration, replacement is null ? null : (replacement, replacementReference!), expectation);
             if (result.Status != DurablePlanStatus.Planned) return result;
             if (replacement is not null)
             {
@@ -340,14 +340,16 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         Func<AdoptionObservation[], WorkloadAcquisitionMode, CancellationToken, Task<ObservedWorkloadAcquisition[]>> observe,
         Func<IReadOnlyList<PostgreSqlReuseVerificationScopes.Original>, CancellationToken, Task<ResourceReuseValidationStatus>> verifyRefresh,
         CancellationToken cancellationToken, DirectImportConfiguration? importConfiguration,
-        (InstalledCredentialReplacement Input, ProtectedCredentialReference Reference)? replacement)
+        (InstalledCredentialReplacement Input, ProtectedCredentialReference Reference)? replacement, ReconfigurePlanExpectation? expectation)
     {
         var retirementGate = $"haby-deployment:{row.EnvironmentRecordId:N}:{row.ApplicationRecordId:N}";
         await context.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({retirementGate}, 0))", cancellationToken);
         var baseline = await context.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(item =>
             item.EnvironmentRecordId == row.EnvironmentRecordId &&
             item.ApplicationRecordId == row.ApplicationRecordId, cancellationToken);
-        if (!Matches(row, baseline))
+        if (!Matches(row, baseline) || expectation is not null && (baseline is null || baseline.Id.ToString() != expectation.Deployment.ToString() ||
+            baseline.AppliedGeneration != expectation.AppliedGeneration || baseline.DesiredGeneration != expectation.AppliedGeneration ||
+            row.RevisionNumber != expectation.Revision.RevisionNumber.Value || row.ApplicationRecordId.ToString() != expectation.Revision.ApplicationRecordId.ToString()))
             return new(DurablePlanStatus.PlanStale);
         if (row.CorrectiveIntentJson is not null)
             return await CreateCorrectivePlanAsync(context, row, baseline, actorId, handlers, cancellationToken);
@@ -442,10 +444,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 !prepared.Inputs.Manifest.Equals(revision.Declaration) || !prepared.Inputs.Exports.SequenceEqual(exports) ||
                 !await ConfigurationPlanningCapture.IsCurrentAsync(context, metadata, prepared.Inputs, prepared.ParameterToken, cancellationToken)))
                 return new(DurablePlanStatus.PlanStale);
-            var configuration = importConfiguration is { } resolved
-                ? ConfigurationPlanningSnapshot.Bind(resolved.Inputs, _rendering, null, producers, resolved.Options)
-                : await ConfigurationPlanningCapture.CaptureAsync(context, metadata, reference, revision.Declaration, cancellationToken,
-                    _rendering, producers: producers, exports: exports);
+            (ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion, AssignmentToken? ParameterToken) configuration;
+            if (importConfiguration is { } resolved)
+            {
+                var bound = ConfigurationPlanningSnapshot.Bind(resolved.Inputs, _rendering, null, producers, resolved.Options);
+                configuration = (bound.Snapshot, bound.Expansion, resolved.ParameterToken);
+            }
+            else configuration = await ConfigurationPlanningCapture.CaptureWithParameterTokenAsync(context, metadata, reference, revision.Declaration,
+                cancellationToken, _rendering, producers: producers, exports: exports);
             if (configuration.Snapshot is null)
             {
                 var report = configuration.Expansion;
@@ -460,6 +466,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 return new(DurablePlanStatus.ConfigurationRefused, ConfigurationReport: report);
             }
             if (admitted != DurablePlanStatus.Planned) return new(admitted);
+            if (expectation is not null && (!ReconfigureSelectionToken.MatchesOwners(configuration.Snapshot, expectation.Owners) ||
+                ReconfigureSelectionToken.Compute(environmentId, expectation.Deployment, expectation.AppliedGeneration, configuration.Snapshot,
+                    providers.Entries.Values.Select(ReconfigureSelectionToken.From), configuration.ParameterToken) != expectation.SelectionToken))
+                return new(DurablePlanStatus.PlanStale);
             inputs = inputs with { Configuration = configuration.Snapshot };
             if (internalEffects && !workloadUpdate && !planAdoption && !await AdmitInternalWorkloadsAsync(context, inputs, revision.ApplicationVersion.Value, handlers, cancellationToken))
                 return new(DurablePlanStatus.UnsupportedShape);
@@ -520,10 +530,13 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 var frozen = inputs.Configuration!;
                 var exports = await CaptureExportsAsync(context, environmentId, frozen.Manifest, cancellationToken);
                 if (exports is null || !frozen.Exports.SequenceEqual(exports)) return new(DurablePlanStatus.PlanStale);
-                var configuration = await ConfigurationPlanningCapture.CaptureAsync(context,
+                var configuration = await ConfigurationPlanningCapture.CaptureWithParameterTokenAsync(context,
                     new(environmentId, inputs.EnvironmentKey), reference, frozen.Manifest, cancellationToken, _rendering,
                     frozen.RenderPins, exports: exports);
-                if (configuration.Snapshot?.Equals(frozen) != true) return new(DurablePlanStatus.PlanStale);
+                if (configuration.Snapshot?.Equals(frozen) != true || expectation is not null &&
+                    ReconfigureSelectionToken.Compute(environmentId, expectation.Deployment, expectation.AppliedGeneration, configuration.Snapshot,
+                        providers.Entries.Values.Select(ReconfigureSelectionToken.From), configuration.ParameterToken) != expectation.SelectionToken)
+                    return new(DurablePlanStatus.PlanStale);
                 referenceRetirements?.Clear();
                 referenceReintroductions?.Clear();
                 if (replacement is { } requested)

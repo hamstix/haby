@@ -38,7 +38,7 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
             workloadMode: workloadMode);
 
     async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateInstalledPlanAsync(EnvironmentRecordId environment,
-        ApplicationId application, string actor, CancellationToken token, InstalledCredentialReplacement? replacement)
+        ApplicationId application, string actor, CancellationToken token, InstalledCredentialReplacement? replacement, ReconfigurePlanExpectation? expectation)
     {
         await using var db = await contexts.CreateDbContextAsync(token);
         var environmentRecord = Guid.Parse(environment.ToString());
@@ -52,6 +52,7 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
                                where owner.EnvironmentRecordId == environmentRecord && app.ApplicationId == application.Value
                                select new
                                {
+                                   owner.Id,
                                    owner.ApplicationRecordId,
                                    owner.AppliedGeneration,
                                    owner.DesiredGeneration,
@@ -65,10 +66,12 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
         if (installed.Presence != nameof(DesiredPresence.Present)) return new(DurablePlanStatus.NoAppliedDeployment);
         var reference = ManifestRevisionRef.Create(ApplicationRecordId.Parse(installed.ApplicationRecordId.ToString()),
             ManifestRevisionNumber.Create(revision));
+        if (expectation is not null && (installed.Id.ToString() != expectation.Deployment.ToString() ||
+            installed.AppliedGeneration != expectation.AppliedGeneration || reference != expectation.Revision)) return new(DurablePlanStatus.PlanStale);
         // The ordinary planner repeats the generation precondition under its existing aggregate lock.
         return await planner.CreateDirectPlanAsync(environment, reference,
             new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(installed.DesiredGeneration)), actor, handlers, token,
-            replacement: replacement);
+            replacement: replacement, expectation: expectation);
     }
 
     async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateDirectImportPlanAsync(EnvironmentRecordId environment,
