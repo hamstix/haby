@@ -53,10 +53,12 @@ internal static partial class ProfileSnapshotCodec
                 ["projections"] = new JsonArray(x.Projections.Select(p => (JsonNode)new JsonObject
                 { ["document"] = p.Document.Value, ["path"] = p.Path }).ToArray())
             })
-        }.ToJsonString(TreeOptions);
+        };
+        if (profile.Variant is { } variant) snapshot["variant"] = variant.Value;
+        var encoded = snapshot.ToJsonString(TreeOptions);
         // Ports accept semantic objects too. Enforce the current stored contract before any write.
-        _ = Decode(snapshot, profile.Reference.ProfileId.Value, profile.Reference.Revision, FormatVersion, ModelVersion);
-        return snapshot;
+        _ = Decode(encoded, profile.Reference.ProfileId.Value, profile.Reference.Revision, FormatVersion, ModelVersion);
+        return encoded;
     }
 
     internal static ConfigurationProfileRevision Decode(string snapshot, string expectedId, int expectedRevision,
@@ -68,7 +70,13 @@ internal static partial class ProfileSnapshotCodec
             using var document = JsonDocument.Parse(snapshot, new JsonDocumentOptions { MaxDepth = 128 });
             var root = document.RootElement;
             ValidateTree(root);
-            Fields(root, "format", "model", "id", "revision", "documents", "contributions", "rules");
+            ProfileVariantName? variant = null;
+            if (root.TryGetProperty("variant"u8, out _))
+            {
+                Fields(root, "format", "model", "id", "revision", "documents", "contributions", "rules", "variant");
+                variant = ProfileVariantName.Create(Text(root, "variant"));
+            }
+            else Fields(root, "format", "model", "id", "revision", "documents", "contributions", "rules");
             if (Integer(root, "format") != FormatVersion || Integer(root, "model") != ModelVersion ||
                 Text(root, "id") != expectedId || Integer(root, "revision") != expectedRevision) throw Corrupt();
             var documents = Members(root, "documents", 32).Select(x =>
@@ -110,7 +118,7 @@ internal static partial class ProfileSnapshotCodec
             }).ToArray();
             if (contributions.Length + contributions.Sum(x => x.SecretProjections.Count) + rules.Sum(x => x.Projections.Count) > 256)
                 throw Corrupt();
-            return new(new(ProfileId.Create(expectedId), expectedRevision), documents, contributions, rules);
+            return new(new(ProfileId.Create(expectedId), expectedRevision), documents, contributions, rules, variant);
         }
         catch (Exception error) when (error is JsonException or ArgumentException or InvalidOperationException or
             FormatException or OverflowException or KeyNotFoundException)

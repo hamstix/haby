@@ -118,7 +118,14 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
     {
         var version = await db.Revisions.AsNoTracking().Where(x => x.ApplicationRecordId == source.ApplicationRecordId && x.LocalRevisionNumber == source.RevisionNumber)
             .Select(x => x.ApplicationVersion).SingleAsync(token);
-        var selected = await planner.SelectInternalDocumentsAsync(db, source.Inputs(), version, handlers, token, DurableOperationGraphCodec.Decode(source.GraphJson));
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var selected = await planner.SelectInternalDocumentsAsync(db, source.Inputs(), version, handlers, token, graph);
+        if (graph.WorkloadUpdate?.Document.Members is { } members && members.Any(x => x.RetainsDeployment))
+        {
+            var retained = members.Where(x => x.RetainsDeployment).Select(x => (x.Component, x.Workload)).ToHashSet();
+            selected = selected.Where(pair => !retained.Contains((pair.Key.Component.Value, pair.Key.Id.Value)))
+                .ToDictionary(pair => pair.Key, pair => pair.Value);
+        }
         var stored = db.WorkloadConfigurationRecipients.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation);
         if (await stored.CountAsync(token) > ConfigurationApplicationLimits.MaxItems)
             throw new InvalidDataException("Stored preparation coverage exceeds its bound.");

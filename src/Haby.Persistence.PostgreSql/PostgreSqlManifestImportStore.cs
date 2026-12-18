@@ -128,6 +128,8 @@ public static class ManifestCatalogServiceCollectionExtensions
         services.AddSingleton<IManifestImportStore>(provider => provider.GetRequiredService<PostgreSqlManifestImportStore>());
         services.AddSingleton<IManifestRevisionQuery>(provider => provider.GetRequiredService<PostgreSqlManifestImportStore>());
         services.AddSingleton<IProfileAssignmentStore, PostgreSqlProfileAssignmentStore>();
+        services.AddSingleton<PostgreSqlProfileInspection>();
+        services.AddSingleton<PostgreSqlReconfigureImpact>();
         services.AddSingleton<IProfileAssignmentScopeQuery, PostgreSqlProfileAssignmentScopeQuery>();
         services.AddSingleton<ProfileAssignmentAdministration>();
         services.AddSingleton<IApplicationParameterAssignmentStore, PostgreSqlApplicationParameterAssignmentStore>();
@@ -136,6 +138,7 @@ public static class ManifestCatalogServiceCollectionExtensions
         services.AddSingleton<IProfileDiscoveryQuery, PostgreSqlProfileDiscoveryQuery>();
         services.AddSingleton<IConfigurationProfileImportStore>(provider => provider.GetRequiredService<PostgreSqlConfigurationProfileStore>());
         services.AddSingleton<IConfigurationProfileRevisionQuery>(provider => provider.GetRequiredService<PostgreSqlConfigurationProfileStore>());
+        services.AddSingleton<IConfigurationProfileVariantQuery>(provider => provider.GetRequiredService<PostgreSqlConfigurationProfileStore>());
         services.AddSingleton<ManifestCatalogMigrationInitializer>();
         services.AddSingleton<IEnvironmentQuery, PostgreSqlEnvironmentQuery>();
         services.AddSingleton<IEnvironmentCatalog, PostgreSqlEnvironmentCatalog>();

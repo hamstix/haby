@@ -11,7 +11,7 @@ public sealed record ConfigurationPlanningScope(ProfileAssignmentTarget Target, 
 public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlanningSnapshot>
 {
     private ConfigurationPlanningSnapshot(ManifestRevisionRef revision, NormalizedApplicationManifest manifest,
-        ImmutableArray<ConfigurationPlanningScope> scopes, ImmutableArray<ConfigurationProfileRevision> profiles,
+        IReadOnlyList<ConfigurationPlanningScope> scopes, IReadOnlyList<ConfigurationProfileRevision> profiles,
         IReadOnlyList<EffectiveComponentLayout> layouts, IReadOnlyList<ConfigurationRenderPin> pins,
         IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> secrets, ParameterPlanningSnapshot? parameters, IReadOnlyList<ApplicationExportSource> exports)
     {
@@ -22,6 +22,18 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
     public IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef> FrozenSecrets { get; }
     public ParameterPlanningSnapshot? Parameters { get; }
     internal IReadOnlyList<ApplicationExportSource> Exports { get; }
+    internal IReadOnlyList<FrozenResourceConnection> Connections { get; private init; } = [];
+
+    internal ConfigurationPlanningSnapshot WithConnections(IEnumerable<FrozenResourceConnection> connections)
+    {
+        var exact = connections.OrderBy(item => item.Resource.Value, StringComparer.Ordinal).ToImmutableArray();
+        if (exact.Any(item => !Manifest.Spec.Resources.ContainsKey(item.Resource)) || exact.Select(item => item.Resource).Distinct().Count() != exact.Length)
+            throw new InvalidDataException("Invalid frozen Resource connection inventory.");
+        return exact.SequenceEqual(Connections) ? this :
+            new(Revision, Manifest, Scopes, Profiles, Layouts, RenderPins, FrozenSecrets, Parameters, Exports) { Connections = exact };
+    }
+
+    internal FrozenResourceConnection? ConnectionFor(ManifestLocalId resource) => Connections.SingleOrDefault(item => item.Resource == resource);
 
     internal ApplicationExportSource? ExportFor(NormalizedBindingTarget target) => target is NormalizedApplicationExportTarget export
         ? Exports.Single(source => source.Matches(export)) : null;
@@ -128,6 +140,60 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
         if (errors.Count != 0) return (null, new([], errors));
         return (new(inputs.Revision, inputs.Manifest, inputs.Scopes, inputs.Profiles, result.Layouts!,
             pins.ToImmutableArray(), inputs.Secrets, inputs.Parameters, inputs.Exports), result);
+    }
+
+    // Compare the frozen inputs that produce a recipient's documents. Assignment
+    // and option origins are audit pins and do not by themselves change delivery.
+    internal bool SameDocuments(ConfigurationPlanningSnapshot other, ManifestLocalId component,
+        IReadOnlyList<ManifestLocalId> documents)
+    {
+        if (documents.Count == 0) return true;
+        var before = Layouts.Single(layout => layout.Component == component);
+        var after = other.Layouts.Single(layout => layout.Component == component);
+        var selected = documents.ToHashSet();
+        if (!before.Documents.Select(x => x.Definition).Where(x => selected.Contains(x.Id))
+            .SequenceEqual(after.Documents.Select(x => x.Definition).Where(x => selected.Contains(x.Id))))
+            return false;
+
+        var oldStatic = before.Contributions.Select(x => x.Contribution).Where(x => selected.Contains(x.Document)).ToArray();
+        var newStatic = after.Contributions.Select(x => x.Contribution).Where(x => selected.Contains(x.Document)).ToArray();
+        if (oldStatic.Length != newStatic.Length || oldStatic.Zip(newStatic).Any(pair =>
+            pair.First.Document != pair.Second.Document || pair.First.Path != pair.Second.Path ||
+            !pair.First.Value.Equals(pair.Second.Value) ||
+            !pair.First.SecretProjections.Select(projection => (projection.Path, projection.Format, FrozenSecrets[projection.SecretRef]))
+                .SequenceEqual(pair.Second.SecretProjections.Select(projection => (projection.Path, projection.Format, other.FrozenSecrets[projection.SecretRef])))))
+            return false;
+
+        var manifest = Manifest.Spec.Components[component];
+        var parameters = manifest.Documents.Where(pair => selected.Contains(pair.Key)).Select(pair => pair.Value)
+            .OfType<NormalizedStructuredDocument>().SelectMany(document => document.ParameterProjections)
+            .Select(projection => projection.ParameterRef).ToHashSet();
+        if (!(Parameters?.Values ?? []).Where(x => x.Component == component && parameters.Contains(x.Parameter))
+            .Select(x => (x.Parameter, x.Value)).SequenceEqual((other.Parameters?.Values ?? [])
+                .Where(x => x.Component == component && parameters.Contains(x.Parameter)).Select(x => (x.Parameter, x.Value))))
+            return false;
+
+        var oldRenders = Renders(this, before).ToArray();
+        var newRenders = Renders(other, after).ToArray();
+        return oldRenders.Length == newRenders.Length && oldRenders.Zip(newRenders).All(pair =>
+            pair.First.Binding == pair.Second.Binding && pair.First.Pin == pair.Second.Pin &&
+            pair.First.Projections.SequenceEqual(pair.Second.Projections) &&
+            (pair.First.Export is { } origin
+                ? pair.Second.Export is { } target && origin.SameConnection(target)
+                : pair.Second.Export is null && ConnectionFor(pair.First.Pin.ResourceLocalId) == other.ConnectionFor(pair.Second.Pin.ResourceLocalId)));
+
+        IEnumerable<(ManifestLocalId Binding, ConfigurationRenderPin Pin, ProfileProjection[] Projections, ApplicationExportSource? Export)>
+            Renders(ConfigurationPlanningSnapshot snapshot, EffectiveComponentLayout layout)
+        {
+            foreach (var (request, index) in layout.BindingRequests.Select((value, index) => (value, index)))
+            {
+                var projections = request.Projections.Where(x => selected.Contains(x.Document)).ToArray();
+                if (projections.Length == 0) continue;
+                var pin = snapshot.RenderPins.Single(x => x.Component == component && x.Request == index);
+                yield return (request.BindingId, pin with { Request = 0, OptionOrigins = ImmutableDictionary<string, ProfileOptionScope>.Empty },
+                    projections, snapshot.ExportFor(request.Binding.Target));
+            }
+        }
     }
 
     public bool Equals(ConfigurationPlanningSnapshot? other) => other is not null &&

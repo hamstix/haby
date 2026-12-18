@@ -163,12 +163,13 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
             document: authority.Correction?.Document, selection: authority.Correction?.Selection));
         var previous = DeploymentIntents.DecodeReceipt(authority.Receipt);
         var originalGeneration = authority.Original.Key.Generation.Value;
-        var generationMatches = (authority.Correction, authority.Replacement) switch
+        var baselineGeneration = authority.RetainedThrough ?? originalGeneration;
+        var generationMatches = (authority.Correction, authority.Replacement, authority.RetainedThrough) switch
         {
-            (null, null) => originalGeneration + 1 == context.Key.Generation.Value,
-            (null, { } replacement) => replacement.ReplacedDesiredGeneration > 0 &&
-                originalGeneration + 1 == replacement.ReplacedDesiredGeneration && replacement.ReplacedDesiredGeneration + 1 == context.Key.Generation.Value,
-            ({ ExpectedDesired: > 0, InventoryFingerprint.Length: 64 } correction, null) =>
+            (null, null, _) => originalGeneration <= baselineGeneration && baselineGeneration + 1 == context.Key.Generation.Value,
+            (null, { } replacement, _) => originalGeneration <= baselineGeneration &&
+                baselineGeneration + 1 == replacement.ReplacedDesiredGeneration && replacement.ReplacedDesiredGeneration + 1 == context.Key.Generation.Value,
+            ({ ExpectedDesired: > 0, InventoryFingerprint.Length: 64 } correction, null, null) =>
                 correction.InventoryFingerprint.All(char.IsAsciiHexDigit) && correction.ExpectedDesired + 1 == context.Key.Generation.Value &&
                 originalGeneration <= correction.ExpectedDesired && correction.ConfirmedIdentity == previous.Uid,
             _ => false

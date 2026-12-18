@@ -26,6 +26,8 @@ service ManifestOperator {
   rpc ValidateProfileAssignment(ProfilePayloadRequest) returns (ProfileAssignmentReply);
   rpc ApplyProfileAssignment(ApplyProfileAssignmentRequest) returns (ProfileAssignmentReply);
   rpc GetProfileAssignment(GetProfileAssignmentRequest) returns (ProfileAssignmentReply);
+  rpc InspectProfiles(InspectProfilesRequest) returns (InspectProfilesReply);
+  rpc PreviewReconfigure(PreviewReconfigureRequest) returns (PreviewReconfigureReply);
   rpc ListApplicationParameters(ApplicationParameterListRequest) returns (ApplicationParameterInspectionReply);
   rpc GetApplicationParameter(ApplicationParameterGetRequest) returns (ApplicationParameterInspectionReply);
   rpc SetApplicationParameter(ApplicationParameterSetRequest) returns (ApplicationParameterWriteReply);
@@ -395,6 +397,8 @@ enum PlanningStatus {
   PLANNING_STATUS_CONFIGURATION_REFUSED = 22;
   PLANNING_STATUS_IMPORT_NOT_SUPPORTED = 23;
   PLANNING_STATUS_REFERENCE_NOT_SUPPORTED = 24;
+  PLANNING_STATUS_DEPLOYMENT_PENDING = 25;
+  PLANNING_STATUS_NO_APPLIED_DEPLOYMENT = 26;
 }
 enum PlanningPrecondition {
   PLANNING_PRECONDITION_UNSPECIFIED = 0;
@@ -456,11 +460,20 @@ message CreatePlanRequest {
   oneof revision_selector {
     RevisionReference reference = 2;
     PlanRevisionVersion version = 7;
+    string installed_application_id = 8;
   }
   PlanningPrecondition precondition = 3;
   optional int64 expected_generation = 4;
   DirectPlanAcquisitions acquisitions = 5;
   optional string corrective_deployment_id = 6;
+  InstalledPlanCredentialReplacement credential_replacement = 9;
+  ReconfigurePlanExpectation reconfigure_expectation = 10;
+}
+// Explicitly rebinds one already Applied, resource-owned imported login.
+message InstalledPlanCredentialReplacement {
+  int64 expected_applied_generation = 1;
+  string resource = 2;
+  bytes protected_material = 3;
 }
 message PlanRevisionVersion { string application_id = 1; string application_version = 2; }
 message DirectPlanAcquisitions {
@@ -1064,8 +1077,19 @@ message GenerationExecutionReply {
 message ProfilePayloadRequest { bytes payload = 1; }
 message ListProfilesRequest { optional int32 page_size = 1; optional string after_profile_id = 2; }
 message ListProfilesReply { repeated ProfileMetadata items = 1; optional string next_after_profile_id = 2; }
-message ListProfileRevisionsRequest { string profile_id = 1; optional int32 page_size = 2; optional int32 after_revision = 3; }
-message ListProfileRevisionsReply { string profile_id = 1; repeated ProfileMetadata items = 2; optional int32 next_after_revision = 3; }
+message ListProfileRevisionsRequest {
+  string profile_id = 1;
+  optional int32 page_size = 2;
+  optional int32 after_revision = 3;
+  bool named_variants_only = 4;
+  optional string after_variant = 5;
+}
+message ListProfileRevisionsReply {
+  string profile_id = 1;
+  repeated ProfileMetadata items = 2;
+  optional int32 next_after_revision = 3;
+  optional string next_after_variant = 4;
+}
 message ProfileRevisionRequest { string profile_id = 1; int32 revision = 2; }
 enum ProfileStatus {
   PROFILE_STATUS_UNSPECIFIED = 0;
@@ -1081,6 +1105,7 @@ message ProfileMetadata {
   ProfileRevisionRequest reference = 1;
   string technical_actor_id = 2;
   string imported_at_utc = 3;
+  optional string variant = 4;
 }
 message ProfileDiagnostic { string code = 1; string path = 2; }
 message ProfileReply {
@@ -1127,6 +1152,8 @@ enum ProfileAssignmentStatus {
 message ProfileAssignmentDecision {
   string profile_id = 1;
   oneof decision { int32 use_revision = 2; bool disable = 3; }
+  optional string variant = 4;
+  optional bool newer_variant_available = 5;
 }
 message ProfileAssignmentState {
   string environment = 1;
@@ -1235,6 +1262,69 @@ message ConfigurationApplicationRequest {
   string application_id = 2;
   optional int64 generation = 3;
 }
+message InspectProfilesRequest {
+  string environment = 1;
+  string application_id = 2;
+  ProfilePreviewEdit edit = 3;
+}
+message ProfilePreviewEdit {
+  string profile_id = 1;
+  string component_ref = 2;
+  oneof choice {
+    string variant = 3;
+    bool disable = 4;
+    bool inherit = 5;
+  }
+}
+enum InspectProfilesStatus {
+  INSPECT_PROFILES_STATUS_UNSPECIFIED = 0;
+  INSPECT_PROFILES_STATUS_FOUND = 1;
+  INSPECT_PROFILES_STATUS_NO_BASELINE = 2;
+  INSPECT_PROFILES_STATUS_INVALID_REQUEST = 3;
+  INSPECT_PROFILES_STATUS_VARIANT_NOT_FOUND = 4;
+  INSPECT_PROFILES_STATUS_COMPONENT_NOT_FOUND = 5;
+  INSPECT_PROFILES_STATUS_INPUT_UNAVAILABLE = 6;
+}
+message InspectProfilesReply {
+  InspectProfilesStatus status = 1;
+  optional int64 applied_generation = 2;
+  optional int64 desired_generation = 3;
+  bool pending = 4;
+  repeated ProfileComponentInspection components = 5;
+  string environment = 6;
+  string application_id = 7;
+  optional int64 applied_revision = 8;
+  optional int64 desired_revision = 9;
+}
+message ProfileComponentInspection {
+  string component = 1;
+  ProfileInspectionState applied = 2;
+  ProfileInspectionState current = 3;
+  ProfileInspectionState proposed = 4;
+  repeated string changed_documents = 5;
+  repeated string proposed_documents = 6;
+  string current_action = 7;
+  string proposed_action = 8;
+  ProfileInspectionState desired = 9;
+}
+message ProfileInspectionState {
+  repeated ProfileInspectionSelection selections = 1;
+  repeated string documents = 2;
+  repeated ProfileInspectionDiagnostic diagnostics = 3;
+  repeated string unresolved_checks = 4;
+}
+message ProfileInspectionDiagnostic {
+  string code = 1;
+  optional string document = 2;
+}
+message ProfileInspectionSelection {
+  string profile_id = 1;
+  string scope = 2;
+  bool winning = 3;
+  optional int32 revision = 4;
+  optional string variant = 5;
+  bool disabled = 6;
+}
 message ConfigurationApplicationIdentity { string deployment_id = 1; int64 generation = 2; }
 enum ConfigurationApplicationStatus {
   CONFIGURATION_APPLICATION_STATUS_UNSPECIFIED = 0;
@@ -1342,6 +1432,7 @@ message WorkloadSubmissionProgress {
   repeated WorkloadSubmissionMember members = 8;
   int32 completed = 9;
   int32 total = 10;
+  int32 retained_workloads = 12;
 }
 message WorkloadSubmissionReply {
   string outcome = 1;
@@ -1469,6 +1560,7 @@ message GenerationReadinessReply {
   optional int64 applied_generation = 14;
   string completion_reason = 15;
   bool retirement_completed = 16;
+  int32 retained_workloads = 17;
 }
 
 // Protected operator-admin metadata/revocation only. No shared material delivery RPC.
@@ -1555,4 +1647,72 @@ message ProviderConnectionObservation {
 message ProviderConnectionStatusReply {
   ProviderConnectionStatusCode status = 1;
   repeated ProviderConnectionObservation items = 2;
+}
+
+message PreviewReconfigureRequest {
+  string environment = 1;
+  repeated string applications = 2;
+  bool all = 3;
+  string provider = 4;
+  string profile = 5;
+}
+
+enum ReconfigureImpactStatus {
+  RECONFIGURE_IMPACT_STATUS_UNSPECIFIED = 0;
+  RECONFIGURE_IMPACT_STATUS_FOUND = 1;
+  RECONFIGURE_IMPACT_STATUS_INVALID_REQUEST = 2;
+  RECONFIGURE_IMPACT_STATUS_INPUT_UNAVAILABLE = 3;
+}
+
+enum ReconfigureImpactAction {
+  RECONFIGURE_IMPACT_ACTION_UNSPECIFIED = 0;
+  RECONFIGURE_IMPACT_ACTION_CURRENT = 1;
+  RECONFIGURE_IMPACT_ACTION_REFRESH = 2;
+  RECONFIGURE_IMPACT_ACTION_RESTART = 3;
+  RECONFIGURE_IMPACT_ACTION_PENDING = 4;
+  RECONFIGURE_IMPACT_ACTION_BLOCKED = 5;
+  RECONFIGURE_IMPACT_ACTION_UNKNOWN = 6;
+}
+
+message PreviewReconfigureReply {
+  ReconfigureImpactStatus status = 1;
+  repeated ReconfigureApplicationImpact applications = 2;
+}
+
+message ReconfigureApplicationImpact {
+  string application_id = 1;
+  optional int64 applied_generation = 2;
+  int64 desired_generation = 3;
+  ReconfigureImpactAction action = 4;
+  repeated ReconfigureComponentImpact components = 5;
+  repeated string reasons = 6;
+  string deployment_id = 7;
+  RevisionReference target_revision = 8;
+  string selection_token = 9;
+  repeated ReconfigureOwnerExpectation owners = 10;
+}
+
+// Exact metadata-only selection. The Host recaptures it under ordinary Plan authority.
+message ReconfigurePlanExpectation {
+  string deployment_id = 1;
+  int64 applied_generation = 2;
+  RevisionReference revision = 3;
+  string selection_token = 4;
+  repeated ReconfigureOwnerExpectation owners = 5;
+}
+message ReconfigureOwnerExpectation {
+  string application_id = 1;
+  string deployment_id = 2;
+  int64 applied_generation = 3;
+  bool requires_refresh = 4;
+}
+
+message ReconfigureComponentImpact {
+  string component = 1;
+  ReconfigureImpactAction action = 2;
+  repeated string documents = 3;
+  repeated string reasons = 4;
+  repeated ProfileInspectionSelection applied_profiles = 5;
+  repeated ProfileInspectionSelection current_profiles = 6;
+  repeated string workloads = 7;
 }

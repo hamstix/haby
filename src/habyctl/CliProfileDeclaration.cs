@@ -17,7 +17,10 @@ internal static partial class ProfileDeclarationReply
             Fields(root, ["apiVersion", "kind", "metadata", "spec"]);
             if (Text(root, "apiVersion") != "haby.dev/v1alpha1" || Text(root, "kind") != "ConfigurationProfile") throw Invalid();
             var metadata = root.GetProperty("metadata"u8);
-            Fields(metadata, ["id", "revision"]);
+            Fields(metadata, ["id", "revision"], "variant");
+            var named = metadata.TryGetProperty("variant"u8, out _);
+            if (named != (reply.Metadata?.HasVariant == true) ||
+                named && Text(metadata, "variant") != reply.Metadata!.Variant) throw Invalid();
             if (Text(metadata, "id") != reply.Reference.ProfileId ||
                 !PositiveInt32(metadata.GetProperty("revision"u8), out var revision) || revision != reply.Reference.Revision) throw Invalid();
             var spec = root.GetProperty("spec"u8);

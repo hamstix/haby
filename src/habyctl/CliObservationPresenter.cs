@@ -5,7 +5,7 @@ namespace Haby.Cli;
 
 internal sealed record CliReadinessMember(string Subject, string? AttemptId, string? DeadlineUtc, string Budget, string Outcome, string Code, bool Temporary);
 internal sealed record CliReadinessData(string RequestId, bool CurrentReady, bool OriginalRequestReady, bool Replayed,
-    string? SubmittedId, string? SavedReadyId, string? Stop, CliReadinessMember[] Members, int Total, bool CurrentApplied, bool OriginalRequestApplied, string? RetirementId, long? AppliedGeneration, string CompletionReason, string NextAction, bool RetirementCompleted);
+    string? SubmittedId, string? SavedReadyId, string? Stop, CliReadinessMember[] Members, int Total, bool CurrentApplied, bool OriginalRequestApplied, string? RetirementId, long? AppliedGeneration, string CompletionReason, string NextAction, bool RetirementCompleted, int RetainedWorkloads);
 internal static class ObservationPresentation
 {
     internal static int Exit(bool resume, GenerationReadinessReply value)
@@ -15,11 +15,11 @@ internal static class ObservationPresentation
             value.HasRetirementId ? value.RetirementId : null, value.HasAppliedGeneration ? value.AppliedGeneration : null, value.CompletionReason);
         if (value.CurrentApplied && value.Outcome != "observed" || value.CurrentReady && value.Stop != "Complete" ||
             value.HasSubmittedId && (!Guid.TryParseExact(value.SubmittedId, "D", out var submitted) || submitted == Guid.Empty) ||
-            value.HasSavedReadyId && (!Guid.TryParseExact(value.SavedReadyId, "D", out var saved) || saved == Guid.Empty) || value.CalculateSize() > 2097152 || value.Members.Count > 512 || value.Total != value.Members.Count ||
+            value.HasSavedReadyId && (!Guid.TryParseExact(value.SavedReadyId, "D", out var saved) || saved == Guid.Empty) || value.CalculateSize() > 2097152 || value.RetainedWorkloads < 0 || value.Members.Count + (long)value.RetainedWorkloads > 512 || value.Total != value.Members.Count ||
             value.Members.Select(x => x.Subject).Distinct(StringComparer.Ordinal).Count() != value.Members.Count ||
             value.Members.Any(x => x.Budget is not ("Active" or "Expired") || x.Outcome is not ("Ready" or "Pending" or "Conflict" or "Unavailable" or "Refused" or "NotSubmitted" or "NotObserved") ||
                 x.Code.Length is < 1 or > 128 || x.Code.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '.')) || x.Temporary && x.Outcome != "Unavailable") ||
-            value.Replayed && value.CurrentReady || value.CurrentReady && (!value.OriginalRequestReady || resume || value.Members.Count == 0 ||
+            value.Replayed && value.CurrentReady || value.CurrentReady && (!value.OriginalRequestReady || resume || value.Members.Count + value.RetainedWorkloads == 0 ||
                 !value.HasSubmittedId || !value.HasSavedReadyId || value.Members.Any(x => x.Outcome != "Ready" || !x.HasAttemptId || !x.HasDeadlineUtc)))
             throw new InvalidDataException("Invalid whole-set readiness result.");
         return value.Outcome switch
@@ -39,7 +39,7 @@ internal static class ObservationPresentation
         value.Replayed, value.HasSubmittedId ? value.SubmittedId : null, value.HasSavedReadyId ? value.SavedReadyId : null,
         value.HasStop ? value.Stop : null, value.Members.Select(x => new CliReadinessMember(x.Subject, x.HasAttemptId ? x.AttemptId : null,
             x.HasDeadlineUtc ? x.DeadlineUtc : null, x.Budget, x.Outcome, x.Code, x.Temporary)).ToArray(), value.Total, value.CurrentApplied, value.OriginalRequestApplied,
-        value.HasRetirementId ? value.RetirementId : null, value.HasAppliedGeneration ? value.AppliedGeneration : null, value.CompletionReason, GenerationCompletionWire.NextAction(value.CompletionReason), value.RetirementCompleted);
+        value.HasRetirementId ? value.RetirementId : null, value.HasAppliedGeneration ? value.AppliedGeneration : null, value.CompletionReason, GenerationCompletionWire.NextAction(value.CompletionReason), value.RetirementCompleted, value.RetainedWorkloads);
 }
 internal sealed partial class CliJsonPresenter
 {

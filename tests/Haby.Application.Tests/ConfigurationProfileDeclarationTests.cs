@@ -10,6 +10,23 @@ namespace Haby.Application.Tests;
 public sealed class ConfigurationProfileDeclarationTests
 {
     [Fact]
+    public void Named_variants_round_trip_as_distinct_immutable_content_under_one_Profile()
+    {
+        var normal = Node();
+        var debug = Node();
+        normal["metadata"]!["variant"] = "normal";
+        debug["metadata"]!["variant"] = "debug";
+        var first = ProfilePayloadParser.ParseProfile(Bytes(normal));
+        var second = ProfilePayloadParser.ParseProfile(Bytes(debug));
+        Assert.True(first.IsSuccess);
+        Assert.True(second.IsSuccess);
+        Assert.NotEqual(first.Declaration, second.Declaration);
+        Assert.Equal(first.Declaration!.Reference, second.Declaration!.Reference);
+        Assert.Equal(first.Declaration, ProfilePayloadParser.ParseProfile(ConfigurationProfileDeclaration.Serialize(first.Declaration)).Declaration);
+        Assert.Equal(second.Declaration, ProfilePayloadParser.ParseProfile(ConfigurationProfileDeclaration.Serialize(second.Declaration)).Declaration);
+    }
+
+    [Fact]
     public void Complete_portable_declaration_round_trips_with_exact_numbers_and_deterministic_sets()
     {
         var source = Node();

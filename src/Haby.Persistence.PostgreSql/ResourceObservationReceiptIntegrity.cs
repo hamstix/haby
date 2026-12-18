@@ -225,8 +225,10 @@ internal static class ResourceObservationReceiptIntegrity
         return true;
     }
 
-    private sealed class ExactMember
+    internal sealed class ExactMember
     {
+        public Guid Deployment { get; init; }
+        public long Generation { get; init; }
         public required string Operation { get; init; }
         public Guid? Attempt { get; init; }
         public required string Contract { get; init; }
@@ -234,16 +236,12 @@ internal static class ResourceObservationReceiptIntegrity
         public required string Payload { get; init; }
     }
 
-    private static async Task<IReadOnlyDictionary<string, ExternalOperationOutput>?> ReadMembersAsync(
-        ManifestCatalogDbContext db, Guid deployment, long generation, ImportReceiptMember[] members, bool asynchronous, CancellationToken token)
-    {
-        var query =
+    internal static IQueryable<ExactMember> ConfirmedMembers(ManifestCatalogDbContext db) =>
             from operation in db.DurableOperations.AsNoTracking()
             join output in db.OperationOutputs.AsNoTracking()
                 on new { operation.DeploymentId, operation.Generation, operation.OperationId }
                 equals new { output.DeploymentId, output.Generation, output.OperationId }
-            where operation.DeploymentId == deployment && operation.Generation == generation &&
-                operation.State == nameof(DurableOperationState.Succeeded) && operation.ReasonCode == null &&
+            where operation.State == nameof(DurableOperationState.Succeeded) && operation.ReasonCode == null &&
                 operation.DispatchedAt != null && operation.FinalizedAt != null &&
                 db.DurableOperationAttempts.Any(attempt => attempt.AttemptId == operation.CurrentAttemptId &&
                     attempt.DeploymentId == operation.DeploymentId && attempt.Generation == operation.Generation &&
@@ -252,12 +250,19 @@ internal static class ResourceObservationReceiptIntegrity
                     attempt.DispatchedAt == operation.DispatchedAt && attempt.FinishedAt == operation.FinalizedAt)
             select new ExactMember
             {
+                Deployment = operation.DeploymentId,
+                Generation = operation.Generation,
                 Operation = operation.OperationId,
                 Attempt = operation.CurrentAttemptId,
                 Contract = output.Contract,
                 Key = output.Key,
                 Payload = output.Payload
             };
+
+    private static async Task<IReadOnlyDictionary<string, ExternalOperationOutput>?> ReadMembersAsync(
+        ManifestCatalogDbContext db, Guid deployment, long generation, ImportReceiptMember[] members, bool asynchronous, CancellationToken token)
+    {
+        var query = ConfirmedMembers(db).Where(member => member.Deployment == deployment && member.Generation == generation);
 
         var result = new Dictionary<string, ExternalOperationOutput>(StringComparer.Ordinal);
         foreach (var batch in members.Chunk(64))

@@ -13,9 +13,15 @@ public interface IExternalOperationOutputContract
     DurableActionExecutionKey Producer { get; }
     ExternalOperationOutputIdentity Identity { get; }
     bool Validate(DurableOperationNode node, ExternalOperationOutput output);
+    /// <summary>Project a confirmed output for a verified current Provider revision without rewriting the producer receipt.</summary>
+    ExternalOperationOutput? ProjectConnection(AcceptedOperation historical, ExternalOperationOutput output,
+        ExactProviderResolution target, PreparedProviderConfiguration configuration, SecretRef? credential = null) => null;
     /// <summary>Pure proof of the shared application scope for this confirmed output and requested profile.</summary>
     SharedCredentialScope? ExportApplicationDelivery(AcceptedOperation accepted, ExternalOperationOutput output,
         ManifestLocalId? accessProfile) => null;
+    /// <summary>Pure shared delivery scope for a verified projection of the same original producer.</summary>
+    SharedCredentialScope? ExportRefreshedApplicationDelivery(AcceptedOperation historical, ExternalOperationOutput original,
+        ExternalOperationOutput effective, ExactProviderResolution target, ManifestLocalId? accessProfile) => null;
     /// <summary>Catalog metadata only: no Provider I/O or secret-material resolution. Sources have confirmed original attempts.</summary>
     bool ValidateReuse(DurableOperationKey key, AcceptedOperation accepted, ExternalOperationOutput output,
         IReadOnlyList<ConfirmedOperationOutput> sources, PreparedProviderConfiguration configuration,

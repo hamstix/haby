@@ -47,6 +47,145 @@ public sealed partial class OperatorHostIntegrationTests
     }
 
     [Fact]
+    public async Task Named_Profile_assignments_pin_revisions_across_publication_conflict_and_Host_restart()
+    {
+        var connection = await NewDatabaseAsync();
+        var args = new[] { "--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0" };
+        var environment = AssignmentTarget();
+        var application = AssignmentTarget("application", "assigned");
+        var logs = new ProfileLog();
+        var commands = new ProfileQueryGate();
+        string normalToken, debugToken;
+        const string predecessor = "20261217062103_AllowRetiredReferenceClaimHistory";
+        await using (var oldCatalog = ProfileContext(connection))
+        {
+            await oldCatalog.Database.MigrateAsync(predecessor);
+            var original = Haby.Manifest.ProfilePayloadParser.ParseProfile(Bytes(Node())).Declaration!;
+            await oldCatalog.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO configuration_profile_revisions
+                    (profile_id, revision, model_version, snapshot_format_version, snapshot, actor_id, imported_at)
+                VALUES ('layout', 1, {ProfileSnapshotCodec.ModelVersion}, {ProfileSnapshotCodec.FormatVersion},
+                    {ProfileSnapshotCodec.Encode(original)}, 'pre-variant-operator', {DateTimeOffset.UnixEpoch})
+                """);
+        }
+
+        static JsonNode Definition(string id, int revision, string? variant)
+        {
+            var definition = Node();
+            definition["metadata"]!["id"] = id;
+            definition["metadata"]!["revision"] = revision;
+            if (variant is not null) definition["metadata"]!["variant"] = variant;
+            return definition;
+        }
+        static string Choice(string profile, string variant, int? revision = null) =>
+            $"{{\"kind\":\"use\",\"profileRef\":{{\"profileId\":\"{profile}\",\"variant\":\"{variant}\"" +
+            (revision is null ? "}}" : $",\"revision\":{revision}}}}}");
+
+        await using (var host = await ProfileHost(args, logs, commands))
+        {
+            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+            var client = OperatorTestCredentials.Client(channel);
+            await commands.WaitForInitialPlanExpiryReadAsync();
+            await client.CreateEnvironmentAsync(new() { Name = "production" });
+            await ImportAssignmentApp(client, "1", "api", "worker");
+            foreach (var (id, version, name) in new[] {
+                ("layout", 2, "normal"), ("layout", 3, "debug"), ("peer", 7, "normal") })
+                Assert.Equal(ProfileStatus.Created, (await client.ImportProfileAsync(Payload(Definition(id, version, name)))).Status);
+            Assert.Equal(ProfileStatus.RevisionContentConflict,
+                (await client.ImportProfileAsync(Payload(Definition("layout", 3, "normal")))).Status);
+            var legacy = await client.GetProfileRevisionAsync(new() { ProfileId = "layout", Revision = 1 });
+            Assert.Equal(ProfileStatus.Found, legacy.Status);
+            Assert.False(legacy.Metadata.HasVariant);
+            Assert.Equal("pre-variant-operator", legacy.Metadata.TechnicalActorId);
+
+            var readBefore = commands.Count;
+            var catalogue = await client.ListProfileRevisionsAsync(new() { ProfileId = "layout", NamedVariantsOnly = true, PageSize = 1 });
+            Assert.Equal(readBefore + 1, commands.Count);
+            Assert.Equal("debug", Assert.Single(catalogue.Items).Variant);
+            Assert.Equal("debug", catalogue.NextAfterVariant);
+            var next = await client.ListProfileRevisionsAsync(new() { ProfileId = "layout", NamedVariantsOnly = true, PageSize = 1, AfterVariant = "debug" });
+            Assert.Equal("normal", Assert.Single(next.Items).Variant);
+            Assert.False(next.HasNextAfterVariant);
+
+            var both = "[" + Choice("layout", "normal") + "," + Choice("peer", "normal") + "]";
+            var before = commands.VariantReads;
+            var normal = await client.ApplyProfileAssignmentAsync(AssignmentApply(environment, decisions: both));
+            Assert.Equal(ProfileAssignmentStatus.Created, normal.Status);
+            Assert.Equal(before + 1, commands.VariantReads);
+            Assert.Equal(new[] { 2, 7 }, normal.Assignment.Decisions.Select(item => item.UseRevision));
+            normalToken = normal.Assignment.ConcurrencyToken;
+
+            var debug = await client.ApplyProfileAssignmentAsync(AssignmentApply(application, decisions: "[" + Choice("layout", "debug") + "]"));
+            Assert.Equal(ProfileAssignmentStatus.Created, debug.Status);
+            Assert.Equal(3, Assert.Single(debug.Assignment.Decisions).UseRevision);
+            debugToken = debug.Assignment.ConcurrencyToken;
+            await using (var corrupt = ProfileContext(connection))
+            {
+                var selected = corrupt.ProfileRevisions.Where(row => row.ProfileId == "layout" && row.Revision == 3);
+                Assert.Equal(1, await selected.ExecuteUpdateAsync(set => set.SetProperty(row => row.ModelVersion, 999)));
+                try
+                {
+                    var denied = await Assert.ThrowsAsync<RpcException>(async () => await client.ApplyProfileAssignmentAsync(
+                        AssignmentApply(application, decisions: "[" + Choice("layout", "debug") + "]", token: debugToken)));
+                    Assert.Equal(StatusCode.Internal, denied.StatusCode);
+                    await using var verify = ProfileContext(connection);
+                    Assert.Equal(Guid.Parse(debugToken), await verify.ProfileAssignments.AsNoTracking()
+                        .Where(row => row.ApplicationId == "assigned").Select(row => row.Token).SingleAsync());
+                }
+                finally
+                {
+                    Assert.Equal(1, await selected.ExecuteUpdateAsync(set => set.SetProperty(row => row.ModelVersion, ProfileSnapshotCodec.ModelVersion)));
+                }
+            }
+            Assert.Equal(ProfileStatus.Created, (await client.ImportProfileAsync(Payload(Definition("layout", 4, "debug")))).Status);
+
+            Assert.Equal(ProfileAssignmentStatus.InvalidDeclaration, (await client.ApplyProfileAssignmentAsync(AssignmentApply(application,
+                decisions: "[" + Choice("layout", "normal") + "," + Choice("layout", "debug") + "]", token: debugToken))).Status);
+            foreach (var invalid in new[] { Choice("layout", "debug", 2), Choice("peer", "debug"), Choice("layout", "debug", 7) })
+                Assert.Equal(ProfileAssignmentStatus.ProfileRevisionNotFound, (await client.ApplyProfileAssignmentAsync(AssignmentApply(application,
+                    decisions: "[" + invalid + "]", token: debugToken))).Status);
+            await host.StopAsync();
+        }
+        await using (var downgrade = ProfileContext(connection))
+        {
+            var refusal = await Assert.ThrowsAsync<PostgresException>(() => downgrade.Database.MigrateAsync(predecessor));
+            Assert.Equal(PostgresErrorCodes.RaiseException, refusal.SqlState);
+            Assert.Equal(5, await downgrade.ProfileRevisions.CountAsync());
+        }
+        await using (var host = await ProfileHost(args, logs))
+        {
+            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+            var client = OperatorTestCredentials.Client(channel);
+            var current = await client.GetProfileAssignmentAsync(new() { Environment = "production", Target = application });
+            Assert.Equal(debugToken, current.Assignment.ConcurrencyToken);
+            var debug = Assert.Single(current.Assignment.Decisions);
+            Assert.Equal(3, debug.UseRevision);
+            Assert.Equal("debug", debug.Variant);
+            Assert.True(debug.NewerVariantAvailable);
+
+            var race = await Task.WhenAll(
+                client.ApplyProfileAssignmentAsync(AssignmentApply(application, decisions: "[" + Choice("layout", "debug") + "]", token: debugToken)).ResponseAsync,
+                client.ApplyProfileAssignmentAsync(AssignmentApply(application, decisions: "[" + Choice("layout", "debug") + "]", token: debugToken)).ResponseAsync);
+            var adopted = Assert.Single(race, reply => reply.Status == ProfileAssignmentStatus.Updated);
+            Assert.Single(race, reply => reply.Status == ProfileAssignmentStatus.Conflict);
+            Assert.Equal(4, Assert.Single(adopted.Assignment.Decisions).UseRevision);
+            var replay = await client.ApplyProfileAssignmentAsync(AssignmentApply(application,
+                decisions: "[" + Choice("layout", "debug", 4) + "]", token: adopted.Assignment.ConcurrencyToken));
+            Assert.Equal(ProfileAssignmentStatus.Unchanged, replay.Status);
+            Assert.Equal(adopted.Assignment, replay.Assignment);
+            var normal = await client.GetProfileAssignmentAsync(new() { Environment = "production", Target = environment });
+            Assert.Equal(normalToken, normal.Assignment.ConcurrencyToken);
+            Assert.Equal(new[] { 2, 7 }, normal.Assignment.Decisions.Select(item => item.UseRevision));
+            Assert.All(normal.Assignment.Decisions, item =>
+            {
+                Assert.Equal("normal", item.Variant);
+                Assert.True(item.HasNewerVariantAvailable);
+                Assert.False(item.NewerVariantAvailable);
+            });
+        }
+    }
+
+    [Fact]
     public async Task Assignment_generated_Host_exact_scopes_versions_unchanged_audit_restart_and_native_CLI()
     {
         var connection = await NewDatabaseAsync();

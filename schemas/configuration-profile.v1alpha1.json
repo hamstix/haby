@@ -55,6 +55,9 @@
     "metadata": {
       "type": "object",
       "properties": {
+        "variant": {
+          "$ref": "#/$defs/localId"
+        },
         "id": {
           "$ref": "#/$defs/applicationId"
         },

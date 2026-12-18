@@ -18,6 +18,44 @@ public sealed partial class ManifestOperatorService
         try
         {
             var key = EnvironmentId.Create(request.EnvironmentId);
+            if (request.RevisionSelectorCase == CreatePlanRequest.RevisionSelectorOneofCase.InstalledApplicationId)
+            {
+                if (request.Precondition != PlanningPrecondition.Unspecified || request.HasExpectedGeneration ||
+                    request.HasCorrectiveDeploymentId || request.Acquisitions is not null)
+                    return Result(PlanningStatus.InvalidRequest);
+                var application = Haby.Domain.ApplicationId.Create(request.InstalledApplicationId);
+                var installedEnvironment = await environments.FindAsync(key, token);
+                if (installedEnvironment is null) return Result(PlanningStatus.EnvironmentNotFound);
+                Haby.Application.ReconfigurePlanExpectation? expectation = null;
+                if (request.ReconfigureExpectation is { } suppliedExpectation)
+                {
+                    if (request.CredentialReplacement is not null || suppliedExpectation.AppliedGeneration < 1 ||
+                        suppliedExpectation.Revision is not { RevisionNumber: > 0 } expectedRevision || suppliedExpectation.SelectionToken.Length != 64 ||
+                        suppliedExpectation.SelectionToken.Any(value => !Uri.IsHexDigit(value)) || suppliedExpectation.Owners.Count > 256)
+                        return Result(PlanningStatus.InvalidRequest);
+                    var owners = suppliedExpectation.Owners.Select(owner => new ReconfigureOwner(Haby.Domain.ApplicationId.Create(owner.ApplicationId),
+                        ApplicationDeploymentId.Parse(owner.DeploymentId), owner.AppliedGeneration, owner.RequiresRefresh)).ToArray();
+                    if (owners.Any(owner => owner.AppliedGeneration < 1 || owner.RequiresRefresh || owner.Application == application) ||
+                        owners.Select(owner => owner.Application).Distinct().Count() != owners.Length) return Result(PlanningStatus.InvalidRequest);
+                    expectation = new(ApplicationDeploymentId.Parse(suppliedExpectation.DeploymentId), suppliedExpectation.AppliedGeneration,
+                        ManifestRevisionRef.Create(ApplicationRecordId.Parse(expectedRevision.ApplicationRecordId), ManifestRevisionNumber.Create(expectedRevision.RevisionNumber)),
+                        suppliedExpectation.SelectionToken, owners);
+                }
+                if (request.CredentialReplacement is not { } replacement)
+                    return await PlanReplyAsync(await deploymentAdmission.CreateInstalledPlanAsync(installedEnvironment, application, Actor, token, expectation: expectation), token);
+                if (replacement.ExpectedAppliedGeneration <= 0 || replacement.ProtectedMaterial.Length is < 1 or > SecretAdministration.MaxBytes)
+                    return Result(PlanningStatus.InvalidRequest);
+                var bytes = replacement.ProtectedMaterial.ToByteArray();
+                try
+                {
+                    using var material = new SecretMaterial(bytes);
+                    var intake = new InstalledCredentialReplacement(DeploymentGeneration.Create(replacement.ExpectedAppliedGeneration),
+                        ManifestLocalId.Create(replacement.Resource), material);
+                    return await PlanReplyAsync(await deploymentAdmission.CreateInstalledPlanAsync(installedEnvironment, application, Actor, token, intake), token);
+                }
+                finally { Array.Clear(bytes); }
+            }
+            if (request.CredentialReplacement is not null || request.ReconfigureExpectation is not null) return Result(PlanningStatus.InvalidRequest);
             DeploymentPrecondition precondition;
             if (request.Precondition == PlanningPrecondition.ExpectedAbsence && !request.HasExpectedGeneration)
                 precondition = new DeploymentPrecondition.ExpectedAbsence();
@@ -150,6 +188,8 @@ public sealed partial class ManifestOperatorService
                 DurablePlanStatus.PlanInputUnavailable => PlanningStatus.PlanInputUnavailable,
                 DurablePlanStatus.ImportNotSupported => PlanningStatus.ImportNotSupported,
                 DurablePlanStatus.ReferenceNotSupported => PlanningStatus.ReferenceNotSupported,
+                DurablePlanStatus.DeploymentPending => PlanningStatus.DeploymentPending,
+                DurablePlanStatus.NoAppliedDeployment => PlanningStatus.NoAppliedDeployment,
                 _ => throw new InvalidOperationException("Unknown Plan outcome.")
             },
             Plan = result.Plan is null ? null : await PlanSummaryAsync(

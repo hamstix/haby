@@ -1,14 +1,14 @@
 # Haby delivery roadmap
 
-P3 established the basic deployment workflow. The next priority is to operate
-an installed Application as its configuration, infrastructure and release
-contents change. New standard Providers move to P5.
+P3 established the basic deployment workflow. P4 now supports configuration
+updates for installed Applications. The remaining P4 backlog covers changes
+to running installations and lifecycle qualification. Standard Providers stay in P5.
 
 | Stage | Outcome | Status |
 | --- | --- | --- |
 | [P1](https://github.com/hamstix/haby/milestone/2) and [P2](https://github.com/hamstix/haby/milestone/3) | Resource provisioning and Application configuration | Baseline delivered |
 | [P3](https://github.com/hamstix/haby/milestone/4) | Workload lifecycle, including the P3.5 simplifications | Baseline delivered |
-| [P4](https://github.com/hamstix/haby/milestone/6) | Application lifecycle and configuration updates | Next priority |
+| [P4](https://github.com/hamstix/haby/milestone/6) | Application lifecycle and configuration updates | Configuration updates delivered, lifecycle backlog open |
 | [P5](https://github.com/hamstix/haby/milestone/5) | Standard Providers | Deferred |
 
 This is a work plan. The [operator guide](docs/development/alpha-operator-local.md)
@@ -38,13 +38,14 @@ Ingress. P4 addresses changes to these objects after deployment.
 ## P4 - Application lifecycle and configuration updates
 
 [Open P4 backlog](https://github.com/hamstix/haby/milestone/6).
-The first block is accepted. Later Workload and removal contracts remain
+The seven configuration tasks are complete. Later Workload and removal contracts remain
 backlog items pending separate review.
 
 ### 1. Refresh affected Applications
 
-Follow [ADR-078](docs/adr/0078-named-configuration-profile-variants.md)
-and [ADR-079](docs/adr/0079-application-reconfiguration.md) in this order.
+The [batch implementation](https://github.com/hamstix/haby/pull/437) completes this block.
+See [ADR-078](docs/adr/0078-named-configuration-profile-variants.md)
+and [ADR-079](docs/adr/0079-application-reconfiguration.md) for the accepted contracts.
 
 | Order | Issue | Operator outcome |
 | --- | --- | --- |

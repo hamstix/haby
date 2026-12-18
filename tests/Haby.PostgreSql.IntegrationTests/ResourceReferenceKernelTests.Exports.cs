@@ -11,6 +11,7 @@ using Haby.Domain;
 using Haby.Manifest;
 using Haby.Kubernetes;
 using Haby.Operator.Contracts;
+using ReconfigureImpactAction = Haby.Operator.Contracts.ReconfigureImpactAction;
 using Haby.Operator.Host;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql;
@@ -49,14 +50,23 @@ public sealed partial class ResourceReferenceKernelTests
     public Task Applied_export_consumer_adds_its_first_local_pair_on_update() =>
         ExerciseExportAsync(null, firstStockUpdate: true);
 
+    [Fact]
+    public Task Applied_export_consumer_refreshes_an_independently_authorized_owner_connection() =>
+        ExerciseExportAsync(null, refreshExport: true);
+
+    [Fact]
+    public Task Applied_Workload_consumer_rolls_out_a_shared_connection_without_changing_its_stock_pair() =>
+        ExerciseExportAsync(null, stockImport: false, refreshExport: true);
+
     private async Task ExerciseExportAsync(bool? consumerFirst, bool withWorkload = false, bool? stockImport = null,
-        bool firstStockUpdate = false)
+        bool firstStockUpdate = false, bool refreshExport = false)
     {
         var stockConsumer = stockImport.HasValue;
         var catalog = await CreateDatabaseAsync("export_catalog_");
         var source = new NpgsqlConnectionStringBuilder(await CreateDatabaseAsync("export_source_"));
         var rendering = new SharedDatabaseRendering();
         var gate = new ExportCommitGate();
+        var impactReads = new ImpactReadCounter();
         await using var kubernetes = withWorkload || stockConsumer ? new WorkloadPlanAbsenceFixture() : null;
         var workload = withWorkload || stockConsumer ? DurableDeploymentPlanningTests.ImportedWorkloadHandlers() : null;
         if (kubernetes is not null)
@@ -67,6 +77,7 @@ public sealed partial class ResourceReferenceKernelTests
             kubernetes.ExpectMissing("/api/v1/namespaces/test/serviceaccounts/" + application + "-worker-main-runtime");
         }
         SharedCredentialScope? systemAccess = null;
+        SharedCredentialScope? refreshedSystemAccess = null;
         var reads = 0;
         var login = "export_" + Guid.NewGuid().ToString("N");
         var password = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
@@ -79,7 +90,7 @@ public sealed partial class ResourceReferenceKernelTests
             """, administrator))
             await setup.ExecuteNonQueryAsync();
 
-        var stock = stockConsumer || firstStockUpdate ? new PostgreSqlPairImportTests(fixture) : null;
+        var stock = stockConsumer || firstStockUpdate || refreshExport ? new PostgreSqlPairImportTests(fixture) : null;
         try
         {
             var pair = stockImport is true ? await stock!.ExistingPair() : null;
@@ -106,7 +117,7 @@ public sealed partial class ResourceReferenceKernelTests
 
         async Task<uint?> Observe(string name, SharedCredentialScope scope, IServiceProvider services, CancellationToken token)
         {
-            if (name != source.Database || scope != systemAccess) return null;
+            if (name != source.Database || scope != systemAccess && scope != refreshedSystemAccess) return null;
             Interlocked.Increment(ref reads);
             using var material = await services.GetRequiredService<ISharedCredentialSystemAccess>().ResolveAsync(scope, 128, token);
             if (material is null) return null;
@@ -155,7 +166,7 @@ public sealed partial class ResourceReferenceKernelTests
             services.AddSingleton<IConfigurationFormatter>(rendering);
             services.AddSingleton<IConfigurationResolutionBinding>(rendering);
             services.AddSingleton<IDurableResourceReuseVerifier>(sp => new ExportImportReuseVerifier(sp, Observe));
-            services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(gate));
+            services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(gate, impactReads));
             if (kubernetes is not null)
             {
                 services.Remove(Assert.Single(services, registration =>
@@ -182,6 +193,7 @@ public sealed partial class ResourceReferenceKernelTests
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);
+            Haby.Operator.Contracts.ReconfigurePlanExpectation? refreshedConsumerExpectation = null;
             var environment = stockEnvironment;
             if (environment is null)
             {
@@ -359,16 +371,27 @@ public sealed partial class ResourceReferenceKernelTests
 
                 var initial = await ReadLocalAttemptsAsync(accepted.Commit);
                 Assert.NotEmpty(initial);
-                stockEnvelope["applicationVersion"] = "v2";
-                stockEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =
-                    "registry.example/app:v2";
-                var update = await client.CreatePlanAsync(new()
+                CreatePlanRequest updateRequest;
+                if (refreshExport)
                 {
-                    EnvironmentId = "pilot",
-                    Reference = await Import(stockEnvelope.ToJsonString()),
-                    Precondition = PlanningPrecondition.ExpectedGeneration,
-                    ExpectedGeneration = accepted.Commit.Generation
-                });
+                    _ = await RefreshSharedOwnerAsync(client);
+                    await VerifyImpactAsync(client, ReconfigureImpactAction.Restart);
+                    updateRequest = new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker", ReconfigureExpectation = refreshedConsumerExpectation };
+                }
+                else
+                {
+                    stockEnvelope["applicationVersion"] = "v2";
+                    stockEnvelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =
+                        "registry.example/app:v2";
+                    updateRequest = new()
+                    {
+                        EnvironmentId = "pilot",
+                        Reference = await Import(stockEnvelope.ToJsonString()),
+                        Precondition = PlanningPrecondition.ExpectedGeneration,
+                        ExpectedGeneration = accepted.Commit.Generation
+                    };
+                }
+                var update = await client.CreatePlanAsync(updateRequest);
                 Assert.True(update.Status == PlanningStatus.Planned, $"{acquisition} Update Plan {update.Status}");
                 Assert.Empty(update.Plan.Operations);
                 Assert.Equal(2, update.Plan.ReusedResources.Count);
@@ -383,6 +406,21 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.Equal(initial, await ReadLocalAttemptsAsync(accepted.Commit));
                 Assert.Equal(1, workload!.CreateWrites());
                 Assert.Equal(1, workload.UpdateWrites());
+                if (refreshExport)
+                {
+                    await using var verify = await factory.CreateDbContextAsync();
+                    var deploymentId = Guid.Parse(accepted.Commit.DeploymentId);
+                    var originalDeployment = await verify.OperationOutputs.AsNoTracking().SingleAsync(row => row.DeploymentId == deploymentId &&
+                        row.Generation == accepted.Commit.Generation && row.Contract == workload.Create.Contract.OutputContract);
+                    var nextDeployment = await verify.OperationOutputs.AsNoTracking().SingleAsync(row => row.DeploymentId == deploymentId &&
+                        row.Generation == updated.Commit.Generation && row.Contract == workload.Update.Contract.OutputContract);
+                    var before = DeploymentIntents.DecodeReceipt(originalDeployment.Payload);
+                    var after = DeploymentIntents.DecodeReceipt(nextDeployment.Payload);
+                    Assert.Equal(before.Uid, after.Uid);
+                    Assert.Equal(before.Projection.Image, after.Projection.Image);
+                    Assert.True(await verify.ConfigurationSharedUses.AsNoTracking().AnyAsync(row => row.Provider == Guid.Parse(systemAccess!.Provider.ToString()) &&
+                        row.Revision == 2 && row.Version == Guid.Parse(refreshedSystemAccess!.Reference.SecretVersionId.ToString())));
+                }
                 Assert.Equal(ownership, await Ownership());
                 return;
 
@@ -618,9 +656,114 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.False(await read.DurableOperationAttempts.AnyAsync(x => x.DeploymentId == Guid.Parse(consumerCommit.Commit.DeploymentId)));
             }
             var afterRestart = OperatorTestCredentials.Client(restartedChannel, operatorCredential);
+            if (refreshExport)
+            {
+                var newReference = await RefreshSharedOwnerAsync(afterRestart, restarted.Services);
+                await VerifyImpactAsync(afterRestart, ReconfigureImpactAction.Refresh);
+                var stillAuthorized = await delivery.DeliverAsync(request, recipient);
+                Assert.True(delivered.Json.Equals(stillAuthorized.Json), "The historical authorized consumer document changed.");
+
+                var consumerPlan = await afterRestart.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker", ReconfigureExpectation = refreshedConsumerExpectation });
+                Assert.Equal(PlanningStatus.Planned, consumerPlan.Status);
+                Assert.Empty(consumerPlan.Plan.Operations);
+                var consumerUpdate = await afterRestart.CommitPlanAsync(new() { PlanId = consumerPlan.Plan.PlanId });
+                Assert.Equal(CommitStatus.Committed, consumerUpdate.Status);
+                Assert.Equal(consumerCommit.Commit.DeploymentId, consumerUpdate.Commit.DeploymentId);
+                Assert.Equal(consumerCommit.Commit.Generation + 1, consumerUpdate.Commit.Generation);
+                Assert.Equal(GenerationExecutionStatus.Succeeded, (await afterRestart.ExecuteGenerationAsync(new()
+                { DeploymentId = consumerUpdate.Commit.DeploymentId, Generation = consumerUpdate.Commit.Generation })).Status);
+                selector.Generation = consumerUpdate.Commit.Generation;
+                Assert.Equal(Haby.Operator.Contracts.ConfigurationDocumentStatus.Created, (await afterRestart.MaterializeConfigurationAsync(selector)).Status);
+                var refreshedGrant = await afterRestart.CreateConfigurationAccessAsync(new() { Selector = selector });
+                Assert.Equal(ConfigurationAccessStatus.Created, refreshedGrant.Status);
+                var refreshedRequest = new DeliverConfigurationRequest { RevisionId = refreshedGrant.Grant.Document.RevisionId };
+                var refreshedRecipient = new Metadata { { "authorization", "Bearer " + refreshedGrant.Credential } };
+                var refreshed = await delivery.DeliverAsync(refreshedRequest, refreshedRecipient);
+                Assert.True(delivered.Json.Equals(refreshed.Json), "Equal authorized material changed the rendered connection.");
+                await using (var read = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+                {
+                    var pins = await read.ConfigurationSharedUses.AsNoTracking().Where(row => row.Provider == Guid.Parse(systemAccess.Provider.ToString()))
+                        .OrderBy(row => row.Revision).ToArrayAsync();
+                    Assert.Equal(2, pins.Length);
+                    Assert.Equal((1L, Guid.Parse(systemAccess.Reference.SecretVersionId.ToString())), (pins[0].Revision, pins[0].Version));
+                    Assert.Equal((2L, Guid.Parse(newReference.SecretVersionId.ToString())), (pins[1].Revision, pins[1].Version));
+                    Assert.Equal(pins[0].Association, pins[1].Association);
+                    Assert.Equal(pins[0].Attempt, pins[1].Attempt);
+                    Assert.Equal(originalResourceAttempt, await ResourceAttemptAsync(read));
+                    Assert.False(await read.DurableOperationAttempts.AnyAsync(row => row.Generation > committed.Commit.Generation));
+                }
+                Assert.Equal(ownership, await Ownership());
+                var authority = restarted.Services.GetRequiredService<ISharedCredentialAdministration>();
+                Assert.Equal(SharedCredentialRevocationOutcome.Revoked, await authority.RevokeAsync(systemAccess with
+                { Slot = DeliverySlot, Use = SharedCredentialUse.ApplicationDelivery }, "original-use-revoker", default));
+                var oldDenied = await Assert.ThrowsAsync<RpcException>(async () => await delivery.DeliverAsync(request, recipient));
+                Assert.Equal(StatusCode.PermissionDenied, oldDenied.StatusCode);
+                _ = await delivery.DeliverAsync(refreshedRequest, refreshedRecipient);
+                Assert.Equal(SharedCredentialRevocationOutcome.Revoked, await authority.RevokeAsync(refreshedSystemAccess! with
+                { Slot = DeliverySlot, Use = SharedCredentialUse.ApplicationDelivery, Reference = newReference }, "current-use-revoker", default));
+                var newDenied = await Assert.ThrowsAsync<RpcException>(async () => await delivery.DeliverAsync(refreshedRequest, refreshedRecipient));
+                Assert.Equal(StatusCode.PermissionDenied, newDenied.StatusCode);
+                var revokedImpact = await afterRestart.PreviewReconfigureAsync(new() { Environment = "pilot", Applications = { "events-worker" } });
+                Assert.Equal(ReconfigureImpactStatus.Found, revokedImpact.Status);
+                Assert.Equal(ReconfigureImpactAction.Blocked, Assert.Single(revokedImpact.Applications).Action);
+                return;
+            }
+            var activeGeneration = consumerCommit.Commit.Generation;
+            if (!withWorkload)
+            {
+                const string profile = """
+                    {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfile","metadata":{"id":"worker-timeout","revision":1,"variant":"steady"},
+                     "spec":{"staticContributions":{"timeout":{"documentRef":"settings","path":"/TimeoutSeconds","value":30}}}}
+                    """;
+                Assert.Equal(ProfileStatus.Created, (await afterRestart.ImportProfileAsync(new()
+                { Payload = ByteString.CopyFromUtf8(profile) })).Status);
+                const string assignment = """
+                    {"apiVersion":"haby.dev/v1alpha1","kind":"ConfigurationProfileAssignment",
+                     "spec":{"target":{"kind":"application","applicationId":"events-worker"},
+                             "decisions":[{"kind":"use","profileRef":{"profileId":"worker-timeout","variant":"steady"}}]}}
+                    """;
+                Assert.Equal(ProfileAssignmentStatus.Created, (await afterRestart.ApplyProfileAssignmentAsync(new()
+                { Environment = "pilot", ExpectedAbsence = true, Payload = ByteString.CopyFromUtf8(assignment) })).Status);
+                var refresh = await afterRestart.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker" });
+                Assert.Equal(PlanningStatus.Planned, refresh.Status);
+                Assert.Equal(consumer, refresh.Plan.Reference);
+                Assert.Equal(export, Assert.Single(refresh.Plan.ApplicationExports));
+                Assert.Empty(refresh.Plan.Operations);
+                var accepted = await afterRestart.CommitPlanAsync(new() { PlanId = refresh.Plan.PlanId });
+                Assert.Equal(CommitStatus.Committed, accepted.Status);
+                Assert.Equal(consumerCommit.Commit.DeploymentId, accepted.Commit.DeploymentId);
+                Assert.Equal(activeGeneration + 1, accepted.Commit.Generation);
+                var refreshedExecution = await afterRestart.ExecuteGenerationAsync(new()
+                { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation });
+                Assert.Equal(GenerationExecutionStatus.Succeeded, refreshedExecution.Status);
+                Assert.False(refreshedExecution.Progress.RequiresSeparateWorkloadAdvance);
+                Assert.Equal(accepted.Commit.Generation, refreshedExecution.Progress.AppliedGeneration);
+                activeGeneration = accepted.Commit.Generation;
+                var refreshedSelector = selector.Clone();
+                refreshedSelector.Generation = activeGeneration;
+                Assert.Equal(Haby.Operator.Contracts.ConfigurationDocumentStatus.Created,
+                    (await afterRestart.MaterializeConfigurationAsync(refreshedSelector)).Status);
+                var refreshedGrant = await afterRestart.CreateConfigurationAccessAsync(new() { Selector = refreshedSelector });
+                Assert.Equal(ConfigurationAccessStatus.Created, refreshedGrant.Status);
+                var refreshedResult = await delivery.DeliverAsync(new() { RevisionId = refreshedGrant.Grant.Document.RevisionId },
+                    new Metadata { { "authorization", "Bearer " + refreshedGrant.Credential } });
+                using var refreshedJson = JsonDocument.Parse(refreshedResult.Json.Memory);
+                Assert.Equal(30, refreshedJson.RootElement.GetProperty("TimeoutSeconds"u8).GetInt32());
+                Assert.True(string.Equals(json.RootElement.GetProperty("ConnectionString"u8).GetString(),
+                    refreshedJson.RootElement.GetProperty("ConnectionString"u8).GetString(), StringComparison.Ordinal),
+                    "A configuration-only refresh must preserve the exact authorized connection.");
+                await using var verify = await factory.CreateDbContextAsync();
+                var id = Guid.Parse(consumerCommit.Commit.DeploymentId);
+                Assert.Equal(activeGeneration, await verify.ApplicationDeployments.AsNoTracking().Where(row => row.Id == id)
+                    .Select(row => row.AppliedGeneration).SingleAsync());
+                Assert.False(await verify.DurableOperationAttempts.AnyAsync(row => row.DeploymentId == id));
+                Assert.False(await verify.ActionIntents.AnyAsync(row => row.DeploymentId == id));
+                Assert.Equal(originalResourceAttempt, await ResourceAttemptAsync(verify));
+                Assert.Equal(ownership, await Ownership());
+            }
             var followup = Proposal(consumer);
             followup.Precondition = PlanningPrecondition.ExpectedGeneration;
-            followup.ExpectedGeneration = consumerCommit.Commit.Generation;
+            followup.ExpectedGeneration = activeGeneration;
             var beforeRevoke = await afterRestart.CreatePlanAsync(followup);
             Assert.Equal(PlanningStatus.Planned, beforeRevoke.Status);
             Assert.Equal(SharedCredentialRevocationOutcome.Revoked, await restarted.Services.GetRequiredService<ISharedCredentialAdministration>()
@@ -634,6 +777,187 @@ public sealed partial class ResourceReferenceKernelTests
             Assert.Equal(CommitStatus.PlanStale, stale.Status);
             var afterRevocation = await Assert.ThrowsAsync<RpcException>(async () => await delivery.DeliverAsync(request, recipient));
             Assert.Equal(StatusCode.PermissionDenied, afterRevocation.StatusCode);
+
+            async Task VerifyImpactAsync(ManifestOperator.ManifestOperatorClient previewClient, ReconfigureImpactAction expected)
+            {
+                var imported = await previewClient.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(PostgreSqlPairImportTests.Declaration("unrelated").ToJsonString()) });
+                Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+                var unrelated = imported.Created.Revision.Reference;
+                await stock!.PrepareCatalog(PostgreSqlTransportMode.Disable, null, catalog, "other");
+                foreach (var target in new[] { "pilot", "other" })
+                {
+                    var existing = await stock.ExistingPair();
+                    var input = PostgreSqlPairImportTests.DirectImportPlan(unrelated, existing);
+                    input.EnvironmentId = target;
+                    var proposed = await previewClient.CreatePlanAsync(input);
+                    Assert.Equal(PlanningStatus.Planned, proposed.Status);
+                    var committed = await previewClient.CommitPlanAsync(new() { PlanId = proposed.Plan.PlanId });
+                    Assert.Equal(CommitStatus.Committed, committed.Status);
+                    Assert.Equal(GenerationExecutionStatus.Succeeded, (await previewClient.ExecuteGenerationAsync(new()
+                    { DeploymentId = committed.Commit.DeploymentId, Generation = committed.Commit.Generation })).Status);
+                }
+                var observations = Volatile.Read(ref reads);
+                var single = await Timed(new() { Environment = "pilot", Applications = { "events-worker", "events-worker" } });
+                Assert.Equal("events-worker", Assert.Single(single.Reply.Applications).ApplicationId);
+                Assert.Equal(expected, Assert.Single(single.Reply.Applications).Action);
+                var batch = await Timed(new() { Environment = "pilot", Provider = "shared.primary" });
+                Assert.Equal(new[] { "events-api", "events-worker" }, batch.Reply.Applications.Select(item => item.ApplicationId));
+                var consumer = batch.Reply.Applications.Single(item => item.ApplicationId == "events-worker");
+                Assert.Equal(expected, consumer.Action);
+                Assert.Contains("export-connection-changed", consumer.Reasons);
+                Assert.Equal(ReconfigureImpactAction.Current, batch.Reply.Applications.Single(item => item.ApplicationId == "events-api").Action);
+                Assert.Equal(single.Count, batch.Count);
+                var byProviderName = await Timed(new() { Environment = "pilot", Provider = "shared" });
+                Assert.Equal(batch.Reply, byProviderName.Reply);
+                var warmSingle = await Timed(new() { Environment = "pilot", Applications = { "events-worker" } });
+                var warmBatch = await Timed(new() { Environment = "pilot", Provider = "shared.primary" });
+                Assert.Equal(warmSingle.Count, warmBatch.Count);
+                output.WriteLine(FormattableString.Invariant($"Impact preview initial single: {single.Count} SQL commands, {single.Elapsed.TotalMilliseconds:F3} ms; owner+consumer: {batch.Count} commands, {batch.Elapsed.TotalMilliseconds:F3} ms."));
+                output.WriteLine(FormattableString.Invariant($"Impact preview warm single: {warmSingle.Count} SQL commands, {warmSingle.Elapsed.TotalMilliseconds:F3} ms; owner+consumer: {warmBatch.Count} commands, {warmBatch.Elapsed.TotalMilliseconds:F3} ms."));
+                var all = await Timed(new() { Environment = "pilot", All = true });
+                Assert.Equal(new[] { "events-api", "events-worker", "unrelated" }, all.Reply.Applications.Select(item => item.ApplicationId));
+                var other = await Timed(new() { Environment = "other", All = true });
+                Assert.Equal("unrelated", Assert.Single(other.Reply.Applications).ApplicationId);
+                Assert.Empty((await Timed(new() { Environment = "other", Provider = "shared.primary" })).Reply.Applications);
+                Assert.Equal(observations, Volatile.Read(ref reads));
+                if (stockConsumer)
+                {
+                    // A distinct Applied local-pair Application now accepts its first exported Binding.
+                    // Its pending desired export, absent from Applied, must be included by Provider selection.
+                    var firstExport = PostgreSqlPairImportTests.Declaration("unrelated");
+                    firstExport["applicationVersion"] = "v2";
+                    firstExport["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!["store"] =
+                        JsonNode.Parse(consumerManifest)!["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!["store"]!.DeepClone();
+                    var pendingSource = await previewClient.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(firstExport.ToJsonString()) });
+                    Assert.Equal(ImportReply.OutcomeOneofCase.Created, pendingSource.OutcomeCase);
+                    var pendingPlan = await previewClient.CreatePlanAsync(new()
+                    {
+                        EnvironmentId = "pilot",
+                        Reference = pendingSource.Created.Revision.Reference,
+                        Precondition = PlanningPrecondition.ExpectedGeneration,
+                        ExpectedGeneration = 1
+                    });
+                    Assert.Equal(PlanningStatus.Planned, pendingPlan.Status);
+                    Assert.Single(pendingPlan.Plan.ApplicationExports);
+                    var pendingCommit = await previewClient.CommitPlanAsync(new() { PlanId = pendingPlan.Plan.PlanId });
+                    Assert.Equal(CommitStatus.Committed, pendingCommit.Status);
+                    var preparedReads = Volatile.Read(ref reads);
+                    var pendingImpact = await Timed(new() { Environment = "pilot", Provider = "shared.primary" });
+                    var pendingConsumer = Assert.Single(pendingImpact.Reply.Applications, item => item.ApplicationId == "unrelated");
+                    Assert.Equal(ReconfigureImpactAction.Pending, pendingConsumer.Action);
+                    Assert.Equal((1L, 2L), (pendingConsumer.AppliedGeneration, pendingConsumer.DesiredGeneration));
+                    Assert.Equal(preparedReads, Volatile.Read(ref reads));
+                }
+
+                async Task<(PreviewReconfigureReply Reply, int Count, TimeSpan Elapsed)> Timed(PreviewReconfigureRequest query)
+                {
+                    impactReads.Count = 0;
+                    impactReads.Active = true;
+                    var started = System.Diagnostics.Stopwatch.StartNew();
+                    try
+                    {
+                        var response = await previewClient.PreviewReconfigureAsync(query);
+                        Assert.Equal(ReconfigureImpactStatus.Found, response.Status);
+                        Assert.False(response.ToString().Contains(password, StringComparison.Ordinal), "Impact disclosed credential material.");
+                        return (response, impactReads.Count, started.Elapsed);
+                    }
+                    finally { impactReads.Active = false; }
+                }
+            }
+
+            async Task<SecretRef> RefreshSharedOwnerAsync(ManifestOperator.ManifestOperatorClient ownerClient, IServiceProvider? configuredHost = null)
+            {
+                configuredHost ??= host.Services;
+                var earlierImpact = await ownerClient.PreviewReconfigureAsync(new() { Environment = "pilot", Applications = { "events-worker" } });
+                Assert.Equal(ReconfigureImpactStatus.Found, earlierImpact.Status);
+                var earlierExpectation = Expectation(Assert.Single(earlierImpact.Applications));
+                Assert.False(Assert.Single(earlierExpectation.Owners).RequiresRefresh);
+                var earlier = await ownerClient.CreatePlanAsync(new()
+                {
+                    EnvironmentId = "pilot",
+                    InstalledApplicationId = "events-worker",
+                    ReconfigureExpectation = earlierExpectation
+                });
+                Assert.Equal(PlanningStatus.Planned, earlier.Status);
+                var replacement = await ownerClient.CreateSecretAsync(new()
+                {
+                    Environment = "pilot", Name = "shared-successor", Purpose = "SharedApplicationCredential",
+                    RequestId = Guid.NewGuid().ToString("D"), Material = ByteString.CopyFromUtf8(password)
+                });
+                Assert.Equal(SecretStatus.Created, replacement.Status);
+                var nextDeclaration = declaration.DeepClone();
+                nextDeclaration["spec"]!["revision"] = 2;
+                nextDeclaration["spec"]!["secretRefs"]!["application"]!["secretName"] = "shared-successor";
+                nextDeclaration["spec"]!["secretRefs"]!["system"]!["secretName"] = "shared-successor";
+                var providerUpdate = await ownerClient.ApplyProviderAsync(new() { Declaration = ByteString.CopyFromUtf8(nextDeclaration.ToJsonString()) });
+                Assert.Equal(ProviderStatus.Created, providerUpdate.Status);
+                var revisionTwo = ProviderConfigurationRevisionNumber.Create(2);
+                var newReference = Secret(replacement.Secret.SecretId, Assert.Single(replacement.Secret.Versions).VersionId);
+                refreshedSystemAccess = systemAccess! with { Revision = revisionTwo, Reference = newReference };
+                Assert.Equal(ProviderAccessStatus.Changed, (await ownerClient.SetProviderAliasAsync(new()
+                {
+                    Environment = "pilot", Alias = "shared.primary", Expected = new() { Name = "shared", Revision = 1 },
+                    Target = new() { Name = "shared", Revision = 2 }
+                })).Status);
+                await using (var read = await configuredHost.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+                    Assert.True(await PostgreSqlConfigurationApplicationAuthorization.HasUseAsync(read, refreshedSystemAccess! with
+                    { Slot = DeliverySlot, Use = SharedCredentialUse.ApplicationDelivery }, default));
+                using (var systemMaterial = await configuredHost.GetRequiredService<ISharedCredentialSystemAccess>()
+                    .ResolveAsync(refreshedSystemAccess!, 128, default)) Assert.NotNull(systemMaterial);
+                var beforeOwner = await ownerClient.PreviewReconfigureAsync(new() { Environment = "pilot", Provider = "shared.primary" });
+                Assert.Equal(ReconfigureImpactStatus.Found, beforeOwner.Status);
+                Assert.Equal(ReconfigureImpactAction.Unknown, beforeOwner.Applications.Single(item => item.ApplicationId == "events-worker").Action);
+                Assert.Contains("export-owner-refresh-required", beforeOwner.Applications.Single(item => item.ApplicationId == "events-worker").Reasons);
+                var expectedOwner = Expectation(beforeOwner.Applications.Single(item => item.ApplicationId == "events-api"));
+                var expectedConsumer = Expectation(beforeOwner.Applications.Single(item => item.ApplicationId == "events-worker"));
+                var prerequisite = Assert.Single(expectedConsumer.Owners);
+                Assert.Equal("events-api", prerequisite.ApplicationId);
+                Assert.Equal(committed.Commit.DeploymentId, prerequisite.DeploymentId);
+                Assert.Equal(committed.Commit.Generation, prerequisite.AppliedGeneration);
+                Assert.True(prerequisite.RequiresRefresh);
+                var ownerPlan = await ownerClient.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-api", ReconfigureExpectation = expectedOwner });
+                Assert.Equal(PlanningStatus.Planned, ownerPlan.Status);
+                Assert.Empty(ownerPlan.Plan.Operations);
+                var ownerUpdate = await ownerClient.CommitPlanAsync(new() { PlanId = ownerPlan.Plan.PlanId });
+                Assert.Equal(CommitStatus.Committed, ownerUpdate.Status);
+                Assert.Equal(committed.Commit.DeploymentId, ownerUpdate.Commit.DeploymentId);
+                Assert.Equal(committed.Commit.Generation + 1, ownerUpdate.Commit.Generation);
+                Assert.Equal(GenerationExecutionStatus.Succeeded, (await ownerClient.ExecuteGenerationAsync(new()
+                { DeploymentId = ownerUpdate.Commit.DeploymentId, Generation = ownerUpdate.Commit.Generation })).Status);
+                // The original batch expectation cannot silently follow the owner's new Applied generation.
+                // Only the exact successful owner result supplies the revised prerequisite for the next Plan.
+                var earlierCommit = await ownerClient.CommitPlanAsync(new() { PlanId = earlier.Plan.PlanId });
+                Assert.Equal(CommitStatus.PlanStale, earlierCommit.Status);
+                Assert.Equal(CommitPlanStaleReason.FrozenInputsChanged, earlierCommit.StaleReason);
+                var staleExpectation = expectedConsumer.Clone();
+                staleExpectation.Owners[0].RequiresRefresh = false;
+                await using (var read = await configuredHost.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+                {
+                    var plans = await read.DurablePlans.CountAsync();
+                    var attempts = await read.DurableOperationAttempts.CountAsync();
+                    var staleConsumer = await ownerClient.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "events-worker", ReconfigureExpectation = staleExpectation });
+                    Assert.Equal(PlanningStatus.PlanStale, staleConsumer.Status);
+                    Assert.Equal(plans, await read.DurablePlans.CountAsync());
+                    Assert.Equal(attempts, await read.DurableOperationAttempts.CountAsync());
+                }
+                refreshedConsumerExpectation = staleExpectation.Clone();
+                refreshedConsumerExpectation.Owners[0].AppliedGeneration = ownerUpdate.Commit.Generation;
+                return newReference;
+            }
+
+            static Haby.Operator.Contracts.ReconfigurePlanExpectation Expectation(Haby.Operator.Contracts.ReconfigureApplicationImpact impact)
+            {
+                Assert.Equal(64, impact.SelectionToken.Length);
+                var result = new Haby.Operator.Contracts.ReconfigurePlanExpectation
+                {
+                    DeploymentId = impact.DeploymentId,
+                    AppliedGeneration = impact.AppliedGeneration,
+                    Revision = impact.TargetRevision.Clone(),
+                    SelectionToken = impact.SelectionToken
+                };
+                result.Owners.AddRange(impact.Owners.Select(owner => owner.Clone()));
+                return result;
+            }
 
             async Task RaceRemovalAsync(bool acceptConsumerFirst, string consumerPlan)
             {
@@ -765,6 +1089,30 @@ public sealed partial class ResourceReferenceKernelTests
         }
     }
 
+    private sealed class ImpactReadCounter : DbCommandInterceptor
+    {
+        internal bool Active;
+        internal int Count;
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (Active)
+            {
+                Count++;
+                Assert.StartsWith("SELECT", command.CommandText.TrimStart(), StringComparison.Ordinal);
+                Assert.DoesNotContain("secret_payloads", command.CommandText);
+                Assert.DoesNotContain("configuration_documents", command.CommandText);
+            }
+            return ValueTask.FromResult(result);
+        }
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            Assert.False(Active, "Impact issued a non-query command.");
+            return ValueTask.FromResult(result);
+        }
+    }
+
     private sealed class ExportCommitGate : DbCommandInterceptor
     {
         private int arrivals;
@@ -803,14 +1151,24 @@ public sealed partial class ResourceReferenceKernelTests
         Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe) : IDurableResourceReuseVerifier
     {
         public DurableActionAdmissionKey Key => DeliveryAction(ResourceAcquisitionMode.ImportUseAndRetain).Admission;
+        public bool SupportsProviderRevision(DurableActionAdmissionKey admission) => admission == Key;
 
-        public async ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original,
-            ResourceObservationReceipt receipt, CancellationToken cancellationToken)
+        public ValueTask<ResourceReuseValidationStatus> VerifyProviderRevisionAsync(IReadOnlyList<AcceptedOperation> members,
+            ResourceObservationReceipt receipt, ExactProviderResolution target, CancellationToken cancellationToken,
+            SecretRef? credential = null, SecretMaterial? candidate = null) =>
+            members is [var original] && credential is null && candidate is null && original.Provider.Instance == target.Instance &&
+                original.Provider.Alias == target.Alias && original.Provider.Environment == target.Environment && original.Provider.Implementation == target.Implementation
+                ? VerifyAsync(original, receipt, target, cancellationToken) : ValueTask.FromResult(ResourceReuseValidationStatus.InputUnavailable);
+
+        public ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original,
+            ResourceObservationReceipt receipt, CancellationToken cancellationToken) => VerifyAsync(original, receipt, original.Provider, cancellationToken);
+
+        private async ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original,
+            ResourceObservationReceipt receipt, ExactProviderResolution provider, CancellationToken cancellationToken)
         {
             if (!new SharedDatabaseEvidence(ResourceAcquisitionMode.ImportUseAndRetain).ValidateObservationEvidence(original, receipt.Evidence) ||
                 DecodeSharedOutput(new(DeliveryOutput.Contract, DeliveryOutput.Key, receipt.Evidence.Json)) is not { } expected)
                 return ResourceReuseValidationStatus.InputUnavailable;
-            var provider = original.Provider;
             var store = services.GetRequiredService<IProviderConfigurationStore>();
             var configuration = await store.FindRevisionAsync<SharedDatabaseConfiguration>(provider.Environment,
                 provider.Instance, provider.Configuration, cancellationToken);

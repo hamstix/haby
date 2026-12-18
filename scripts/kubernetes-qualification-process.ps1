@@ -30,6 +30,22 @@ function Get-QualificationApiReadyFailure($Probe, [string]$ProcessDiagnostic) {
         default {return 'unknown'}
     }
 }
+function Get-QualificationReadinessContainerState($Inspection, [string]$Run) {
+    if($null -eq $Inspection -or $Inspection.ExitCode -isnot [int]){return 'unavailable'}
+    if($Inspection.ExitCode -ne 0){
+        if($Inspection.Output -ceq '' -and $Inspection.Error -is [string] -and $Inspection.Error.Length -le 512){
+            $line=$Inspection.Error.TrimEnd("`r","`n")
+            if($line -cin @("Error: No such object: $Run","Error: No such container: $Run")){return 'missing'}
+        }
+        return 'unavailable'
+    }
+    if($Inspection.Error -cne '' -or $Inspection.Output -isnot [string] -or $Inspection.Output.Length -gt 512){return 'unavailable'}
+    try{$fields=ConvertFrom-Json -InputObject $Inspection.Output -NoEnumerate -ErrorAction Stop}catch{return 'unavailable'}
+    if($fields -isnot [array] -or $fields.Count -ne 4 -or @($fields | Where-Object {$_ -isnot [string]}).Count -ne 0 -or
+        $fields[0] -cne ('/'+$Run) -or $fields[1] -cnotmatch '^[a-f0-9]{64}$' -or $fields[2] -cne $Run){return 'unavailable'}
+    if($fields[3] -cin @('running','exited')){return $fields[3]}
+    return 'unavailable'
+}
 function Wait-QualificationOutput([Threading.Tasks.Task[]]$Tasks,[Diagnostics.Stopwatch]$Clock) {
     if(![Threading.Tasks.Task]::WaitAll($Tasks,5000)){throw (New-QualificationProcessFailure 'output-drain-deadline' $Clock.ElapsedMilliseconds)}
 }

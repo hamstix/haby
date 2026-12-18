@@ -1,0 +1,262 @@
+using System.Net;
+using System.Text.Json;
+using Grpc.Core;
+using Haby.Operator.Contracts;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace Haby.Cli.Tests;
+
+public sealed partial class CliLoopbackTests
+{
+    [Fact]
+    public async Task Reconfigure_uses_the_installed_revision_and_stops_before_any_uncertain_repeat()
+    {
+        var registry = new ReconfigureRegistry();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0,
+            listen => listen.Protocols = HttpProtocols.Http2));
+        builder.Services.AddGrpc();
+        builder.Services.AddSingleton(registry);
+        await using var host = builder.Build();
+        host.MapGrpcService<ReconfigureRegistry>();
+        await host.StartAsync();
+        var config = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(config, $"""
+                formatVersion: 1
+                currentContext: chosen
+                instances:
+                  local:
+                    endpoint: {host.Urls.Single()}
+                contexts:
+                  chosen:
+                    instance: local
+                    environmentId: pilot
+                """);
+            var binary = AotBinary();
+            foreach (var executable in binary is null ? new string?[] { null } : [null, binary])
+            {
+                foreach (var selector in new[] { new[] { "--all" }, new[] { "--profile", "logging" }, new[] { "--provider", "primary" }, new[] { "orders", "orders" } })
+                {
+                    registry.Calls.Clear();
+                    var preview = await RunProfileCommandAsync(["reconfigure", .. selector, "--preview", "--config", config, "-o", "json"], executable);
+                    Assert.Equal(0, preview.Exit);
+                    Assert.Equal(["preview"], registry.Calls);
+                    using var document = JsonDocument.Parse(preview.Output);
+                    Assert.Equal("refresh", document.RootElement.GetProperty("data"u8).GetProperty("applications"u8)[0].GetProperty("action"u8).GetString());
+                }
+                registry.Calls.Clear();
+                var textPreview = await RunProfileCommandAsync(["reconfigure", "orders", "--preview", "--config", config], executable);
+                Assert.Equal(0, textPreview.Exit);
+                Assert.Equal(["preview"], registry.Calls);
+                Assert.Contains("logging (component) normal", textPreview.Output);
+                registry.Calls.Clear();
+                var unsupported = await RunProfileCommandAsync(["reconfigure", "orders", "--all", "--config", config], executable);
+                Assert.Equal(CliApplication.UsageError, unsupported.Exit);
+                Assert.Empty(registry.Calls);
+
+                var desired = await Invoke("workload");
+                Assert.Equal(0, desired.Exit);
+                Assert.Equal(["plan", "commit", "execute", "submit", "wait"], registry.Calls);
+                using (var json = JsonDocument.Parse(desired.Output))
+                    Assert.Equal("applied", json.RootElement.GetProperty("data"u8).GetProperty("status"u8).GetString());
+
+                var current = await Invoke("unchanged");
+                Assert.Equal(0, current.Exit);
+                Assert.Equal(["plan", "commit"], registry.Calls);
+
+                var configured = await Invoke("configuration-only");
+                Assert.Equal(0, configured.Exit);
+                Assert.Equal(["plan", "commit", "execute"], registry.Calls);
+
+                var replacement = await Invoke("replacement");
+                Assert.Equal(0, replacement.Exit);
+                Assert.Equal(["plan", "commit", "execute"], registry.Calls);
+                Assert.DoesNotContain("private-renewal-input", replacement.Output + replacement.Error);
+                var ignored = await Invoke("replacement-ignored");
+                Assert.Equal(CliApplication.TransportError, ignored.Exit);
+                Assert.Equal(["plan", "commit"], registry.Calls);
+                Assert.DoesNotContain("private-renewal-input", ignored.Output + ignored.Error);
+
+                var retained = await Invoke("retained-only");
+                Assert.Equal(0, retained.Exit);
+                Assert.Equal(["plan", "commit", "execute", "submit", "wait"], registry.Calls);
+                using (var json = JsonDocument.Parse(retained.Output))
+                    Assert.Equal(2, json.RootElement.GetProperty("data"u8).GetProperty("retainedWorkloads"u8).GetInt32());
+
+                var pending = await Invoke("pending");
+                Assert.Equal(1, pending.Exit);
+                Assert.Equal(["plan"], registry.Calls);
+
+                var stale = await Invoke("stale");
+                Assert.Equal(1, stale.Exit);
+                Assert.Equal(["plan", "commit"], registry.Calls);
+
+                var lost = await Invoke("lost");
+                Assert.Equal(CliApplication.TransportError, lost.Exit);
+                Assert.Equal(["plan", "commit", "execute", "submit"], registry.Calls);
+                Assert.DoesNotContain("private-transport-detail", lost.Error);
+                Assert.DoesNotContain("private-transport-detail", lost.Output);
+
+                async Task<(int Exit, string Output, string Error)> Invoke(string scenario)
+                {
+                    registry.Scenario = scenario;
+                    registry.Calls.Clear();
+                    string[] args = ["reconfigure", "orders", "--config", config, "-o", "json"];
+                    return scenario.StartsWith("replacement", StringComparison.Ordinal)
+                        ? await RunProfileCommandAsync([.. args, "--replace-imported-login", "app-login", "--expected-applied-generation", "6", "--stdin"],
+                            executable, "private-renewal-input"u8.ToArray())
+                        : await RunProfileCommandAsync(args, executable);
+                }
+            }
+        }
+        finally { File.Delete(config); }
+    }
+
+    private sealed class ReconfigureRegistry : ManifestOperator.ManifestOperatorBase
+    {
+        private const string Plan = "019a2b70-1234-7123-8123-123456789ab1";
+        private const string Deployment = "019a2b70-1234-7123-8123-123456789ab2";
+        private const string Application = "019a2b70-1234-7123-8123-123456789ab3";
+        internal string Scenario { get; set; } = "";
+        internal List<string> Calls { get; } = [];
+
+        public override Task<PreviewReconfigureReply> PreviewReconfigure(PreviewReconfigureRequest request, ServerCallContext context)
+        {
+            Calls.Add("preview");
+            Assert.Equal("pilot", request.Environment);
+            Assert.Equal(1, (request.All ? 1 : 0) + (request.Applications.Count > 0 ? 1 : 0) + (request.Profile.Length > 0 ? 1 : 0) + (request.Provider.Length > 0 ? 1 : 0));
+            Assert.True(request.All || request.Applications.SequenceEqual(["orders"]) || request.Profile == "logging" || request.Provider == "primary");
+            return Task.FromResult(new PreviewReconfigureReply
+            {
+                Status = ReconfigureImpactStatus.Found,
+                Applications = { new ReconfigureApplicationImpact { ApplicationId = "orders", AppliedGeneration = 6, DesiredGeneration = 6, Action = ReconfigureImpactAction.Refresh,
+                    Components = { new ReconfigureComponentImpact { Component = "api", Action = ReconfigureImpactAction.Current,
+                        CurrentProfiles = { new ProfileInspectionSelection { ProfileId = "logging", Scope = "component", Variant = "normal", Revision = 1, Winning = true } } } } } }
+            });
+        }
+
+        public override Task<PlanningReply> CreatePlan(CreatePlanRequest request, ServerCallContext context)
+        {
+            Calls.Add("plan");
+            Assert.Equal("pilot", request.EnvironmentId);
+            Assert.Null(request.Reference);
+            Assert.Null(request.Version);
+            Assert.Equal("orders", request.InstalledApplicationId);
+            Assert.Equal(PlanningPrecondition.Unspecified, request.Precondition);
+            Assert.False(request.HasExpectedGeneration);
+            if (Scenario.StartsWith("replacement", StringComparison.Ordinal))
+            {
+                Assert.Equal("app-login", request.CredentialReplacement.Resource);
+                Assert.Equal(6L, request.CredentialReplacement.ExpectedAppliedGeneration);
+                Assert.True(request.CredentialReplacement.ProtectedMaterial.Span.SequenceEqual("private-renewal-input"u8));
+            }
+            else Assert.Null(request.CredentialReplacement);
+            if (Scenario == "pending") return Task.FromResult(new PlanningReply { Status = PlanningStatus.DeploymentPending });
+            return Task.FromResult(new PlanningReply
+            {
+                Status = PlanningStatus.Planned,
+                Plan = new()
+                {
+                    PlanId = Plan,
+                    EnvironmentId = "pilot",
+                    Reference = new() { ApplicationRecordId = Application, RevisionNumber = 4 },
+                    Precondition = PlanningPrecondition.ExpectedGeneration,
+                    ExpectedGeneration = 6
+                }
+            });
+        }
+
+        public override Task<CommitReply> CommitPlan(PlanRequest request, ServerCallContext context)
+        {
+            Calls.Add("commit");
+            Assert.Equal(Plan, request.PlanId);
+            if (Scenario == "stale") return Task.FromResult(new CommitReply { Status = CommitStatus.PlanStale });
+            return Task.FromResult(new CommitReply
+            {
+                Status = CommitStatus.Committed,
+                Commit = new() { PlanId = Plan, DeploymentId = Deployment, Generation = Scenario is "unchanged" or "replacement-ignored" ? 6 : 7 }
+            });
+        }
+
+        public override Task<GenerationExecutionReply> ExecuteGeneration(GenerationRequest request, ServerCallContext context)
+        {
+            Calls.Add("execute");
+            Assert.Equal(Deployment, request.DeploymentId);
+            Assert.Equal(7, request.Generation);
+            var configurationOnly = Scenario is "configuration-only" or "replacement";
+            var progress = new GenerationProgress
+            {
+                DeploymentId = Deployment,
+                Generation = 7,
+                DesiredGeneration = 7,
+                RequiresSeparateWorkloadAdvance = !configurationOnly
+            };
+            if (configurationOnly) progress.AppliedGeneration = 7;
+            return Task.FromResult(new GenerationExecutionReply
+            {
+                Status = configurationOnly ? GenerationExecutionStatus.Succeeded : GenerationExecutionStatus.ResourcesReady,
+                Progress = progress
+            });
+        }
+
+        public override Task<WorkloadSubmissionReply> SubmitGeneration(GenerationRequest request, ServerCallContext context)
+        {
+            Calls.Add("submit");
+            Assert.Equal(Deployment, request.DeploymentId);
+            Assert.Equal(7, request.Generation);
+            if (Scenario == "lost") throw new RpcException(new Status(StatusCode.Unavailable, "private-transport-detail"));
+            return Task.FromResult(new WorkloadSubmissionReply
+            {
+                Outcome = "submitted",
+                Progress = new()
+                {
+                    DeploymentId = Deployment,
+                    Generation = 7,
+                    DesiredGeneration = 7,
+                    Submission = "submitted",
+                    SubmittedId = Plan,
+                    ResourcesReadyId = Deployment,
+                    Members = { Scenario == "retained-only" ? [] : new[] { new WorkloadSubmissionMember
+                        { Component = "api", Workload = "main", Submission = "confirmed" } } },
+                    Completed = Scenario == "retained-only" ? 0 : 1,
+                    Total = Scenario == "retained-only" ? 0 : 1,
+                    RetainedWorkloads = Scenario == "retained-only" ? 2 : 1
+                }
+            });
+        }
+
+        public override Task<GenerationReadinessReply> WaitGeneration(GenerationWaitRequest request, ServerCallContext context)
+        {
+            Calls.Add("wait");
+            Assert.Equal(Deployment, request.DeploymentId);
+            Assert.Equal(7, request.Generation);
+            return Task.FromResult(new GenerationReadinessReply
+            {
+                RequestId = request.RequestId,
+                CurrentApplied = true,
+                AppliedGeneration = 7,
+                CurrentReady = true,
+                Outcome = "observed",
+                CompletionReason = "applied",
+                RetirementCompleted = true,
+                OriginalRequestReady = true,
+                OriginalRequestApplied = true,
+                Stop = "Complete",
+                RetirementId = Application,
+                SubmittedId = Plan,
+                SavedReadyId = Deployment,
+                RetainedWorkloads = Scenario == "retained-only" ? 2 : 1,
+                Total = Scenario == "retained-only" ? 0 : 1,
+                Members = { Scenario == "retained-only" ? [] : new[] { new GenerationReadinessMember
+                    { Subject = "Workload/api/main", AttemptId = Plan, DeadlineUtc = "2026-12-17T00:00:00Z",
+                        Outcome = "Ready", Budget = "Active", Code = "ready" } } }
+            });
+        }
+    }
+}

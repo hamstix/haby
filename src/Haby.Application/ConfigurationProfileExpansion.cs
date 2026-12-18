@@ -110,10 +110,12 @@ public sealed class ProfileExpansionResult
             .ThenBy(x => x.Path, StringComparer.Ordinal).ThenBy(x => x.Code, StringComparer.Ordinal).ThenBy(x => x.Source, StringComparer.Ordinal).ToArray();
         ErrorCount = ordered.Length;
         Diagnostics = ordered.Take(100).ToImmutableArray();
-        Layouts = ErrorCount == 0 ? layouts.OrderBy(x => x.Component.Value, StringComparer.Ordinal).ToImmutableArray() : null;
+        ExaminedLayouts = layouts.OrderBy(x => x.Component.Value, StringComparer.Ordinal).ToImmutableArray();
+        Layouts = ErrorCount == 0 ? ExaminedLayouts : null;
     }
     public bool IsSuccess => Layouts is not null;
     public IReadOnlyList<EffectiveComponentLayout>? Layouts { get; }
+    internal IReadOnlyList<EffectiveComponentLayout> ExaminedLayouts { get; }
     public IReadOnlyList<ProfileExpansionDiagnostic> Diagnostics { get; }
     public int ErrorCount { get; }
     public bool IsTruncated => ErrorCount > Diagnostics.Count;
@@ -129,7 +131,14 @@ public sealed class ConfigurationProfileExpander(ConfigurationProfileCatalog cat
 
     internal ProfileExpansionResult Expand(IEnumerable<ProfileDecision> environment, IEnumerable<ProfileDecision> application,
         IEnumerable<ProfileComponentInput> components, IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets,
-        IReadOnlyList<ApplicationExportSource> exports)
+        IReadOnlyList<ApplicationExportSource> exports) => ExpandCore(environment, application, components, frozenSecrets, exports, inspect: false);
+
+    internal ProfileExpansionResult Inspect(IEnumerable<ProfileDecision> environment, IEnumerable<ProfileDecision> application,
+        IEnumerable<ProfileComponentInput> components) => ExpandCore(environment, application, components, null, [], inspect: true);
+
+    private ProfileExpansionResult ExpandCore(IEnumerable<ProfileDecision> environment, IEnumerable<ProfileDecision> application,
+        IEnumerable<ProfileComponentInput> components, IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets,
+        IReadOnlyList<ApplicationExportSource> exports, bool inspect)
     {
         var environmentInputs = environment.ToImmutableArray();
         var applicationInputs = application.ToImmutableArray();
@@ -159,10 +168,20 @@ public sealed class ConfigurationProfileExpander(ConfigurationProfileCatalog cat
             var requests = new List<ProfileBindingRenderRequest>();
             foreach (var decision in effective.Values.OrderBy(x => x.Decision.ProfileId.Value, StringComparer.Ordinal))
             {
+                if (decision.Decision is ProfileDecision.SelectVariant)
+                {
+                    Error("profile.variant.unresolved", source: decision.Decision.ProfileId.Value);
+                    continue;
+                }
                 if (decision.Decision is not ProfileDecision.Use use) continue;
                 if (_catalog.Find(use.Reference) is not { } profile)
                 {
                     Error("profile.revision.not-found", source: use.Reference.ProfileId.Value);
+                    continue;
+                }
+                if (use.Variant is not null && use.Variant != profile.Variant)
+                {
+                    Error("profile.variant.mismatch", source: use.Reference.ProfileId.Value);
                     continue;
                 }
                 foreach (var document in profile.Documents) documents.Add(new(document, new(profile.Reference, document.Id)));
@@ -196,7 +215,7 @@ public sealed class ConfigurationProfileExpander(ConfigurationProfileCatalog cat
             {
                 if (!Ordinary(contribution.Contribution.Value)) Error("profile.value.unsupported", contribution.Contribution.Document.Value, source: Source(contribution.Origin));
                 foreach (var projection in contribution.Contribution.SecretProjections)
-                    if (frozenSecrets is null || !frozenSecrets.ContainsKey(projection.SecretRef))
+                    if (!inspect && (frozenSecrets is null || !frozenSecrets.ContainsKey(projection.SecretRef)))
                         Error("profile.secret-reference.unavailable", contribution.Contribution.Document.Value, projection.Path, Source(contribution.Origin));
             }
             foreach (var slot in input.Component.Bindings.Where(x => x.Value.ConfigurationSlot is not null)
@@ -241,7 +260,7 @@ public sealed class ConfigurationProfileExpander(ConfigurationProfileCatalog cat
             void AddRequest(ManifestLocalId id, NormalizedBinding binding, ManifestLocalId? slot, ConfigurationRendererId renderer,
                 ConfigurationObject defaults, IEnumerable<ProfileProjection> projections, ConfigurationLayoutOrigin origin)
             {
-                if (binding.Target is NormalizedApplicationExportTarget target && !exports.Any(source => source.Matches(target)))
+                if (!inspect && binding.Target is NormalizedApplicationExportTarget target && !exports.Any(source => source.Matches(target)))
                     Error("profile.binding.unsupported", source: id.Value);
                 if (!Ordinary(binding.Options)) Error("profile.value.unsupported", source: id.Value);
                 var options = defaults.Members.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);

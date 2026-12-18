@@ -53,13 +53,48 @@ internal static class ConfigurationPlanningCapture
         return result;
     }
 
+    internal static async Task<IReadOnlyList<ConfigurationPlanningScope>> ReadInspectionScopesAsync(ManifestCatalogDbContext context,
+        EnvironmentMetadata environment, NormalizedApplicationManifest manifest, CancellationToken token)
+    {
+        var components = manifest.Spec.Components.Keys.Select(id => id.Value).ToArray();
+        var application = manifest.ApplicationId.Value;
+        var id = Guid.Parse(environment.RecordId.ToString());
+        var rows = await context.ProfileAssignments.AsNoTracking().Where(row => row.EnvironmentRecordId == id &&
+            (row.TargetKind == "environment" || row.ApplicationId == application &&
+                (row.TargetKind == "application" || row.TargetKind == "component" && components.Contains(row.ComponentRef))))
+            .ToArrayAsync(token);
+        var index = rows.ToDictionary(row => (row.TargetKind, row.ApplicationId, row.ComponentRef));
+        return MaterializeInspectionScopes(environment, manifest, index);
+    }
+
+    internal static IReadOnlyList<ConfigurationPlanningScope> MaterializeInspectionScopes(EnvironmentMetadata environment,
+        NormalizedApplicationManifest manifest, IReadOnlyDictionary<(string, string, string), ProfileAssignmentRow> index)
+    {
+        var targets = ConfigurationPlanningSnapshot.Targets(manifest);
+        return [.. targets.Select(target =>
+        {
+            var stored = index.TryGetValue(Key(target), out var row) ? PostgreSqlProfileAssignmentStore.Rehydrate(row, environment, target) : null;
+            return new ConfigurationPlanningScope(target, stored?.Token, stored?.Declaration ?? new(target, []));
+        })];
+    }
+
     internal static async Task<(ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion)> CaptureAsync(
         ManifestCatalogDbContext context, EnvironmentMetadata environment, ManifestRevisionRef revision,
         NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null,
         IReadOnlyList<ApplicationExportSource>? exports = null)
     {
-        var (resolved, expansion, _) = await ResolveAsync(context, environment, revision, manifest, exports, token);
-        return resolved is null ? (null, expansion) : ConfigurationPlanningSnapshot.Bind(resolved, rendering, frozenPins, producers);
+        var (snapshot, expansion, _) = await CaptureWithParameterTokenAsync(context, environment, revision, manifest, token, rendering, frozenPins, producers, exports);
+        return (snapshot, expansion);
+    }
+
+    internal static async Task<(ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion, AssignmentToken? ParameterToken)> CaptureWithParameterTokenAsync(
+        ManifestCatalogDbContext context, EnvironmentMetadata environment, ManifestRevisionRef revision,
+        NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null,
+        IReadOnlyList<DurableOperationNode>? producers = null, IReadOnlyList<ApplicationExportSource>? exports = null)
+    {
+        var (resolved, expansion, parameterToken) = await ResolveAsync(context, environment, revision, manifest, exports, token);
+        var result = resolved is null ? (Snapshot: (ConfigurationPlanningSnapshot?)null, Expansion: expansion) : ConfigurationPlanningSnapshot.Bind(resolved, rendering, frozenPins, producers);
+        return (result.Snapshot, result.Expansion, parameterToken);
     }
 
     internal static async Task<(ConfigurationPlanningSnapshot.Resolved? Inputs, ProfileExpansionResult Expansion, AssignmentToken? ParameterToken)> ResolveAsync(
@@ -71,15 +106,9 @@ internal static class ConfigurationPlanningCapture
         var parameters = ResolveParameters(manifest, environment, state);
         if (parameters.Diagnostics.Count > 0) return (null, new([], parameters.Diagnostics), state?.Token);
         var scopes = await ReadScopesAsync(context, environment, manifest, token);
-        var profiles = new List<ConfigurationProfileRevision>();
-        foreach (var reference in scopes.SelectMany(x => x.Declaration.Decisions).OfType<ProfileDecision.Use>()
-            .Select(x => x.Reference).Distinct())
-        {
-            var row = await context.ProfileRevisions.AsNoTracking().SingleOrDefaultAsync(x =>
-                x.ProfileId == reference.ProfileId.Value && x.Revision == reference.Revision, token);
-            if (row is null) throw new InvalidDataException("Selected Profile revision is unavailable.");
-            profiles.Add(ProfileSnapshotCodec.Decode(row.Snapshot, row.ProfileId, row.Revision, row.SnapshotFormatVersion, row.ModelVersion));
-        }
+        var references = scopes.SelectMany(x => x.Declaration.Decisions).OfType<ProfileDecision.Use>()
+            .Select(x => x.Reference).Distinct().ToArray();
+        var profiles = await PostgreSqlConfigurationProfileStore.ReadExactAsync(context, references, token);
         var names = profiles.SelectMany(x => x.Contributions).SelectMany(x => x.SecretProjections).Select(x => x.SecretRef).Distinct().ToArray();
         var secrets = new Dictionary<ProfileNamedSecretRef, SecretRef>();
         foreach (var named in names)

@@ -20,8 +20,10 @@ public sealed partial class PostgreSqlExternalOperationOutputs
         {
             if (export.Delivery != scope || export.Attempt != use.Attempt || !export.Matches(use.Output) ||
                 export.Revision.ApplicationRecordId == artifact.Revision.Metadata.Revision.ApplicationRecordId ||
-                await FindExportAsync(db, artifact.Environment, new(export.Owner, export.Export, export.Contract), token) is not { } current ||
-                !export.SameConnection(current)) return null;
+                await FindExportAsync(db, artifact.Environment, new(export.Owner, export.Export, export.Contract), token,
+                    requireCurrentUse: false) is not { } current ||
+                !export.SameConnection(current) && (!export.SameProducer(current) ||
+                    export.EffectivePayload is null && current.EffectivePayload is null)) return null;
             return export.Association;
         }
         var deploymentId = Guid.Parse(target.Deployment.ToString());

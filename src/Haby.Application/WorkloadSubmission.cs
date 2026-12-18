@@ -6,7 +6,7 @@ public enum WorkloadSubmissionStage { Documents, Identity, Publication, Deployme
 public sealed record WorkloadSubmissionMember(string Component, string Workload, string Documents, string Identity,
     string Publication, string Submission, string RuntimeAuthority, string? OperationId = null);
 public sealed record WorkloadSubmissionProgress(string Deployment, long Generation, long DesiredGeneration, long? AppliedGeneration,
-    string Submission, Guid? ResourcesReady, Guid? Submitted, IReadOnlyList<WorkloadSubmissionMember> Members)
+    string Submission, Guid? ResourcesReady, Guid? Submitted, IReadOnlyList<WorkloadSubmissionMember> Members, int RetainedWorkloads = 0)
 {
     public int Completed => Members.Count(x => x.Submission == "confirmed");
     public int Total => Members.Count;

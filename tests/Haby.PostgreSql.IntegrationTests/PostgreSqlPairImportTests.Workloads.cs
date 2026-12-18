@@ -388,8 +388,17 @@ public sealed partial class PostgreSqlPairImportTests
     public Task Direct_protected_Workload_applies_same_image_parameter_update_with_retained_Resource_authority() =>
         VerifyDirectProtectedWorkloadAsync(parameterOnly: true);
 
-    private async Task VerifyDirectProtectedWorkloadAsync(bool parameterOnly)
+    [Fact]
+    public Task Direct_protected_Workload_retains_its_published_document_after_management_refresh() =>
+        VerifyDirectProtectedWorkloadAsync(parameterOnly: false, refreshManagement: true);
+
+    [Fact]
+    public Task Direct_protected_Workload_rolls_out_a_confirmed_endpoint_with_its_existing_Deployment_UID() =>
+        VerifyDirectProtectedWorkloadAsync(parameterOnly: false, refreshEndpoint: true);
+
+    private async Task VerifyDirectProtectedWorkloadAsync(bool parameterOnly, bool refreshManagement = false, bool refreshEndpoint = false)
     {
+        var refreshConnection = refreshManagement || refreshEndpoint;
         var pair = await ExistingPair();
         var (catalog, environment, seedRevision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
         await using var planningBackend = new WorkloadPlanAbsenceFixture();
@@ -402,6 +411,10 @@ public sealed partial class PostgreSqlPairImportTests
         await ArrangeWorkloadProvider(services, environment, planningBackend);
         var envelope = WorkloadDeclaration(application);
         envelope["applicationVersion"] = "direct-protected-workload";
+        const string refreshAlias = "postgresql.refresh";
+        if (refreshConnection)
+            foreach (var resource in envelope["manifest"]!["spec"]!["resources"]!.AsObject())
+                resource.Value!["providerRef"] = refreshAlias;
         if (parameterOnly)
         {
             var spec = envelope["manifest"]!["spec"]!;
@@ -425,6 +438,11 @@ public sealed partial class PostgreSqlPairImportTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single());
         var client = OperatorTestCredentials.Client(channel);
+        if (refreshConnection)
+        {
+            await ApplyRefreshProviderRevisionAsync(client, new(Control()), 1, "initial-admin");
+            await SelectRefreshProviderRevisionAsync(client, refreshAlias, 0, 1);
+        }
         var names = PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
         var request = new CreatePlanRequest
         {
@@ -545,7 +563,15 @@ public sealed partial class PostgreSqlPairImportTests
         }
 
         var successor = revision;
-        if (parameterOnly)
+        string? endpoint = null;
+        if (refreshConnection)
+        {
+            var admin = new Npgsql.NpgsqlConnectionStringBuilder(Control());
+            if (refreshEndpoint) endpoint = EquivalentRefreshEndpoint(Assert.IsType<string>(admin.Host));
+            await ApplyRefreshProviderRevisionAsync(client, admin, 2, "replacement-admin", endpoint, refreshEndpoint ? 1 : null);
+            await SelectRefreshProviderRevisionAsync(client, refreshAlias, 1, 2);
+        }
+        else if (parameterOnly)
         {
             var change = await client.SetApplicationParameterAsync(new()
             {
@@ -567,13 +593,16 @@ public sealed partial class PostgreSqlPairImportTests
                 services.GetRequiredService<IManifestImportStore>(), contracts, TimeProvider.System).ExecuteAsync(
                     Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester")).ManifestRevisionRef;
         }
-        var update = await client.CreatePlanAsync(new()
-        {
-            EnvironmentId = "pilot",
-            Reference = new() { ApplicationRecordId = successor.ApplicationRecordId.ToString(), RevisionNumber = successor.RevisionNumber.Value },
-            Precondition = PlanningPrecondition.ExpectedGeneration,
-            ExpectedGeneration = target.Generation
-        });
+        var updateRequest = refreshConnection
+            ? new CreatePlanRequest { EnvironmentId = "pilot", InstalledApplicationId = application }
+            : new CreatePlanRequest
+            {
+                EnvironmentId = "pilot",
+                Reference = new() { ApplicationRecordId = successor.ApplicationRecordId.ToString(), RevisionNumber = successor.RevisionNumber.Value },
+                Precondition = PlanningPrecondition.ExpectedGeneration,
+                ExpectedGeneration = target.Generation
+            };
+        var update = await client.CreatePlanAsync(updateRequest);
         Assert.Equal(PlanningStatus.Planned, update.Status);
         var updatePlan = new PlanRequest { PlanId = update.Plan.PlanId };
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(updatePlan)).Status);
@@ -591,17 +620,35 @@ public sealed partial class PostgreSqlPairImportTests
             DeploymentId = next.DeploymentId, Generation = next.Generation, RequestId = "direct-protected-update-ready",
             Settings = new() { MaximumRounds = 1 }
         });
-        Assert.True(appliedUpdate.CurrentApplied);
+        Assert.True(appliedUpdate.CurrentApplied, appliedUpdate.CompletionReason);
         Assert.True(appliedUpdate.RetirementCompleted);
         Assert.Equal(1, fixture.CreateWrites());
-        Assert.Equal(1, fixture.UpdateWrites());
+        Assert.Equal(refreshManagement ? 0 : 1, fixture.UpdateWrites());
         await using var verify = await factory.CreateDbContextAsync();
         Assert.Equal(next.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         Assert.Equal(target.Generation, (await verify.ResourceObservationReceipts.AsNoTracking().SingleAsync()).Generation);
+        if (refreshManagement)
+        {
+            var refreshed = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == next.Generation);
+            var graph = DurableOperationGraphCodec.Decode(refreshed.GraphJson);
+            Assert.Empty(graph.Nodes);
+            Assert.True(Assert.Single(graph.WorkloadUpdate!.Document.Members).RetainsDeployment);
+            Assert.Equal(publication.Permission, Assert.Single(graph.WorkloadUpdate.Document.RetainedPublications).Permission);
+            Assert.Equal("Published", (await verify.RuntimeConfigurationPermissions.AsNoTracking()
+                .SingleAsync(x => x.Id == publication.Permission)).Status);
+            Assert.False(await verify.OperationOutputs.AnyAsync(x => x.Generation == next.Generation && x.Contract == fixture.Update.Contract.OutputContract));
+            planningBackend.ExpectTokenReview(binding.Audience, account.Intent.Namespace, account.Intent.Name, account.Uid);
+            var unchanged = await delivery.DeliverRuntimeAsync(new() { BindingId = binding.Id.ToString("D"), RevisionId = publishedRevision },
+                new Metadata { { "authorization", "Bearer " + WorkloadPlanAbsenceFixture.ProjectedToken } });
+            Assert.Equal(publishedRevision, unchanged.RevisionId);
+            Assert.True(delivered.Json.Equals(unchanged.Json), "The same Pod credential must receive its unchanged published document.");
+            planningBackend.AssertTokenReviewed(expected: 2);
+            return;
+        }
         var updateReceipt = await verify.OperationOutputs.AsNoTracking().SingleAsync(x =>
             x.DeploymentId == generation.DeploymentId && x.Generation == next.Generation && x.Contract == fixture.Update.Contract.OutputContract);
         Assert.Equal("deployment-uid", DeploymentIntents.DecodeReceipt(updateReceipt.Payload).Uid);
-        if (parameterOnly)
+        if (parameterOnly || refreshEndpoint)
         {
             var nextSource = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == next.Generation);
             var nextProof = await InitialRetirementCompletion.RequireProofAsync(verify, nextSource, default);
@@ -624,10 +671,11 @@ public sealed partial class PostgreSqlPairImportTests
             Assert.Equal(nextDelivery.RevisionId, result.RevisionId);
             planningBackend.AssertTokenReviewed(expected: 2);
             using var json = JsonDocument.Parse(result.Json.Memory);
-            Assert.Equal("assigned", json.RootElement.GetProperty("Name"u8).GetString());
+            if (parameterOnly) Assert.Equal("assigned", json.RootElement.GetProperty("Name"u8).GetString());
             var nextConnection = new Npgsql.NpgsqlConnectionStringBuilder(json.RootElement.GetProperty("Connection"u8).GetString());
             try
             {
+                if (refreshEndpoint) Assert.Equal(endpoint, nextConnection.Host);
                 Assert.True(nextConnection.Database == pair.Database && nextConnection.Username == pair.Login && nextConnection.Password == pair.Password,
                     "The update must preserve the exact retained database and protected credential.");
             }

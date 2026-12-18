@@ -54,7 +54,8 @@ public sealed partial class ManifestOperatorService
             DesiredGeneration = value.DesiredGeneration,
             Submission = value.Submission,
             Completed = value.Completed,
-            Total = value.Total
+            Total = value.Total,
+            RetainedWorkloads = value.RetainedWorkloads
         };
         if (value.AppliedGeneration is { } applied) progress.AppliedGeneration = applied;
         if (value.ResourcesReady is { } resources) progress.ResourcesReadyId = resources.ToString();

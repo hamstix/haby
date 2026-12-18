@@ -14,6 +14,7 @@ public sealed class ProfileMetadata
 {
     [JsonRequired] public required string Id { get; init; }
     [JsonRequired, JsonConverter(typeof(ProfileRevisionConverter))] public required int Revision { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Variant { get; init; }
 }
 public sealed class ProfileSpec
 {
@@ -103,5 +104,6 @@ public sealed class ProfileDisableDocument : ProfileDecisionDocument
 public sealed class ProfileReferenceDocument
 {
     [JsonRequired] public required string ProfileId { get; init; }
-    [JsonRequired, JsonConverter(typeof(ProfileRevisionConverter))] public required int Revision { get; init; }
+    [JsonConverter(typeof(ProfileRevisionConverter))] public int Revision { get; init; }
+    public string? Variant { get; init; }
 }

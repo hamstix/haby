@@ -26,16 +26,21 @@ public sealed class PostgreSqlApplicationCredentialReader(IDbContextFactory<Mani
         var application = Guid.Parse(owner.ApplicationRecordId.ToString());
         var secret = Guid.Parse(reference.SecretId.ToString());
         var version = Guid.Parse(reference.SecretVersionId.ToString());
-        var receiptId = await db.ProtectedApplicationCredentials.AsNoTracking().Where(x => x.Environment == environment &&
+        var proof = await db.ProtectedApplicationCredentials.AsNoTracking().Where(x => x.Environment == environment &&
             x.Application == application && x.Resource == owner.ResourceLocalId.Value && x.Secret == secret && x.Version == version)
-            .Select(x => x.ConfirmedReceipt).SingleOrDefaultAsync(token);
-        if (receiptId is null) return false;
+            .Select(x => new { x.Id, x.ConfirmedReceipt, x.InputSlot, x.CandidatePlan }).SingleOrDefaultAsync(token);
+        if (proof is null) return false;
+        var maximumOpaque = db.SecretProtection.Encrypted ? PostgreSqlSecretProtection.MaximumOpaqueBytes : SecretAdministration.MaxBytes;
+        if (!await db.SecretPayloads.AsNoTracking().AnyAsync(x => x.SecretVersionId == version && x.Bytes.Length > 0 && x.Bytes.Length <= maximumOpaque, token))
+            return false;
+        if (proof.InputSlot == ImportedCredentialRefresh.CandidateSlot)
+            return proof.ConfirmedReceipt is null && proof.CandidatePlan is { } candidate &&
+                await ImportedCredentialRefresh.ConfirmAsync(db, candidate, owner, new(proof.Id, reference), token);
+        if (proof.ConfirmedReceipt is not { } receiptId) return false;
         var receipt = await db.ResourceObservationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == receiptId, token);
         if (receipt is null) return false;
         var document = ResourceObservationReceiptIntegrity.Decode(receipt.Document);
-        var maximumOpaque = db.SecretProtection.Encrypted ? PostgreSqlSecretProtection.MaximumOpaqueBytes : SecretAdministration.MaxBytes;
         return await ResourceObservationReceiptIntegrity.ReadAsync(db, new(ApplicationDeploymentId.Parse(receipt.Deployment.ToString()),
-            DeploymentGeneration.Create(receipt.Generation), OperationId.Create(document.Operations[0].Operation)), token) is not null &&
-            await db.SecretPayloads.AsNoTracking().AnyAsync(x => x.SecretVersionId == version && x.Bytes.Length > 0 && x.Bytes.Length <= maximumOpaque, token);
+            DeploymentGeneration.Create(receipt.Generation), OperationId.Create(document.Operations[0].Operation)), token) is not null;
     }
 }

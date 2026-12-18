@@ -77,7 +77,8 @@ public sealed partial class ManifestOperatorService
             CurrentApplied = value.CurrentApplied,
             RetirementCompleted = value.Retirement is not null,
             OriginalRequestApplied = value.OriginalRequestApplied,
-            CompletionReason = value.CompletionReason
+            CompletionReason = value.CompletionReason,
+            RetainedWorkloads = value.RetainedWorkloads
         };
         if (value.Retirement is { } retirement) reply.RetirementId = retirement.ToString("D");
         if (value.AppliedGeneration is { } applied) reply.AppliedGeneration = applied;

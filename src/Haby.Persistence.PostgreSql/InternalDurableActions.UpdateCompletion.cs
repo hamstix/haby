@@ -282,6 +282,7 @@ internal sealed partial class InternalDurableActions
                     throw new InvalidDataException("Retirement-start recipient evidence invalid.");
             }
         }
+        await RequireRetainedPublicationAuthorityAsync(db, source, token);
         Trace(UpdateCompletionStage.CurrentRuntime);
         foreach (var member in set.Members) await RequireCurrentRuntimeAsync(db, member.Loaded.Context, token, observation: true);
         Trace(UpdateCompletionStage.ConfigurationComplete);
@@ -289,11 +290,30 @@ internal sealed partial class InternalDurableActions
         return set;
     }
 
+    private static async Task RequireRetainedPublicationAuthorityAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
+    {
+        var retained = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.RetainedPublications ?? [];
+        foreach (var publication in retained)
+        {
+            var permission = await db.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(x => x.Id == publication.Permission, token);
+            var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == publication.Binding, token);
+            var original = await db.RuntimePublicationReceipts.AsNoTracking().SingleAsync(x => x.RequestKey == publication.Request, token);
+            var published = InternalRuntimePublication.ReadReceipt(original);
+            if (permission.BindingId != publication.Binding || permission.RevisionId != publication.Revision ||
+                binding.Status != "Prepared" || binding.ConcurrencyToken != publication.BindingToken ||
+                published.Id != publication.Receipt || published.Outcome != RuntimePublicationOutcome.Published ||
+                published.After is not { Status: "Published" } || published.After.Token != publication.PermissionToken ||
+                published.After != InternalRuntimePublication.PermissionState(permission) ||
+                ResourcesReadyCheckpointCodec.Hash(original.Payload) != publication.ReceiptHash)
+                throw new InvalidDataException("Retained publication evidence mismatch.");
+        }
+    }
+
     private static async Task<ReadyProof> FreshUpdateProofAsync(ManifestCatalogDbContext db, ObservationCall call, SubmittedSet set, CancellationToken token)
     {
         var samples = await db.ObservationRecords.AsNoTracking().Where(x => x.DeploymentId == set.Source.DeploymentId && x.Generation == set.Source.Generation &&
             x.Request == call.Request.Request && x.Kind == "Read" && x.Payload != null).OrderByDescending(x => x.Ordinal).Take(513).ToArrayAsync(token);
-        var round = samples.Max(x => x.Ordinal);
+        var round = samples.Length == 0 ? 0 : samples.Max(x => x.Ordinal);
         var members = set.Members.Select(member => new ReadyMember(member.Origin, member.Attempt.Id,
             samples.Single(x => x.Subject == member.Subject && x.Ordinal == round && x.AttemptId == member.Attempt.Id).Id)).ToArray();
         var proof = new ReadyProof(1, "RolloutReady", set.Source.DeploymentId, set.Source.Generation, set.Source.Fingerprint, set.Checkpoint!.Value, members);

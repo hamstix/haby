@@ -121,7 +121,7 @@ internal static class InternalResourceStage
         var configuration = ConfigurationPlanningSnapshot.PrepareCore(inputs.Revision, structural.Providers.Declaration,
             frozen.Scopes, frozen.Profiles, frozenPins: frozen.RenderPins, frozenSecrets: frozen.FrozenSecrets, parameters: frozen.Parameters, exports: frozen.Exports).Snapshot
             ?? throw new InvalidDataException("Resource-stage configuration unavailable.");
-        return structural with { Configuration = configuration };
+        return structural with { Configuration = configuration.WithConnections(frozen.Connections) };
     }
 
 }

@@ -11,12 +11,23 @@ internal static class ProfileCommands
         var group = new Command("profile", "Manage installation-scoped configuration Profile declarations.");
         group.SetAction(_ => context.MissingSubcommand());
         group.Subcommands.Add(AssignmentCommands.Create(context));
+        foreach (var action in new[] { "use", "disable", "inherit" })
+            group.Subcommands.Add(AssignmentCommands.CreateEdit(context, action));
+        group.Subcommands.Add(AssignmentCommands.CreateInspection(context, false));
+        group.Subcommands.Add(AssignmentCommands.CreateInspection(context, true));
         var list = new Command("list", "List imported Profiles with their maximum numeric revision (discovery only).");
         var pageSize = new Option<int>("--page-size") { DefaultValueFactory = _ => 50 };
         var afterId = new Option<string?>("--after-profile-id");
         list.Options.Add(pageSize); list.Options.Add(afterId);
         list.SetAction((parse, ct) => context.ListProfilesAsync(parse.GetValue(pageSize), parse.GetValue(afterId), ct));
         group.Subcommands.Add(list);
+        var variantProfile = new Argument<string>("profile-id");
+        var variantSize = new Option<int>("--page-size") { DefaultValueFactory = _ => 50 };
+        var variantAfter = new Option<string?>("--after-variant");
+        var variants = new Command("variants", "List named variants of a Profile.") { variantProfile, variantSize, variantAfter };
+        variants.SetAction((parse, ct) => context.ListProfileVariantsAsync(parse.GetRequiredValue(variantProfile),
+            parse.GetValue(variantSize), parse.GetValue(variantAfter), ct));
+        group.Subcommands.Add(variants);
         foreach (var import in new[] { false, true })
         {
             var name = import ? "import" : "validate";

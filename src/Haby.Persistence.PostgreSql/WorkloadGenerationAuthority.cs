@@ -33,7 +33,10 @@ internal static class WorkloadGenerationAuthority
         await actions.RequireSubmissionSupportAsync(db, source, selection, deploymentAction, identityAction, token);
         var subjects = selection.Keys.OrderBy(x => x.Component.Value, StringComparer.Ordinal).ThenBy(x => x.Id.Value, StringComparer.Ordinal).ToArray();
         // All distinct item cardinalities are known before the first NEW write.
-        if (subjects.Length is 0 or > 512 || selection.Values.Sum(x => (long)x.Count) > 512 || selection.Values.Any(x => x.Count > 64)) return new(null, [], "target-bound");
+        if (subjects.Length > 512 || subjects.Length == 0 &&
+            graph.WorkloadUpdate?.Document.Members.All(x => x.RetainsDeployment) != true ||
+            selection.Values.Sum(x => (long)x.Count) > 512 || selection.Values.Any(x => x.Count > 64))
+            return new(null, [], "target-bound");
         if (!transition && graph.Baseline is { } baseline)
         {
             var previous = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == id && x.Generation == baseline.Generation, token);

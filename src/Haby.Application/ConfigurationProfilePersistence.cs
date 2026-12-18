@@ -24,6 +24,15 @@ public interface IConfigurationProfileRevisionQuery
     ValueTask<AcceptedConfigurationProfile?> FindAsync(ProfileRevisionRef reference, CancellationToken cancellationToken = default);
 }
 
+/// <summary>Administrative-only name resolution. Runtime inputs use exact Profile revision references.</summary>
+public interface IConfigurationProfileVariantQuery
+{
+    ValueTask<IReadOnlyDictionary<ProfileId, ProfileRevisionRef>> ResolveAsync(
+        IReadOnlyList<ProfileDecision.SelectVariant> choices, CancellationToken cancellationToken);
+    ValueTask<IReadOnlyDictionary<ProfileId, int>> ReadLatestAsync(
+        IReadOnlyList<ProfileDecision.SelectVariant> choices, CancellationToken cancellationToken);
+}
+
 public abstract record ImportConfigurationProfileResult
 {
     private ImportConfigurationProfileResult() { }

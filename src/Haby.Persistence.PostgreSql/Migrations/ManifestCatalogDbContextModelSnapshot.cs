@@ -1981,7 +1981,16 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasColumnType("integer")
                         .HasColumnName("snapshot_format_version");
 
+                    b.Property<string>("Variant")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("variant");
+
                     b.HasKey("ProfileId", "Revision");
+
+                    b.HasIndex("ProfileId", "Variant", "Revision")
+                        .IsDescending(false, false, true)
+                        .HasFilter("variant IS NOT NULL");
 
                     b.ToTable("configuration_profile_revisions", null, t =>
                         {
@@ -1990,6 +1999,8 @@ namespace Haby.Persistence.PostgreSql.Migrations
                             t.HasCheckConstraint("CK_profile_revisions_id", "profile_id ~ '^[a-z][a-z0-9]*([.-][a-z0-9]+)*$'");
 
                             t.HasCheckConstraint("CK_profile_revisions_revision", "revision > 0");
+
+                            t.HasCheckConstraint("CK_profile_revisions_variant", "variant IS NULL OR variant ~ '^[a-z][a-z0-9]*(-[a-z0-9]+)*$'");
                         });
                 });
 

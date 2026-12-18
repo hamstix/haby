@@ -4,10 +4,12 @@ using Haby.Operator.Contracts;
 namespace Haby.Cli;
 
 internal sealed record CliAssignmentTarget(string Kind, string? ApplicationId, string? ComponentRef);
-internal sealed record CliAssignmentDecision(string ProfileId, int? UseRevision, bool? Disable);
+internal sealed record CliAssignmentDecision(string ProfileId, int? UseRevision, bool? Disable, string? Variant, bool? NewerVariantAvailable);
+internal sealed record CliPreviousAssignment(string ProfileId, string Kind, string? Variant, int? Revision);
 internal sealed record CliAssignmentState(string Environment, string EnvironmentRecordId, CliAssignmentTarget Target,
     CliAssignmentDecision[] Decisions, string ConcurrencyToken, string TechnicalActorId, string ChangedAtUtc, CliReference? CheckedRevision);
-internal sealed record CliAssignmentData(CliAssignmentTarget? Target, CliAssignmentState? Assignment, int ErrorCount, bool DiagnosticsTruncated);
+internal sealed record CliAssignmentData(CliAssignmentTarget? Target, CliAssignmentState? Assignment, int ErrorCount, bool DiagnosticsTruncated,
+    CliPreviousAssignment? Previous = null);
 
 internal static class AssignmentPresentation
 {
@@ -34,7 +36,7 @@ internal static class AssignmentPresentation
         {
             "profile assignment validate" => status is ProfileAssignmentStatus.Valid or ProfileAssignmentStatus.InvalidDeclaration,
             "profile assignment get" => status is ProfileAssignmentStatus.Found or ProfileAssignmentStatus.NotFound or ProfileAssignmentStatus.InvalidContext or ProfileAssignmentStatus.EnvironmentNotFound,
-            "profile assignment apply" => status is ProfileAssignmentStatus.Created or ProfileAssignmentStatus.Updated or ProfileAssignmentStatus.Unchanged or
+            "profile assignment apply" or "profile use" or "profile disable" or "profile inherit" => status is ProfileAssignmentStatus.Created or ProfileAssignmentStatus.Updated or ProfileAssignmentStatus.Unchanged or
                 ProfileAssignmentStatus.InvalidDeclaration or ProfileAssignmentStatus.Conflict or ProfileAssignmentStatus.InvalidContext or
                 ProfileAssignmentStatus.EnvironmentNotFound or ProfileAssignmentStatus.ApplicationNotFound or ProfileAssignmentStatus.ApplicationVersionNotFound or
                 ProfileAssignmentStatus.ComponentNotFound or ProfileAssignmentStatus.ProfileRevisionNotFound,
@@ -55,8 +57,9 @@ internal static class AssignmentPresentation
                 state.Decisions.Count > 64 || state.Decisions.Select(x => x.ProfileId).Distinct(StringComparer.Ordinal).Count() != state.Decisions.Count ||
                 state.Decisions.Any(x => !ProfilePresentation.ValidProfileId(x.ProfileId) || x.DecisionCase switch
                 {
-                    ProfileAssignmentDecision.DecisionOneofCase.UseRevision => x.UseRevision <= 0,
-                    ProfileAssignmentDecision.DecisionOneofCase.Disable => !x.Disable,
+                    ProfileAssignmentDecision.DecisionOneofCase.UseRevision => x.UseRevision <= 0 ||
+                        x.HasVariant && !ProfilePresentation.ValidVariant(x.Variant) || x.HasNewerVariantAvailable && !x.HasVariant,
+                    ProfileAssignmentDecision.DecisionOneofCase.Disable => !x.Disable || x.HasVariant || x.HasNewerVariantAvailable,
                     _ => true
                 }) || (state.Target.Kind == "component" ? state.CheckedRevision is null || !ValidToken(state.CheckedRevision.ApplicationRecordId) || state.CheckedRevision.RevisionNumber <= 0 : state.CheckedRevision is not null))
                 throw new InvalidDataException("Invalid assignment state.");
@@ -66,21 +69,23 @@ internal static class AssignmentPresentation
     }
     internal static CliAssignmentTarget Map(ProfileAssignmentTarget target) => new(target.Kind,
         target.ApplicationId == "" ? null : target.ApplicationId, target.ComponentRef == "" ? null : target.ComponentRef);
+    internal static CliAssignmentDecision MapDecision(ProfileAssignmentDecision decision) => new(decision.ProfileId,
+        decision.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.UseRevision ? decision.UseRevision : null,
+        decision.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.Disable ? true : null,
+        decision.HasVariant ? decision.Variant : null, decision.HasNewerVariantAvailable ? decision.NewerVariantAvailable : null);
     internal static CliAssignmentData Data(ProfileAssignmentReply reply) => new(reply.Target is { } t ? Map(t) : null,
         reply.Assignment is { } a ? new(a.Environment, a.EnvironmentRecordId, Map(a.Target),
-            [.. a.Decisions.Select(x => new CliAssignmentDecision(x.ProfileId,
-                x.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.UseRevision ? x.UseRevision : null,
-                x.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.Disable ? true : null))],
+            [.. a.Decisions.Select(MapDecision)],
             a.ConcurrencyToken, a.TechnicalActorId, a.ChangedAtUtc,
             a.CheckedRevision is { } r ? new(r.ApplicationRecordId, r.RevisionNumber) : null) : null,
         reply.ErrorCount, reply.DiagnosticsTruncated);
 }
 internal sealed partial class CliJsonPresenter
 {
-    internal int PrintAssignment(string command, ProfileAssignmentReply reply)
+    internal int PrintAssignment(string command, ProfileAssignmentReply reply, CliPreviousAssignment? previous = null)
     {
         var (outcome, exit) = AssignmentPresentation.Check(command, reply);
-        Write(command, outcome, AssignmentPresentation.Data(reply),
+        Write(command, outcome, AssignmentPresentation.Data(reply) with { Previous = previous },
             [.. reply.Diagnostics.Select(x => new CliDiagnostic(x.Code, x.Path, "", "Error", [], null))],
             CliOutputJsonContext.Default.CliEnvelopeCliAssignmentData);
         return exit;
@@ -88,17 +93,37 @@ internal sealed partial class CliJsonPresenter
 }
 internal sealed partial class CliTextPresenter
 {
-    internal int PrintAssignment(string command, ProfileAssignmentReply reply)
+    internal int PrintAssignment(string command, ProfileAssignmentReply reply, CliPreviousAssignment? previous = null)
     {
         var (outcome, exit) = AssignmentPresentation.Check(command, reply);
         _output.WriteLine(outcome);
         if (reply.Assignment is { } a)
         {
             _output.WriteLine($"Environment: {a.Environment} ({a.EnvironmentRecordId}) target: {a.Target.Kind} {a.Target.ApplicationId} {a.Target.ComponentRef}");
-            foreach (var d in a.Decisions) _output.WriteLine($"{d.ProfileId}: {(d.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.UseRevision ? "use " + d.UseRevision : "disable")}");
+            foreach (var d in a.Decisions)
+            {
+                if (d.HasVariant)
+                    _output.WriteLine($"{d.ProfileId} {d.Variant} (revision {d.UseRevision}){(d.NewerVariantAvailable ? ", update available" : "")}");
+                else _output.WriteLine($"{d.ProfileId}: {(d.DecisionCase == ProfileAssignmentDecision.DecisionOneofCase.UseRevision ? "use " + d.UseRevision : "disable")}");
+            }
             _output.WriteLine($"concurrencyToken: {a.ConcurrencyToken}");
             _output.WriteLine($"technicalActorId: {a.TechnicalActorId} changedAtUtc: {a.ChangedAtUtc}");
             if (a.CheckedRevision is { } r) _output.WriteLine($"checkedRevision: {r.ApplicationRecordId}/{r.RevisionNumber}");
+            if (previous is { } prior)
+            {
+                var name = prior.Variant is { } variant ? $" {variant}" : "";
+                var restore = prior.Kind switch
+                {
+                    "use" => $"use {prior.ProfileId}{name} --revision {prior.Revision}",
+                    "disabled" => $"disable {prior.ProfileId}",
+                    _ => $"inherit {prior.ProfileId}"
+                };
+                var scope = $" --environment {a.Environment}";
+                if (a.Target.ApplicationId.Length > 0) scope += $" --application {a.Target.ApplicationId}";
+                if (a.Target.ComponentRef.Length > 0) scope += $" --component {a.Target.ComponentRef} --application-version <version>";
+                _output.WriteLine($"Previous local choice: {prior.ProfileId} {prior.Kind}{name}{(prior.Revision is { } exact ? $" (revision {exact})" : "")}");
+                _output.WriteLine($"Restore: habyctl profile {restore}{scope}");
+            }
         }
         foreach (var d in reply.Diagnostics) _output.WriteLine($"{d.Code} {d.Path}");
         if (reply.DiagnosticsTruncated) _output.WriteLine($"Diagnostics truncated; {reply.ErrorCount} errors.");

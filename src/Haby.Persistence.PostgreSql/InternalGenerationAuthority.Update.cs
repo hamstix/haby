@@ -54,7 +54,7 @@ internal static partial class InternalGenerationAuthority
             if (InternalRuntimePublication.BindingState(binding).Status != "Prepared" || binding.ConcurrencyToken != retained.Token)
                 throw new InvalidDataException("Retained runtime binding no longer authorizes preparation.");
         }
-        foreach (var retained in inventory.ObsoletePublications)
+        foreach (var retained in inventory.RetainedPublications.Concat(inventory.ObsoletePublications))
         {
             var permission = await db.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(x => x.Id == retained.Permission, token);
             if (InternalRuntimePublication.PermissionState(permission) is not { Status: "Published" } || permission.ConcurrencyToken != retained.PermissionToken ||
@@ -95,12 +95,13 @@ internal static partial class InternalGenerationAuthority
         var proof = System.Text.Json.JsonSerializer.Deserialize(completion.EvidenceJson, InitialCompletionMetadata.Default.InitialCompletionProof)!;
         if (baseline.PlanId != update.Plan || baseline.Fingerprint != update.Fingerprint ||
             baseline.EnvironmentRecordId != source.EnvironmentRecordId || baseline.ApplicationRecordId != source.ApplicationRecordId ||
-            proof.Id != update.Completion || completion.EvidenceFingerprint != update.CompletionHash || update.RetainedPublications.Length != 0)
+            proof.Id != update.Completion || completion.EvidenceFingerprint != update.CompletionHash)
             throw new InvalidDataException("Original update completion proof mismatch.");
         var managed = await db.ManagedWorkloads.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId).ToArrayAsync(token);
         var subjects = inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>().ToArray();
         if (managed.Length != update.Members.Length || subjects.Length != managed.Length)
             throw new InvalidDataException("Complete update member inventory required.");
+        var baselineUpdate = DurableOperationGraphCodec.Decode(baseline.GraphJson).WorkloadUpdate?.Document;
         foreach (var member in update.Members)
         {
             var stable = managed.SingleOrDefault(x => x.Id == member.ManagedIdentity && x.Component == member.Component && x.Workload == member.Workload);
@@ -108,11 +109,18 @@ internal static partial class InternalGenerationAuthority
             if (stable is null || subject is null || stable.EnvironmentId != source.EnvironmentRecordId || stable.ApplicationId != source.ApplicationRecordId ||
                 stable.TargetContract != member.TargetContract || stable.TargetFormat != member.TargetFormat || stable.TargetPayload != member.TargetPayload ||
                 stable.ProviderId.ToString() != inputs.Providers.Entries[subject].Instance.ToString()) throw new InvalidDataException("Update managed target mismatch.");
-            var intent = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == baseline.Generation && x.OperationId == member.Operation, token);
-            var operation = await db.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == baseline.Generation && x.OperationId == member.Operation, token);
+            var carried = baselineUpdate?.Members.Single(x => x.ManagedIdentity == member.ManagedIdentity);
+            var expectedOrigin = carried is { RetainsDeployment: true }
+                ? carried.OriginGeneration ?? baselineUpdate!.BaselineGeneration : baseline.Generation;
+            var origin = member.OriginGeneration ?? baseline.Generation;
+            if (origin != expectedOrigin || carried is { RetainsDeployment: true } &&
+                (carried.Operation != member.Operation || carried.Attempt != member.Attempt || carried.Observation != member.Observation))
+                throw new InvalidDataException("Update retained action origin mismatch.");
+            var intent = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == origin && x.OperationId == member.Operation, token);
+            var operation = await db.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == origin && x.OperationId == member.Operation, token);
             if (intent.ManagedIdentity != member.ManagedIdentity || intent.SubjectKind != "Workload" || intent.Component != member.Component || intent.LocalId != member.Workload ||
                 operation.State != nameof(DurableOperationState.Succeeded) || operation.CurrentAttemptId != member.Attempt ||
-                member.Observation != await db.ActionObservations.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == baseline.Generation && x.OperationId == member.Operation && x.Confirmed).Select(x => (Guid?)x.Id).SingleOrDefaultAsync(token))
+                member.Observation != await db.ActionObservations.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == origin && x.OperationId == member.Operation && x.Confirmed).Select(x => (Guid?)x.Id).SingleOrDefaultAsync(token))
                 throw new InvalidDataException("Update original action proof mismatch.");
         }
         var objects = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId).ToArrayAsync(token);
@@ -125,8 +133,15 @@ internal static partial class InternalGenerationAuthority
             b.Contract == x.Contract && b.Format == x.Format && b.ValidationPayload == x.Payload))) throw new InvalidDataException("Original binding inventory mismatch.");
         if (objects.Length != update.RetainedObjects.Length || bindings.Length != update.RetainedBindings.Length)
             throw new InvalidDataException("Owned object or binding inventory differs.");
-        if (proof.Publications.Length != update.ObsoletePublications.Length || proof.Publications.Any(x => !update.ObsoletePublications.Any(p =>
-            p.Permission == x.Permission && p.Binding == x.Binding && p.Revision == x.Revision && p.PermissionToken == x.PermissionToken && p.BindingToken == x.BindingToken &&
-            p.Request == x.Request && p.Receipt == x.Receipt && p.ReceiptHash == x.ReceiptHash))) throw new InvalidDataException("Complete old publication inventory required.");
+        var publications = update.RetainedPublications.Concat(update.ObsoletePublications).ToArray();
+        var retainedIds = update.Members.Where(x => x.RetainsDeployment).Select(x => x.ManagedIdentity).ToHashSet();
+        var retainedBindings = update.RetainedBindings.Where(x => retainedIds.Contains(x.ManagedIdentity)).Select(x => x.Id).ToHashSet();
+        var baselinePublications = proof.Publications.Select(x => new WorkloadUpdatePublication(x.Permission, x.Binding,
+            x.Revision, x.PermissionToken, x.BindingToken, x.Request, x.Receipt, x.ReceiptHash))
+            .Concat(baselineUpdate?.RetainedPublications ?? []).ToArray();
+        if (baselinePublications.Length != publications.Length || publications.Select(x => x.Permission).Distinct().Count() != publications.Length ||
+            update.RetainedPublications.Any(x => !retainedBindings.Contains(x.Binding)) ||
+            update.ObsoletePublications.Any(x => retainedBindings.Contains(x.Binding)) || !publications.ToHashSet().SetEquals(baselinePublications))
+            throw new InvalidDataException("Complete old publication inventory required.");
     }
 }

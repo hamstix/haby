@@ -100,7 +100,15 @@ public sealed partial class ManifestOperatorService
             foreach (var decision in state.Declaration.Decisions.OrderBy(x => x.ProfileId.Value, StringComparer.Ordinal))
             {
                 var item = new ProfileAssignmentDecision { ProfileId = decision.ProfileId.Value };
-                if (decision is ProfileDecision.Use use) item.UseRevision = use.Reference.Revision;
+                if (decision is ProfileDecision.Use use)
+                {
+                    item.UseRevision = use.Reference.Revision;
+                    if (use.Variant is { } variant)
+                    {
+                        item.Variant = variant.Value;
+                        if (result.NewerVariants is { } newer) item.NewerVariantAvailable = newer.Contains(use.ProfileId);
+                    }
+                }
                 else item.Disable = true;
                 reply.Assignment.Decisions.Add(item);
             }
@@ -112,7 +120,7 @@ public sealed partial class ManifestOperatorService
         // Assignment paths contain only closed fields/indexes. Arbitrary input members stay at root.
         var diagnostics = report.Diagnostics.Select(x => (x.Code, Path: x.Path.Length <= 1024 && x.Path.Split('/').All(s =>
             s is "" or "apiVersion" or "kind" or "spec" or "target" or "applicationId" or "componentRef" or
-                "decisions" or "profileRef" or "profileId" or "revision" || s.Length <= 3 && s.All(char.IsAsciiDigit)) ? x.Path : ""))
+                "decisions" or "profileRef" or "profileId" or "revision" or "variant" || s.Length <= 3 && s.All(char.IsAsciiDigit)) ? x.Path : ""))
             .Distinct().OrderBy(x => x.Path, StringComparer.Ordinal).ThenBy(x => x.Code, StringComparer.Ordinal).ToArray();
         var reply = new ProfileAssignmentReply
         {

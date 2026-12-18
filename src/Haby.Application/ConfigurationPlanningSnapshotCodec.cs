@@ -37,6 +37,24 @@ internal static class ConfigurationPlanningSnapshotCodec
                 w.WriteStringValue(exact.SecretId.ToString()); w.WriteStringValue(exact.SecretVersionId.ToString()); w.WriteEndArray();
             }
             w.WriteEndArray(); w.WritePropertyName("layouts"u8); WriteLayouts(w, snapshot.Layouts);
+            if (snapshot.Connections.Count != 0)
+            {
+                w.WriteStartArray("connections"u8);
+                foreach (var connection in snapshot.Connections)
+                {
+                    w.WriteStartArray(); w.WriteStringValue(connection.Resource.Value); w.WriteStringValue(connection.OriginalFingerprint);
+                    w.WriteStringValue(connection.Effective.Contract); w.WriteStringValue(connection.Effective.Key); w.WriteStringValue(connection.Effective.Payload);
+                    if (connection.Replacement is { } replacement)
+                    {
+                        w.WriteStringValue(replacement.Association); w.WriteStringValue(replacement.Receipt);
+                        w.WriteStringValue(replacement.Previous.SecretId.ToString()); w.WriteStringValue(replacement.Previous.SecretVersionId.ToString());
+                        w.WriteStringValue(replacement.Candidate.Id); w.WriteStringValue(replacement.Candidate.Reference.SecretId.ToString());
+                        w.WriteStringValue(replacement.Candidate.Reference.SecretVersionId.ToString());
+                    }
+                    w.WriteEndArray();
+                }
+                w.WriteEndArray();
+            }
             if (snapshot.Parameters is { } parameters) WriteParameters(w, parameters);
             if (snapshot.Exports.Count != 0)
             {
@@ -58,6 +76,8 @@ internal static class ConfigurationPlanningSnapshotCodec
             var fields = new[] { "format", "applicationRecord", "revision", "manifest", "scopes", "profiles", "layouts", "renderPins", "secrets" };
             var hasParameters = root.TryGetProperty("parameters"u8, out var savedParameters);
             var hasExports = root.TryGetProperty("exportSources"u8, out var savedExports);
+            var hasConnections = root.TryGetProperty("connections"u8, out var savedConnections);
+            if (hasConnections) fields = [.. fields, "connections"];
             if (hasParameters) fields = [.. fields, "parameters"];
             if (hasExports) fields = [.. fields, "exportSources"];
             Exact(root, fields);
@@ -93,6 +113,8 @@ internal static class ConfigurationPlanningSnapshotCodec
                 frozenPins: ConfigurationRenderPinCodec.Read(root.GetProperty("renderPins"u8)), frozenSecrets: secrets,
                 parameters: parameters, exports: hasExports ? savedExports.EnumerateArray().Select(ApplicationExportSourceCodec.Read).ToArray() : [])
                 .Snapshot ?? throw new InvalidDataException();
+            if (hasConnections)
+                result = result.WithConnections(savedConnections.EnumerateArray().Select(ReadConnection));
             var required = result.Layouts.SelectMany(x => x.Contributions).SelectMany(x => x.Contribution.SecretProjections)
                 .Select(x => x.SecretRef).Distinct().ToArray();
             if (required.Length != secrets.Count || required.Any(x => !secrets.ContainsKey(x))) throw new InvalidDataException();
@@ -151,6 +173,23 @@ internal static class ConfigurationPlanningSnapshotCodec
         ProfileAssignmentTarget.Component c => ("component", c.ApplicationId.Value, c.ComponentRef.Value),
         _ => throw new InvalidDataException()
     };
+    private static FrozenResourceConnection ReadConnection(JsonElement item)
+    {
+        if (item.GetArrayLength() is not (5 or 12) || item[1].GetString() is not { Length: 64 } fingerprint ||
+            fingerprint.Any(value => !Uri.IsHexDigit(value)) || item[2].GetString() is not { Length: > 0 and <= 128 } contract ||
+            item[3].GetString() is not { Length: > 0 and <= 128 } key || item[4].GetString() is not { Length: > 0 and <= 65536 } payload)
+            throw new InvalidDataException();
+        var connection = new FrozenResourceConnection(ManifestLocalId.Create(item[0].GetString()!), fingerprint, new(contract, key, payload));
+        if (item.GetArrayLength() == 5) return connection;
+        var association = item[5].GetGuid();
+        var receipt = item[6].GetGuid();
+        var stage = item[9].GetGuid();
+        var previous = new SecretRef(SecretId.Parse(item[7].GetString()!), SecretVersionId.Parse(item[8].GetString()!));
+        var reference = new SecretRef(SecretId.Parse(item[10].GetString()!), SecretVersionId.Parse(item[11].GetString()!));
+        if (association == Guid.Empty || receipt == Guid.Empty || stage == Guid.Empty || previous == reference) throw new InvalidDataException();
+        return connection with { Replacement = new(association, receipt, previous, new(stage, reference)) };
+    }
+
     private static void Canonical(Utf8JsonWriter w, string json)
     {
         using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 160 });
@@ -185,7 +224,11 @@ internal static class ConfigurationPlanningSnapshotCodec
             {
                 w.WriteStartObject(); w.WriteString("scope"u8, d.Scope.ToString()); w.WriteString("id"u8, d.Decision.ProfileId.Value);
                 w.WriteString("kind"u8, d.Decision is ProfileDecision.Use ? "use" : "disable");
-                if (d.Decision is ProfileDecision.Use use) w.WriteNumber("revision"u8, use.Reference.Revision);
+                if (d.Decision is ProfileDecision.Use use)
+                {
+                    w.WriteNumber("revision"u8, use.Reference.Revision);
+                    if (use.Variant is { } variant) w.WriteString("variant"u8, variant.Value);
+                }
                 w.WriteEndObject();
             }
             w.WriteEndArray(); w.WriteStartArray("documents"u8);

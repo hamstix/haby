@@ -54,6 +54,150 @@ ID. Omission inherits. Use replaces the inherited whole Profile revision; Disabl
 suppresses it. Set `decisions` to `[]` to restore inheritance. This retains a
 persisted empty record with its token/audit. There is no delete API.
 
+## Selecting a named variant
+
+A portable `use` decision can specify
+`"profileRef":{"profileId":"logging","variant":"debug"}`. Haby resolves it
+when the assignment is applied and stores both the exact immutable revision
+and the variant name. Add `revision` to the same object to require an exact
+revision of that variant. A mismatched revision or unknown name is refused.
+Two choices for the same Profile are invalid at one scope.
+
+To replace all local decisions with one variant from the CLI, supply an
+explicit precondition:
+
+```powershell
+habyctl profile assignment apply --application orders --profile logging --variant debug --if-match <concurrency-token>
+```
+
+Use a declaration file to replace the entire scope with several decisions at
+once. `profile assignment get` includes the selected name, exact revision and
+whether a newer revision of that variant is available. To take newer content,
+select the variant again explicitly. Plans and execution continue to use their
+exact Profile pins. The existing top-level replacement, override and disable
+semantics still apply.
+
+## Editing one local decision
+
+Select the Environment in the current context. Use `--application orders`
+for the Application or add `--component api` to edit only that Component.
+Component edits require `--application-version` for the same version check as
+file apply. Leave both scope flags out to edit the Environment assignment.
+
+```powershell
+# Start with normal at Environment scope. Both files declare Profile ID serilog.
+habyctl profile import serilog-normal.json
+habyctl profile import serilog-debug.json
+habyctl profile use serilog normal
+habyctl profile variants serilog
+
+# Inspect and preview before selecting debug for orders.
+habyctl profile effective --application orders
+habyctl profile preview serilog debug --application orders
+habyctl profile use serilog debug --application orders
+habyctl profile assignment get --application orders
+habyctl reconfigure orders
+
+# Restore inheritance when the previous choice was inherited.
+habyctl profile inherit serilog --application orders
+habyctl reconfigure orders -o json
+```
+
+The assignment edit updates the desired inputs. `habyctl reconfigure orders`
+uses the installed Applied manifest and ordinary Plan, Commit and generation
+commands in the selected Environment. Review `profile effective` or
+`profile preview` before applying. Reconfigure reports an existing pending
+generation so you can inspect its progress using the ordinary generation
+commands.
+
+Use the read-only impact preview to select deployed Applications before rollout:
+
+```sh
+habyctl reconfigure --all --preview
+habyctl reconfigure orders shipping --preview
+habyctl reconfigure --provider database.primary --preview
+habyctl reconfigure --profile serilog --preview -o json
+```
+
+The preview compares confirmed installed inputs with current selections in the
+selected Environment. It reports affected Components, documents and Workloads
+where known, including the winning Profile scope. `Current` means no known
+change, `Refresh` records changed inputs without a known restart, and `Restart`
+identifies changed documents consumed by a Workload. `Pending` refers to an
+existing accepted generation, `Blocked` to unavailable or incompatible inputs,
+and `Unknown` identifies a comparison needing ordinary verification. Preview
+never creates a Plan, observes external Resources or changes desired state.
+Provider connection changes still require ordinary Plan and Commit verification
+of the exact physical target. Apply an explicit selection with either names,
+`--provider`, `--profile` or `--all`:
+
+```sh
+habyctl reconfigure orders shipping
+habyctl reconfigure --provider database.primary
+habyctl reconfigure --profile serilog -o json
+```
+
+The CLI keeps the selected installed generations and current configuration
+expectations in memory. It applies ordinary Plans independently, waits for
+confirmed Applied owner generations before planning their selected consumers,
+and continues unrelated Applications if another fails. An unmet owner outside
+the selection is reported without adding it to the update. A changed input is
+stale rather than silently selecting a new target. The output shows each
+Application's intended action and result, including partial success; an
+outstanding result causes a nonzero exit. Re-run the explicit selection to
+continue outstanding work. Current Applications are left unchanged, and an
+unfinished generation advances only when ordinary persisted progress proves a
+safe next stage. Uncertain effects require inspection. Protected imported-login
+replacement remains an explicit single-Application command.
+
+Changed effective documents are published before Workload rollout. Existing
+Deployment UIDs and authorized delivery to unchanged Pods are preserved.
+Unchanged effective documents keep their publication, including when a new
+assignment pin requires recording a generation without patching Workloads.
+Obsolete publication is retired after the affected rollout reaches readiness
+and old recipients have left. Configuration-only Applications complete
+through Execute. An exact unchanged Plan retains the installed generation.
+
+Reconfigure reports one stable text or JSON result with the Application,
+status, affected Workloads and known Plan or deployment identifiers. After an
+interrupted or unavailable response, use those identifiers to inspect the
+ordinary Plan and generation state before deciding how to continue.
+
+`profile effective` shows the exact Applied and desired Profile pins
+alongside current assignments for each Component. `profile preview` also shows a hypothetical
+local edit. Add `--component api` to preview a Component override, or use
+`--disable` or `--inherit` in place of a variant. A pending generation or
+missing Applied baseline is explicit. The report labels the manifest used for
+Current and Proposed. It uses the Applied manifest when available, or the
+desired manifest before first Apply. A Component outside that manifest has
+no Current or Proposed result. Current changes compare with Applied.
+Proposed changes compare with the current assignment calculation.
+
+The report includes Profile names, revisions, winning and shadowed scopes,
+affected document IDs and diagnostic codes. It contains no configuration
+values. An unresolved check requires normal planning or fresh observation.
+For example, the report can identify a changed document while Workload use
+and rollout remain unknown.
+Neither command writes assignments, creates a Plan or contacts an external
+Resource.
+
+Each edit reads the exact local scope and replaces it conditionally. Unrelated
+Profiles keep their exact pins, and other scopes keep their decisions.
+`disable` suppresses the Profile. `inherit` removes only its local decision and
+follows whatever the parent selects now. A successful edit reports the previous
+local choice. If it was explicit, restore the exact pinned revision or
+suppression at the same scope:
+
+```powershell
+habyctl profile use serilog normal --revision 3 --application orders
+habyctl profile disable serilog --application orders
+```
+
+For an unnamed historical choice, omit the variant and keep `--revision`.
+JSON reports the previous choice as `data.previous`. A `conflict` requires
+readback and reconciliation before another edit. After a lost response, use
+`profile assignment get` at the same scope to check the current decision.
+
 ## Concurrency and uncertain outcomes
 
 Default apply asks the server to validate the portable declaration, reads exact
@@ -65,8 +209,8 @@ habyctl profile assignment apply component.json --environment production --appli
 habyctl profile assignment apply component.json --environment production --application-version 2.4.0 --if-match <concurrency-token>
 ```
 
-The flags are mutually exclusive and bypass only the Get used to acquire a
-precondition. Every apply first uses server-side portable validation to obtain
+The flags are mutually exclusive and bypass the Get used to acquire a
+precondition. File apply first uses server-side portable validation to obtain
 its authoritative target. Accepted replies must match that target and Environment
 before any output, including with explicit flags. The server still performs all
 authoritative checks. A matching token with equal decisions returns `unchanged`,

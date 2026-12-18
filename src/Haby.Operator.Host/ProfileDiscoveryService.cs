@@ -32,26 +32,41 @@ public sealed partial class ManifestOperatorService
     {
         var size = request.HasPageSize ? request.PageSize : 50;
         ProfileId id;
+        ProfileVariantName? afterVariant;
         try
         {
             id = ProfileId.Create(request.ProfileId);
-            if (size is < 1 or > 100 || request.HasAfterRevision && request.AfterRevision <= 0) throw new ArgumentException();
+            if (size is < 1 or > 100 || request.HasAfterRevision && (request.AfterRevision <= 0 || request.NamedVariantsOnly) ||
+                request.HasAfterVariant && !request.NamedVariantsOnly) throw new ArgumentException();
+            afterVariant = request.HasAfterVariant ? ProfileVariantName.Create(request.AfterVariant) : null;
         }
         catch (ArgumentException) { throw new RpcException(new(StatusCode.InvalidArgument, "Invalid Profile revision page selector.")); }
         return SafeProfileOperation(async () =>
         {
-            var page = await profileDiscovery.ListRevisionsAsync(id, size, request.HasAfterRevision ? request.AfterRevision : null, context.CancellationToken);
             var reply = new ListProfileRevisionsReply { ProfileId = id.Value };
+            if (request.NamedVariantsOnly)
+            {
+                var variants = await profileDiscovery.ListVariantsAsync(id, size, afterVariant, context.CancellationToken);
+                reply.Items.AddRange(variants.Items.Select(DiscoveryMetadata));
+                if (variants.NextAfterVariant is { } nextVariant) reply.NextAfterVariant = nextVariant.Value;
+                return reply;
+            }
+            var page = await profileDiscovery.ListRevisionsAsync(id, size, request.HasAfterRevision ? request.AfterRevision : null, context.CancellationToken);
             reply.Items.AddRange(page.Items.Select(DiscoveryMetadata));
             if (page.NextAfterRevision is { } next) reply.NextAfterRevision = next;
             return reply;
         }, context.CancellationToken);
     }
 
-    private static ProfileMetadata DiscoveryMetadata(ImportedProfileMetadata item) => new()
+    private static ProfileMetadata DiscoveryMetadata(ImportedProfileMetadata item)
     {
-        Reference = ProfileReference(item.Reference),
-        TechnicalActorId = item.AuditMetadata.ActorId,
-        ImportedAtUtc = item.AuditMetadata.ImportedAt.ToString("O", CultureInfo.InvariantCulture)
-    };
+        var result = new ProfileMetadata
+        {
+            Reference = ProfileReference(item.Reference),
+            TechnicalActorId = item.AuditMetadata.ActorId,
+            ImportedAtUtc = item.AuditMetadata.ImportedAt.ToString("O", CultureInfo.InvariantCulture)
+        };
+        if (item.Variant is { } variant) result.Variant = variant.Value;
+        return result;
+    }
 }

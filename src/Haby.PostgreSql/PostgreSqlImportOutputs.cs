@@ -30,6 +30,19 @@ public sealed class PostgreSqlImportOutputContract(ResourceTypeId type, PostgreS
                 connection.Schema == input.Pair.Schema && connection.UserName == input.Pair.LoginName && connection.Password == PostgreSqlImportContracts.Reference(input);
     }
 
+    public ExternalOperationOutput? ProjectConnection(AcceptedOperation historical, ExternalOperationOutput output,
+        ExactProviderResolution target, PreparedProviderConfiguration configuration, SecretRef? credential = null)
+    {
+        if (!Validate(historical.Node, output) || configuration.ProviderKindId != PostgreSqlProviderConfigurationCodec.Kind ||
+            configuration.ShapeId != PostgreSqlProviderConfigurationCodec.Shape ||
+            configuration.ImplementationId != target.Implementation.Value) return null;
+        if (type == PostgreSqlDatabaseContract.Id) return credential is null ? output : null;
+        var connection = PostgreSqlApplicationConnectionContract.Decode(output)!;
+        var configured = codec.DecodeTyped(configuration.PayloadJson);
+        var applied = connection with { Host = configured.Host, Port = configured.Port, Password = credential ?? connection.Password };
+        return applied == connection ? output : PostgreSqlApplicationConnectionContract.Encode(applied);
+    }
+
     public bool ValidateReuse(DurableOperationKey key, AcceptedOperation accepted, ExternalOperationOutput output,
         IReadOnlyList<ConfirmedOperationOutput> sources, PreparedProviderConfiguration configuration,
         IReadOnlyCollection<ProviderResourceReservation> reservations)

@@ -13,7 +13,7 @@ internal sealed record RetirementCatalog(ManagedObjectStateRow[] Objects, Runtim
 internal sealed record ObjectTransitionSnapshot(int Version, Guid Deployment, long Generation, string InputFingerprint,
     ManagedObjectStateRow[] Objects);
 internal sealed record WorkloadRetirementInputs(string Fingerprint, long? PriorApplied, int MemberCount,
-    WorkloadUpdatePublication[] ObsoletePublications, WorkloadReferenceRetirement[] ReferenceRetirements);
+    WorkloadUpdatePublication[] ObsoletePublications, WorkloadReferenceRetirement[] ReferenceRetirements, int RetainedWorkloads = 0);
 
 /// <summary>Immutable update completion evidence. No current-rights inference from historical proof.</summary>
 internal static partial class UpdateRetirementCompletion
@@ -24,8 +24,9 @@ internal static partial class UpdateRetirementCompletion
         if (graph.WorkloadUpdate is { } update)
         {
             var workload = update.Document;
-            return new(update.Fingerprint, workload.BaselineGeneration, workload.Members.Length, workload.ObsoletePublications,
-                workload.ReferenceRetirements ?? []);
+            var retained = workload.Members.Count(x => x.RetainsDeployment);
+            return new(update.Fingerprint, workload.BaselineGeneration, workload.Members.Length - retained, workload.ObsoletePublications,
+                workload.ReferenceRetirements ?? [], retained);
         }
         var correction = graph.Correction ?? throw new InvalidDataException("Frozen Workload transition inventory required.");
         var document = correction.Document;
@@ -70,7 +71,7 @@ internal static partial class UpdateRetirementCompletion
         var request = await db.ObservationRecords.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId &&
             x.Generation == source.Generation && x.Kind == "Request" && x.Request == proof.Request, token);
         var input = JsonSerializer.Deserialize(request.InputJson, RolloutMetadata.Default.RolloutRequest);
-        var result = request.Payload is null ? null : RolloutJson.Decode(request.Payload);
+        var result = request.Payload is null ? null : RolloutJson.Decode(request.Payload, inventory.RetainedWorkloads, inventory.MemberCount);
         if (input?.Action != "Observe" || input.Actor != proof.Actor || request.FinishedAt is null || result is not { Ready: true, Applied: true } ||
             result.Retirement != proof.Id || result.Submitted != proof.Submitted || result.SavedReady != proof.SavedReady || result.AppliedGeneration != source.Generation)
             throw new InvalidDataException("Update completion request mismatch.");
@@ -154,8 +155,8 @@ internal static partial class UpdateRetirementCompletion
     private static async Task ValidateObjectsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, ManagedObjectStateRow[] objects, CancellationToken token)
     {
         var inventory = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate!;
-        if (objects.Length != inventory.Document.Members.Length || objects.Any(x => !inventory.Document.Members.Any(m => m.ManagedIdentity == x.ManagedWorkloadId &&
-            x.OriginGeneration == inventory.Document.BaselineGeneration && x.OriginOperation == m.Operation)) ||
+        if (objects.Length != inventory.Document.Members.Count(x => !x.RetainsDeployment) || objects.Any(x => !inventory.Document.Members.Any(m => !m.RetainsDeployment && m.ManagedIdentity == x.ManagedWorkloadId &&
+            x.OriginGeneration == (m.OriginGeneration ?? inventory.Document.BaselineGeneration) && x.OriginOperation == m.Operation)) ||
             objects.Select(x => (x.ManagedWorkloadId, x.Role)).Distinct().Count() != objects.Length ||
             objects.Any(x => x.DeploymentId != source.DeploymentId || x.Generation != source.Generation || x.Payload.Length > 1048576 || x.Format <= 0))
             throw new InvalidDataException("Complete update current-object evidence required.");

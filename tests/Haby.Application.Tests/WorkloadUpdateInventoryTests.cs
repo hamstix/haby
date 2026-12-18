@@ -33,6 +33,20 @@ public sealed class WorkloadUpdateInventoryTests
         update["ChangeSet"] = null;
         Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(retired.ToJsonString()));
         Assert.NotEqual(encoded, DurableOperationGraphCodec.Encode(new([], baseline: baseline)));
+        var member = document.Members[0];
+        var retained = member with { RetainsDeployment = true, PrepareDocuments = [], OriginGeneration = 1 };
+        var later = document with { BaselineGeneration = 2, TargetGeneration = 3, Members = [retained] };
+        var laterBaseline = new ResourceReuseBaseline(baseline.Deployment, 2, document.Fingerprint);
+        var retainedGraph = new DurableOperationGraph([], baseline: laterBaseline).WithWorkloadUpdate(new(later));
+        var retainedRoundTrip = DurableOperationGraphCodec.Decode(DurableOperationGraphCodec.Encode(retainedGraph));
+        var retainedMember = Assert.Single(retainedRoundTrip.WorkloadUpdate!.Document.Members);
+        Assert.True(retainedMember.RetainsDeployment);
+        Assert.Equal(1, retainedMember.OriginGeneration);
+        Assert.Empty(retainedMember.PrepareDocuments);
+        Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(later with
+        { Members = [retained with { PrepareDocuments = ["settings"] }] }));
+        Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(later with
+        { Members = [retained with { OriginGeneration = later.BaselineGeneration }] }));
     }
 
     [Theory]

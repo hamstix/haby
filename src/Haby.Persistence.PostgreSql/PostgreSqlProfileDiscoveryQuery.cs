@@ -20,7 +20,7 @@ public sealed class PostgreSqlProfileDiscoveryQuery(IDbContextFactory<ManifestCa
         if (afterProfileId is not null)
             query = query.Where(x => string.Compare(EF.Functions.Collate(x.ProfileId, "C"), afterProfileId.Value) > 0);
         var rows = await query.OrderBy(x => EF.Functions.Collate(x.ProfileId, "C")).Take(pageSize)
-            .Select(x => new MetadataRow(x.ProfileId, x.Revision, x.ActorId, x.ImportedAt)).ToArrayAsync(cancellationToken);
+            .Select(x => new MetadataRow(x.ProfileId, x.Revision, x.ActorId, x.ImportedAt, x.Variant)).ToArrayAsync(cancellationToken);
         var items = rows.Select(Read).ToArray();
         return new(items, items.Length == pageSize ? items[^1].Reference.ProfileId : null);
     }
@@ -35,9 +35,27 @@ public sealed class PostgreSqlProfileDiscoveryQuery(IDbContextFactory<ManifestCa
         var query = context.ProfileRevisions.AsNoTracking().Where(x => x.ProfileId == profileId.Value);
         if (afterRevision is not null) query = query.Where(x => x.Revision > afterRevision.Value);
         var rows = await query.OrderBy(x => x.Revision).Take(pageSize)
-            .Select(x => new MetadataRow(x.ProfileId, x.Revision, x.ActorId, x.ImportedAt)).ToArrayAsync(cancellationToken);
+            .Select(x => new MetadataRow(x.ProfileId, x.Revision, x.ActorId, x.ImportedAt, x.Variant)).ToArrayAsync(cancellationToken);
         var items = rows.Select(Read).ToArray();
         return new(items, items.Length == pageSize ? items[^1].Reference.Revision : null);
+    }
+
+    public async ValueTask<ProfileVariantDiscoveryPage> ListVariantsAsync(ProfileId profileId, int pageSize = 50,
+        ProfileVariantName? afterVariant = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(profileId);
+        ValidateSize(pageSize);
+        await using var context = await contexts.CreateDbContextAsync(cancellationToken);
+        var rows = context.ProfileRevisions.AsNoTracking().Where(row => row.ProfileId == profileId.Value && row.Variant != null);
+        if (afterVariant is not null)
+            rows = rows.Where(row => string.Compare(EF.Functions.Collate(row.Variant!, "C"), afterVariant.Value) > 0);
+        var maxima = rows.GroupBy(row => row.Variant).Select(group => group.Max(row => row.Revision));
+        var page = await rows.Where(row => maxima.Contains(row.Revision))
+            .OrderBy(row => EF.Functions.Collate(row.Variant!, "C")).Take(pageSize + 1)
+            .Select(row => new MetadataRow(row.ProfileId, row.Revision, row.ActorId, row.ImportedAt, row.Variant))
+            .ToArrayAsync(cancellationToken);
+        var items = page.Take(pageSize).Select(Read).ToArray();
+        return new(items, page.Length > pageSize ? items[^1].Variant : null);
     }
 
     private static void ValidateSize(int size)
@@ -45,14 +63,14 @@ public sealed class PostgreSqlProfileDiscoveryQuery(IDbContextFactory<ManifestCa
         if (size is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(size));
     }
 
-    private sealed record MetadataRow(string ProfileId, int Revision, string ActorId, DateTimeOffset ImportedAt);
+    private sealed record MetadataRow(string ProfileId, int Revision, string ActorId, DateTimeOffset ImportedAt, string? Variant);
 
     private static ImportedProfileMetadata Read(MetadataRow row)
     {
         if (string.IsNullOrWhiteSpace(row.ActorId) || row.ActorId.Length > 256 || row.ActorId.Any(char.IsControl) ||
             row.ImportedAt == DateTimeOffset.MinValue || row.ImportedAt == DateTimeOffset.MaxValue || row.ImportedAt.Offset != TimeSpan.Zero)
             throw new InvalidDataException("Stored Profile metadata is invalid.");
-        try { return new(new(ProfileId.Create(row.ProfileId), row.Revision), new(row.ActorId, row.ImportedAt)); }
+        try { return new(new(ProfileId.Create(row.ProfileId), row.Revision), new(row.ActorId, row.ImportedAt), row.Variant is { } variant ? ProfileVariantName.Create(variant) : null); }
         catch (ArgumentException) { throw new InvalidDataException("Stored Profile metadata is invalid."); }
     }
 }
