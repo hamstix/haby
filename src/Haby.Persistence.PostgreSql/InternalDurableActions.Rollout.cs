@@ -349,7 +349,7 @@ internal sealed partial class InternalDurableActions
         WaitReadinessProof? captured = null;
         if (reuse.Status == ResourceReuseValidationStatus.Confirmed && !call.LifecycleToken.IsCancellationRequested &&
             call.PublicWait && call.UpdateWait && batch is null &&
-            member.Loaded.Context.Update?.Original.Inputs.Acquisitions.WorkloadDependencies is not null &&
+            member.Loaded.Context.Update is { RetainedThrough: null } update && update.Original.Inputs.Acquisitions.WorkloadDependencies is not null &&
             call.Set.Targets is [var subject] && subject == member.Subject && call.Set.Checkpoint is not null)
             captured = await CaptureWaitReadinessAsync(call.Set, lifecycle.Token);
         WaitSubmissionProof? initialProof = null;

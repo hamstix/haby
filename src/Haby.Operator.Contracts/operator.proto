@@ -587,6 +587,16 @@ message DurablePlanSummary {
   repeated PlanApplicationExport application_exports = 29;
   // Exact Reference associations scheduled for safe delivery retirement.
   repeated ReusedResourceSummary retiring_references = 30;
+  // Exact companion transitions, including external deletion with Retire.
+  repeated WorkloadCompanionReview workload_companions = 31;
+}
+message WorkloadCompanionReview {
+  string component = 1;
+  string workload = 2;
+  string member = 3;
+  string action = 4;
+  string target_name = 5;
+  optional string target_identity = 6;
 }
 message PlanApplicationExport {
   string owner_application_id = 1;

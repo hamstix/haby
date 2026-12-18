@@ -18,12 +18,22 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         owner is not null && await db.DeploymentGenerations.AsNoTracking().AnyAsync(x => x.DeploymentId == owner.Id &&
             x.Generation == owner.DesiredGeneration && x.InternalEffects, token);
 
-    internal async Task<WorkloadUpdateInventory> CaptureWorkloadUpdateAsync(ManifestCatalogDbContext db,
+    private sealed record CompanionPlanningObservation(IInternalWorkloadUpdatePlanner Adapter, InternalActionContext Context, WorkloadCompanionUpdate[] Updates);
+
+    internal Task<WorkloadUpdateInventory> CaptureWorkloadUpdateAsync(ManifestCatalogDbContext db,
         ApplicationDeploymentRow owner, DurablePlanningInputs inputs, DurableOperationGraph graph,
         string version, IReadOnlyList<IInternalActionHandler> handlers,
         IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> selected, CancellationToken token, long? replacedDesired = null,
         IReadOnlyList<WorkloadReferenceRetirement>? referenceRetirements = null,
-        IReadOnlyList<WorkloadReferenceRetirement>? referenceReintroductions = null)
+        IReadOnlyList<WorkloadReferenceRetirement>? referenceReintroductions = null) =>
+        CaptureWorkloadUpdateCoreAsync(db, owner, inputs, graph, version, handlers, selected, token, replacedDesired, referenceRetirements, referenceReintroductions);
+
+    private async Task<WorkloadUpdateInventory> CaptureWorkloadUpdateCoreAsync(ManifestCatalogDbContext db,
+        ApplicationDeploymentRow owner, DurablePlanningInputs inputs, DurableOperationGraph graph,
+        string version, IReadOnlyList<IInternalActionHandler> handlers,
+        IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> selected, CancellationToken token, long? replacedDesired = null,
+        IReadOnlyList<WorkloadReferenceRetirement>? referenceRetirements = null,
+        IReadOnlyList<WorkloadReferenceRetirement>? referenceReintroductions = null, List<CompanionPlanningObservation>? observe = null)
     {
         referenceRetirements ??= graph.WorkloadUpdate?.Document.ReferenceRetirements;
         referenceReintroductions ??= graph.WorkloadUpdate?.Document.ReferenceReintroductions;
@@ -69,6 +79,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         foreach (var origin in origins)
             confirmations.Add(origin.Generation, (origin, origin.Inputs(), await InitialRetirementCompletion.RequireProofAsync(db, origin, token)));
 
+        var objects = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == owner.Id)
+            .OrderBy(x => x.ManagedWorkloadId).ThenBy(x => x.Role).ToArrayAsync(token);
+        var originalObjects = objects.Select(x => new WorkloadUpdateObject(x.ManagedWorkloadId, x.Role, x.Contract, x.Format,
+            x.Payload, x.Generation, x.OperationId)).ToArray();
+        WorkloadUpdateObject[]? currentCompanions = null;
         var members = new List<WorkloadUpdateMember>();
         foreach (var stable in managed)
         {
@@ -103,22 +118,29 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (match.Handler.ManagedTarget(oldContext) != new InternalManagedTarget(stable.TargetContract, stable.TargetFormat, stable.TargetPayload) ||
                 output.Contract != intent.OutputContract) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
             var adapter = (IInternalWorkloadUpdatePlanner)match.Handler;
+            var named = adapter.UsesCompanionTransitions(oldContext);
             var delta = adapter.CaptureUpdate(oldContext with
             {
                 ReferenceRemovals = referenceRetirements?.Select(x => x.Resource).ToArray(),
                 ReferenceReintroductions = referenceReintroductions?.Select(x => x.Resource).ToArray()
-            }, inputs, version, intent.Payload, output.Payload);
-            var retained = selective && previous.Configuration!.SameDocuments(inputs.Configuration!, subject.Component, selected[subject]);
+            }, inputs, version, intent.Payload, output.Payload, named && origin.Generation != source.Generation ? previous : null);
+            if (named)
+                currentCompanions ??= await CurrentCompanionObjectsAsync(db, source, originalObjects, token);
+            var frozenCompanions = graph.WorkloadUpdate?.Document.Members.Single(item => item.ManagedIdentity == stable.Id).CompanionUpdates;
+            var companions = adapter.CaptureCompanionUpdates(oldContext, previous, versions[source.RevisionNumber], inputs, version, output.Payload, currentCompanions ?? originalObjects, frozenCompanions);
+            if (observe is not null && companions is { Length: > 0 }) observe.Add(new(adapter, oldContext, companions));
+            var retained = (selective || companions is not null) && previous.Configuration!.SameDocuments(inputs.Configuration!, subject.Component, selected[subject]);
+            if (companions is not null && !retained) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             members.Add(new(stable.Component, stable.Workload, stable.Id, stable.TargetContract, stable.TargetFormat,
                 stable.TargetPayload, intent.OperationId, operation.CurrentAttemptId.Value, observation?.Id, delta,
                 equivalent || retained ? [] : selected[subject].Select(x => x.Value).Order(StringComparer.Ordinal).ToArray())
             {
                 RetainsDeployment = retained,
+                CompanionUpdates = companions,
+                CurrentCompanions = named && !retained ? LiveCompanions(currentCompanions!, stable.Id) : null,
                 OriginGeneration = origin.Generation == source.Generation ? null : origin.Generation
             });
         }
-        var objects = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == owner.Id)
-            .OrderBy(x => x.ManagedWorkloadId).ThenBy(x => x.Role).ToArrayAsync(token);
         var ids = managed.Select(x => x.Id).ToArray();
         var bindings = await db.RuntimeIdentityBindings.AsNoTracking().Where(x => ids.Contains(x.ManagedWorkloadId)).OrderBy(x => x.Id).ToArrayAsync(token);
         var publicationInventory = proof.Publications.Select(x => new WorkloadUpdatePublication(x.Permission, x.Binding, x.Revision,
@@ -153,4 +175,35 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             ReferenceReintroductions = referenceReintroductions is { Count: > 0 } ? referenceReintroductions.ToArray() : null
         });
     }
+
+    internal static WorkloadUpdateObject[] LiveCompanions(WorkloadUpdateObject[] objects, Guid managed) => objects.Where(item => item.ManagedIdentity == managed &&
+        !item.Retired && item.Role.StartsWith("adopted-", StringComparison.Ordinal) && WorkloadAdoptionAction.Member(item.Role[8..]).Length != 0).OrderBy(item => item.Role, StringComparer.Ordinal).ToArray();
+
+    internal static async Task<WorkloadUpdateObject[]> CurrentCompanionObjectsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        WorkloadUpdateObject[] original, CancellationToken token)
+    {
+        var states = await db.ManagedObjectStates.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId)
+            .Take(1025).ToArrayAsync(token);
+        if (states.Length > 1024 || states.Any(row => row.Generation > source.Generation))
+            throw new InvalidDataException("Current companion projection exceeds the Applied inventory.");
+        var selected = states.Where(row => row.Role.StartsWith("adopted-", StringComparison.Ordinal) || original.Any(item => item.ManagedIdentity == row.ManagedWorkloadId && item.Role == row.Role)).ToArray();
+        var currentObjects = new List<WorkloadUpdateObject>();
+        foreach (var group in selected.GroupBy(row => row.Generation))
+        {
+            var generation = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == source.DeploymentId && row.Generation == group.Key, token);
+            var frozen = await UpdateRetirementCompletion.FrozenCurrentObjectsAsync(db, generation, token);
+            foreach (var row in group)
+            {
+                var saved = frozen.SingleOrDefault(item => item.ManagedWorkloadId == row.ManagedWorkloadId && item.Role == row.Role);
+                if (saved is null || saved.DeploymentId != row.DeploymentId || saved.Generation != row.Generation || saved.OperationId != row.OperationId ||
+                    saved.OriginGeneration != row.OriginGeneration || saved.OriginOperation != row.OriginOperation || saved.Contract != row.Contract ||
+                    saved.Format != row.Format || saved.Payload != row.Payload)
+                    throw new InvalidDataException("Current companion projection differs from its Applied proof.");
+                var change = DurableOperationGraphCodec.Decode(generation.GraphJson).WorkloadUpdate?.Document.Members.SingleOrDefault(item => item.ManagedIdentity == row.ManagedWorkloadId)?.CompanionUpdates?.SingleOrDefault(item => "adopted-" + item.Member == row.Role);
+                currentObjects.Add(new(row.ManagedWorkloadId, row.Role, row.Contract, row.Format, row.Payload, row.Generation, row.OperationId) { Retired = change?.Transition == WorkloadCompanionTransition.Retire });
+            }
+        }
+        return original.Where(item => !currentObjects.Any(row => row.ManagedIdentity == item.ManagedIdentity && row.Role == item.Role)).Concat(currentObjects).ToArray();
+    }
+
 }

@@ -16,7 +16,7 @@ internal static class DeploymentImageUpdate
     internal const string Format = "haby.kubernetes.deployment-image-update/v1";
     internal static DeploymentImageUpdateDocument Capture(InternalActionContext previous,
         DurablePlanningInputs target, string targetVersion, string intentJson, string receiptJson, int remaining = 256,
-        bool correctiveSettings = false, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null)
+        bool correctiveSettings = false, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null, DurablePlanningInputs? applied = null)
     {
         try
         {
@@ -24,6 +24,11 @@ internal static class DeploymentImageUpdate
             if (previous.Subject is not ProviderInput.Workload workload)
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             var old = InternalDeploymentAction.Resolve(previous);
+            // A retained Deployment keeps its original physical receipt. Compare the
+            // declaration against the exact Applied network-only successor, without
+            // treating its later companion receipts as Deployment confirmation.
+            var comparison = applied is not null && old.Declaration.Services is not null && !correctiveSettings &&
+                WorkloadUpdateInputs.SameApartFromNamedNetwork(previous.Inputs, applied) ? applied : previous.Inputs;
             var next = InternalDeploymentAction.Resolve(target, targetVersion, workload);
             var intent = DeploymentIntents.Decode(intentJson);
             var receipt = DeploymentIntents.DecodeReceipt(receiptJson);
@@ -55,7 +60,9 @@ internal static class DeploymentImageUpdate
                     !WorkloadUpdateInputs.SameAfterReferenceRemoval(target, previous.Inputs, reintroductions))
                     throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             }
-            else if (!WorkloadUpdateInputs.Same(previous.Inputs, target, correctiveSettings: correctiveSettings) &&
+            else if (!(old.Declaration.Services is not null && next.Declaration.Services is not null && old.ImageReference == next.ImageReference &&
+                !correctiveSettings && WorkloadUpdateInputs.SameApartFromNamedNetwork(previous.Inputs, target)) &&
+                !WorkloadUpdateInputs.Same(comparison, target, correctiveSettings: correctiveSettings) &&
                 (correctiveSettings || previous.ApplicationVersion != targetVersion || old.ImageReference != next.ImageReference ||
                  !WorkloadUpdateInputs.ParameterConfigurationChanged(previous.Inputs, target) &&
                  !WorkloadUpdateInputs.ProfileConfigurationChanged(previous.Inputs, target) &&

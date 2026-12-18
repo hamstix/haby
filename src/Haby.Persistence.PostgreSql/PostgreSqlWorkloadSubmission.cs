@@ -114,6 +114,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
     {
         private DurablePlanCommit accepted = null!;
         private ProviderInput.Workload[] subjects = [];
+        private ProviderInput.Workload[] companionSubjects = [];
         private WorkloadAdoptionIntent? adoption;
         private WorkloadSubmitInvocation? submission;
         public async ValueTask<WorkloadSubmissionStep> InspectAsync(CancellationToken token)
@@ -123,9 +124,9 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 owner.DeploymentAction, owner.Identity.ActionContract, deployment, generation, token);
             if (inspection.Reason is not null) return new(inspection.Reason);
             adoption = inspection.Adoption;
-            if (adoption is not null && !handoff) return new("adoption-manager-handoff-required");
-            if (adoption is null && handoff) return new("unsupported-shape");
-            accepted = inspection.Accepted!; subjects = inspection.Subjects;
+            if ((adoption is not null || inspection.CompanionHandoff) && !handoff) return new("adoption-manager-handoff-required");
+            if (adoption is null && !inspection.CompanionHandoff && handoff) return new("unsupported-shape");
+            accepted = inspection.Accepted!; subjects = inspection.Subjects; companionSubjects = inspection.CompanionSubjects ?? [];
             return new();
         }
 
@@ -133,7 +134,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         {
             using var measurement = timing?.Measure(SubmissionPrefixTimingStage.Recover);
             // Saved immutable history is inspected before current-authority preparation.
-            foreach (var subject in subjects)
+            foreach (var subject in subjects.Concat(companionSubjects).Distinct())
             {
                 token.ThrowIfCancellationRequested();
                 string[] pending;
@@ -186,6 +187,11 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                         using var measurement = timing?.Measure(SubmissionPrefixTimingStage.Documents);
                         var failure = await CaptureInvocationAsync(token);
                         if (failure is not null) return new(failure, RequiresInspection: true);
+                        if (companionSubjects.Length != 0)
+                        {
+                            var companions = await CompanionEffectsAsync(token);
+                            if (companions.Reason is not null) return companions;
+                        }
                         if (adoption is not null)
                         {
                             var takeover = await AdoptionEffectsAsync(AdoptionObjectAction.Adopt, token);
@@ -242,6 +248,26 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 default: throw new InvalidOperationException("Unknown submission stage.");
             }
         }
+        private async ValueTask<WorkloadSubmissionStep> CompanionEffectsAsync(CancellationToken token)
+        {
+            foreach (var subject in companionSubjects)
+            {
+                var member = submission!.Graph.WorkloadUpdate!.Document.Members.Single(item => item.Component == subject.Component.Value && item.Workload == subject.Id.Value);
+                foreach (var companion in member.CompanionUpdates!)
+                {
+                    token.ThrowIfCancellationRequested();
+                    string action;
+                    await using (var db = await owner.Contexts.CreateDbContextAsync(token))
+                    {
+                        var source = await submission.RequireSourceAsync(db, token);
+                        action = (await owner.Actions.AdoptionSubmissionActionAsync(db, source, subject, companion.Member, token, submission.Inputs)).Contract.Action;
+                    }
+                    var result = await owner.Actions.SubmitActionAsync(submission, subject, action, WorkloadAdoptionAction.Request(subject, companion.Member), actor, token, actionMember: companion.Member);
+                    if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject) + "/" + companion.Member, true);
+                }
+            }
+            return new();
+        }
         private async ValueTask<WorkloadSubmissionStep> AdoptionEffectsAsync(AdoptionObjectAction phase, CancellationToken token)
         {
             foreach (var subject in subjects)
@@ -251,8 +277,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 {
 
                     token.ThrowIfCancellationRequested();
-                    var request = "adopt-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
-                        "v1|" + subject.Component.Value + "|" + subject.Id.Value + "|" + item.Role)));
+                    var request = WorkloadAdoptionAction.Request(subject, item.Role);
                     string action;
                     await using (var db = await owner.Contexts.CreateDbContextAsync(token))
                     {
@@ -261,7 +286,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                         if (handler.EstablishesIdentity) continue; // Existing identity/publication path owns this action.
                         action = handler.Contract.Action;
                     }
-                    var result = await owner.Actions.SubmitActionAsync(submission!, subject, action, request, actor, token);
+                    var result = await owner.Actions.SubmitActionAsync(submission!, subject, action, request, actor, token, actionMember: WorkloadAdoptionAction.Member(item.Role));
                     if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject) + "/" + item.Role, true);
                 }
             }

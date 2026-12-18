@@ -20,6 +20,26 @@ internal static partial class WorkloadUpdateInputs
             Semantic(Snapshot(target), correctiveSettings);
     }
 
+    internal static bool SameApartFromNamedNetwork(DurablePlanningInputs previous, DurablePlanningInputs target)
+    {
+        if (!SameProviders(previous, target) || !previous.Acquisitions.Resources.SequenceEqual(target.Acquisitions.Resources)) return false;
+        var before = Snapshot(previous); var after = Snapshot(target);
+        foreach (var component in previous.Providers.Declaration.Spec.Components)
+        {
+            if (!target.Providers.Declaration.Spec.Components.TryGetValue(component.Key, out var next)) return false;
+            foreach (var workload in component.Value.Workloads)
+            {
+                if (!next.Workloads.TryGetValue(workload.Key, out var desired) || workload.Value.Type != KubernetesContract.WorkloadType || desired.Type != workload.Value.Type) continue;
+                if (KubernetesContract.Decode(workload.Value).Services is null || KubernetesContract.Decode(desired).Services is null) continue;
+                var oldProperties = before["manifest"]!["spec"]!["components"]![component.Key.Value]!["workloads"]![workload.Key.Value]!["properties"]!["members"]!.AsObject();
+                var newProperties = after["manifest"]!["spec"]!["components"]![component.Key.Value]!["workloads"]![workload.Key.Value]!["properties"]!["members"]!.AsObject();
+                oldProperties.Remove("services"); oldProperties.Remove("ingresses");
+                newProperties.Remove("services"); newProperties.Remove("ingresses");
+            }
+        }
+        return Canonical(before) == Canonical(after);
+    }
+
     internal static bool SameAfterReferenceRemoval(DurablePlanningInputs previous, DurablePlanningInputs target,
         IReadOnlyList<string> removed)
     {

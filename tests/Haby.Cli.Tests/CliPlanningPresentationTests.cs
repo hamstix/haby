@@ -231,6 +231,30 @@ public sealed class CliPlanningPresentationTests
         Assert.Equal(targetName, action.GetProperty("target"u8).GetProperty("name"u8).GetString());
     }
 
+    [Fact]
+    public void Named_companion_review_requires_exact_retirement_identity_and_prints_physical_deletion()
+    {
+        var reply = DescriptionReply(new PlanDescription { Status = PlanDescriptionStatus.OperationGraph });
+        var companion = new WorkloadCompanionReview { Component = "api", Workload = "main", Member = "service:old", Action = "Retire", TargetName = "old-service", TargetIdentity = "old-uid" };
+        reply.Plan.WorkloadCompanions.Add(companion);
+        using var json = new StringWriter();
+        using var text = new StringWriter();
+        Assert.Equal(0, new CliJsonPresenter(json).PrintPlanning("plan get", reply));
+        Assert.Equal(0, new CliTextPresenter(text).PrintPlanning("plan get", reply));
+        Assert.Contains("physical deletion", text.ToString());
+        using var document = JsonDocument.Parse(json.ToString());
+        var actual = Assert.Single(document.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("workloadCompanions"u8).EnumerateArray());
+        Assert.Equal("Retire", actual.GetProperty("action"u8).GetString());
+        Assert.Equal("old-uid", actual.GetProperty("targetIdentity"u8).GetString());
+        companion.ClearTargetIdentity();
+        using var invalidJson = new StringWriter();
+        using var invalidText = new StringWriter();
+        Assert.Throws<InvalidDataException>(() => new CliJsonPresenter(invalidJson).PrintPlanning("plan get", reply));
+        Assert.Throws<InvalidDataException>(() => new CliTextPresenter(invalidText).PrintPlanning("plan get", reply));
+        Assert.Equal("", invalidJson.ToString());
+        Assert.Equal("", invalidText.ToString());
+    }
+
     [Theory]
     [InlineData("plan")]
     [InlineData("unknown-code")]

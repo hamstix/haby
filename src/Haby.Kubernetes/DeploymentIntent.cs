@@ -112,7 +112,8 @@ public static class DeploymentIntents
         Projection(ProjectionFor(workload));
         if (!acquiredDependencies)
         {
-            Need(d.Routes.IsEmpty && s.Service != true && s.HeadlessService != true && s.Ingress?.Enabled != true, "unsupported-fields");
+            Need(d.Services is null ? d.Routes.IsEmpty && s.Service != true && s.HeadlessService != true && s.Ingress?.Enabled != true :
+                workload.Services.IsEmpty && workload.Ingresses.IsEmpty, "unsupported-fields");
             Need(workload.Objects.Length == (d.Documents.IsEmpty ? 1 : 2), "unsupported-objects");
         }
         if (!d.Documents.IsEmpty)

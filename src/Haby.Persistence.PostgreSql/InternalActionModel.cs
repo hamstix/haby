@@ -26,7 +26,10 @@ public sealed partial class ManifestCatalogDbContext
                  entry.Entity.OriginGeneration != entry.OriginalValues.GetValue<long>(nameof(ManagedObjectStateRow.Generation)) ||
                  entry.Entity.OriginOperation != entry.OriginalValues.GetValue<string>(nameof(ManagedObjectStateRow.OperationId))))
                 throw new InvalidOperationException("Current object projection requires an exact forward transition.");
-            if (entry.State == EntityState.Modified && (Database.CurrentTransaction is null ||
+            if (entry.State == EntityState.Added && entry.Entity.Generation == entry.Entity.OriginGeneration &&
+                (entry.Entity.OriginOperation != entry.Entity.OperationId || !entry.Entity.Role.StartsWith("adopted-", StringComparison.Ordinal)))
+                throw new InvalidOperationException("Initial named companion projection requires its exact acquisition operation.");
+            if ((entry.State == EntityState.Modified || entry.State == EntityState.Added && entry.Entity.Generation == entry.Entity.OriginGeneration) && (Database.CurrentTransaction is null ||
                 !ChangeTracker.Entries<OperationOutputRow>().Any(output => output.State == EntityState.Added &&
                     output.Entity.DeploymentId == entry.Entity.DeploymentId && output.Entity.Generation == entry.Entity.Generation && output.Entity.OperationId == entry.Entity.OperationId)))
                 throw new InvalidOperationException("Current object projection must accompany its confirmed receipt transaction.");
@@ -75,7 +78,7 @@ public sealed partial class ManifestCatalogDbContext
             e.HasKey(x => new { x.DeploymentId, x.Generation, x.OperationId });
             e.HasIndex(x => new { x.DeploymentId, x.Generation, x.RequestId }).IsUnique();
             e.HasIndex(x => x.Marker).IsUnique();
-            e.HasIndex(x => new { x.DeploymentId, x.Generation, x.SubjectKind, x.Component, x.LocalId, x.ActionContract }).IsUnique();
+            e.HasIndex(x => new { x.DeploymentId, x.Generation, x.SubjectKind, x.Component, x.LocalId, x.ActionContract, x.ActionMember }).IsUnique();
             e.Property(x => x.DeploymentId).HasColumnName("deployment_id");
             e.Property(x => x.Generation).HasColumnName("generation");
             e.Property(x => x.OperationId).HasColumnName("operation_id").HasMaxLength(128);
@@ -94,6 +97,7 @@ public sealed partial class ManifestCatalogDbContext
             e.Property(x => x.ConfigurationContract).HasColumnName("configuration_contract").HasMaxLength(128);
             e.Property(x => x.Implementation).HasColumnName("implementation").HasMaxLength(128);
             e.Property(x => x.ActionContract).HasColumnName("action_contract").HasMaxLength(128);
+            e.Property(x => x.ActionMember).HasColumnName("action_member").HasMaxLength(80).HasDefaultValue("");
             e.Property(x => x.InputFormat).HasColumnName("input_format").HasMaxLength(128);
             e.Property(x => x.OutputContract).HasColumnName("output_contract").HasMaxLength(128);
             e.Property(x => x.Payload).HasColumnName("payload");
@@ -161,6 +165,8 @@ internal sealed class DurableActionIntentRow
     public string ConfigurationContract { get; set; } = "";
     public string Implementation { get; set; } = "";
     public string ActionContract { get; set; } = "";
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string ActionMember { get; set; } = "";
     public string InputFormat { get; set; } = "";
     public string OutputContract { get; set; } = "";
     public string Payload { get; set; } = "";

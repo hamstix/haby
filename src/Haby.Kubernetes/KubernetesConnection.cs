@@ -76,8 +76,8 @@ internal static class KubernetesClientFactory
 
     internal static ValueTask<KernelClient> CreateAccess(EnvironmentRecordId environment,
         KubernetesProviderConfiguration configuration, ISecretStore secrets, CancellationToken token,
-        Action<KubernetesChainFailure>? chainDiagnostic = null) =>
-        CreateCore(environment, configuration, secrets, false, [], null, token, chainDiagnostic);
+        Action<KubernetesChainFailure>? chainDiagnostic = null, DelegatingHandler[]? handlers = null) =>
+        CreateCore(environment, configuration, secrets, false, handlers ?? [], null, token, chainDiagnostic);
 
     // This is not a configuration option. Only friend test/qualification assemblies can reach this seam.
     internal static ValueTask<KernelClient> CreateFixture(KubernetesConnection configuration, ISecretStore secrets,

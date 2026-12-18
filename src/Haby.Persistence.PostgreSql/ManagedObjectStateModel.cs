@@ -25,7 +25,7 @@ public sealed partial class ManifestCatalogDbContext
     {
         model.Entity<ManagedObjectStateRow>(e =>
         {
-            e.ToTable("managed_object_states", t => t.HasCheckConstraint("CK_managed_object_state", "format > 0 AND generation > origin_generation AND octet_length(payload) BETWEEN 1 AND 1048576"));
+            e.ToTable("managed_object_states", t => t.HasCheckConstraint("CK_managed_object_state", "format > 0 AND (generation > origin_generation OR (generation = origin_generation AND operation_id = origin_operation)) AND octet_length(payload) BETWEEN 1 AND 1048576"));
             e.HasKey(x => new { x.ManagedWorkloadId, x.Role });
             e.Property(x => x.ManagedWorkloadId).HasColumnName("managed_workload_id");
             e.Property(x => x.Role).HasColumnName("role").HasMaxLength(128);

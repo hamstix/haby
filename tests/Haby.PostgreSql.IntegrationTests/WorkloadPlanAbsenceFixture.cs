@@ -27,6 +27,7 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
     private readonly WebApplication backend;
     private readonly X509Certificate2 certificate;
     private readonly string serverCaPem;
+    private readonly Func<HttpContext, Task<bool>>? namedNetwork;
     private readonly ConcurrentDictionary<string, int> namedReads = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<string> unexpected = new();
     private EnvironmentRecordId? fixtureEnvironment;
@@ -34,8 +35,9 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
     private ExpectedTokenReview? expectedTokenReview;
     private int tokenReviews;
 
-    internal WorkloadPlanAbsenceFixture()
+    internal WorkloadPlanAbsenceFixture(Func<HttpContext, Task<bool>>? namedNetwork = null)
     {
+        this.namedNetwork = namedNetwork;
         using var rootKey = RSA.Create(2048);
         var rootRequest = new CertificateRequest("CN=Workload planning fixture CA", rootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         rootRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
@@ -127,6 +129,7 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
     private async Task ObserveAsync(HttpContext context)
     {
         var path = context.Request.Path.Value!;
+        if (namedNetwork is not null && await namedNetwork(context)) return;
         if (HttpMethods.IsGet(context.Request.Method) && namedReads.ContainsKey(path))
         {
             namedReads.AddOrUpdate(path, 1, (_, count) => count + 1);

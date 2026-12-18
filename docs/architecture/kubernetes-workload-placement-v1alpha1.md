@@ -2,8 +2,9 @@
 
 Issue #177, ADR-046/047/049/054/055, extended by #248. The original pure-contract
 scope is retained in historical sections below. The bounded initial Deployment
-executor supports effective ports/probes; durable UPDATE, companion objects and
-complete retirement/corrective lifecycle remain separate capabilities.
+executor supports effective ports/probes. #423 extends the ordinary Workload
+lifecycle to independently named network objects; the exact scope is described
+below. The original implementation status near the end is historical.
 
 ## Closed field matrix
 
@@ -17,7 +18,7 @@ Strings are ordinal, without trimming, expansion, templating or conversion.
 | Location | Fields, types and bounds | Required, defaults and semantics |
 | --- | --- | --- |
 | Core Workload | type, providerRef, placementRef, properties | Exact type kubernetes.workload/v1alpha1; providerRef required; placementRef optional local ID; obsolete profile refuses. |
-| Workload properties | image, containerName, nameOverride, ports, env, probes, volumes, mounts, routes, configuration, overrides | image required; containerName defaults app; other fields optional; one Deployment/main container only. |
+| Workload properties | image, containerName, nameOverride, ports, env, probes, volumes, mounts, services, ingresses, routes, configuration, overrides | image required; containerName defaults app; other fields optional; one Deployment/main container only. |
 | image composed | name (1..128 lower-case repository path), tag (1..128), tagFrom | name and exactly one of tag or tagFrom=applicationVersion. No repository alias. |
 | image complete | reference (1..512) | Exclusive with name/tag/tagFrom; explicit registry/path and tag or sha256 digest required. |
 | containerName | DNS label, 1..63 | Independent of image and object name; future managed rename refuses. |
@@ -34,7 +35,9 @@ Strings are ordinal, without trimming, expansion, templating or conversion.
 | PVC volume | name, readOnly | Existing claim; readOnly defaults false. |
 | mounts | array, 0..64 | volume, mountPath required; readOnly defaults true for ConfigMap/Secret, false for PVC; optional subPath. Unique mountPath. |
 | mount paths | mountPath 1..1024; subPath 1..1024 | Absolute normalized Linux mountPath other than /; relative subPath; no empty/dot/dot-dot segments, backslash or NUL. ConfigMap/Secret cannot be writable; readOnly PVC cannot be mounted writable. Haby runtime-token mounts are not user declarations. |
-| routes | array, 0..32 | Unique (hostLabel,path); hostLabel DNS label; path absolute 1..2048, forbidding //, /./, /../, %2f/%2F and trailing /. or /..; port references effective TCP port; pathType Exact/Prefix defaults Prefix. |
+| services | map, 0..16 named entries | Each entry requires type ClusterIP or Headless and 1..32 named exposed ports; optional nameOverride. Port has port integer 1..65535 and optional targetPort naming an effective container port. Omitted targetPort defaults to the exposed port key. Protocol is inherited from the target. |
+| ingresses | map, 0..16 named entries | Each entry requires 1..32 routes, with the same host/path fields and explicit serviceRef + exposed Service port key; TCP on a regular Service. Optional nameOverride. Named routes must be unique across the Workload. |
+| routes (legacy singleton) | array, 0..32 | Unique (hostLabel,path); hostLabel DNS label; path absolute 1..2048, forbidding //, /./, /../, %2f/%2F and trailing /. or /..; port references effective TCP port; pathType Exact/Prefix defaults Prefix. |
 | configuration | documents | Required nonempty unique array 1..128 Component-local IDs. No body, bearer credential, merge order or implicit all-documents. Absent block means no Haby retrieval/binding/token projection. |
 | overrides | replicas, strategy, minReadySeconds, rolloutSeconds, resources, service, headlessService, ingress | Only these operational fields; no Provider, namespace, image, env or nodeSelector override. |
 | Placement envelope | apiVersion, kind, metadata, spec | apiVersion haby.dev/v1alpha1, kind KubernetesPlacement; metadata name local ID and revision positive integer <=2147483647. Portable content carries no internal UUID. |
@@ -55,6 +58,81 @@ Strings are ordinal, without trimming, expansion, templating or conversion.
 | service/headlessService | enabled boolean | Default disabled independently; if enabled use all effective named ports, service port equals containerPort. Ordinary Service is ClusterIP. Both may coexist. |
 | ingress | enabled, className, domain, tlsSecret | enabled required; disabled forbids other fields. Enabled requires className DNS-subdomain and domain DNS hostname; optional existing TLS Secret. Whole policy replacement. Requires ordinary Service and nonempty valid routes; host = hostLabel.domain. No wildcard/template/annotations/shared routing. |
 
+## Named network objects (#423)
+
+The presence of either named map selects the named roster. The other map defaults
+to empty. Legacy Workload `routes` and `overrides.service` / `overrides.headlessService`
+cannot be combined with named maps. Placement ingress policy still supplies the
+class, domain, enabled flag and optional existing TLS Secret. Legacy singleton
+syntax retains its original names and behavior when both named maps are absent.
+The total roster, including Deployment and any runtime ServiceAccount, is bounded
+at 16 objects per Workload.
+
+For example, the following properties expose both ports through `primary`, while
+separate headless Services each select one port. The Ingress refers to the Service
+port named `http-local`.
+
+```json
+{
+  "image": {"reference": "registry.example/app:v1"},
+  "ports": {"http": {"containerPort": 5005}, "grpc": {"containerPort": 5006}},
+  "services": {
+    "primary": {"type": "ClusterIP", "ports": {
+      "http-local": {"port": 80, "targetPort": "http"},
+      "grpc-local": {"port": 5006, "targetPort": "grpc"}
+    }},
+    "http-discovery": {"type": "Headless", "ports": {"http": {"port": 5005}}},
+    "grpc-discovery": {"type": "Headless", "ports": {"grpc": {"port": 5006}}}
+  },
+  "ingresses": {"external": {"routes": [
+    {"hostLabel": "orders", "path": "/", "serviceRef": "primary", "port": "http-local"}
+  ]}}
+}
+```
+
+Named object's default physical name is the resolved Deployment name followed by
+`-` and its logical key. An explicit `nameOverride` selects one existing or
+required physical name in the same Placement namespace. It confers no ownership
+or permission. Each name is validated independently and collisions refuse.
+
+Create and explicit AdoptOrCreate use exact named observations. A compatible
+non-identical Service selector requires complete bounded namespace evidence and
+permissions to list Deployments, ReplicaSets, Pods, StatefulSets, DaemonSets,
+Jobs, CronJobs and ReplicationControllers. The intended template must satisfy the
+selector and matching Pods must belong to its Deployment through ReplicaSets.
+Competing controllers, incomplete results, denied reads and changed evidence
+refuse. Existing selectors and assigned Service network identity are preserved.
+NodePort remains limited to the previous singleton adoption contract; named
+Services support ClusterIP and headless only.
+
+When the named Deployment is absent but a Service already exists, its selector
+must have complete vacant-namespace evidence before adoption and creation. No
+matching Pod or competing controller template may exist, including a scaled-down
+controller. Haby checks the same selector again before effects, then checks the
+confirmed Deployment owner and identity for readiness.
+
+For an installed Workload, edit the named `services` or `ingresses` maps in a
+new revision and use ordinary `plan create --expected-generation`, `plan commit`,
+`habyctl deployment generation execute`, `submit` and `wait`. Review the Plan's `workloadCompanions` entries in
+JSON or text. Each changed member has a logical key, physical name and action.
+An observed existing member also has its frozen object identity. A new absent
+member defaults to Create. To acquire an existing unmanaged member, explicitly
+select `workloads.mode: adopt-or-create` in the acquisitions input and use the
+existing adoption manager handoff consent (`adoption_manager_handoff: true` on the
+authenticated SubmitGeneration operator API). Foreign ownership or changed
+physical evidence refuses. Successful Adopt transfers full lifecycle responsibility
+under [ADR-080](../adr/0080-installed-application-lifecycle.md); observation alone and Resource
+Import UseAndRetain or Reference do not transfer it.
+
+An exact removed Service or Ingress appears as Retire, meaning physical deletion
+under the authorized Plan and current identity/ownership/dependency checks.
+Retirement of a created or adopted member uses the same UID/resourceVersion
+preconditions and durable absence proof. Unchanged dependencies are retained;
+Ingress routing relies on exact confirmed Service evidence. Haby preserves the
+Deployment template, assigned Service network identity and any identical, authorized
+configuration publication across network-only revisions. Lost replies recover
+through observation of the original action instead of repeated mutation.
+
 ## Exact selection, identities and results
 
 Explicit supplied selections are scoped by Environment and Provider alias. Choose
@@ -72,7 +150,7 @@ executable DeploymentPlan. Durable multi-Provider storage/Commit/runner integrat
 is the next seam; existing pilot admission remains closed.
 
 Deployment and Ingress names are DNS subdomains <=253. Service names are DNS labels
-starting with a letter, <=63; headless adds -headless. Runtime ServiceAccount adds
+starting with a letter, <=63; legacy headless adds -headless. Runtime ServiceAccount adds
 -runtime (DNS subdomain <=253) only when configuration retrieval is requested.
 Collisions use exact Provider instance, namespace, API group, kind and name; different
 kinds may intentionally share a name. No external object existence is inferred.
@@ -136,7 +214,7 @@ mapping. Resource export accessProfile and Configuration Profiles are unchanged.
 Historical diagnostic dictionaries remain their original content, including old
 idKind text; the current parser emits workload-placement for placementRef.
 
-## Completion boundary and next slices
+## Historical completion boundary of #177
 
 Portable import, schema/typed interpretation, normalization and snapshot retention,
 explicit-context pure selection/default/override/image/name resolution are implemented.

@@ -75,6 +75,8 @@ internal sealed partial class InternalDurableActions
             if (retainedEvidenceBytes > 2097152) return await CloseUpdateAsync(result with { CompletionReason = "recipient-evidence-incomplete" });
             observations.Add(new(member.Subject, observed));
         }
+        if (!await ObserveConfirmedCompanionsAsync(source, remainingCalls, rollout.ReadTimeoutMilliseconds, token))
+            return await CloseUpdateAsync(result with { Ready = false, CompletionReason = "prerequisite-incomplete" });
         using var reuse = await VerifyReuseAsync(new(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
             DeploymentGeneration.Create(source.Generation), OperationId.Create("reuse-update")), token, historical: true);
         RequireReuse(reuse);

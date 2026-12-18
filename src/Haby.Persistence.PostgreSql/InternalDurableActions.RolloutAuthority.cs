@@ -247,7 +247,7 @@ internal sealed partial class InternalDurableActions
             confirmed.Add(new(subject, loaded, result.Receipt!, origin, latest, expiry is not null));
         }
         Guid? checkpoint = null;
-        if (confirmed.Count == targets.Length)
+        if (confirmed.Count == targets.Length && await CompanionsConfirmedAsync(db, source, token, submission))
         {
             var evidence = RolloutJson.Encode(new SubmittedProof(1, "WorkloadsSubmitted", source.DeploymentId, source.Generation,
                 source.Fingerprint, confirmed.Select(x => x.Origin).ToArray()));

@@ -30,6 +30,10 @@ public sealed record Probes(Probe? Startup, Probe? Liveness, Probe? Readiness);
 public sealed record ExistingVolume(string Kind, string Name, bool Optional, bool ReadOnly);
 public sealed record VolumeMount(string Volume, string MountPath, bool ReadOnly, string? SubPath);
 public sealed record Route(string HostLabel, string Path, string Port, string PathType);
+public sealed record ServicePort(int Number, string TargetPort);
+public sealed record NamedService(string Type, string? NameOverride, ImmutableDictionary<string, ServicePort> Ports);
+public sealed record IngressRoute(string HostLabel, string Path, string ServiceRef, string Port, string PathType);
+public sealed record NamedIngress(string? NameOverride, ImmutableArray<IngressRoute> Routes);
 public sealed record ResourceQuantities(string? Cpu, string? Memory);
 public sealed record ResourceRequirements(ResourceQuantities? Requests, ResourceQuantities? Limits);
 public sealed record RolloutBound(int Value, bool Percent);
@@ -40,7 +44,8 @@ public sealed record OperationalSettings(int? Replicas, RolloutStrategy? Strateg
 public sealed record KubernetesWorkload(WorkloadImage Image, string ContainerName, string? NameOverride,
     ImmutableDictionary<string, ContainerPort> Ports, ImmutableDictionary<string, EnvironmentValue> Environment,
     Probes Probes, ImmutableDictionary<string, ExistingVolume> Volumes, ImmutableArray<VolumeMount> Mounts,
-    ImmutableArray<Route> Routes, ImmutableArray<ManifestLocalId> Documents, OperationalSettings Overrides, bool HasPorts = true, bool HasProbes = true);
+    ImmutableArray<Route> Routes, ImmutableArray<ManifestLocalId> Documents, OperationalSettings Overrides, bool HasPorts = true, bool HasProbes = true,
+    ImmutableDictionary<string, NamedService>? Services = null, ImmutableDictionary<string, NamedIngress>? Ingresses = null);
 public sealed record PlacementReference(ManifestLocalId Name, int Revision);
 public sealed class KubernetesPlacement
 {

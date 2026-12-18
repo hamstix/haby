@@ -31,7 +31,7 @@ internal sealed partial class InternalDurableActions
         // Rebuild provider pins, administrative input and placement membership,
         // installation identity and configuration from the fresh persistence view.
         var context = await ContextAsync(db, source, action.Context.Key, Subject(action.Intent), action.Intent.ActionContract,
-            action.Intent.Marker, action.Intent.ManagedIdentity, token, completedRead, joinFrozen: !completedRead, refreshedConfirmationReceipts: receipts);
+            action.Intent.Marker, action.Intent.ManagedIdentity, token, completedRead, joinFrozen: !completedRead, refreshedConfirmationReceipts: receipts, actionMember: action.Intent.ActionMember);
         if (!ReferenceEquals(action.Handler, context.Handler) || context.Context.Subject is not ProviderInput.Workload workload ||
             (await ManagedAsync(db, source, workload, context.Context, context.Handler, false, token)).Id != action.Intent.ManagedIdentity)
             throw new InvalidDataException("Rebound action ownership differs.");
@@ -44,10 +44,10 @@ internal sealed partial class InternalDurableActions
     private static bool SameConfirmationIntent(DurableActionIntentRow left, DurableActionIntentRow right) =>
         (left.Actor, left.DeploymentId, left.Generation, left.OperationId, left.RequestId, left.Marker, left.ManagedIdentity,
             left.FormatVersion, left.SubjectKind, left.Component, left.LocalId, left.SubjectContract, left.ProviderId, left.ConfigurationRevision,
-            left.ProviderKind, left.ConfigurationContract, left.Implementation, left.ActionContract, left.InputFormat, left.OutputContract,
+            left.ProviderKind, left.ConfigurationContract, left.Implementation, left.ActionContract, left.ActionMember, left.InputFormat, left.OutputContract,
             left.Payload, left.ObservationRecovery, left.CheckpointId, left.InputFingerprint, left.PlacementId, left.CreatedAt) ==
         (right.Actor, right.DeploymentId, right.Generation, right.OperationId, right.RequestId, right.Marker, right.ManagedIdentity,
             right.FormatVersion, right.SubjectKind, right.Component, right.LocalId, right.SubjectContract, right.ProviderId, right.ConfigurationRevision,
-            right.ProviderKind, right.ConfigurationContract, right.Implementation, right.ActionContract, right.InputFormat, right.OutputContract,
+            right.ProviderKind, right.ConfigurationContract, right.Implementation, right.ActionContract, right.ActionMember, right.InputFormat, right.OutputContract,
             right.Payload, right.ObservationRecovery, right.CheckpointId, right.InputFingerprint, right.PlacementId, right.CreatedAt);
 }

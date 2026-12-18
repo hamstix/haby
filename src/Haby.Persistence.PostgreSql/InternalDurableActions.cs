@@ -95,13 +95,13 @@ internal sealed partial class InternalDurableActions(
 
     private async Task<PreparedIntent> ReadOrPrepareIntentAsync(ManifestCatalogDbContext db, DeploymentGenerationRow generation,
         ResourcesReadyCheckpoint proof, DurableOperationKey key, ProviderInput subject, string action, string request, string? actor,
-        CancellationToken token, WorkloadSubmitInvocation? submission = null)
+        CancellationToken token, WorkloadSubmitInvocation? submission = null, string actionMember = "")
     {
         var deployment = generation.DeploymentId;
         var old = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == key.Generation.Value && x.RequestId == request, token);
         if (old is not null)
         {
-            if (Subject(old) != subject || old.ActionContract != action || old.OperationId != key.OperationId.Value)
+            if (Subject(old) != subject || old.ActionContract != action || old.ActionMember != actionMember || old.OperationId != key.OperationId.Value)
                 throw new InvalidDataException("Conflicting immutable action request.");
             return new(old, null, null, null);
         }
@@ -111,8 +111,11 @@ internal sealed partial class InternalDurableActions(
             await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation.Generation &&
                 x.SubjectKind == "Workload" && targetActions.Contains(x.ActionContract) && subject is ProviderInput.Workload && x.Component == ((ProviderInput.Workload)subject).Component.Value && x.LocalId == ((ProviderInput.Workload)subject).Id.Value, token))
             throw new InvalidDataException("An update action already owns this generation target.");
+        if (actionMember.Length != 0 && (subject is not ProviderInput.Workload memberSubject ||
+            WorkloadAdoptionAction.Request(memberSubject, actionMember) != request))
+            throw new InvalidDataException("Invalid frozen action member request.");
         var marker = Guid.CreateVersion7(); var managed = Guid.CreateVersion7();
-        var exact = await ContextAsync(db, generation, key, subject, action, marker, managed, token, submission: submission);
+        var exact = await ContextAsync(db, generation, key, subject, action, marker, managed, token, submission: submission, actionMember: actionMember);
         await RequireCurrentRuntimeAsync(db, exact.Context, token);
         if (subject is ProviderInput.Workload workload)
         {
@@ -124,6 +127,7 @@ internal sealed partial class InternalDurableActions(
             var installation = await InstallationAsync(db, token);
             exact = (exact.Context with { ManagedIdentity = managed, InstallationId = installation }, exact.Handler);
         }
+        if (exact.Context.CompanionUpdate is not null) await RequireCurrentCompanionOriginAsync(db, generation, exact.Context, token);
         var payload = exact.Handler.Prepare(exact.Context);
         if (payload.Length is 0 or > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(payload) > 1_048_576 || !exact.Handler.Validate(exact.Context, payload)) throw new InvalidDataException("Action intent refused.");
         var contract = exact.Handler.Contract;
@@ -153,6 +157,7 @@ internal sealed partial class InternalDurableActions(
             ConfigurationContract = contract.Configuration,
             Implementation = contract.Implementation,
             ActionContract = contract.Action,
+            ActionMember = actionMember,
             InputFormat = contract.InputFormat,
             OutputContract = contract.OutputContract,
             ProviderId = Guid.Parse(exact.Context.Provider.Instance.ToString()),

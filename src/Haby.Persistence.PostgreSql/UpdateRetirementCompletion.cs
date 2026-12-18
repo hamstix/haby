@@ -155,7 +155,13 @@ internal static partial class UpdateRetirementCompletion
     private static async Task ValidateObjectsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, ManagedObjectStateRow[] objects, CancellationToken token)
     {
         var inventory = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate!;
-        if (objects.Length != inventory.Document.Members.Count(x => !x.RetainsDeployment) || objects.Any(x => !inventory.Document.Members.Any(m => !m.RetainsDeployment && m.ManagedIdentity == x.ManagedWorkloadId &&
+        var companions = inventory.Document.Members.SelectMany(member => (member.CompanionUpdates ?? []).Select(item => (member.ManagedIdentity, Update: item))).ToArray();
+        var companionKeys = companions.Select(item => (item.ManagedIdentity, Role: "adopted-" + item.Update.Member)).ToHashSet();
+        var deploymentObjects = objects.Where(item => !companionKeys.Contains((item.ManagedWorkloadId, item.Role))).ToArray();
+        if (objects.Length != inventory.Document.Members.Count(x => !x.RetainsDeployment) + companions.Length ||
+            companions.Any(item => !objects.Any(row => row.ManagedWorkloadId == item.ManagedIdentity && row.Role == "adopted-" + item.Update.Member &&
+                row.OriginGeneration == (item.Update.Previous?.OriginGeneration ?? source.Generation) && row.OriginOperation == (item.Update.Previous?.OriginOperation ?? row.OperationId))) ||
+            deploymentObjects.Any(x => !inventory.Document.Members.Any(m => !m.RetainsDeployment && m.ManagedIdentity == x.ManagedWorkloadId &&
             x.OriginGeneration == (m.OriginGeneration ?? inventory.Document.BaselineGeneration) && x.OriginOperation == m.Operation)) ||
             objects.Select(x => (x.ManagedWorkloadId, x.Role)).Distinct().Count() != objects.Length ||
             objects.Any(x => x.DeploymentId != source.DeploymentId || x.Generation != source.Generation || x.Payload.Length > 1048576 || x.Format <= 0))
@@ -166,11 +172,18 @@ internal static partial class UpdateRetirementCompletion
             var intent = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.OperationId == obj.OperationId, token);
             var operation = await db.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.OperationId == obj.OperationId, token);
             var attempt = await db.DurableOperationAttempts.AsNoTracking().SingleAsync(x => x.AttemptId == operation.CurrentAttemptId, token);
+            var confirmation = await db.ActionObservations.AsNoTracking().SingleOrDefaultAsync(row => row.DeploymentId == source.DeploymentId &&
+                row.Generation == source.Generation && row.OperationId == obj.OperationId && row.Confirmed, token);
+            var terminalProof = attempt.Outcome == nameof(DurableAttemptOutcome.Succeeded)
+                ? confirmation is null && attempt.FinishedAt == operation.FinalizedAt
+                : attempt.Outcome == nameof(DurableAttemptOutcome.Uncertain) && confirmation is { FormatVersion: 1, Outcome: nameof(InternalActionOutcome.Confirmed) } &&
+                    confirmation.AttemptId == attempt.AttemptId && confirmation.Receipt == output.Payload && confirmation.At == operation.FinalizedAt &&
+                    attempt.FinishedAt <= confirmation.At;
             if (string.IsNullOrWhiteSpace(obj.Role) || obj.Payload != output.Payload || obj.Contract != output.Contract || intent.OutputContract != output.Contract ||
                 intent.ManagedIdentity != obj.ManagedWorkloadId || intent.InputFingerprint != source.Fingerprint || operation.State != "Succeeded" ||
                 attempt.DeploymentId != source.DeploymentId || attempt.Generation != source.Generation || attempt.OperationId != obj.OperationId ||
-                attempt.AttemptNumber != operation.AttemptNumber || attempt.FinishedAt != operation.FinalizedAt || attempt.DispatchedAt != operation.DispatchedAt ||
-                attempt.FinishedAt is null || attempt.DispatchedAt is null || attempt.Outcome is not ("Succeeded" or "Uncertain"))
+                attempt.AttemptNumber != operation.AttemptNumber || attempt.DispatchedAt != operation.DispatchedAt ||
+                attempt.FinishedAt is null || attempt.DispatchedAt is null || !terminalProof)
                 throw new InvalidDataException("Current-object receipt mismatch.");
         }
     }

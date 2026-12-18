@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore;
 namespace Haby.Persistence.PostgreSql;
 
 // Catalog-only inspection shared by submission and public observation. No effect preparation.
-internal sealed record WorkloadGenerationInspection(DurablePlanCommit? Accepted, ProviderInput.Workload[] Subjects, string? Reason = null, WorkloadAdoptionIntent? Adoption = null);
+internal sealed record WorkloadGenerationInspection(DurablePlanCommit? Accepted, ProviderInput.Workload[] Subjects, string? Reason = null, WorkloadAdoptionIntent? Adoption = null, ProviderInput.Workload[]? CompanionSubjects = null, bool CompanionHandoff = false);
 internal static class WorkloadGenerationAuthority
 {
     internal static async ValueTask<WorkloadGenerationInspection> InspectAsync(
@@ -43,6 +43,15 @@ internal static class WorkloadGenerationAuthority
             if (previous.InternalEffects || previous.Inputs().Configuration!.Manifest.Spec.Components.Values.Any(x => x.Workloads.Count > 0) || graph.ReusedResources.Any(x => x.Reintroduced))
                 return new(null, [], "unsupported-shape");
         }
-        return new(accepted, subjects, Adoption: graph.Acquisitions.WorkloadDependencies);
+        var companionSubjects = new List<ProviderInput.Workload>();
+        foreach (var member in graph.WorkloadUpdate?.Document.Members ?? [])
+        {
+            if (member.CompanionUpdates is not { Length: > 0 } companions) continue;
+            var subject = new ProviderInput.Workload(ManifestLocalId.Create(member.Component), ManifestLocalId.Create(member.Workload));
+            foreach (var companion in companions) _ = await actions.AdoptionSubmissionActionAsync(db, source, subject, companion.Member, token);
+            companionSubjects.Add(subject);
+        }
+        return new(accepted, subjects, Adoption: graph.Acquisitions.WorkloadDependencies, CompanionSubjects: companionSubjects.ToArray(),
+            CompanionHandoff: graph.WorkloadUpdate?.Document.Members.Any(member => member.CompanionUpdates?.Any(item => item.RequiresHandoff) == true) == true);
     }
 }
