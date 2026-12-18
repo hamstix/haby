@@ -38,8 +38,8 @@ Ingress. P4 addresses changes to these objects after deployment.
 ## P4 - Application lifecycle and configuration updates
 
 [Open P4 backlog](https://github.com/hamstix/haby/milestone/6).
-The seven configuration tasks are complete. Later Workload and removal contracts remain
-backlog items pending separate review.
+The seven configuration tasks are complete. The remaining lifecycle decisions
+are accepted for implementation. Their commands are planned until delivered.
 
 ### 1. Refresh affected Applications
 
@@ -66,14 +66,21 @@ Batch catalog reads and measure repeated work before adding infrastructure.
 
 ### 2. Operate an existing installation
 
-| Issue | Outcome | Acceptance boundary |
+Implementation order follows [ADR-080](docs/adr/0080-installed-application-lifecycle.md).
+The first-install lookup is a small companion to adoption. The final two
+items are separate follow-ups after the operator walkthrough.
+
+| Order | Work | Acceptance boundary |
 | --- | --- | --- |
-| [#422](https://github.com/hamstix/haby/issues/422) Deployment changes | Update supported probes, resource settings, ports and rollout policy | Distinguish an in-place edit from a Pod rollout. Preserve ownership and refuse unsafe changes. |
-| [#423](https://github.com/hamstix/haby/issues/423) Services and Ingress | Add, change or retire optional objects on an existing Workload | Allow ClusterIP and headless Services together. Preserve network identity on update. No implicit replacement. |
-| [#424](https://github.com/hamstix/haby/issues/424) Release composition | Add or remove Components, Workloads and Bindings | Keep unaffected peers running and retire only proven owned objects and obsolete delivery rights. |
-| [#425](https://github.com/hamstix/haby/issues/425) Suspend and resume | Stop for maintenance and resume at the intended scale | Keep desired replicas separate from temporary suspension, including updates while stopped. |
-| [#426](https://github.com/hamstix/haby/issues/426) Removal and reinstall | Remove an Application safely and reconnect retained data | Preview effects, protect consumers and shared objects, and require explicit authority for destructive actions. |
-| [#427](https://github.com/hamstix/haby/issues/427) Lifecycle qualification | Prove the complete workflow on a disposable installation | Exercise real PostgreSQL and Kubernetes, existing data, adoption, configuration change, update, removal, reinstall and recovery. |
+| 1 | [#422](https://github.com/hamstix/haby/issues/422) Deployment changes | Separate scaling and policy edits from template rollouts. Preserve UID and unchanged configuration delivery. |
+| 2 | [#423](https://github.com/hamstix/haby/issues/423) Named network objects | Mix creation and adoption of multiple ClusterIP and headless Services and Ingresses. Preserve network identity and prove selector safety. |
+| 2a | First-install lookup | Check exact desired Deployment presence before staging credentials. Keep atomic absence checks at Commit. |
+| 3 | [#424](https://github.com/hamstix/haby/issues/424) Release composition | Add, change and retire members together, including the first and last Workload. Preserve peers and retire obsolete access safely. |
+| 4 | [#425](https://github.com/hamstix/haby/issues/425) Stop, Start and Restart | Save live desired replicas once. Update at zero, allow external migrations and explicitly resume the updated version with the same stop reference. |
+| 5 | [#426](https://github.com/hamstix/haby/issues/426) Uninstall and reinstall | Preview effects, protect consumers, retain data and reconnect with fresh grants. |
+| 6 | [#427](https://github.com/hamstix/haby/issues/427) Operator walkthrough | Run one public CLI scenario on disposable PostgreSQL and Kubernetes, including interruption and recovery. No purge prerequisite. |
+| 7 | Resource deletion policy and purge | Default to Retain. Guard explicit purge and supported automatic deletion against live use and concurrent claims. |
+| 8 | PostgreSQL deletion and Provider guide | Implement verified physical deletion for eligible provisioned assets and document the adapter contract. |
 
 Use the [Kubernetes ownership rules](docs/adr/0049-kubernetes-object-ownership-and-uncertain-writes.md)
 and [readiness and retirement rules](docs/adr/0051-workload-readiness-wait-and-retirement.md).
