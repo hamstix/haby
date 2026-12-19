@@ -80,8 +80,8 @@ objects explicitly listed in the Plan. Successful explicit Adopt transfers
 full lifecycle ownership of a Resource or Workload under the same type-specific
 retention or deletion policy as Haby-created objects. The current ownership,
 identity, authorization and dependency guards apply equally to both origins.
-Recorded provenance remains audit evidence. Observation and incomplete adoption,
-Import UseAndRetain and Reference do not transfer this lifecycle ownership.
+Recorded provenance remains audit evidence. Observation, incomplete adoption
+and Reference never transfer lifecycle ownership. Prior use-only attachments also confer no ownership.
 Keep old delivery until recipients retire, then revoke obsolete
 access and record Applied. Protect peers, unmanaged recipients and
 [export consumers](0073-declarative-resource-exports.md). Preserve prior
@@ -173,7 +173,7 @@ checks in the adapter under [ADR-075](0075-provider-isolation.md).
 - Only verified provisioned or explicitly adopted assets qualify under
   [ADR-081](0081-resource-acquisition.md). Delete may run automatically only
   after confirmed retirement. Retain needs explicit purge. Neither path can
-  destroy a Reference or an import acquired for use and retention.
+  destroy a referenced or otherwise externally managed object.
 - Preview a retained target with `habyctl resource purge orders main-db --preview`.
   Allow a single target or an explicit group such as
   `habyctl resource purge orders main-db main-login`, and `habyctl uninstall orders --purge`

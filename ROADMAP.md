@@ -75,7 +75,9 @@ Resource acquisition is the first priority. Keep Resource → Binding.
 Omitted first acquisition requests Provision. Adopt and Reference are always
 explicit per Resource or exact group, including access-only types. One
 ProviderInstance may serve different modes concurrently. Reuse existing
-choices on updates. Retire use-only Resource Import after proving parity.
+choices on updates. Replace use-only Resource Import with Reference under
+[ADR-033](docs/adr/0033-development-compatibility-and-catalog-resets.md).
+Verify database provisioning with a shared application login and no account changes.
 
 | Order | Work | Acceptance boundary |
 | --- | --- | --- |

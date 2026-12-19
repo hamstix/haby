@@ -2,7 +2,7 @@
 
 - Status: Accepted for P4, implementation pending in [#445](https://github.com/hamstix/haby/issues/445)
 - Date: 2026-12-19
-- Scope: Resource acquisition, provider contracts and migration of existing associations
+- Scope: Resource acquisition, provider contracts and pre-release cutover
 
 ## Context
 
@@ -117,21 +117,38 @@ requires separate typed eligibility and authorization under
 sources without making every Reference exportable. Keep adapter inputs scoped
 under [ADR-075](0075-provider-isolation.md).
 
+### Database ownership and shared access
+
+A ClickHouse adapter can provision or explicitly adopt a Database and use
+the same ProviderInstance's shared application login for its Binding.
+Haby manages only the Database. Verify the actual database identity and
+authenticated user through the delivered connection. Check that the entire
+delivery excludes administrative credentials, that replay and restart do
+not repeat creation, and that users and grants stay unchanged. Verify
+authorized delivery after restart and denial after revocation.
+
+If the adapter later supports dedicated users, keep Database independent.
+Provision the User on the same instance and confirm the required access
+against both exact identities before switching the Binding. Preserve the
+database identity, name, data and other consumers of the shared login.
+Adding this capability alone must never create users or change access.
+
 ### Transition and acceptance
 
-1. Inventory callers, persisted evidence and any partial management grants.
-   Migrate verified use-only attachments to equivalent Reference semantics.
-   Never silently promote an import to Adopt. A fresh explicit Adopt needs
-   current proof. A prior limited grant cannot imply full authority. Preserve
-   its restrictions and resolve consumers before removing the old contract.
-2. Keep historical operation identities, evidence and audit readable. Prove
-   safe recovery of in-flight operations or refuse the transition with
-   actionable guidance. Do not silently reset catalogs or rewrite history.
-3. Move public Plan inputs, CLI, schemas, samples, adapter contracts and
-   migration guidance together. Retire the separate Resource Import choice
-   once parity is proved. Avoid a second executor or a permanent parallel API.
+1. Apply [ADR-033](0033-development-compatibility-and-catalog-resets.md).
+   Replace Resource Import with Reference in the current contracts, CLI,
+   schemas, adapters and examples together. Remove obsolete readers, wire
+   aliases, partial management grants and compatibility-only tests. Keep
+   useful behavior tests on the new path. No parallel executor or old API.
+2. Document any fresh catalog requirement in the PR and runbook. Refuse an
+   incompatible catalog with actionable guidance. Never silently reset data,
+   repeat external creation or infer Adopt from a prior attachment. Recheck
+   identity and authority before accepting existing external objects.
+3. Within the current build, preserve pinned inputs, audit, operation identity,
+   recovery of uncertain work and backup/restore without repeated effects.
 4. Test mixed modes on one instance, unsupported omission, adapter upgrades,
-   protected pairs, conflicting claims, failure before confirmation, restart,
-   credential refresh, revocation, export and independent retirement. Compare
-   fresh and adopted installations under identical type and policy. Measure
-   SQL, RPC and external calls on the ordinary single-Resource path.
+   protected pairs, shared-login database provisioning, conflicting claims,
+   failure before confirmation, restart, credential refresh, revocation,
+   export and independent retirement. Compare fresh and adopted installations
+   under identical type and policy. Measure SQL, RPC and external calls on
+   the ordinary single-Resource path.
