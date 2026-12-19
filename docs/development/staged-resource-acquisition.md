@@ -116,6 +116,19 @@ standard input via `--stdin`. For example:
 }
 ```
 
+For an externally changed protected credential of an Applied Reference group,
+reuse that group's nonsecret acquisition file with the same typed input and
+credential slot:
+
+```text
+habyctl reconfigure <application> --acquisitions <acquisitions.json> --stdin
+```
+
+Only one existing protected Reference group can be selected for replacement.
+The Host derives the exact Applied generation and validates the frozen group
+identity before verifying the new material. No new acquisition runs, and a
+concurrent generation change requires a fresh explicit request.
+
 Expect `ResourcesReady` and no Applied generation during an initial admission.
 A subsequent update can retain the earlier Applied generation through the
 Resource stage. Submit the exact desired generation separately and check the

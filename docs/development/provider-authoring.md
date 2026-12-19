@@ -156,6 +156,14 @@ of the exact selected Resource declarations. Validate the selected keys,
 typed properties and direct relationship against that dictionary. Its count
 can prove the size of that selected group. Whole-Application Resource counts,
 Workload or Binding scans and Profile queries have no place in acquisition preparation.
+For supported replacement of an existing protected Reference credential, implement
+`MatchesPreparedInput(input, prepared)` as a pure typed identity comparison. The
+method defaults to false. The dictionary holds the exact frozen nonsecret prepared
+payload for each selected member. Decode and compare the required identities and
+relationships, rejecting malformed or mismatched evidence. Do not query the Provider,
+read credentials, or call preparation again. Haby independently verifies the selected
+members, ownership, mode, slot, current generation and credential authority before
+read-only verification and conditional promotion.
 Admission and execution use ResourceOperationInputs and the exact operation
 group. Validate options through `ConfigurationRendererContract.ValidateOptions`
 when Haby constructs and revalidates the render pin. Invalid options refuse

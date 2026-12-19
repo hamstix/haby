@@ -1,3 +1,4 @@
+using Google.Protobuf;
 using Grpc.Core;
 using Haby.Application;
 using Haby.Domain;
@@ -16,11 +17,12 @@ public sealed partial class ManifestOperatorService
         var groups = new List<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)>();
         try
         {
+            if (!KnownPlanFields(request)) return Result(PlanningStatus.InvalidRequest);
             var key = EnvironmentId.Create(request.EnvironmentId);
             if (request.RevisionSelectorCase == CreatePlanRequest.RevisionSelectorOneofCase.InstalledApplicationId)
             {
                 if (request.Precondition != PlanningPrecondition.Unspecified || request.HasExpectedGeneration ||
-                    request.HasCorrectiveDeploymentId || request.Acquisitions is not null)
+                    request.HasCorrectiveDeploymentId)
                     return Result(PlanningStatus.InvalidRequest);
                 var application = Haby.Domain.ApplicationId.Create(request.InstalledApplicationId);
                 var installedEnvironment = await environments.FindAsync(key, token);
@@ -28,7 +30,7 @@ public sealed partial class ManifestOperatorService
                 Haby.Application.ReconfigurePlanExpectation? expectation = null;
                 if (request.ReconfigureExpectation is { } suppliedExpectation)
                 {
-                    if (request.CredentialReplacement is not null || suppliedExpectation.AppliedGeneration < 1 ||
+                    if (request.Acquisitions is not null || suppliedExpectation.AppliedGeneration < 1 ||
                         suppliedExpectation.Revision is not { RevisionNumber: > 0 } expectedRevision || suppliedExpectation.SelectionToken.Length != 64 ||
                         suppliedExpectation.SelectionToken.Any(value => !Uri.IsHexDigit(value)) || suppliedExpectation.Owners.Count > 256)
                         return Result(PlanningStatus.InvalidRequest);
@@ -40,21 +42,33 @@ public sealed partial class ManifestOperatorService
                         ManifestRevisionRef.Create(ApplicationRecordId.Parse(expectedRevision.ApplicationRecordId), ManifestRevisionNumber.Create(expectedRevision.RevisionNumber)),
                         suppliedExpectation.SelectionToken, owners);
                 }
-                if (request.CredentialReplacement is not { } replacement)
+                if (request.Acquisitions is not { } replacement)
                     return await PlanReplyAsync(await deploymentAdmission.CreateInstalledPlanAsync(installedEnvironment, application, Actor, token, expectation: expectation), token);
-                if (replacement.ExpectedAppliedGeneration <= 0 || replacement.ProtectedMaterial.Length is < 1 or > SecretAdministration.MaxBytes)
+                if (!KnownAcquisitionFields(replacement) || replacement.ReferenceGroups.Count != 1 || replacement.ProtectedInputs.Count != 1 ||
+                    replacement.Provisions.Count != 0 || replacement.References.Count != 0 || replacement.AdoptGroups.Count != 0 || replacement.Workloads is not null)
                     return Result(PlanningStatus.InvalidRequest);
-                var bytes = replacement.ProtectedMaterial.ToByteArray();
+                var group = replacement.ReferenceGroups[0];
+                var protectedInput = replacement.ProtectedInputs[0];
+                if (group.Input is null || group.Resources.Count is < 1 or > 256 || group.Credential is not { } credential ||
+                    protectedInput.Name != credential.InputName || protectedInput.Material.Length is < 1 or > SecretAdministration.MaxBytes ||
+                    !new AcquisitionPayload { Format = group.Input.Format, Json = group.Input.Json }.Equals(group.Input) ||
+                    !new PlanAcquisitionCredential { Slot = credential.Slot, InputName = credential.InputName }.Equals(credential) ||
+                    !new PlanProtectedInput { Name = protectedInput.Name, Material = protectedInput.Material }.Equals(protectedInput))
+                    return Result(PlanningStatus.InvalidRequest);
+                _ = ManifestLocalId.Create(credential.InputName);
+                var members = group.Resources.Select(ManifestLocalId.Create).ToArray();
+                if (members.Distinct().Count() != members.Length) return Result(PlanningStatus.InvalidRequest);
+                var slot = ManifestLocalId.Create(credential.Slot).Value;
+                var bytes = protectedInput.Material.ToByteArray();
                 try
                 {
                     using var material = new SecretMaterial(bytes);
-                    var intake = new InstalledCredentialReplacement(DeploymentGeneration.Create(replacement.ExpectedAppliedGeneration),
-                        ManifestLocalId.Create(replacement.Resource), material);
+                    var intake = new InstalledCredentialSelection(members, Payload(group.Input)!, slot, material);
                     return await PlanReplyAsync(await deploymentAdmission.CreateInstalledPlanAsync(installedEnvironment, application, Actor, token, intake), token);
                 }
                 finally { Array.Clear(bytes); }
             }
-            if (request.CredentialReplacement is not null || request.ReconfigureExpectation is not null) return Result(PlanningStatus.InvalidRequest);
+            if (request.ReconfigureExpectation is not null) return Result(PlanningStatus.InvalidRequest);
             DeploymentPrecondition precondition;
             if (request.Precondition == PlanningPrecondition.ExpectedAbsence && !request.HasExpectedGeneration)
                 precondition = new DeploymentPrecondition.ExpectedAbsence();
@@ -163,6 +177,38 @@ public sealed partial class ManifestOperatorService
         }
     }
 
+    private static bool KnownPlanFields(CreatePlanRequest request)
+    {
+        // Never reinterpret a removed protected replacement field as an ordinary reconfiguration.
+        var known = new CreatePlanRequest
+        {
+            EnvironmentId = request.EnvironmentId,
+            Precondition = request.Precondition,
+            Acquisitions = request.Acquisitions,
+            ReconfigureExpectation = request.ReconfigureExpectation
+        };
+        if (request.Reference is not null) known.Reference = request.Reference;
+        else if (request.Version is not null) known.Version = request.Version;
+        else if (request.RevisionSelectorCase == CreatePlanRequest.RevisionSelectorOneofCase.InstalledApplicationId)
+            known.InstalledApplicationId = request.InstalledApplicationId;
+        if (request.HasExpectedGeneration) known.ExpectedGeneration = request.ExpectedGeneration;
+        if (request.HasCorrectiveDeploymentId) known.CorrectiveDeploymentId = request.CorrectiveDeploymentId;
+        if (known.Equals(request)) return true;
+        if (request.RevisionSelectorCase == CreatePlanRequest.RevisionSelectorOneofCase.InstalledApplicationId) return false;
+        // Direct revision callers historically ignore unrelated unknown fields. Only the removed replacement tag is unsafe there.
+        var bytes = request.ToByteArray();
+        try
+        {
+            using var wire = new CodedInputStream(bytes);
+            for (var tag = wire.ReadTag(); tag != 0; tag = wire.ReadTag())
+            {
+                if (WireFormat.GetTagFieldNumber(tag) == 9) return false;
+                wire.SkipLastField();
+            }
+            return true;
+        }
+        finally { Array.Clear(bytes); }
+    }
     private static bool KnownAcquisitionFields(DirectPlanAcquisitions supplied)
     {
         // An older acquisition field must never disappear into the Provision defaults.

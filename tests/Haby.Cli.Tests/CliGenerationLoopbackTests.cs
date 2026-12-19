@@ -16,7 +16,7 @@ public sealed partial class CliLoopbackTests
     private static ResourceStageCheckpointSummary ResourceCheckpoint() => new()
     {
         CheckpointId = "019d0000-0000-7000-8000-000000000001",
-        FormatVersion = 1,
+        FormatVersion = 2,
         InputFingerprint = "v4:" + new string('A', 64),
         ConfirmedAtUtc = "2026-11-12T00:00:00.0000000+00:00",
         ActiveResources = 1,
@@ -192,6 +192,12 @@ public sealed partial class CliLoopbackTests
         Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
         reply.Progress.ResourcesReady = ResourceCheckpoint();
         Assert.Equal(0, GenerationPresentation.Exit(reply));
+        foreach (var invalidVersion in new[] { 1, 3 })
+        {
+            reply.Progress.ResourcesReady.FormatVersion = invalidVersion;
+            Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
+        }
+        reply.Progress.ResourcesReady.FormatVersion = 2;
         reply.Status = GenerationExecutionStatus.ResourcesReady;
         reply.Progress.RequiresSeparateWorkloadAdvance = true;
         Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));

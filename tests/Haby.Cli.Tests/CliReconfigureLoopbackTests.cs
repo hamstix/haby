@@ -25,6 +25,7 @@ public sealed partial class CliLoopbackTests
         host.MapGrpcService<ReconfigureRegistry>();
         await host.StartAsync();
         var config = Path.GetTempFileName();
+        var acquisitions = Path.GetTempFileName();
         try
         {
             await File.WriteAllTextAsync(config, $"""
@@ -37,6 +38,11 @@ public sealed partial class CliLoopbackTests
                   chosen:
                     instance: local
                     environmentId: pilot
+                """);
+            await File.WriteAllTextAsync(acquisitions, """
+                {"referenceGroups":[{"resources":["db","app-login"],"input":{"format":"haby.postgresql.existing-pair-names/v1",
+                  "input":{"databaseName":"existing_db","loginName":"existing_login","schema":"public"}},
+                  "credential":{"slot":"application-password","inputName":"candidate"}}]}
                 """);
             var binary = AotBinary();
             foreach (var executable in binary is null ? new string?[] { null } : [null, binary])
@@ -75,12 +81,39 @@ public sealed partial class CliLoopbackTests
                 Assert.Equal(["plan", "commit", "execute"], registry.Calls);
 
                 registry.Calls.Clear();
-                var obsolete = await RunProfileCommandAsync(["reconfigure", "orders", "--replace-imported-login", "app-login",
+                var obsolete = await RunProfileCommandAsync(["reconfigure", "orders", "--replace-referenced-login", "app-login",
                     "--expected-applied-generation", "6", "--stdin", "--config", config], executable, "private-renewal-input"u8.ToArray());
                 Assert.Equal(CliApplication.UsageError, obsolete.Exit);
                 Assert.Empty(registry.Calls);
                 Assert.DoesNotContain("private-renewal-input", obsolete.Output + obsolete.Error);
 
+                var originalAcquisitions = await File.ReadAllTextAsync(acquisitions);
+                foreach (var invalid in new[]
+                {
+                    originalAcquisitions.Replace("referenceGroups", "adoptGroups", StringComparison.Ordinal),
+                    """{"provisions":["db"]}""",
+                    """{"referenceGroups":[{"resources":["db"],"input":{"format":"fixture/v1","input":{}},"credentialless":true}]}""",
+                    originalAcquisitions.Replace("\"db\",\"app-login\"", "\"db\",\"db\"", StringComparison.Ordinal),
+                    originalAcquisitions.Replace("referenceGroups", "unknown", StringComparison.Ordinal)
+                })
+                {
+                    await File.WriteAllTextAsync(acquisitions, invalid);
+                    registry.Calls.Clear();
+                    var rejected = await RunProfileCommandAsync(["reconfigure", "orders", "--acquisitions", acquisitions, "--stdin", "--config", config],
+                        executable, "private-renewal-input"u8.ToArray());
+                    Assert.Equal(CliApplication.UsageError, rejected.Exit);
+                    Assert.Empty(registry.Calls);
+                    Assert.DoesNotContain("private-renewal-input", rejected.Output + rejected.Error);
+                }
+                await File.WriteAllTextAsync(acquisitions, originalAcquisitions);
+                foreach (var selector in new[] { new[] { "--all" }, new[] { "orders", "billing" }, new[] { "orders", "--preview" } })
+                {
+                    registry.Calls.Clear();
+                    var rejected = await RunProfileCommandAsync(["reconfigure", .. selector, "--acquisitions", acquisitions, "--stdin", "--config", config],
+                        executable, "private-renewal-input"u8.ToArray());
+                    Assert.Equal(CliApplication.UsageError, rejected.Exit);
+                    Assert.Empty(registry.Calls);
+                }
                 var replacement = await Invoke("replacement");
                 Assert.Equal(0, replacement.Exit);
                 Assert.Equal(["plan", "commit", "execute"], registry.Calls);
@@ -116,13 +149,13 @@ public sealed partial class CliLoopbackTests
                     registry.Calls.Clear();
                     string[] args = ["reconfigure", "orders", "--config", config, "-o", "json"];
                     return scenario.StartsWith("replacement", StringComparison.Ordinal)
-                        ? await RunProfileCommandAsync([.. args, "--replace-referenced-login", "app-login", "--expected-applied-generation", "6", "--stdin"],
+                        ? await RunProfileCommandAsync([.. args, "--acquisitions", acquisitions, "--stdin"],
                             executable, "private-renewal-input"u8.ToArray())
                         : await RunProfileCommandAsync(args, executable);
                 }
             }
         }
-        finally { File.Delete(config); }
+        finally { File.Delete(config); File.Delete(acquisitions); }
     }
 
     private sealed class ReconfigureRegistry : ManifestOperator.ManifestOperatorBase
@@ -159,11 +192,15 @@ public sealed partial class CliLoopbackTests
             Assert.False(request.HasExpectedGeneration);
             if (Scenario.StartsWith("replacement", StringComparison.Ordinal))
             {
-                Assert.Equal("app-login", request.CredentialReplacement.Resource);
-                Assert.Equal(6L, request.CredentialReplacement.ExpectedAppliedGeneration);
-                Assert.True(request.CredentialReplacement.ProtectedMaterial.Span.SequenceEqual("private-renewal-input"u8));
+                var selected = Assert.Single(request.Acquisitions.ReferenceGroups);
+                Assert.Equal(new[] { "db", "app-login" }, selected.Resources);
+                Assert.Equal("application-password", selected.Credential.Slot);
+                Assert.Equal("candidate", selected.Credential.InputName);
+                Assert.Equal("haby.postgresql.existing-pair-names/v1", selected.Input.Format);
+                Assert.Equal("candidate", Assert.Single(request.Acquisitions.ProtectedInputs).Name);
+                Assert.True(Assert.Single(request.Acquisitions.ProtectedInputs).Material.Span.SequenceEqual("private-renewal-input"u8));
             }
-            else Assert.Null(request.CredentialReplacement);
+            else Assert.Null(request.Acquisitions);
             if (Scenario == "pending") return Task.FromResult(new PlanningReply { Status = PlanningStatus.DeploymentPending });
             return Task.FromResult(new PlanningReply
             {

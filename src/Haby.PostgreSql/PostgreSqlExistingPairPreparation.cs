@@ -36,6 +36,14 @@ public sealed class PostgreSqlExistingPairPreparer(IProviderAliasResolver aliase
         catch (JsonException) { return null; }
     }
 
+    public bool MatchesPreparedInput(DurableActionPayload input, IReadOnlyDictionary<ManifestLocalId, DurableActionPayload> prepared)
+    {
+        if (DecodeNames(input) is not { } names || prepared.Count != 2 || prepared.Values.Select(Decode).ToArray() is not [var first, var second] ||
+            first is null || first != second) return false;
+        var pair = first.Pair;
+        return pair.DatabaseName == names.DatabaseName && pair.LoginName == names.LoginName && pair.Schema == names.Schema &&
+            prepared.ContainsKey(ManifestLocalId.Create(pair.DatabaseResource)) && prepared.ContainsKey(ManifestLocalId.Create(pair.LoginResource));
+    }
     public async ValueTask<ResourceAcquisitionPreparationResult> PrepareAsync(ResourceAcquisitionPreparationRequest request,
         IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
     {

@@ -101,7 +101,7 @@ is required. Block ambiguous or contradictory evidence.
 | --- | --- |
 | Management credential only | Use authorized new management access for subsequent operations. Avoid rollout when delivered inputs are unchanged. |
 | Shared application credential | Recheck sharing authority and update affected connections. |
-| Imported user's password changed externally | Accept a newly supplied version only through explicit authorized replacement and required verification. Never repeat Import to infer consent. |
+| Referenced credential changed externally | Accept a newly supplied version only through explicit authorized reconfiguration using the same typed acquisition selection and protected input for one existing Reference group. Derive and bind the exact Applied generation, verify the same identity and require ordinary Commit freshness. Never repeat acquisition or retry a stale generation automatically. |
 | Provider endpoint | Reuse the confirmed Resource only after the identity and continuity checks. |
 | Default timeout | Skip Workloads whose effective override leaves the result unchanged. |
 

@@ -15,7 +15,7 @@ public interface IOperatorDeploymentAdmission
         ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
         WorkloadAcquisitionMode? workloadMode = null);
     internal ValueTask<DurablePlanResult> CreateInstalledPlanAsync(EnvironmentRecordId environment, ApplicationId application,
-        string actor, CancellationToken token, InstalledCredentialReplacement? replacement = null, ReconfigurePlanExpectation? expectation = null) =>
+        string actor, CancellationToken token, InstalledCredentialSelection? replacement = null, ReconfigurePlanExpectation? expectation = null) =>
         ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.UnsupportedShape));
     internal ValueTask<DurablePlanResult> CreateDirectPreparedAcquisitionPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
         DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions, IReadOnlySet<ManifestLocalId> importMembers,
@@ -37,6 +37,8 @@ public abstract record DesiredDeploymentLookup
     public sealed record ScopeUnavailable : DesiredDeploymentLookup;
     public sealed record Unavailable : DesiredDeploymentLookup;
 }
+
+internal sealed record InstalledCredentialSelection(IReadOnlyList<ManifestLocalId> Members, DurableActionPayload Input, string Slot, SecretMaterial Material);
 
 internal sealed record InstalledCredentialReplacement(DeploymentGeneration Applied, ManifestLocalId Resource, SecretMaterial Material);
 

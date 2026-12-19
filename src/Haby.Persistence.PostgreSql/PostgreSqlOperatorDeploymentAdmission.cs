@@ -10,7 +10,7 @@ internal enum DeploymentAdmissionMode { ResourceOnly, Internal, Operator }
 // The trusted composition owns handlers. No public request can supply an internal capability.
 internal sealed class PostgreSqlOperatorDeploymentAdmission(
     PostgreSqlDurableDeploymentPlanner planner, PostgreSqlDurableDesiredStateCommitter committer,
-    IDbContextFactory<ManifestCatalogDbContext> contexts, IEnumerable<IInternalActionHandler> registrations) : IOperatorDeploymentAdmission
+    IDbContextFactory<ManifestCatalogDbContext> contexts, IEnumerable<IInternalActionHandler> registrations, PrepareResourceAcquisition? preparation = null) : IOperatorDeploymentAdmission
 {
     private readonly IInternalActionHandler[] handlers = Unique(registrations);
     private static IInternalActionHandler[] Unique(IEnumerable<IInternalActionHandler> registrations)
@@ -75,7 +75,7 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
             workloadMode: workloadMode);
 
     async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateInstalledPlanAsync(EnvironmentRecordId environment,
-        ApplicationId application, string actor, CancellationToken token, InstalledCredentialReplacement? replacement, ReconfigurePlanExpectation? expectation)
+        ApplicationId application, string actor, CancellationToken token, InstalledCredentialSelection? replacement, ReconfigurePlanExpectation? expectation)
     {
         await using var db = await contexts.CreateDbContextAsync(token);
         var environmentRecord = Guid.Parse(environment.ToString());
@@ -94,21 +94,29 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
                                    owner.AppliedGeneration,
                                    owner.DesiredGeneration,
                                    Revision = (long?)source.RevisionNumber,
-                                   source.Presence
+                                   source.Presence,
+                                   Source = source
                                }).SingleOrDefaultAsync(token);
         if (installed is null) return new(DurablePlanStatus.NoAppliedDeployment);
         if (installed.AppliedGeneration != installed.DesiredGeneration) return new(DurablePlanStatus.DeploymentPending);
-        if (replacement is not null && installed.AppliedGeneration != replacement.Applied.Value) return new(DurablePlanStatus.PlanStale);
         if (installed.Revision is not { } revision) return new(DurablePlanStatus.PlanInputUnavailable);
         if (installed.Presence != nameof(DesiredPresence.Present)) return new(DurablePlanStatus.NoAppliedDeployment);
         var reference = ManifestRevisionRef.Create(ApplicationRecordId.Parse(installed.ApplicationRecordId.ToString()),
             ManifestRevisionNumber.Create(revision));
         if (expectation is not null && (installed.Id.ToString() != expectation.Deployment.ToString() ||
             installed.AppliedGeneration != expectation.AppliedGeneration || reference != expectation.Revision)) return new(DurablePlanStatus.PlanStale);
+        InstalledCredentialReplacement? bound = null;
+        if (replacement is not null)
+        {
+            if (preparation is null || installed.Source is null ||
+                await ReferencedCredentialRefresh.ResolveSelectionAsync(db, installed.Source, replacement, preparation, token) is not { } resource)
+                return new(DurablePlanStatus.UnsupportedShape);
+            bound = new(DeploymentGeneration.Create(installed.DesiredGeneration), resource, replacement.Material);
+        }
         // The ordinary planner repeats the generation precondition under its existing aggregate lock.
         return await planner.CreateDirectPlanAsync(environment, reference,
             new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(installed.DesiredGeneration)), actor, handlers, token,
-            replacement: replacement, expectation: expectation);
+            replacement: bound, expectation: expectation);
     }
 
     async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateDirectPreparedAcquisitionPlanAsync(EnvironmentRecordId environment,

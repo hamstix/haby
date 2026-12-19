@@ -203,7 +203,7 @@ public static class OperatorHostApplication
             p.GetRequiredService<PostgreSqlDurableDeploymentPlanner>(),
             (PostgreSqlDurableDesiredStateCommitter)p.GetRequiredService<IDurableDesiredStateCommitter>(),
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
-            p.GetServices<IInternalActionHandler>()));
+            p.GetServices<IInternalActionHandler>(), p.GetRequiredService<PrepareResourceAcquisition>()));
         var submitText = builder.Configuration["Haby:WorkloadSubmission:RequestMilliseconds"];
         if (submitText is not null && !int.TryParse(submitText, out _))
             throw new InvalidOperationException("Invalid configuration key: Haby:WorkloadSubmission:RequestMilliseconds");

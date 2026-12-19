@@ -66,19 +66,21 @@ After selecting a newer exact Provider revision, use `habyctl reconfigure <appli
 A management-only change that leaves the delivered configuration unchanged does
 not require a Pod replacement. Endpoint changes use the verified same-physical
 identity and authority checks supported by the adapter. When administrators have
-already changed the password of an Applied protected Reference login, select the
-exact Resource and Applied generation explicitly:
+already changed the password of an Applied protected Reference login, use the
+same nonsecret acquisition file selecting the exact existing pair and slot:
 
 ```powershell
-habyctl reconfigure orders --replace-referenced-login app-login --expected-applied-generation 12
+habyctl reconfigure orders --acquisitions existing-pair.json --stdin
 ```
 
-Enter the existing new password at the hidden prompt or supply exact bytes with
-`--stdin` on a protected stream. The Host read-only verifies the candidate against
-the same physical pair and promotes its exact reference only when the Plan commits.
-An expired or stale Plan requires a fresh explicit request. Historical receipts,
-credential references and documents retain their original contents. The flag is
-for referenced logins with consumption-only authority; Adopt and Provision use
+Supply the existing new password on the protected stream. The Host resolves the
+exact current Applied generation, matches the typed names against the frozen
+prepared input, and read-only verifies the candidate against the same physical
+pair. Its exact reference is promoted only when the Plan commits. An expired
+or stale Plan requires a fresh explicit request; reconfigure does not retry it.
+Historical receipts, credential references and documents retain their original
+contents. Replacement supports one existing protected Reference group with
+consumption-only authority; Adopt and Provision use
 their ordinary verified continuity policies. Shared ApplicationDelivery uses the
 exact independently authorized selected slots. A consumer explicitly refreshes
 after the owner is Applied. Haby never rotates credentials or moves data as part

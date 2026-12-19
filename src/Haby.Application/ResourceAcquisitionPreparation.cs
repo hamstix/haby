@@ -62,6 +62,8 @@ public interface IResourceAcquisitionPreparer
     AcquisitionCredentialSlot? CredentialSlot => null;
     bool SupportsCredentialless => false;
     bool SupportsMode(ResourceAcquisitionMode mode) => mode == ResourceAcquisitionMode.Reference;
+    /// <summary>Pure comparison against the exact frozen nonsecret prepared group for credential replacement.</summary>
+    bool MatchesPreparedInput(DurableActionPayload input, IReadOnlyDictionary<ManifestLocalId, DurableActionPayload> prepared) => false;
     ValueTask<ResourceAcquisitionPreparationResult> PrepareAsync(ResourceAcquisitionPreparationRequest request,
         IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token);
 }
@@ -87,6 +89,17 @@ public sealed class PrepareResourceAcquisition(IEnumerable<IResourceAcquisitionP
             : !adapter.SupportsCredentialless && adapter.CredentialSlot is { Purpose: SecretPurpose.ApplicationLogin } declared &&
                 declared.Name == request.CredentialSlot) ? adapter : null;
 
+    internal bool MatchesPreparedInput(DurableActionPayload input, string slot,
+        IReadOnlyDictionary<ManifestLocalId, DurableActionPayload> prepared)
+    {
+        if (input.Format is not { Length: > 0 and <= 128 } || input.Json is null || Encoding.UTF8.GetByteCount(input.Json) > 65536 ||
+            !_preparers.TryGetValue(input.Format, out var adapter) || !adapter.SupportsMode(ResourceAcquisitionMode.Reference) ||
+            adapter.SupportsCredentialless || adapter.CredentialSlot is not { Purpose: SecretPurpose.ApplicationLogin } declared || declared.Name != slot)
+            return false;
+        try { return adapter.MatchesPreparedInput(input, prepared); }
+        catch (Exception error) when (error is ArgumentException or InvalidDataException or InvalidOperationException or System.Text.Json.JsonException)
+        { return false; }
+    }
     internal ValueTask<ResourceAcquisitionPreparationResult> ExecuteAsync(ResourceAcquisitionPreparationRequest request,
         ManifestRevision revision, CancellationToken token)
     {

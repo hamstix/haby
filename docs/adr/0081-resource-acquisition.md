@@ -101,7 +101,12 @@ Use the existing observation and confirmation path for Reference. Support
 both an ordinary single target and a typed group such as a database and
 login. Confirm all members, credential ownership, reservations, outputs and
 evidence atomically. Never expose a partial group. Keep protected intake,
-expiry, correction, refresh, replay and restart checks. Validate effective
+expiry, correction, refresh, replay and restart checks. Explicit replacement
+uses the same acquisition selection and protected input as the original request,
+limited to one existing protected Reference group. The adapter must positively
+match the typed nonsecret input against frozen prepared evidence. Haby derives
+the exact Applied generation and ownership and requires ordinary Commit
+freshness and authority. Replacement never repeats acquisition. Validate effective
 Bindings before external reads as in [ADR-076](0076-direct-import-validation.md).
 
 A group may require protected application credentials or explicitly support
