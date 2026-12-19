@@ -19,6 +19,13 @@ namespace Haby.PostgreSql.IntegrationTests;
 [Collection("Login logging isolated")]
 public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture) : IClassFixture<PostgreSqlFixture>, IAsyncLifetime
 {
+    private static async ValueTask<ResourceAcquisitionPreparationResult> PrepareExactAsync(IServiceProvider services,
+        ResourceAcquisitionPreparationRequest request, CancellationToken token)
+    {
+        var revision = await services.GetRequiredService<IManifestRevisionQuery>().FindAsync(request.Revision, token);
+        return await services.GetRequiredService<PrepareResourceAcquisition>().ExecuteAsync(request, Assert.IsType<ManifestRevision>(revision), token);
+    }
+
     private readonly List<string> databases = [];
     private readonly List<string> roles = [];
     private readonly Dictionary<string, string> originalSettings = [];
@@ -49,7 +56,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
             var accepted = await restart.GetRequiredService<IResourceObservationAcceptance>().FindAsync(setup.Key, default);
             Assert.NotNull(accepted);
             receipt = accepted.Id;
-            var observed = PostgreSqlImportObservation.Decode(accepted.Evidence)!;
+            var observed = PostgreSqlExistingPairEvidence.Decode(accepted.Evidence)!;
             Assert.Equal("postgres", observed.SchemaOwner);
             Assert.Contains("=UC/postgres", observed.SchemaAcl);
             Assert.False(observed.AdministratorTls);
@@ -67,7 +74,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
             Assert.Equal(2, await db.OperationOutputs.CountAsync());
             Assert.Equal(2, await db.DurableOperationAttempts.CountAsync());
             Assert.Empty(await db.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync());
-            Assert.All(await db.ResourceManagement.AsNoTracking().ToArrayAsync(), x => Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, x.Authority));
+            Assert.All(await db.ResourceManagement.AsNoTracking().ToArrayAsync(), x => Assert.Equal(ResourceLifecycleAuthority.ConsumptionOnly, x.Authority));
         }
         var wrong = await Prepare(pair, PostgreSqlTransportMode.Disable, password: Guid.NewGuid().ToString());
         await using (var act = Services(wrong.Connection))
@@ -81,7 +88,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         Assert.True(await PasswordUnchanged(passwordGuard, pair), "Import changed the existing server-side password verifier.");
         var logs = await fixture.ReadServerLogsAsync();
         Assert.False(logs.Contains(pair.Password, StringComparison.Ordinal), "Existing credential material appeared in server logs.");
-        var verification = logs.Split('\n').Where(x => x.StartsWith(PostgreSqlImportVerifier.ApplicationName + "|" + pair.Database + "|", StringComparison.Ordinal)).ToArray();
+        var verification = logs.Split('\n').Where(x => x.StartsWith(PostgreSqlExistingPairVerifier.ApplicationName + "|" + pair.Database + "|", StringComparison.Ordinal)).ToArray();
         Assert.NotEmpty(verification);
         Assert.False(Regex.IsMatch(string.Join('\n', verification), @"(?:statement:|execute[^:]*:)\s*(?:CREATE|ALTER|GRANT|REVOKE|DROP|TRUNCATE|INSERT|UPDATE|DELETE)\b", RegexOptions.IgnoreCase),
             "Import verification dispatched an external mutation command.");
@@ -142,11 +149,11 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         var request = Guid.NewGuid();
         using var material = Material(password ?? pair.Password);
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-        var prepared = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(request, environment, revision,
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
+        var prepared = await PrepareExactAsync(services, new(request, environment, revision,
+            PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
         { CredentialSlot = "application-password", SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")] }, default);
-        Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
-        var binding = Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
+        Assert.Equal(ResourceAcquisitionPreparationStatus.Prepared, prepared.Status);
+        var binding = Assert.IsType<PreparedResourceAcquisitionGroup>(prepared.Binding);
         var result = await planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
             "tester", [], default, preparedImports: [(binding, material)], mode: DeploymentAdmissionMode.ResourceOnly);
         Assert.Equal(DurablePlanStatus.Planned, result.Status);
@@ -204,19 +211,18 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         var clock = new CandidateClock(DateTimeOffset.UtcNow.AddDays(-2));
         await using var services = Services(catalog, configure: registrations => registrations.AddSingleton<TimeProvider>(clock));
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-        var preparer = services.GetRequiredService<PrepareResourceImport>();
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
-        var names = PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
+        var names = PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
         var selected = new[] { ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login") };
         using var material = Material(pair.Password);
-        async Task<PreparedResourceImportGroup> PrepareBinding()
+        async Task<PreparedResourceAcquisitionGroup> PrepareBinding()
         {
-            var prepared = await preparer.ExecuteAsync(new(Guid.NewGuid(), environment, revision, names)
+            var prepared = await PrepareExactAsync(services, new(Guid.NewGuid(), environment, revision, names)
             { CredentialSlot = "application-password", SelectedResources = selected }, default);
-            Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
-            return Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
+            Assert.Equal(ResourceAcquisitionPreparationStatus.Prepared, prepared.Status);
+            return Assert.IsType<PreparedResourceAcquisitionGroup>(prepared.Binding);
         }
-        ValueTask<DurablePlanResult> Propose(PreparedResourceImportGroup binding) =>
+        ValueTask<DurablePlanResult> Propose(PreparedResourceAcquisitionGroup binding) =>
             planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
                 "planner", [], default, preparedImports: [(binding, material)]);
 
@@ -287,20 +293,21 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
             services.GetRequiredService<IManifestImportStore>(), contracts, TimeProvider.System).ExecuteAsync(
                 Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester")).ManifestRevisionRef;
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-        var preparer = services.GetRequiredService<PrepareResourceImport>();
-        async Task<PreparedResourceImportGroup> PreparePair(Pair pair, string database, string login)
+        async Task<PreparedResourceAcquisitionGroup> PreparePair(Pair pair, string database, string login)
         {
-            var prepared = await preparer.ExecuteAsync(new(Guid.NewGuid(), environment, revision,
-                PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema))) { CredentialSlot = "application-password",
+            var prepared = await PrepareExactAsync(services, new(Guid.NewGuid(), environment, revision,
+                PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
+            {
+                CredentialSlot = "application-password",
                 SelectedResources = [ManifestLocalId.Create(database), ManifestLocalId.Create(login)] }, default);
-            Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
-            return Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
+            Assert.Equal(ResourceAcquisitionPreparationStatus.Prepared, prepared.Status);
+            return Assert.IsType<PreparedResourceAcquisitionGroup>(prepared.Binding);
         }
         var first = await PreparePair(left, "db", "app-login");
         var second = await PreparePair(right, "right-db", "right-login");
         using var leftMaterial = Material(left.Password);
         using var rightMaterial = Material(right.Password);
-        Task<DurablePlanResult> Propose(params (PreparedResourceImportGroup, SecretMaterial?)[] groups) =>
+        Task<DurablePlanResult> Propose(params (PreparedResourceAcquisitionGroup, SecretMaterial?)[] groups) =>
             planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(), "planner",
                 [], default, preparedImports: groups).AsTask();
         Assert.Equal(DurablePlanStatus.InvalidInput, (await Propose((first, leftMaterial),
@@ -335,10 +342,10 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         var pair = await ExistingPair();
         var (catalog, environment, revision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
         await using var inspect = Services(catalog);
-        var prepared = await inspect.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(Guid.NewGuid(), environment, revision,
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
+        var prepared = await PrepareExactAsync(inspect, new(Guid.NewGuid(), environment, revision,
+            PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
         { CredentialSlot = "application-password", SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")] }, default);
-        var binding = Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
+        var binding = Assert.IsType<PreparedResourceAcquisitionGroup>(prepared.Binding);
         var fault = new CandidateTransactionFault(binding.GroupId, afterCommit);
         await using var act = Services(catalog, configure: services => services.AddSingleton<IDbContextFactory<ManifestCatalogDbContext>>(
             new CandidateFaultContextFactory(catalog, fault)));
@@ -418,7 +425,7 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
     {
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var documents = new PostgreSqlConfigurationDocumentStore(factory, new(PostgreSqlConnectionRendering.CreateCatalog(),
-            PostgreSqlConnectionRendering.FormatterCatalog(), services.GetRequiredService<IConfigurationOutputEvidence>()), TimeProvider.System);
+            PostgreSqlConnectionRendering.FormatterCatalog(), services.GetRequiredService<IConfigurationOutputEvidence>(), [new PostgreSqlConnectionResolutionBinding()]), TimeProvider.System);
         var document = await documents.MaterializeAsync(new(setup.Commit.DeploymentId, setup.Commit.Generation,
             ManifestLocalId.Create("worker"), ManifestLocalId.Create("settings")), "tester", default);
         Assert.Equal(ConfigurationDocumentStatus.Created, document.Status);
@@ -509,25 +516,25 @@ public sealed partial class PostgreSqlPairImportTests(PostgreSqlFixture fixture)
         return (string)(await command.ExecuteScalarAsync())!;
     }
 
-    private static ServiceProvider Services(string connection, IPostgreSqlImportFaultHooks? hooks = null, PostgreSqlProviderTransport? transport = null, Action<IServiceCollection>? configure = null)
+    private static ServiceProvider Services(string connection, IPostgreSqlExistingPairFaultHooks? hooks = null, PostgreSqlProviderTransport? transport = null, Action<IServiceCollection>? configure = null)
     {
         var services = new ServiceCollection().AddSingleton<TimeProvider>(TimeProvider.System).AddSingleton(PostgreSqlConnectionRendering.CreateCatalog())
             .AddPostgreSqlManifestCatalog(connection).AddPostgreSqlPlaintextSecretStore().AddPostgreSqlProviderConfigurationStore()
             .AddPostgreSqlProviderAliasStore().AddSingleton<ICheckpointProviderCapability, PostgreSqlDatabaseCheckpointCapability>()
             .AddPostgreSqlProviderConfigurationCodec().AddPostgreSqlProviderRevisionPreflight().AddPostgreSqlDurableDesiredStateCommitter()
             .AddPostgreSqlDurableOperationJournal().AddPostgreSqlDurableOperationExecution().AddPostgreSqlResourceObservationAcceptance()
-            .AddPostgreSqlExistingPairImport();
+            .AddPostgreSqlExistingPairAcquisition();
         if (hooks is not null) services.AddSingleton(hooks);
         if (transport is not null) services.AddSingleton(transport);
         configure?.Invoke(services);
         return services.BuildServiceProvider();
     }
 
-    private sealed class InterruptMarkers : IPostgreSqlImportFaultHooks
+    private sealed class InterruptMarkers : IPostgreSqlExistingPairFaultHooks
     {
         public ValueTask AfterMarkerAsync(int confirmedMarkers, CancellationToken token) => throw new IOException("Synthetic import marker interruption.");
     }
-    private sealed class LoseAcceptanceResponse : IPostgreSqlImportFaultHooks
+    private sealed class LoseAcceptanceResponse : IPostgreSqlExistingPairFaultHooks
     {
         public ValueTask AfterAcceptanceAsync(CancellationToken token) => throw new IOException("Synthetic import response loss.");
     }

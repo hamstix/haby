@@ -8,9 +8,9 @@ public sealed partial class DurableDeploymentPlanningTests
     internal sealed record ImportedWorkloadFixture(IInternalActionHandler Create, IInternalActionHandler Identity,
         IInternalActionHandler Update, Func<int> CreateWrites, Func<int> UpdateWrites,
         Action<int> SetOldRecipients, Action<bool> SetProgressDeadlineExceeded);
-    internal static ImportedWorkloadFixture ImportedWorkloadHandlers()
+    internal static ImportedWorkloadFixture ImportedWorkloadHandlers(bool distinctOwnedUids = false)
     {
-        var create = new ConfiguredSubmissionFixture();
+        var create = new ConfiguredSubmissionFixture { DistinctOwnedUids = distinctOwnedUids };
         var identity = new IdentityFixture();
         var update = new UpdateSubmissionFixture();
         return new(create, identity, update, () => create.Writes, () => update.Writes,

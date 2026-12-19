@@ -24,17 +24,17 @@ public sealed partial class PostgreSqlPairImportTests
 {
     [Fact]
     public Task Public_initial_mixed_generation_reuses_its_original_authority_in_a_successive_revision() =>
-        Public_initial_mixed_Import_and_Reference_delivers_only_complete_generation_after_restart("successive");
+        Public_initial_mixed_resource_acquisitions_deliver_only_complete_generation_after_restart("successive");
 
     [Theory]
     [InlineData("success")]
-    [InlineData("import-failure")]
+    [InlineData("grouped-reference-failure")]
     [InlineData("reference-failure")]
     [InlineData("missing-capability")]
     [InlineData("incomplete-pair")]
     [InlineData("staged-workload")]
-    [InlineData("managed-import")]
-    public Task Public_initial_mixed_Import_and_Reference_delivers_only_complete_generation_after_restart(string scenario) =>
+    [InlineData("adopt")]
+    public Task Public_initial_mixed_resource_acquisitions_deliver_only_complete_generation_after_restart(string scenario) =>
         RunInitialMixedAsync(scenario);
 
     internal sealed record StagedWorkloadCluster(string KubernetesEndpoint, string CredentialsDirectory, string DeliveryCertificate,
@@ -58,15 +58,15 @@ public sealed partial class PostgreSqlPairImportTests
         Precondition = PlanningPrecondition.ExpectedAbsence,
         Acquisitions = new()
         {
-            Imports = { DirectPairGroup(pair, "db", "app-login", "application-password") },
+            ReferenceGroups = { DirectPairGroup(pair, "db", "app-login", "application-password") },
             ProtectedInputs = { new PlanProtectedInput { Name = "application-password", Material = ByteString.CopyFromUtf8(pair.Password) } }
         }
     };
 
-    private static PlanImportGroup DirectPairGroup(Pair pair, string database, string login, string inputName)
+    private static PlanAcquisitionGroup DirectPairGroup(Pair pair, string database, string login, string inputName)
     {
-        var input = PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
-        return new PlanImportGroup
+        var input = PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
+        return new PlanAcquisitionGroup
         {
             Resources = { database, login },
             Input = new() { Format = input.Format, Json = input.Json },
@@ -76,18 +76,18 @@ public sealed partial class PostgreSqlPairImportTests
 
     private async Task RunInitialMixedAsync(string scenario, StagedWorkloadCluster? cluster = null)
     {
-        var managedImport = scenario == "managed-import";
-        var stagedWorkload = managedImport || scenario == "staged-workload";
+        var adopt = scenario == "adopt";
+        var stagedWorkload = adopt || scenario == "staged-workload";
         await using var planningBackend = cluster is null && stagedWorkload ? new WorkloadPlanAbsenceFixture() : null;
         if (planningBackend is not null)
         {
             planningBackend.ExpectMissing("/apis/apps/v1/namespaces/test/deployments/transition-consumer-worker-main");
             await planningBackend.StartAsync();
         }
-        var capability = "sample.fixture-management/v1";
         var binary = Environment.GetEnvironmentVariable("HABY_COMPOSITION_SAMPLE_PATH");
         Assert.True(Path.IsPathFullyQualified(binary!) && File.Exists(binary), "Published nonfriend composition sample required.");
         var pair = await ExistingPair();
+        if (adopt) await ArrangeManagedPairParity(pair);
         await using var passwordGuard = await PasswordGuard(pair);
         var before = await Snapshot(pair);
         var catalogName = "additive_public_" + Guid.NewGuid().ToString("N"); databases.Add(catalogName);
@@ -124,8 +124,6 @@ public sealed partial class PostgreSqlPairImportTests
                 var interruptImport = stagedWorkload && startup == 0 && cluster is null;
                 if (interruptImport)
                     hostArguments = [.. hostArguments, "--Sample:InterruptStagedImport=true"];
-                if (managedImport)
-                    hostArguments = [.. hostArguments, "--Sample:EnableFixtureManagement=true"];
                 await using var child = new OperatorHostIntegrationTests.CompositionProcess(binary!, catalog, root, hostArguments, retainDiagnostics: true);
                 await child.ExpectAsync("composition-built"); await child.SendAsync("start"); await child.ExpectAsync("composition-started");
                 using var channel = cluster is null ? GrpcChannel.ForAddress("http://127.0.0.1:" + port) :
@@ -238,8 +236,8 @@ public sealed partial class PostgreSqlPairImportTests
                     await OperatorHostIntegrationTests.AuthDenied(async () => await new ManifestOperator.ManifestOperatorClient(channel).CreatePlanAsync(planRequest));
                     if (scenario is "incomplete-pair" or "missing-capability")
                     {
-                        if (scenario == "incomplete-pair") planRequest.Acquisitions.Imports[0].Resources.RemoveAt(0);
-                        Assert.Equal(scenario == "incomplete-pair" ? PlanningStatus.ImportNotSupported : PlanningStatus.ReferenceNotSupported,
+                        if (scenario == "incomplete-pair") planRequest.Acquisitions.ReferenceGroups[0].Resources.RemoveAt(0);
+                        Assert.Equal(PlanningStatus.ReferenceNotSupported,
                             (await client.CreatePlanAsync(planRequest)).Status);
                         await using (var refused = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
                         {
@@ -260,11 +258,11 @@ public sealed partial class PostgreSqlPairImportTests
                         Assert.NotEqual(PlanningStatus.Planned, (await client.CreatePlanAsync(foreignEnvironment)).Status);
 
                         var foreignResource = planRequest.Clone();
-                        foreignResource.Acquisitions.Imports[0].Resources[0] = "other-db";
+                        foreignResource.Acquisitions.ReferenceGroups[0].Resources[0] = "other-db";
                         Assert.NotEqual(PlanningStatus.Planned, (await client.CreatePlanAsync(foreignResource)).Status);
 
                         var wrongInput = planRequest.Clone();
-                        wrongInput.Acquisitions.Imports[0].Credential.InputName = "foreign-input";
+                        wrongInput.Acquisitions.ReferenceGroups[0].Credential.InputName = "foreign-input";
                         Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(wrongInput)).Status);
 
                         var unknownRevision = planRequest.Clone();
@@ -276,28 +274,29 @@ public sealed partial class PostgreSqlPairImportTests
                         Assert.Empty(await rejected.ProtectedApplicationCredentials.AsNoTracking().ToArrayAsync());
                         Assert.Empty(await rejected.ApplicationDeployments.AsNoTracking().ToArrayAsync());
                     }
-                    if (managedImport)
+                    if (adopt)
                     {
-                        var unsupported = planRequest.Clone();
-                        unsupported.Acquisitions.Imports[0].Management.Add(new PlanImportManagement { Resource = "db", Capability = "sample.unregistered/v1" });
-                        Assert.Equal(PlanningStatus.ProviderCapabilityMismatch, (await client.CreatePlanAsync(unsupported)).Status);
-                        var wrongAdapter = planRequest.Clone();
-                        wrongAdapter.Acquisitions.Imports[0].Management.Add(new PlanImportManagement { Resource = "app-login", Capability = capability });
-                        Assert.Equal(PlanningStatus.ProviderCapabilityMismatch, (await client.CreatePlanAsync(wrongAdapter)).Status);
-                        var reference = planRequest.Clone();
-                        reference.Acquisitions.Imports[0].Management.Add(new PlanImportManagement { Resource = "service", Capability = capability });
-                        Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(reference)).Status);
-                        planRequest.Acquisitions.Imports[0].Management.Add(new PlanImportManagement { Resource = "db", Capability = capability });
+                        var group = planRequest.Acquisitions.ReferenceGroups[0];
+                        planRequest.Acquisitions.ReferenceGroups.RemoveAt(0);
+                        planRequest.Acquisitions.AdoptGroups.Add(group);
+                        var duplicate = planRequest.Clone();
+                        duplicate.Acquisitions.ReferenceGroups.Add(group.Clone());
+                        Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(duplicate)).Status);
+                        var wrongGroup = planRequest.Clone();
+                        wrongGroup.Acquisitions.AdoptGroups[0].Resources.Add("service");
+                        Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(wrongGroup)).Status);
                     }
                     cluster?.StagedPhase?.Invoke(StagedOperatorPhase.InitialPlan);
                     var plan = await client.CreatePlanAsync(planRequest);
                     Assert.Equal(PlanningStatus.Planned, plan.Status);
                     Assert.Equal(planRequest.Reference, plan.Plan.Reference);
                     string? losingPlan = null;
-                    if (managedImport)
+                    if (adopt)
                     {
                         var competingRequest = planRequest.Clone();
-                        competingRequest.Acquisitions.Imports[0].Management[0].Capability = "sample.fixture-alternative/v1";
+                        var alternate = competingRequest.Acquisitions.AdoptGroups[0];
+                        competingRequest.Acquisitions.AdoptGroups.RemoveAt(0);
+                        competingRequest.Acquisitions.ReferenceGroups.Add(alternate);
                         var competitor = await client.CreatePlanAsync(competingRequest);
                         competingRequest.Acquisitions.ProtectedInputs.Clear();
                         Assert.Equal(PlanningStatus.Planned, competitor.Status);
@@ -375,13 +374,13 @@ public sealed partial class PostgreSqlPairImportTests
                             Assert.Equal(2, completedAttempts);
                             Assert.Empty(await pending.ActionIntents.AsNoTracking().ToArrayAsync());
                             Assert.Empty(await pending.GenerationStageCheckpoints.AsNoTracking().ToArrayAsync());
-                            if (managedImport)
+                            if (adopt)
                             {
                                 Assert.Null((await pending.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
                                 Assert.All(await pending.ResourceManagement.AsNoTracking().Where(x => x.Resource != "service").ToArrayAsync(), x =>
                                 {
-                                    Assert.Equal(ResourceOrigin.Imported, x.Origin);
-                                    Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, x.Authority);
+                                    Assert.Equal(ResourceOrigin.Adopted, x.Origin);
+                                    Assert.Equal(ResourceLifecycleAuthority.Provisioned, x.Authority);
                                 });
                             }
                         }
@@ -389,7 +388,7 @@ public sealed partial class PostgreSqlPairImportTests
                         await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
                         continue;
                     }
-                    if (scenario == "import-failure") await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" NOLOGIN");
+                    if (scenario == "grouped-reference-failure") await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" NOLOGIN");
                     if (scenario == "reference-failure")
                     {
                         var applied = await client.GetProviderAsync(new() { Environment = "pilot", Name = "sample", Revision = 1 });
@@ -406,7 +405,7 @@ public sealed partial class PostgreSqlPairImportTests
                             SecretVersionId = systemUse.SecretVersionId
                         })).Status);
                     }
-                    if (scenario is "import-failure" or "reference-failure")
+                    if (scenario is "grouped-reference-failure" or "reference-failure")
                     {
                         Assert.NotEqual(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = committed.DeploymentId, Generation = committed.Generation })).Status);
                         Assert.NotEqual(Haby.Operator.Contracts.ConfigurationApplicationStatus.Succeeded, (await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.InitialMixedMaterialization,
@@ -420,7 +419,7 @@ public sealed partial class PostgreSqlPairImportTests
                             Assert.Equal(scenario == "reference-failure" ? 2 : 0, await refused.OperationOutputs.CountAsync());
                             completedAttempts = await refused.DurableOperationAttempts.CountAsync(x => x.OperationId != "service-reference");
                         }
-                        if (scenario == "import-failure") await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" LOGIN");
+                        if (scenario == "grouped-reference-failure") await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" LOGIN");
                         await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
                         continue;
                     }
@@ -435,7 +434,7 @@ public sealed partial class PostgreSqlPairImportTests
                         var owned = await confirmed.ResourceManagement.AsNoTracking().OrderBy(x => x.Resource).ToArrayAsync();
                         Assert.Equal(3, owned.Length);
                         Assert.All(owned, x => Assert.Equal(committed.Generation, x.SourceGeneration));
-                        Assert.All(owned.Where(x => x.Resource != "service"), x => { Assert.Equal(ResourceOrigin.Imported, x.Origin); Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, x.Authority); });
+                        Assert.All(owned.Where(x => x.Resource != "service"), x => { Assert.Equal(ResourceOrigin.Referenced, x.Origin); Assert.Equal(ResourceLifecycleAuthority.ConsumptionOnly, x.Authority); });
                         Assert.Equal(ResourceOrigin.Referenced, owned.Single(x => x.Resource == "service").Origin);
                         Assert.Equal(ResourceLifecycleAuthority.ConsumptionOnly, owned.Single(x => x.Resource == "service").Authority);
                         Assert.Single(await confirmed.ProtectedApplicationCredentials.AsNoTracking().Where(x => x.Resource == "app-login" && x.ConfirmedReceipt != null).ToArrayAsync());
@@ -496,13 +495,6 @@ public sealed partial class PostgreSqlPairImportTests
                     async Task<DurableCommitSummary> Confirm(PlanningReply plan)
                     {
                         Assert.Equal(stagedWorkload, plan.Plan.RequiresSeparateWorkloadAdvance);
-                        if (managedImport)
-                        {
-                            var planned = Assert.Single(plan.Plan.ResourceManagement);
-                            Assert.Equal("db", planned.Resource);
-                            Assert.Equal(capability, planned.Capability);
-                        }
-                        else Assert.Empty(plan.Plan.ResourceManagement);
                         if (interruptImport)
                         {
                             var substitute = provider.DeepClone();
@@ -552,26 +544,16 @@ public sealed partial class PostgreSqlPairImportTests
                     Assert.Equal(completed.ExecutionId, repeated.ExecutionId);
                     var replay = repeated.Progress.ResourcesReady;
                     Assert.Equal(completed.Progress.ResourcesReady, replay);
-                    if (managedImport)
-                    {
-                        var authority = Assert.Single(replay.ResourceManagement);
-                        Assert.Equal("db", authority.Resource);
-                        Assert.Equal(capability, authority.Capability);
-                        Assert.Equal(committed.PlanId, authority.PlanId);
-                        Assert.Equal(committed.TechnicalActorId, authority.TechnicalActorId);
-                    }
-                    else Assert.Empty(replay.ResourceManagement);
                     await using (var saved = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
                     {
                         var receipts = await saved.ResourceObservationReceipts.AsNoTracking().Select(x => x.Id).ToArrayAsync();
                         Assert.Equal(2, receipts.Length);
                         Assert.Contains(completedReceipts[0], receipts);
-                        if (managedImport)
+                        if (adopt)
                         {
                             var association = await saved.ResourceManagement.AsNoTracking().SingleAsync(x => x.Resource == "db");
-                            Assert.Equal(ResourceOrigin.Imported, association.Origin);
-                            Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, association.Authority);
-                            Assert.Equal(association.Id.ToString(), Assert.Single(replay.ResourceManagement).ManagementId);
+                            Assert.Equal(ResourceOrigin.Adopted, association.Origin);
+                            Assert.Equal(ResourceLifecycleAuthority.Provisioned, association.Authority);
                             Assert.Single(await saved.ProtectedApplicationCredentials.AsNoTracking().Where(x =>
                                 x.Resource == "app-login" && x.ConfirmedReceipt != null).ToArrayAsync());
                         }
@@ -772,7 +754,7 @@ public sealed partial class PostgreSqlPairImportTests
                     if (cluster?.Adoption == true) Console.WriteLine("Q331 migration boundary composition-stopped");
                     continue;
                 }
-                if (scenario is "import-failure" or "reference-failure")
+                if (scenario is "grouped-reference-failure" or "reference-failure")
                 {
                     Assert.NotEqual(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = committed!.DeploymentId, Generation = committed.Generation })).Status);
                     await using (var retry = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
@@ -797,7 +779,7 @@ public sealed partial class PostgreSqlPairImportTests
                 Assert.Equal("synthetic-shared-material", json.RootElement.GetProperty("Service"u8).GetProperty("credential"u8).GetString());
                 await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
             }
-            planningBackend?.AssertReads(managedImport ? 4 : 2);
+            planningBackend?.AssertReads(adopt ? 4 : 2);
             Assert.True(before == await Snapshot(pair), "Transition mutated existing PostgreSQL state.");
             Assert.True(await PasswordUnchanged(passwordGuard, pair), "Transition changed existing password verifier.");
         }

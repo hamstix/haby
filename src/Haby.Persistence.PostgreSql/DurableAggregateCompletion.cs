@@ -89,13 +89,9 @@ internal static partial class DurableAggregateCompletion
             if (results is null || (prepared is null
                 ? !results.SelectMany(x => x.Operations).All(x => x.RecoveryDecisionId is not null)
                 : !MatchesPreparation(prepared, deployment, generation, source.Fingerprint, results))) return false;
-            var grants = await BuildManagementGrantsAsync(context, source, inputs, graph, results, token);
-            if (grants.Length > 0 && (prepared is null || admission is null ||
-                !await ValidateSourceGraphAsync(context, source, inputs, graph, codecs?.ToArray() ?? [], admission, token))) return false;
             var at = DateTimeOffset.UtcNow;
             at = at.AddTicks(-(at.Ticks % TimeSpan.TicksPerMicrosecond));
-            var proof = new ResourcesReadyCheckpoint(Guid.CreateVersion7(), deployment, generation, source.Fingerprint, at, results)
-            { ManagementGrants = Array.AsReadOnly(grants) };
+            var proof = new ResourcesReadyCheckpoint(Guid.CreateVersion7(), deployment, generation, source.Fingerprint, at, results);
             var json = ResourcesReadyCheckpointCodec.Encode(proof);
             context.GenerationStageCheckpoints.Add(new()
             {
@@ -179,8 +175,7 @@ internal static partial class DurableAggregateCompletion
         var expected = await BuildResultsAsync(context, source, graph, null, [], token, checkCredential: false,
             referenceHistory: referenceHistory, useFrozenReceiptLocator: useFrozenReceiptLocator);
         if (expected is null || ResourcesReadyCheckpointCodec.Encode(new ResourcesReadyCheckpoint(proof.Id, proof.DeploymentId, proof.Generation,
-                proof.InputFingerprint, proof.ConfirmedAt, expected)
-        { ManagementGrants = Array.AsReadOnly(await BuildManagementGrantsAsync(context, source, inputs, graph, expected, token)) }) != row.EvidenceJson)
+                proof.InputFingerprint, proof.ConfirmedAt, expected)) != row.EvidenceJson)
             throw new InvalidDataException("Resource checkpoint evidence mismatch.");
         if (execution is not null) execution.ResourceHistory = new(source.PlanId, row.EvidenceJson, proof);
         return proof;

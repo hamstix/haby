@@ -10,9 +10,7 @@ internal static class ApplicationExportSourceCodec
     {
         if (source.Producer.Generation.Value > source.AppliedGeneration.Value ||
             source.Attempt == Guid.Empty || source.Association == Guid.Empty ||
-            source.Action.Admission.Mode is not (ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Provision) ||
-            source.Delivery.Use != SharedCredentialUse.ApplicationDelivery || source.Delivery.Slot.Length is < 1 or > 128 ||
-            string.IsNullOrWhiteSpace(source.Delivery.Slot) || source.Delivery.Slot.Any(char.IsControl) ||
+            source.Action.Admission.Mode is not (ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Adopt or ResourceAcquisitionMode.Provision) ||
             source.OutputKey.Length is < 1 or > 128 || source.OutputKey.Any(char.IsControl) ||
             source.OutputFingerprint.Length != 64 || source.OutputFingerprint.Any(c => !Uri.IsHexDigit(c)))
             throw new InvalidDataException("Invalid frozen Application export evidence.");
@@ -37,9 +35,16 @@ internal static class ApplicationExportSourceCodec
         w.WriteString("environment"u8, source.Delivery.Environment.ToString());
         w.WriteString("provider"u8, source.Delivery.Provider.ToString());
         w.WriteNumber("providerRevision"u8, source.Delivery.Revision.Value);
-        w.WriteString("slot"u8, source.Delivery.Slot);
-        w.WriteString("secret"u8, source.Delivery.Reference.SecretId.ToString());
-        w.WriteString("version"u8, source.Delivery.Reference.SecretVersionId.ToString());
+        w.WriteStartArray("delivery"u8);
+        foreach (var scope in source.Delivery.Scopes)
+        {
+            w.WriteStartObject();
+            w.WriteString("slot"u8, scope.Slot);
+            w.WriteString("secret"u8, scope.Reference.SecretId.ToString());
+            w.WriteString("version"u8, scope.Reference.SecretVersionId.ToString());
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
         w.WriteString("fingerprint"u8, source.OutputFingerprint);
         if (source.EffectivePayload is { } effective)
         {
@@ -61,9 +66,11 @@ internal static class ApplicationExportSourceCodec
             new(ApplicationDeploymentId.Parse(Text("deployment")), DeploymentGeneration.Create(Number("source")), OperationId.Create(Text("operation"))),
             ManifestLocalId.Create(Text("resource")), ConfigurationRenderPinCodec.Action(e.GetProperty("action"u8)), Text("output"),
             e.GetProperty("attempt"u8).GetGuid(), e.GetProperty("association"u8).GetGuid(),
-            new(EnvironmentRecordId.Parse(Text("environment")), ProviderInstanceId.Parse(Text("provider")),
-                ProviderConfigurationRevisionNumber.Create(Number("providerRevision")), Text("slot"), SharedCredentialUse.ApplicationDelivery,
-                new(SecretId.Parse(Text("secret")), SecretVersionId.Parse(Text("version")))), Text("fingerprint"))
+            new SharedApplicationDelivery(e.GetProperty("delivery"u8).EnumerateArray().Select(slot => new SharedCredentialScope(
+                EnvironmentRecordId.Parse(Text("environment")), ProviderInstanceId.Parse(Text("provider")),
+                ProviderConfigurationRevisionNumber.Create(Number("providerRevision")), slot.GetProperty("slot"u8).GetString() ?? throw new InvalidDataException(),
+                SharedCredentialUse.ApplicationDelivery, new(SecretId.Parse(slot.GetProperty("secret"u8).GetString() ?? throw new InvalidDataException()),
+                    SecretVersionId.Parse(slot.GetProperty("version"u8).GetString() ?? throw new InvalidDataException()))))), Text("fingerprint"))
         { EffectivePayload = e.TryGetProperty("effective"u8, out var saved) ? saved.GetString() : null };
     }
 }

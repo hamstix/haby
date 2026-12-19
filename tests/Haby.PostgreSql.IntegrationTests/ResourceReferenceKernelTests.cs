@@ -61,7 +61,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
             .AddSingleton<DurableOperationSerialization>().AddSingleton<ExactDurableOperationExecutor>()
             .AddSingleton<IDurableOperationExecutor>(p => p.GetRequiredService<ExactDurableOperationExecutor>()).AddSingleton<DurableGenerationRunner>();
         if (interceptor is not null) services.AddDbContextFactory<ManifestCatalogDbContext>(o => o.AddInterceptors(interceptor));
-        foreach (var mode in new[] { ResourceAcquisitionMode.ImportUseAndRetain, ResourceAcquisitionMode.Reference })
+        const ResourceAcquisitionMode mode = ResourceAcquisitionMode.Reference;
         {
             services.AddSingleton<IDurableActionAdmissionHandler>(p => new Handler(mode, p.GetRequiredService<IDurableOperationJournal>(),
                 p.GetRequiredService<IExternalOperationOutputs>(), p.GetRequiredService<IResourceObservationAcceptance>(), p.GetRequiredService<IProviderConfigurationStore>(), boundary));
@@ -74,7 +74,6 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
                         ? new ObservationOnlyEvidence(mode) : mode == ResourceAcquisitionMode.Reference && !sharingCapability
                             ? new ReferenceOnlyEvidence(mode) : new Evidence(mode, sharingContract, sharingAvailable));
         }
-        services.AddSingleton<IDurableResourceReuseVerifier>(new CapabilityReuseVerifier(ResourceAcquisitionMode.ImportUseAndRetain, boundary));
         services.AddSingleton<IDurableResourceReuseVerifier>(new CapabilityReuseVerifier(ResourceAcquisitionMode.Reference, boundary));
         return services.BuildServiceProvider();
     }
@@ -91,9 +90,9 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         }
     }
     private static async Task<Prepared> PrepareAsync(string connection, Boundary boundary, string application = "reference-app",
-        Prepared? scope = null, bool mixed = true, string identity = "shared-service", ResourceAcquisitionMode singleMode = ResourceAcquisitionMode.Reference, string? sharingClass = null, bool secondReference = false, bool newProvider = false, string? components = null)
+        Prepared? scope = null, bool mixed = true, string identity = "shared-service", bool preparedSingle = false, string? sharingClass = null, bool secondReference = false, bool newProvider = false, string? components = null)
     {
-        var proposal = await ProposeAsync(connection, boundary, application, scope, mixed, identity, singleMode,
+        var proposal = await ProposeAsync(connection, boundary, application, scope, mixed, identity, preparedSingle,
             sharingClass, secondReference, newProvider, components);
         await using var services = Services(connection, boundary);
         var commit = Assert.IsType<DurableCommitResult.Committed>(await ((PostgreSqlDurableDesiredStateCommitter)services
@@ -102,7 +101,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
     }
 
     private static async Task<(DurablePlan Plan, ProviderInstanceId Provider)> ProposeAsync(string connection, Boundary boundary, string application = "reference-app",
-        Prepared? scope = null, bool mixed = true, string identity = "shared-service", ResourceAcquisitionMode singleMode = ResourceAcquisitionMode.Reference, string? sharingClass = null, bool secondReference = false, bool newProvider = false, string? components = null)
+        Prepared? scope = null, bool mixed = true, string identity = "shared-service", bool preparedSingle = false, string? sharingClass = null, bool secondReference = false, bool newProvider = false, string? components = null)
     {
         await using var services = Services(connection, boundary);
         if (scope is null) await services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
@@ -123,22 +122,22 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         var bytes = Encoding.UTF8.GetBytes("{\"applicationVersion\":\"v1\",\"manifest\":{\"apiVersion\":\"haby.dev/v1alpha1\",\"kind\":\"Application\",\"metadata\":{\"id\":\"" + application + "\"},\"spec\":{\"resources\":{" + resources + "\"referenced\":{\"type\":\"test.capability/v1\",\"providerRef\":\"sample.primary\",\"properties\":{}}}" + (components is null ? "" : ",\"components\":" + components) + "}}}");
         var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(services.GetRequiredService<IManifestImportStore>(),
             new([new(Type, "{\"type\":\"object\",\"additionalProperties\":false}")], [], [], []), TimeProvider.System).ExecuteAsync(bytes, "tester")).ManifestRevisionRef;
-        var requests = new List<ResourceAcquisitionRequest> { new(Referenced, singleMode, Payload(identity, sharingClass)) { SharingRequest = sharingClass is null ? null : SharingRequest(sharingClass) } };
+        var requests = new List<ResourceAcquisitionRequest> { new(Referenced, ResourceAcquisitionMode.Reference, Payload(identity, sharingClass)) { SharingRequest = sharingClass is null ? null : SharingRequest(sharingClass) } };
         if (secondReference) requests.Add(new(ManifestLocalId.Create("shared-peer"), ResourceAcquisitionMode.Reference, Payload(identity, sharingClass)) { SharingRequest = sharingClass is null ? null : SharingRequest(sharingClass) });
-        if (mixed) requests.Add(new(Imported, ResourceAcquisitionMode.ImportUseAndRetain, Payload("imported-service")));
+        if (mixed) requests.Add(new(Imported, ResourceAcquisitionMode.Reference, Payload("imported-service")));
         var planner = Assert.IsType<PostgreSqlDurableDeploymentPlanner>(services.GetRequiredService<IDurableDeploymentPlanner>());
         var precondition = new DeploymentPrecondition.ExpectedAbsence();
         Assert.Equal(DurablePlanStatus.ProviderCapabilityMismatch, (await planner.CreateDirectPlanAsync(environment, revision,
             precondition, "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Status);
-        var importMembers = requests.Where(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain).ToArray();
-        PreparedResourceImportGroup? prepared = importMembers.Length == 0 ? null : new(Guid.CreateVersion7(),
-            environment, revision, null, new(importMembers.Select(x => new ResourceImportRequest(x.Resource, x.Input!))))
+        var importMembers = requests.Where(x => x.Resource == Imported || preparedSingle && x.Resource == Referenced).ToArray();
+        PreparedResourceAcquisitionGroup? prepared = importMembers.Length == 0 ? null : new(Guid.CreateVersion7(),
+            environment, revision, null, new(importMembers.Select(x => new ResourceObservationMemberInput(x.Resource, x.Input!))))
         {
             Credentialless = true,
             CredentiallessInputFormat = CredentiallessPreparer.Format
         };
         var result = await planner.CreateDirectPlanAsync(environment, revision, precondition, "tester", [], default,
-            requestedAcquisitions: new(requests.Where(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain)),
+            requestedAcquisitions: new(requests.Where(x => importMembers.All(member => member.Resource != x.Resource))),
             preparedImports: prepared is null ? [] : [(prepared, null)], mode: DeploymentAdmissionMode.ResourceOnly);
         Assert.Equal(DurablePlanStatus.Planned, result.Status);
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(result.Plan!.Id, default));
@@ -214,7 +213,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
             Assert.Equal(2, await db.ResourceObservationReceipts.CountAsync());
             Assert.Equal(3, await db.OperationOutputs.CountAsync());
             Assert.Equal(3, await db.DurableOperationAttempts.CountAsync());
-            Assert.Equal(1, await db.ResourceIdentityClaims.CountAsync());
+            Assert.Equal(2, await db.ResourceIdentityClaims.CountAsync());
             Assert.Empty(await db.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync());
             Assert.Empty(await db.Secrets.AsNoTracking().ToArrayAsync());
             Assert.Equal(ResourceLifecycleAuthority.ConsumptionOnly, (await db.ResourceManagement.AsNoTracking().SingleAsync(x => x.Resource == Referenced.Value)).Authority);
@@ -288,7 +287,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         await using (var verify = await act.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
         {
             Assert.Equal(1, await verify.OperationOutputs.CountAsync());
-            Assert.Empty(await verify.ResourceIdentityClaims.AsNoTracking().ToArrayAsync());
+            Assert.Equal(Imported.Value, Assert.Single(await verify.ResourceIdentityClaims.AsNoTracking().ToArrayAsync()).Resource);
             Assert.Equal(1, await verify.ResourceObservationReceipts.CountAsync());
         }
         Assert.Equal(DurableExecutionOutcome.Succeeded, (await act.GetRequiredService<IDurableOperationExecutor>().ExecuteAsync(Operation(item, "referenced-first"), default)).Outcome);
@@ -385,14 +384,14 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         Assert.NotNull(await ReadAsync(act, item));
     }
     [Fact]
-    public async Task Reference_and_import_acceptance_share_conflict_authority_in_both_orders_and_concurrently()
+    public async Task Simple_and_grouped_Reference_share_conflict_authority_in_both_orders_and_concurrently()
     {
         foreach (var order in new[] { "reference-first", "import-first", "concurrent" })
         {
             var connection = await CreateDatabaseAsync("reference_import_race_");
             var boundary = new Boundary();
             var reference = await PrepareAsync(connection, boundary, mixed: false);
-            var import = await PrepareAsync(connection, boundary, "import-peer", reference, false, singleMode: ResourceAcquisitionMode.ImportUseAndRetain);
+            var import = await PrepareAsync(connection, boundary, "import-peer", reference, false, preparedSingle: true);
             await using var services = Services(connection, boundary);
             var referenceRequest = await StageAsync(services, reference, Referenced);
             var importRequest = await StageAsync(services, import, Referenced);
@@ -472,7 +471,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
     }
     [Fact]
     public Task Superseded_catalog_history_refuses_before_schema_mutation_and_never_resets_records() =>
-        AssertLegacyResourceHistoryRefusedAsync(ResourceAcquisitionMode.ImportUseAndRetain,
+        AssertLegacyResourceHistoryRefusedAsync(ResourceAcquisitionMode.Reference,
             "20261122081845_PersistUnconfirmedImportCorrection",
             "Superseded acquisition history requires an explicitly initialized fresh catalog; external resources remain unchanged.");
 
@@ -480,7 +479,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
     {
         var connection = await CreateDatabaseAsync("reference_reset_guard_");
         var boundary = new Boundary();
-        var proposal = await ProposeAsync(connection, boundary, mixed: false, singleMode: mode);
+        var proposal = await ProposeAsync(connection, boundary, mixed: false, preparedSingle: true);
         var plan = proposal.Plan;
         await using var services = Services(connection, boundary, clock: new Clock(plan.ExpiresAt.AddSeconds(1)));
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
@@ -496,9 +495,9 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         var application = Guid.Parse(plan.Inputs.Revision.ApplicationRecordId.ToString());
         var revision = plan.Inputs.Revision.RevisionNumber.Value;
         var environmentKey = plan.Inputs.EnvironmentKey.Value;
-        var intent = mode == ResourceAcquisitionMode.ImportUseAndRetain
-            ? ResourceImportIntentCodec.Encode(new ResourceImportIntent(plan.Inputs.Acquisitions.Resources.Select(x =>
-                new ResourceImportRequest(x.Resource, x.Input!, x.Credential))))
+        var intent = mode == ResourceAcquisitionMode.Reference
+            ? ResourceObservationInputsCodec.Encode(new ResourceObservationInputs(plan.Inputs.Acquisitions.Resources.Select(x =>
+                new ResourceObservationMemberInput(x.Resource, x.Input!, x.Credential))))
             : null;
         var providers = ExactProviderResolutionSetCodec.Encode(plan.Inputs.Providers);
         var configuration = ConfigurationPlanningSnapshotCodec.Encode(plan.Inputs.Configuration!);
@@ -555,10 +554,8 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         if (mode == ResourceAcquisitionMode.Reference)
         {
             Assert.Equal(0, await catalog.ResourceObservationReceipts.CountAsync());
-            Assert.Equal(0, await catalog.ResourceIdentityClaims.CountAsync());
             Assert.False(await catalog.Database.SqlQueryRaw<bool>("""
-                SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
-                    AND table_name = 'resource_identity_claims' AND column_name = 'sharing_json') AS "Value"
+                SELECT to_regclass('public.resource_identity_claims') IS NOT NULL AS "Value"
                 """).SingleAsync());
         }
         Assert.Equal(graph, await catalog.Database.SqlQuery<string>($"""
@@ -611,7 +608,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
             DurableOperationNode Node(string suffix, IReadOnlyList<OperationId> dependencies) => new(OperationId.Create(resourceId.Value + suffix), resourceId, Key,
                 new(p.Environment, p.Instance, p.Configuration, p.Implementation.Value), inputs.Owned.Acquisition.Input!, dependencies)
             { RequiresExternalOutput = true, RequiredOutput = Output };
-            return mode == ResourceAcquisitionMode.Reference
+            return inputs.Owned.Acquisition.GroupId is null
                 ? [Node("-first", []), Node("-second", boundary.SecondMemberDependsOnImport ? [OperationId.Create("imported-verify")] : [])]
                 : [Node("-verify", [])];
         }

@@ -11,20 +11,18 @@ public interface IOperatorDeploymentAdmission
         ValueTask.FromResult<DesiredDeploymentLookup>(new DesiredDeploymentLookup.Unavailable());
     ValueTask<DurablePlanResult> CreateDirectPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
         DeploymentPrecondition precondition, ResourceAcquisitionIntent? acquisitions,
-        IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
-        IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
+        IReadOnlyList<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)> groups,
         ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
         WorkloadAcquisitionMode? workloadMode = null);
     internal ValueTask<DurablePlanResult> CreateInstalledPlanAsync(EnvironmentRecordId environment, ApplicationId application,
         string actor, CancellationToken token, InstalledCredentialReplacement? replacement = null, ReconfigurePlanExpectation? expectation = null) =>
         ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.UnsupportedShape));
-    internal ValueTask<DurablePlanResult> CreateDirectImportPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
+    internal ValueTask<DurablePlanResult> CreateDirectPreparedAcquisitionPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
         DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions, IReadOnlySet<ManifestLocalId> importMembers,
         Func<ManifestRevision, CancellationToken, ValueTask<DurablePlanStatus>> prepare,
-        IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
-        IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
+        IReadOnlyList<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)> groups,
         string actor, CancellationToken token, WorkloadAcquisitionMode? workloadMode) =>
-        ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.ImportNotSupported));
+        ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.UnsupportedShape));
     ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token);
     ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId plan, CancellationToken token);
     ValueTask<OperatorGenerationStage?> ReadStageAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token);

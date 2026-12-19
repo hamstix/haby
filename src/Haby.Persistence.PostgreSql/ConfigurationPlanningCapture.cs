@@ -94,6 +94,9 @@ internal static class ConfigurationPlanningCapture
     {
         var (resolved, expansion, parameterToken) = await ResolveAsync(context, environment, revision, manifest, exports, token);
         var result = resolved is null ? (Snapshot: (ConfigurationPlanningSnapshot?)null, Expansion: expansion) : ConfigurationPlanningSnapshot.Bind(resolved, rendering, frozenPins, producers);
+        if (result.Snapshot is { Exports.Count: > 0 } snapshot &&
+            !await PostgreSqlConfigurationApplicationAuthorization.HasExportUsesAsync(context, environment.RecordId, snapshot, token))
+            throw new InvalidDataException("Selected Application export delivery authority unavailable.");
         return (result.Snapshot, result.Expansion, parameterToken);
     }
 

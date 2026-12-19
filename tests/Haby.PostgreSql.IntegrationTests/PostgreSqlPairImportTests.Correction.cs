@@ -13,7 +13,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 public sealed partial class PostgreSqlPairImportTests
 {
     [Fact]
-    public async Task Correction_migration_preserves_confirmed_import_history_and_seeds_current_authority()
+    public async Task Correction_restart_preserves_confirmed_reference_history_and_current_authority()
     {
         var pair = await ExistingPair();
         var setup = await Prepare(pair, PostgreSqlTransportMode.Disable);
@@ -81,17 +81,17 @@ public sealed partial class PostgreSqlPairImportTests
             originalInputs = original.ProviderInputsJson; originalGraph = original.GraphJson;
         }
         await AssertNoUsableCredential(setup);
-        PreparedResourceImportGroup binding;
+        PreparedResourceAcquisitionGroup binding;
         DurablePlanCommit corrected;
         ProtectedCredentialReference candidate;
         DurablePlan correctionPlan;
         await using (var create = Services(setup.Connection))
         {
-            var prepared = await create.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(Guid.NewGuid(), setup.Owner.EnvironmentRecordId,
-                setup.Plan.Inputs.Revision, PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
+            var prepared = await PrepareExactAsync(create, new(Guid.NewGuid(), setup.Owner.EnvironmentRecordId,
+                setup.Plan.Inputs.Revision, PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
             { CredentialSlot = "application-password", SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")] }, default);
-            Assert.Equal(ResourceImportPreparationStatus.Prepared, prepared.Status);
-            binding = Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
+            Assert.Equal(ResourceAcquisitionPreparationStatus.Prepared, prepared.Status);
+            binding = Assert.IsType<PreparedResourceAcquisitionGroup>(prepared.Binding);
             using var material = Material(pair.Password);
             var planner = create.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
             var planned = await planner.CreateDirectPlanAsync(setup.Owner.EnvironmentRecordId, setup.Plan.Inputs.Revision,
@@ -100,7 +100,6 @@ public sealed partial class PostgreSqlPairImportTests
             Assert.Equal(DurablePlanStatus.Planned, planned.Status);
             correctionPlan = Assert.IsType<DurablePlan>(planned.Plan);
             candidate = correctionPlan.Inputs.Acquisitions.Resource(setup.Owner.ResourceLocalId).Credential!;
-            await AssertCurrentCorrectionSchemaStable(create);
             using var unavailable = await create.GetRequiredService<IProtectedApplicationCredentialIntake>().ResolveStagedAsync(candidate, setup.Owner, default);
             Assert.Null(unavailable);
             await using (var precommit = await create.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
@@ -164,7 +163,7 @@ public sealed partial class PostgreSqlPairImportTests
         Assert.True(await PasswordUnchanged(passwordGuard, pair), "Correction changed the existing external password verifier.");
         var logs = await fixture.ReadServerLogsAsync();
         Assert.False(logs.Contains(pair.Password, StringComparison.Ordinal) || logs.Contains(rejected, StringComparison.Ordinal), "Credential material appeared in server logs.");
-        var verification = logs.Split('\n').Where(x => x.StartsWith(PostgreSqlImportVerifier.ApplicationName + "|" + pair.Database + "|", StringComparison.Ordinal)).ToArray();
+        var verification = logs.Split('\n').Where(x => x.StartsWith(PostgreSqlExistingPairVerifier.ApplicationName + "|" + pair.Database + "|", StringComparison.Ordinal)).ToArray();
         Assert.NotEmpty(verification);
         Assert.False(Regex.IsMatch(string.Join('\n', verification), @"(?:statement:|execute[^:]*:)\s*(?:CREATE|ALTER|GRANT|REVOKE|DROP|TRUNCATE|INSERT|UPDATE|DELETE)\b", RegexOptions.IgnoreCase),
             "Correction verification dispatched an external mutation command.");

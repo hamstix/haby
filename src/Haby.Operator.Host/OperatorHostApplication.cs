@@ -291,7 +291,7 @@ public static class OperatorHostApplication
         builder.Services.AddPostgreSqlApplicationLogin();
         builder.Services.AddPostgreSqlApplicationAccess();
         builder.Services.AddPostgreSqlResourceObservationAcceptance();
-        builder.Services.AddPostgreSqlExistingPairImport();
+        builder.Services.AddPostgreSqlExistingPairAcquisition();
         builder.Services.AddPostgreSqlDatabaseRecoveryJournal();
         builder.Services.AddPostgreSqlDatabaseRecovery();
         builder.Services.AddSingleton<PostgreSqlOperationRecoveryAdapter>();

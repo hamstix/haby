@@ -45,7 +45,7 @@ public sealed partial class ResourceReferenceKernelTests
         var boundary = new Boundary
         {
             CredentiallessAction = new(
-            new(Type, CredentiallessProvider) { Mode = ResourceAcquisitionMode.ImportUseAndRetain }, OperationContractId.Create("test.verify/v1"))
+            new(Type, CredentiallessProvider) { Mode = ResourceAcquisitionMode.Reference }, OperationContractId.Create("test.verify/v1"))
         };
         var providerRevision = ProviderConfigurationRevisionNumber.Create(1);
         var args = new[] { "--Haby:PostgreSql:ConnectionString=" + catalog, "--Haby:Tls:Enabled=false", "--Haby:Port=0" };
@@ -93,7 +93,7 @@ public sealed partial class ResourceReferenceKernelTests
                 var observed = await Observe(sp.GetRequiredService<ISharedCredentialSystemAccess>(), context.Environment, context.Provider, context.Revision, token);
                 return observed is not null && observed == existing;
             }));
-            services.AddSingleton<IResourceImportPreparer>(sp => new CredentiallessPreparer(async (request, token) =>
+            services.AddSingleton<IResourceAcquisitionPreparer>(sp => new CredentiallessPreparer(async (request, token) =>
             {
                 if (instance is null) return null;
                 var observed = await Observe(sp.GetRequiredService<ISharedCredentialSystemAccess>(), request.Environment, instance, providerRevision, token);
@@ -101,12 +101,12 @@ public sealed partial class ResourceReferenceKernelTests
                 preparations++;
                 return Fingerprint(observed);
             }));
-            Handler HandlerFor(IServiceProvider p) => new(ResourceAcquisitionMode.ImportUseAndRetain,
+            Handler HandlerFor(IServiceProvider p) => new(ResourceAcquisitionMode.Reference,
                 p.GetRequiredService<IDurableOperationJournal>(), p.GetRequiredService<IExternalOperationOutputs>(),
                 p.GetRequiredService<IResourceObservationAcceptance>(), p.GetRequiredService<IProviderConfigurationStore>(), boundary);
             services.AddSingleton<IDurableActionAdmissionHandler>(HandlerFor);
             services.AddSingleton<IDurableActionHandler>(HandlerFor);
-            services.AddSingleton<IExternalOperationOutputContract>(new Evidence(ResourceAcquisitionMode.ImportUseAndRetain, action: boundary.CredentiallessAction));
+            services.AddSingleton<IExternalOperationOutputContract>(new Evidence(ResourceAcquisitionMode.Reference, action: boundary.CredentiallessAction));
         }
 
         DurableCommitSummary commit;
@@ -167,18 +167,21 @@ public sealed partial class ResourceReferenceKernelTests
                 EnvironmentId = "pilot",
                 Reference = imported.Created.Revision.Reference,
                 Precondition = PlanningPrecondition.ExpectedAbsence,
-                Acquisitions = new() { Imports = { new PlanImportGroup
+                Acquisitions = new()
+                {
+                    ReferenceGroups = { new PlanAcquisitionGroup
                 {
                     Resources = { Referenced.Value }, Credentialless = true,
                     Input = new() { Format = CredentiallessPreparer.Format, Json = Payload("sample-owned").Json }
-                } } }
+                } }
+                }
             };
             var supplied = request.Clone(); supplied.Acquisitions.ProtectedInputs.Add(new PlanProtectedInput { Name = "unused", Material = ByteString.CopyFromUtf8("must-not-stage") });
             Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(supplied)).Status);
-            var absent = request.Clone(); absent.Acquisitions.Imports[0].ClearCredentialMode();
+            var absent = request.Clone(); absent.Acquisitions.ReferenceGroups[0].ClearCredentialMode();
             Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(absent)).Status);
-            var unsupported = request.Clone(); unsupported.Acquisitions.Imports[0].Input.Format = "test.unsupported/v1";
-            Assert.Equal(PlanningStatus.ImportNotSupported, (await client.CreatePlanAsync(unsupported)).Status);
+            var unsupported = request.Clone(); unsupported.Acquisitions.ReferenceGroups[0].Input.Format = "test.unsupported/v1";
+            Assert.Equal(PlanningStatus.ReferenceNotSupported, (await client.CreatePlanAsync(unsupported)).Status);
             var other = await client.CreateEnvironmentAsync(new() { Name = "other" });
             Assert.Equal(EnvironmentStatus.Created, other.Status);
             var unbound = request.Clone(); unbound.EnvironmentId = "other";
@@ -244,8 +247,8 @@ public sealed partial class ResourceReferenceKernelTests
         Assert.Empty(await verify.ProtectedCredentialOwners.AsNoTracking().ToArrayAsync());
         Assert.Single(await verify.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
         var management = await verify.ResourceManagement.AsNoTracking().SingleAsync();
-        Assert.Equal(ResourceOrigin.Imported, management.Origin);
-        Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, management.Authority);
+        Assert.Equal(ResourceOrigin.Referenced, management.Origin);
+        Assert.Equal(ResourceLifecycleAuthority.ConsumptionOnly, management.Authority);
     }
 
     private sealed class CredentiallessPreflight(OperatorProviderAccessTests.SharedSampleCodec codec,
@@ -261,20 +264,20 @@ public sealed partial class ResourceReferenceKernelTests
 
     private static string Fingerprint(string observed) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(observed)));
 
-    private sealed class CredentiallessPreparer(Func<ResourceImportPreparationRequest, CancellationToken, Task<string?>> observe) : IResourceImportPreparer
+    private sealed class CredentiallessPreparer(Func<ResourceAcquisitionPreparationRequest, CancellationToken, Task<string?>> observe) : IResourceAcquisitionPreparer
     {
         internal const string Format = "test.credentialless-import/v1";
         public string InputFormat => Format;
         public bool SupportsCredentialless => true;
-        public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
+        public async ValueTask<ResourceAcquisitionPreparationResult> PrepareAsync(ResourceAcquisitionPreparationRequest request,
             IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
         {
             var input = new DurableActionPayload("test.capability-input/v1", request.Input.Json);
             if (!resources.ContainsKey(Referenced) || Decode(input) is not { Identity: "sample-owned", PhysicalFingerprint: null })
-                return new(ResourceImportPreparationStatus.InvalidInput);
+                return new(ResourceAcquisitionPreparationStatus.InvalidInput);
             var fingerprint = await observe(request, token);
-            if (fingerprint is null) return new(ResourceImportPreparationStatus.SecretUnavailable);
-            return new(ResourceImportPreparationStatus.Prepared, new(request.RequestId, request.Environment, request.Revision,
+            if (fingerprint is null) return new(ResourceAcquisitionPreparationStatus.SecretUnavailable);
+            return new(ResourceAcquisitionPreparationStatus.Prepared, new(request.RequestId, request.Environment, request.Revision,
                 null, new([new(Referenced, Payload("sample-owned", physicalFingerprint: fingerprint))]))
             { Credentialless = true });
         }

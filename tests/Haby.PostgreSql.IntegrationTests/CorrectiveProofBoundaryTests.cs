@@ -47,7 +47,7 @@ public sealed partial class DurableDeploymentPlanningTests
             };
             // Shape construction is deliberately not authority: even a valid older same-deployment proof must be recaptured.
             var graph = new DurableOperationGraph(plan.Graph.Nodes, plan.Graph.ReusedResources, plan.Graph.Baseline, plan.Graph.RetainedResources)
-            { Acquisitions = plan.Graph.Acquisitions, Import = plan.Graph.Import, ObservationGroups = plan.Graph.ObservationGroups }.WithCorrection(new(document));
+            { Acquisitions = plan.Graph.Acquisitions, ObservationGroups = plan.Graph.ObservationGroups }.WithCorrection(new(document));
             forgedGraph = DurableOperationGraphCodec.Encode(graph); forgedFingerprint = DurableOperationGraphCodec.Fingerprint(original.Inputs(), graph);
             fakeId = Guid.CreateVersion7();
             arrange.DurablePlans.Add(new() { Id = fakeId, DirectExpectedGeneration = original.DirectExpectedGeneration, InternalEffects = true,

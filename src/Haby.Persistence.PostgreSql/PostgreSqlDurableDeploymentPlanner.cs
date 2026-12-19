@@ -32,6 +32,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         var proposal = new DeploymentPlanningProposal { ActorId = actor };
         var accepted = PostgreSqlManifestImportStore.Rehydrate(await context.Revisions.AsNoTracking().SingleAsync(x =>
             x.ApplicationRecordId == Guid.Parse(application.ToString()) && x.LocalRevisionNumber == revision.RevisionNumber.Value, token));
+        var defaultOmittedAcquisitions = precondition is DeploymentPrecondition.ExpectedAbsence;
         if (correction is null && precondition is DeploymentPrecondition.ExpectedGeneration expected)
         {
             var environmentId = Guid.Parse(environment.ToString());
@@ -40,16 +41,37 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             var previous = owner is null ? null : await context.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == owner.Id && x.Generation == expected.Generation.Value, token);
             if (previous is not null)
             {
-                var retained = previous.Inputs().Acquisitions.Resources.Where(x => accepted.Declaration.Spec.Resources.ContainsKey(x.Resource)).ToArray();
+                var retained = previous.Inputs().Acquisitions.Resources.Where(x => accepted.Declaration.Spec.Resources.ContainsKey(x.Resource)).ToList();
+                // A Retain transition removes active intents, but reintroduction must
+                // preserve the exact original acquisition and credential lineage.
+                var reintroduced = DurableOperationGraphCodec.Decode(previous.GraphJson).RetainedResources
+                    .Where(x => accepted.Declaration.Spec.Resources.ContainsKey(x.Resource)).ToArray();
+                if (reintroduced.Length > 0)
+                {
+                    var generations = reintroduced.Select(x => x.SourceGeneration).Distinct().ToArray();
+                    var sources = await context.DeploymentGenerations.AsNoTracking().Where(x =>
+                        x.DeploymentId == previous.DeploymentId && generations.Contains(x.Generation)).ToListAsync(token);
+                    var original = sources.ToDictionary(x => x.Generation, x => x.Inputs().Acquisitions);
+                    foreach (var resource in reintroduced)
+                    {
+                        if (!original.TryGetValue(resource.SourceGeneration, out var intent) ||
+                            intent.Resources.SingleOrDefault(x => x.Resource == resource.Resource) is not { Mode: ResourceAcquisitionMode.Provision or ResourceAcquisitionMode.Adopt } acquisition)
+                            throw new InvalidDataException("Retained Resource acquisition is unavailable.");
+                        retained.Add(acquisition);
+                    }
+                }
                 if (acquisitions is null)
                     acquisitions = new(retained.Concat(accepted.Declaration.Spec.Resources.Keys.Where(x => !retained.Any(r => r.Resource == x))
                         .Select(x => new ResourceAcquisitionRequest(x, ResourceAcquisitionMode.Provision))));
                 else if (acquisitions.Resources.Count > 0 && acquisitions.Resources.All(x => retained.All(prior => prior.Resource != x.Resource)))
+                {
                     acquisitions = new(retained.Concat(acquisitions.Resources), acquisitions.WorkloadAdoption);
+                    defaultOmittedAcquisitions = true;
+                }
                 else if (owner!.DesiredGeneration == expected.Generation.Value &&
                     owner.AppliedGeneration != owner.DesiredGeneration && previous is { InternalEffects: false } &&
                     previous.RevisionNumber == revision.RevisionNumber.Value &&
-                    ImportCorrectionRules.MatchesProtectedReplacementGroup(previous.Inputs().Acquisitions, acquisitions))
+                    AcquisitionCorrectionRules.MatchesProtectedReplacementGroup(previous.Inputs().Acquisitions, acquisitions))
                 {
                     var requested = acquisitions.Resources.Select(x => x.Resource).ToHashSet();
                     acquisitions = new(retained.Where(x => !requested.Contains(x.Resource)).Concat(acquisitions.Resources),
@@ -57,7 +79,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 }
             }
         }
-        acquisitions ??= ResourceAcquisitionIntent.Provision(accepted.Declaration.Spec.Resources.Keys);
+        if (acquisitions is null)
+            acquisitions = ResourceAcquisitionIntent.Provision(accepted.Declaration.Spec.Resources.Keys);
+        else if (defaultOmittedAcquisitions)
+        {
+            var selected = acquisitions.Resources.Select(x => x.Resource).ToHashSet();
+            acquisitions = new(acquisitions.Resources.Concat(accepted.Declaration.Spec.Resources.Keys.Where(x => !selected.Contains(x))
+                .Select(x => new ResourceAcquisitionRequest(x, ResourceAcquisitionMode.Provision))), acquisitions.WorkloadAdoption);
+        }
         acquisitions.Validate(accepted.Declaration.Spec);
         proposal.CorrectiveIntentJson = CorrectiveIntentCodec.Encode(correction);
         proposal.AcquisitionIntentJson = ResourceAcquisitionIntentCodec.Encode(acquisitions);
@@ -70,16 +99,16 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         return proposal;
     }
 
-    internal sealed record DirectImportConfiguration(EnvironmentId Environment, ConfigurationPlanningSnapshot.Resolved Inputs,
+    internal sealed record DirectAcquisitionConfiguration(EnvironmentId Environment, ConfigurationPlanningSnapshot.Resolved Inputs,
         AssignmentToken? ParameterToken, IReadOnlyDictionary<ProfileBindingRenderRequest, ConfigurationRenderingCatalog.PreparedOptions> Options);
 
-    internal async Task<(ManifestRevision? Revision, DirectImportConfiguration? Configuration, DurablePlanResult? Refusal)> PrevalidateDirectImportAsync(
+    internal async Task<(ManifestRevision? Revision, DirectAcquisitionConfiguration? Configuration, DurablePlanResult? Refusal)> PrevalidateDirectAcquisitionAsync(
         EnvironmentRecordId environment, ManifestRevisionRef reference, IReadOnlySet<ManifestLocalId> members, CancellationToken token)
     {
         var revision = await revisions.FindAsync(reference, token);
         if (revision is null) return (null, null, new(DurablePlanStatus.RevisionNotFound));
         var manifest = revision.Declaration;
-        if (!members.IsSubsetOf(manifest.Spec.Resources.Keys)) return (null, null, new(DurablePlanStatus.ImportNotSupported));
+        if (!members.IsSubsetOf(manifest.Spec.Resources.Keys)) return (null, null, new(DurablePlanStatus.InvalidInput));
         if (!manifest.Spec.Components.Values.SelectMany(component => component.Bindings.Values).Any(Affected))
             return (revision, null, null);
 
@@ -116,10 +145,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         ManifestRevisionRef revision, DeploymentPrecondition precondition, string actor,
         IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token, ApplicationDeploymentId? correctiveDeployment = null,
         ResourceAcquisitionIntent? requestedAcquisitions = null,
-        IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)>? preparedImports = null,
-        IReadOnlyDictionary<ManifestLocalId, OperationContractId>? management = null,
+        IReadOnlyList<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)>? preparedImports = null,
         DeploymentAdmissionMode mode = DeploymentAdmissionMode.Operator,
-        WorkloadAcquisitionMode? workloadMode = null, DirectImportConfiguration? importConfiguration = null,
+        WorkloadAcquisitionMode? workloadMode = null, DirectAcquisitionConfiguration? importConfiguration = null,
         InstalledCredentialReplacement? replacement = null, ReconfigurePlanExpectation? expectation = null)
     {
         ValidateActor(actor);
@@ -130,7 +158,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             workloadMode is { } selected && (!Enum.IsDefined(selected) || requestedAcquisitions?.WorkloadAdoption is not null))
             return new(DurablePlanStatus.InvalidInput);
         if (requestedAcquisitions is { } requested &&
-            requested.Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain))
+            requested.Resources.Any(x => x.GroupId is not null || x.Mode == ResourceAcquisitionMode.Adopt))
             return new(DurablePlanStatus.UnsupportedShape);
 
         await CollectExpiredDirectPlansAsync(token);
@@ -159,8 +187,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 var history = DurableOperationGraphCodec.Decode(source.GraphJson);
                 acquisitions = source.Inputs().Acquisitions;
                 if (history.Acquisitions.WorkloadDependencies is not null ||
-                    acquisitions.Resources.Any(x => x.ImportGroupId is not null || x.Credential is not null ||
-                        x.Mode == ResourceAcquisitionMode.ImportUseAndRetain))
+                    acquisitions.Resources.Any(x => x.GroupId is not null || x.Credential is not null ||
+                        x.Mode == ResourceAcquisitionMode.Reference))
                     return new(DurablePlanStatus.UnsupportedShape);
                 correction = new(correctiveDeployment, desired.Generation);
             }
@@ -211,20 +239,16 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                         preparedGroups.Add(new()
                         {
                             Group = binding.GroupId,
-                            Input = ResourceImportIntentCodec.Encode(input)!,
+                            Input = ResourceObservationInputsCodec.Encode(input)!,
                             CredentiallessFormat = binding.CredentiallessInputFormat,
                             CredentialResource = binding.CredentialResource?.Value
                         });
                         members.AddRange(input.Resources.Select(x => new ResourceAcquisitionRequest(x.Resource,
-                            ResourceAcquisitionMode.ImportUseAndRetain, x.Input, x.Credential)
+                            binding.Mode, x.Input, x.Credential)
                         {
-                            ImportGroupId = binding.GroupId,
-                            ManagementCapability = management?.GetValueOrDefault(x.Resource)
+                            GroupId = binding.GroupId
                         }));
                     }
-                    if (management is not null && management.Keys.Any(id => !members.Any(x =>
-                        x.Resource == id && x.Mode == ResourceAcquisitionMode.ImportUseAndRetain)))
-                        return new(DurablePlanStatus.InvalidInput);
                     acquisitions = new(members, acquisitions?.WorkloadAdoption);
                 }
                 proposal = await ReadProposalAsync(db, environment, revision, precondition, actor, token, acquisitions, correction);
@@ -251,7 +275,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                     Secret = Guid.Parse(reference.Reference.SecretId.ToString()),
                     Version = Guid.Parse(reference.Reference.SecretVersionId.ToString()),
                     Material = material,
-                    InputSlot = ImportedCredentialRefresh.CandidateSlot,
+                    InputSlot = ReferencedCredentialRefresh.CandidateSlot,
                     ProtectionFormat = db.SecretProtection.Format,
                     FormatVersion = db.SecretProtection.Version
                 };
@@ -357,7 +381,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         Func<AdoptionObservation[], WorkloadAcquisitionMode, CancellationToken, Task<ObservedWorkloadAcquisition[]>> observe,
         Func<IReadOnlyList<PostgreSqlReuseVerificationScopes.Original>, CancellationToken, Task<ResourceReuseValidationStatus>> verifyRefresh,
         Func<CompanionPlanningObservation[], DurablePlanningInputs, string, WorkloadAcquisitionMode, CancellationToken, Task<WorkloadCompanionUpdate[][]>> observeCompanions,
-        CancellationToken cancellationToken, DirectImportConfiguration? importConfiguration,
+        CancellationToken cancellationToken, DirectAcquisitionConfiguration? importConfiguration,
         (InstalledCredentialReplacement Input, ProtectedCredentialReference Reference)? replacement, ReconfigurePlanExpectation? expectation)
     {
         var retirementGate = $"haby-deployment:{row.EnvironmentRecordId:N}:{row.ApplicationRecordId:N}";
@@ -379,8 +403,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             baseline = await context.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == baseline.Id, cancellationToken);
             if (!Matches(row, baseline)) return new(DurablePlanStatus.PlanStale);
             replaced = await UnusedWorkloadReplacement.CaptureAsync(context, baseline, cancellationToken) ??
-                await ImportCorrectionRules.CaptureDirectReplacementAsync(context, baseline, row, cancellationToken) ??
-                await ImportCorrectionRules.CaptureMixedDirectReplacementAsync(context, baseline, row, cancellationToken);
+                await AcquisitionCorrectionRules.CaptureDirectReplacementAsync(context, baseline, row, cancellationToken) ??
+                await AcquisitionCorrectionRules.CaptureMixedDirectReplacementAsync(context, baseline, row, cancellationToken);
             if (replaced is null) return new(DurablePlanStatus.PlanInputUnavailable);
             if (baseline.AppliedGeneration is null) baseline = null;
         }
@@ -448,11 +472,12 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         // Describe supported Resource producers before capturing the complete configuration.
         // Only graph planning uses the final Resource-stage view; accepted inputs stay complete.
         DurablePlanStatus admitted = DurablePlanStatus.Planned;
+        var acquisitionRefusals = new List<AcquisitionModeRefusal>();
         var resourceInputs = inputs;
         try
         {
             if (internalEffects) resourceInputs = InternalResourceStage.Structure(inputs);
-            admitted = emptyStage ? DurablePlanStatus.Planned : await AdmitAsync(context, internalEffects ? resourceInputs.Providers.Declaration.Spec : spec, revisionRow!, resourceInputs, cancellationToken);
+            admitted = emptyStage ? DurablePlanStatus.Planned : await AdmitAsync(context, internalEffects ? resourceInputs.Providers.Declaration.Spec : spec, revisionRow!, resourceInputs, cancellationToken, acquisitionRefusals);
             var producers = !emptyStage && admitted == DurablePlanStatus.Planned
                 ? await DescribeProducersAsync(context, internalEffects ? resourceInputs.Providers.Declaration.Spec : spec, resourceInputs, cancellationToken) : [];
             var exports = await CaptureExportsAsync(context, environmentId, revision.Declaration, cancellationToken);
@@ -466,6 +491,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             if (importConfiguration is { } resolved)
             {
                 var bound = ConfigurationPlanningSnapshot.Bind(resolved.Inputs, _rendering, null, producers, resolved.Options);
+                if (bound.Snapshot is { Exports.Count: > 0 } preparedSnapshot &&
+                    !await PostgreSqlConfigurationApplicationAuthorization.HasExportUsesAsync(context, environmentId, preparedSnapshot, cancellationToken))
+                    return new(DurablePlanStatus.PlanInputUnavailable);
                 configuration = (bound.Snapshot, bound.Expansion, resolved.ParameterToken);
             }
             else configuration = await ConfigurationPlanningCapture.CaptureWithParameterTokenAsync(context, metadata, reference, revision.Declaration,
@@ -478,12 +506,12 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                     // No producer inventory exists for a refused shape. Preserve configuration
                     // diagnostics before admission without reporting synthetic missing producers.
                     var errors = report.Diagnostics.Where(d => d.Code != "render.producer.unavailable").ToArray();
-                    if (errors.Length == 0) return new(admitted);
+                    if (errors.Length == 0) return new(admitted) { AcquisitionRefusal = acquisitionRefusals.SingleOrDefault() };
                     report = new([], errors);
                 }
                 return new(DurablePlanStatus.ConfigurationRefused, ConfigurationReport: report);
             }
-            if (admitted != DurablePlanStatus.Planned) return new(admitted);
+            if (admitted != DurablePlanStatus.Planned) return new(admitted) { AcquisitionRefusal = acquisitionRefusals.SingleOrDefault() };
             if (expectation is not null && (!ReconfigureSelectionToken.MatchesOwners(configuration.Snapshot, expectation.Owners) ||
                 ReconfigureSelectionToken.Compute(environmentId, expectation.Deployment, expectation.AppliedGeneration, configuration.Snapshot,
                     providers.Entries.Values.Select(ReconfigureSelectionToken.From), configuration.ParameterToken) != expectation.SelectionToken))
@@ -498,14 +526,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             internalEffects && baseline is null && !referencePreview && !InternalResourceStage.SupportsProtectedAcquisition(inputs.Acquisitions))
             return new(DurablePlanStatus.ReferenceNotSupported);
         var resourceSpec = internalEffects ? resourceInputs.Providers.Declaration.Spec : spec;
-        ImportedCredentialRefresh.Binding? replacementBinding = null;
+        ReferencedCredentialRefresh.Binding? replacementBinding = null;
         if (replacement is { } candidate)
         {
             if (baseline is null || replaced is not null || baseline.AppliedGeneration != candidate.Input.Applied.Value ||
                 !resourceSpec.Resources.ContainsKey(candidate.Input.Resource)) return new(DurablePlanStatus.PlanStale);
             var applied = await context.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == baseline.Id &&
                 row.Generation == candidate.Input.Applied.Value, cancellationToken);
-            replacementBinding = await ImportedCredentialRefresh.BindAsync(context, applied, candidate.Input.Resource, candidate.Reference, cancellationToken);
+            replacementBinding = await ReferencedCredentialRefresh.BindAsync(context, applied, candidate.Input.Resource, candidate.Reference, cancellationToken);
             if (replacementBinding is null) return new(DurablePlanStatus.UnsupportedShape);
         }
         DurableOperationGraph graph;
@@ -541,7 +569,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         if (graph.Nodes.FirstOrDefault(node => node.Action.Admission.Mode != ResourceAcquisitionMode.Provision &&
             !admission.Supports(node)) is { } unsupported)
             return new(unsupported.Action.Admission.Mode == ResourceAcquisitionMode.Reference
-                ? DurablePlanStatus.ReferenceNotSupported : DurablePlanStatus.ProviderCapabilityMismatch);
+                ? DurablePlanStatus.ReferenceNotSupported : DurablePlanStatus.AdoptNotSupported);
         if (internalEffects && !referencePreview && !InternalResourceStage.IsInitialWithResources(inputs, graph) &&
             !InternalResourceStage.HasReferenceReintroductions(inputs, graph, referenceReintroductions) && (graph.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
             graph.ReusedResources.Count != spec.Resources.Count)) return new(DurablePlanStatus.UnsupportedShape);
@@ -694,7 +722,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             {
                 var applied = await context.DeploymentGenerations.AsNoTracking().SingleAsync(item => item.DeploymentId == currentOwner.Id &&
                     item.Generation == requested.Input.Applied.Value, cancellationToken);
-                if (await ImportedCredentialRefresh.BindAsync(context, applied, requested.Input.Resource, requested.Reference, cancellationToken) != replacementBinding) return null;
+                if (await ReferencedCredentialRefresh.BindAsync(context, applied, requested.Input.Resource, requested.Reference, cancellationToken) != replacementBinding) return null;
             }
             var currentConnections = new List<FrozenResourceConnection>();
             var currentGraph = await ReuseGraphAsync(context, currentOwner, resourceSpec, resourceInputs, cancellationToken,
@@ -732,7 +760,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         if (result.Inputs != plan.Inputs || DurableOperationGraphCodec.Fingerprint(result.Inputs, plan.Graph) != plan.Fingerprint)
             return DurablePlanCurrentStatus.PlanStale;
         await using var context = await contexts.CreateDbContextAsync(cancellationToken);
-        if (plan.Inputs.Acquisitions.Resources.Any(x => x.ImportGroupId is not null) &&
+        if (plan.Inputs.Acquisitions.Resources.Any(x => x.GroupId is not null) &&
             await ReadPrivateCandidateOwnersAsync(context, Guid.Parse(plan.Id.ToString()), plan.Inputs, plan.Graph, cancellationToken) is null)
             return DurablePlanCurrentStatus.PlanInputUnavailable;
         var manifest = await revisions.FindAsync(plan.Inputs.Revision, cancellationToken);
@@ -761,8 +789,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             await DurableAggregateCompletion.LockAsync(context, baseline.Id, cancellationToken);
             baseline = await context.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == baseline.Id, cancellationToken);
             var saved = await context.DurablePlans.AsNoTracking().SingleAsync(x => x.Id == Guid.Parse(plan.Id.ToString()), cancellationToken);
-            var replaced = await ImportCorrectionRules.CaptureDirectReplacementAsync(context, baseline, row, cancellationToken) ??
-                await ImportCorrectionRules.CaptureMixedDirectReplacementAsync(context, baseline, row, cancellationToken);
+            var replaced = await AcquisitionCorrectionRules.CaptureDirectReplacementAsync(context, baseline, row, cancellationToken) ??
+                await AcquisitionCorrectionRules.CaptureMixedDirectReplacementAsync(context, baseline, row, cancellationToken);
             if (replaced is null || saved.DirectReplacementFingerprint != replaced.Fingerprint)
                 return (DurablePlanStatus.PlanStale, null);
             if (baseline.AppliedGeneration is null) baseline = null;
@@ -812,24 +840,24 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
     internal static async Task<ProtectedCredentialOwnerRow[]?> ReadPrivateCandidateOwnersAsync(ManifestCatalogDbContext db, Guid plan,
         DurablePlanningInputs inputs, DurableOperationGraph graph, CancellationToken token)
     {
-        var resources = graph.Nodes.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.ImportUseAndRetain)
+        var resources = graph.Nodes.Where(x => inputs.Acquisitions.Resource(x.ResourceId).GroupId is not null)
             .Select(x => x.ResourceId).ToHashSet();
-        var groups = inputs.Acquisitions.Resources.Where(x => resources.Contains(x.Resource)).GroupBy(x => x.ImportGroupId).ToArray();
+        var groups = inputs.Acquisitions.Resources.Where(x => resources.Contains(x.Resource)).GroupBy(x => x.GroupId).ToArray();
         var exactGroups = await db.DirectPlanImportGroups.AsNoTracking().Where(x => x.Plan == plan).ToArrayAsync(token);
         var count = await db.ProtectedApplicationCredentials.AsNoTracking().CountAsync(x => x.CandidatePlan == plan, token);
         FrozenResourceConnection? replacement;
-        try { replacement = await ImportedCredentialRefresh.FindNewAsync(db, inputs, graph, token); }
+        try { replacement = await ReferencedCredentialRefresh.FindNewAsync(db, inputs, graph, token); }
         catch (InvalidDataException) { return null; }
         if (exactGroups.Length != groups.Length || count != exactGroups.Count(x => x.CredentialResource is not null) + (replacement is null ? 0 : 1) ||
-            replacement is not null && !await ImportedCredentialRefresh.IsCandidateAsync(db, plan, inputs, replacement, token)) return null;
+            replacement is not null && !await ReferencedCredentialRefresh.IsCandidateAsync(db, plan, inputs, replacement, token)) return null;
         var environment = Guid.Parse(inputs.Environment.ToString());
         var application = Guid.Parse(inputs.Revision.ApplicationRecordId.ToString());
         var owners = new List<ProtectedCredentialOwnerRow>(count);
         foreach (var group in groups)
         {
             if (group.Key is not { } groupId || exactGroups.SingleOrDefault(x => x.Group == groupId) is not { } exact) return null;
-            var members = ResourceImportIntentCodec.Decode(exact.Input);
-            if (members is null || !members.Equals(new ResourceImportIntent(group.Select(x => new ResourceImportRequest(x.Resource, x.Input!, x.Credential)))))
+            var members = ResourceObservationInputsCodec.Decode(exact.Input);
+            if (members is null || !members.Equals(new ResourceObservationInputs(group.Select(x => new ResourceObservationMemberInput(x.Resource, x.Input!, x.Credential)))))
                 return null;
             var protectedMembers = group.Where(x => x.Credential is not null).ToArray();
             if (exact.CredentiallessFormat is { Length: > 0 } && exact.CredentialResource is null && protectedMembers.Length == 0) continue;
@@ -849,7 +877,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
 
     internal static DeploymentPlanningProposal DirectPlanProposal(DurablePlan plan)
     {
-        if (plan.Precondition is null || plan.Inputs.Import is not null)
+        if (plan.Precondition is null)
             throw new InvalidDataException("Direct Plan proposal is inconsistent.");
         var corrective = plan.Graph.Correction?.Document;
         if (corrective is not null && (plan.Precondition is not DeploymentPrecondition.ExpectedGeneration expected ||
@@ -876,13 +904,13 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
     // revision, retaining its row/advisory locks through all admission and persistence.
     internal async Task<DurablePlanStatus> AdmitAsync(ManifestCatalogDbContext context,
         NormalizedManifestSpec spec, ProviderConfigurationRevisionRow revision, DurablePlanningInputs inputs,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, List<AcquisitionModeRefusal>? refusals = null)
     {
         try
         {
             var keys = await ResourceProviderDispatch.CaptureKeysAsync(context, inputs, cancellationToken);
-            var imported = (await ImportedProducersAsync(context, inputs, cancellationToken)).Select(x => x.ResourceId).ToHashSet();
-            var support = admission.PlanningSupportStatus(spec, keys.Values.First(), inputs, imported, keys);
+            var imported = (await AcquiredGroupProducersAsync(context, inputs, cancellationToken)).Select(x => x.ResourceId).ToHashSet();
+            var support = admission.PlanningSupportStatus(spec, keys.Values.First(), inputs, imported, keys, refusals);
             if (support != DurablePlanStatus.Planned) return support;
             var exact = await ResourceProviderDispatch.CaptureAsync(context, inputs, _codecs, cancellationToken);
             var representative = exact.Values.First();
@@ -987,14 +1015,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 owner.ApplicationRecordId != Guid.Parse(inputs.Revision.ApplicationRecordId.ToString()) || owner.AppliedGeneration != baseline.Generation)
                 return false;
             var replaced = owner.DesiredGeneration != baseline.Generation && directProposal is not null
-                ? await ImportCorrectionRules.CaptureMixedDirectReplacementAsync(context, owner, directProposal, token) : null;
+                ? await AcquisitionCorrectionRules.CaptureMixedDirectReplacementAsync(context, owner, directProposal, token) : null;
             var transition = graph.WorkloadUpdate?.Document;
             List<WorkloadReferenceRetirement>? capturedRetirements = transition?.ReferenceRetirements is null ? null : [];
             List<WorkloadReferenceRetirement>? capturedReintroductions = transition?.ReferenceReintroductions is null ? null : [];
             return (owner.DesiredGeneration == baseline.Generation || replaced is not null) &&
                 (await ReuseGraphAsync(context, owner, spec, inputs, token, replaced, capturedRetirements, capturedReintroductions))?.Equals(
                     new DurableOperationGraph(graph.Nodes, graph.ReusedResources, graph.Baseline, graph.RetainedResources)
-                    { Import = graph.Import, Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups }) == true &&
+                    { Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups }) == true &&
                 (capturedRetirements is null || capturedRetirements.SequenceEqual(transition!.ReferenceRetirements!)) &&
                 (capturedReintroductions is null || capturedReintroductions.SequenceEqual(transition!.ReferenceReintroductions!));
         }
@@ -1013,7 +1041,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         DeploymentGenerationRow? replaced = null, List<WorkloadReferenceRetirement>? referenceRetirements = null,
         List<WorkloadReferenceRetirement>? referenceReintroductions = null,
         List<PostgreSqlReuseVerificationScopes.Original>? refreshed = null, List<FrozenResourceConnection>? capturedConnections = null,
-        ImportedCredentialRefresh.Binding? replacement = null)
+        ReferencedCredentialRefresh.Binding? replacement = null)
     {
         var baselineGeneration = replaced is null ? owner.DesiredGeneration : owner.AppliedGeneration;
         var baseline = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == owner.Id && x.Generation == baselineGeneration, token)
@@ -1035,7 +1063,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             if (changed.Length > 0)
             {
                 if (changed is not [var selected] || replaced is not null) return null;
-                replacement = await ImportedCredentialRefresh.BindAsync(db, baseline, selected.Resource, selected.Replacement!.Candidate, token);
+                replacement = await ReferencedCredentialRefresh.BindAsync(db, baseline, selected.Resource, selected.Replacement!.Candidate, token);
                 if (replacement?.Proof != selected.Replacement) return null;
             }
         }
@@ -1045,7 +1073,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         if (newReference)
         {
             if (delta.Entries.Any(x => x.Kind is ResourceDeltaKind.Changed or ResourceDeltaKind.Removed) ||
-                delta.Entries.Where(x => x.Kind == ResourceDeltaKind.Added).Any(x => inputs.Acquisitions.Resource(x.Resource).Mode is not (ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.ImportUseAndRetain))) return null;
+                delta.Entries.Where(x => x.Kind == ResourceDeltaKind.Added).Any(x => inputs.Acquisitions.Resource(x.Resource).Mode is not (ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Adopt))) return null;
         }
         var baselineGraph = DurableOperationGraphCodec.Decode(baseline.GraphJson);
         if (baselineGraph.Baseline is not null && !await ResourceContinuity.ValidateAsync(db, owner.Id, baselineGraph, token)) throw new InvalidDataException();
@@ -1092,24 +1120,34 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             var adapter = sourceContexts[resource].Provider;
             var configuration = sourceContexts[resource].Configuration;
             var evidence = (replaced?.Generation == source.Generation
-                ? await ResourceContinuity.ConfirmedImportGroupEvidenceAsync(db, source, managed, token)
+                ? await ResourceContinuity.ConfirmedAcquisitionGroupEvidenceAsync(db, source, managed, token)
                 : await ResourceContinuity.EvidenceAsync(db, managed, token)) ?? throw new InvalidDataException();
             var original = DurableOperationGraphCodec.Decode(source.GraphJson);
             var previousProvider = accepted.Manifest.Spec.Resources.ContainsKey(resource)
                 ? baselineInputs.Providers.Resource(resource) : originalProvider;
-            var replacingCredential = replacement is not null && originalInputs.Acquisitions.Resource(resource).ImportGroupId == replacement.Group;
+            var replacingCredential = replacement is not null && originalInputs.Acquisitions.Resource(resource).GroupId == replacement.Group;
             if (targetProvider.Configuration != originalProvider.Configuration || targetProvider.Configuration != previousProvider.Configuration || replacingCredential)
             {
-                if (replaced is not null || managed.Origin != ResourceOrigin.Imported || managed.Authority != ResourceLifecycleAuthority.UseAndRetain ||
-                    !target.Resources.ContainsKey(resource) || !ResourceContinuity.SameProviderScope(previousProvider, targetProvider) ||
-                    original.Nodes.Where(node => node.ResourceId == resource).ToArray() is not [var producer] ||
-                    (reuseVerifiers ?? []).Count(verifier => verifier.SupportsProviderRevision(producer.Action.Admission)) != 1)
-                    return null;
+                if (replaced is not null || !target.Resources.ContainsKey(resource) || !ResourceContinuity.SameProviderScope(previousProvider, targetProvider) ||
+                    original.Nodes.Where(node => node.ResourceId == resource).ToArray() is not [var producer]) return null;
+                var provisioned = managed.Origin == ResourceOrigin.Provisioned && managed.Authority == ResourceLifecycleAuthority.Provisioned;
+                var adopted = managed.Origin == ResourceOrigin.Adopted && managed.Authority == ResourceLifecycleAuthority.Provisioned;
+                if (provisioned || adopted)
+                {
+                    // A managed output may opt into pure shared-input projection only at the same physical target.
+                    // ValidateOutputsAsync must prove the exact original output and successful typed projection.
+                    if (replacingCredential || producer.RequiredOutput is null || GeneratedCredentialContracts.IsProducer(producer) ||
+                        configuration.TargetIdentity != exact[resource].Configuration.TargetIdentity) return null;
+                }
+                if (!provisioned && (!(managed.Origin == ResourceOrigin.Referenced && managed.Authority == ResourceLifecycleAuthority.ConsumptionOnly || adopted) ||
+                    originalInputs.Acquisitions.Resource(resource).GroupId is null ||
+                    (reuseVerifiers ?? []).Count(verifier => verifier.SupportsProviderRevision(producer.Action.Admission)) != 1)) return null;
                 if (targetProvider.Configuration != previousProvider.Configuration)
                 {
                     baselineProviders ??= await ResourceProviderDispatch.CaptureAsync(db, baselineInputs, _codecs, token);
                     if (baselineProviders[resource].Configuration.TargetIdentity != exact[resource].Configuration.TargetIdentity)
                     {
+                        if (provisioned || adopted) return null;
                         var pair = (targetProvider.Instance, previousProvider.Configuration.Value, targetProvider.Configuration.Value);
                         if (!confirmedRevisions.Contains(pair))
                         {
@@ -1121,7 +1159,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                         }
                     }
                 }
-                if (refreshed is not null && (replacingCredential || targetProvider.Configuration != previousProvider.Configuration))
+                if (!provisioned && refreshed is not null && (replacingCredential || targetProvider.Configuration != previousProvider.Configuration))
                 {
                     var key = new DurableOperationKey(ApplicationDeploymentId.Parse(owner.Id.ToString()),
                         DeploymentGeneration.Create(source.Generation), producer.Id);
@@ -1147,7 +1185,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             if (!admission.SameResourceNames(originalResourceInputs.Configuration!.Manifest.Spec, resource, adapter, originalResourceInputs, proposedOriginal, configuration)) return null;
             if (target.Resources.ContainsKey(resource))
             {
-                if (managed.Authority == ResourceLifecycleAuthority.UseAndRetain)
+                if (managed.Authority == ResourceLifecycleAuthority.ConsumptionOnly)
                 {
                     var a = originalInputs.Configuration!.Manifest.Spec.Resources[resource];
                     var b = target.Resources[resource];
@@ -1201,15 +1239,15 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
     }
     // Reuse describes original imported producers without requiring Provision support
     // or planning a second import against target inputs with no initial import intent.
-    private async Task<IReadOnlyList<DurableOperationNode>> ImportedProducersAsync(ManifestCatalogDbContext db,
+    private async Task<IReadOnlyList<DurableOperationNode>> AcquiredGroupProducersAsync(ManifestCatalogDbContext db,
         DurablePlanningInputs inputs, CancellationToken token)
     {
-        if (inputs.Import is not null) return [];
         var environment = Guid.Parse(inputs.Environment.ToString());
         var application = Guid.Parse(inputs.Revision.ApplicationRecordId.ToString());
-        var resources = inputs.Providers.Declaration.Spec.Resources.Keys.Select(x => x.Value).ToArray();
+        var resources = inputs.Acquisitions.Resources.Where(x => x.GroupId is not null).Select(x => x.Resource.Value).ToArray();
+        if (resources.Length == 0) return [];
         var managed = await db.CurrentResourceManagement.AsNoTracking().Where(x => x.Environment == environment &&
-            x.Application == application && x.Origin == ResourceOrigin.Imported && resources.Contains(x.Resource)).ToArrayAsync(token);
+            x.Application == application && (x.Origin == ResourceOrigin.Referenced || x.Origin == ResourceOrigin.Adopted) && resources.Contains(x.Resource)).ToArrayAsync(token);
         var producers = new List<DurableOperationNode>();
         foreach (var group in managed.GroupBy(x => new { x.Deployment, x.SourceGeneration }))
         {
@@ -1235,7 +1273,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
     {
         var exact = await ResourceProviderDispatch.CaptureAsync(context, inputs, _codecs, token);
         var representative = exact.Values.First();
-        var imported = await ImportedProducersAsync(context, inputs, token);
+        var imported = await AcquiredGroupProducersAsync(context, inputs, token);
         return admission.DescribeProducers(spec, representative.Provider, inputs, representative.Configuration,
             imported.Select(x => x.ResourceId).ToHashSet(), exact).Concat(imported).ToArray();
     }

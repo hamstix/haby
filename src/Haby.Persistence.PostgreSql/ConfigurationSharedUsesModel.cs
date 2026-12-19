@@ -109,8 +109,8 @@ public sealed partial class ManifestCatalogDbContext
                 Guid.Parse(export.Revision.ApplicationRecordId.ToString()) == row.Application && export.Resource.Value == row.Resource &&
                 export.Association == row.Association && export.Attempt == row.Attempt && export.Producer.OperationId.Value == row.Producer &&
                 Guid.Parse(export.Delivery.Provider.ToString()) == row.Provider && export.Delivery.Revision.Value == row.Revision &&
-                export.Delivery.Slot == row.Slot && Guid.Parse(export.Delivery.Reference.SecretId.ToString()) == row.Secret &&
-                Guid.Parse(export.Delivery.Reference.SecretVersionId.ToString()) == row.Version))
+                export.Delivery.Scopes.Any(scope => scope.Slot == row.Slot && Guid.Parse(scope.Reference.SecretId.ToString()) == row.Secret &&
+                Guid.Parse(scope.Reference.SecretVersionId.ToString()) == row.Version)))
                 throw new InvalidOperationException("Document shared-use export differs from its frozen source.");
         }
     }

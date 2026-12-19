@@ -55,8 +55,8 @@ public sealed class ResourceOperationProjection
         var resources = inputs.Providers.Declaration.Spec.Resources;
         var provider = inputs.Providers.Resource(resource);
         var acquisition = inputs.Acquisitions.Resource(resource);
-        var owned = acquisition.ImportGroupId is { } group
-            ? inputs.Acquisitions.Resources.Where(member => member.ImportGroupId == group)
+        var owned = acquisition.GroupId is { } group
+            ? inputs.Acquisitions.Resources.Where(member => member.GroupId == group)
                 .Select(member => member.Resource).ToHashSet()
             : new HashSet<ManifestLocalId> { resource };
         if (owned.Any(id => !SameProvider(provider, inputs.Providers.Resource(id))))

@@ -72,8 +72,8 @@ public sealed partial class ResourceReferenceKernelTests
         Assert.Equal(3, boundary.Observations);
         await using var verify = await restart.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         var retained = await verify.ResourceManagement.AsNoTracking().SingleAsync(x => x.Resource == Referenced.Value);
-        Assert.Equal(ResourceOrigin.Imported, retained.Origin);
-        Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, retained.Authority);
+        Assert.Equal(ResourceOrigin.Referenced, retained.Origin);
+        Assert.Equal(ResourceLifecycleAuthority.ConsumptionOnly, retained.Authority);
         Assert.Equal(1, retained.SourceGeneration);
         var checksBeforeAuthorityDrift = boundary.ReuseChecks;
         await using (var mutation = await restart.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
@@ -86,7 +86,7 @@ public sealed partial class ResourceReferenceKernelTests
     {
         var connection = await CreateDatabaseAsync("additive_reference_");
         var boundary = new Boundary();
-        var baseline = await PrepareAsync(connection, boundary, mixed: false, singleMode: ResourceAcquisitionMode.ImportUseAndRetain);
+        var baseline = await PrepareAsync(connection, boundary, mixed: false, preparedSingle: true);
         await using (var apply = Services(connection, boundary))
         {
             Assert.Equal(DurableExecutionOutcome.Succeeded, (await apply.GetRequiredService<IDurableOperationExecutor>()
@@ -141,8 +141,8 @@ public sealed partial class ResourceReferenceKernelTests
             var retained = await catalog.ResourceManagement.AsNoTracking().SingleAsync();
             Assert.Equal(Guid.Parse(baseline.Commit.DeploymentId.ToString()), retained.Deployment);
             Assert.Equal(1, retained.SourceGeneration);
-            Assert.Equal(ResourceOrigin.Imported, retained.Origin);
-            Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, retained.Authority);
+            Assert.Equal(ResourceOrigin.Referenced, retained.Origin);
+            Assert.Equal(ResourceLifecycleAuthority.ConsumptionOnly, retained.Authority);
         }
         else
         {

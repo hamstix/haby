@@ -505,9 +505,9 @@ public sealed class DurableCreateExecutorTests
     }
 
     [Fact]
-    public async Task Dispatched_reverification_requires_both_import_mode_and_explicit_read_only_handler()
+    public async Task Dispatched_reverification_requires_observational_mode_and_explicit_read_only_handler()
     {
-        foreach (var mode in new[] { ResourceAcquisitionMode.Provision, ResourceAcquisitionMode.ImportUseAndRetain })
+        foreach (var mode in new[] { ResourceAcquisitionMode.Provision, ResourceAcquisitionMode.Reference, ResourceAcquisitionMode.Adopt })
             foreach (var optedIn in new[] { false, true })
             {
                 var (_, journal, _, _) = Harness(new Fixture
@@ -525,10 +525,18 @@ public sealed class DurableCreateExecutorTests
                 var executor = new ExactDurableOperationExecutor(journal, new DurableActionRegistry([], [handler],
                     [new RoutingOutput(action, identity)]), new(), TimeProvider.System);
                 var result = await executor.ExecuteAsync(journal.Operation.Key, default);
-                var mayReverify = mode == ResourceAcquisitionMode.ImportUseAndRetain && optedIn;
+                var mayReverify = mode is ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Adopt && optedIn;
                 Assert.Equal(mayReverify ? DurableExecutionOutcome.RetryableFailure : DurableExecutionOutcome.NeedsAttention, result.Outcome);
                 Assert.Equal(mayReverify ? 1 : 0, handler.Calls);
                 Assert.Equal(!mayReverify, journal.Log.Contains("recover"));
+                if (mode == ResourceAcquisitionMode.Provision || optedIn) continue;
+                var (_, pendingJournal, _, _) = Harness();
+                pendingJournal.SetNode(journal.Operation.Node);
+                var pendingExecutor = new ExactDurableOperationExecutor(pendingJournal, new DurableActionRegistry([], [handler],
+                    [new RoutingOutput(action, identity)]), new(), TimeProvider.System);
+                var pending = await pendingExecutor.ExecuteAsync(pendingJournal.Operation.Key, default);
+                Assert.Equal(DurableExecutionOutcome.HandlerUnavailable, pending.Outcome);
+                Assert.Equal(0, handler.Calls);
             }
     }
     private class RoutingHandler(DurableActionExecutionKey key, ExternalOperationOutputIdentity identity) : IDurableActionHandler
@@ -542,12 +550,13 @@ public sealed class DurableCreateExecutorTests
         { Calls++; return ValueTask.FromResult(new DurableExecutionResult(DurableExecutionOutcome.RetryableFailure, operation)); }
     }
     private sealed class ReadOnlyRoutingHandler(DurableActionExecutionKey key, ExternalOperationOutputIdentity identity)
-        : RoutingHandler(key, identity), IReadOnlyResourceImportHandler;
-    private sealed class RoutingOutput(DurableActionExecutionKey key, ExternalOperationOutputIdentity identity) : IResourceObservationOutputContract
+        : RoutingHandler(key, identity), IReadOnlyResourceObservationHandler;
+    private sealed class RoutingOutput(DurableActionExecutionKey key, ExternalOperationOutputIdentity identity) : IResourceReferenceOutputContract
     {
         public DurableActionExecutionKey Producer => key;
         public ExternalOperationOutputIdentity Identity => identity;
         public bool Validate(DurableOperationNode node, ExternalOperationOutput output) => false;
+        public bool ValidateReferenceIdentities(AcceptedOperation accepted, IReadOnlyList<ProviderResourceReservation> identities) => false;
         public bool ValidateObservationEvidence(AcceptedOperation accepted, DurableActionPayload evidence) =>
             throw new InvalidOperationException("Dispatch must not probe actual evidence validation.");
     }

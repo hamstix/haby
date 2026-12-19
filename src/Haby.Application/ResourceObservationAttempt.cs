@@ -9,7 +9,7 @@ public static class ResourceObservationAttempt
     {
         var current = await journal.FindAsync(key, cancellationToken);
         if (current is null || current.Node.Action.Admission.Mode is not
-            (ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.ImportUseAndRetain))
+            (ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Adopt))
             return (null, new(DurableExecutionOutcome.InputUnavailable, current));
         if (current.State == DurableOperationState.Dispatching)
         {

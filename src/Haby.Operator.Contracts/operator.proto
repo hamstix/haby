@@ -415,10 +415,12 @@ enum PlanningStatus {
   PLANNING_STATUS_PLAN_STALE = 20;
   PLANNING_STATUS_PLAN_INPUT_UNAVAILABLE = 21;
   PLANNING_STATUS_CONFIGURATION_REFUSED = 22;
-  PLANNING_STATUS_IMPORT_NOT_SUPPORTED = 23;
+  reserved 23;
+  reserved "PLANNING_STATUS_IMPORT_NOT_SUPPORTED";
   PLANNING_STATUS_REFERENCE_NOT_SUPPORTED = 24;
   PLANNING_STATUS_DEPLOYMENT_PENDING = 25;
   PLANNING_STATUS_NO_APPLIED_DEPLOYMENT = 26;
+  PLANNING_STATUS_ADOPT_NOT_SUPPORTED = 27;
 }
 enum PlanningPrecondition {
   PLANNING_PRECONDITION_UNSPECIFIED = 0;
@@ -499,11 +501,14 @@ message PlanRevisionVersion { string application_id = 1; string application_vers
 message DirectPlanAcquisitions {
   repeated string provisions = 1;
   repeated PlanReference references = 2;
-  repeated PlanImportGroup imports = 3;
+  reserved 3;
+  reserved "imports";
   repeated PlanProtectedInput protected_inputs = 4;
   reserved 5;
   reserved "workload_adoption";
   PlanWorkloads workloads = 6;
+  repeated PlanAcquisitionGroup reference_groups = 7;
+  repeated PlanAcquisitionGroup adopt_groups = 8;
 }
 enum WorkloadAcquisitionMode {
   WORKLOAD_ACQUISITION_MODE_UNSPECIFIED = 0;
@@ -516,31 +521,20 @@ message PlanReference {
   AcquisitionPayload input = 2;
   AcquisitionPayload sharing_request = 3;
 }
-message PlanImportGroup {
+message PlanAcquisitionGroup {
   repeated string resources = 1;
   AcquisitionPayload input = 2;
   oneof credential_mode {
-    PlanImportCredential credential = 3;
+    PlanAcquisitionCredential credential = 3;
     bool credentialless = 4;
   }
-  repeated PlanImportManagement management = 5;
+  reserved 5;
+  reserved "management";
 }
-message PlanImportManagement { string resource = 1; string capability = 2; }
-message PlanImportCredential { string slot = 1; string input_name = 2; }
+message PlanAcquisitionCredential { string slot = 1; string input_name = 2; }
 message PlanProtectedInput { string name = 1; bytes material = 2; }
 
 message AcquisitionPayload { string format = 1; string json = 2; }
-message PlannedResourceManagement {
-  string resource = 1;
-  string capability = 2;
-}
-message ConfirmedResourceManagement {
-  string resource = 1;
-  string capability = 2;
-  string management_id = 3;
-  string plan_id = 4;
-  string technical_actor_id = 5;
-}
 message PlanRequest { string plan_id = 1; }
 message PlannedOperationSummary {
   optional string target_name = 5;
@@ -580,7 +574,8 @@ message DurablePlanSummary {
   WorkloadReview workload_description = 22;
   CorrectivePlanReview correction = 23;
   bool requires_separate_workload_advance = 24;
-  repeated PlannedResourceManagement resource_management = 25;
+  reserved 25;
+  reserved "resource_management";
   repeated AcquisitionPayload workload_adoption = 26;
   PlanningPrecondition precondition = 27;
   optional int64 expected_generation = 28;
@@ -638,11 +633,16 @@ message PlanDescription {
   PlanDescriptionStatus status = 1;
   IntendedPlanAction action = 2;
 }
+message AcquisitionModeRefusal {
+  string resource_id = 1;
+  bool reference_available = 2;
+}
 message PlanningReply {
   PlanningStatus status = 1;
   reserved 2; // Obsolete ChangeSet reply.
   DurablePlanSummary plan = 3;
   repeated string configuration_error_codes = 4;
+  AcquisitionModeRefusal acquisition_mode_refusal = 5;
 }
 
 // No caller-supplied actor or implicit Plan selection.
@@ -1075,7 +1075,8 @@ message ResourceStageCheckpointSummary {
   int32 active_resources = 5;
   int32 retained_resources = 6;
   int32 original_results = 7;
-  repeated ConfirmedResourceManagement resource_management = 8;
+  reserved 8;
+  reserved "resource_management";
 }
 enum GenerationExecutionStatus {
   GENERATION_EXECUTION_STATUS_UNSPECIFIED = 0;

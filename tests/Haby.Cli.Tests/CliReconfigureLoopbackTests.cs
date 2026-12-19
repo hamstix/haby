@@ -74,6 +74,13 @@ public sealed partial class CliLoopbackTests
                 Assert.Equal(0, configured.Exit);
                 Assert.Equal(["plan", "commit", "execute"], registry.Calls);
 
+                registry.Calls.Clear();
+                var obsolete = await RunProfileCommandAsync(["reconfigure", "orders", "--replace-imported-login", "app-login",
+                    "--expected-applied-generation", "6", "--stdin", "--config", config], executable, "private-renewal-input"u8.ToArray());
+                Assert.Equal(CliApplication.UsageError, obsolete.Exit);
+                Assert.Empty(registry.Calls);
+                Assert.DoesNotContain("private-renewal-input", obsolete.Output + obsolete.Error);
+
                 var replacement = await Invoke("replacement");
                 Assert.Equal(0, replacement.Exit);
                 Assert.Equal(["plan", "commit", "execute"], registry.Calls);
@@ -109,7 +116,7 @@ public sealed partial class CliLoopbackTests
                     registry.Calls.Clear();
                     string[] args = ["reconfigure", "orders", "--config", config, "-o", "json"];
                     return scenario.StartsWith("replacement", StringComparison.Ordinal)
-                        ? await RunProfileCommandAsync([.. args, "--replace-imported-login", "app-login", "--expected-applied-generation", "6", "--stdin"],
+                        ? await RunProfileCommandAsync([.. args, "--replace-referenced-login", "app-login", "--expected-applied-generation", "6", "--stdin"],
                             executable, "private-renewal-input"u8.ToArray())
                         : await RunProfileCommandAsync(args, executable);
                 }

@@ -95,8 +95,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         DurablePlanningInputs directInputs;
         try { directInputs = direct.Inputs(); }
         catch (InvalidDataException) { return new DurableCommitResult.PlanInputUnavailable(); }
-        if (directInputs.Acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain))
-            await ImportMutationGate.LockAsync(context, direct.EnvironmentRecordId, direct.ApplicationRecordId, cancellationToken);
+        if (directInputs.Acquisitions.Resources.Any(x => x.Mode != ResourceAcquisitionMode.Provision))
+            await AcquisitionMutationGate.LockAsync(context, direct.EnvironmentRecordId, direct.ApplicationRecordId, cancellationToken);
         var gate = $"haby-deployment:{direct.EnvironmentRecordId:N}:{direct.ApplicationRecordId:N}";
         await context.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({gate}, 0))", cancellationToken);
         await context.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM deployment_plans WHERE id = {requestedPlanId} FOR UPDATE", cancellationToken);
@@ -137,8 +137,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             if (actual is null || correctiveIntent is not null)
                 return new DurableCommitResult.PlanInputUnavailable();
             replaced = internalEffects ? await UnusedWorkloadReplacement.CaptureAsync(context, actual, cancellationToken)
-                : await ImportCorrectionRules.CaptureDirectReplacementAsync(context, actual, change, cancellationToken) ??
-                    await ImportCorrectionRules.CaptureMixedDirectReplacementAsync(context, actual, change, cancellationToken);
+                : await AcquisitionCorrectionRules.CaptureDirectReplacementAsync(context, actual, change, cancellationToken) ??
+                    await AcquisitionCorrectionRules.CaptureMixedDirectReplacementAsync(context, actual, change, cancellationToken);
             if (replaced?.Fingerprint != plan.DirectReplacementFingerprint) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
         }
         if (actual is not null)
@@ -156,7 +156,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         try
         {
             inputs = plan.Inputs();
-            if (!inputs.Acquisitions.Equals(ResourceAcquisitionIntentCodec.Decode(change.AcquisitionIntentJson ?? throw new InvalidDataException())) || !Equals(inputs.Import, ResourceImportIntentCodec.Decode(change.ImportIntentJson))) return new DurableCommitResult.PlanInputUnavailable();
+            if (!inputs.Acquisitions.Equals(ResourceAcquisitionIntentCodec.Decode(change.AcquisitionIntentJson ?? throw new InvalidDataException()))) return new DurableCommitResult.PlanInputUnavailable();
             graph = DurableOperationGraphCodec.Decode(plan.GraphJson);
             if ((correctiveIntent is not null) != (graph.Correction is not null)) return new DurableCommitResult.PlanInputUnavailable();
             if (graph.WorkloadUpdate is not null && mode == DeploymentAdmissionMode.ResourceOnly) return new DurableCommitResult.UnsupportedShape();
@@ -382,27 +382,27 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             ActorId = actorId
         };
         context.DeploymentPlanCommits.Add(commit);
-        if (inputs.Acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain))
+        if (inputs.Acquisitions.Resources.Any(x => x.GroupId is not null))
         {
             var candidates = await PostgreSqlDurableDeploymentPlanner.ReadPrivateCandidateOwnersAsync(context, plan.Id, inputs, graph, cancellationToken);
             if (candidates is null || unchanged && candidates.Length > 0) return new DurableCommitResult.PlanInputUnavailable();
-            var replacement = await ImportedCredentialRefresh.FindNewAsync(context, inputs, graph, cancellationToken);
+            var replacement = await ReferencedCredentialRefresh.FindNewAsync(context, inputs, graph, cancellationToken);
             if (replacement is not null && (unchanged ||
-                !await ImportedCredentialRefresh.PromoteAsync(context, plan.Id, inputs, replacement, committedAt, cancellationToken)))
+                !await ReferencedCredentialRefresh.PromoteAsync(context, plan.Id, inputs, replacement, committedAt, cancellationToken)))
                 return new DurableCommitResult.PlanInputUnavailable();
             foreach (var candidate in candidates)
             {
                 if (replaced is { InternalEffects: false })
                 {
                     var prior = replaced.Inputs().Acquisitions.Resources.Single(x => x.Resource.Value == candidate.Resource);
-                    if (prior.Credential is not { } credential || !context.HoldsImportGate(candidate.Environment, candidate.Application) ||
+                    if (prior.Credential is not { } credential || !context.HoldsAcquisitionGate(candidate.Environment, candidate.Application) ||
                         await context.ProtectedCredentialOwners.Where(x => x.Environment == candidate.Environment &&
-                            x.Application == candidate.Application && x.Resource == candidate.Resource && x.Request == prior.ImportGroupId &&
+                            x.Application == candidate.Application && x.Resource == candidate.Resource && x.Request == prior.GroupId &&
                             x.Stage == credential.Id).ExecuteUpdateAsync(set => set.SetProperty(x => x.Request, candidate.Request)
                                 .SetProperty(x => x.Stage, candidate.Stage), cancellationToken) != 1)
                         return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
                     if (await context.ProtectedApplicationCredentials.Where(x => x.Id == credential.Id &&
-                        x.CandidatePlan == replaced.PlanId && x.Request == prior.ImportGroupId && x.ConfirmedReceipt == null)
+                        x.CandidatePlan == replaced.PlanId && x.Request == prior.GroupId && x.ConfirmedReceipt == null)
                         .ExecuteDeleteAsync(cancellationToken) != 1) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
                 }
                 else

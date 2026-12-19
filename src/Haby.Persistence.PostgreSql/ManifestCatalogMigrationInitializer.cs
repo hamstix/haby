@@ -56,20 +56,22 @@ public sealed class ManifestCatalogMigrationInitializer(IDbContextFactory<Manife
         var credentialBaseLength = Array.FindIndex(expected, x => x.EndsWith("_ConfirmResourceImportCredentials", StringComparison.Ordinal)) + 1;
         if (applied.Length >= importBaseLength && applied.Length < credentialBaseLength &&
             (await context.Database.SqlQuery<bool>($"""SELECT EXISTS (SELECT 1 FROM deployment_change_sets WHERE import_intent_json IS NOT NULL) AS "Value" """).SingleAsync(cancellationToken) ||
-             await context.ResourceManagement.AsNoTracking().AnyAsync(x => x.Origin == Haby.Application.ResourceOrigin.Imported, cancellationToken)))
+             await context.Database.SqlQuery<bool>($"""SELECT EXISTS (SELECT 1 FROM resource_management WHERE origin = 'Imported') AS "Value" """).SingleAsync(cancellationToken)))
             throw new InvalidOperationException("Superseded import inputs require an explicitly initialized fresh catalog; external resources remain unchanged.");
         var observationBaseLength = Array.FindIndex(expected, x => x.EndsWith("_ResourceObservationKernel", StringComparison.Ordinal)) + 1;
-        if (applied.Length > 0 && applied.Length < observationBaseLength &&
-            (await context.Database.SqlQuery<bool>($"""SELECT EXISTS (SELECT 1 FROM deployment_change_sets) AS "Value" """).SingleAsync(cancellationToken) ||
-             await context.DurablePlans.AsNoTracking().AnyAsync(cancellationToken) ||
-             await context.DeploymentGenerations.AsNoTracking().AnyAsync(cancellationToken)))
-            throw new InvalidOperationException("Superseded acquisition history requires an explicitly initialized fresh catalog; external resources remain unchanged.");
         var sharingBaseLength = Array.FindIndex(expected, x => x.EndsWith("_ReferenceSharingAssociations", StringComparison.Ordinal)) + 1;
-        if (applied.Length > 0 && applied.Length < sharingBaseLength &&
+        if (applied.Length > 0 && applied.Length < Math.Max(observationBaseLength, sharingBaseLength) &&
             (await context.Database.SqlQuery<bool>($"""SELECT EXISTS (SELECT 1 FROM deployment_change_sets) AS "Value" """).SingleAsync(cancellationToken) ||
              await context.DurablePlans.AsNoTracking().AnyAsync(cancellationToken) ||
              await context.DeploymentGenerations.AsNoTracking().AnyAsync(cancellationToken)))
-            throw new InvalidOperationException("Superseded Reference authorization requires an explicitly initialized fresh catalog; external resources remain unchanged.");
+            throw new InvalidOperationException(applied.Length < observationBaseLength
+                ? "Superseded acquisition history requires an explicitly initialized fresh catalog; external resources remain unchanged."
+                : "Superseded Reference authorization requires an explicitly initialized fresh catalog; external resources remain unchanged.");
+        // Reject old durable acquisition history before applying any migration or binding installation policy.
+        if (applied.Length >= sharingBaseLength && sharingBaseLength > 0 &&
+            (await context.DurablePlans.AsNoTracking().AnyAsync(x => x.SnapshotFormatVersion != DurableInputStorage.Version, cancellationToken) ||
+             await context.DeploymentGenerations.AsNoTracking().AnyAsync(x => x.SnapshotFormatVersion != DurableInputStorage.Version, cancellationToken)))
+            throw new InvalidOperationException("Unsupported durable input format. Explicitly initialize a fresh catalog; external resources remain unchanged.");
         var protectionInstalled = applied.Any(x => x.EndsWith("_BindInstallationSecretProtection", StringComparison.Ordinal));
         if (protectionInstalled)
             await context.SecretProtection.BindAsync(context, initialize: false, fresh: false, cancellationToken);

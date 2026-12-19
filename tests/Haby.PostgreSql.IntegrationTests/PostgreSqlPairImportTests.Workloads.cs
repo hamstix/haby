@@ -87,8 +87,8 @@ public sealed partial class PostgreSqlPairImportTests
         });
 
         await OwnedPassword(pair, "out-of-band-after-completion");
-        var databaseProbe = new UnexpectedHistoricalReuse(PostgreSqlImportContracts.Database.Admission);
-        var loginProbe = new UnexpectedHistoricalReuse(PostgreSqlImportContracts.Login.Admission);
+        var databaseProbe = new UnexpectedHistoricalReuse(PostgreSqlExistingPairContracts.DatabaseFor(ResourceAcquisitionMode.Reference).Admission);
+        var loginProbe = new UnexpectedHistoricalReuse(PostgreSqlExistingPairContracts.LoginFor(ResourceAcquisitionMode.Reference).Admission);
         await ThroughPublicWorkloadHost(prepared.Connection, fixture, async (client, _) =>
         {
             Assert.True((await WaitWorkload(client, update, "historical-new-observation")).CurrentApplied);
@@ -124,7 +124,7 @@ public sealed partial class PostgreSqlPairImportTests
                 Assert.Equal(Grpc.Core.StatusCode.Cancelled, refusal.StatusCode);
                 await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
                 Assert.False(await verify.ActionIntents.AnyAsync(x => x.Generation == target.Generation));
-            }, configure: registrations => registrations.AddSingleton<IPostgreSqlImportFaultHooks>(new CancelReuse(canceled)));
+            }, configure: registrations => registrations.AddSingleton<IPostgreSqlExistingPairFaultHooks>(new CancelReuse(canceled)));
         }
 
         await OwnedPassword(pair, "changed-owned-password");
@@ -153,7 +153,7 @@ public sealed partial class PostgreSqlPairImportTests
                 await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
                 Assert.Equal(prepared.Baseline.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
                 Assert.False(await verify.GenerationStageCheckpoints.AnyAsync(x => x.Generation == target.Generation && x.Stage == "RolloutReady"));
-            }, configure: registrations => registrations.AddSingleton<IPostgreSqlImportFaultHooks>(new CancelReuse(canceled)));
+            }, configure: registrations => registrations.AddSingleton<IPostgreSqlExistingPairFaultHooks>(new CancelReuse(canceled)));
         }
 
         await OwnedPassword(pair, "changed-before-applied");
@@ -219,7 +219,7 @@ public sealed partial class PostgreSqlPairImportTests
             Assert.Equal(await WorkloadUid(verify, target, fixture.Create.Contract.OutputContract),
                 await WorkloadUid(verify, update, fixture.Update.Contract.OutputContract));
             Assert.Equal(update.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
-        }, configure: registrations => registrations.AddSingleton<IPostgreSqlImportFaultHooks>(observed));
+        }, configure: registrations => registrations.AddSingleton<IPostgreSqlExistingPairFaultHooks>(observed));
     }
 
     private static async Task ThroughPublicWorkloadHost(string connection, DurableDeploymentPlanningTests.ImportedWorkloadFixture? fixture,
@@ -443,7 +443,7 @@ public sealed partial class PostgreSqlPairImportTests
             await ApplyRefreshProviderRevisionAsync(client, new(Control()), 1, "initial-admin");
             await SelectRefreshProviderRevisionAsync(client, refreshAlias, 0, 1);
         }
-        var names = PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
+        var names = PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
         var request = new CreatePlanRequest
         {
             EnvironmentId = "pilot",
@@ -451,7 +451,7 @@ public sealed partial class PostgreSqlPairImportTests
             Precondition = PlanningPrecondition.ExpectedAbsence,
             Acquisitions = new()
             {
-                Imports = { new PlanImportGroup
+                ReferenceGroups = { new PlanAcquisitionGroup
                 {
                     Resources = { "db", "app-login" }, Input = new() { Format = names.Format, Json = names.Json },
                     Credential = new() { Slot = "application-password", InputName = "database-login" }
@@ -711,7 +711,7 @@ public sealed partial class PostgreSqlPairImportTests
             """u8);
         return envelope;
     }
-    private static ServiceProvider WorkloadServices(string connection, IPostgreSqlImportFaultHooks? hooks = null, bool includeVerifiers = true,
+    private static ServiceProvider WorkloadServices(string connection, IPostgreSqlExistingPairFaultHooks? hooks = null, bool includeVerifiers = true,
         Action<IServiceCollection>? configure = null, InternalKubernetesFixtureProbe? kubernetesProbe = null) => Services(connection, hooks, configure: s =>
     {
         s.AddSingleton<KubernetesProviderConfigurationCodec>();

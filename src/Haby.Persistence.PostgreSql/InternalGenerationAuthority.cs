@@ -136,14 +136,13 @@ internal static partial class InternalGenerationAuthority
         if (retirement is null && update is null && correction is null) throw new InvalidDataException("Frozen stage authority required.");
         var priorApplied = readOnly ? retirement?.PriorApplied ?? update?.BaselineGeneration ?? correction?.LastApplied : owner?.AppliedGeneration;
         var direct = plan is not null &&
-            !inputs.Acquisitions.Resources.Any(resource => resource.ImportGroupId is not null || resource.Credential is not null ||
-                resource.Mode == ResourceAcquisitionMode.ImportUseAndRetain);
+            !inputs.Acquisitions.Resources.Any(resource => resource.GroupId is not null || resource.Credential is not null);
         var directInitial = direct && (plan!.DirectExpectedGeneration == 0 && row.Generation == 1 ||
             await UnusedWorkloadReplacement.IsAcceptedAsync(db, row, plan, token)) &&
             graph.Baseline is null && retirement is not null && update is null && correction is null;
         var directProtectedUpdate = !direct && plan is not null &&
             update is { ReplacedDesiredGeneration: null } && plan.DirectExpectedGeneration == update.BaselineGeneration &&
-            inputs.Acquisitions.Resources.Any(resource => resource.Mode == ResourceAcquisitionMode.ImportUseAndRetain);
+            inputs.Acquisitions.Resources.Any(resource => resource.GroupId is not null);
         var directUpdate = directProtectedUpdate ||
             direct && update is not null && plan!.DirectExpectedGeneration == (update.ReplacedDesiredGeneration ?? update.BaselineGeneration);
         var directCorrection = direct && correction is not null && plan!.DirectExpectedGeneration == correction.ExpectedDesired;
@@ -166,7 +165,7 @@ internal static partial class InternalGenerationAuthority
         var initial = (InternalResourceStage.IsEmpty(inputs, graph) || initialResources) && priorApplied is null &&
             (directInitial || directProtected);
         var inheritedImports = inputs.Acquisitions.Resources.Count > 0 &&
-            inputs.Acquisitions.Resources.All(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain);
+            inputs.Acquisitions.Resources.All(x => x.GroupId is not null);
         var resourceBaseline = plan is not null && graph.Baseline is { } previous &&
             plan.DirectExpectedGeneration == previous.Generation && previous.Generation == row.Generation - 1 &&
             retirement is { Shape: "ResourceBaseline" } && update is null && correction is null &&

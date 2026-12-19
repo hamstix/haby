@@ -127,7 +127,8 @@ internal static class InitialRetirementCompletion
     {
         var row = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
             x.Generation == source.Generation && x.Stage == stage, token);
-        if (row is null || row.Id != id || row.InputFingerprint != source.Fingerprint || row.FormatVersion != 1 ||
+        if (row is null || row.Id != id || row.InputFingerprint != source.Fingerprint ||
+            row.FormatVersion != (stage == "ResourcesReady" ? ResourcesReadyCheckpoint.FormatVersion : 1) ||
             row.EvidenceFingerprint != hash || hash != ResourcesReadyCheckpointCodec.Hash(row.EvidenceJson))
             throw new InvalidDataException("Completion checkpoint reference mismatch.");
         return row;

@@ -6,7 +6,7 @@ namespace Haby.Application.Tests;
 public sealed class DurableOperationGraphTests
 {
     [Fact]
-    public void Accepted_output_obligation_is_exact_fingerprinted_and_required_in_graph_format_three()
+    public void Accepted_output_obligation_is_exact_fingerprinted_and_required_in_current_graph_format()
     {
         var plain = new DurableOperationGraph([Node("create")]);
         var required = new DurableOperationGraph([Node("create") with
@@ -16,8 +16,8 @@ public sealed class DurableOperationGraphTests
         Assert.NotEqual(DurableOperationGraphCodec.Fingerprint(Inputs, changedKey), DurableOperationGraphCodec.Fingerprint(Inputs, required));
         var encoded = DurableOperationGraphCodec.Encode(required);
         Assert.Equal(required, DurableOperationGraphCodec.Decode(encoded));
-        Assert.Contains("\"Version\":8", encoded, StringComparison.Ordinal);
-        Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(encoded.Replace("\"Version\":8", "\"Version\":2", StringComparison.Ordinal)));
+        Assert.Contains("\"Version\":9", encoded, StringComparison.Ordinal);
+        Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(encoded.Replace("\"Version\":9", "\"Version\":2", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(encoded.Replace("\"RequiresExternalOutput\":true,", "", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => new DurableOperationGraph([Node("create") with { RequiresExternalOutput = true }]));
     }

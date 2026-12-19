@@ -33,6 +33,8 @@ public sealed partial class ResourceReferenceKernelTests
     private const string DeliveryFormat = "test.shared-database-input/v1";
     private const string DeliverySlot = "application";
     private const string SystemSlot = "system";
+    private const string ApiTokenSlot = "apiToken";
+    private const string SigningKeySlot = "signingKey";
     private static readonly ProviderAdapterKey DeliveryProvider = new("test.shared-database/v1", "test.shared-database-config/v1", "test.shared-database/v1");
     private static readonly ExternalOperationOutputIdentity DeliveryOutput = new("test.shared-database-output/v1", "database");
 
@@ -42,10 +44,10 @@ public sealed partial class ResourceReferenceKernelTests
 
     internal sealed record SharedDatabaseInput(string Name, uint? ExistingOid = null);
     internal sealed record SharedDatabaseOutput(string Name, uint Oid, string Host, int Port, string User,
-        string Environment, string Provider, long Revision, string Secret, string Version);
-    internal sealed record SharedDatabaseSettings(string Host, int Port, string User);
+        string Environment, string Provider, long Revision, string Secret, string Version, int Timeout = 15, string? SigningSecret = null, string? SigningVersion = null);
+    internal sealed record SharedDatabaseSettings(string Host, int Port, string User, int Timeout = 15);
     internal sealed record SharedDatabaseConfiguration(SharedDatabaseSettings Settings, string SystemSecret, string SystemVersion,
-        string ApplicationSecret, string ApplicationVersion);
+        string ApplicationSecret, string ApplicationVersion, string? SigningSecret = null, string? SigningVersion = null);
     [JsonSerializable(typeof(SharedDatabaseSettings))]
     [JsonSerializable(typeof(SharedDatabaseConfiguration))]
     [JsonSerializable(typeof(SharedDatabaseInput))]
@@ -61,9 +63,9 @@ public sealed partial class ResourceReferenceKernelTests
         DeliveryOutput.Contract, DeliveryOutput.Key, DeliveryAction(ResourceAcquisitionMode.Provision), DeliveryFormatter)
     {
         public override bool SupportsProducer(DurableActionExecutionKey producer) => producer == ProducerAction ||
-            producer == DeliveryAction(ResourceAcquisitionMode.ImportUseAndRetain);
-        public override string? SharedApplicationDeliverySlot(DurableActionExecutionKey producer) =>
-            SupportsProducer(producer) ? DeliverySlot : null;
+            producer == DeliveryAction(ResourceAcquisitionMode.Reference);
+        public override IReadOnlyList<string> SharedApplicationDeliverySlots(DurableActionExecutionKey producer, ConfigurationObject options) =>
+            SupportsProducer(producer) ? [DeliverySlot] : [];
         public override ConfigurationObject Defaults => new(new Dictionary<string, ConfigurationValue> { ["timeout"] = ConfigurationNumber.Parse("15") });
         public override bool ValidateOptions(ConfigurationObject options, bool complete) =>
             options.Members.Count == 0 ? !complete : options.Members.Count == 1 &&
@@ -143,19 +145,24 @@ public sealed partial class ResourceReferenceKernelTests
         public override PreparedProviderConfiguration Encode(SharedDatabaseConfiguration value) => new(ProviderKindId,
             new(1, $"{value.Settings.Host}:{value.Settings.Port}"), DeliveryProvider.ImplementationId, ShapeId, 1,
             JsonSerializer.Serialize(value, SharedDatabaseJson.Default.SharedDatabaseConfiguration),
-            [new(SystemSlot, Secret(value.SystemSecret, value.SystemVersion), SharedCredentialUse.SystemAccess),
-             new(DeliverySlot, Secret(value.ApplicationSecret, value.ApplicationVersion), SharedCredentialUse.ApplicationDelivery)]);
+            value.SigningSecret is null
+                ? [new(SystemSlot, Secret(value.SystemSecret, value.SystemVersion), SharedCredentialUse.SystemAccess),
+                   new(DeliverySlot, Secret(value.ApplicationSecret, value.ApplicationVersion), SharedCredentialUse.ApplicationDelivery)]
+                : [new(SystemSlot, Secret(value.SystemSecret, value.SystemVersion), SharedCredentialUse.SystemAccess),
+                   new(ApiTokenSlot, Secret(value.ApplicationSecret, value.ApplicationVersion), SharedCredentialUse.ApplicationDelivery),
+                   new(SigningKeySlot, Secret(value.SigningSecret, value.SigningVersion!), SharedCredentialUse.ApplicationDelivery)]);
     }
 
     private static SecretRef Secret(string id, string version) => new(SecretId.Parse(id), SecretVersionId.Parse(version));
 
-    private sealed class SharedDatabaseProviderAdapter(SharedDatabaseCodec codec) : IProviderDeclarationAdapter
+    private sealed class SharedDatabaseProviderAdapter(SharedDatabaseCodec codec, bool opaque = false) : IProviderDeclarationAdapter
     {
         public ProviderAdapterKey Key => DeliveryProvider;
         public IProviderConfigurationCodec Codec => codec;
-        public IReadOnlyList<string> RequiredSecretSlots => [SystemSlot, DeliverySlot];
-        public IReadOnlyDictionary<string, SharedCredentialUse> SharedCredentialSlots { get; } =
-            new Dictionary<string, SharedCredentialUse>
+        public IReadOnlyList<string> RequiredSecretSlots => opaque ? [SystemSlot, ApiTokenSlot, SigningKeySlot] : [SystemSlot, DeliverySlot];
+        public IReadOnlyDictionary<string, SharedCredentialUse> SharedCredentialSlots { get; } = opaque
+            ? new Dictionary<string, SharedCredentialUse> { [SystemSlot] = SharedCredentialUse.SystemAccess, [ApiTokenSlot] = SharedCredentialUse.ApplicationDelivery, [SigningKeySlot] = SharedCredentialUse.ApplicationDelivery }
+            : new Dictionary<string, SharedCredentialUse>
             {
                 [SystemSlot] = SharedCredentialUse.SystemAccess,
                 [DeliverySlot] = SharedCredentialUse.ApplicationDelivery
@@ -164,11 +171,12 @@ public sealed partial class ResourceReferenceKernelTests
             properties.Deserialize(SharedDatabaseJson.Default.SharedDatabaseSettings) ?? throw new InvalidDataException();
         public object Bind(object properties, IReadOnlyDictionary<string, SecretRef> secrets) =>
             new SharedDatabaseConfiguration((SharedDatabaseSettings)properties, secrets[SystemSlot].SecretId.ToString(),
-                secrets[SystemSlot].SecretVersionId.ToString(), secrets[DeliverySlot].SecretId.ToString(),
-                secrets[DeliverySlot].SecretVersionId.ToString());
+                secrets[SystemSlot].SecretVersionId.ToString(), secrets[opaque ? ApiTokenSlot : DeliverySlot].SecretId.ToString(),
+                secrets[opaque ? ApiTokenSlot : DeliverySlot].SecretVersionId.ToString(), opaque ? secrets[SigningKeySlot].SecretId.ToString() : null,
+                opaque ? secrets[SigningKeySlot].SecretVersionId.ToString() : null);
         public bool CanReplace(ProviderAdapterKey previous) => previous == Key;
         public bool Equivalent(object previous, object candidate) => Equals(previous, candidate);
-        public bool SameEndpoint(object previous, object candidate) => ((SharedDatabaseConfiguration)previous).Settings == ((SharedDatabaseConfiguration)candidate).Settings;
+        public bool SameEndpoint(object previous, object candidate) => ((SharedDatabaseConfiguration)previous).Settings with { Timeout = 0 } == ((SharedDatabaseConfiguration)candidate).Settings with { Timeout = 0 };
     }
 
     private sealed class SharedDatabasePreflight(SharedDatabaseCodec codec) : ProviderPreflightHandler<SharedDatabaseConfiguration>(codec)
@@ -179,7 +187,15 @@ public sealed partial class ResourceReferenceKernelTests
             ValueTask.FromResult(new ProviderPreflightResult(ProviderPreflightOutcome.Ready));
     }
 
-    private sealed class SharedDatabaseEvidence(ResourceAcquisitionMode mode) : IResourceObservationOutputContract
+    private static SharedApplicationDelivery DeliveryCapabilities(SharedDatabaseOutput output) => new(output.SigningSecret is null
+        ? [Scope(output, DeliverySlot, Secret(output.Secret, output.Version))]
+        : [Scope(output, ApiTokenSlot, Secret(output.Secret, output.Version)), Scope(output, SigningKeySlot, Secret(output.SigningSecret, output.SigningVersion!))]);
+
+    private static SharedCredentialScope Scope(SharedDatabaseOutput output, string slot, SecretRef secret) =>
+        new(EnvironmentRecordId.Parse(output.Environment), ProviderInstanceId.Parse(output.Provider),
+            ProviderConfigurationRevisionNumber.Create(output.Revision), slot, SharedCredentialUse.ApplicationDelivery, secret);
+
+    private sealed class SharedDatabaseEvidence(ResourceAcquisitionMode mode) : IResourceReferenceOutputContract
     {
         public DurableActionExecutionKey Producer => DeliveryAction(mode);
         public ExternalOperationOutputIdentity Identity => DeliveryOutput;
@@ -190,11 +206,10 @@ public sealed partial class ResourceReferenceKernelTests
             database.Environment == node.References.Environment.ToString() && database.Provider == node.References.ProviderInstance.ToString() &&
             database.Revision == node.References.ConfigurationRevision.Value;
 
-        public SharedCredentialScope? ExportApplicationDelivery(AcceptedOperation accepted, ExternalOperationOutput output,
+        public SharedApplicationDelivery? ExportApplicationDelivery(AcceptedOperation accepted, ExternalOperationOutput output,
             ManifestLocalId? accessProfile) =>
             accessProfile is null && Validate(accepted.Node, output) && DecodeSharedOutput(output) is { } database
-                ? new(accepted.Inputs.Environment, accepted.Provider.Instance, accepted.Provider.Configuration, DeliverySlot,
-                    SharedCredentialUse.ApplicationDelivery, Secret(database.Secret, database.Version))
+                ? DeliveryCapabilities(database)
                 : null;
 
         public ExternalOperationOutput? ProjectConnection(AcceptedOperation historical, ExternalOperationOutput output,
@@ -205,18 +220,31 @@ public sealed partial class ResourceReferenceKernelTests
                 configuration.ImplementationId != DeliveryProvider.ImplementationId) return null;
             var current = new SharedDatabaseCodec().DecodeTyped(configuration.PayloadJson);
             if (current.Settings.User != original.User) return null;
-            var projected = original with { Host = current.Settings.Host, Port = current.Settings.Port, Revision = target.Configuration.Value,
-                Secret = current.ApplicationSecret, Version = current.ApplicationVersion };
+            var projected = original with
+            {
+                Host = current.Settings.Host,
+                Port = current.Settings.Port,
+                Revision = target.Configuration.Value,
+                Secret = current.ApplicationSecret,
+                Version = current.ApplicationVersion,
+                Timeout = current.Settings.Timeout,
+                SigningSecret = current.SigningSecret,
+                SigningVersion = current.SigningVersion
+            };
             return new(output.Contract, output.Key, JsonSerializer.Serialize(projected, SharedDatabaseJson.Default.SharedDatabaseOutput));
         }
 
-        public SharedCredentialScope? ExportRefreshedApplicationDelivery(AcceptedOperation historical, ExternalOperationOutput original,
+        public SharedApplicationDelivery? ExportRefreshedApplicationDelivery(AcceptedOperation historical, ExternalOperationOutput original,
             ExternalOperationOutput effective, ExactProviderResolution target, ManifestLocalId? accessProfile) =>
             accessProfile is null && Validate(historical.Node, original) && DecodeSharedOutput(original) is { } before &&
             DecodeSharedOutput(effective) is { } next && next.Name == before.Name && next.Oid == before.Oid && next.User == before.User &&
             next.Environment == target.Environment.ToString() && next.Provider == target.Instance.ToString() && next.Revision == target.Configuration.Value
-                ? new(target.Environment, target.Instance, target.Configuration, DeliverySlot, SharedCredentialUse.ApplicationDelivery,
-                    Secret(next.Secret, next.Version)) : null;
+                ? DeliveryCapabilities(next) : null;
+
+        public bool ValidateReferenceIdentities(AcceptedOperation accepted, IReadOnlyList<ProviderResourceReservation> identities) =>
+            mode == ResourceAcquisitionMode.Reference && DecodeInput(accepted.Node) is { } input && identities.Count == 1 &&
+            identities[0] == new ProviderResourceReservation(accepted.Provider.Instance, accepted.Inputs.Environment,
+                accepted.Inputs.Revision.ApplicationRecordId, accepted.Node.ResourceId, "test.database", input.Name);
 
         public bool ValidateObservationEvidence(AcceptedOperation accepted, DurableActionPayload evidence) =>
             evidence.Format == "test.shared-database-observed/v1" &&
@@ -227,40 +255,56 @@ public sealed partial class ResourceReferenceKernelTests
         ? JsonSerializer.Deserialize(node.Input.Json, SharedDatabaseJson.Default.SharedDatabaseInput)
         : null;
 
-    private sealed class SharedDatabaseImportPreparer(string name, Func<CancellationToken, Task<uint?>> observe) : IResourceImportPreparer
+    private sealed class SharedDatabaseImportPreparer(string name, Func<CancellationToken, Task<uint?>> observe, bool adopt = false) : IResourceAcquisitionPreparer
     {
         public string InputFormat => DeliveryFormat;
         public bool SupportsCredentialless => true;
+        public bool SupportsMode(ResourceAcquisitionMode mode) => mode == ResourceAcquisitionMode.Reference || adopt && mode == ResourceAcquisitionMode.Adopt;
 
-        public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
+        public async ValueTask<ResourceAcquisitionPreparationResult> PrepareAsync(ResourceAcquisitionPreparationRequest request,
             IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
         {
             if (!resources.TryGetValue(Referenced, out var resource) || resource.Type != DeliveryType ||
                 JsonSerializer.Deserialize(request.Input.Json, SharedDatabaseJson.Default.SharedDatabaseInput) != new SharedDatabaseInput(name))
-                return new(ResourceImportPreparationStatus.InvalidInput);
-            if (await observe(token) is not { } oid) return new(ResourceImportPreparationStatus.SecretUnavailable);
+                return new(ResourceAcquisitionPreparationStatus.InvalidInput);
+            if (await observe(token) is not { } oid) return new(ResourceAcquisitionPreparationStatus.SecretUnavailable);
             var input = new DurableActionPayload(DeliveryFormat, JsonSerializer.Serialize(new SharedDatabaseInput(name, oid), SharedDatabaseJson.Default.SharedDatabaseInput));
-            return new(ResourceImportPreparationStatus.Prepared,
-                new(request.RequestId, request.Environment, request.Revision, null, new([new(Referenced, input)])) { Credentialless = true });
+            return new(ResourceAcquisitionPreparationStatus.Prepared,
+                new(request.RequestId, request.Environment, request.Revision, null, new([new(Referenced, input)])) { Credentialless = true, Mode = request.Mode });
         }
     }
 
     private sealed class ImportedSharedDatabase(IServiceProvider services,
-        Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe)
-        : SharedDatabaseAction(ResourceAcquisitionMode.ImportUseAndRetain, services, observe, null), IReadOnlyResourceImportHandler,
-            IDurableResourceReusePolicy
+        Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe, ResourceAcquisitionMode mode = ResourceAcquisitionMode.Reference,
+        Action<ResourceObservationAcceptanceStatus>? adoptProbe = null)
+        : SharedDatabaseAction(mode, services, observe, null, adoptProbe), IReadOnlyResourceObservationHandler, IDurableResourceNamingCompatibility
+    {
+        public bool SameNames(ResourceOperationInputs original, ResourceOperationInputs proposed) =>
+            original.Owned.Provider.ResourceNaming() == proposed.Owned.Provider.ResourceNaming();
+
+        public ProviderResourceReservation? PlannedName(ResourceOperationInputs inputs)
+        {
+            if (Key.Admission.Mode != ResourceAcquisitionMode.Adopt) return null;
+            var payload = inputs.Owned.Acquisition.Input;
+            if (payload?.Format != DeliveryFormat ||
+                JsonSerializer.Deserialize(payload.Json, SharedDatabaseJson.Default.SharedDatabaseInput) is not { ExistingOid: not null } prepared)
+                throw new InvalidDataException("An exact adopted database name is required.");
+            return new(inputs.Owned.Provider.Instance, inputs.Environment, inputs.Revision.ApplicationRecordId,
+                inputs.Resource, "test.database", prepared.Name);
+        }
+    }
+
+    private class SharedDatabaseAction(ResourceAcquisitionMode mode, IServiceProvider services,
+        Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe,
+        Func<string, CancellationToken, Task>? create, Action<ResourceObservationAcceptanceStatus>? adoptProbe = null)
+        : DurableActionHandler<SharedDatabaseInput>, IResourceNamingPolicyHandler, IDurableResourceReusePolicy, IDurableResourceRetentionPolicy
     {
         public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration) =>
             accepted.Owned.Declaration is var previous && target.Owned.Declaration is var next &&
             previous.Type == next.Type && previous.ProviderRef == next.ProviderRef && previous.DeletionPolicy == next.DeletionPolicy &&
             previous.Properties.Equals(next.Properties);
-    }
-
-    private class SharedDatabaseAction(ResourceAcquisitionMode mode, IServiceProvider services,
-        Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe,
-        Func<string, CancellationToken, Task>? create)
-        : DurableActionHandler<SharedDatabaseInput>, IResourceNamingPolicyHandler
-    {
+        public bool CanRetain(ResourceOperationInputs original, IReadOnlySet<ManifestLocalId> remainingMembers, PreparedProviderConfiguration configuration) =>
+            remainingMembers.Count == 0 && original.Owned.Declaration.DeletionPolicy == ResourceDeletionPolicy.Retain;
         public override DurableActionExecutionKey Key => DeliveryAction(mode);
         public override string InputFormat => DeliveryFormat;
         public override JsonTypeInfo<SharedDatabaseInput> InputTypeInfo => SharedDatabaseJson.Default.SharedDatabaseInput;
@@ -319,21 +363,84 @@ public sealed partial class ResourceReferenceKernelTests
             var settings = configuration.Settings;
             var accepted = new SharedDatabaseOutput(input.Name, oid.Value, settings.Host, settings.Port, settings.User,
                 operation.Environment.ToString(), operation.ProviderInstance.ToString(), operation.ConfigurationRevision.Value,
-                configuration.ApplicationSecret, configuration.ApplicationVersion);
+                configuration.ApplicationSecret, configuration.ApplicationVersion, settings.Timeout, configuration.SigningSecret, configuration.SigningVersion);
             var payload = JsonSerializer.Serialize(accepted, SharedDatabaseJson.Default.SharedDatabaseOutput);
             var output = new ExternalOperationOutput(DeliveryOutput.Contract, DeliveryOutput.Key, payload);
             if (mode == ResourceAcquisitionMode.Provision)
                 Assert.True(await outputs.CompleteAsync(operation.Key, attempt, output, DateTimeOffset.UtcNow, token));
             else
             {
-                var confirmation = await services.GetRequiredService<IResourceObservationAcceptance>().CompleteAsync(
-                    new([new(operation.Key, attempt, output)], [], [new(operation.ProviderInstance, operation.Environment,
-                        operation.Application, operation.Node.ResourceId, "test.database", input.Name)],
-                        new("test.shared-database-observed/v1", payload)), DateTimeOffset.UtcNow, token);
+                var acceptance = services.GetRequiredService<IResourceObservationAcceptance>();
+                var request = new ResourceObservationAcceptance([new(operation.Key, attempt, output)], [],
+                    [new(operation.ProviderInstance, operation.Environment, operation.Application, operation.Node.ResourceId, "test.database", input.Name)],
+                    new("test.shared-database-observed/v1", payload));
+                if (mode == ResourceAcquisitionMode.Adopt)
+                {
+                    var missing = await acceptance.CompleteAsync(request with { Reservations = [] }, DateTimeOffset.UtcNow, token);
+                    adoptProbe?.Invoke(missing.Status);
+                    Assert.Equal(ResourceObservationAcceptanceStatus.InputUnavailable, missing.Status);
+                    await using var catalog = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync(token);
+                    var deployment = Guid.Parse(operation.Key.DeploymentId.ToString());
+                    Assert.False(await catalog.ResourceObservationReceipts.AsNoTracking().AnyAsync(row => row.Deployment == deployment, token));
+                    Assert.False(await catalog.OperationOutputs.AsNoTracking().AnyAsync(row => row.DeploymentId == deployment, token));
+                }
+                var confirmation = await acceptance.CompleteAsync(request, DateTimeOffset.UtcNow, token);
                 Assert.True(confirmation.IsSuccess, confirmation.Status.ToString());
             }
             return new(DurableExecutionOutcome.Succeeded, await journal.FindAsync(operation.Key, token));
         }
+    }
+
+    private static async Task<uint?> ObserveSharedDatabaseAsync(NpgsqlConnectionStringBuilder source, string name, string login,
+        SharedCredentialScope scope, IServiceProvider services, CancellationToken token, string? expectedOwner = null)
+    {
+        using var material = await services.GetRequiredService<ISharedCredentialSystemAccess>().ResolveAsync(scope, 128, token);
+        if (material is null) return null;
+        var bytes = material.CopyBytes();
+        try
+        {
+            var config = new NpgsqlConnectionStringBuilder(source.ConnectionString)
+            { Database = name, Username = login, Password = Encoding.UTF8.GetString(bytes), Pooling = false };
+            await using var connection = new NpgsqlConnection(config.ConnectionString);
+            await connection.OpenAsync(token);
+            await using var command = new NpgsqlCommand(expectedOwner is null
+                ? "SELECT oid FROM pg_database WHERE datname=current_database()"
+                : "SELECT d.oid FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE d.datname=current_database() AND r.rolname=$1", connection);
+            if (expectedOwner is not null) command.Parameters.AddWithValue(expectedOwner);
+            return (uint?)await command.ExecuteScalarAsync(token);
+        }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    private static void ConfigureSharedDatabaseAdapter<T>(IServiceCollection services, string existingDatabase, Func<SharedCredentialScope> systemScope,
+        Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe, Func<string, CancellationToken, Task> create,
+        T rendering, bool opaque = false, Action<ResourceObservationAcceptanceStatus>? adoptProbe = null)
+        where T : class, IConfigurationRenderer, IConfigurationFormatter, IConfigurationResolutionBinding
+    {
+        var codec = new SharedDatabaseCodec();
+        var options = opaque ? OpaqueOptions : """{"type":"object","properties":{"timeout":{"type":"integer","minimum":1,"maximum":30}},"additionalProperties":false}""";
+        services.AddSingleton(new ResourceTypeDefinition(DeliveryType, """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""", options));
+        services.AddSingleton(new OutputContractDefinition(OutputContractId.Create(DeliveryOutput.Contract), opaque ? options : "{}"));
+        services.AddSingleton<IProviderConfigurationCodec>(codec);
+        services.AddSingleton<IProviderDeclarationAdapter>(new SharedDatabaseProviderAdapter(codec, opaque));
+        services.AddSingleton<IProviderPreflightHandler>(new SharedDatabasePreflight(codec));
+        services.AddSingleton<IResourceAcquisitionPreparer>(sp => new SharedDatabaseImportPreparer(existingDatabase,
+            token => observe(existingDatabase, systemScope(), sp, token), opaque));
+        foreach (var mode in opaque ? new[] { ResourceAcquisitionMode.Provision, ResourceAcquisitionMode.Reference, ResourceAcquisitionMode.Adopt }
+            : new[] { ResourceAcquisitionMode.Provision, ResourceAcquisitionMode.Reference })
+        {
+            services.AddSingleton<IDurableActionAdmissionHandler>(sp => mode == ResourceAcquisitionMode.Provision
+                ? new SharedDatabaseAction(mode, sp, observe, create) : new ImportedSharedDatabase(sp, observe, mode, adoptProbe));
+            services.AddSingleton<IDurableActionHandler>(sp => mode == ResourceAcquisitionMode.Provision
+                ? new SharedDatabaseAction(mode, sp, observe, create) : new ImportedSharedDatabase(sp, observe, mode, adoptProbe));
+            services.AddSingleton<IExternalOperationOutputContract>(new SharedDatabaseEvidence(mode));
+        }
+        services.AddSingleton<ConfigurationRendererContract>(opaque ? new OpaqueRendererContract() : new SharedDatabaseRendererContract());
+        services.AddSingleton<ConfigurationFormatterContract>(opaque ? new OpaqueFormatterContract() : new SharedDatabaseFormatterContract());
+        services.AddSingleton(new ConfigurationFormatterImplementation(DeliveryImplementation, DeliveryFormatter));
+        services.AddSingleton<IConfigurationRenderer>(rendering);
+        services.AddSingleton<IConfigurationFormatter>(rendering);
+        services.AddSingleton<IConfigurationResolutionBinding>(rendering);
     }
 
     private sealed class SharedDatabaseMaterialReads : DbCommandInterceptor
@@ -428,28 +535,10 @@ public sealed partial class ResourceReferenceKernelTests
             }
             var original = Assert.IsType<string>(await ImportedStateAsync());
             await new NpgsqlCommand($"CREATE DATABASE \"{occupied}\"", administrator).ExecuteNonQueryAsync();
-            async Task<uint?> Observe(string name, SharedCredentialScope scope, IServiceProvider services, CancellationToken token)
+            Task<uint?> Observe(string name, SharedCredentialScope scope, IServiceProvider services, CancellationToken token)
             {
                 Interlocked.Increment(ref externalChecks);
-                using var material = await services.GetRequiredService<ISharedCredentialSystemAccess>().ResolveAsync(scope, 128, token);
-                if (material is null) return null;
-                var copy = material.CopyBytes();
-                try
-                {
-                    var connection = new NpgsqlConnectionStringBuilder
-                    {
-                        Host = imported.Host,
-                        Port = imported.Port,
-                        Database = name,
-                        Username = user,
-                        Password = Encoding.UTF8.GetString(copy),
-                        Pooling = false
-                    };
-                    await using var db = new NpgsqlConnection(connection.ConnectionString);
-                    await db.OpenAsync(token);
-                    return (uint?)await new NpgsqlCommand("SELECT oid FROM pg_database WHERE datname=current_database()", db).ExecuteScalarAsync(token);
-                }
-                finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(copy); }
+                return ObserveSharedDatabaseAsync(imported, name, user, scope, services, token);
             }
 
             async Task Create(string name, CancellationToken token)
@@ -462,30 +551,7 @@ public sealed partial class ResourceReferenceKernelTests
 
             void Compose(IServiceCollection services)
             {
-                var codec = new SharedDatabaseCodec();
-                services.AddSingleton(new ResourceTypeDefinition(DeliveryType,
-                    """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""",
-                    """{"type":"object","properties":{"timeout":{"type":"integer","minimum":1,"maximum":30}},"additionalProperties":false}"""));
-                services.AddSingleton(new OutputContractDefinition(OutputContractId.Create(DeliveryOutput.Contract), "{}"));
-                services.AddSingleton<IProviderConfigurationCodec>(codec);
-                services.AddSingleton<IProviderDeclarationAdapter>(new SharedDatabaseProviderAdapter(codec));
-                services.AddSingleton<IProviderPreflightHandler>(new SharedDatabasePreflight(codec));
-                services.AddSingleton<IResourceImportPreparer>(sp => new SharedDatabaseImportPreparer(imported.Database!,
-                    token => Observe(imported.Database!, systemScope!, sp, token)));
-                services.AddSingleton(sp => new ImportedSharedDatabase(sp, Observe));
-                services.AddSingleton(sp => new SharedDatabaseAction(ResourceAcquisitionMode.Provision, sp, Observe, Create));
-                services.AddSingleton<IDurableActionAdmissionHandler>(sp => sp.GetRequiredService<ImportedSharedDatabase>());
-                services.AddSingleton<IDurableActionHandler>(sp => sp.GetRequiredService<ImportedSharedDatabase>());
-                services.AddSingleton<IDurableActionAdmissionHandler>(sp => sp.GetRequiredService<SharedDatabaseAction>());
-                services.AddSingleton<IDurableActionHandler>(sp => sp.GetRequiredService<SharedDatabaseAction>());
-                services.AddSingleton<IExternalOperationOutputContract>(new SharedDatabaseEvidence(ResourceAcquisitionMode.ImportUseAndRetain));
-                services.AddSingleton<IExternalOperationOutputContract>(new SharedDatabaseEvidence(ResourceAcquisitionMode.Provision));
-                services.AddSingleton<ConfigurationRendererContract, SharedDatabaseRendererContract>();
-                services.AddSingleton<ConfigurationFormatterContract, SharedDatabaseFormatterContract>();
-                services.AddSingleton(new ConfigurationFormatterImplementation(DeliveryImplementation, DeliveryFormatter));
-                services.AddSingleton<IConfigurationRenderer>(rendering);
-                services.AddSingleton<IConfigurationFormatter>(rendering);
-                services.AddSingleton<IConfigurationResolutionBinding>(rendering);
+                ConfigureSharedDatabaseAdapter(services, imported.Database!, () => systemScope!, Observe, Create, rendering);
                 services.AddDbContextFactory<ManifestCatalogDbContext>(o => o.AddInterceptors(materialReads));
             }
 
@@ -567,14 +633,14 @@ public sealed partial class ResourceReferenceKernelTests
                     };
                     if (importing)
                     {
-                        var group = new PlanImportGroup
+                        var group = new PlanAcquisitionGroup
                         {
                             Credentialless = true,
                             Input = new() { Format = DeliveryFormat, Json = JsonSerializer.Serialize(new SharedDatabaseInput(actual), SharedDatabaseJson.Default.SharedDatabaseInput) }
                         };
                         group.Resources.Add(Referenced.Value);
                         request.Acquisitions = new();
-                        request.Acquisitions.Imports.Add(group);
+                        request.Acquisitions.ReferenceGroups.Add(group);
                     }
 
                     var plan = await client.CreatePlanAsync(request);
@@ -633,7 +699,7 @@ public sealed partial class ResourceReferenceKernelTests
                     var uses = await db.ConfigurationSharedUses.AsNoTracking().ToArrayAsync();
                     var associations = uses.Select(x => x.Association).ToArray();
                     var origins = await db.ResourceManagement.AsNoTracking().Where(x => associations.Contains(x.Id)).Select(x => x.Origin).ToArrayAsync();
-                    Assert.Equal(new[] { ResourceOrigin.Provisioned, ResourceOrigin.Imported }, origins.Order());
+                    Assert.Equal(new[] { ResourceOrigin.Provisioned, ResourceOrigin.Referenced }, origins.Order());
                     foreach (var json in await db.ConfigurationDocuments.AsNoTracking().Select(x => x.Payload).ToArrayAsync())
                         Assert.False(json.Contains(password, StringComparison.Ordinal), "Artifact contained synthetic material.");
                     foreach (var json in await db.OperationOutputs.AsNoTracking().Select(x => x.Payload).ToArrayAsync())

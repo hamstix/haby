@@ -136,7 +136,7 @@ public sealed partial class PostgreSqlPairImportTests
         return retained;
     }
 
-    private sealed class BothVerified : IPostgreSqlImportFaultHooks
+    private sealed class BothVerified : IPostgreSqlExistingPairFaultHooks
     {
         private int count;
         private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);

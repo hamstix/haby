@@ -7,7 +7,7 @@ namespace Haby.Persistence.PostgreSql;
 public sealed partial class PostgreSqlExternalOperationOutputs
 {
     internal async Task<ApplicationExportSource?> FindExportAsync(ManifestCatalogDbContext db, EnvironmentRecordId environment,
-        NormalizedApplicationExportTarget target, CancellationToken token, bool requireCurrentUse = true)
+        NormalizedApplicationExportTarget target, CancellationToken token)
     {
         var scope = Guid.Parse(environment.ToString());
         var owner = await (from application in db.Applications.AsNoTracking()
@@ -31,7 +31,7 @@ public sealed partial class PostgreSqlExternalOperationOutputs
         var association = await db.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(row =>
             row.Environment == scope && row.Application == owner.ApplicationRecordId && row.Deployment == owner.Id &&
             row.Resource == export.ResourceRef.Value &&
-            (row.Authority == ResourceLifecycleAuthority.UseAndRetain || row.Authority == ResourceLifecycleAuthority.Provisioned), token);
+            (row.Authority == ResourceLifecycleAuthority.ConsumptionOnly || row.Authority == ResourceLifecycleAuthority.Provisioned), token);
         if (association is null || association.SourceGeneration > applied ||
             (association.SourceGeneration < applied && !graph.ReusedResources.Any(x =>
                 x.Resource == export.ResourceRef && x.SourceGeneration == association.SourceGeneration && x.ManagementId == association.Id)))
@@ -62,8 +62,7 @@ public sealed partial class PostgreSqlExternalOperationOutputs
         var delivery = projected is null ? contract?.ExportApplicationDelivery(historical, output, export.AccessProfile) :
             contract?.ExportRefreshedApplicationDelivery(historical, output, effective, pin, export.AccessProfile);
         if (delivery is null || delivery.Environment != environment || delivery.Provider != pin.Instance ||
-            delivery.Revision != pin.Configuration || delivery.Use != SharedCredentialUse.ApplicationDelivery ||
-            requireCurrentUse && !await PostgreSqlConfigurationApplicationAuthorization.HasUseAsync(db, delivery, token))
+            delivery.Revision != pin.Configuration)
             return null;
 
         var binding = new ApplicationExportSource(target.ApplicationId, target.ExportRef, target.Contract,

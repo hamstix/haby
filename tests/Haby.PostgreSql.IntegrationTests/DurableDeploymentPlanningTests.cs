@@ -171,10 +171,7 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
 
         var storage = await verify.Database.SqlQueryRaw<long>(
             """SELECT 'deployment_plan_commits'::regclass::oid::bigint AS "Value" """).SingleAsync();
-        await verify.GetService<IMigrator>().MigrateAsync("20261213174808_PersistDirectPlanImportGroups");
-        Assert.Equal(storage, await verify.Database.SqlQueryRaw<long>(
-            """SELECT 'change_set_commits'::regclass::oid::bigint AS "Value" """).SingleAsync());
-        await verify.GetService<IMigrator>().MigrateAsync();
+        await services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
         Assert.Equal(storage, await verify.Database.SqlQueryRaw<long>(
             """SELECT 'deployment_plan_commits'::regclass::oid::bigint AS "Value" """).SingleAsync());
         Assert.Equal(accepted, Assert.IsType<DurableCommitResult.Committed>(
@@ -219,6 +216,67 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
                 to_regclass('operator_resource_import_requests') IS NOT NULL AND
                 to_regclass('resource_import_supersessions') IS NOT NULL AS "Value"
             """).SingleAsync());
+        Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
+    }
+
+    [Fact]
+    public async Task Acquisition_cutover_refuses_previous_format_before_mutating_the_catalog()
+    {
+        var setup = await PrepareCommitAsync();
+        await using var services = Services(setup.Connection, setup.Time);
+        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(setup.Environment, setup.Revision,
+            new DeploymentPrecondition.ExpectedAbsence(), "previous-format", [], default)).Plan);
+        DurablePlanRow captured;
+        await using (var read = await factory.CreateDbContextAsync())
+            captured = await read.DurablePlans.AsNoTracking().SingleAsync();
+        setup.Time.Advance(TimeSpan.FromHours(24));
+        Assert.Equal(1, await planner.CollectExpiredDirectPlansAsync(default));
+
+        string[] previousMigrations;
+        long originalOid;
+        await using (var arrange = await factory.CreateDbContextAsync())
+        {
+            Assert.Empty(await arrange.DurablePlans.AsNoTracking().ToArrayAsync());
+            var migrations = arrange.Database.GetMigrations().ToArray();
+            await arrange.GetService<IMigrator>().MigrateAsync(migrations[^2]);
+            previousMigrations = (await arrange.Database.GetAppliedMigrationsAsync()).ToArray();
+            originalOid = await arrange.Database.SqlQueryRaw<long>(
+                """SELECT 'deployment_plans'::regclass::oid::bigint AS "Value" """).SingleAsync();
+            // Deliberately use the previous format discriminator. The guard must refuse
+            // before decoding any payload, irrespective of whether its bytes can be read.
+            await arrange.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO deployment_plans (id, environment_record_id, environment_key, application_record_id,
+                    revision_number, snapshot_format_version, provider_inputs_json, configuration_json, graph_json, fingerprint,
+                    direct_expected_generation, internal_effects, created_at, expires_at, actor_id)
+                VALUES ({captured.Id}, {captured.EnvironmentRecordId}, {captured.EnvironmentKey}, {captured.ApplicationRecordId},
+                    {captured.RevisionNumber}, 10, {captured.ProviderInputsJson}, {captured.ConfigurationJson}, {captured.GraphJson},
+                    {captured.Fingerprint}, {captured.DirectExpectedGeneration}, {captured.InternalEffects},
+                    {captured.CreatedAt}, {captured.ExpiresAt}, {captured.ActorId})
+                """);
+        }
+        var initialized = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
+        Assert.Contains("fresh catalog", initialized.Message);
+        await using (var direct = await factory.CreateDbContextAsync())
+        {
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => direct.GetService<IMigrator>().MigrateAsync());
+            var postgres = Assert.IsType<PostgresException>(failure.InnerException);
+            Assert.Equal(PostgresErrorCodes.ObjectNotInPrerequisiteState, postgres.SqlState);
+            Assert.Contains("fresh catalog", postgres.MessageText);
+        }
+        await using var verify = await factory.CreateDbContextAsync();
+        Assert.Equal(previousMigrations, (await verify.Database.GetAppliedMigrationsAsync()).ToArray());
+        Assert.Equal(originalOid, await verify.Database.SqlQueryRaw<long>(
+            """SELECT 'deployment_plans'::regclass::oid::bigint AS "Value" """).SingleAsync());
+        var unchanged = await verify.DurablePlans.AsNoTracking().SingleAsync();
+        Assert.Equal(Guid.Parse(plan.Id.ToString()), unchanged.Id);
+        Assert.Equal(10, unchanged.SnapshotFormatVersion);
+        Assert.Equal(captured.GraphJson, unchanged.GraphJson);
+        Assert.Equal(captured.ConfigurationJson, unchanged.ConfigurationJson);
+        Assert.Equal(captured.ProviderInputsJson, unchanged.ProviderInputsJson);
+        Assert.Equal(captured.Fingerprint, unchanged.Fingerprint);
         Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
     }
 

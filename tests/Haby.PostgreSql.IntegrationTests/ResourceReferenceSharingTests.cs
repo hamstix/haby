@@ -124,13 +124,12 @@ public sealed partial class ResourceReferenceKernelTests
     [Fact]
     public async Task Shared_and_exclusive_writers_share_the_provider_lock_in_both_orders_and_forced_empty_identity_races()
     {
-        foreach (var peerMode in new[] { "shared", "import", "exclusive-reference", "reservation" })
+        foreach (var peerMode in new[] { "shared", "exclusive-reference", "reservation" })
             foreach (var order in new[] { "left-first", "right-first", "concurrent" })
             {
                 var connection = await CreateDatabaseAsync("reference_share_race_"); var boundary = new Boundary();
                 var left = await PrepareAsync(connection, boundary, "left", mixed: false, sharingClass: "readers");
                 var right = await PrepareAsync(connection, boundary, "right", scope: left, mixed: false,
-                    singleMode: peerMode == "import" ? ResourceAcquisitionMode.ImportUseAndRetain : ResourceAcquisitionMode.Reference,
                     sharingClass: peerMode == "shared" ? "readers" : null);
                 ResourceObservationAcceptance leftRequest; ResourceObservationAcceptance rightRequest;
                 await using (var stage = Services(connection, boundary))
@@ -173,7 +172,7 @@ public sealed partial class ResourceReferenceKernelTests
                 await using var verify = await first.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
                 var expected = peerMode == "reservation" && !results[0].IsSuccess ? 0 : peerMode == "shared" ? 2 : 1;
                 Assert.Equal(expected, await verify.ResourceObservationReceipts.CountAsync());
-                Assert.Equal(expected * (peerMode == "import" && results[1].IsSuccess ? 1 : 2), await verify.OperationOutputs.CountAsync());
+                Assert.Equal(expected * 2, await verify.OperationOutputs.CountAsync());
                 Assert.Equal(peerMode == "shared" ? 2 : results[0].IsSuccess || peerMode == "exclusive-reference" && results[1].IsSuccess ? 1 : 0,
                     await verify.ResourceIdentityClaims.CountAsync());
             }

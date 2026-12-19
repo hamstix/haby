@@ -70,7 +70,7 @@ public sealed partial class PostgreSqlPairImportTests
         {
             var stored = await verify.DurablePlans.AsNoTracking().SingleAsync(row => row.Id == Guid.Parse(pending.PlanId));
             Assert.Equal(new ConfigurationString("configured"), Assert.Single(stored.Inputs().Configuration!.Parameters!.Values, x => x.Component.Value == "worker").Value);
-            Assert.Equal(2, stored.Inputs().Acquisitions.Resources.Count(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain));
+            Assert.Equal(2, stored.Inputs().Acquisitions.Resources.Count(x => x.Mode == ResourceAcquisitionMode.Reference));
             Assert.DoesNotContain(pair.Password, stored.ConfigurationJson, StringComparison.Ordinal);
             Assert.Empty(await verify.ProtectedCredentialOwners.AsNoTracking().ToArrayAsync());
         }

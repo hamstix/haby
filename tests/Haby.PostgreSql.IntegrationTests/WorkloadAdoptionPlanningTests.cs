@@ -50,7 +50,6 @@ public sealed partial class DurableDeploymentPlanningTests
                 "--Haby:Port=0", "--Haby:Tls:Enabled=false"], (registrations, _) =>
             {
                 ReferenceAdapter.Register(registrations);
-                registrations.AddSingleton<IResourceManagementCapability, AdoptionFixtureManagement>();
                 registrations.Replace(ServiceDescriptor.Singleton<IOperatorDeploymentAdmission>(sp => new PostgreSqlOperatorDeploymentAdmission(
                     sp.GetRequiredService<PostgreSqlDurableDeploymentPlanner>(), (PostgreSqlDurableDesiredStateCommitter)sp.GetRequiredService<IDurableDesiredStateCommitter>(),
                     sp.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), [fixture])));
@@ -107,12 +106,12 @@ public sealed partial class DurableDeploymentPlanningTests
             var mixed = Assert.Single(plans, row => DurableOperationGraphCodec.Decode(row.GraphJson).Acquisitions.Resources.Count == 3);
             var acquisitions = DurableOperationGraphCodec.Decode(mixed.GraphJson).Acquisitions;
             Assert.NotNull(acquisitions.WorkloadAdoption);
-            var imported = acquisitions.Resources.Where(item => item.Mode == ResourceAcquisitionMode.ImportUseAndRetain).ToArray();
+            var imported = acquisitions.Resources.Where(item => item.Mode == ResourceAcquisitionMode.Reference).ToArray();
             Assert.Equal(new[] { "app-login", "db" }, imported.Select(item => item.Resource.Value).Order(StringComparer.Ordinal));
             Assert.NotNull(Assert.Single(imported, item => item.Resource.Value == "app-login").Credential);
 
             var group = await verify.DirectPlanImportGroups.AsNoTracking().SingleAsync(x => x.Plan == mixed.Id);
-            Assert.All(imported, item => Assert.Equal(group.Group, item.ImportGroupId));
+            Assert.All(imported, item => Assert.Equal(group.Group, item.GroupId));
             Assert.Empty(await verify.ProtectedCredentialOwners.ToArrayAsync());
             Assert.Equal(mixed.Id, await verify.ProtectedApplicationCredentials.AsNoTracking()
                 .Where(x => x.Request == group.Group).Select(x => x.CandidatePlan).SingleAsync());
@@ -237,7 +236,6 @@ public sealed partial class DurableDeploymentPlanningTests
     private static async Task<PlanRequest> PrepareMixedAdoptionPlanAsync(ManifestOperator.ManifestOperatorClient client,
         JsonNode envelope, string connection, string database, string login, string material, int workloadCount = 1)
     {
-        const string capability = "sample.adoption-management/v1";
         envelope["applicationVersion"] = "adoption-mixed";
         envelope["manifest"]!["spec"]!["resources"] = JsonNode.Parse("""
             {"db":{"type":"postgresql.database/v1alpha1","providerRef":"postgresql.primary","properties":{"name":"adoption_fixture"},"lifecycle":{"deletionPolicy":"retain"}},
@@ -275,20 +273,22 @@ public sealed partial class DurableDeploymentPlanningTests
             Reference = revision,
             Acquisitions = new() { Workloads = new() { Mode = Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate } }
         };
-        var group = new PlanImportGroup
+        var group = new PlanAcquisitionGroup
         {
-            Input = new() { Format = PostgreSqlImportPreparer.NamesFormat,
-                Json = PostgreSqlImportPreparer.Encode(new(database, login, "public")).Json },
+            Input = new()
+            {
+                Format = PostgreSqlExistingPairPreparer.NamesFormat,
+                Json = PostgreSqlExistingPairPreparer.Encode(new(database, login, "public")).Json
+            },
             Credential = new() { Slot = "application-password", InputName = "adoption-credential" }
         };
         group.Resources.AddRange(["db", "app-login"]);
-        group.Management.Add(new PlanImportManagement { Resource = "db", Capability = capability });
-        request.Acquisitions.Imports.Add(group);
+        request.Acquisitions.AdoptGroups.Add(group);
         request.Acquisitions.ProtectedInputs.Add(new PlanProtectedInput { Name = "adoption-credential", Material = ByteString.CopyFromUtf8(material) });
         request.Acquisitions.References.Add(new PlanReference { Resource = "service",
             Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } });
         var mismatched = request.Clone();
-        mismatched.Acquisitions.Imports[0].Management[0].Resource = "service";
+        mismatched.Acquisitions.AdoptGroups[0].Resources.Add("service");
         Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(mismatched)).Status);
         var result = await client.CreatePlanAsync(request);
         request.Acquisitions.ProtectedInputs.Clear();
@@ -297,9 +297,6 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(revision, result.Plan.Reference);
         Assert.Equal(workloadCount, result.Plan.WorkloadAdoption.Count);
         Assert.Equal(new[] { "app-login", "db", "service" }, result.Plan.Operations.Select(operation => operation.ResourceId).Order(StringComparer.Ordinal));
-        var management = Assert.Single(result.Plan.ResourceManagement);
-        Assert.Equal("db", management.Resource);
-        Assert.Equal(capability, management.Capability);
         var planKey = new PlanRequest { PlanId = result.Plan.PlanId };
         Assert.Equal(result.Plan, (await client.GetPlanAsync(planKey)).Plan);
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(planKey)).Status);
@@ -393,7 +390,6 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(PlanningStatus.Planned, result.Status);
         Assert.Equal(request.Reference, result.Plan.Reference);
         Assert.Single(result.Plan.WorkloadAdoption);
-        Assert.Empty(result.Plan.ResourceManagement);
         Assert.Equal(effects is not null, result.Plan.RequiresSeparateWorkloadAdvance);
         Assert.Equal(new[] { "monitor", "service" }, result.Plan.Operations.Select(operation => operation.ResourceId).Order(StringComparer.Ordinal));
         var repeated = await client.CreatePlanAsync(request);
@@ -1464,15 +1460,6 @@ public sealed partial class DurableDeploymentPlanningTests
         public bool ValidateObservation(string intent, string receipt, RolloutObservation observation) => observation.Outcome == RolloutOutcome.Ready;
         public ValueTask<RolloutObservation> ReadinessAsync(InternalActionContext context, string intent, string receipt, CancellationToken token) =>
             ValueTask.FromResult(new RolloutObservation(RolloutOutcome.Ready, "ready"));
-    }
-
-    private sealed class AdoptionFixtureManagement : IResourceManagementCapability
-    {
-        public DurableActionAdmissionKey ImportAdapter => PostgreSqlImportContracts.Database.Admission;
-        public OperationContractId Capability => OperationContractId.Create("sample.adoption-management/v1");
-
-        public bool Supports(ManifestLocalId resource, NormalizedResource declaration, DurableActionInputReferences provider,
-            PreparedProviderConfiguration configuration) => resource.Value == "db";
     }
 
     private sealed class AdoptionPreviewFinished : Exception;

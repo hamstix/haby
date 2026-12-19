@@ -22,7 +22,7 @@ internal sealed partial class CliCommandContext
         if (importedLogin is null ? expectedApplied is not null || stdin :
             !ProfilePresentation.ValidVariant(importedLogin) || expectedApplied is null or < 1)
         {
-            error.WriteLine("Credential replacement requires a valid imported Resource ID and an exact Applied generation.");
+            error.WriteLine("Credential replacement requires a valid referenced Resource ID and an exact Applied generation.");
             return Task.FromResult(CliApplication.UsageError);
         }
 

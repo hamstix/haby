@@ -18,20 +18,20 @@ public sealed class PostgreSqlPairPlanningTests
         var provider = inputs.Providers.Resource(ManifestLocalId.Create("db"));
         var schema = PostgreSqlApplicationLoginContract.Parse(spec.Resources[ManifestLocalId.Create("app-login")].Properties)!.Schema;
         var pair = new PostgreSqlExistingPairInput("db", "app-login", "existing_database", 123, "existing_login", 124, schema, 125, 126);
-        var prepared = new PostgreSqlPreparedImportInput(pair, inputs.Environment.ToString(), provider.Instance.ToString(),
+        var prepared = new PostgreSqlPreparedExistingPairInput(pair, inputs.Environment.ToString(), provider.Instance.ToString(),
             provider.Configuration.Value, provider.Implementation.Value);
-        var payload = new DurableActionPayload(PostgreSqlImportPreparer.PreparedFormat, System.Text.Json.JsonSerializer.Serialize(prepared,
-            PostgreSqlImportPreparationJsonContext.Default.PostgreSqlPreparedImportInput));
+        var payload = new DurableActionPayload(PostgreSqlExistingPairPreparer.PreparedFormat, System.Text.Json.JsonSerializer.Serialize(prepared,
+            PostgreSqlExistingPairPreparationJsonContext.Default.PostgreSqlPreparedExistingPairInput));
         var group = Guid.NewGuid();
         var intent = new ResourceAcquisitionIntent([
-            new(ManifestLocalId.Create("db"), ResourceAcquisitionMode.ImportUseAndRetain, payload) { ImportGroupId = group },
-            new(ManifestLocalId.Create("app-login"), ResourceAcquisitionMode.ImportUseAndRetain, payload,
-                new(Guid.NewGuid(), new(SecretId.New(), SecretVersionId.New()))) { ImportGroupId = group }]);
+            new(ManifestLocalId.Create("db"), ResourceAcquisitionMode.Reference, payload) { GroupId = group },
+            new(ManifestLocalId.Create("app-login"), ResourceAcquisitionMode.Reference, payload,
+                new(Guid.NewGuid(), new(SecretId.New(), SecretVersionId.New()))) { GroupId = group }]);
         var malformed = prepared with { Pair = pair with { LoginResource = "missing" } };
-        var malformedPayload = new DurableActionPayload(PostgreSqlImportPreparer.PreparedFormat,
-            System.Text.Json.JsonSerializer.Serialize(malformed, PostgreSqlImportPreparationJsonContext.Default.PostgreSqlPreparedImportInput));
+        var malformedPayload = new DurableActionPayload(PostgreSqlExistingPairPreparer.PreparedFormat,
+            System.Text.Json.JsonSerializer.Serialize(malformed, PostgreSqlExistingPairPreparationJsonContext.Default.PostgreSqlPreparedExistingPairInput));
         intent = new(intent.Resources.Select(member => member with { Input = malformedPayload }));
-        Assert.Null(PostgreSqlImportAdmission.Prepare(Projection.Select(inputs with { Acquisitions = intent }, ManifestLocalId.Create("db"))));
+        Assert.Null(PostgreSqlExistingPairAdmission.Prepare(Projection.Select(inputs with { Acquisitions = intent }, ManifestLocalId.Create("db"))));
     }
 
     [Fact]

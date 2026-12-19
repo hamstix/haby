@@ -18,14 +18,21 @@ public sealed class PostgreSqlImportReplayTests
             """u8.ToArray(), new([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition],
                 [new(WorkloadTypeId.Create("sample.workload/v1"), "{}")], [], [])));
         var provider = new NoProvider();
-        var result = await new PostgreSqlImportPreparer(provider, null!).PrepareAsync(new(Guid.NewGuid(), EnvironmentRecordId.New(),
+        var result = await new PostgreSqlExistingPairPreparer(provider, null!).PrepareAsync(new(Guid.NewGuid(), EnvironmentRecordId.New(),
             ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1)),
-            PostgreSqlImportPreparer.Encode(new("legacy_db", "legacy_login", "public")))
+            PostgreSqlExistingPairPreparer.Encode(new("legacy_db", "legacy_login", "public")))
         { CredentialSlot = "application-password" },
             candidate.Candidate.Declaration.Spec.Resources.Where(resource => resource.Key.Value == "db").ToDictionary(), default);
-        Assert.Equal(ResourceImportPreparationStatus.ImportNotSupported, result.Status);
+        Assert.Equal(ResourceAcquisitionPreparationStatus.UnsupportedMode, result.Status);
         Assert.Equal(0, provider.Reads);
         Assert.Null(result.Binding);
+        var oldFormat = PostgreSqlExistingPairPreparer.Encode(new("legacy_db", "legacy_login", "public")) with { Format = "haby.postgresql.import-names/v1" };
+        var obsolete = await new PostgreSqlExistingPairPreparer(provider, null!).PrepareAsync(new(Guid.NewGuid(), EnvironmentRecordId.New(),
+            ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1)), oldFormat)
+        { CredentialSlot = "application-password" }, candidate.Candidate.Declaration.Spec.Resources, default);
+        Assert.Equal(ResourceAcquisitionPreparationStatus.InvalidInput, obsolete.Status);
+        Assert.Null(obsolete.Binding);
+        Assert.Equal(0, provider.Reads);
     }
 
     private sealed class NoProvider : IProviderAliasResolver
@@ -46,20 +53,20 @@ public sealed class PostgreSqlImportReplayTests
               "spec":{"resources":{"db":{"type":"postgresql.database/v1alpha1","providerRef":"main","properties":{"name":"derived_db"}},
               "login":{"type":"postgresql.application-login/v1alpha1","providerRef":"main","properties":{"databaseRef":"db","schema":"public","privilegePolicy":"database-owner/v1"}}}}}}
             """u8.ToArray(), new([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [], [], [])));
-        var names = PostgreSqlImportPreparer.Encode(new("legacy_db", "legacy_login", "public"));
+        var names = PostgreSqlExistingPairPreparer.Encode(new("legacy_db", "legacy_login", "public"));
         var input = invalid switch
         {
             "client-oid" => names with { Json = names.Json[..^1] + ",\"databaseOid\":40}" },
             "duplicate-name" => names with { Json = names.Json[..^1] + ",\"databaseName\":\"legacy_db\"}" },
-            "prepared-input" => new DurableActionPayload(PostgreSqlImportPreparer.PreparedFormat, names.Json),
+            "prepared-input" => new DurableActionPayload(PostgreSqlExistingPairPreparer.PreparedFormat, names.Json),
             _ => throw new ArgumentOutOfRangeException(nameof(invalid))
         };
         var provider = new NoProvider();
-        var result = await new PostgreSqlImportPreparer(provider, null!).PrepareAsync(new(Guid.NewGuid(), EnvironmentRecordId.New(),
+        var result = await new PostgreSqlExistingPairPreparer(provider, null!).PrepareAsync(new(Guid.NewGuid(), EnvironmentRecordId.New(),
             ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1)), input),
             candidate.Candidate.Declaration.Spec.Resources, default);
 
-        Assert.Equal(ResourceImportPreparationStatus.InvalidInput, result.Status);
+        Assert.Equal(ResourceAcquisitionPreparationStatus.InvalidInput, result.Status);
         Assert.Null(result.Binding);
         Assert.Equal(0, provider.Reads);
     }

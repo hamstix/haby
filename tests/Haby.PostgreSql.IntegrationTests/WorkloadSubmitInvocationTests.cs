@@ -33,13 +33,12 @@ public sealed partial class DurableDeploymentPlanningTests
                     "--Haby:Port=0", "--Haby:Tls:Enabled=false"], (registrations, _) =>
                 {
                     ReferenceAdapter.Register(registrations);
-                    registrations.AddSingleton<IResourceManagementCapability, AdoptionFixtureManagement>();
                     registrations.RemoveAll<IInternalActionHandler>();
                     registrations.AddSingleton<IInternalActionHandler>(fixture);
                     registrations.AddSingleton<IInternalActionHandler>(new ConfirmingAdoptionService(effects, boundary));
                     registrations.AddSingleton<IInternalActionHandler>(new AdoptionJournalEffect("service-account", effects));
                     registrations.AddSingleton<IInternalActionHandler>(new AdoptionJournalTarget(effects));
-                    registrations.AddSingleton<IPostgreSqlImportFaultHooks>(boundary);
+                    registrations.AddSingleton<IPostgreSqlExistingPairFaultHooks>(boundary);
                     registrations.AddSingleton<InternalDurableActions>(provider => new(
                         provider.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), provider.GetServices<IInternalActionHandler>(),
                         provider.GetServices<IProviderConfigurationCodec>(), provider.GetServices<IExternalOperationOutputContract>(),
@@ -180,7 +179,7 @@ public sealed partial class DurableDeploymentPlanningTests
         }
     }
 
-    private sealed class SubmitBoundaryProbe : IPostgreSqlImportFaultHooks
+    private sealed class SubmitBoundaryProbe : IPostgreSqlExistingPairFaultHooks
     {
         internal bool Armed { get; set; }
         internal bool LoseWorkerServiceResponse { get; set; }

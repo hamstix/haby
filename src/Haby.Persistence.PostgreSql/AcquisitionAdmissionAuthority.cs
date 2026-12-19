@@ -3,10 +3,10 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Haby.Persistence.PostgreSql;
 
-internal static class ImportAdmissionAuthority
+internal static class AcquisitionAdmissionAuthority
 {
     internal static async Task<bool> OwnsInputsAsync(ManifestCatalogDbContext db, Guid environment, Guid application,
-        ResourceImportIntent intent, CancellationToken token)
+        ResourceObservationInputs intent, CancellationToken token)
     {
         var credentials = intent.Resources.Where(x => x.Credential is not null).ToArray();
         foreach (var item in credentials)
@@ -22,10 +22,10 @@ internal static class ImportAdmissionAuthority
     }
 
     internal static bool HasCredentiallessRequest(IEnumerable<ResourceAcquisitionRequest> imported) =>
-        imported.Where(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain && x.ImportGroupId is not null)
-            .GroupBy(x => x.ImportGroupId).Any(group => group.All(x => x.Credential is null));
+        imported.Where(x => x.GroupId is not null)
+            .GroupBy(x => x.GroupId).Any(group => group.All(x => x.Credential is null));
 
-    // Callers hold the exact import gate and require the current desired generation.
+    // Callers hold the exact acquisition gate and require the current desired generation.
     internal static async Task<bool> HasCurrentCredentiallessAuthorityAsync(ManifestCatalogDbContext db,
         DeploymentGenerationRow source, DurablePlanningInputs inputs, CancellationToken token)
     {
@@ -54,7 +54,7 @@ internal static class ImportAdmissionAuthority
             InternalResourceStage.HasReferenceReintroductions(inputs, graph));
         var stagedResource = stagedAcquisition && graph!.Nodes.Any(x => x.Id == operation);
         // Resource observation acceptance owns these same locks in this order.
-        if (stagedResource) await ImportMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
+        if (stagedResource) await AcquisitionMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
         if (source.InternalEffects)
         {
             await DurableAggregateCompletion.LockAsync(db, deployment, token);
@@ -65,32 +65,32 @@ internal static class ImportAdmissionAuthority
                 return await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment &&
                     x.Generation == generation && x.OperationId == operation.Value && x.SubjectKind == "Workload", token);
         }
-        if (inputs.Acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Reference))
+        if (inputs.Acquisitions.Resources.Any(x => x.Mode != ResourceAcquisitionMode.Provision))
         {
             if (source.InternalEffects && !stagedAcquisition)
             {
                 if (graph!.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
                     graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count) return false;
-                await ImportMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
+                await AcquisitionMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
                 return await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == deployment && x.DesiredGeneration == generation, token) &&
                     await ResourceContinuity.ValidateAsync(db, deployment, graph, token);
             }
-            if (!stagedAcquisition) await ImportMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
+            if (!stagedAcquisition) await AcquisitionMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
             if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == deployment && x.DesiredGeneration == generation, token)) return false;
             foreach (var managed in await db.ResourceManagement.AsNoTracking().Where(x => x.Deployment == deployment && x.SourceGeneration == generation).ToArrayAsync(token))
                 if (!ResourceContinuity.HasAcquisitionAuthority(managed, inputs) || !await ResourceObservationReceiptIntegrity.IsActiveAsync(db, managed.Id, token)) return false;
         }
-        var imported = inputs.Acquisitions.Resources.Where(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain).ToArray();
+        var imported = inputs.Acquisitions.Resources.Where(x => x.GroupId is not null).ToArray();
         if (!source.InternalEffects && imported.Length != 0)
         {
             // Commit uses this gate to replace an unconfirmed Import and its owner atomically.
-            await ImportMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
+            await AcquisitionMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
             if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == deployment && x.DesiredGeneration == generation, token))
                 return false;
             if (HasCredentiallessRequest(imported) && !await HasCurrentCredentiallessAuthorityAsync(db, source, inputs, token))
                 return false;
         }
         return imported.Length == 0 || await OwnsInputsAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId,
-            new(imported.Select(x => new ResourceImportRequest(x.Resource, x.Input!, x.Credential))), token);
+            new(imported.Select(x => new ResourceObservationMemberInput(x.Resource, x.Input!, x.Credential))), token);
     }
 }

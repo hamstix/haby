@@ -558,7 +558,6 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
 internal class DeploymentPlanningProposal
 {
     public string? CorrectiveIntentJson { get; set; }
-    public string? ImportIntentJson { get; set; }
     public string? AcquisitionIntentJson { get; set; }
     public Guid Id { get; set; }
     public Guid EnvironmentRecordId { get; set; }

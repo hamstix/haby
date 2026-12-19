@@ -51,7 +51,7 @@ public sealed class ConfigurationRenderingCatalogTests
     public void Import_producer_mode_survives_frozen_pin_roundtrip_and_rejects_unknown_or_missing_mode()
     {
         var provision = new Definition(ResourceTypeId.Create("sample.resource/v1"), new([])).ProducerAction;
-        var imported = provision with { Admission = provision.Admission with { Mode = ResourceAcquisitionMode.ImportUseAndRetain } };
+        var imported = provision with { Admission = provision.Admission with { Mode = ResourceAcquisitionMode.Reference } };
         var snapshot = Snapshot(Catalog(producerAction: imported), changeProducers: nodes => nodes.Select(n => n with { Action = imported }).ToArray());
         var encoded = ConfigurationPlanningSnapshotCodec.Encode(snapshot);
         var restored = ConfigurationPlanningSnapshotCodec.Decode(encoded, snapshot.Revision);

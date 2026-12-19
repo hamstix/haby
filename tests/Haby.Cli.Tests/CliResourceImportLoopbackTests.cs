@@ -31,9 +31,9 @@ public sealed partial class CliLoopbackTests
             Assert.Equal("pilot", request.EnvironmentId);
             Assert.Equal(ImportApplication, request.Reference.ApplicationRecordId);
             Assert.Equal(PlanningPrecondition.ExpectedAbsence, request.Precondition);
-            var group = Assert.Single(request.Acquisitions.Imports);
+            var group = Assert.Single(request.Acquisitions.ReferenceGroups);
             Assert.Equal(["db"], group.Resources);
-            Assert.Equal("haby.postgresql.import-names/v1", group.Input.Format);
+            Assert.Equal("haby.postgresql.existing-pair-names/v1", group.Input.Format);
             Assert.Equal("login", group.Credential.Slot);
             var protectedInput = Assert.Single(request.Acquisitions.ProtectedInputs);
             Assert.Equal(group.Credential.InputName, protectedInput.Name);
@@ -94,8 +94,8 @@ public sealed partial class CliLoopbackTests
         try
         {
             await File.WriteAllTextAsync(path, """
-                {"imports":[{"resources":["db"],"credential":{"slot":"login","inputName":"credential"},
-                "input":{"format":"haby.postgresql.import-names/v1","input":{"databaseName":"legacy_db"}}}]}
+                {"referenceGroups":[{"resources":["db"],"credential":{"slot":"login","inputName":"credential"},
+                "input":{"format":"haby.postgresql.existing-pair-names/v1","input":{"databaseName":"legacy_db"}}}]}
                 """);
             await File.WriteAllTextAsync(config, $"""
                 formatVersion: 1

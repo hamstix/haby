@@ -17,7 +17,7 @@ public sealed partial class ResourceReferenceKernelTests
 {
     private static readonly ConfigurationRendererId ImportOptionsRenderer = ConfigurationRendererId.Create("test.import-options/v1");
     private static readonly DurableActionExecutionKey ImportOptionsAction = new(
-        new(Type, CredentiallessProvider) { Mode = ResourceAcquisitionMode.ImportUseAndRetain }, OperationContractId.Create("test.verify/v1"));
+        new(Type, CredentiallessProvider) { Mode = ResourceAcquisitionMode.Reference }, OperationContractId.Create("test.verify/v1"));
 
     [Fact]
     public async Task Public_direct_Import_validates_every_effective_Binding_before_observation()
@@ -36,16 +36,16 @@ public sealed partial class ResourceReferenceKernelTests
             services.AddSingleton<IProviderConfigurationCodec>(codec);
             services.AddSingleton<IProviderDeclarationAdapter>(new OperatorProviderAccessTests.SharedSampleAdapter(codec));
             services.AddSingleton<IProviderPreflightHandler>(new CredentiallessPreflight(codec, (_, _) => Task.FromResult(true)));
-            services.AddSingleton<IResourceImportPreparer>(preparer);
+            services.AddSingleton<IResourceAcquisitionPreparer>(preparer);
             services.AddSingleton(new OutputContractDefinition(OutputContractId.Create(Output.Contract), """{"type":"object"}"""));
             services.AddSingleton<ConfigurationRendererContract>(new ImportOptionsContract(() => normalizations++));
             services.AddSingleton<IConfigurationRenderer, ImportOptionsRendering>();
-            Handler HandlerFor(IServiceProvider p) => new(ResourceAcquisitionMode.ImportUseAndRetain,
+            Handler HandlerFor(IServiceProvider p) => new(ResourceAcquisitionMode.Reference,
                 p.GetRequiredService<IDurableOperationJournal>(), p.GetRequiredService<IExternalOperationOutputs>(),
                 p.GetRequiredService<IResourceObservationAcceptance>(), p.GetRequiredService<IProviderConfigurationStore>(), boundary);
             services.AddSingleton<IDurableActionAdmissionHandler>(HandlerFor);
             services.AddSingleton<IDurableActionHandler>(HandlerFor);
-            services.AddSingleton<IExternalOperationOutputContract>(new Evidence(ResourceAcquisitionMode.ImportUseAndRetain, action: ImportOptionsAction));
+            services.AddSingleton<IExternalOperationOutputContract>(new Evidence(ResourceAcquisitionMode.Reference, action: ImportOptionsAction));
         });
         await host.Services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
@@ -172,7 +172,7 @@ public sealed partial class ResourceReferenceKernelTests
                 Acquisitions = new()
             };
             foreach (var resource in secondMaximum is null ? new[] { "first" } : new[] { "first", "second" })
-                proposal.Acquisitions.Imports.Add(new PlanImportGroup
+                proposal.Acquisitions.ReferenceGroups.Add(new PlanAcquisitionGroup
                 {
                     Resources = { resource },
                     Credentialless = true,
@@ -192,20 +192,20 @@ public sealed partial class ResourceReferenceKernelTests
         }
     }
 
-    private sealed class RecordingOptionsImport(List<string> observed) : IResourceImportPreparer
+    private sealed class RecordingOptionsImport(List<string> observed) : IResourceAcquisitionPreparer
     {
         internal const string Format = "test.options-import/v1";
         public string InputFormat => Format;
         public bool SupportsCredentialless => true;
         public Func<Task>? DuringObservation { get; set; }
-        public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
+        public async ValueTask<ResourceAcquisitionPreparationResult> PrepareAsync(ResourceAcquisitionPreparationRequest request,
             IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
         {
             var resource = Assert.Single(resources).Key;
             Assert.Equal(resource.Value, Decode(new DurableActionPayload("test.capability-input/v1", request.Input.Json))!.Identity);
             observed.Add(resource.Value);
             if (DuringObservation is { } during) await during();
-            return new(ResourceImportPreparationStatus.Prepared,
+            return new(ResourceAcquisitionPreparationStatus.Prepared,
                 new(request.RequestId, request.Environment, request.Revision, null, new([new(resource, Payload(resource.Value))]))
                 { Credentialless = true });
         }

@@ -1357,7 +1357,7 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         {
                             t.HasCheckConstraint("CK_generation_stage_checkpoints_bounds", "length(input_fingerprint) = 67 AND octet_length(evidence_json) <= 2097152");
 
-                            t.HasCheckConstraint("CK_generation_stage_checkpoints_identity", "generation > 0 AND format_version = 1 AND stage IN ('ResourcesReady', 'WorkloadsSubmitted', 'RolloutReady', 'ObjectTransitions', 'RetirementStarted', 'RetirementCompleted')");
+                            t.HasCheckConstraint("CK_generation_stage_checkpoints_identity", "generation > 0 AND ((format_version = 2 AND stage = 'ResourcesReady') OR (format_version = 1 AND stage IN ('WorkloadsSubmitted', 'RolloutReady', 'ObjectTransitions', 'RetirementStarted', 'RetirementCompleted')))");
                         });
                 });
 
@@ -2635,7 +2635,7 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
                     b.ToTable("resource_management", null, t =>
                         {
-                            t.HasCheckConstraint("CK_resource_management_identity", "source_generation > 0 AND length(resource_local_id) > 0 AND ((origin = 'Provisioned' AND authority = 'Provisioned') OR (origin = 'Imported' AND authority = 'UseAndRetain') OR (origin = 'Referenced' AND authority = 'ConsumptionOnly'))");
+                            t.HasCheckConstraint("CK_resource_management_identity", "source_generation > 0 AND length(resource_local_id) > 0 AND ((origin = 'Provisioned' AND authority = 'Provisioned') OR (origin = 'Adopted' AND authority = 'Provisioned') OR (origin = 'Referenced' AND authority = 'ConsumptionOnly'))");
                         });
                 });
 

@@ -11,7 +11,7 @@ internal static class ReconfigureCommand
         var all = new Option<bool>("--all") { Description = "Select all installed Applications in the selected Environment." };
         var provider = new Option<string?>("--provider") { Description = "Select Applications depending on this Provider name or alias." };
         var profile = new Option<string?>("--profile") { Description = "Select Applications depending on this Profile." };
-        var login = new Option<string?>("--replace-imported-login") { Description = "Replace the protected credential of this existing imported Resource." };
+        var login = new Option<string?>("--replace-referenced-login") { Description = "Replace the protected credential of this existing referenced Resource." };
         var generation = new Option<long?>("--expected-applied-generation") { Description = "Require this exact Applied generation for replacement." };
         var stdin = new Option<bool>("--stdin") { Description = "Read the protected replacement credential from standard input." };
         var command = new Command("reconfigure", "Preview impact or apply current configuration for selected installed Applications.")

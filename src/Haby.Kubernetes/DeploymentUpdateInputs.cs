@@ -138,7 +138,7 @@ internal static partial class WorkloadUpdateInputs
     internal static bool ResourceConnectionInputsChanged(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         previous.Validate(); target.Validate();
-        if (!previous.SameProvidersApartFromImportedRevisions(target) ||
+        if (!previous.SameProvidersApartFromResourceConnections(target) ||
             !previous.Acquisitions.Resources.SequenceEqual(target.Acquisitions.Resources) ||
             previous.Configuration is not { } before || target.Configuration is not { } after) return false;
         var sameExports = before.Exports.SequenceEqual(after.Exports);

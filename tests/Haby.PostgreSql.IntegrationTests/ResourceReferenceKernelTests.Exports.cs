@@ -26,6 +26,28 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class ResourceReferenceKernelTests
 {
+
+    private static void ConfigureExportWorkloadFixture(IServiceCollection services, WorkloadPlanAbsenceFixture? kubernetes,
+        DurableDeploymentPlanningTests.ImportedWorkloadFixture? workload)
+    {
+        if (kubernetes is not null)
+        {
+            services.Remove(Assert.Single(services, registration =>
+                registration.ServiceType == typeof(IProviderPreflightHandler) && registration.ImplementationType == typeof(KubernetesPreflightHandler)));
+            services.AddInternalKubernetesFixturePreflight(provider => new InternalKubernetesFixturePreflight(
+                provider.GetRequiredService<KubernetesProviderConfigurationCodec>(), provider.GetRequiredService<ISecretStore>(),
+                kubernetes.CheckFixtureConfigurationAsync));
+        }
+        if (workload is not null)
+            services.AddSingleton<InternalDurableActions>(provider => new(
+                provider.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
+                [workload.Create, workload.Identity, workload.Update],
+                provider.GetServices<IProviderConfigurationCodec>(), provider.GetServices<IExternalOperationOutputContract>(),
+                provider.GetRequiredService<DurableActionAdmission>(), provider.GetRequiredService<DurableOperationSerialization>(),
+                provider.GetRequiredService<TimeProvider>(), configurationPreparation: provider.GetRequiredService<InternalWorkloadConfiguration>(),
+                reuseVerifiers: provider.GetServices<IDurableResourceReuseVerifier>()));
+    }
+
     [Fact]
     public Task Public_consumer_plan_resolves_an_applied_producer_export() => ExerciseExportAsync(null);
 
@@ -115,74 +137,21 @@ public sealed partial class ResourceReferenceKernelTests
             return Assert.IsType<string>(await query.ExecuteScalarAsync());
         }
 
-        async Task<uint?> Observe(string name, SharedCredentialScope scope, IServiceProvider services, CancellationToken token)
+        Task<uint?> Observe(string name, SharedCredentialScope scope, IServiceProvider services, CancellationToken token)
         {
-            if (name != source.Database || scope != systemAccess && scope != refreshedSystemAccess) return null;
+            if (name != source.Database || scope != systemAccess && scope != refreshedSystemAccess) return Task.FromResult<uint?>(null);
             Interlocked.Increment(ref reads);
-            using var material = await services.GetRequiredService<ISharedCredentialSystemAccess>().ResolveAsync(scope, 128, token);
-            if (material is null) return null;
-            var bytes = material.CopyBytes();
-            try
-            {
-                var connection = new NpgsqlConnectionStringBuilder(source.ConnectionString)
-                {
-                    Username = login,
-                    Password = Encoding.UTF8.GetString(bytes),
-                    Pooling = false
-                };
-                await using var db = new NpgsqlConnection(connection.ConnectionString);
-                await db.OpenAsync(token);
-                return (uint?)await new NpgsqlCommand("SELECT oid FROM pg_database WHERE datname=current_database()", db).ExecuteScalarAsync(token);
-            }
-            finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+            return ObserveSharedDatabaseAsync(source, name, login, scope, services, token);
         }
 
         void Compose(IServiceCollection services)
         {
-            var codec = new SharedDatabaseCodec();
-            services.AddSingleton(new ResourceTypeDefinition(DeliveryType,
-                """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""",
-                """{"type":"object","properties":{"timeout":{"type":"integer","minimum":1,"maximum":30}},"additionalProperties":false}"""));
-            services.AddSingleton(new OutputContractDefinition(OutputContractId.Create(DeliveryOutput.Contract), "{}"));
+            ConfigureSharedDatabaseAdapter(services, source.Database!, () => systemAccess!, Observe,
+                (_, _) => throw new InvalidOperationException("An export consumer cannot provision a database."), rendering);
             services.AddSingleton(new OutputContractDefinition(OutputContractId.Create("test.other-output/v1"), "{}"));
-            services.AddSingleton<IProviderConfigurationCodec>(codec);
-            services.AddSingleton<IProviderDeclarationAdapter>(new SharedDatabaseProviderAdapter(codec));
-            services.AddSingleton<IProviderPreflightHandler>(new SharedDatabasePreflight(codec));
-            services.AddSingleton<IResourceImportPreparer>(sp => new SharedDatabaseImportPreparer(source.Database!,
-                token => Observe(source.Database!, systemAccess!, sp, token)));
-            services.AddSingleton(sp => new ImportedSharedDatabase(sp, Observe));
-            services.AddSingleton<IDurableActionAdmissionHandler>(sp => sp.GetRequiredService<ImportedSharedDatabase>());
-            services.AddSingleton<IDurableActionHandler>(sp => sp.GetRequiredService<ImportedSharedDatabase>());
-            services.AddSingleton<IExternalOperationOutputContract>(new SharedDatabaseEvidence(ResourceAcquisitionMode.ImportUseAndRetain));
-            services.AddSingleton(sp => new SharedDatabaseAction(ResourceAcquisitionMode.Provision, sp, Observe,
-                (_, _) => throw new InvalidOperationException("An export consumer cannot provision a database.")));
-            services.AddSingleton<IDurableActionAdmissionHandler>(sp => sp.GetRequiredService<SharedDatabaseAction>());
-            services.AddSingleton<IDurableActionHandler>(sp => sp.GetRequiredService<SharedDatabaseAction>());
-            services.AddSingleton<IExternalOperationOutputContract>(new SharedDatabaseEvidence(ResourceAcquisitionMode.Provision));
-            services.AddSingleton<ConfigurationRendererContract, SharedDatabaseRendererContract>();
-            services.AddSingleton<ConfigurationFormatterContract, SharedDatabaseFormatterContract>();
-            services.AddSingleton(new ConfigurationFormatterImplementation(DeliveryImplementation, DeliveryFormatter));
-            services.AddSingleton<IConfigurationRenderer>(rendering);
-            services.AddSingleton<IConfigurationFormatter>(rendering);
-            services.AddSingleton<IConfigurationResolutionBinding>(rendering);
             services.AddSingleton<IDurableResourceReuseVerifier>(sp => new ExportImportReuseVerifier(sp, Observe));
             services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(gate, impactReads));
-            if (kubernetes is not null)
-            {
-                services.Remove(Assert.Single(services, registration =>
-                    registration.ServiceType == typeof(IProviderPreflightHandler) && registration.ImplementationType == typeof(KubernetesPreflightHandler)));
-                services.AddInternalKubernetesFixturePreflight(provider => new InternalKubernetesFixturePreflight(
-                    provider.GetRequiredService<KubernetesProviderConfigurationCodec>(), provider.GetRequiredService<ISecretStore>(),
-                    kubernetes.CheckFixtureConfigurationAsync));
-            }
-            if (workload is not null)
-                services.AddSingleton<InternalDurableActions>(provider => new(
-                    provider.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
-                    [workload.Create, workload.Identity, workload.Update],
-                    provider.GetServices<IProviderConfigurationCodec>(), provider.GetServices<IExternalOperationOutputContract>(),
-                    provider.GetRequiredService<DurableActionAdmission>(), provider.GetRequiredService<DurableOperationSerialization>(),
-                    provider.GetRequiredService<TimeProvider>(), configurationPreparation: provider.GetRequiredService<InternalWorkloadConfiguration>(),
-                    reuseVerifiers: provider.GetServices<IDurableResourceReuseVerifier>()));
+            ConfigureExportWorkloadFixture(services, kubernetes, workload);
         }
 
         async Task ExerciseAsync(PostgreSqlPairImportTests.Pair? pair, EnvironmentRecordId? stockEnvironment)
@@ -274,7 +243,7 @@ public sealed partial class ResourceReferenceKernelTests
                 Precondition = PlanningPrecondition.ExpectedAbsence,
                 Acquisitions = new()
             };
-            proposed.Acquisitions.Imports.Add(new PlanImportGroup
+            proposed.Acquisitions.ReferenceGroups.Add(new PlanAcquisitionGroup
             {
                 Credentialless = true,
                 Resources = { Referenced.Value },
@@ -344,10 +313,10 @@ public sealed partial class ResourceReferenceKernelTests
                 var proposal = Proposal(consumer);
                 if (pair is not null)
                 {
-                    var names = PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
+                    var names = PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
                     proposal.Acquisitions = new()
                     {
-                        Imports = { new PlanImportGroup
+                        ReferenceGroups = { new PlanAcquisitionGroup
                         {
                             Resources = { "db", "referenced" }, Input = new() { Format = names.Format, Json = names.Json },
                             Credential = new() { Slot = "application-password", InputName = "database-login" }
@@ -900,8 +869,8 @@ public sealed partial class ResourceReferenceKernelTests
                     Target = new() { Name = "shared", Revision = 2 }
                 })).Status);
                 await using (var read = await configuredHost.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-                    Assert.True(await PostgreSqlConfigurationApplicationAuthorization.HasUseAsync(read, refreshedSystemAccess! with
-                    { Slot = DeliverySlot, Use = SharedCredentialUse.ApplicationDelivery }, default));
+                    Assert.True(await PostgreSqlConfigurationApplicationAuthorization.HasUsesAsync(read, new([refreshedSystemAccess! with
+                    { Slot = DeliverySlot, Use = SharedCredentialUse.ApplicationDelivery }]), default));
                 using (var systemMaterial = await configuredHost.GetRequiredService<ISharedCredentialSystemAccess>()
                     .ResolveAsync(refreshedSystemAccess!, 128, default)) Assert.NotNull(systemMaterial);
                 var beforeOwner = await ownerClient.PreviewReconfigureAsync(new() { Environment = "pilot", Provider = "shared.primary" });
@@ -1148,9 +1117,9 @@ public sealed partial class ResourceReferenceKernelTests
     }
 
     private sealed class ExportImportReuseVerifier(IServiceProvider services,
-        Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe) : IDurableResourceReuseVerifier
+        Func<string, SharedCredentialScope, IServiceProvider, CancellationToken, Task<uint?>> observe, ResourceAcquisitionMode mode = ResourceAcquisitionMode.Reference) : IDurableResourceReuseVerifier
     {
-        public DurableActionAdmissionKey Key => DeliveryAction(ResourceAcquisitionMode.ImportUseAndRetain).Admission;
+        public DurableActionAdmissionKey Key => DeliveryAction(mode).Admission;
         public bool SupportsProviderRevision(DurableActionAdmissionKey admission) => admission == Key;
 
         public ValueTask<ResourceReuseValidationStatus> VerifyProviderRevisionAsync(IReadOnlyList<AcceptedOperation> members,
@@ -1166,7 +1135,7 @@ public sealed partial class ResourceReferenceKernelTests
         private async ValueTask<ResourceReuseValidationStatus> VerifyAsync(AcceptedOperation original,
             ResourceObservationReceipt receipt, ExactProviderResolution provider, CancellationToken cancellationToken)
         {
-            if (!new SharedDatabaseEvidence(ResourceAcquisitionMode.ImportUseAndRetain).ValidateObservationEvidence(original, receipt.Evidence) ||
+            if (!new SharedDatabaseEvidence(mode).ValidateObservationEvidence(original, receipt.Evidence) ||
                 DecodeSharedOutput(new(DeliveryOutput.Contract, DeliveryOutput.Key, receipt.Evidence.Json)) is not { } expected)
                 return ResourceReuseValidationStatus.InputUnavailable;
             var store = services.GetRequiredService<IProviderConfigurationStore>();

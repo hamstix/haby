@@ -13,7 +13,9 @@ public sealed class ResourceAcquisitionTests
         ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1)), ProviderAlias.Create("sample.primary"), ProviderInstanceId.New(),
         ProviderConfigurationRevisionNumber.Create(3), "sample.impl/v1", "first", "second");
     private static readonly DurableActionPayload Input = new("test.reference/v1", "{\"Identity\":\"service-1\"}");
-    private static ResourceAcquisitionIntent Intent() => new([new(First, ResourceAcquisitionMode.Reference, Input), new(Second, ResourceAcquisitionMode.ImportUseAndRetain, Input)]);
+    private static readonly Guid AdoptionGroup = Guid.NewGuid();
+    private static ResourceAcquisitionIntent Intent() => new([new(First, ResourceAcquisitionMode.Reference, Input),
+        new(Second, ResourceAcquisitionMode.Adopt, Input) { GroupId = AdoptionGroup }]);
     private static DurableOperationNode Node(ManifestLocalId resource, ResourceAcquisitionMode mode, string id)
     {
         var p = Inputs.Providers.Resource(resource);
@@ -42,15 +44,15 @@ public sealed class ResourceAcquisitionTests
             ? x with { SharingRequest = new("test.sharing/v1", "{\"Group\":\"readers\"}") } : x));
         Assert.Equal(shared, ResourceAcquisitionIntentCodec.Decode(ResourceAcquisitionIntentCodec.Encode(shared)));
         Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Provision) { SharingRequest = Input }]));
-        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain, Input) { SharingRequest = Input }]));
-        foreach (var malformed in new[] { json.Replace("\"Mode\":2", "\"Mode\":99", StringComparison.Ordinal), json.Replace("\"Version\":2", "\"Version\":2,\"Version\":2", StringComparison.Ordinal), json.Replace("\"Version\":2", "\"Unknown\":true,\"Version\":2", StringComparison.Ordinal) })
+        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Adopt, Input) { SharingRequest = Input, GroupId = AdoptionGroup }]));
+        foreach (var malformed in new[] { json.Replace("\"Mode\":2", "\"Mode\":99", StringComparison.Ordinal), json.Replace("\"Version\":3", "\"Version\":3,\"Version\":3", StringComparison.Ordinal), json.Replace("\"Version\":3", "\"Unknown\":true,\"Version\":3", StringComparison.Ordinal) })
             Assert.Throws<InvalidDataException>(() => ResourceAcquisitionIntentCodec.Decode(malformed));
     }
     [Fact]
     public void Frozen_groups_partition_observations_by_mode_and_reject_missing_duplicate_foreign_or_provision_members()
     {
         var a = Node(First, ResourceAcquisitionMode.Reference, "reference");
-        var b = Node(Second, ResourceAcquisitionMode.ImportUseAndRetain, "import");
+        var b = Node(Second, ResourceAcquisitionMode.Adopt, "adopt");
         var graph = new DurableOperationGraph([a, b]) { Acquisitions = Intent() };
         var inputs = Inputs with { Acquisitions = Intent() };
         graph.ValidateReferences(inputs);
@@ -81,45 +83,40 @@ public sealed class ResourceAcquisitionTests
     public void Distinct_protected_import_requests_cannot_be_merged_or_split_into_other_acceptance_groups()
     {
         var firstRequest = Guid.NewGuid(); var secondRequest = Guid.NewGuid();
-        var a = Node(First, ResourceAcquisitionMode.ImportUseAndRetain, "first-import");
-        var b = Node(Second, ResourceAcquisitionMode.ImportUseAndRetain, "second-import");
-        var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain, Input) { ImportGroupId = firstRequest },
-            new(Second, ResourceAcquisitionMode.ImportUseAndRetain, Input) { ImportGroupId = secondRequest }]);
+        var a = Node(First, ResourceAcquisitionMode.Reference, "first-import");
+        var b = Node(Second, ResourceAcquisitionMode.Reference, "second-import");
+        var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Reference, Input) { GroupId = firstRequest },
+            new(Second, ResourceAcquisitionMode.Reference, Input) { GroupId = secondRequest }]);
         var graph = new DurableOperationGraph([a, b]) { Acquisitions = intent };
         Assert.Equal(2, graph.ObservationGroups.Count);
         Assert.Equal(graph, DurableOperationGraphCodec.Decode(DurableOperationGraphCodec.Encode(graph)));
         Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Encode(new([a, b])
         {
             Acquisitions = intent,
-            ObservationGroups = [new("mixed", ResourceAcquisitionMode.ImportUseAndRetain, [a.Id, b.Id])]
+            ObservationGroups = [new("mixed", ResourceAcquisitionMode.Reference, [a.Id, b.Id])]
         }));
-        var coupled = new ResourceAcquisitionIntent(intent.Resources.Select(x => x with { ImportGroupId = firstRequest }));
+        var coupled = new ResourceAcquisitionIntent(intent.Resources.Select(x => x with { GroupId = firstRequest }));
         Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Encode(new([a, b])
         {
             Acquisitions = coupled,
-            ObservationGroups = [new("first", ResourceAcquisitionMode.ImportUseAndRetain, [a.Id]), new("second", ResourceAcquisitionMode.ImportUseAndRetain, [b.Id])]
+            ObservationGroups = [new("first", ResourceAcquisitionMode.Reference, [a.Id]), new("second", ResourceAcquisitionMode.Reference, [b.Id])]
         }));
     }
 
     [Fact]
-    public void Opaque_import_request_survives_codec_and_cannot_authorize_other_acquisition_modes()
+    public void Prepared_group_survives_codec_and_cannot_authorize_another_mode_or_legacy_grant()
     {
         var request = Guid.NewGuid();
-        var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain) { ImportGroupId = request }]);
+        var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Reference, Input) { GroupId = request }]);
         var encoded = ResourceAcquisitionIntentCodec.Encode(intent);
-        Assert.Contains($"\"ImportRequestId\":\"{request:D}\"", encoded, StringComparison.Ordinal);
-        Assert.DoesNotContain("ImportGroupId", encoded, StringComparison.Ordinal);
+        Assert.Contains($"\"GroupId\":\"{request:D}\"", encoded, StringComparison.Ordinal);
         Assert.Equal(intent, ResourceAcquisitionIntentCodec.Decode(encoded));
-        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Reference, Input) { ImportGroupId = request }]));
-        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain) { ImportGroupId = Guid.Empty }]));
-        var capability = OperationContractId.Create("sample.fixture-management/v1");
-        var managed = new ResourceAcquisitionIntent(intent.Resources.Select(x => x with { ManagementCapability = capability }));
-        Assert.NotEqual(intent, managed);
-        Assert.Equal(managed, ResourceAcquisitionIntentCodec.Decode(ResourceAcquisitionIntentCodec.Encode(managed)));
-        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Reference, Input) { ManagementCapability = capability }]));
-        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain, Input) { ManagementCapability = capability }]));
-        Assert.DoesNotContain("ImportRequestId", ResourceAcquisitionIntentCodec.Encode(Intent()), StringComparison.Ordinal);
-        Assert.DoesNotContain("ManagementCapability", ResourceAcquisitionIntentCodec.Encode(intent), StringComparison.Ordinal);
+        Assert.Throws<InvalidDataException>(() => ResourceAcquisitionIntentCodec.Decode(encoded.Replace("\"GroupId\"", "\"ImportRequestId\"", StringComparison.Ordinal)));
+        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Provision) { GroupId = request }]));
+        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Reference, Input) { GroupId = Guid.Empty }]));
+        Assert.Throws<ArgumentException>(() => new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.Reference, Input) { GroupId = request },
+            new(Second, ResourceAcquisitionMode.Adopt, Input) { GroupId = request }]));
+        Assert.Throws<InvalidDataException>(() => ResourceAcquisitionIntentCodec.Decode(encoded.Replace("\"Version\":3", "\"Version\":2", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -140,8 +137,8 @@ public sealed class ResourceAcquisitionTests
         var foreign = Inputs.Providers.Resource(Second) with { Alias = ProviderAlias.Create("foreign"), Instance = ProviderInstanceId.New() };
         var ownedGroup = Guid.NewGuid();
         var credential = new ProtectedCredentialReference(Guid.NewGuid(), new(SecretId.New(), SecretVersionId.New()));
-        var imported = new ResourceAcquisitionRequest(Second, ResourceAcquisitionMode.ImportUseAndRetain, Input, credential)
-        { ImportGroupId = ownedGroup };
+        var imported = new ResourceAcquisitionRequest(Second, ResourceAcquisitionMode.Reference, Input, credential)
+        { GroupId = ownedGroup };
         var inputs = Inputs with
         {
             Providers = new(manifest, Inputs.Environment, [owner, foreign]),
@@ -164,47 +161,8 @@ public sealed class ResourceAcquisitionTests
         var crossProviderGroup = inputs with
         {
             Acquisitions = new([
-            new(First, ResourceAcquisitionMode.ImportUseAndRetain, Input) { ImportGroupId = ownedGroup }, imported])
+            new(First, ResourceAcquisitionMode.Reference, Input) { GroupId = ownedGroup }, imported])
         };
         Assert.Throws<InvalidDataException>(() => projection.Select(crossProviderGroup, First));
     }
-
-    [Fact]
-    public void Management_requires_exact_capability_registration_and_never_admits_delete()
-    {
-        var fixture = new FixtureManagement();
-        var provider = new ProviderAdapterKey("sample/v1", "sample.configuration/v1", "sample.impl/v1");
-        var configuration = new PreparedProviderConfiguration(provider.ProviderKind, new(1, "test"), provider.ImplementationId,
-            provider.ConfigurationContract, 1, "{}", []);
-        var candidate = ManifestCandidatePipeline.Prepare("""
-            {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"sample"},
-            "spec":{"resources":{"first":{"type":"sample.resource/v1","providerRef":"sample.primary","properties":{},"lifecycle":{"deletionPolicy":"delete"}}}}}}
-            """u8.ToArray(), new([new(ResourceTypeId.Create("sample.resource/v1"), "{}")], [], [], []));
-        var deletion = Assert.IsType<ManifestCandidateResult.Valid>(candidate).Candidate.Declaration.Spec.Resources[First];
-        Assert.Equal(ResourceDeletionPolicy.Delete, deletion.DeletionPolicy);
-        var intent = new ResourceAcquisitionIntent([new(First, ResourceAcquisitionMode.ImportUseAndRetain)
-        { ImportGroupId = Guid.NewGuid(), ManagementCapability = fixture.Capability }]);
-        var inputs = Inputs with { Acquisitions = intent };
-        var retained = inputs.Providers.Declaration.Spec.Resources[First];
-        var admission = new DurableActionAdmission(new DurableActionRegistry([fixture], [], managementCapabilities: [fixture]));
-        Assert.True(admission.SupportsManagement(First, retained, provider, inputs, configuration));
-        Assert.False(admission.SupportsManagement(First, deletion, provider, inputs, configuration));
-        Assert.False(admission.SupportsManagement(First, retained, provider with { ImplementationId = "other.impl/v1" }, inputs, configuration));
-        Assert.False(new DurableActionAdmission(new DurableActionRegistry([fixture], [])).SupportsManagement(First, retained, provider, inputs, configuration));
-        Assert.Throws<InvalidOperationException>(() => new DurableActionRegistry([fixture], [], managementCapabilities: [fixture, fixture]));
-    }
-
-    private sealed class FixtureManagement : IDurableActionAdmissionHandler, IResourceManagementCapability
-    {
-        public DurableActionAdmissionKey ImportAdapter { get; } = new(ResourceTypeId.Create("sample.resource/v1"),
-            new ProviderAdapterKey("sample/v1", "sample.configuration/v1", "sample.impl/v1"))
-        { Mode = ResourceAcquisitionMode.ImportUseAndRetain };
-        public OperationContractId Capability { get; } = OperationContractId.Create("sample.fixture-management/v1");
-        public DurableActionExecutionKey Key => new(ImportAdapter, OperationContractId.Create("sample.import/v1"));
-        public bool Validate(ResourceOperationInputs inputs) => true;
-        public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs) => [];
-        public bool Supports(ManifestLocalId resource, NormalizedResource declaration, DurableActionInputReferences provider,
-            PreparedProviderConfiguration configuration) => true;
-    }
-
 }

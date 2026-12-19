@@ -109,8 +109,8 @@ public sealed partial class PostgreSqlPairImportTests
         await using (var unavailable = Services(setup.Connection, configure: s =>
         {
             s.RemoveAll<IDurableResourceReuseVerifier>();
-            s.AddSingleton<IDurableResourceReuseVerifier>(new UnavailableReuse(PostgreSqlImportContracts.Database.Admission));
-            s.AddSingleton<IDurableResourceReuseVerifier>(new UnavailableReuse(PostgreSqlImportContracts.Login.Admission));
+            s.AddSingleton<IDurableResourceReuseVerifier>(new UnavailableReuse(PostgreSqlExistingPairContracts.DatabaseFor(ResourceAcquisitionMode.Reference).Admission));
+            s.AddSingleton<IDurableResourceReuseVerifier>(new UnavailableReuse(PostgreSqlExistingPairContracts.LoginFor(ResourceAcquisitionMode.Reference).Admission));
         }))
         {
             var result = await unavailable.GetRequiredService<DurableGenerationRunner>().RunAsync(next.DeploymentId, next.Generation, default);
@@ -211,16 +211,16 @@ public sealed partial class PostgreSqlPairImportTests
         Assert.Equal(2, await db.OperationOutputs.CountAsync());
         Assert.Equal(2, await db.DurableOperationAttempts.CountAsync());
     }
-    private sealed class CountReuse : IPostgreSqlImportFaultHooks
+    private sealed class CountReuse : IPostgreSqlExistingPairFaultHooks
     {
         public int Count;
         public ValueTask AfterReuseVerificationAsync(CancellationToken token) { Count++; return ValueTask.CompletedTask; }
     }
-    private sealed class CancelReuse(CancellationTokenSource source) : IPostgreSqlImportFaultHooks
+    private sealed class CancelReuse(CancellationTokenSource source) : IPostgreSqlExistingPairFaultHooks
     {
         public ValueTask AfterReuseVerificationAsync(CancellationToken token) { source.Cancel(); return ValueTask.CompletedTask; }
     }
-    private sealed class MutateCapturedInput(Setup setup) : IPostgreSqlImportFaultHooks
+    private sealed class MutateCapturedInput(Setup setup) : IPostgreSqlExistingPairFaultHooks
     {
         public async ValueTask AfterReuseVerificationAsync(CancellationToken token)
         {

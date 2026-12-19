@@ -5,11 +5,11 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Haby.Persistence.PostgreSql;
 
-internal static class ImportedCredentialRefresh
+internal static class ReferencedCredentialRefresh
 {
     internal const string CandidateSlot = "imported-login-replacement";
 
-    internal sealed record Binding(ManifestLocalId Resource, Guid Group, ImportedCredentialReplacementProof Proof);
+    internal sealed record Binding(ManifestLocalId Resource, Guid Group, ReferencedCredentialReplacementProof Proof);
 
     internal static async Task<Binding?> BindAsync(ManifestCatalogDbContext db, DeploymentGenerationRow applied,
         ManifestLocalId resource, ProtectedCredentialReference candidate, CancellationToken token)
@@ -17,14 +17,14 @@ internal static class ImportedCredentialRefresh
         var management = await db.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(row =>
             row.Deployment == applied.DeploymentId && row.Environment == applied.EnvironmentRecordId &&
             row.Application == applied.ApplicationRecordId && row.Resource == resource.Value &&
-            row.Origin == ResourceOrigin.Imported && row.Authority == ResourceLifecycleAuthority.UseAndRetain, token);
+            row.Origin == ResourceOrigin.Referenced && row.Authority == ResourceLifecycleAuthority.ConsumptionOnly, token);
         if (management is null || management.SourceGeneration > applied.Generation) return null;
         var original = management.SourceGeneration == applied.Generation ? applied :
             await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == applied.DeploymentId &&
                 row.Generation == management.SourceGeneration, token);
         var inputs = original.Inputs();
         if (!ResourceContinuity.HasAcquisitionAuthority(management, inputs) ||
-            inputs.Acquisitions.Resource(resource) is not { Credential: { } intake, ImportGroupId: { } group }) return null;
+            inputs.Acquisitions.Resource(resource) is not { Credential: { } intake, GroupId: { } group }) return null;
         var graph = DurableOperationGraphCodec.Decode(original.GraphJson);
         if (graph.Nodes.Where(node => node.ResourceId == resource).ToArray() is not [var producer]) return null;
         var key = new DurableOperationKey(ApplicationDeploymentId.Parse(applied.DeploymentId.ToString()),

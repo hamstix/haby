@@ -190,13 +190,22 @@ public sealed class PostgreSqlApplicationLoginTarget(PostgreSqlDatabaseCreateTar
             }
             // A successful correct password under trust is insufficient. Refuse publication unless
             // an independent wrong-password connection actually receives invalid_password.
-            builder.Password = Guid.NewGuid().ToString("N");
-            await using var wrongSource = new NpgsqlDataSourceBuilder(builder.ConnectionString).UseLoggerFactory(NullLoggerFactory.Instance)
-                .ConfigureTracing(t => t.ConfigureCommandFilter(_ => false).EnablePhysicalOpenTracing(false)).Build();
-            try { await using var wrong = await wrongSource.OpenConnectionAsync(token); return false; }
-            catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.InvalidPassword) { return true; }
+            return await RejectsWrongPasswordAsync(builder, token);
         }
         finally { builder.Password = null; }
+    }
+
+    internal static async Task<bool> RejectsWrongPasswordAsync(NpgsqlConnectionStringBuilder authenticated, CancellationToken token)
+    {
+        var wrong = new NpgsqlConnectionStringBuilder(authenticated.ConnectionString) { Password = Guid.NewGuid().ToString("N") };
+        try
+        {
+            await using var source = new NpgsqlDataSourceBuilder(wrong.ConnectionString).UseLoggerFactory(NullLoggerFactory.Instance)
+                .ConfigureTracing(t => t.ConfigureCommandFilter(_ => false).EnablePhysicalOpenTracing(false)).Build();
+            try { await using var connection = await source.OpenConnectionAsync(token); return false; }
+            catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.InvalidPassword) { return true; }
+        }
+        finally { wrong.Password = null; }
     }
 
     private static async Task<bool> LoggingSupported(NpgsqlConnection connection, CancellationToken token)

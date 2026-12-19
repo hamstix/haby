@@ -19,22 +19,18 @@ internal static class InternalResourceStage
     internal static bool IsInitialCreate(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
         inputs.Configuration is { } configuration && configuration.Manifest.Equals(inputs.Providers.Declaration) &&
         configuration.Manifest.Spec.Resources.Count > 0 && configuration.Manifest.Spec.Components.Values.Any(c => c.Workloads.Count > 0) &&
-        graph.Baseline is null && graph.ReusedResources.Count == 0 && graph.RetainedResources.Count == 0 && graph.Import is null &&
+        graph.Baseline is null && graph.ReusedResources.Count == 0 && graph.RetainedResources.Count == 0 &&
         graph.Nodes.Count > 0 && graph.Nodes.All(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Provision) &&
         inputs.Acquisitions.Resources.All(x => x.Mode == ResourceAcquisitionMode.Provision) &&
         ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
             graph.Nodes.Select(x => x.ResourceId.Value), []);
 
     internal static bool SupportsProtectedAcquisition(ResourceAcquisitionIntent acquisitions) =>
-        (acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain) ||
+        (acquisitions.Resources.Any(x => x.Mode != ResourceAcquisitionMode.Provision && x.GroupId is not null) ||
             acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Reference) &&
             acquisitions.Resources.Any(x => x.Mode == ResourceAcquisitionMode.Provision)) &&
-        acquisitions.Resources.All(x => x.Mode switch
-        {
-            ResourceAcquisitionMode.ImportUseAndRetain => x.ImportGroupId is not null,
-            ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Provision => true,
-            _ => false
-        });
+        acquisitions.Resources.All(x => x.Mode is ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Provision ||
+            x.Mode == ResourceAcquisitionMode.Adopt && x.GroupId is not null);
 
     internal static bool IsInitialAcquisition(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
         SupportsProtectedAcquisition(inputs.Acquisitions) && IsInitialObservation(inputs, graph);
@@ -52,7 +48,7 @@ internal static class InternalResourceStage
         if (inputs.Configuration is not { } configuration || !configuration.Manifest.Equals(inputs.Providers.Declaration) ||
             !configuration.Manifest.Spec.Components.Values.Any(x => x.Workloads.Count > 0) ||
             graph.Baseline is not null || graph.ReusedResources.Count != 0 || graph.RetainedResources.Count != 0 ||
-            graph.Import is not null || graph.Correction is not null || graph.WorkloadUpdate is not null ||
+            graph.Correction is not null || graph.WorkloadUpdate is not null ||
             !graph.Acquisitions.Equals(inputs.Acquisitions) ||
             !ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
                 graph.Nodes.Select(x => x.ResourceId.Value), [])) return false;
@@ -93,7 +89,7 @@ internal static class InternalResourceStage
 
     internal static DurableOperationGraph Project(DurableOperationGraph graph) =>
         new(graph.Nodes, graph.ReusedResources, graph.Baseline, graph.RetainedResources)
-        { Import = graph.Import, Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups };
+        { Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups };
 
     internal static DurablePlanningInputs Structure(DurablePlanningInputs inputs)
     {

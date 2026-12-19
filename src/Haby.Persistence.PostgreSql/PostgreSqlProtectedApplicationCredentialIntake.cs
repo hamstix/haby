@@ -29,7 +29,7 @@ public sealed class PostgreSqlProtectedApplicationCredentialIntake(IDbContextFac
         var environment = Guid.Parse(owner.EnvironmentRecordId.ToString());
         var application = Guid.Parse(owner.ApplicationRecordId.ToString());
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        await ImportMutationGate.LockAsync(db, environment, application, cancellationToken);
+        await AcquisitionMutationGate.LockAsync(db, environment, application, cancellationToken);
         if (!await db.ProtectedCredentialOwners.AsNoTracking().AnyAsync(x => x.Stage == reference.Id &&
             x.Environment == environment && x.Application == application && x.Resource == owner.ResourceLocalId.Value, cancellationToken)) return null;
         var row = await db.ProtectedApplicationCredentials.AsNoTracking().SingleOrDefaultAsync(x => x.Id == reference.Id &&

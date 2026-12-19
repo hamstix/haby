@@ -13,8 +13,7 @@ public sealed partial class ManifestOperatorService
     {
         var token = context.CancellationToken;
         token.ThrowIfCancellationRequested();
-        var groups = new List<(PreparedResourceImportGroup Binding, SecretMaterial? Material)>();
-        var management = new Dictionary<ManifestLocalId, OperationContractId>();
+        var groups = new List<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)>();
         try
         {
             var key = EnvironmentId.Create(request.EnvironmentId);
@@ -82,7 +81,8 @@ public sealed partial class ManifestOperatorService
             {
                 if (correction is not null ||
                     supplied.Provisions.Count + supplied.References.Count > 256 ||
-                    supplied.Imports.Count > 256 || supplied.ProtectedInputs.Count > 256) return Result(PlanningStatus.InvalidRequest);
+                    supplied.ReferenceGroups.Count + supplied.AdoptGroups.Count > 256 || supplied.ProtectedInputs.Count > 256 ||
+                    !KnownAcquisitionFields(supplied)) return Result(PlanningStatus.InvalidRequest);
                 workloadMode = supplied.Workloads?.Mode switch
                 {
                     null => null,
@@ -99,22 +99,16 @@ public sealed partial class ManifestOperatorService
                 foreach (var input in supplied.ProtectedInputs)
                     if (input.Material.Length is < 1 or > 65536 || !protectedInputs.TryAdd(ManifestLocalId.Create(input.Name), input.Material))
                         return Result(PlanningStatus.InvalidRequest);
-                var prepared = new List<(ResourceImportPreparationRequest Request, Google.Protobuf.ByteString? Material)>();
-                foreach (var group in supplied.Imports)
+                var prepared = new List<(ResourceAcquisitionPreparationRequest Request, Google.Protobuf.ByteString? Material)>();
+                foreach (var (group, mode) in supplied.ReferenceGroups.Select(group => (group, ResourceAcquisitionMode.Reference))
+                    .Concat(supplied.AdoptGroups.Select(group => (group, ResourceAcquisitionMode.Adopt))))
                 {
                     if (group.Input is null || group.Resources.Count is < 1 or > 256) return Result(PlanningStatus.InvalidRequest);
                     var selected = group.Resources.Select(ManifestLocalId.Create).ToArray();
                     if (selected.Any(resource => !members.Add(resource)) || members.Count > 256) return Result(PlanningStatus.InvalidRequest);
-                    if (group.Management.Count > selected.Length) return Result(PlanningStatus.InvalidRequest);
-                    foreach (var transfer in group.Management)
-                    {
-                        var resource = ManifestLocalId.Create(transfer.Resource);
-                        if (!selected.Contains(resource) || !management.TryAdd(resource, OperationContractId.Create(transfer.Capability)))
-                            return Result(PlanningStatus.InvalidRequest);
-                    }
                     string? slot = null;
                     Google.Protobuf.ByteString? bytes = null;
-                    var credentialless = group.CredentialModeCase == PlanImportGroup.CredentialModeOneofCase.Credentialless && group.Credentialless;
+                    var credentialless = group.CredentialModeCase == PlanAcquisitionGroup.CredentialModeOneofCase.Credentialless && group.Credentialless;
                     if (!credentialless)
                     {
                         if (group.Credential is not { } credential || !protectedInputs.Remove(ManifestLocalId.Create(credential.InputName), out bytes))
@@ -122,16 +116,17 @@ public sealed partial class ManifestOperatorService
                         slot = ManifestLocalId.Create(credential.Slot).Value;
                     }
                     prepared.Add((new(Guid.CreateVersion7(), environment, revision, Payload(group.Input)!)
-                    { SelectedResources = selected, CredentialSlot = slot, Credentialless = credentialless }, bytes));
+                    { SelectedResources = selected, CredentialSlot = slot, Credentialless = credentialless, Mode = mode }, bytes));
                 }
                 if (protectedInputs.Count != 0) return Result(PlanningStatus.InvalidRequest);
                 if (prepared.Count > 0)
                 {
-                    if (prepared.Any(x => !PrepareResourceImport.Valid(x.Request))) return Result(PlanningStatus.InvalidRequest);
-                    if (prepared.Any(x => !directImportPreparation.Supports(x.Request))) return Result(PlanningStatus.ImportNotSupported);
+                    if (prepared.Any(x => !PrepareResourceAcquisition.Valid(x.Request))) return Result(PlanningStatus.InvalidRequest);
+                    if (prepared.FirstOrDefault(x => !directAcquisitionPreparation.Supports(x.Request)).Request is { } unsupported)
+                        return Result(unsupported.Mode == ResourceAcquisitionMode.Adopt ? PlanningStatus.AdoptNotSupported : PlanningStatus.ReferenceNotSupported);
                     var importMembers = prepared.SelectMany(x => x.Request.SelectedResources!).ToHashSet();
-                    var importPlan = await deploymentAdmission.CreateDirectImportPlanAsync(environment, revision, precondition, acquisitions,
-                        importMembers, PrepareAsync, groups, management, Actor, token, workloadMode);
+                    var importPlan = await deploymentAdmission.CreateDirectPreparedAcquisitionPlanAsync(environment, revision, precondition, acquisitions,
+                        importMembers, PrepareAsync, groups, Actor, token, workloadMode);
                     return await PlanReplyAsync(importPlan, token);
                 }
 
@@ -139,13 +134,12 @@ public sealed partial class ManifestOperatorService
                 {
                     foreach (var group in prepared)
                     {
-                        var binding = await directImportPreparation.ExecuteAsync(group.Request, exactRevision, cancellationToken);
-                        if (binding is not { Status: ResourceImportPreparationStatus.Prepared, Binding: { } accepted })
+                        var binding = await directAcquisitionPreparation.ExecuteAsync(group.Request, exactRevision, cancellationToken);
+                        if (binding is not { Status: ResourceAcquisitionPreparationStatus.Prepared, Binding: { } accepted })
                             return binding.Status switch
                             {
-                                ResourceImportPreparationStatus.InvalidInput => DurablePlanStatus.InvalidInput,
-                                ResourceImportPreparationStatus.RevisionNotFound => DurablePlanStatus.RevisionNotFound,
-                                ResourceImportPreparationStatus.ImportNotSupported => DurablePlanStatus.ImportNotSupported,
+                                ResourceAcquisitionPreparationStatus.InvalidInput => DurablePlanStatus.InvalidInput,
+                                ResourceAcquisitionPreparationStatus.UnsupportedMode => group.Request.Mode == ResourceAcquisitionMode.Adopt ? DurablePlanStatus.AdoptNotSupported : DurablePlanStatus.ReferenceNotSupported,
                                 _ => DurablePlanStatus.PlanInputUnavailable
                             };
                         var bytes = group.Material?.ToByteArray();
@@ -157,7 +151,7 @@ public sealed partial class ManifestOperatorService
             }
             if (workloadMode is not null && acquisitions is { Resources.Count: 0 } && groups.Count == 0)
                 acquisitions = null;
-            var result = await deploymentAdmission.CreateDirectPlanAsync(environment, revision, precondition, acquisitions, groups, management,
+            var result = await deploymentAdmission.CreateDirectPlanAsync(environment, revision, precondition, acquisitions, groups,
                 correction, Actor, token, workloadMode);
             return await PlanReplyAsync(result, token);
         }
@@ -167,6 +161,29 @@ public sealed partial class ManifestOperatorService
         {
             foreach (var group in groups) group.Material?.Dispose();
         }
+    }
+
+    private static bool KnownAcquisitionFields(DirectPlanAcquisitions supplied)
+    {
+        // An older acquisition field must never disappear into the Provision defaults.
+        var known = new DirectPlanAcquisitions
+        {
+            Provisions = { supplied.Provisions },
+            References = { supplied.References },
+            ReferenceGroups = { supplied.ReferenceGroups },
+            AdoptGroups = { supplied.AdoptGroups },
+            ProtectedInputs = { supplied.ProtectedInputs },
+            Workloads = supplied.Workloads
+        };
+        if (!known.Equals(supplied)) return false;
+        foreach (var group in supplied.ReferenceGroups.Concat(supplied.AdoptGroups))
+        {
+            var closed = new PlanAcquisitionGroup { Resources = { group.Resources }, Input = group.Input };
+            if (group.CredentialModeCase == PlanAcquisitionGroup.CredentialModeOneofCase.Credential) closed.Credential = group.Credential;
+            else if (group.CredentialModeCase == PlanAcquisitionGroup.CredentialModeOneofCase.Credentialless) closed.Credentialless = group.Credentialless;
+            if (!closed.Equals(group)) return false;
+        }
+        return true;
     }
 
     private async Task<PlanningReply> PlanReplyAsync(DurablePlanResult result, CancellationToken token)
@@ -186,7 +203,7 @@ public sealed partial class ManifestOperatorService
                 DurablePlanStatus.UnsupportedShape => PlanningStatus.UnsupportedShape,
                 DurablePlanStatus.ConfigurationRefused => PlanningStatus.ConfigurationRefused,
                 DurablePlanStatus.PlanInputUnavailable => PlanningStatus.PlanInputUnavailable,
-                DurablePlanStatus.ImportNotSupported => PlanningStatus.ImportNotSupported,
+                DurablePlanStatus.AdoptNotSupported => PlanningStatus.AdoptNotSupported,
                 DurablePlanStatus.ReferenceNotSupported => PlanningStatus.ReferenceNotSupported,
                 DurablePlanStatus.DeploymentPending => PlanningStatus.DeploymentPending,
                 DurablePlanStatus.NoAppliedDeployment => PlanningStatus.NoAppliedDeployment,
@@ -196,6 +213,8 @@ public sealed partial class ManifestOperatorService
                 await deploymentAdmission.FindPlanAsync(result.Plan.Id, token)
                     ?? throw new InvalidOperationException("Committed Plan was not found."), token)
         };
+        if (result.AcquisitionRefusal is { } refusal)
+            reply.AcquisitionModeRefusal = new() { ResourceId = refusal.Resource.Value, ReferenceAvailable = refusal.ReferenceAvailable };
         if (result.ConfigurationReport is { } report)
             reply.ConfigurationErrorCodes.AddRange(report.Diagnostics.Select(x => x.Code).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
         return reply;
@@ -376,9 +395,6 @@ public sealed partial class ManifestOperatorService
             { PermissionId = x.Permission.ToString(), BindingId = x.Binding.ToString(), RevisionId = x.Revision.ToString(), Revoked = x.Status == "Revoked" }));
             result.Correction = review;
         }
-        result.ResourceManagement.AddRange(value.Inputs.Acquisitions.Resources.Where(x => x.ManagementCapability is not null &&
-            value.Graph.Nodes.Any(n => n.ResourceId == x.Resource)).Select(x => new PlannedResourceManagement
-            { Resource = x.Resource.Value, Capability = x.ManagementCapability!.Value }));
         result.WorkloadAdoption.AddRange(value.Graph.AdoptionProof.Select(x => new AcquisitionPayload { Format = x.Format, Json = x.Json }));
         result.ProviderInputs.AddRange(ProviderInputSummaries(value.Inputs));
         result.Operations.AddRange(OperationSummaries(value.Graph));

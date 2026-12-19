@@ -73,7 +73,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         if (configuration.Exports.Count > 0)
         {
             if (await CaptureExportsAsync(db, inputs.Environment, configuration.Manifest, token) is not { } current ||
-                !configuration.Exports.SequenceEqual(current))
+                !configuration.Exports.SequenceEqual(current) ||
+                !await PostgreSqlConfigurationApplicationAuthorization.HasExportUsesAsync(db, inputs.Environment, configuration, token))
                 return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
         }
 

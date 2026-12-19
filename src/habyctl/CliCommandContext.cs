@@ -89,7 +89,8 @@ internal sealed partial class CliCommandContext(
         bool stdin, CancellationToken token)
     {
         if (acquisitionPath is not null) request.Acquisitions = await CliResourceAcquisitions.ReadDirectAsync(acquisitionPath, token);
-        var credentials = request.Acquisitions?.Imports.Where(x => x.Credential is not null).Select(x => x.Credential.InputName).ToArray() ?? [];
+        var credentials = request.Acquisitions is { } acquisitions ? acquisitions.ReferenceGroups.Concat(acquisitions.AdoptGroups)
+            .Where(x => x.Credential is not null).Select(x => x.Credential.InputName).ToArray() : [];
         if (stdin && credentials.Length != 1) throw new InvalidDataException("--stdin requires exactly one protected input.");
         var copies = new List<byte[]>(credentials.Length);
         try

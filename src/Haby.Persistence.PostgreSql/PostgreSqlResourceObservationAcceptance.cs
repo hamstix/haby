@@ -47,35 +47,35 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
             var identity = await db.DeploymentGenerations.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == first.Generation.Value)
                 .Select(x => new { x.EnvironmentRecordId, x.ApplicationRecordId }).SingleOrDefaultAsync(cancellationToken);
             if (identity is null) return new(ResourceObservationAcceptanceStatus.InputUnavailable);
-            await ImportMutationGate.LockAsync(db, identity.EnvironmentRecordId, identity.ApplicationRecordId, cancellationToken);
+            await AcquisitionMutationGate.LockAsync(db, identity.EnvironmentRecordId, identity.ApplicationRecordId, cancellationToken);
             await DurableAggregateCompletion.LockAsync(db, deployment, cancellationToken);
             var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == first.Generation.Value, cancellationToken);
             if (source is null) return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             var inputs = source.Inputs();
             var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
             var registry = registryFactory();
+            var admission = new DurableActionAdmission(registry);
             var group = graph.ObservationGroups.SingleOrDefault(x => x.Operations.Contains(first.OperationId));
             if (group is null ||
                 DurableOperationGraphCodec.Fingerprint(inputs, graph) != source.Fingerprint ||
                 !group.Operations.ToHashSet().SetEquals(acceptance.Operations.Select(x => x.Key.OperationId)) ||
                 group.Operations.Count != acceptance.Operations.Count ||
                 acceptance.Operations.Any(x => x.Key.DeploymentId != first.DeploymentId || x.Key.Generation != first.Generation) ||
-                !new DurableActionAdmission(registry).Supports(graph)) return new(ResourceObservationAcceptanceStatus.InputUnavailable);
+                !admission.Supports(graph)) return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             var reintroducedReference = source.InternalEffects && group.Mode == ResourceAcquisitionMode.Reference &&
                 InternalResourceStage.HasReferenceReintroductions(inputs, graph);
             if (reintroducedReference) _ = await InternalGenerationAuthority.RequireStageAsync(db, source, cancellationToken);
-            if (graph.Baseline is not null && (group.Mode != ResourceAcquisitionMode.Reference &&
-                (group.Mode != ResourceAcquisitionMode.ImportUseAndRetain || graph.Nodes.Where(x => group.Operations.Contains(x.Id)).Any(x => inputs.Acquisitions.Resource(x.ResourceId).ImportGroupId is null)) ||
+            if (graph.Baseline is not null && (group.Mode == ResourceAcquisitionMode.Adopt && graph.Nodes.Where(x => group.Operations.Contains(x.Id)).Any(x => inputs.Acquisitions.Resource(x.ResourceId).GroupId is null) ||
                 !reintroducedReference && inputs.Providers.Declaration.Spec.Components.Values.Any(x => x.Workloads.Count != 0) ||
                 !await ResourceContinuity.ValidateAsync(db, deployment, graph, cancellationToken) ||
                 !await ResourceProviderDispatch.ValidateCreationAsync(db,
                     reintroducedReference ? InternalResourceStage.Project(inputs) : inputs,
                     reintroducedReference ? InternalResourceStage.Project(graph) : graph,
-                    codecs, new DurableActionAdmission(registry), cancellationToken)))
+                    codecs, admission, cancellationToken)))
                 return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             groupId = group.Id;
             var members = graph.Nodes.Where(x => group.Operations.Contains(x.Id)).ToArray();
-            if (group.Mode == ResourceAcquisitionMode.Reference && members.Any(x => registry.Find(x.Action) is not IReadOnlyResourceObservationHandler))
+            if (members.Any(x => registry.Find(x.Action) is not IReadOnlyResourceObservationHandler))
                 return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             var resources = members.Select(x => x.ResourceId).Distinct().ToArray();
             var associations = await db.ResourceManagement.AsNoTracking().Where(x => x.Deployment == deployment && x.SourceGeneration == source.Generation &&
@@ -103,13 +103,12 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
                 ? ResourceObservationAcceptanceStatus.Existing : ResourceObservationAcceptanceStatus.Conflict);
             if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == deployment && x.DesiredGeneration == source.Generation, cancellationToken))
                 return new(ResourceObservationAcceptanceStatus.Conflict);
-            if (group.Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
-                ImportAdmissionAuthority.HasCredentiallessRequest(inputs.Acquisitions.Resources) &&
-                !await ImportAdmissionAuthority.HasCurrentCredentiallessAuthorityAsync(db, source, inputs, cancellationToken))
+            var grouped = members.Any(node => inputs.Acquisitions.Resource(node.ResourceId).GroupId is not null);
+            if (grouped && AcquisitionAdmissionAuthority.HasCredentiallessRequest(inputs.Acquisitions.Resources) &&
+                !await AcquisitionAdmissionAuthority.HasCurrentCredentiallessAuthorityAsync(db, source, inputs, cancellationToken))
                 return new(ResourceObservationAcceptanceStatus.Conflict);
-            if (group.Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
-                !await ImportAdmissionAuthority.OwnsInputsAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId,
-                    new(inputs.Acquisitions.Resources.Where(x => x.Mode == ResourceAcquisitionMode.ImportUseAndRetain).Select(x => new ResourceImportRequest(x.Resource, x.Input!, x.Credential))), cancellationToken))
+            if (grouped && !await AcquisitionAdmissionAuthority.OwnsInputsAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId,
+                    new(inputs.Acquisitions.Resources.Where(x => x.GroupId is not null).Select(x => new ResourceObservationMemberInput(x.Resource, x.Input!, x.Credential))), cancellationToken))
                 return new(ResourceObservationAcceptanceStatus.Conflict);
             var expectedCredentials = inputs.Acquisitions.Resources.Where(x => resources.Contains(x.Resource) && x.Credential is not null).ToArray();
             if (acceptance.Credentials.Count != expectedCredentials.Length || acceptance.Credentials.Any(x =>
@@ -118,6 +117,14 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
             if (acceptance.Reservations.Any(x => x.EnvironmentRecordId != inputs.Environment || x.ApplicationRecordId != inputs.Revision.ApplicationRecordId ||
                 !members.Any(n => n.ResourceId == x.ResourceLocalId) || inputs.Providers.Resource(x.ResourceLocalId).Instance != x.ProviderInstanceId ||
                 x.Namespace.Length is < 1 or > 128 || x.Value.Length is < 1 or > 512 || x.Namespace.Contains('\0') || x.Value.Contains('\0'))) return new(ResourceObservationAcceptanceStatus.InputUnavailable);
+            if (group.Mode == ResourceAcquisitionMode.Adopt)
+                foreach (var resource in resources)
+                {
+                    var key = members.First(member => member.ResourceId == resource).Action.Admission;
+                    var provider = new ProviderAdapterKey(key.ProviderKind.Value, key.ConfigurationContract.Value, key.ImplementationId.Value);
+                    if (admission.PlannedName(inputs, resource, provider) is { } planned && !acceptance.Reservations.Contains(planned))
+                        return new(ResourceObservationAcceptanceStatus.InputUnavailable);
+                }
             // All-member prerequisites and active authority also govern direct acceptance calls.
             foreach (var association in associations)
                 if (!await ResourceObservationReceiptIntegrity.IsActiveAsync(db, association.Id, cancellationToken))

@@ -60,7 +60,7 @@ public sealed class ExactDurableOperationExecutor(IDurableOperationJournal journ
     {
         var operation = await journal.FindAsync(key, cancellationToken);
         if (operation is null) return DurableExecutionResult.NotFound();
-        var readOnlyImport = operation.Node.Action.Admission.Mode is ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Reference &&
+        var readOnlyImport = operation.Node.Action.Admission.Mode is ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Adopt &&
             registry.Find(operation.Node.Action) is IReadOnlyResourceObservationHandler observational &&
             registry.MatchesEvidence(operation.Node) && observational.Supports(operation.Node);
         if (operation.State == DurableOperationState.Dispatching && !readOnlyImport &&
@@ -93,7 +93,8 @@ public sealed class ExactDurableOperationExecutor(IDurableOperationJournal journ
         // Admission metadata is not execution capability. Refuse the whole required graph
         // before any effect if even one mandatory exact handler is absent or cannot decode it.
         if (progress.Nodes.Any(n => registry.Find(n.Operation.Node.Action) is null ||
-            n.Operation.Node.Action.Admission.Mode == ResourceAcquisitionMode.Reference && registry.Find(n.Operation.Node.Action) is not IReadOnlyResourceObservationHandler))
+            n.Operation.Node.Action.Admission.Mode is ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Adopt &&
+            registry.Find(n.Operation.Node.Action) is not IReadOnlyResourceObservationHandler))
             return new(DurableExecutionOutcome.HandlerUnavailable, operation);
         if (progress.Nodes.Any(n => !registry.MatchesEvidence(n.Operation.Node) || registry.Find(n.Operation.Node.Action)!.Supports(n.Operation.Node) != true))
             return new(DurableExecutionOutcome.InputUnavailable, operation);

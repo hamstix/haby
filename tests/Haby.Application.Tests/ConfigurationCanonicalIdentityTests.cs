@@ -60,7 +60,7 @@ public sealed class ConfigurationCanonicalIdentityTests
         ["profile"] = "f4d81e7a319e49f6543dbb53f06a37f8e1adb1b25bfe1f4c4e30ceeb0124a690",
         ["declaration"] = "67fa158af1d23f25ff38fdb593c6f75a7256d481b09b2bdb57be7f41dab034ab",
         ["providers"] = "e0f63ba8287a6e5362dd87ac127a4f8969b75c12ac22e51df2e629c8bab8dfa9",
-        ["planning"] = "645882ae33a694539d1fb4878d9f9bc3c2189f91e4c464826265ebbebf31393d",
+        ["planning"] = "b5b3ad085b41ab371b2f0298aee03399019bccfeb9b813f187b0aebfe4abfd0f",
         ["pins"] = "9c2af1b59c5190890ee60c51c5c4474df9f4504c3a848f630447a6d24c29b065",
     };
 }
