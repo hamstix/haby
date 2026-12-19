@@ -184,6 +184,8 @@ public sealed partial class OperatorHostIntegrationTests
                         Assert.Equal(Haby.Operator.Contracts.ReconfigureImpactAction.Blocked, Assert.Single(denied.Applications).Action);
                         Assert.Contains("shared-authority-unavailable", Assert.Single(denied.Applications).Reasons);
                         Assert.DoesNotContain("sample-shared-test-material", denied.ToString());
+                        diagnostic.At(PublicReferenceCheckpoint.Setup);
+                        await ConfirmAnonymousReference(client, delivery, connection);
                     }
                     diagnostic.At(PublicReferenceCheckpoint.Stop);
                     await child.SendAsync("stop");
@@ -193,6 +195,67 @@ public sealed partial class OperatorHostIntegrationTests
                 });
             }
         });
+    }
+
+    private static async Task ConfirmAnonymousReference(ManifestOperator.ManifestOperatorClient client,
+        ConfigurationDelivery.ConfigurationDeliveryClient delivery, string connection)
+    {
+        Assert.Equal(SecretStatus.Created, (await client.CreateSecretAsync(new()
+        {
+            Environment = "pilot",
+            Name = "sample-system-only",
+            Purpose = "SharedApplicationCredential",
+            RequestId = Guid.NewGuid().ToString(),
+            Material = ByteString.CopyFromUtf8("sample-system-test-material")
+        })).Status);
+        var declaration = JsonNode.Parse(ReferenceProvider)!;
+        declaration["metadata"]!["name"] = "sample-anonymous";
+        declaration["spec"]!["secretRefs"]!.AsObject().Remove("application");
+        declaration["spec"]!["secretRefs"]!["system"]!["secretName"] = "sample-system-only";
+        declaration["spec"]!["properties"]!["Authentication"] = "password";
+        Assert.Equal(ProviderStatus.ConfigurationUnavailable, (await client.ApplyProviderAsync(new() { Declaration = ByteString.CopyFromUtf8(declaration.ToJsonString()) })).Status);
+        declaration["spec"]!["properties"]!["Authentication"] = "anonymous";
+        var applied = await client.ApplyProviderAsync(new() { Declaration = ByteString.CopyFromUtf8(declaration.ToJsonString()) });
+        Assert.Equal(ProviderStatus.Created, applied.Status);
+        Assert.Equal(ProviderAccessStatus.Changed, (await client.SetProviderAliasAsync(new()
+        {
+            Environment = "pilot",
+            Alias = "sample.anonymous",
+            ExpectedAbsent = true,
+            Target = new() { Name = "sample-anonymous", Revision = 1 }
+        })).Status);
+        var envelope = ReferenceEnvelope("reference-anonymous");
+        var spec = envelope["manifest"]!["spec"]!;
+        spec["resources"]!.AsObject().Remove("right");
+        spec["resources"]!["left"]!["providerRef"] = "sample.anonymous";
+        spec["components"]!.AsObject().Remove("worker");
+        var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(envelope.ToJsonString()) });
+        Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+        var revision = imported.Created.Revision.Reference;
+        var request = ReferenceChange(revision);
+        request.Acquisitions.References.RemoveAt(1);
+        var (commit, execution) = await ConfirmReference(client, revision, request);
+        Assert.Equal(ConfigurationApplicationStatus.Succeeded, (await client.MaterializeApplicationConfigurationAsync(new()
+        { Environment = "pilot", ApplicationId = "reference-anonymous" })).Status);
+        var grant = await client.CreateConfigurationAccessAsync(new()
+        {
+            Selector = new() { Environment = "pilot", ApplicationId = "reference-anonymous", ComponentId = "api", DocumentId = "settings" }
+        });
+        Assert.Equal(ConfigurationAccessStatus.Created, grant.Status);
+        var delivered = await delivery.DeliverAsync(new() { RevisionId = grant.Grant.Document.RevisionId },
+            new Metadata { { "authorization", "Bearer " + grant.Credential } });
+        using var json = JsonDocument.Parse(delivered.Json.Memory);
+        var access = json.RootElement.GetProperty("Access"u8);
+        Assert.Equal("https://service.example.invalid/", access.GetProperty("endpoint"u8).GetString());
+        Assert.Equal("api", access.GetProperty("label"u8).GetString());
+        Assert.False(access.TryGetProperty("credential"u8, out _));
+        var bindings = await client.GetSharedCredentialBindingsAsync(new() { Environment = "pilot", ProviderInstanceId = applied.Provider.InstanceId, Revision = 1 });
+        Assert.Equal("SystemAccess", Assert.Single(bindings.Bindings).Use);
+        var before = await ReferenceSnapshot(connection);
+        var replay = await client.ExecuteGenerationAsync(new() { DeploymentId = commit.DeploymentId, Generation = commit.Generation });
+        Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, replay.Status);
+        Assert.Equal(execution, replay.ExecutionId);
+        Assert.Equal(before, await ReferenceSnapshot(connection));
     }
 
     private static readonly string ReferenceProvider = """
@@ -233,9 +296,9 @@ public sealed partial class OperatorHostIntegrationTests
         return request;
     }
     private static async Task<(DurableCommitSummary Commit, string ExecutionId)> ConfirmReference(
-        ManifestOperator.ManifestOperatorClient client, RevisionReference revision)
+        ManifestOperator.ManifestOperatorClient client, RevisionReference revision, CreatePlanRequest? request = null)
     {
-        var plan = await client.CreatePlanAsync(ReferenceChange(revision));
+        var plan = await client.CreatePlanAsync(request ?? ReferenceChange(revision));
         Assert.Equal(PlanningStatus.Planned, plan.Status);
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
         var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });

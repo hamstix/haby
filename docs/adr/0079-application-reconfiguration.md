@@ -71,6 +71,19 @@ whose timeout is explicitly set to 15 or whose documents omit the field.
 If one of two required secrets is revoked, block delivery of the entire
 affected document. Never treat missing authority as an unchanged value.
 
+For [#450](https://github.com/hamstix/haby/issues/450), compare the Applied
+selection with the proposed selection under [ADR-081](0081-resource-acquisition.md).
+Each uses its own frozen Provider revision. Replay retains the original
+selection and checks current authorization. Reject stale Plans. Reuse the
+existing batch reads and avoid a Provider lookup per Binding.
+
+For example, switching from anonymous access to password authentication adds
+one required slot. Switching back removes the field and its dependency from
+the new generation. Later password rotation must leave this recipient alone.
+Preview reports impact without reading secret values. Only explicit
+reconfiguration applies changes, with no reacquisition or automatic restart
+on a Provider edit.
+
 | Analysis result | Disposition |
 | --- | --- |
 | Current | No effective change or required pin update. Preserve ordinary no-op semantics. |

@@ -154,6 +154,32 @@ internal static partial class WorkloadUpdateInputs
         successor.Remove("connections");
         baseline.Remove("exportSources");
         successor.Remove("exportSources");
+        // A Provider refresh may change its own selected delivery slots. Preserve every
+        // other frozen renderer field, and normalize only the matching dynamic pin.
+        var oldPins = baseline["renderPins"]!.AsArray();
+        var newPins = successor["renderPins"]!.AsArray();
+        if (oldPins.Count == newPins.Count)
+            for (var index = 0; index < before.RenderPins.Count; index++)
+            {
+                var oldPin = before.RenderPins[index];
+                var newPin = after.RenderPins[index];
+                if (oldPin.SharedDeliveryFacts is null || newPin.SharedDeliveryFacts is null ||
+                    oldPin.Component != newPin.Component || oldPin.Request != newPin.Request || oldPin.ResourceLocalId != newPin.ResourceLocalId ||
+                    oldPin.ProducerAction != newPin.ProducerAction) continue;
+                var oldRequest = before.Layouts.Single(layout => layout.Component == oldPin.Component).BindingRequests[oldPin.Request];
+                var newRequest = after.Layouts.Single(layout => layout.Component == newPin.Component).BindingRequests[newPin.Request];
+                var oldExport = before.ExportFor(oldRequest.Binding.Target);
+                var newExport = after.ExportFor(newRequest.Binding.Target);
+                var changed = oldExport is null && newExport is null &&
+                    previous.Providers.Resource(oldPin.ResourceLocalId).Configuration != target.Providers.Resource(newPin.ResourceLocalId).Configuration ||
+                    oldExport is not null && newExport is not null && oldExport.SameProducer(newExport) && oldExport.Delivery.Revision != newExport.Delivery.Revision;
+                if (!changed) continue;
+                foreach (var pin in new[] { oldPins[index]!.AsObject(), newPins[index]!.AsObject() })
+                {
+                    pin.Remove("sharedDeliveryFacts");
+                    pin.Remove("sharedApplicationDeliverySlots");
+                }
+            }
         return Canonical(baseline) == Canonical(successor);
     }
 

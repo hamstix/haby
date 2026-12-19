@@ -117,8 +117,20 @@ output without a synthetic account Resource.
 
 One Binding may select zero, one or several named shared ApplicationDelivery
 credentials alongside selected nonsecret Provider settings and a confirmed
-Resource output. The renderer declares its exact selection from normalized
-options. Each deferred field binds its own immutable Provider revision, slot,
+Resource output. Under [#450](https://github.com/hamstix/haby/issues/450)
+the adapter selects slots from the producer action, effective normalized
+options and the required non-secret settings of the exact frozen Provider
+revision. Only the Provider determines its authentication mode. A Binding
+or Profile cannot override it. The same registration and action can serve
+different modes without changing the manifest or acquiring a new Resource.
+
+Selection is deterministic and performs no I/O. Use the existing frozen
+inputs and render pin. Never pass secret bytes to the selector or copy the
+entire Provider configuration into the pin. A valid empty selection permits
+ordinary local delivery. An unknown mode or a missing required slot fails
+closed. Require an exact match between selected and rendered slots.
+
+Each deferred field binds its own immutable Provider revision, slot,
 use and SecretRef version; the complete document is authorized before any
 material read. Reordering declarations has no meaning. Missing, revoked,
 ambiguous, system-only or cross-scope inputs cannot produce partial delivery.

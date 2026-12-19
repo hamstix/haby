@@ -114,7 +114,8 @@ public sealed partial class PostgreSqlReconfigureImpact
         foreach (var pin in item.Snapshot.RenderPins.Where(pin => pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference || pin.SharedApplicationDeliverySlots.Length != 0))
         {
             var request = item.Snapshot.Layouts.Single(layout => layout.Component == pin.Component).BindingRequests[pin.Request];
-            if (request.Binding.Target is not NormalizedLocalResourceTarget) continue;
+            if (request.Binding.Target is not NormalizedLocalResourceTarget ||
+                pin.SharedDeliveryFacts is not null && pin.SharedApplicationDeliverySlots.Length == 0 && !pin.ProtectedReferenceCredential) continue;
             var provider = item.Inputs.Providers.Resource(pin.ResourceLocalId);
             if (!SameProvider(provider, aliases.GetValueOrDefault(provider.Alias.Value))) continue;
             var confirmed = FindConfirmed(db, item, pin.ResourceLocalId, pin.OutputContract, origins, evidence);

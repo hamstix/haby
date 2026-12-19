@@ -68,6 +68,51 @@ internal static class ResourceProviderDispatch
         return result;
     }
 
+    // Export selection and impact use the same validated exact revision rows in a bounded batch.
+    internal static async Task<IReadOnlyDictionary<(Guid Provider, long Revision), PreparedProviderConfiguration>> CaptureSelectionAsync(
+        ManifestCatalogDbContext db, EnvironmentRecordId environment, IEnumerable<(Guid Provider, long Revision)> requested,
+        IEnumerable<IProviderConfigurationCodec> codecs, CancellationToken token)
+    {
+        var keys = requested.Distinct().ToArray();
+        if (keys.Length == 0) return new Dictionary<(Guid, long), PreparedProviderConfiguration>();
+        var providers = keys.Select(key => key.Provider).ToArray();
+        var revisions = keys.Select(key => key.Revision).ToArray();
+        var scope = Guid.Parse(environment.ToString());
+        var exact = db.ProviderConfigurationRevisions.FromSqlInterpolated($"""
+            SELECT revision.* FROM unnest({providers}, {revisions}) AS requested(provider_id, revision_number)
+            JOIN provider_configuration_revisions AS revision ON revision.provider_instance_id = requested.provider_id
+                AND revision.revision_number = requested.revision_number
+            """).AsNoTracking().Where(row => row.EnvironmentRecordId == scope && row.IsSealed);
+        var records = await (from revision in exact
+                             join owner in db.ProviderInstances.AsNoTracking() on new { revision.ProviderInstanceId, revision.EnvironmentRecordId }
+                                 equals new { ProviderInstanceId = owner.Id, owner.EnvironmentRecordId }
+                             select new { revision, owner.ProviderKindId }).ToArrayAsync(token);
+        var references = (await (from reference in db.ProviderRevisionSecretRefs.AsNoTracking()
+                                 join revision in exact on new { reference.ProviderInstanceId, reference.RevisionNumber, reference.EnvironmentRecordId }
+                                     equals new { revision.ProviderInstanceId, revision.RevisionNumber, revision.EnvironmentRecordId }
+                                 select reference).ToArrayAsync(token)).ToLookup(row => (row.ProviderInstanceId, row.RevisionNumber));
+        var prepared = new Dictionary<(Guid Provider, long Revision), PreparedProviderConfiguration>();
+        foreach (var record in records)
+        {
+            var row = record.revision;
+            var matches = codecs.Where(codec => codec.ProviderKindId == record.ProviderKindId && codec.ShapeId == row.ConfigurationShapeId &&
+                codec.PayloadFormatVersion == row.PayloadFormatVersion).Take(2).ToArray();
+            if (matches is not [var codec]) continue;
+            PreparedProviderConfiguration configuration;
+            try { configuration = codec.Encode(codec.Decode(row.PayloadJson)); }
+            catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.Text.Json.JsonException or FormatException or InvalidDataException)
+            { continue; }
+            var expected = references[(row.ProviderInstanceId, row.RevisionNumber)].ToArray();
+            if (configuration.ProviderKindId != record.ProviderKindId || configuration.ShapeId != row.ConfigurationShapeId ||
+                configuration.PayloadFormatVersion != row.PayloadFormatVersion || configuration.ImplementationId != row.ImplementationId ||
+                configuration.PayloadJson != row.PayloadJson || configuration.SecretReferences.Count != expected.Length ||
+                configuration.SecretReferences.Any(reference => !expected.Any(item => item.Slot == reference.Slot &&
+                    item.SecretId.ToString() == reference.Reference.SecretId.ToString() && item.SecretVersionId.ToString() == reference.Reference.SecretVersionId.ToString()))) continue;
+            prepared.Add((row.ProviderInstanceId, row.RevisionNumber), configuration);
+        }
+        return prepared;
+    }
+
     internal static async Task<bool> ValidateCreationAsync(ManifestCatalogDbContext db, DurablePlanningInputs inputs,
         DurableOperationGraph graph, IEnumerable<IProviderConfigurationCodec> codecs, DurableActionAdmission admission, CancellationToken token, bool joinFrozen = false)
     {

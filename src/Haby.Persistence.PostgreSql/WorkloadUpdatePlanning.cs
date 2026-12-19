@@ -81,7 +81,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         var afterConfiguration = inputs.Configuration!;
         var compareOutputs = !beforeConfiguration.Connections.SequenceEqual(afterConfiguration.Connections) ||
             !beforeConfiguration.Exports.SequenceEqual(afterConfiguration.Exports) ||
-            !beforeConfiguration.RenderPins.Select(pin => pin.Options).SequenceEqual(afterConfiguration.RenderPins.Select(pin => pin.Options));
+            !beforeConfiguration.RenderPins.Select(pin => (pin.Options, pin.SharedDeliveryFacts)).SequenceEqual(
+                afterConfiguration.RenderPins.Select(pin => (pin.Options, pin.SharedDeliveryFacts)));
         var confirmedOutputs = compareOutputs
             ? await ReadComparisonOutputsAsync(db, owner.Id, graph, beforeConfiguration, token) : [];
         ExternalOperationOutput? OriginalOutput(ConfigurationRenderPin pin, ApplicationExportSource? export)

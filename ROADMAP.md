@@ -71,7 +71,7 @@ Batch catalog reads and measure repeated work before adding infrastructure.
 are complete. The remaining work follows [ADR-080](docs/adr/0080-installed-application-lifecycle.md),
 [ADR-081](docs/adr/0081-resource-acquisition.md) and [ADR-082](docs/adr/0082-provider-neutral-operator-cli.md).
 
-Resource acquisition is the first priority. Keep Resource в†’ Binding.
+Keep the Resource-to-Binding model across acquisition and reconfiguration.
 Omitted first acquisition requests Provision. Adopt and Reference are always
 explicit per Resource or exact group, including access-only types. One
 ProviderInstance may serve different modes concurrently. Reuse existing
@@ -83,13 +83,14 @@ Verify database provisioning with a shared application login and no account chan
 | --- | --- | --- |
 | 1 | [#445](https://github.com/hamstix/haby/issues/445) Resource acquisition | Unify use-only attachments under Reference. Prove equivalent management for Provision and Adopt without upgrading existing rights. |
 | 2 | [#448](https://github.com/hamstix/haby/issues/448) Provider-neutral habyctl | Retire database-only preview and duplicate recovery paths after verifying callers and guarantees. Validate placement kinds through registered adapters. |
-| 3 | [#425](https://github.com/hamstix/haby/issues/425) Stop, Start and Restart | Save live desired replicas once. Update at zero, allow external migrations and explicitly resume the updated version with the same stop reference. |
-| 4 | [#422](https://github.com/hamstix/haby/issues/422) Deployment changes | Separate scaling and policy edits from template rollouts. Preserve UID and unchanged configuration delivery. |
-| 5 | [#424](https://github.com/hamstix/haby/issues/424) Release composition | Add, change and retire members together, including the first and last Workload. Preserve peers and retire obsolete access safely. |
-| 6 | [#426](https://github.com/hamstix/haby/issues/426) Uninstall and reinstall | Preview effects, protect consumers, retain data and reconnect with fresh grants. |
-| 7 | [#427](https://github.com/hamstix/haby/issues/427) Operator walkthrough | Run one public CLI scenario on disposable PostgreSQL and Kubernetes, including interruption and recovery. No purge prerequisite. |
-| 8 | [#440](https://github.com/hamstix/haby/issues/440) Resource deletion policy and purge | Default to Retain. Guard explicit purge and supported automatic deletion against live use and concurrent claims. |
-| 9 | [#441](https://github.com/hamstix/haby/issues/441) PostgreSQL deletion and Provider guide | Implement verified physical deletion for eligible provisioned and adopted assets and document the adapter contract. |
+| 3 | [#450](https://github.com/hamstix/haby/issues/450) Conditional shared secrets | Select zero or more slots from frozen Provider settings without changing the manifest. Reconfigure only affected recipients. |
+| 4 | [#425](https://github.com/hamstix/haby/issues/425) Stop, Start and Restart | Save live desired replicas once. Update at zero, allow external migrations and explicitly resume the updated version with the same stop reference. |
+| 5 | [#422](https://github.com/hamstix/haby/issues/422) Deployment changes | Separate scaling and policy edits from template rollouts. Preserve UID and unchanged configuration delivery. |
+| 6 | [#424](https://github.com/hamstix/haby/issues/424) Release composition | Add, change and retire members together, including the first and last Workload. Preserve peers and retire obsolete access safely. |
+| 7 | [#426](https://github.com/hamstix/haby/issues/426) Uninstall and reinstall | Preview effects, protect consumers, retain data and reconnect with fresh grants. |
+| 8 | [#427](https://github.com/hamstix/haby/issues/427) Operator walkthrough | Run one public CLI scenario on disposable PostgreSQL and Kubernetes, including interruption and recovery. No purge prerequisite. |
+| 9 | [#440](https://github.com/hamstix/haby/issues/440) Resource deletion policy and purge | Default to Retain. Guard explicit purge and supported automatic deletion against live use and concurrent claims. |
+| 10 | [#441](https://github.com/hamstix/haby/issues/441) PostgreSQL deletion and Provider guide | Implement verified physical deletion for eligible provisioned and adopted assets and document the adapter contract. |
 
 Use the [Kubernetes ownership rules](docs/adr/0049-kubernetes-object-ownership-and-uncertain-writes.md)
 and [readiness and retirement rules](docs/adr/0051-workload-readiness-wait-and-retirement.md).

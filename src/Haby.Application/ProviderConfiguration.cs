@@ -44,6 +44,9 @@ public interface IProviderConfigurationCodec
     bool IsCompatibilityReader => false;
     PreparedProviderConfiguration Encode(object configuration);
     object Decode(string payloadJson);
+
+    /// <summary>Project only requested non-secret rendering facts from an exact decoded revision.</summary>
+    ConfigurationObject? SharedDeliveryFacts(object configuration, IReadOnlyList<string> names) => null;
 }
 
 /// <summary>Typed shape implementation with a narrow heterogeneous catalog bridge.</summary>
@@ -57,6 +60,10 @@ public abstract class ProviderConfigurationCodec<TConfiguration> : IProviderConf
     public virtual bool IsCompatibilityReader => false;
     public abstract PreparedProviderConfiguration Encode(TConfiguration configuration);
     public abstract TConfiguration DecodeTyped(string payloadJson);
+    public virtual ConfigurationObject? SharedDeliveryFacts(TConfiguration configuration, IReadOnlyList<string> names) => null;
+
+    ConfigurationObject? IProviderConfigurationCodec.SharedDeliveryFacts(object configuration, IReadOnlyList<string> names) =>
+        configuration is TConfiguration typed ? SharedDeliveryFacts(typed, names) : null;
 
     PreparedProviderConfiguration IProviderConfigurationCodec.Encode(object configuration) =>
         configuration is TConfiguration typed ? Encode(typed) :

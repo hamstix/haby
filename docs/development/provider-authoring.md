@@ -184,8 +184,23 @@ A saved receipt or configuration document carries provenance, while new
 authorization checks remain at the action or delivery boundary.
 
 For a Binding with shared Provider inputs, expose only selected values through
-its declared renderer. Override `SharedApplicationDeliverySlots(producer,
-options)` to return the exact named delivery slots for normalized options.
+its declared renderer. A static selector overrides `SharedApplicationDeliverySlots(producer,
+options)` as before. If the selection depends on the Provider, declare the
+exact required non-secret setting names with `SharedApplicationDeliveryFactNames`.
+The registered typed Provider codec projects only those values through
+`SharedDeliveryFacts`. From these frozen facts and effective options, override
+`SharedApplicationDeliverySlots(producer, options, facts)` to return the exact
+named slots. Return an empty list for valid ordinary local delivery and `null`
+for an unsupported setting. A Provider that supports ordinary anonymous delivery
+can declare only always-required slots in `RequiredSecretSlots` and expose the
+permitted superset in `AllowedSecretSlots`. Its typed `Bind` and codec enforce
+mode-specific requirements. An explicit anonymous setting can omit every
+ApplicationDelivery reference, while a setting requiring a credential refuses a
+missing reference. No placeholder secret or unused grant is needed. The original
+acquisition mode and registered action remain the same. The renderer can receive the exact selected slots through its
+three-argument `Render` overload. Replay checks the selection from the frozen
+facts and applies current authority independently. Do not copy secret material
+or the complete configuration into these facts. See the [Reference sample](../../tools/Haby.Operator.Composition.Sample/ReferenceAdapter.cs).
 Use an ordinary configuration fragment for nonsecret settings and one deferred
 value for each selected secret (for example `apiToken` and `signingKey`). The
 formatter validates its own arguments, and `IConfigurationResolutionBinding`
@@ -273,7 +288,7 @@ all values; each Binding selects its own exact set.
    path validates the binding and pin before it resolves material. In the
    [shared delivery example](credentialless-import-shared-delivery.md#registering-a-shared-delivery-producer),
    explicitly allow the exact producing actions and select the named
-   `ApplicationDelivery` slots from normalized options. An authorized consumer
+   `ApplicationDelivery` slots from normalized options and, when needed, frozen Provider facts. An authorized consumer
    receives the selected document revision.
    Current document and shared-use authority are checked together. For a
    Resource-only deployment, use [authorized configuration delivery](148-authorized-configuration-delivery.md).
