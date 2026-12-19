@@ -170,7 +170,8 @@ checks in the adapter under [ADR-075](0075-provider-isolation.md).
 - Default to Retain, including unknown types, databases and database logins.
   A Provider may explicitly support Delete for a type such as a disposable
   messaging user. An installation may tighten it to Retain.
-- Only proven provisioned assets qualify. Delete may run automatically only
+- Only verified provisioned or explicitly adopted assets qualify under
+  [ADR-081](0081-resource-acquisition.md). Delete may run automatically only
   after confirmed retirement. Retain needs explicit purge. Neither path can
   destroy a Reference or an import acquired for use and retention.
 - Preview a retained target with `habyctl resource purge orders main-db --preview`.
