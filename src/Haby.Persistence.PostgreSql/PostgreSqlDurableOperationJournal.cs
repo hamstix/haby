@@ -15,7 +15,7 @@ namespace Haby.Persistence.PostgreSql;
 public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<ManifestCatalogDbContext> contexts,
     IEnumerable<IExternalOperationOutputContract> outputContracts, IEnumerable<IProviderConfigurationCodec>? codecs = null,
     IEnumerable<IDurableResourceReuseVerifier>? reuseVerifiers = null, Func<DurableActionAdmission>? admissionFactory = null)
-    : IDurableOperationJournal, IDurableOperationQuery
+    : IDurableOperationJournal
 {
     public ValueTask<ResourceReuseValidationResult> ValidateReuseAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,
         DurableActionAdmission admission, CancellationToken cancellationToken, OperationId? operation = null) =>
@@ -534,12 +534,7 @@ public static class DurableOperationJournalServiceCollectionExtensions
         services.TryAddSingleton<IConfigurationOutputEvidence, PostgreSqlExternalOperationOutputs>();
         services.TryAddSingleton<IDurableOperationJournal>(provider =>
             provider.GetRequiredService<PostgreSqlDurableOperationJournal>());
-        services.TryAddSingleton<IDurableOperationQuery>(provider =>
-            provider.GetRequiredService<PostgreSqlDurableOperationJournal>());
         return services;
     }
 
-    /// <summary>Retained for the desired-state committer path; the journal is the single read implementation.</summary>
-    public static IServiceCollection AddPostgreSqlDurableOperationQuery(this IServiceCollection services) =>
-        services.AddPostgreSqlDurableOperationJournal();
 }

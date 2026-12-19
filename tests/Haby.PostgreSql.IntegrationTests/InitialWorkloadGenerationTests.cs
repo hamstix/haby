@@ -108,8 +108,8 @@ public sealed partial class DurableDeploymentPlanningTests
             var later = codec.Decode("""{"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"later","revision":1},"spec":{"namespace":"later","ports":{"http":{"containerPort":9090}},"probes":{"readiness":{"tcpSocket":{"port":"http"}}}}}"""u8.ToArray());
             var alias = ProviderAlias.Create("kubernetes.primary");
             var reference = new PlacementRevisionKey(environment, alias, later.Name, later.Revision);
-            await new PostgreSqlPlacementRevisionStore(factory, codec).CompareAndCreateAsync(reference, later, new("tester", DateTimeOffset.UtcNow), default);
-            var selections = new PostgreSqlPlacementSelectionStore(factory, codec);
+            await new PostgreSqlPlacementRevisionStore(factory, new PlacementCodecs([codec])).CompareAndCreateAsync(reference, later, new("tester", DateTimeOffset.UtcNow), default);
+            var selections = new PostgreSqlPlacementSelectionStore(factory, new PlacementCodecs([codec]));
             var target = PlacementSelectionTarget.Create("environment", "", "", "");
             var old = (await selections.FindAsync(environment, alias, target, default))!;
             await selections.ApplyAsync(target, reference, new PlacementSelectionPrecondition.ExpectedToken(old.Token), new("tester", DateTimeOffset.UtcNow, null), default);
@@ -122,7 +122,7 @@ public sealed partial class DurableDeploymentPlanningTests
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var codec = new KubernetesPlacementCodec();
-        var selections = new PostgreSqlPlacementSelectionStore(factory, codec);
+        var selections = new PostgreSqlPlacementSelectionStore(factory, new PlacementCodecs([codec]));
         var alias = ProviderAlias.Create("kubernetes.primary"); var target = PlacementSelectionTarget.Create("environment", "", "", "");
         var current = (await selections.FindAsync(scenario.Environment, alias, target, default))!;
         await selections.ApplyAsync(target, new(scenario.Environment, alias, ManifestLocalId.Create("standard"), 1),

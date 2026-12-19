@@ -9,6 +9,7 @@ public sealed class KubernetesPlacementCodec : IPlacementCodec
 {
     public const string Contract = "kubernetes.placement/v1alpha1";
     public const int FormatVersion = 1;
+    public PlacementContract Metadata { get; } = new("KubernetesPlacement", "haby.dev/v1alpha1", Contract, FormatVersion);
     public PlacementDeclaration Decode(ReadOnlyMemory<byte> payload)
     {
         try

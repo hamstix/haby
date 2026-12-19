@@ -144,8 +144,8 @@ public sealed partial class DurableDeploymentPlanningTests
             var later = codec.Decode("""{"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"later","revision":1},"spec":{"namespace":"test","runtimeConfiguration":{"endpoint":"https://changed.example/","tls":{"mode":"system"}}}}"""u8.ToArray());
             var alias = ProviderAlias.Create("kubernetes.primary");
             var reference = new PlacementRevisionKey(scenario.Environment, alias, later.Name, later.Revision);
-            await new PostgreSqlPlacementRevisionStore(contexts, codec).CompareAndCreateAsync(reference, later, new("tester", DateTimeOffset.UtcNow), default);
-            var selections = new PostgreSqlPlacementSelectionStore(contexts, codec); var target = PlacementSelectionTarget.Create("environment", "", "", "");
+            await new PostgreSqlPlacementRevisionStore(contexts, new PlacementCodecs([codec])).CompareAndCreateAsync(reference, later, new("tester", DateTimeOffset.UtcNow), default);
+            var selections = new PostgreSqlPlacementSelectionStore(contexts, new PlacementCodecs([codec])); var target = PlacementSelectionTarget.Create("environment", "", "", "");
             var old = (await selections.FindAsync(scenario.Environment, alias, target, default))!;
             await selections.ApplyAsync(target, reference, new PlacementSelectionPrecondition.ExpectedToken(old.Token), new("tester", DateTimeOffset.UtcNow, null), default);
         }

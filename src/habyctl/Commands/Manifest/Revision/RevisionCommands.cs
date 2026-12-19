@@ -9,7 +9,6 @@ internal static class RevisionCommands
         var revision = new Command("revision", "Inspect accepted manifest revisions.");
         revision.SetAction(_ => context.MissingSubcommand());
         revision.Subcommands.Add(GetRevisionCommand.Create(context));
-        revision.Subcommands.Add(PreviewRevisionCommand.Create(context));
         return revision;
     }
 }

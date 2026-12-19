@@ -37,8 +37,8 @@ a Provider or contacts the hypothetical target database.
    prevent startup. Do not disable TLS for this rehearsal.
 
 4. In the console session, use `HABY_OPERATOR_URL=https://localhost:7443`.
-   Validate and import the UTF-8 database envelope in the **Hypothetical
-   database preview** section of
+   Validate and import the UTF-8 database envelope in the **Immutable
+   database manifest rehearsal** section of
    [local alpha operator setup](alpha-operator-local.md):
 
    ```powershell
@@ -56,14 +56,12 @@ a Provider or contacts the hypothetical target database.
    ```powershell
    dotnet run --project .\src\Haby.Operator.Host
    dotnet run --project .\src\habyctl -- manifest revision get '<application-record-id>' 1
-   dotnet run --project .\src\habyctl -- manifest revision preview '<application-record-id>' 1 .\preview-context.json
    ```
 
-   Use the non-secret hypothetical context in the local alpha guide. Compare
-   the revision ID and warnings with the import result. Repeat preview and
-   compare its database name and Provider metadata. Preview says what **would**
-   happen; it cannot be applied and does not contact or create the target
-   database. It creates no ChangeSet, Plan, deployment, generation or operation.
+   Compare the revision ID and historical warnings with the import result.
+   Repeat the exact revision read. The retired database-only hypothetical
+   prediction is no longer available. This read does not contact or create the
+   target database or create a Plan, deployment, generation or operation.
 
 ## Back up and restore the isolated catalog
 
@@ -99,18 +97,25 @@ the exact results, including every migration ID:
 ```sql
 SELECT count(*) FROM applications;
 SELECT count(*) FROM manifest_revisions;
+SELECT count(*) FROM deployment_plans;
+SELECT count(*) FROM application_deployments;
+SELECT count(*) FROM application_deployment_generations;
+SELECT count(*) FROM durable_create_operations;
+SELECT count(*) FROM durable_create_operation_attempts;
+SELECT count(*) FROM configuration_access_grants;
 SELECT "MigrationId" FROM "__EFMigrationsHistory" ORDER BY "MigrationId";
 ```
 
 Start a fresh Haby process with its catalog connection set to the restored
 database. Startup migration must succeed. Run `manifest revision get` with the
 record ID and revision number from the source and compare the historical
-warnings. Run the same hypothetical `manifest revision preview` and compare
-its result. Verify independently that the named target database is absent.
+warnings. Repeat the same exact immutable revision read and compare its result.
+Verify all deployment, operation and grant counts remain zero and independently
+verify that the named target database is absent.
 The restored database must remain separate from the source throughout the
 drill. Stop the fresh host when finished.
 
-If backup, restore, migration, count comparison, revision read or preview
+If backup, restore, migration, count comparison, revision read or absence verification
 fails, keep catalog writes stopped. Preserve the failure evidence without
 credentials or dump contents; investigate and repeat into another empty
 database. Do not replace the source catalog with an unverified restore. Remove

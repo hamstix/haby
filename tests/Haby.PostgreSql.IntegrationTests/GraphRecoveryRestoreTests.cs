@@ -80,7 +80,7 @@ public sealed partial class OperatorHostIntegrationTests
         await using var scenario = await ExecutionScenarioAsync();
         var boundary = new SiblingBoundary();
         OperationRequest request;
-        AssignExistingOperationRequest assignment;
+        ProvisionRecoveryDecisionRequest assignment;
         await using (var source = await GraphHost(scenario, boundary, crash: true))
         {
             using var channel = Channel(source, scenario.Certificate);
@@ -95,13 +95,14 @@ public sealed partial class OperatorHostIntegrationTests
             var progress = await source.Services.GetRequiredService<DurableGenerationRunner>().ProgressAsync(
                 ExecutionKey(request).DeploymentId, DeploymentGeneration.Create(1), default);
             Assert.Equal(0, progress!.Completed); Assert.Null(progress.AppliedGeneration);
-            var preview = await client.InspectOperationRecoveryAsync(request);
-            Assert.False(preview.Preview.HasUncertainAttemptId);
+            var preview = await client.InspectProvisionRecoveryAsync(request);
+            Assert.Equal(ProvisionDecisionBasis.Unspecified, preview.Inspection.PermittedDecision);
+            Assert.False(preview.Inspection.HasObservationId);
             var operation = await client.GetOperationAsync(request);
             assignment = RecoveryAssignment(preview);
             assignment.ExpectedAttemptId = Assert.Single(operation.Attempts).AttemptId;
-            var assigned = await client.AssignExistingOperationAsync(assignment);
-            Assert.Equal(RecoveryStatus.Rejected, assigned.Status);
+            var assigned = await client.AcceptProvisionRecoveryAsync(assignment);
+            Assert.Equal(ProvisionRecoveryOutcome.Rejected, assigned.Status);
             Assert.Null(assigned.Receipt);
             var partial = await source.Services.GetRequiredService<DurableGenerationRunner>().ProgressAsync(
                 ExecutionKey(request).DeploymentId, DeploymentGeneration.Create(1), default);
@@ -126,16 +127,16 @@ public sealed partial class OperatorHostIntegrationTests
             var runner = fresh.Services.GetRequiredService<DurableGenerationRunner>();
             var key = ExecutionKey(request);
             Assert.Equal(0, (await runner.ProgressAsync(key.DeploymentId, key.Generation, default))!.Completed);
-            Assert.Null((await client.InspectOperationRecoveryAsync(request)).Receipt);
-            var replay = await client.AssignExistingOperationAsync(assignment);
-            Assert.Equal(RecoveryStatus.Rejected, replay.Status); Assert.Null(replay.Receipt);
+            Assert.Null((await client.InspectProvisionRecoveryAsync(request)).Receipt);
+            var replay = await client.AcceptProvisionRecoveryAsync(assignment);
+            Assert.Equal(ProvisionRecoveryOutcome.Rejected, replay.Status); Assert.Null(replay.Receipt);
             Assert.Equal(before, await RestoreCatalogDigests(restored, false));
             Assert.Equal(0, trap.Calls); Assert.Equal(0, boundary.Effects);
             var completed = await runner.RunAsync(key.DeploymentId, key.Generation, default);
             Assert.Equal(DurableExecutionOutcome.DispatchUncertain, completed.StopOutcome);
             Assert.Equal(0, completed.Progress!.Completed); Assert.Null(completed.Progress.AppliedGeneration);
             Assert.Equal(0, boundary.Effects); Assert.Equal(0, trap.Calls);
-            Assert.Equal(RecoveryStatus.Rejected, (await client.AssignExistingOperationAsync(assignment)).Status);
+            Assert.Equal(ProvisionRecoveryOutcome.Rejected, (await client.AcceptProvisionRecoveryAsync(assignment)).Status);
             Assert.Equal(before, await RestoreCatalogDigests(restored, false));
             await using var verify = await fresh.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
             Assert.Empty(await verify.ProvisionRecoveryDecisions.AsNoTracking().ToArrayAsync());

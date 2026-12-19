@@ -104,26 +104,26 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         }
         // The pinned login can read pg_database but cannot create anything during assignment.
         await AlterRoleAsync(prepared.User, "NOCREATEDB");
-        PostgreSqlDatabaseRecoveryReceipt receipt;
+        ProvisionRecoveryReceipt receipt;
+        ProvisionRecoveryRequest command;
         await using (var services = Services(prepared.Connection, prepared.Time))
         {
-            var recovery = services.GetRequiredService<IPostgreSqlDatabaseRecovery>();
-            var preview = await recovery.InspectAsync(prepared.Key, default);
-            Assert.NotNull(preview);
-            Assert.Equal(prepared.Database, preview.DatabaseName);
-            Assert.Equal(prepared.Binding.InstanceId, preview.ProviderInstance);
-            Assert.Equal(attemptId, preview.UncertainAttemptId);
-            Assert.Equal(DurableOperationState.NeedsAttention, preview.State);
+            var recovery = services.GetRequiredService<ProvisionRecovery>();
+            var preview = (await recovery.InspectAsync(prepared.Key, default)).Preview!;
+            Assert.StartsWith(prepared.Database + "/", preview.Target);
+            Assert.Equal(prepared.Binding.InstanceId, preview.Operation.ProviderInstance);
+            Assert.Equal(attemptId, preview.AttemptId);
+            Assert.Equal(DurableOperationState.NeedsAttention, preview.Operation.State);
             Assert.Null(await ScalarAsync(prepared.Connection,
                 "SELECT applied_generation FROM application_deployments"));
 
-            var command = Assignment(prepared, attemptId);
+            command = Assignment(prepared, attemptId, preview.ObservationId!);
             // PostgreSQL stores microseconds. The first receipt must equal a later persisted read
             // even when the server clock has sub-microsecond ticks.
             prepared.Time.Advance(TimeSpan.FromTicks(1));
-            var result = await recovery.AssignExistingDatabaseAsync(command, default);
-            Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Assigned, result.Outcome);
-            receipt = Assert.IsType<PostgreSqlDatabaseRecoveryReceipt>(result.Decision);
+            var result = await recovery.DecideAsync(command, default);
+            Assert.Equal(ProvisionRecoveryStatus.Recorded, result.Status);
+            receipt = Assert.IsType<ProvisionRecoveryReceipt>(result.Receipt);
             Assert.Equal(attemptId, receipt.AttemptId);
             Assert.DoesNotContain("operator note", result.ToString(), StringComparison.Ordinal);
         }
@@ -138,16 +138,13 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             "SELECT count(*) FROM provision_recovery_decisions"));
         await using (var restarted = Services(prepared.Connection, prepared.Time))
         {
-            var recovery = restarted.GetRequiredService<IPostgreSqlDatabaseRecovery>();
+            var recovery = restarted.GetRequiredService<ProvisionRecovery>();
             await AlterRoleAsync(prepared.User, "NOLOGIN");
-            var retry = await recovery.AssignExistingDatabaseAsync(Assignment(prepared, attemptId), default);
-            Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.AlreadyAssigned, retry.Outcome);
-            Assert.Equal(receipt, retry.Decision);
-            var audit = await restarted.GetRequiredService<IPostgreSqlDatabaseRecoveryJournal>()
-                .FindDecisionAsync(prepared.Key, attemptId, default);
-            Assert.Equal("operator note", audit!.Note);
-            Assert.True(audit.Acknowledged);
-            Assert.Equal(nameof(PostgreSqlDatabaseRecoveryAudit), audit.ToString());
+            var retry = await recovery.DecideAsync(command, default);
+            Assert.Equal(ProvisionRecoveryStatus.AlreadyRecorded, retry.Status);
+            Assert.Equal(receipt, retry.Receipt);
+            Assert.Equal("operator note", await ScalarAsync(prepared.Connection, "SELECT note FROM provision_recovery_decisions"));
+            Assert.Equal(true, await ScalarAsync(prepared.Connection, "SELECT acknowledged FROM provision_recovery_decisions"));
             Assert.Equal(DurableExecutionOutcome.Succeeded, (await ExecuteAsync(restarted, prepared.Key, default)).Outcome);
             Assert.Equal(0L, await ScalarLongAsync(prepared.Connection, "SELECT count(*) FROM operation_outputs"));
         }
@@ -170,9 +167,10 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         var attemptId = await MakeUncertainAsync(prepared);
         await CreateIndependentDatabaseAsync(prepared.Database);
         await using (var services = Services(prepared.Connection, prepared.Time))
-            Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Assigned,
-                (await services.GetRequiredService<IPostgreSqlDatabaseRecovery>()
-                    .AssignExistingDatabaseAsync(Assignment(prepared, attemptId), default)).Outcome);
+        {
+            var recovery = services.GetRequiredService<ProvisionRecovery>();
+            Assert.Equal(ProvisionRecoveryStatus.Recorded, (await recovery.DecideAsync(await AssignmentAsync(recovery, prepared, attemptId), default)).Status);
+        }
 
         // The pilot currently admits only generation 1. Relax that pilot-only CHECK in this
         // disposable catalog to exercise ADR-016's later-generation pointer semantics.
@@ -208,31 +206,28 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         var attemptId = await MakeUncertainAsync(prepared);
         var before = await RecoveryRowsAsync(prepared.Connection);
         await using var services = Services(prepared.Connection, prepared.Time);
-        var recovery = services.GetRequiredService<IPostgreSqlDatabaseRecovery>();
-        var command = Assignment(prepared, attemptId);
-        await Assert.ThrowsAsync<ArgumentException>(async () =>
-            await recovery.AssignExistingDatabaseAsync(command with { Acknowledged = false }, default));
-        await Assert.ThrowsAsync<ArgumentException>(async () =>
-            await recovery.AssignExistingDatabaseAsync(command with { Note = " " }, default));
-        await Assert.ThrowsAsync<ArgumentException>(async () =>
-            await recovery.AssignExistingDatabaseAsync(command with { Note = new string('x', 513) }, default));
-        await Assert.ThrowsAsync<ArgumentException>(async () =>
-            await recovery.AssignExistingDatabaseAsync(command with { Note = "password=hidden" }, default));
-        await Assert.ThrowsAsync<ArgumentException>(async () =>
-            await recovery.AssignExistingDatabaseAsync(command with { Note = "bad\u202evalue" }, default));
-        Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Rejected,
-            (await recovery.AssignExistingDatabaseAsync(command with { ExpectedAttemptId = Guid.NewGuid() },
-                default)).Outcome);
+        var recovery = services.GetRequiredService<ProvisionRecovery>();
+        var inspection = (await recovery.InspectAsync(prepared.Key, default)).Preview!;
+        Assert.Equal(ProvisionObservationState.Absent, inspection.State);
+        Assert.Null(inspection.PermittedDecision);
+        var command = Assignment(prepared, attemptId, new string('0', 64));
+        foreach (var request in new[] { command with { Acknowledged = false }, command with { Note = " " },
+            command with { Note = new string('x', 513) }, command with { Note = "password=hidden" }, command with { Note = "bad\u202evalue" } })
+            Assert.Equal(ProvisionRecoveryStatus.Rejected, (await recovery.DecideAsync(request, default)).Status);
+        Assert.Equal(ProvisionRecoveryStatus.Rejected,
+            (await recovery.DecideAsync(command with { AttemptId = Guid.NewGuid() },
+                default)).Status);
         var wrongKey = prepared.Key with { OperationId = OperationId.Create("other") };
-        Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Rejected,
-            (await recovery.AssignExistingDatabaseAsync(command with { Key = wrongKey }, default)).Outcome);
-        Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.DatabaseAbsent,
-            (await recovery.AssignExistingDatabaseAsync(command, default)).Outcome);
+        Assert.Equal(ProvisionRecoveryStatus.OperationNotFound,
+            (await recovery.DecideAsync(command with { Key = wrongKey }, default)).Status);
+        Assert.Equal(ProvisionRecoveryStatus.Rejected,
+            (await recovery.DecideAsync(command, default)).Status);
         Assert.Equal(before, await RecoveryRowsAsync(prepared.Connection));
 
         await AlterRoleAsync(prepared.User, "NOLOGIN");
-        Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.TargetUnavailable,
-            (await recovery.AssignExistingDatabaseAsync(command, default)).Outcome);
+        Assert.Equal(ProvisionObservationState.Unknown, (await recovery.InspectAsync(prepared.Key, default)).Preview!.State);
+        Assert.Equal(ProvisionRecoveryStatus.Rejected,
+            (await recovery.DecideAsync(command, default)).Status);
         Assert.Equal(before, await RecoveryRowsAsync(prepared.Connection));
     }
 
@@ -268,15 +263,15 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         await CreateIndependentDatabaseAsync(prepared.Database);
         await using var first = Services(prepared.Connection, prepared.Time);
         await using var second = Services(prepared.Connection, prepared.Time);
-        var command = Assignment(prepared, attemptId);
+        var command = await AssignmentAsync(first.GetRequiredService<ProvisionRecovery>(), prepared, attemptId);
         var results = await Task.WhenAll(
-            first.GetRequiredService<IPostgreSqlDatabaseRecovery>()
-                .AssignExistingDatabaseAsync(command, default).AsTask(),
-            second.GetRequiredService<IPostgreSqlDatabaseRecovery>()
-                .AssignExistingDatabaseAsync(command, default).AsTask());
-        Assert.Contains(results, result => result.Outcome == PostgreSqlDatabaseAssignmentOutcome.Assigned);
-        Assert.All(results, result => Assert.NotNull(result.Decision));
-        Assert.Equal(results[0].Decision, results[1].Decision);
+            first.GetRequiredService<ProvisionRecovery>()
+                .DecideAsync(command, default).AsTask(),
+            second.GetRequiredService<ProvisionRecovery>()
+                .DecideAsync(command, default).AsTask());
+        Assert.Contains(results, result => result.Status == ProvisionRecoveryStatus.Recorded);
+        Assert.All(results, result => Assert.NotNull(result.Receipt));
+        Assert.Equal(results[0].Receipt, results[1].Receipt);
         Assert.Equal(1L, await ScalarLongAsync(prepared.Connection,
             "SELECT count(*) FROM provision_recovery_decisions"));
         Assert.Equal(1L, await ScalarLongAsync(prepared.Connection,
@@ -306,9 +301,9 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         try
         {
             await using var services = Services(prepared.Connection, prepared.Time);
-            var recovery = services.GetRequiredService<IPostgreSqlDatabaseRecovery>();
+            var recovery = services.GetRequiredService<ProvisionRecovery>();
             await Assert.ThrowsAsync<InvalidOperationException>(async () =>
-                await recovery.AssignExistingDatabaseAsync(Assignment(prepared, attemptId), default));
+                await recovery.DecideAsync(await AssignmentAsync(recovery, prepared, attemptId), default));
             Assert.Equal(before, await RecoveryRowsAsync(prepared.Connection));
         }
         finally
@@ -332,22 +327,22 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             var attemptId = (await services.GetRequiredService<IDurableOperationJournal>()
                 .FindAttemptsAsync(conflict.Key, default)).Single().AttemptId;
             var before = await RecoveryRowsAsync(conflict.Connection);
-            var recovery = services.GetRequiredService<IPostgreSqlDatabaseRecovery>();
-            Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Rejected,
-                (await recovery.AssignExistingDatabaseAsync(Assignment(conflict, attemptId), default)).Outcome);
+            var recovery = services.GetRequiredService<ProvisionRecovery>();
+            Assert.Equal(ProvisionRecoveryStatus.Rejected,
+                (await recovery.DecideAsync(Assignment(conflict, attemptId, new string('0', 64)), default)).Status);
             Assert.Equal(before, await RecoveryRowsAsync(conflict.Connection));
         }
         var uncertain = await PrepareExecutionAsync("haby_recover_env");
         var uncertainAttempt = await MakeUncertainAsync(uncertain);
         var initial = await RecoveryRowsAsync(uncertain.Connection);
         await using var restarted = Services(uncertain.Connection, uncertain.Time);
-        var wrongEnvironment = Assignment(uncertain, uncertainAttempt) with
+        var wrongEnvironment = Assignment(uncertain, uncertainAttempt, new string('0', 64)) with
         {
             Environment = EnvironmentRecordId.Parse(Guid.CreateVersion7().ToString())
         };
-        Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Rejected,
-            (await restarted.GetRequiredService<IPostgreSqlDatabaseRecovery>()
-                .AssignExistingDatabaseAsync(wrongEnvironment, default)).Outcome);
+        Assert.Equal(ProvisionRecoveryStatus.Rejected,
+            (await restarted.GetRequiredService<ProvisionRecovery>()
+                .DecideAsync(wrongEnvironment, default)).Status);
         Assert.Equal(initial, await RecoveryRowsAsync(uncertain.Connection));
     }
 
@@ -385,9 +380,9 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         await AlterRoleAsync(otherUser, "NOLOGIN");
         await AlterRoleAsync(prepared.User, "NOCREATEDB");
 
-        var result = await services.GetRequiredService<IPostgreSqlDatabaseRecovery>()
-            .AssignExistingDatabaseAsync(Assignment(prepared, attemptId), default);
-        Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Assigned, result.Outcome);
+        var recovery = services.GetRequiredService<ProvisionRecovery>();
+        var result = await recovery.DecideAsync(await AssignmentAsync(recovery, prepared, attemptId), default);
+        Assert.Equal(ProvisionRecoveryStatus.Recorded, result.Status);
         Assert.Equal(1L, await ScalarLongAsync(prepared.Connection,
             "SELECT applied_generation FROM application_deployments"));
         Assert.Equal(["Uncertain"], await ScalarsAsync(prepared.Connection,
@@ -410,9 +405,16 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
         await command.ExecuteNonQueryAsync();
     }
 
-    private static AssignExistingPostgreSqlDatabase Assignment(Prepared prepared, Guid attemptId) =>
-        new(prepared.Key, prepared.Environment, attemptId, true,
-            PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase, "operator note", "tester");
+    private static ProvisionRecoveryRequest Assignment(Prepared prepared, Guid attemptId, string observationId) =>
+        new(prepared.Key, prepared.Environment, attemptId, observationId, ProvisionRecoveryBasis.OperatorAccepted, true, "operator note", "tester");
+
+    private static async Task<ProvisionRecoveryRequest> AssignmentAsync(ProvisionRecovery recovery, Prepared prepared, Guid attemptId)
+    {
+        var preview = (await recovery.InspectAsync(prepared.Key, default)).Preview!;
+        Assert.Equal(ProvisionRecoveryBasis.OperatorAccepted, preview.PermittedDecision);
+        Assert.Equal(attemptId, preview.AttemptId);
+        return Assignment(prepared, attemptId, preview.ObservationId!);
+    }
 
     private async Task<Guid> MakeUncertainAsync(Prepared prepared)
     {
@@ -1000,8 +1002,8 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             .AddPostgreSqlDurableDesiredStateCommitter()
             .AddPostgreSqlDurableOperationJournal()
             .AddPostgreSqlDurableOperationExecution()
-            .AddPostgreSqlDatabaseRecoveryJournal()
-            .AddPostgreSqlDatabaseRecovery();
+            .AddPostgreSqlProvisionRecoveryJournal()
+            .AddPostgreSqlDatabaseRecovery().AddSingleton<ProvisionRecovery>();
         if (hooks is not null) services.AddSingleton(hooks);
         return services.BuildServiceProvider();
     }

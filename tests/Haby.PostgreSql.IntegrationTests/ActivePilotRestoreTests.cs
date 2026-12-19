@@ -32,8 +32,8 @@ public sealed partial class OperatorHostIntegrationTests
         {
             var restored = await NewDatabaseAsync();
             var histories = new List<RestoreHistory>();
-            AssignExistingOperationRequest? assignment = null;
-            RecoveryReceipt? receipt = null;
+            ProvisionRecoveryDecisionRequest? assignment = null;
+            ProvisionRecoveryDecisionReceipt? receipt = null;
             var loseConfirmation = false;
             source = await StartExecutionFaultHost(scenario, new ExecutionHooks
             {
@@ -87,15 +87,15 @@ public sealed partial class OperatorHostIntegrationTests
                         loseConfirmation = true;
                         await Assert.ThrowsAsync<RpcException>(async () => await client.ExecuteOperationAsync(key));
                         Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
-                        assignment = RecoveryAssignment(await client.InspectOperationRecoveryAsync(key));
-                        var assigned = await client.AssignExistingOperationAsync(assignment);
-                        Assert.Equal(RecoveryStatus.Assigned, assigned.Status);
+                        assignment = RecoveryAssignment(await client.InspectProvisionRecoveryAsync(key));
+                        var assigned = await client.AcceptProvisionRecoveryAsync(assignment);
+                        Assert.Equal(ProvisionRecoveryOutcome.Recorded, assigned.Status);
                         receipt = assigned.Receipt;
                         Assert.StartsWith("operator-grant:", receipt.TechnicalActor);
                         Assert.NotEmpty(receipt.DecisionId);
                         Assert.NotEmpty(receipt.DecidedAtUtc);
                     }
-                    var history = await ReadRestoreHistory(client, key);
+                    var history = await ReadRestoreHistory(client, key, database, state == "assigned");
                     AssertSafeRestoreOutput(history, scenario.Password);
                     AssertRestoreState(history, state);
                     histories.Add(history);
@@ -140,15 +140,15 @@ public sealed partial class OperatorHostIntegrationTests
                 for (var repeat = 0; repeat < 2; repeat++)
                     foreach (var history in histories)
                     {
-                        var actual = await ReadRestoreHistory(client, history.Operation.Operation.Key);
+                        var actual = await ReadRestoreHistory(client, history.Operation.Operation.Key, history.TargetDatabase, history.Recovery is not null);
                         AssertSafeRestoreOutput(actual, scenario.Password);
                         Assert.Equal(history, actual);
                     }
                 var retry = assignment!.Clone();
                 retry.Note = "Retry must retain the original protected explanation";
-                var result = await client.AssignExistingOperationAsync(retry);
+                var result = await client.AcceptProvisionRecoveryAsync(retry);
                 AssertSafeRestoreText(result.ToString(), scenario.Password);
-                Assert.Equal(RecoveryStatus.AlreadyAssigned, result.Status);
+                Assert.Equal(ProvisionRecoveryOutcome.AlreadyRecorded, result.Status);
                 Assert.Equal(receipt, result.Receipt);
                 await AssertRestoreProtectedInputs(fresh.Services, scenario, assignment);
                 Assert.Equal(0, trap.Calls); // Counts even calls whose exceptions are caught by production code.
@@ -164,7 +164,7 @@ public sealed partial class OperatorHostIntegrationTests
                 var shouldExist = history.Operation.Operation.State == OperationState.Succeeded;
                 Assert.Equal(shouldExist ? 1L : 0L, await ExecutionScalar(fixture.ConnectionString,
                     "SELECT count(*) FROM pg_database WHERE datname = @name",
-                    command => command.Parameters.AddWithValue("name", history.Recovery.Preview.TargetName)));
+                    command => command.Parameters.AddWithValue("name", history.TargetDatabase)));
             }
         }
         catch (Exception error) { failure = error; throw; }
@@ -215,9 +215,9 @@ public sealed partial class OperatorHostIntegrationTests
         report("Active restore cleanup also failed; the original failure is preserved. Disposable container teardown is required.");
     }
 
-    private sealed record RestoreHistory(RevisionSummary Revision, DurablePlanSummary Plan, CommitReply Generation, OperationReply Operation, RecoveryReply Recovery);
+    private sealed record RestoreHistory(RevisionSummary Revision, DurablePlanSummary Plan, CommitReply Generation, OperationReply Operation, ProvisionRecoveryReply? Recovery, string TargetDatabase);
 
-    private static async Task<RestoreHistory> ReadRestoreHistory(ManifestOperator.ManifestOperatorClient client, OperationRequest key)
+    private static async Task<RestoreHistory> ReadRestoreHistory(ManifestOperator.ManifestOperatorClient client, OperationRequest key, string database, bool assigned)
     {
         var operation = await client.GetOperationAsync(key);
         Assert.Equal(OperationStatus.Found, operation.Status);
@@ -225,7 +225,7 @@ public sealed partial class OperatorHostIntegrationTests
         Assert.Equal(CommitStatus.Found, generation.Status);
         return new RestoreHistory((await client.GetRevisionAsync(new GetRevisionRequest { Reference = operation.Operation.Reference })).Found,
             (await client.GetPlanAsync(new PlanRequest { PlanId = generation.DesiredGeneration.PlanId })).Plan,
-            generation, operation, await client.InspectOperationRecoveryAsync(key));
+            generation, operation, assigned ? await client.InspectProvisionRecoveryAsync(key) : null, database);
     }
 
     private static void AssertRestoreState(RestoreHistory history, string state)
@@ -255,13 +255,14 @@ public sealed partial class OperatorHostIntegrationTests
         }
         Assert.Equal(state == "attention" ? OperationReason.UncertainAfterDispatch : OperationReason.Unspecified,
             history.Operation.Operation.Reason);
-        Assert.Equal(state == "assigned", history.Recovery.Receipt is not null);
+        Assert.Equal(state == "assigned", history.Recovery?.Receipt is not null);
     }
 
     private static void AssertSafeRestoreOutput(RestoreHistory history, string password)
     {
         foreach (var message in new IMessage[] { history.Revision, history.Plan,
-            history.Generation, history.Operation, history.Recovery }) AssertSafeRestoreText(message.ToString()!, password);
+            history.Generation, history.Operation }) AssertSafeRestoreText(message.ToString()!, password);
+        if (history.Recovery is { } recovery) AssertSafeRestoreText(recovery.ToString(), password);
     }
 
     private static void AssertSafeRestoreText(string text, string password)
@@ -272,7 +273,7 @@ public sealed partial class OperatorHostIntegrationTests
     }
 
     private static async Task AssertRestoreProtectedInputs(IServiceProvider services, ExecutionScenario scenario,
-        AssignExistingOperationRequest assignment)
+        ProvisionRecoveryDecisionRequest assignment)
     {
         var revision = await services.GetRequiredService<IProviderConfigurationStore>()
             .FindRevisionAsync<PostgreSqlProviderConfiguration>(scenario.Environment, scenario.Instance,
@@ -284,8 +285,10 @@ public sealed partial class OperatorHostIntegrationTests
         var bytes = material.CopyBytes();
         try { Assert.True(bytes.AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(scenario.Password)), "Pinned secret did not survive restore."); }
         finally { CryptographicOperations.ZeroMemory(bytes); }
-        var audit = await services.GetRequiredService<IPostgreSqlDatabaseRecoveryJournal>()
-            .FindDecisionAsync(ExecutionKey(assignment.Key), Guid.Parse(assignment.ExpectedAttemptId), default);
+        await using var catalog = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        var audit = await catalog.ProvisionRecoveryDecisions.AsNoTracking().SingleAsync(row =>
+            row.DeploymentId == Guid.Parse(assignment.Key.DeploymentId) && row.Generation == assignment.Key.Generation &&
+            row.OperationId == assignment.Key.OperationId && row.AttemptId == Guid.Parse(assignment.ExpectedAttemptId));
         Assert.NotNull(audit);
         Assert.True(audit.Acknowledged);
         Assert.True(string.Equals(RecoveryNote, audit.Note, StringComparison.Ordinal), "Protected audit did not survive unchanged.");

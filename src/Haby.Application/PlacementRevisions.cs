@@ -21,8 +21,11 @@ public sealed record PlacementRevisionKey
 /// <summary>Detached portable content. Only the registered adapter interprets its versioned payload.</summary>
 public sealed record PlacementDeclaration(ManifestLocalId Name, int Revision, string Contract, int FormatVersion, string Payload);
 
+public sealed record PlacementContract(string Kind, string ApiVersion, string Contract, int FormatVersion);
+
 public interface IPlacementCodec
 {
+    PlacementContract Metadata { get; }
     PlacementDeclaration Decode(ReadOnlyMemory<byte> payload);
     PlacementDeclaration Read(string contract, int formatVersion, string payload);
 }
@@ -48,8 +51,10 @@ public sealed record PlacementResult(PlacementOutcome Outcome, AcceptedPlacement
     PlacementDeclaration? Declaration = null, string? DiagnosticCode = null);
 
 /// <summary>Preparatory intake only. No Provider lookup, selections or deployment effects.</summary>
-public sealed class PlacementAdministration(IEnvironmentQuery environments, IPlacementCodec codec, IPlacementRevisionStore store, TimeProvider clock)
+public sealed class PlacementAdministration(IEnvironmentQuery environments, PlacementCodecs codec, IPlacementRevisionStore store, TimeProvider clock)
 {
+    public PlacementContract Metadata(PlacementDeclaration declaration) => codec.Metadata(declaration);
+
     public PlacementResult Validate(ReadOnlyMemory<byte> payload)
     {
         try { return new(PlacementOutcome.Valid, Declaration: codec.Decode(payload)); }
@@ -68,7 +73,7 @@ public sealed class PlacementAdministration(IEnvironmentQuery environments, IPla
         var key = new PlacementRevisionKey(scope.Environment!, scope.Alias!, declaration.Name, declaration.Revision);
         var result = await store.CompareAndCreateAsync(key, declaration, new(actor, clock.GetUtcNow()), token);
         return new(result.Created ? PlacementOutcome.Created : result.Revision.Declaration == declaration
-            ? PlacementOutcome.ExistingEquivalent : PlacementOutcome.RevisionContentConflict, result.Revision);
+            ? PlacementOutcome.ExistingEquivalent : PlacementOutcome.RevisionContentConflict, result.Revision, declaration);
     }
 
     public async ValueTask<PlacementResult> GetAsync(string environment, string alias, string name, int revision, CancellationToken token)

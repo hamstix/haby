@@ -155,8 +155,8 @@ public sealed partial class OperatorHostIntegrationTests
                     var declaration = codec.Decode("""{"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"later","revision":1},"spec":{"namespace":"later"}}"""u8.ToArray());
                     var alias = ProviderAlias.Create("kubernetes.primary");
                     var key = new PlacementRevisionKey(environment, alias, declaration.Name, declaration.Revision);
-                    await new PostgreSqlPlacementRevisionStore(factory, codec).CompareAndCreateAsync(key, declaration, new("tester", DateTimeOffset.UtcNow), default);
-                    var selections = new PostgreSqlPlacementSelectionStore(factory, codec);
+                    await new PostgreSqlPlacementRevisionStore(factory, new PlacementCodecs([codec])).CompareAndCreateAsync(key, declaration, new("tester", DateTimeOffset.UtcNow), default);
+                    var selections = new PostgreSqlPlacementSelectionStore(factory, new PlacementCodecs([codec]));
                     var target = Haby.Application.PlacementSelectionTarget.Create("environment", "", "", "");
                     var current = (await selections.FindAsync(environment, alias, target, default))!;
                     await selections.ApplyAsync(target, key, new PlacementSelectionPrecondition.ExpectedToken(current.Token), new("tester", DateTimeOffset.UtcNow, null), default);

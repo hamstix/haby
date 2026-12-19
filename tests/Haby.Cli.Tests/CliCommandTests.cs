@@ -179,7 +179,6 @@ public sealed class CliCommandTests
         public string? Called { get; private set; }
         public CancellationToken ReceivedToken { get; private set; }
         public GetRevisionRequest? GetRequest { get; private set; }
-        public PreviewDatabaseRequest? PreviewRequest { get; private set; }
         public bool ThrowRpc { get; set; }
         public bool WaitForCancellation { get; set; }
         public bool ReturnSuccess { get; set; }
@@ -187,7 +186,6 @@ public sealed class CliCommandTests
         public ValidateReply? ValidateResult { get; set; }
         public ImportReply? ImportResult { get; set; }
         public GetRevisionReply? GetResult { get; set; }
-        public PreviewDatabaseReply? PreviewResult { get; set; }
         public Task<CommitReply> CommitPlanAsync(PlanRequest request, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
@@ -205,8 +203,6 @@ public sealed class CliCommandTests
             throw new NotImplementedException();
         public Task<OperationReply> GetOperationAsync(OperationRequest request, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
-        public Task<RecoveryReply> InspectOperationRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task<RecoveryReply> AssignExistingOperationAsync(AssignExistingOperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProvisionRecoveryReply> InspectProvisionRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProvisionRecoveryReply> AcceptProvisionRecoveryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public ProvisionRecoveryDecisionRequest? ProvisionDecision { get; private set; }
@@ -256,14 +252,6 @@ public sealed class CliCommandTests
             if (ThrowRpc) throw new RpcException(new Status(StatusCode.Unavailable, "secret-server-detail"));
             if (GetResult is not null) return GetResult;
             return new GetRevisionReply { NotFound = request.Reference.Clone() };
-        }
-
-        public Task<PreviewDatabaseReply> PreviewDatabaseAsync(PreviewDatabaseRequest request, CancellationToken cancellationToken)
-        {
-            Record("preview", cancellationToken);
-            PreviewRequest = request;
-            if (PreviewResult is not null) return Task.FromResult(PreviewResult);
-            return Task.FromResult(new PreviewDatabaseReply { RevisionNotFound = true });
         }
 
         private void Record(string command, CancellationToken token)
@@ -331,7 +319,7 @@ public sealed class CliCommandTests
     }
 
     [Fact]
-    public async Task Four_commands_dispatch_and_preserve_rejected_outcomes()
+    public async Task Manifest_commands_preserve_rejected_outcomes_and_retire_database_preview()
     {
         var path = Path.Combine(Path.GetTempPath(), "haby-cli-" + Guid.NewGuid().ToString("N"));
         try
@@ -350,15 +338,14 @@ public sealed class CliCommandTests
             Assert.Equal("record", factory.Client.GetRequest!.Reference.ApplicationRecordId);
             Assert.Equal(7, factory.Client.GetRequest.Reference.RevisionNumber);
             await File.WriteAllTextAsync(path, """{"preview":true,"environmentId":"test","providers":[{"alias":"main","instanceId":"local","configurationRevision":1,"implementationId":"database"}]}""");
-            Assert.Equal(CliApplication.Rejected, await cli.RunAsync(["manifest", "revision", "preview", "record", "7", path]));
-            Assert.Equal("preview", factory.Client.Called);
-            Assert.Equal("test", factory.Client.PreviewRequest!.EnvironmentId);
-            Assert.Equal(4, factory.Created);
+            Assert.Equal(CliApplication.UsageError, await cli.RunAsync(["manifest", "revision", "preview", "record", "7", path]));
+            Assert.Equal("get", factory.Client.Called);
+            Assert.Equal(3, factory.Created);
             Assert.Contains("InvalidManifest", output.ToString());
             Assert.Contains("InvalidRequest", output.ToString());
             Assert.Contains("NotFound", output.ToString());
-            Assert.Contains("RevisionNotFound", output.ToString());
-            Assert.Equal("", error.ToString());
+            Assert.DoesNotContain("RevisionNotFound", output.ToString());
+            Assert.NotEmpty(error.ToString());
         }
         finally { File.Delete(path); }
     }
@@ -442,8 +429,6 @@ public sealed class CliCommandTests
             cancellation.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(
                 () => CliApplication.ReadEnvelopeAsync(path, cancellation.Token));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                () => CliApplication.ReadPreviewContextAsync(path, new RevisionReference(), cancellation.Token));
         }
         finally { File.Delete(path); }
     }
@@ -586,19 +571,6 @@ public sealed class CliCommandTests
             };
             await Verify(["manifest", "revision", "get", "record", "1", "-o", "json"],
                 1, "manifest revision get", "notFound");
-
-            await File.WriteAllTextAsync(path,
-                """{"preview":true,"environmentId":"test","providers":[{"alias":"main","instanceId":"local","configurationRevision":1,"implementationId":"database"}]}""");
-            factory.Client.PreviewResult = new PreviewDatabaseReply
-            {
-                WouldCreate = new PreviewWouldCreate
-                { EnvironmentId = "test", ResourceId = "db", DatabaseName = "example" }
-            };
-            await Verify(["manifest", "revision", "preview", "record", "1", path, "-o", "json"],
-                0, "manifest revision preview", "wouldCreate");
-            factory.Client.PreviewResult = new PreviewDatabaseReply { RevisionNotFound = true };
-            await Verify(["manifest", "revision", "preview", "record", "1", path, "-o", "json"],
-                1, "manifest revision preview", "revisionNotFound");
 
             await Verify(["config", "view", "-o", "json"], 0, "config view", "ok");
             await Verify(["config", "current-context", "-o", "json"], 0, "config current-context", "ok");

@@ -2,6 +2,7 @@ namespace Haby.Tests;
 
 internal static class PlacementSamples
 {
+    internal const string Second = """{"apiVersion":"haby.dev/v1alpha2","kind":"ExamplePlacement","metadata":{"name":"example-runtime","revision":1},"spec":{"region":"private-opaque-marker"}}""";
     internal const string Minimal = """{"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"standard-runtime","revision":1},"spec":{"namespace":"apps"}}""";
     internal const string Full = """
         {"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"standard-runtime","revision":1},"spec":{

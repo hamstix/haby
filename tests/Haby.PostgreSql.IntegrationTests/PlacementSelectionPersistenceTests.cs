@@ -32,8 +32,8 @@ public sealed partial class PlacementRevisionPersistenceTests
     {
         var factory = new Factory(connection, interceptors); var codec = new KubernetesPlacementCodec();
         // Services owns the regular query graph; scope validation is exercised through the real Host tests.
-        return new(new PostgreSqlEnvironmentQuery(factory), new UnusedScope(), new PostgreSqlPlacementRevisionStore(factory, codec),
-            new PostgreSqlPlacementSelectionStore(factory, codec), TimeProvider.System);
+        return new(new PostgreSqlEnvironmentQuery(factory), new UnusedScope(), new PostgreSqlPlacementRevisionStore(factory, new PlacementCodecs([codec])),
+            new PostgreSqlPlacementSelectionStore(factory, new PlacementCodecs([codec])), TimeProvider.System);
     }
     private sealed class UnusedScope : IPlacementSelectionScopeQuery
     {
@@ -76,7 +76,7 @@ public sealed partial class PlacementRevisionPersistenceTests
             var factory = new SingleConnectionFactory(source); var codec = new KubernetesPlacementCodec();
             var manifests = new PostgreSqlManifestImportStore(factory);
             var service = new PlacementSelectionAdministration(new PostgreSqlEnvironmentQuery(factory), new PostgreSqlPlacementSelectionScopeQuery(factory, manifests),
-                new PostgreSqlPlacementRevisionStore(factory, codec), new PostgreSqlPlacementSelectionStore(factory, codec), TimeProvider.System);
+                new PostgreSqlPlacementRevisionStore(factory, new PlacementCodecs([codec])), new PostgreSqlPlacementSelectionStore(factory, new PlacementCodecs([codec])), TimeProvider.System);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             result = await service.ApplyAsync("dev", "cluster", target, "standard-runtime", operation == "update" ? 2 : 1,
                 operation == "create" ? "2" : "1", original is null ? Absent : Match(original), "limited", deadline.Token);

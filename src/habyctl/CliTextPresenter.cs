@@ -58,28 +58,6 @@ internal sealed partial class CliTextPresenter(TextWriter output, Func<string>? 
         }
     }
 
-    internal int Print(PreviewDatabaseReply reply)
-    {
-        switch (reply.OutcomeCase)
-        {
-            case PreviewDatabaseReply.OutcomeOneofCase.WouldCreate:
-                var value = reply.WouldCreate;
-                _output.WriteLine("Hypothetical preview only; cannot be applied.");
-                _output.WriteLine($"Would create one database: {value.DatabaseName}");
-                _output.WriteLine($"Environment: {value.EnvironmentId}; resource: {value.ResourceId}");
-                _output.WriteLine($"Provider: {value.ProviderAlias} -> {value.InstanceId} revision {value.ConfigurationRevision}; implementation: {value.ImplementationId}");
-                return 0;
-            case PreviewDatabaseReply.OutcomeOneofCase.RevisionNotFound: _output.WriteLine("RevisionNotFound"); return 1;
-            case PreviewDatabaseReply.OutcomeOneofCase.InvalidContext: _output.WriteLine("InvalidPreviewContext"); return 1;
-            case PreviewDatabaseReply.OutcomeOneofCase.AliasNotResolved:
-                _output.WriteLine($"ProviderAliasNotResolved: {reply.AliasNotResolved.Alias}"); return 1;
-            case PreviewDatabaseReply.OutcomeOneofCase.CapabilityMismatch:
-                _output.WriteLine($"ProviderCapabilityMismatch: {reply.CapabilityMismatch.Alias}"); return 1;
-            case PreviewDatabaseReply.OutcomeOneofCase.UnsupportedShape: _output.WriteLine("UnsupportedManifestShape"); return 1;
-            default: throw new InvalidDataException("Unknown server outcome.");
-        }
-    }
-
     private void Print(RevisionSummary revision)
     {
         _output.WriteLine($"Application: {revision.ApplicationId} {revision.ApplicationVersion}");

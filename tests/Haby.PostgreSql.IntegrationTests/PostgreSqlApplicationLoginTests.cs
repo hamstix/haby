@@ -54,7 +54,7 @@ public abstract partial class ApplicationLoginScenario : IDisposable
             .AddSingleton<ICheckpointProviderCapability, PostgreSqlDatabaseCheckpointCapability>()
             .AddPostgreSqlProviderConfigurationCodec().AddPostgreSqlProviderRevisionPreflight()
             .AddPostgreSqlDurableDesiredStateCommitter().AddPostgreSqlDurableOperationJournal()
-            .AddPostgreSqlDurableOperationExecution().AddPostgreSqlDatabaseRecoveryJournal().AddPostgreSqlDatabaseRecovery()
+            .AddPostgreSqlDurableOperationExecution().AddPostgreSqlProvisionRecoveryJournal().AddPostgreSqlDatabaseRecovery().AddSingleton<ProvisionRecovery>()
             .AddSingleton<IGeneratedCredentialOperations, PostgreSqlGeneratedCredentialOperations>()
             .AddPostgreSqlDatabaseRestrict().AddPostgreSqlProviderResourceReservations().AddPostgreSqlApplicationLogin();
         if (internalActions)
@@ -344,8 +344,8 @@ public sealed partial class PostgreSqlApplicationLoginTests
         Assert.False(await verify.OperationOutputs.AnyAsync(r => r.OperationId == "app-login-create"));
         Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         await using var services = Services(scenario.Connection);
-        var inspection = await services.GetRequiredService<IPostgreSqlDatabaseRecovery>().InspectAsync(scenario.Key("app-login-create"), default);
-        Assert.Null(inspection!.DatabaseName); Assert.Null(inspection.UncertainAttemptId);
+        var inspection = await services.GetRequiredService<ProvisionRecovery>().InspectAsync(scenario.Key("app-login-create"), default);
+        Assert.Equal(ProvisionRecoveryStatus.Unsupported, inspection.Status); Assert.Null(inspection.Preview);
     }
 
     [Fact]

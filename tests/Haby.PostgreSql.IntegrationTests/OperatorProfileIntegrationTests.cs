@@ -407,12 +407,13 @@ public sealed partial class OperatorHostIntegrationTests
         Assert.Empty(await check.DurablePlans.AsNoTracking().ToArrayAsync());
         Assert.Empty(await check.OperationOutputs.AsNoTracking().ToArrayAsync());
     }
-    private static async Task<WebApplication> ProfileHost(string[] args, ProfileLog log, ProfileQueryGate? gate = null)
+    private static async Task<WebApplication> ProfileHost(string[] args, ProfileLog log, ProfileQueryGate? gate = null, Action<IServiceCollection>? configure = null)
     {
         var host = OperatorHostApplication.Build(args, services =>
         {
             services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(log);
             if (gate is not null) services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(gate));
+            configure?.Invoke(services);
         });
         try
         {

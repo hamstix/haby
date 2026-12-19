@@ -328,82 +328,6 @@ public sealed class DurableCreateExecutorTests
     }
 
     [Fact]
-    public async Task Manual_recovery_requires_consent_and_never_dispatches_create()
-    {
-        var (_, journal, target, _) = Harness(new Fixture { Absence = PostgreSqlDatabaseAbsenceOutcome.Present });
-        var attemptId = Guid.CreateVersion7();
-        journal.SeedUncertain(attemptId);
-        var decisions = new FakeRecoveryDecisions();
-        var recovery = new PostgreSqlDatabaseRecovery(journal, decisions,
-            target,
-            new FixedClock(DateTimeOffset.UnixEpoch), new DurableOperationSerialization());
-        var preview = await recovery.InspectAsync(journal.Operation.Key, default);
-        Assert.Equal("appdb", preview!.DatabaseName);
-        Assert.Equal(attemptId, preview.UncertainAttemptId);
-        Assert.Empty(target.Inputs);
-        var command = new AssignExistingPostgreSqlDatabase(journal.Operation.Key,
-            journal.Operation.Environment, attemptId, true,
-            PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase, "verified by operator", "tester");
-        await Assert.ThrowsAsync<ArgumentException>(async () =>
-            await recovery.AssignExistingDatabaseAsync(command with { Acknowledged = false }, default));
-        await Assert.ThrowsAsync<ArgumentException>(async () =>
-            await recovery.AssignExistingDatabaseAsync(command with { Note = "token=secret" }, default));
-        Assert.Empty(target.Inputs);
-        Assert.Equal(0, decisions.AssignCalls);
-        var result = await recovery.AssignExistingDatabaseAsync(command, default);
-        Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Assigned, result.Outcome);
-        Assert.Single(target.Inputs);
-        Assert.DoesNotContain("create", journal.Log);
-        Assert.Equal(1, decisions.AssignCalls);
-        Assert.DoesNotContain(command.Note, command.ToString(), StringComparison.Ordinal);
-    }
-
-    [Theory]
-    [InlineData(DurableOperationState.Pending)]
-    [InlineData(DurableOperationState.Preparing)]
-    [InlineData(DurableOperationState.Dispatching)]
-    [InlineData(DurableOperationState.Failed)]
-    [InlineData(DurableOperationState.Succeeded)]
-    public async Task Manual_recovery_rejects_non_uncertain_states_before_provider_access(
-        DurableOperationState state)
-    {
-        var (_, journal, target, _) = Harness(new Fixture { State = state });
-        var decisions = new FakeRecoveryDecisions();
-        var recovery = new PostgreSqlDatabaseRecovery(journal, decisions,
-            target,
-            new FixedClock(DateTimeOffset.UnixEpoch), new DurableOperationSerialization());
-        var command = new AssignExistingPostgreSqlDatabase(journal.Operation.Key,
-            journal.Operation.Environment, Guid.CreateVersion7(), true,
-            PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase, "checked", "tester");
-        Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Rejected,
-            (await recovery.AssignExistingDatabaseAsync(command, default)).Outcome);
-        Assert.Empty(target.Inputs);
-        Assert.Equal(0, decisions.AssignCalls);
-    }
-
-    [Fact]
-    public async Task Recovery_uses_frozen_input_without_reading_the_manifest()
-    {
-        var (_, journal, target, _) = Harness();
-        var attemptId = Guid.CreateVersion7();
-        journal.SeedUncertain(attemptId);
-        var decisions = new FakeRecoveryDecisions();
-        var recovery = new PostgreSqlDatabaseRecovery(journal, decisions,
-            target,
-            new FixedClock(DateTimeOffset.UnixEpoch), new DurableOperationSerialization());
-        var preview = await recovery.InspectAsync(journal.Operation.Key, default);
-        Assert.Equal("appdb", preview!.DatabaseName);
-        Assert.Equal(DurableOperationReason.UncertainAfterDispatch, preview.Reason);
-        var command = new AssignExistingPostgreSqlDatabase(journal.Operation.Key,
-            journal.Operation.Environment, attemptId, true,
-            PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase, "checked", "tester");
-        Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.DatabaseAbsent,
-            (await recovery.AssignExistingDatabaseAsync(command, default)).Outcome);
-        Assert.Single(target.Inputs);
-        Assert.Equal(0, decisions.AssignCalls);
-    }
-
-    [Fact]
     public async Task Concurrent_execution_on_one_key_dispatches_exactly_once()
     {
         var (executor, journal, _, hooks) = Harness();
@@ -828,21 +752,6 @@ public sealed class DurableCreateExecutorTests
                         FinishedAt = outcome is null ? Attempts[index].FinishedAt : at,
                         Outcome = outcome ?? Attempts[index].Outcome
                     };
-        }
-    }
-
-    private sealed class FakeRecoveryDecisions : IPostgreSqlDatabaseRecoveryJournal
-    {
-        public int AssignCalls { get; private set; }
-        public ValueTask<PostgreSqlDatabaseRecoveryAudit?> FindDecisionAsync(DurableOperationKey key,
-            Guid attemptId, CancellationToken cancellationToken) => new((PostgreSqlDatabaseRecoveryAudit?)null);
-        public ValueTask<PostgreSqlDatabaseAssignmentResult> TryAssignAsync(
-            AssignExistingPostgreSqlDatabase command, DateTimeOffset at, CancellationToken cancellationToken, string? observedTarget = null)
-        {
-            AssignCalls++;
-            return new(new PostgreSqlDatabaseAssignmentResult(PostgreSqlDatabaseAssignmentOutcome.Assigned,
-                new PostgreSqlDatabaseRecoveryReceipt(Guid.CreateVersion7(), command.Key,
-                    command.ExpectedAttemptId, command.Reason, command.TechnicalActor, at, 1)));
         }
     }
 

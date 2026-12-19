@@ -1,4 +1,5 @@
 using System.CommandLine;
+using System.Text;
 using Haby.Operator.Contracts;
 
 namespace Haby.Cli.Commands.Operations;
@@ -62,11 +63,31 @@ internal static class ProvisionRecoveryCommands
                 ObservationId = parse.GetRequiredValue(observation),
                 Basis = expected,
                 Acknowledged = name == "accept" && parse.GetValue(acknowledged),
-                Note = parse.GetValue(note) is { } path ? await RecoveryCommands.ReadNoteAsync(path, ct) : ""
+                Note = parse.GetValue(note) is { } path ? await ReadNoteAsync(path, ct) : ""
             };
             return context.PrintProvisionRecovery("operation " + name,
                 name == "retry" ? await client.AuthorizeProvisionRetryAsync(request, ct) : await client.AcceptProvisionRecoveryAsync(request, ct));
         }, token));
         return command;
+    }
+    internal static async Task<string> ReadNoteAsync(string path, CancellationToken cancellationToken)
+    {
+        // Bound the actual read, including files that grow after opening or have no useful Length.
+        await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            bufferSize: 2049, useAsync: true);
+        var bytes = new byte[2049];
+        var length = 0;
+        while (length < bytes.Length)
+        {
+            var count = await file.ReadAsync(bytes.AsMemory(length), cancellationToken);
+            if (count == 0) break;
+            length += count;
+        }
+        if (length is 0 or > 2048) throw new InvalidDataException("Invalid recovery note file.");
+        string note;
+        try { note = new UTF8Encoding(false, true).GetString(bytes, 0, length); }
+        catch (DecoderFallbackException) { throw new InvalidDataException("Invalid recovery note file."); }
+        if (note.Length > 512) throw new InvalidDataException("Invalid recovery note file.");
+        return note;
     }
 }

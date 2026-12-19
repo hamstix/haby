@@ -109,8 +109,8 @@ public sealed partial class ApplicationConfigurationTests
         var placement = codec.Decode("""{"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"standard","revision":1},"spec":{"namespace":"test","runtimeConfiguration":{"endpoint":"https://configuration.example/","tls":{"mode":"system"}}}}"""u8.ToArray());
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var reference = new PlacementRevisionKey(environment, alias, placement.Name, placement.Revision);
-        await new PostgreSqlPlacementRevisionStore(contexts, codec).CompareAndCreateAsync(reference, placement, new("tester", DateTimeOffset.UtcNow), default);
-        await new PostgreSqlPlacementSelectionStore(contexts, codec).ApplyAsync(PlacementSelectionTarget.Create("environment", "", "", ""), reference,
+        await new PostgreSqlPlacementRevisionStore(contexts, new PlacementCodecs([codec])).CompareAndCreateAsync(reference, placement, new("tester", DateTimeOffset.UtcNow), default);
+        await new PostgreSqlPlacementSelectionStore(contexts, new PlacementCodecs([codec])).ApplyAsync(PlacementSelectionTarget.Create("environment", "", "", ""), reference,
             new PlacementSelectionPrecondition.ExpectedAbsence(), new("tester", DateTimeOffset.UtcNow, null), default);
         var envelope = UpdateEnvelope(scenario, 2);
         foreach (var component in new[] { "api", "worker" })

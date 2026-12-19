@@ -60,7 +60,6 @@ service ManifestOperator {
   rpc Validate(EnvelopeRequest) returns (ValidateReply);
   rpc Import(EnvelopeRequest) returns (ImportReply);
   rpc GetRevision(GetRevisionRequest) returns (GetRevisionReply);
-  rpc PreviewDatabase(PreviewDatabaseRequest) returns (PreviewDatabaseReply);
   // Names are prepared on the server. This never accepts client-supplied OID attestations.
   rpc CreatePlan(CreatePlanRequest) returns (PlanningReply);
   rpc CommitPlan(PlanRequest) returns (CommitReply);
@@ -77,8 +76,6 @@ service ManifestOperator {
   // Explicit execution only; GetOperation never dispatches or recovers.
   rpc ExecuteOperation(OperationRequest) returns (OperationReply);
   rpc GetOperation(OperationRequest) returns (OperationReply);
-  rpc InspectOperationRecovery(OperationRequest) returns (RecoveryReply);
-  rpc AssignExistingOperation(AssignExistingOperationRequest) returns (RecoveryReply);
   rpc InspectProvisionRecovery(OperationRequest) returns (ProvisionRecoveryReply);
   rpc AcceptProvisionRecovery(ProvisionRecoveryDecisionRequest) returns (ProvisionRecoveryReply);
   rpc AuthorizeProvisionRetry(ProvisionRecoveryDecisionRequest) returns (ProvisionRecoveryReply);
@@ -356,39 +353,6 @@ message GetRevisionReply {
   oneof outcome {
     RevisionSummary found = 1;
     RevisionReference not_found = 2;
-  }
-}
-
-// Request-scoped hypothetical metadata; no credentials or reusable Plan identity.
-message PreviewProviderSelection {
-  string alias = 1;
-  string instance_id = 2;
-  int64 configuration_revision = 3;
-  string implementation_id = 4;
-}
-message PreviewDatabaseRequest {
-  RevisionReference reference = 1;
-  string environment_id = 2;
-  repeated PreviewProviderSelection providers = 3;
-}
-message PreviewWouldCreate {
-  string environment_id = 1;
-  string resource_id = 2;
-  string database_name = 3;
-  string provider_alias = 4;
-  string instance_id = 5;
-  int64 configuration_revision = 6;
-  string implementation_id = 7;
-}
-message PreviewAliasFailure { string alias = 1; }
-message PreviewDatabaseReply {
-  oneof outcome {
-    PreviewWouldCreate would_create = 1;
-    bool revision_not_found = 2;
-    bool invalid_context = 3;
-    PreviewAliasFailure alias_not_resolved = 4;
-    PreviewAliasFailure capability_mismatch = 5;
-    bool unsupported_shape = 6;
   }
 }
 
@@ -743,51 +707,6 @@ message OperationRequest {
 }
 
 // Recovery selects no Provider. The server uses the operation's immutable contract and implementation.
-enum RecoveryReason {
-  RECOVERY_REASON_UNSPECIFIED = 0;
-  RECOVERY_REASON_OPERATOR_ACCEPTED_EXISTING_DATABASE = 1;
-}
-enum RecoveryStatus {
-  RECOVERY_STATUS_UNSPECIFIED = 0;
-  RECOVERY_STATUS_FOUND = 1;
-  RECOVERY_STATUS_ASSIGNED = 2;
-  RECOVERY_STATUS_ALREADY_ASSIGNED = 3;
-  RECOVERY_STATUS_REJECTED = 4;
-  RECOVERY_STATUS_TARGET_ABSENT = 5;
-  RECOVERY_STATUS_TARGET_UNAVAILABLE = 6;
-  RECOVERY_STATUS_OPERATION_NOT_FOUND = 7;
-  RECOVERY_STATUS_INVALID_REQUEST = 8;
-  RECOVERY_STATUS_UNSUPPORTED_RECOVERY_ACTION = 9;
-}
-message AssignExistingOperationRequest {
-  OperationRequest key = 1;
-  string environment_record_id = 2;
-  string expected_attempt_id = 3;
-  bool acknowledged = 4;
-  RecoveryReason reason = 5;
-  // Protected audit input. Never returned by ordinary operator reads or diagnostics.
-  string note = 6;
-}
-message RecoveryReceipt {
-  string decision_id = 1;
-  OperationRequest key = 2;
-  string attempt_id = 3;
-  RecoveryReason reason = 4;
-  string technical_actor = 5;
-  string decided_at_utc = 6;
-  optional int64 applied_generation_at_decision = 7;
-}
-message RecoveryPreview {
-  DurableOperationSummary operation = 1;
-  string target_contract = 2;
-  optional string target_name = 3;
-  optional string uncertain_attempt_id = 4;
-}
-message RecoveryReply {
-  RecoveryStatus status = 1;
-  RecoveryPreview preview = 2;
-  RecoveryReceipt receipt = 3;
-}
 enum ProvisionRecoveryOutcome {
   PROVISION_RECOVERY_OUTCOME_UNSPECIFIED = 0;
   PROVISION_RECOVERY_OUTCOME_FOUND = 1;
@@ -1398,12 +1317,14 @@ message PlacementMetadata {
   string technical_actor_id = 3;
   string imported_at_utc = 4;
 }
+message PlacementContractMetadata { string kind = 1; string api_version = 2; string contract = 3; int32 format_version = 4; }
 message PlacementReply {
   PlacementStatus status = 1;
   PlacementRevisionRequest reference = 2;
   PlacementMetadata metadata = 3;
   string diagnostic_code = 4;
   bytes declaration_json = 5;
+  PlacementContractMetadata contract = 6;
 }
 
 // Closed target: unused fields must be empty; kind determines required members.

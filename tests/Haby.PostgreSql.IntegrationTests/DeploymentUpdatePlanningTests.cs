@@ -420,8 +420,8 @@ public sealed partial class DurableDeploymentPlanningTests
             var declaration = codec.Decode(Encoding.UTF8.GetBytes(portable.ToJsonString()));
             var alias = ProviderAlias.Create("kubernetes.primary");
             var key = new PlacementRevisionKey(scenario.Environment, alias, declaration.Name, declaration.Revision);
-            await new PostgreSqlPlacementRevisionStore(contexts, codec).CompareAndCreateAsync(key, declaration, new("writer", scenario.Time.GetUtcNow()), default);
-            var selections = new PostgreSqlPlacementSelectionStore(contexts, codec);
+            await new PostgreSqlPlacementRevisionStore(contexts, new PlacementCodecs([codec])).CompareAndCreateAsync(key, declaration, new("writer", scenario.Time.GetUtcNow()), default);
+            var selections = new PostgreSqlPlacementSelectionStore(contexts, new PlacementCodecs([codec]));
             var target = PlacementSelectionTarget.Create("environment", "", "", "");
             var current = (await selections.FindAsync(scenario.Environment, alias, target, default))!;
             await selections.ApplyAsync(target, key, new PlacementSelectionPrecondition.ExpectedToken(current.Token), new("writer", scenario.Time.GetUtcNow(), null), default);

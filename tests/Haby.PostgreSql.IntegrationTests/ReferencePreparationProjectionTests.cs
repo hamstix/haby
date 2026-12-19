@@ -42,8 +42,8 @@ public sealed partial class SharedReferenceDeliveryTests
             """));
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var reference = new PlacementRevisionKey(scenario.Environment, alias, placement.Name, placement.Revision);
-        await new PostgreSqlPlacementRevisionStore(contexts, codec).CompareAndCreateAsync(reference, placement, new("operator", DateTimeOffset.UtcNow), default);
-        await new PostgreSqlPlacementSelectionStore(contexts, codec).ApplyAsync(Haby.Application.PlacementSelectionTarget.Create("environment", "", "", ""), reference,
+        await new PostgreSqlPlacementRevisionStore(contexts, new PlacementCodecs([codec])).CompareAndCreateAsync(reference, placement, new("operator", DateTimeOffset.UtcNow), default);
+        await new PostgreSqlPlacementSelectionStore(contexts, new PlacementCodecs([codec])).ApplyAsync(Haby.Application.PlacementSelectionTarget.Create("environment", "", "", ""), reference,
             new PlacementSelectionPrecondition.ExpectedAbsence(), new("operator", DateTimeOffset.UtcNow, null), default);
         var declaration = Declaration("reference-consumer");
         declaration["applicationVersion"] = "2";

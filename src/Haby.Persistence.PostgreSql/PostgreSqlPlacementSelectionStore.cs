@@ -5,7 +5,7 @@ using Npgsql;
 
 namespace Haby.Persistence.PostgreSql;
 
-public sealed class PostgreSqlPlacementSelectionStore(IDbContextFactory<ManifestCatalogDbContext> contexts, IPlacementCodec codec) : IPlacementSelectionStore
+public sealed class PostgreSqlPlacementSelectionStore(IDbContextFactory<ManifestCatalogDbContext> contexts, PlacementCodecs codec) : IPlacementSelectionStore
 {
     public async ValueTask<PersistedPlacementSelection?> FindAsync(EnvironmentRecordId environment, ProviderAlias alias, PlacementSelectionTarget target, CancellationToken token)
     {

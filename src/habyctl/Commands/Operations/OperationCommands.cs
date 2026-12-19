@@ -31,7 +31,6 @@ internal static class OperationCommands
             });
             group.Subcommands.Add(command);
         }
-        group.Subcommands.Add(RecoveryCommands.Create(context));
         ProvisionRecoveryCommands.AddTo(group, context);
         return group;
     }

@@ -84,16 +84,16 @@ public sealed partial class DurableDeploymentPlanningTests
         placement = placementCodec.Decode(Encoding.UTF8.GetBytes(placement.Payload.Replace("\"test\"", "\"" + namespaceName + "\"", StringComparison.Ordinal)));
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var reference = new PlacementRevisionKey(environmentId, alias, placement.Name, placement.Revision);
-        await new PostgreSqlPlacementRevisionStore(factory, placementCodec).CompareAndCreateAsync(reference, placement, new("tester", time.GetUtcNow()), default);
-        await new PostgreSqlPlacementSelectionStore(factory, placementCodec).ApplyAsync(PlacementSelectionTarget.Create("environment", "", "", ""), reference,
+        await new PostgreSqlPlacementRevisionStore(factory, new PlacementCodecs([placementCodec])).CompareAndCreateAsync(reference, placement, new("tester", time.GetUtcNow()), default);
+        await new PostgreSqlPlacementSelectionStore(factory, new PlacementCodecs([placementCodec])).ApplyAsync(PlacementSelectionTarget.Create("environment", "", "", ""), reference,
             new PlacementSelectionPrecondition.ExpectedAbsence(), new("tester", time.GetUtcNow(), null), default);
         if (distinctPlacements)
         {
             var workerPlacement = placementCodec.Decode(Encoding.UTF8.GetBytes(placement.Payload.Replace("standard", "worker-placement", StringComparison.Ordinal)
                 .Replace("\"" + namespaceName + "\"", "\"" + namespaceName + "-worker\"", StringComparison.Ordinal)));
             var workerReference = new PlacementRevisionKey(environmentId, alias, workerPlacement.Name, workerPlacement.Revision);
-            await new PostgreSqlPlacementRevisionStore(factory, placementCodec).CompareAndCreateAsync(workerReference, workerPlacement, new("tester", time.GetUtcNow()), default);
-            await new PostgreSqlPlacementSelectionStore(factory, placementCodec).ApplyAsync(PlacementSelectionTarget.Create("named", "worker-selected", "", ""), workerReference,
+            await new PostgreSqlPlacementRevisionStore(factory, new PlacementCodecs([placementCodec])).CompareAndCreateAsync(workerReference, workerPlacement, new("tester", time.GetUtcNow()), default);
+            await new PostgreSqlPlacementSelectionStore(factory, new PlacementCodecs([placementCodec])).ApplyAsync(PlacementSelectionTarget.Create("named", "worker-selected", "", ""), workerReference,
                 new PlacementSelectionPrecondition.ExpectedAbsence(), new("tester", time.GetUtcNow(), null), default);
         }
         envelope["applicationVersion"] = "internal-target";
@@ -366,8 +366,8 @@ public sealed partial class DurableDeploymentPlanningTests
         var alias = ProviderAlias.Create("kubernetes.primary");
         var later = codec.Decode("""{"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"later","revision":1},"spec":{"namespace":"later-target"}}"""u8.ToArray());
         var reference = new PlacementRevisionKey(scenario.Environment, alias, later.Name, later.Revision);
-        await new PostgreSqlPlacementRevisionStore(factory, codec).CompareAndCreateAsync(reference, later, new("later", scenario.Time.GetUtcNow()), default);
-        var selections = new PostgreSqlPlacementSelectionStore(factory, codec);
+        await new PostgreSqlPlacementRevisionStore(factory, new PlacementCodecs([codec])).CompareAndCreateAsync(reference, later, new("later", scenario.Time.GetUtcNow()), default);
+        var selections = new PostgreSqlPlacementSelectionStore(factory, new PlacementCodecs([codec]));
         foreach (var target in distinct ? new[] { PlacementSelectionTarget.Create("environment", "", "", ""), PlacementSelectionTarget.Create("named", "worker-selected", "", "") } :
             new[] { PlacementSelectionTarget.Create("environment", "", "", "") })
         {

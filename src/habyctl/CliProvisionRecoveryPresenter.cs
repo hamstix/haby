@@ -85,9 +85,15 @@ internal sealed partial class CliTextPresenter
         _output.WriteLine(ProvisionRecoveryPresentation.Outcome(reply.Status));
         if (data.Inspection is { } inspection)
         {
+            var operation = inspection.Operation;
+            _output.WriteLine($"Operation: {operation.Key.DeploymentId} generation {operation.Key.Generation}; step: {operation.Key.OperationId}; Resource: {operation.ResourceId}; action: {operation.ActionContract}");
+            _output.WriteLine($"State: {operation.State}; reason: {operation.Reason ?? "(none)"}");
+            _output.WriteLine($"Pinned Provider: {operation.ProviderInstanceId} revision {operation.ConfigurationRevision}; implementation: {operation.ImplementationId}");
             _output.WriteLine($"Observation: {inspection.State}; target: {inspection.TargetIdentity ?? "(unavailable)"}");
-            _output.WriteLine($"Environment record: {inspection.Operation.EnvironmentRecordId}; attempt: {inspection.AttemptId ?? "(none)"}");
+            _output.WriteLine($"Environment record: {operation.EnvironmentRecordId}; Application: {operation.ApplicationRecordId}; attempt: {inspection.AttemptId ?? "(none)"}");
             _output.WriteLine($"Permitted decision: {inspection.PermittedDecision ?? "(none)"}; observation ID: {inspection.ObservationId ?? "(none)"}");
+            if (inspection.PermittedDecision == "operatorAccepted")
+                _output.WriteLine("Operator acceptance records provenance responsibility for compatible existing state. It dispatches no Create.");
         }
         if (data.Receipt is { } receipt)
             _output.WriteLine($"Decision: {receipt.DecisionId}; attempt: {receipt.AttemptId}; basis: {receipt.Basis}; actor: {receipt.TechnicalActor}; decided UTC: {receipt.DecidedAtUtc}");

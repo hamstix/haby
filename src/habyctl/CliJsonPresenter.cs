@@ -22,9 +22,6 @@ internal sealed record CliImportData(CliRevision? Revision, string? ApplicationI
     CliReference? ExistingRevision, string[]? ChangedPaths, bool? ChangedPathsTruncated,
     bool DiagnosticsTruncated);
 internal sealed record CliGetRevisionData(CliRevision? Revision, CliReference? RequestedReference);
-internal sealed record CliPreviewData(bool Hypothetical, bool CanApply, string? EnvironmentId,
-    string? ResourceId, string? DatabaseName, string? ProviderAlias, string? InstanceId,
-    long? ConfigurationRevision, string? ImplementationId, string? Alias);
 internal sealed record CliConfigInstance(string Name, string Endpoint, string? Token = null, string? TokenFile = null, bool AllowInsecureHttp = false);
 internal sealed record CliConfigContext(string Name, string Instance, string EnvironmentId);
 internal sealed record CliConfigData(int FormatVersion, [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? CurrentContext,
@@ -58,7 +55,6 @@ internal sealed record CliCurrentContextData([property: JsonIgnore(Condition = J
 [JsonSerializable(typeof(CliEnvelope<CliValidationData>))]
 [JsonSerializable(typeof(CliEnvelope<CliImportData>))]
 [JsonSerializable(typeof(CliEnvelope<CliGetRevisionData>))]
-[JsonSerializable(typeof(CliEnvelope<CliPreviewData>))]
 [JsonSerializable(typeof(CliEnvelope<CliPlanningData>))]
 [JsonSerializable(typeof(CliEnvelope<CliCommitData>))]
 [JsonSerializable(typeof(CliEnvelope<CliGenerationExecutionData>))]
@@ -66,7 +62,6 @@ internal sealed record CliCurrentContextData([property: JsonIgnore(Condition = J
 [JsonSerializable(typeof(CliEnvelope<CliReadinessData>))]
 [JsonSerializable(typeof(CliEnvelope<CliBatchData>))]
 [JsonSerializable(typeof(CliEnvelope<CliOperationData>))]
-[JsonSerializable(typeof(CliEnvelope<CliRecoveryData>))]
 [JsonSerializable(typeof(CliEnvelope<CliProvisionRecoveryData>))]
 [JsonSerializable(typeof(CliEnvelope<CliConfigData>))]
 [JsonSerializable(typeof(CliEnvelope<CliCurrentContextData>))]
@@ -150,35 +145,6 @@ internal sealed partial class CliJsonPresenter(TextWriter output, Func<string>? 
             case GetRevisionReply.OutcomeOneofCase.NotFound:
                 Write(command, "notFound", new CliGetRevisionData(null, Reference(reply.NotFound)), NoDiagnostics, metadata);
                 return CliApplication.Rejected;
-            default: throw new InvalidDataException("Unknown server outcome.");
-        }
-    }
-
-    internal int Print(PreviewDatabaseReply reply)
-    {
-        const string command = "manifest revision preview";
-        var metadata = CliOutputJsonContext.Default.CliEnvelopeCliPreviewData;
-        var empty = new CliPreviewData(true, false, null, null, null, null, null, null, null, null);
-        switch (reply.OutcomeCase)
-        {
-            case PreviewDatabaseReply.OutcomeOneofCase.WouldCreate:
-                var value = reply.WouldCreate;
-                Write(command, "wouldCreate", new CliPreviewData(true, false, value.EnvironmentId,
-                    value.ResourceId, value.DatabaseName, value.ProviderAlias, value.InstanceId,
-                    value.ConfigurationRevision, value.ImplementationId, null), NoDiagnostics, metadata);
-                return CliApplication.Success;
-            case PreviewDatabaseReply.OutcomeOneofCase.RevisionNotFound:
-                Write(command, "revisionNotFound", empty, NoDiagnostics, metadata); return CliApplication.Rejected;
-            case PreviewDatabaseReply.OutcomeOneofCase.InvalidContext:
-                Write(command, "invalidContext", empty, NoDiagnostics, metadata); return CliApplication.Rejected;
-            case PreviewDatabaseReply.OutcomeOneofCase.AliasNotResolved:
-                Write(command, "aliasNotResolved", empty with { Alias = reply.AliasNotResolved.Alias }, NoDiagnostics, metadata);
-                return CliApplication.Rejected;
-            case PreviewDatabaseReply.OutcomeOneofCase.CapabilityMismatch:
-                Write(command, "capabilityMismatch", empty with { Alias = reply.CapabilityMismatch.Alias }, NoDiagnostics, metadata);
-                return CliApplication.Rejected;
-            case PreviewDatabaseReply.OutcomeOneofCase.UnsupportedShape:
-                Write(command, "unsupportedShape", empty, NoDiagnostics, metadata); return CliApplication.Rejected;
             default: throw new InvalidDataException("Unknown server outcome.");
         }
     }

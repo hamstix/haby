@@ -24,7 +24,6 @@ internal sealed partial class CliCommandContext(
     internal int Print(ValidateReply reply) => jsonOutput() ? jsonPresenter.Print(reply) : presenter.Print(reply);
     internal int Print(ImportReply reply) => jsonOutput() ? jsonPresenter.Print(reply) : presenter.Print(reply);
     internal int Print(GetRevisionReply reply) => jsonOutput() ? jsonPresenter.Print(reply) : presenter.Print(reply);
-    internal int Print(PreviewDatabaseReply reply) => jsonOutput() ? jsonPresenter.Print(reply) : presenter.Print(reply);
 
     internal int PrintPlanning(string command, PlanningReply reply) =>
         jsonOutput() ? jsonPresenter.PrintPlanning(command, reply) : presenter.PrintPlanning(command, reply);
@@ -62,22 +61,12 @@ internal sealed partial class CliCommandContext(
     internal int PrintOperation(string command, OperationReply reply) =>
         jsonOutput() ? jsonPresenter.PrintOperation(command, reply) : presenter.PrintOperation(command, reply);
 
-    internal int PrintRecovery(string command, RecoveryReply reply) =>
-        jsonOutput() ? jsonPresenter.PrintRecovery(command, reply) : presenter.PrintRecovery(command, reply);
     internal int PrintProvisionRecovery(string command, ProvisionRecoveryReply reply) =>
         jsonOutput() ? jsonPresenter.PrintProvisionRecovery(command, reply) : presenter.PrintProvisionRecovery(reply);
 
     internal int InvalidProvisionRecoveryInput()
     {
         error.WriteLine("Use providerConfirmed, or use operatorAccepted with --acknowledge and --note-file.");
-        return CliApplication.UsageError;
-    }
-
-    internal void ShowRecoverySummary(RecoveryReply reply) => new CliTextPresenter(error).PrintRecovery("operation recovery inspect", reply);
-
-    internal int InvalidRecoveryInput()
-    {
-        error.WriteLine("Explicit assignment acknowledgment and controlled recovery reason are required.");
         return CliApplication.UsageError;
     }
 

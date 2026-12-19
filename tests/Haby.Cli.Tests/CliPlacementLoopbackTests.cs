@@ -16,7 +16,7 @@ namespace Haby.Cli.Tests;
 public sealed partial class CliLoopbackTests
 {
     [Fact]
-    public async Task Placement_commands_preserve_scope_credentials_outcomes_full_JSON_and_published_binary()
+    public async Task Placement_commands_preserve_scope_credentials_and_safe_metadata_in_managed_and_native()
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.ConfigureKestrel(o => o.Listen(IPAddress.Loopback, 0, l => l.Protocols = HttpProtocols.Http2));
@@ -38,41 +38,72 @@ public sealed partial class CliLoopbackTests
                     instance: local
                     environmentId: dev
                 """);
-            await File.WriteAllTextAsync(file, PlacementSamples.Full);
-            foreach (var format in new[] { "json", "text" })
-                foreach (var (args, outcome, exit) in new (string[], string, int)[]
-                {
+            foreach (var (source, name, kind, apiVersion, contract, version) in new[]
+            {
+                (PlacementSamples.Full, "standard-runtime", "KubernetesPlacement", "haby.dev/v1alpha1", "kubernetes.placement/v1alpha1", 1),
+                (PlacementSamples.Second, "example-runtime", "ExamplePlacement", "haby.dev/v1alpha2", "example.placement/v2", 2)
+            })
+            {
+                await File.WriteAllTextAsync(file, source);
+                foreach (var format in new[] { "json", "text" })
+                    foreach (var (args, outcome, exit) in new (string[], string, int)[]
+                    {
                     (["placement", "validate", file], "valid", 0),
                     (["placement", "import", file, "--provider-alias", "cluster"], "created", 0),
-                    (["placement", "revision", "get", "standard-runtime", "1", "--provider-alias", "cluster"], "found", 0),
-                    (["placement", "revision", "get", "standard-runtime", "2", "--provider-alias", "cluster"], "notFound", 1)
-                })
-                {
-                    var arguments = args.Concat(new[] { "--config", config, "-o", format }).ToArray();
-                    using var stdout = new StringWriter(); using var stderr = new StringWriter();
-                    var cli = new CliApplication(new FixedEndpoint(host.Urls.Single()), new GrpcRegistryClientFactory(), stdout, stderr);
-                    Assert.True(exit == await cli.RunAsync(arguments), string.Join(" ", arguments) + ": " + stderr); Assert.Equal("", stderr.ToString()); Check(stdout.ToString());
-                    if (AotBinary() is { } binary)
+                    (["placement", "revision", "get", name, "1", "--provider-alias", "cluster"], "found", 0),
+                    (["placement", "revision", "get", name, "2", "--provider-alias", "cluster"], "notFound", 1)
+                    })
                     {
-                        var result = await RunPlacementBinary(binary, arguments);
-                        Assert.True(exit == result.Exit, string.Join(" ", arguments) + ": " + result.Error); Assert.Equal("", result.Error); Check(result.Output);
-                    }
-                    void Check(string text)
-                    {
-                        Assert.DoesNotContain("haby_operator_v1.11111111111111111111111111111111.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", text);
-                        if (format == "text") { Assert.Contains(outcome, text); return; }
-                        using var json = JsonDocument.Parse(text); Assert.Equal(outcome, json.RootElement.GetProperty("outcome").GetString());
-                        var data = json.RootElement.GetProperty("data");
-                        Assert.Equal(outcome == "found", data.TryGetProperty("declaration", out var declaration));
-                        if (outcome == "found")
+                        var arguments = args.Concat(new[] { "--config", config, "-o", format }).ToArray();
+                        using var stdout = new StringWriter(); using var stderr = new StringWriter();
+                        var cli = new CliApplication(new FixedEndpoint(host.Urls.Single()), new GrpcRegistryClientFactory(), stdout, stderr);
+                        Assert.True(exit == await cli.RunAsync(arguments), string.Join(" ", arguments) + ": " + stderr); Assert.Equal("", stderr.ToString()); Check(stdout.ToString());
+                        if (AotBinary() is { } binary)
                         {
-                            using var expected = JsonDocument.Parse(PlacementSamples.Full);
-                            Assert.True(JsonElement.DeepEquals(expected.RootElement, declaration));
-                            Assert.Equal("cluster", data.GetProperty("reference").GetProperty("providerAlias").GetString());
-                            Assert.Equal("dev", data.GetProperty("reference").GetProperty("environment").GetString());
+                            var result = await RunPlacementBinary(binary, arguments);
+                            Assert.True(exit == result.Exit, string.Join(" ", arguments) + ": " + result.Error); Assert.Equal("", result.Error); Check(result.Output);
+                        }
+                        void Check(string text)
+                        {
+                            Assert.DoesNotContain("haby_operator_v1.11111111111111111111111111111111.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", text);
+                            Assert.DoesNotContain("private-opaque-marker", text);
+                            if (format == "text")
+                            {
+                                Assert.Contains(outcome, text);
+                                if (exit == 0) { Assert.Contains(kind, text); Assert.Contains(apiVersion, text); }
+                                return;
+                            }
+                            using var json = JsonDocument.Parse(text); Assert.Equal(outcome, json.RootElement.GetProperty("outcome").GetString());
+                            var data = json.RootElement.GetProperty("data");
+                            Assert.False(data.TryGetProperty("declaration", out _), "Placement CLI disclosed an adapter declaration instead of safe metadata.");
+                            if (exit == 0)
+                            {
+                                Assert.Equal(kind, data.GetProperty("kind").GetString());
+                                Assert.Equal(apiVersion, data.GetProperty("apiVersion").GetString());
+                                Assert.Equal(contract, data.GetProperty("contract").GetString());
+                                Assert.Equal(version, data.GetProperty("formatVersion").GetInt32());
+                            }
+                            if (outcome == "found")
+                            {
+                                Assert.Equal("cluster", data.GetProperty("reference").GetProperty("providerAlias").GetString());
+                                Assert.Equal("dev", data.GetProperty("reference").GetProperty("environment").GetString());
+                            }
                         }
                     }
+            }
+            foreach (var name in new[] { "bad-kind", "bad-version", "bad-name", "duplicate", "bad-contract" })
+            {
+                var arguments = new[] { "placement", "revision", "get", name, "1", "--provider-alias", "cluster", "--config", config, "-o", "json" };
+                using var stdout = new StringWriter(); using var stderr = new StringWriter();
+                var cli = new CliApplication(new FixedEndpoint(host.Urls.Single()), new GrpcRegistryClientFactory(), stdout, stderr);
+                Assert.NotEqual(0, await cli.RunAsync(arguments));
+                Assert.Empty(stdout.ToString()); Assert.DoesNotContain("private-opaque-marker", stderr.ToString());
+                if (AotBinary() is { } binary)
+                {
+                    var result = await RunPlacementBinary(binary, arguments);
+                    Assert.NotEqual(0, result.Exit); Assert.Empty(result.Output); Assert.DoesNotContain("private-opaque-marker", result.Error);
                 }
+            }
             foreach (var kind in new[] { "named", "environment", "application", "component" })
                 foreach (var format in new[] { "json", "text" })
                     foreach (var operation in new[] { "get", "create", "equal", "missing", "ambiguous", "false-absence", "bad-target" })
@@ -130,16 +161,35 @@ public sealed partial class CliLoopbackTests
     {
         private static void Authorized(ServerCallContext context) => Assert.Equal("Bearer haby_operator_v1.11111111111111111111111111111111.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", context.RequestHeaders.GetValue("authorization"));
         public override Task<PlacementReply> ValidatePlacement(PlacementPayloadRequest request, ServerCallContext context)
-        { Authorized(context); Assert.Equal(PlacementSamples.Full, request.Payload.ToStringUtf8()); return Task.FromResult(new PlacementReply { Status = PlacementStatus.Valid, Reference = Reference("", "") }); }
+        {
+            Authorized(context);
+            var second = Second(request.Payload);
+            return Task.FromResult(new PlacementReply { Status = PlacementStatus.Valid, Reference = Reference("", "", second), Contract = Contract(second) });
+        }
         public override Task<PlacementReply> ImportPlacement(PlacementPayloadRequest request, ServerCallContext context)
         {
             Authorized(context); Assert.Equal("dev", request.Environment); Assert.Equal("cluster", request.ProviderAlias);
-            Assert.Equal(PlacementSamples.Full, request.Payload.ToStringUtf8()); return Task.FromResult(Reply(PlacementStatus.Created));
+            return Task.FromResult(Reply(PlacementStatus.Created, Second(request.Payload)));
         }
         public override Task<PlacementReply> GetPlacementRevision(PlacementRevisionRequest request, ServerCallContext context)
         {
-            Authorized(context); Assert.Equal("dev", request.Environment); Assert.Equal("cluster", request.ProviderAlias); Assert.Equal("standard-runtime", request.Name);
-            return Task.FromResult(request.Revision == 1 ? Reply(PlacementStatus.Found) : new PlacementReply { Status = PlacementStatus.NotFound });
+            Authorized(context); Assert.Equal("dev", request.Environment); Assert.Equal("cluster", request.ProviderAlias);
+            if (request.Revision != 1) return Task.FromResult(new PlacementReply { Status = PlacementStatus.NotFound });
+            var second = request.Name != "standard-runtime";
+            var reply = Reply(PlacementStatus.Found, second);
+            if (request.Name is "standard-runtime" or "example-runtime") return Task.FromResult(reply);
+            reply.Reference.Name = request.Name;
+            var payload = PlacementSamples.Second.Replace("example-runtime", request.Name, StringComparison.Ordinal);
+            switch (request.Name)
+            {
+                case "bad-kind": reply.Contract.Kind = "OtherPlacement"; break;
+                case "bad-version": reply.Contract.ApiVersion = "haby.dev/v1alpha3"; break;
+                case "bad-name": payload = PlacementSamples.Second; break;
+                case "duplicate": payload = payload.Replace("\"region\":", "\"region\":\"duplicate\",\"region\":", StringComparison.Ordinal); break;
+                case "bad-contract": reply.Contract.FormatVersion = 0; break;
+            }
+            reply.DeclarationJson = ByteString.CopyFromUtf8(payload);
+            return Task.FromResult(reply);
         }
         public override Task<PlacementSelectionReply> ApplyPlacementSelection(ApplyPlacementSelectionRequest request, ServerCallContext context)
         {
@@ -171,11 +221,21 @@ public sealed partial class CliLoopbackTests
                 CheckedRevision = target.Kind == "component" ? new() { ApplicationRecordId = "b2ec0060-195d-4602-ad07-2a8c1e96e187", RevisionNumber = 2 } : null
             }
         };
-        private static PlacementRevisionRequest Reference(string environment = "dev", string alias = "cluster") => new() { Environment = environment, ProviderAlias = alias, Name = "standard-runtime", Revision = 1 };
-        private static PlacementReply Reply(PlacementStatus status) => new()
+        private static bool Second(ByteString payload)
+        {
+            var source = payload.ToStringUtf8();
+            Assert.Contains(source, new[] { PlacementSamples.Full, PlacementSamples.Second });
+            return source == PlacementSamples.Second;
+        }
+        private static PlacementRevisionRequest Reference(string environment = "dev", string alias = "cluster", bool second = false) => new() { Environment = environment, ProviderAlias = alias, Name = second ? "example-runtime" : "standard-runtime", Revision = 1 };
+        private static PlacementContractMetadata Contract(bool second) => second
+            ? new() { Kind = "ExamplePlacement", ApiVersion = "haby.dev/v1alpha2", Contract = "example.placement/v2", FormatVersion = 2 }
+            : new() { Kind = "KubernetesPlacement", ApiVersion = "haby.dev/v1alpha1", Contract = "kubernetes.placement/v1alpha1", FormatVersion = 1 };
+        private static PlacementReply Reply(PlacementStatus status, bool second) => new()
         {
             Status = status,
-            Reference = Reference(),
+            Reference = Reference(second: second),
+            Contract = Contract(second),
             Metadata = new()
             {
                 RecordId = "b2ec0060-195d-4602-ad07-2a8c1e96e187",
@@ -183,7 +243,7 @@ public sealed partial class CliLoopbackTests
                 TechnicalActorId = "operator-test",
                 ImportedAtUtc = "2026-11-11T19:00:00.0000000+00:00"
             },
-            DeclarationJson = status == PlacementStatus.Found ? ByteString.CopyFromUtf8(PlacementSamples.Full) : ByteString.Empty
+            DeclarationJson = status == PlacementStatus.Found ? ByteString.CopyFromUtf8(second ? PlacementSamples.Second : PlacementSamples.Full) : ByteString.Empty
         };
     }
 }

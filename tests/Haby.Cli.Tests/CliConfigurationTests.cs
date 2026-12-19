@@ -106,8 +106,6 @@ public sealed class CliConfigurationTests
             throw new NotImplementedException();
         public Task<ImportReply> ImportAsync(EnvelopeRequest request, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
-        public Task<PreviewDatabaseReply> PreviewDatabaseAsync(PreviewDatabaseRequest request, CancellationToken cancellationToken) =>
-            throw new NotImplementedException();
         public Task<CommitReply> CommitPlanAsync(PlanRequest request, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
@@ -125,8 +123,6 @@ public sealed class CliConfigurationTests
             throw new NotImplementedException();
         public Task<OperationReply> GetOperationAsync(OperationRequest request, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
-        public Task<RecoveryReply> InspectOperationRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task<RecoveryReply> AssignExistingOperationAsync(AssignExistingOperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProvisionRecoveryReply> InspectProvisionRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProvisionRecoveryReply> AcceptProvisionRecoveryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProvisionRecoveryReply> AuthorizeProvisionRetryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();

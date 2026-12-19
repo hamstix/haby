@@ -38,19 +38,22 @@ may be omitted; see the [closed field matrix](../architecture/kubernetes-workloa
 `imagePullSecrets` and `tlsSecret` are names of existing objects, without resolved
 material. Import neither creates nor verifies those objects.
 
-JSON exact get includes `data.reference`, original `recordId`, `environmentRecordId`,
-`technicalActorId`, `importedAtUtc`, and the complete portable `data.declaration`
-object. Text output contains bounded identity/audit metadata. Extract and reuse JSON
-without copying metadata into the declaration:
+JSON exact get includes `data.reference`, the original `recordId`,
+`environmentRecordId`, `technicalActorId`, `importedAtUtc`, and the registered
+`kind`, `apiVersion`, `contract` and `formatVersion`. Text reports the same
+bounded metadata. The previous `data.declaration` extraction path is retired.
+Keep the original portable declaration file for CLI validation and reimport:
 
 ```powershell
-$result = habyctl --context development placement revision get standard-runtime 1 --provider-alias cluster -o json | ConvertFrom-Json
-$declaration = $result.data.declaration | ConvertTo-Json -Depth 64 -Compress
-[IO.File]::WriteAllText((Join-Path $PWD 'extracted-placement.json'), $declaration, [Text.UTF8Encoding]::new($false))
-habyctl --context development placement validate ./extracted-placement.json
-habyctl --context development placement import ./extracted-placement.json --provider-alias cluster -o json
+habyctl --context development placement validate ./placement.json
+habyctl --context development placement import ./placement.json --provider-alias cluster -o json
 # outcome: existingEquivalent; original recordId and audit are retained.
 ```
+
+For authorized catalog-only recovery, the exact typed Operator RPC still
+returns the validated portable declaration and registered contract metadata.
+The CLI verifies common envelope identity, scope and bounded structure and
+presents safe metadata only. It never interprets or displays adapter spec fields.
 
 Machine outcomes are `valid`, `created`, `existingEquivalent`, `found`, `notFound`,
 `invalidContext`, `environmentNotFound`, `invalidDeclaration`, and

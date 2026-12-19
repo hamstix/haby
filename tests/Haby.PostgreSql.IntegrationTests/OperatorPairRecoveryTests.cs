@@ -58,30 +58,39 @@ public sealed partial class OperatorHostIntegrationTests
             Assert.Equal(!pair && restart == 1 ? OperationAttemptOutcome.Uncertain : OperationAttemptOutcome.Unspecified,
                 attempt.Outcome);
             var before = await RecoveryCatalog(scenario);
-            var preview = await client.InspectOperationRecoveryAsync(request);
-            Assert.Equal(RecoveryStatus.Found, preview.Status);
-            Assert.Equal(!pair && restart == 0, preview.Preview.HasUncertainAttemptId);
+            var preview = await client.InspectProvisionRecoveryAsync(request);
+            Assert.Equal(ProvisionRecoveryOutcome.Found, preview.Status);
+            Assert.Equal(pair ? ProvisionDecisionBasis.Unspecified : ProvisionDecisionBasis.OperatorAccepted, preview.Inspection.PermittedDecision);
+            Assert.Equal(!pair, preview.Inspection.HasObservationId);
             Assert.Equal(before, await RecoveryCatalog(scenario));
-            var assignment = new AssignExistingOperationRequest
+            var assignment = new ProvisionRecoveryDecisionRequest
             {
                 Key = request,
                 EnvironmentRecordId = operation.Operation.EnvironmentRecordId,
                 ExpectedAttemptId = attempt.AttemptId,
+                ObservationId = preview.Inspection.HasObservationId ? preview.Inspection.ObservationId : new string('0', 64),
                 Acknowledged = true,
-                Reason = RecoveryReason.OperatorAcceptedExistingDatabase,
+                Basis = ProvisionDecisionBasis.OperatorAccepted,
                 Note = RecoveryNote
             };
-            var assigned = await client.AssignExistingOperationAsync(assignment);
-            Assert.Equal(pair ? RecoveryStatus.Rejected : restart == 0 ? RecoveryStatus.Assigned : RecoveryStatus.AlreadyAssigned, assigned.Status);
+            var assigned = await client.AcceptProvisionRecoveryAsync(assignment);
+            Assert.Equal(pair ? ProvisionRecoveryOutcome.Rejected : restart == 0 ? ProvisionRecoveryOutcome.Recorded : ProvisionRecoveryOutcome.AlreadyRecorded, assigned.Status);
             if (pair)
             {
                 Assert.Null(assigned.Receipt);
                 Assert.Equal(before, await RecoveryCatalog(scenario));
-                var command = new AssignExistingPostgreSqlDatabase(ExecutionKey(request), scenario.Environment,
-                    Guid.Parse(attempt.AttemptId), true, PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase, RecoveryNote, "tester");
-                // The transactional boundary must also refuse a trusted direct caller.
-                Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Rejected,
-                    (await host.Services.GetRequiredService<IPostgreSqlDatabaseRecoveryJournal>().TryAssignAsync(command, DateTimeOffset.UtcNow, default)).Outcome);
+                var key = ExecutionKey(request);
+                var journal = host.Services.GetRequiredService<IDurableOperationJournal>();
+                var accepted = await host.Services.GetRequiredService<IExternalOperationOutputs>().FindAcceptedAsync(key, default);
+                Assert.NotNull(accepted);
+                var target = new ProvisionRecoveryTarget((await journal.FindAsync(key, default))!, accepted,
+                    Assert.Single(await journal.FindAttemptsAsync(key, default)));
+                var command = new ProvisionRecoveryRequest(key, scenario.Environment, Guid.Parse(attempt.AttemptId),
+                    new string('0', 64), ProvisionRecoveryBasis.OperatorAccepted, true, RecoveryNote, "tester");
+                // The transactional boundary must also refuse an outputless decision for the actual dependent graph.
+                var transactionDecision = await host.Services.GetRequiredService<IProvisionRecoveryJournal>().RecordAsync(command, target,
+                    new(ProvisionObservationState.Exists, scenario.Database), DateTimeOffset.UtcNow, default);
+                Assert.Equal(ProvisionRecoveryStatus.Rejected, transactionDecision.Status);
                 Assert.Equal(before, await RecoveryCatalog(scenario));
                 Assert.Equal(operation, await client.GetOperationAsync(request));
             }

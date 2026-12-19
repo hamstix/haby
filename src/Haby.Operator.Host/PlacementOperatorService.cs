@@ -20,7 +20,7 @@ public sealed partial class ManifestOperatorService
         => SafePlacement(() => placements.GetAsync(request.Environment, request.ProviderAlias, request.Name, request.Revision,
             context.CancellationToken), request.Environment, request.ProviderAlias, context.CancellationToken);
 
-    private static async Task<PlacementReply> SafePlacement(Func<ValueTask<PlacementResult>> action, string environment, string alias, CancellationToken token)
+    private async Task<PlacementReply> SafePlacement(Func<ValueTask<PlacementResult>> action, string environment, string alias, CancellationToken token)
     {
         try
         {
@@ -43,9 +43,13 @@ public sealed partial class ManifestOperatorService
                 },
                 DiagnosticCode = result.DiagnosticCode ?? ""
             };
-            var declaration = result.Revision?.Declaration ?? result.Declaration;
-            if (declaration is not null) reply.Reference = new()
-            { Environment = environment, ProviderAlias = alias, Name = declaration.Name.Value, Revision = declaration.Revision };
+            var declaration = result.Declaration ?? result.Revision?.Declaration;
+            if (declaration is not null)
+            {
+                var contract = placements.Metadata(declaration);
+                reply.Reference = new() { Environment = environment, ProviderAlias = alias, Name = declaration.Name.Value, Revision = declaration.Revision };
+                reply.Contract = new() { Kind = contract.Kind, ApiVersion = contract.ApiVersion, Contract = contract.Contract, FormatVersion = contract.FormatVersion };
+            }
             if (result.Revision is { } accepted && result.Outcome != PlacementOutcome.RevisionContentConflict)
                 reply.Metadata = new()
                 {

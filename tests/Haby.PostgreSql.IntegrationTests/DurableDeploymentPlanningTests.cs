@@ -387,7 +387,7 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
         await using (var restarted = Services(connection, time))
         {
             var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(restarted.GetRequiredService<IDurableDesiredStateCommitter>());
-            var operation = await restarted.GetRequiredService<IDurableOperationQuery>().FindAsync(
+            var operation = await restarted.GetRequiredService<IDurableOperationJournal>().FindAsync(
                 new DurableOperationKey(original.DeploymentId, original.Generation,
                     OperationId.Create("db" + "-create")), default);
             Assert.NotNull(operation);
@@ -396,7 +396,7 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
             Assert.Equal(winningPlan.Inputs.Providers.RequireUniformResourceProvider().Instance, operation.ProviderInstance);
             Assert.Equal(winningPlan.Inputs.Providers.RequireUniformResourceProvider().Configuration, operation.ConfigurationRevision);
             Assert.Equal(winningPlan.Inputs.Providers.RequireUniformResourceProvider().Implementation.Value, operation.ImplementationId);
-            Assert.Null(await restarted.GetRequiredService<IDurableOperationQuery>().FindAsync(
+            Assert.Null(await restarted.GetRequiredService<IDurableOperationJournal>().FindAsync(
                 operation.Key with { OperationId = OperationId.Create("other") }, default));
             await using var catalog = await restarted.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
             var saved = await catalog.DeploymentPlanCommits.AsNoTracking().SingleAsync();
