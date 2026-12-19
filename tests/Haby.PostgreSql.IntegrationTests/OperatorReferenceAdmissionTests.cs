@@ -258,12 +258,16 @@ public sealed partial class OperatorHostIntegrationTests
             {
                 case "missing-reference-input": member.Input = null; break;
                 case "import":
-                    request.Acquisitions.Imports.Add(new PlanImportGroup { Resources = { member.Resource } });
+                    request.Acquisitions.ReferenceGroups.Add(new PlanAcquisitionGroup { Resources = { member.Resource } });
                     break;
                 case "unbound-import":
                     request.Acquisitions.References.RemoveAt(0);
-                    request.Acquisitions.Imports.Add(new PlanImportGroup { Resources = { member.Resource }, Input = member.Input,
-                        Credential = new() { Slot = "application-password", InputName = "missing" } });
+                    request.Acquisitions.ReferenceGroups.Add(new PlanAcquisitionGroup
+                    {
+                        Resources = { member.Resource },
+                        Input = member.Input,
+                        Credential = new() { Slot = "application-password", InputName = "missing" }
+                    });
                     break;
                 case "missing-resource": request.Acquisitions.References.RemoveAt(0); break;
                 case "duplicate": request.Acquisitions.References.Add(member.Clone()); break;
@@ -282,7 +286,21 @@ public sealed partial class OperatorHostIntegrationTests
             }
             if (fault == "aggregate-bound")
                 Assert.Equal(StatusCode.ResourceExhausted, (await Assert.ThrowsAsync<RpcException>(async () => await client.CreatePlanAsync(request))).StatusCode);
-            else Assert.Equal(fault is "schema" or "format" ? PlanningStatus.UnsupportedShape : PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(request)).Status);
+            else
+            {
+                var refused = await client.CreatePlanAsync(request);
+                Assert.Equal(fault switch
+                {
+                    "schema" or "format" => PlanningStatus.UnsupportedShape,
+                    "missing-resource" or "empty" => PlanningStatus.ProviderCapabilityMismatch,
+                    _ => PlanningStatus.InvalidRequest
+                }, refused.Status);
+                if (fault is "missing-resource" or "empty")
+                {
+                    Assert.Equal("left", refused.AcquisitionModeRefusal.ResourceId);
+                    Assert.True(refused.AcquisitionModeRefusal.ReferenceAvailable);
+                }
+            }
             Assert.Equal(before, await ReferenceSnapshot(connection));
         }
         var stock = await client.ImportAsync(new()
@@ -316,6 +334,8 @@ public sealed partial class OperatorHostIntegrationTests
         var provision = ReferenceChange(revision); provision.Acquisitions = null;
         var legacy = await client.CreatePlanAsync(provision);
         Assert.Equal(PlanningStatus.ProviderCapabilityMismatch, legacy.Status);
+        Assert.Equal("left", legacy.AcquisitionModeRefusal.ResourceId);
+        Assert.True(legacy.AcquisitionModeRefusal.ReferenceAvailable);
     }
     private static ManifestCatalogDbContext ReferenceReadContext(string connection) => new(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(connection).Options);
     private static async Task<string> ReferenceSnapshot(string connection)

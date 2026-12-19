@@ -87,7 +87,7 @@ public sealed partial class PostgreSqlReconfigureImpact
             {
                 blocked = true; reasons.Add("provider-selection-unavailable"); continue;
             }
-            if (pin.Input is not ProviderInput.Resource resource || item.Inputs.Acquisitions.Resource(resource.Id).Mode != ResourceAcquisitionMode.ImportUseAndRetain ||
+            if (pin.Input is not ProviderInput.Resource resource ||
                 Prepared(selected, evidence) is not { } prepared || FindConfirmed(db, item, resource.Id, null, origins, evidence) is not { } confirmed)
             {
                 unknown = true;
@@ -104,14 +104,14 @@ public sealed partial class PostgreSqlReconfigureImpact
             }
             var shared = item.Snapshot.Manifest.Spec.Exports.Values.Where(export => export.ResourceRef == resource.Id && export.Contract.Value == projected.Contract)
                 .Any(export => confirmed.Contract.ExportApplicationDelivery(confirmed.Accepted, confirmed.Output, export.AccessProfile) is { } original &&
-                    confirmed.Contract.ExportRefreshedApplicationDelivery(confirmed.Accepted, confirmed.Output, projected, target, export.AccessProfile) != original);
+                    !Equals(confirmed.Contract.ExportRefreshedApplicationDelivery(confirmed.Accepted, confirmed.Output, projected, target, export.AccessProfile), original));
             if (projected == previous && !shared) { reasons.Add("provider-management-only"); continue; }
             unknown = true;
             reasons.Add("provider-connection-changed");
-            if (projected == confirmed.Output && saved?.Replacement is null) connections.Remove(resource.Id);
+            if (projected == confirmed.Output && saved?.Replacement is null && confirmed.Accepted.Node.Action.Admission.Mode == ResourceAcquisitionMode.Reference) connections.Remove(resource.Id);
             else connections[resource.Id] = new(resource.Id, ApplicationExportSource.Fingerprint(confirmed.Output), projected) { Replacement = saved?.Replacement };
         }
-        foreach (var pin in item.Snapshot.RenderPins.Where(pin => pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference || pin.SharedApplicationDeliverySlot is not null))
+        foreach (var pin in item.Snapshot.RenderPins.Where(pin => pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference || pin.SharedApplicationDeliverySlots.Length != 0))
         {
             var request = item.Snapshot.Layouts.Single(layout => layout.Component == pin.Component).BindingRequests[pin.Request];
             if (request.Binding.Target is not NormalizedLocalResourceTarget) continue;
@@ -128,7 +128,7 @@ public sealed partial class PostgreSqlReconfigureImpact
                     row.Use.Resource == pin.ResourceLocalId.Value && row.Use.Association == confirmed.Association.Id && row.Use.Attempt == confirmed.Attempt &&
                     row.Use.Provider.ToString() == provider.Instance.ToString() && row.Use.Revision == provider.Configuration.Value && row.Use.Producer == pin.Producer.Value &&
                     row.Use.Formatter == pin.Formatter?.Value && row.Use.Implementation == pin.FormatterImplementation?.Value &&
-                    (pin.SharedApplicationDeliverySlot is null || row.Use.Slot == pin.SharedApplicationDeliverySlot)).ToArray();
+                    pin.SharedApplicationDeliverySlots.Contains(row.Use.Slot, StringComparer.Ordinal)).ToArray();
                 if (uses.Length == 0)
                 {
                     unknown = true; reasons.Add("shared-authority-verification-required"); continue;
@@ -162,10 +162,6 @@ public sealed partial class PostgreSqlReconfigureImpact
             if (delivery is null || delivery.Environment != owner.Inputs.Environment || delivery.Provider != pin.Instance || delivery.Revision != pin.Configuration)
             {
                 reasons.Add("export-verification-required"); unknown = true; exports.Add(previous); continue;
-            }
-            if (!HasUse(delivery, evidence))
-            {
-                reasons.Add("export-authority-unavailable"); blocked = true; exports.Add(previous); continue;
             }
             var current = new ApplicationExportSource(previous.Owner, previous.Export, export.Contract, export.AccessProfile, owner.Inputs.Revision,
                 DeploymentGeneration.Create(owner.Row.Generation), new(ApplicationDeploymentId.Parse(owner.Owner.Id.ToString()), DeploymentGeneration.Create(confirmed.SourceGeneration), confirmed.Accepted.Node.Id),

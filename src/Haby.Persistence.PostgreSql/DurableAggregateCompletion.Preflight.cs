@@ -159,7 +159,7 @@ internal static partial class DurableAggregateCompletion
                     var ids = selected.Select(x => x.Id).ToHashSet();
                     var groups = graph.ObservationGroups.Where(x => x.Operations.Any(ids.Contains)).ToArray();
                     if (ids.Count == 0 || !groups.SelectMany(x => x.Operations).ToHashSet().SetEquals(ids) ||
-                        groups.Any(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain)) return null;
+                        groups.Any(x => x.Mode != ResourceAcquisitionMode.Reference)) return null;
                 }
                 if (closure is null && number != generation && !confirmedImportSource)
                 {
@@ -378,7 +378,7 @@ internal static partial class DurableAggregateCompletion
         {
             inputs = InternalResourceStage.Project(inputs);
             graph = new(graph.Nodes, graph.ReusedResources, graph.Baseline, graph.RetainedResources)
-            { Import = graph.Import, Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups };
+            { Acquisitions = graph.Acquisitions, ObservationGroups = graph.ObservationGroups };
         }
         return await ResourceProviderDispatch.ValidateCreationAsync(db, inputs, graph, codecs, admission, token, joinFrozen);
     }
@@ -390,8 +390,8 @@ internal static partial class DurableAggregateCompletion
             if (slot?.Outcome != GeneratedCredentialOutcome.Existing || slot.Reference != credential.Output.Reference) return false;
         }
         if (metadata.Purpose != EvidencePurpose.Publication)
-            foreach (var source in metadata.Sources.Where(x => x.Inputs.Import is not null))
-                foreach (var request in source.Inputs.Import!.Resources.Where(x => x.Credential is not null))
+            foreach (var source in metadata.Sources)
+                foreach (var request in source.Inputs.Acquisitions.Resources.Where(x => x.Credential is not null))
                     if (!await PostgreSqlApplicationCredentialReader.ConfirmImportedAsync(db, new(source.Inputs.Environment,
                         source.Inputs.Revision.ApplicationRecordId, request.Resource), request.Credential!.Reference, token)) return false;
         return true;

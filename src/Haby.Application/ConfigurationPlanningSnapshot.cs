@@ -37,6 +37,16 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
 
     internal ApplicationExportSource? ExportFor(NormalizedBindingTarget target) => target is NormalizedApplicationExportTarget export
         ? Exports.Single(source => source.Matches(export)) : null;
+    internal IEnumerable<SharedCredentialScope> SelectedExportDelivery()
+    {
+        foreach (var pin in RenderPins)
+        {
+            var request = Layouts.Single(layout => layout.Component == pin.Component).BindingRequests[pin.Request];
+            if (ExportFor(request.Binding.Target) is not { } export) continue;
+            foreach (var scope in export.Delivery.Scopes.Where(scope => pin.SharedApplicationDeliverySlots.Contains(scope.Slot, StringComparer.Ordinal)))
+                yield return scope;
+        }
+    }
     public ManifestRevisionRef Revision { get; }
     public NormalizedApplicationManifest Manifest { get; }
     public IReadOnlyList<ConfigurationPlanningScope> Scopes { get; }
@@ -145,7 +155,8 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
     // Compare the frozen inputs that produce a recipient's documents. Assignment
     // and option origins are audit pins and do not by themselves change delivery.
     internal bool SameDocuments(ConfigurationPlanningSnapshot other, ManifestLocalId component,
-        IReadOnlyList<ManifestLocalId> documents)
+        IReadOnlyList<ManifestLocalId> documents, ConfigurationRenderingCatalog? rendering = null,
+        Func<ConfigurationRenderPin, ApplicationExportSource?, ExternalOperationOutput?>? originalOutput = null)
     {
         if (documents.Count == 0) return true;
         var before = Layouts.Single(layout => layout.Component == component);
@@ -175,12 +186,35 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
 
         var oldRenders = Renders(this, before).ToArray();
         var newRenders = Renders(other, after).ToArray();
-        return oldRenders.Length == newRenders.Length && oldRenders.Zip(newRenders).All(pair =>
-            pair.First.Binding == pair.Second.Binding && pair.First.Pin == pair.Second.Pin &&
-            pair.First.Projections.SequenceEqual(pair.Second.Projections) &&
-            (pair.First.Export is { } origin
-                ? pair.Second.Export is { } target && origin.SameConnection(target)
-                : pair.Second.Export is null && ConnectionFor(pair.First.Pin.ResourceLocalId) == other.ConnectionFor(pair.Second.Pin.ResourceLocalId)));
+        return oldRenders.Length == newRenders.Length && oldRenders.Zip(newRenders).All(pair => SameRender(pair.First, pair.Second));
+
+        bool SameRender((ManifestLocalId Binding, ConfigurationRenderPin Pin, ProfileProjection[] Projections, ApplicationExportSource? Export) left,
+            (ManifestLocalId Binding, ConfigurationRenderPin Pin, ProfileProjection[] Projections, ApplicationExportSource? Export) right)
+        {
+            var a = left.Pin;
+            var b = right.Pin;
+            if (left.Binding != right.Binding || !left.Projections.SequenceEqual(right.Projections) ||
+                (a with { Defaults = b.Defaults, Options = b.Options, SharedApplicationDeliverySlots = [] }) != (b with { SharedApplicationDeliverySlots = [] }) ||
+                !a.SharedApplicationDeliverySlots.SequenceEqual(b.SharedApplicationDeliverySlots)) return false;
+            var beforeConnection = ConnectionFor(a.ResourceLocalId);
+            var afterConnection = other.ConnectionFor(b.ResourceLocalId);
+            if (left.Export is { } source)
+            {
+                if (right.Export is not { } target || !source.SameProducer(target)) return false;
+                if (a.Options.Equals(b.Options) && source.SameConnection(target)) return true;
+            }
+            else
+            {
+                if (right.Export is not null) return false;
+                if (a.Options.Equals(b.Options) && beforeConnection == afterConnection) return true;
+            }
+            if (rendering is null || originalOutput?.Invoke(a, left.Export) is not { } original) return false;
+            var beforeOutput = left.Export is { } prior ? prior.Apply(original) : beforeConnection is null ? original : beforeConnection.Apply(original);
+            var afterOutput = right.Export is { } next ? next.Apply(original) : afterConnection is null ? original : afterConnection.Apply(original);
+            if (beforeOutput is null || afterOutput is null || rendering.Render(a, beforeOutput) is not { } beforeFragment ||
+                rendering.Render(b, afterOutput) is not { } afterFragment) return false;
+            return beforeFragment.Value.Equals(afterFragment.Value);
+        }
 
         IEnumerable<(ManifestLocalId Binding, ConfigurationRenderPin Pin, ProfileProjection[] Projections, ApplicationExportSource? Export)>
             Renders(ConfigurationPlanningSnapshot snapshot, EffectiveComponentLayout layout)

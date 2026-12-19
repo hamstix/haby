@@ -10,7 +10,7 @@ internal enum DeploymentAdmissionMode { ResourceOnly, Internal, Operator }
 // The trusted composition owns handlers. No public request can supply an internal capability.
 internal sealed class PostgreSqlOperatorDeploymentAdmission(
     PostgreSqlDurableDeploymentPlanner planner, PostgreSqlDurableDesiredStateCommitter committer,
-    IDbContextFactory<ManifestCatalogDbContext> contexts, IEnumerable<IInternalActionHandler> registrations) : IOperatorDeploymentAdmission
+    IDbContextFactory<ManifestCatalogDbContext> contexts, IEnumerable<IInternalActionHandler> registrations, PrepareResourceAcquisition? preparation = null) : IOperatorDeploymentAdmission
 {
     private readonly IInternalActionHandler[] handlers = Unique(registrations);
     private static IInternalActionHandler[] Unique(IEnumerable<IInternalActionHandler> registrations)
@@ -68,15 +68,14 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
     }
     public ValueTask<DurablePlanResult> CreateDirectPlanAsync(EnvironmentRecordId environment, ManifestRevisionRef revision,
         DeploymentPrecondition precondition, ResourceAcquisitionIntent? acquisitions,
-        IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
-        IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
+        IReadOnlyList<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)> groups,
         ApplicationDeploymentId? correctiveDeployment, string actor, CancellationToken token,
         WorkloadAcquisitionMode? workloadMode = null) =>
-        planner.CreateDirectPlanAsync(environment, revision, precondition, actor, handlers, token, correctiveDeployment, acquisitions, groups, management,
+        planner.CreateDirectPlanAsync(environment, revision, precondition, actor, handlers, token, correctiveDeployment, acquisitions, groups,
             workloadMode: workloadMode);
 
     async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateInstalledPlanAsync(EnvironmentRecordId environment,
-        ApplicationId application, string actor, CancellationToken token, InstalledCredentialReplacement? replacement, ReconfigurePlanExpectation? expectation)
+        ApplicationId application, string actor, CancellationToken token, InstalledCredentialSelection? replacement, ReconfigurePlanExpectation? expectation)
     {
         await using var db = await contexts.CreateDbContextAsync(token);
         var environmentRecord = Guid.Parse(environment.ToString());
@@ -95,36 +94,43 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
                                    owner.AppliedGeneration,
                                    owner.DesiredGeneration,
                                    Revision = (long?)source.RevisionNumber,
-                                   source.Presence
+                                   source.Presence,
+                                   Source = source
                                }).SingleOrDefaultAsync(token);
         if (installed is null) return new(DurablePlanStatus.NoAppliedDeployment);
         if (installed.AppliedGeneration != installed.DesiredGeneration) return new(DurablePlanStatus.DeploymentPending);
-        if (replacement is not null && installed.AppliedGeneration != replacement.Applied.Value) return new(DurablePlanStatus.PlanStale);
         if (installed.Revision is not { } revision) return new(DurablePlanStatus.PlanInputUnavailable);
         if (installed.Presence != nameof(DesiredPresence.Present)) return new(DurablePlanStatus.NoAppliedDeployment);
         var reference = ManifestRevisionRef.Create(ApplicationRecordId.Parse(installed.ApplicationRecordId.ToString()),
             ManifestRevisionNumber.Create(revision));
         if (expectation is not null && (installed.Id.ToString() != expectation.Deployment.ToString() ||
             installed.AppliedGeneration != expectation.AppliedGeneration || reference != expectation.Revision)) return new(DurablePlanStatus.PlanStale);
+        InstalledCredentialReplacement? bound = null;
+        if (replacement is not null)
+        {
+            if (preparation is null || installed.Source is null ||
+                await ReferencedCredentialRefresh.ResolveSelectionAsync(db, installed.Source, replacement, preparation, token) is not { } resource)
+                return new(DurablePlanStatus.UnsupportedShape);
+            bound = new(DeploymentGeneration.Create(installed.DesiredGeneration), resource, replacement.Material);
+        }
         // The ordinary planner repeats the generation precondition under its existing aggregate lock.
         return await planner.CreateDirectPlanAsync(environment, reference,
             new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(installed.DesiredGeneration)), actor, handlers, token,
-            replacement: replacement, expectation: expectation);
+            replacement: bound, expectation: expectation);
     }
 
-    async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateDirectImportPlanAsync(EnvironmentRecordId environment,
+    async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateDirectPreparedAcquisitionPlanAsync(EnvironmentRecordId environment,
         ManifestRevisionRef reference, DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions,
         IReadOnlySet<ManifestLocalId> importMembers, Func<ManifestRevision, CancellationToken, ValueTask<DurablePlanStatus>> prepare,
-        IReadOnlyList<(PreparedResourceImportGroup Binding, SecretMaterial? Material)> groups,
-        IReadOnlyDictionary<ManifestLocalId, OperationContractId> management,
+        IReadOnlyList<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)> groups,
         string actor, CancellationToken token, WorkloadAcquisitionMode? workloadMode)
     {
-        var (revision, configuration, refusal) = await planner.PrevalidateDirectImportAsync(environment, reference, importMembers, token);
+        var (revision, configuration, refusal) = await planner.PrevalidateDirectAcquisitionAsync(environment, reference, importMembers, token);
         if (refusal is not null) return refusal;
         var status = await prepare(revision!, token);
         if (status != DurablePlanStatus.Planned) return new(status);
         return await planner.CreateDirectPlanAsync(environment, reference, precondition, actor, handlers, token,
-            requestedAcquisitions: acquisitions, preparedImports: groups, management: management, workloadMode: workloadMode,
+            requestedAcquisitions: acquisitions, preparedImports: groups, workloadMode: workloadMode,
             importConfiguration: configuration);
     }
 
@@ -271,7 +277,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (!ConfigurationPlanningCapture.SameScopes(scopes, frozen.Scopes)) return DurablePlanCurrentStatus.PlanStale;
             if (!SupportsRendering(frozen)) return DurablePlanCurrentStatus.PlanInputUnavailable;
             var exports = await CaptureExportsAsync(db, inputs.Environment, frozen.Manifest, token);
-            if (exports is null || !frozen.Exports.SequenceEqual(exports)) return DurablePlanCurrentStatus.PlanStale;
+            if (exports is null || !frozen.Exports.SequenceEqual(exports) ||
+                !await PostgreSqlConfigurationApplicationAuthorization.HasExportUsesAsync(db, inputs.Environment, frozen, token)) return DurablePlanCurrentStatus.PlanStale;
             var capture = await ConfigurationPlanningCapture.CaptureAsync(db, new(inputs.Environment, inputs.EnvironmentKey),
                 inputs.Revision, frozen.Manifest, token, _rendering, frozen.RenderPins, exports: exports);
             if (ConfigurationPlanningCapture.ParametersChanged(frozen.Parameters, capture.Snapshot, capture.Expansion))

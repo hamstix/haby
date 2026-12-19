@@ -74,7 +74,7 @@ public sealed partial class PostgreSqlPairImportTests
         using var missing = await restart.GetRequiredService<IProtectedApplicationCredentialIntake>().ResolveStagedAsync(setup.Staged, setup.Owner, default);
         Assert.Null(missing);
         Assert.Null((await restart.GetRequiredService<DurableGenerationRunner>().RunAsync(accepted.DeploymentId, accepted.Generation, default)).StopOutcome);
-        await DeliveredConnection(restart, new(setup.Connection, accepted, replacement, setup.Owner, member.Credential, member.ImportGroupId!.Value), pair);
+        await DeliveredConnection(restart, new(setup.Connection, accepted, replacement, setup.Owner, member.Credential, member.GroupId!.Value), pair);
     }
 
     private sealed class CorrectionTransferFault(string phase) : DbCommandInterceptor
@@ -215,7 +215,7 @@ public sealed partial class PostgreSqlPairImportTests
         Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
     }
 
-    private sealed class PauseVerification : IPostgreSqlImportFaultHooks
+    private sealed class PauseVerification : IPostgreSqlExistingPairFaultHooks
     {
         internal TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -259,7 +259,7 @@ public sealed partial class PostgreSqlPairImportTests
         var replacement = target.Inputs.Acquisitions.Resource(prior.Owner.ResourceLocalId);
         var owner = await db.ProtectedCredentialOwners.AsNoTracking().SingleAsync();
         Assert.Equal(replacement.Credential!.Id, owner.Stage);
-        Assert.Equal(replacement.ImportGroupId, owner.Request);
+        Assert.Equal(replacement.GroupId, owner.Request);
         var link = await db.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().SingleAsync();
         Assert.Equal(current.Id, link.DeploymentId);
         Assert.Equal(1, link.Generation);

@@ -6,6 +6,21 @@ and current CONTRIBUTING. Queue: verified completion and merge of the full #319 
 internal prerequisite PR) -> completed #325 -> #320 CLI and integrated operator
 rehearsal. The code and review cards below preserve the accepted scope.
 
+## Pre-release catalog cutover (ADR-081)
+
+Before upgrading, stop existing Host writers and preserve the original catalog
+backup and installation secret-protection material. The new build rejects
+superseded durable acquisition history before schema mutation. Initialize a
+fresh empty catalog explicitly when the old format is refused; never clear or
+reset the existing catalog in place. Re-register the intended declarations,
+Provider configuration and actor authorization. Reestablish external identity
+and access using explicit Reference or verified Adopt, according to the type.
+Do not repeat creation merely because a catalog was replaced. Preserve data,
+external users, privileges and original credentials. An older-format backup
+requires its matching build; current-format recovery uses the ordinary backup
+and restore procedure and stable protection material. Confirm the exact
+physical target and desired deployment before accepting new work.
+
 ## Public operator sequence
 
 Use the generated ManifestOperator client and existing operator-admin access.
@@ -23,8 +38,8 @@ Use the generated ManifestOperator client and existing operator-admin access.
    catalog metadata only and reserves nothing. It does not create a Plan or resolve
    Provider or credential material.
 3. Call `CreatePlan` with `ExpectedAbsence` and the exact Environment and
-   revision. Declare each acquisition, including the exact members of each
-   Import group, its typed adapter input and credential slot. Bind protected
+   revision. Omit Provision selections or choose them explicitly. Declare an explicit
+   Reference or Adopt group with exact members, typed adapter input and credential slot. Bind protected
    material to the named input in the request. Supply typed Reference inputs
    and any required sharing authority. No material belongs in the manifest
    or returned Plan.
@@ -85,7 +100,7 @@ habyctl deployment generation submit <deployment-id> <generation>
 habyctl deployment generation wait <deployment-id> <generation> --request-id <uuid>
 ```
 
-Use an `imports` array with each group's `resources`, typed `input` and
+Use `referenceGroups` or `adoptGroups` with each group's `resources`, typed `input` and
 `credential` slot and input name. Use a `references` array with each
 Resource's typed `input` and optional `sharingRequest`. The file carries
 no credential material. With one protected input, supply its bytes on
@@ -93,13 +108,26 @@ standard input via `--stdin`. For example:
 
 ```json
 {
-  "imports": [{
+  "referenceGroups": [{
     "resources": ["db", "app-login"],
-    "input": {"format": "haby.postgresql.import-names/v1", "input": {"databaseName": "existing", "loginName": "app", "schema": "public"}},
+    "input": {"format": "haby.postgresql.existing-pair-names/v1", "input": {"databaseName": "existing", "loginName": "app", "schema": "public"}},
     "credential": {"slot": "application-password", "inputName": "login-password"}
   }]
 }
 ```
+
+For an externally changed protected credential of an Applied Reference group,
+reuse that group's nonsecret acquisition file with the same typed input and
+credential slot:
+
+```text
+habyctl reconfigure <application> --acquisitions <acquisitions.json> --stdin
+```
+
+Only one existing protected Reference group can be selected for replacement.
+The Host derives the exact Applied generation and validates the frozen group
+identity before verifying the new material. No new acquisition runs, and a
+concurrent generation change requires a fresh explicit request.
 
 Expect `ResourcesReady` and no Applied generation during an initial admission.
 A subsequent update can retain the earlier Applied generation through the
@@ -171,7 +199,7 @@ expression engines, new runtime authentication, load and new infrastructure are 
 1. Through the actual generated authorized public API register the full manifest
    once. Repeating the same bytes is idempotent; different content under the same
    version conflicts. The full frozen Plan retains Resources and deferred Workloads.
-2. Exercise a real protected standard PostgreSQL ImportUseAndRetain pair, a typed
+2. Exercise a real protected standard PostgreSQL Reference pair, a typed
    fixture Reference with genuine authority and a real Kubernetes Workload. A relabeled
    mode, direct accepted-row/proof seed or internal accepting helper is not evidence.
 3. Prove explicit Resource-only execution and partial group completion. No Workload

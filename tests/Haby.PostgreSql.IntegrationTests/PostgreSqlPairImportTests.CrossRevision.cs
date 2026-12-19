@@ -157,7 +157,7 @@ public sealed partial class PostgreSqlPairImportTests
         var owner = await db.ProtectedCredentialOwners.AsNoTracking().SingleAsync();
         var selected = corrected.Inputs.Acquisitions.Resources.Single(x => x.Credential is not null);
         Assert.Equal(selected.Credential!.Id, owner.Stage);
-        Assert.Equal(selected.ImportGroupId, owner.Request);
+        Assert.Equal(selected.GroupId, owner.Request);
         Assert.Equal(next.RevisionNumber.Value, (await db.DeploymentGenerations.AsNoTracking().SingleAsync()).RevisionNumber);
         Assert.Empty(await db.OperationOutputs.ToArrayAsync());
         Assert.Empty(await db.ResourceObservationReceipts.ToArrayAsync());
@@ -175,14 +175,14 @@ public sealed partial class PostgreSqlPairImportTests
     private static async Task<DurablePlan> ProposePairRevision(ServiceProvider services, Pair pair,
         EnvironmentRecordId environment, ManifestRevisionRef target, DeploymentPrecondition? precondition = null)
     {
-        var args = new ResourceImportPreparationRequest(Guid.CreateVersion7(), environment, target,
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
+        var args = new ResourceAcquisitionPreparationRequest(Guid.CreateVersion7(), environment, target,
+            PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
         { CredentialSlot = "application-password", SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")] };
-        var prepared = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(args, default);
+        var prepared = await PrepareExactAsync(services, args, default);
         using var material = Material(pair.Password);
         var result = await services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CreateDirectPlanAsync(
             environment, target, precondition ?? new DeploymentPrecondition.ExpectedAbsence(), "planner", [], default,
-            preparedImports: [(Assert.IsType<PreparedResourceImportGroup>(prepared.Binding), material)]);
+            preparedImports: [(Assert.IsType<PreparedResourceAcquisitionGroup>(prepared.Binding), material)]);
         Assert.Equal(DurablePlanStatus.Planned, result.Status);
         return Assert.IsType<DurablePlan>(result.Plan);
     }
@@ -239,10 +239,10 @@ public sealed partial class PostgreSqlPairImportTests
         var revision = fault is "post-commit" or "stale-absence" or "confirmed-import"
             ? await CorrectedRevision(services, previousRevision)
             : previousRevision;
-        var prepared = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(new(Guid.CreateVersion7(), environment, revision,
-            PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
+        var prepared = await PrepareExactAsync(services, new(Guid.CreateVersion7(), environment, revision,
+            PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema)))
         { CredentialSlot = "application-password", SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")] }, default);
-        var binding = Assert.IsType<PreparedResourceImportGroup>(prepared.Binding);
+        var binding = Assert.IsType<PreparedResourceAcquisitionGroup>(prepared.Binding);
         if (fault == "other-application")
             binding = binding with { Revision = ManifestRevisionRef.Create(ApplicationRecordId.New(), revision.RevisionNumber) };
         else if (fault == "other-environment")

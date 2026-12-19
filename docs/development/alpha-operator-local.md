@@ -409,7 +409,7 @@ above, plus an operator-prepared Environment and exact Provider configuration:
   with `IProviderConfigurationStore.CreateInstanceAsync` and `AddRevisionAsync`.
   Choose the accepted secret-storage mode and database/backup controls before storing
   credentials. These are internal composition APIs, not operator RPCs or CLI commands.
-- The imported Resource's alias must select a sealed, compatible exact revision through
+- The declared Resource's alias must select a sealed, compatible exact revision through
   `IProviderAliasStore.ChangeAsync`. Normal alias switching performs mandatory read-only
   Provider preflight. Planning uses only the alias reader and codec; it never
   performs that network preflight or resolves secret material. Execution uses

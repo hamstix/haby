@@ -39,7 +39,6 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
     public IReadOnlyList<ResourceReuse> ReusedResources { get; }
     public IReadOnlyList<ResourceReuse> RetainedResources { get; }
     public ResourceReuseBaseline? Baseline { get; }
-    private ResourceImportIntent? import;
     private ResourceAcquisitionIntent acquisitions = null!;
     public ResourceAcquisitionIntent Acquisitions
     {
@@ -47,22 +46,16 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
         init
         {
             acquisitions = value;
-            if (Nodes.Any(x => x.Action.Admission.Mode == ResourceAcquisitionMode.ImportUseAndRetain && value.Resources.SingleOrDefault(r => r.Resource == x.ResourceId)?.ImportGroupId is not null))
-            {
-                var groups = Nodes.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.ImportUseAndRetain)
-                    .GroupBy(x => value.Resource(x.ResourceId).ImportGroupId)
-                    .Select(g => new ResourceObservationGroup(g.Key is { } request ? "import." + request.ToString("N") : "import",
-                        ResourceAcquisitionMode.ImportUseAndRetain, g.Select(x => x.Id).ToArray()));
-                ObservationGroups = groups.Concat(Nodes.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Reference).GroupBy(x => x.ResourceId)
-                    .Select(g => new ResourceObservationGroup("reference." + g.Key.Value, ResourceAcquisitionMode.Reference, g.Select(x => x.Id).ToArray()))).ToArray();
-            }
+            ObservationGroups = Groups(value);
         }
     }
-    public ResourceImportIntent? Import
-    {
-        get => import;
-        init { import = value; if (value is not null) Acquisitions = ResourceAcquisitionIntent.Import(value); }
-    }
+
+    private ResourceObservationGroup[] Groups(ResourceAcquisitionIntent intent) => Nodes
+        .Where(node => node.Action.Admission.Mode != ResourceAcquisitionMode.Provision)
+        .GroupBy(node => (intent.Resource(node.ResourceId).GroupId is { } group
+            ? "group." + group.ToString("N") : "reference." + node.ResourceId.Value, node.Action.Admission.Mode))
+        .Select(group => new ResourceObservationGroup(group.Key.Item1, group.Key.Mode, group.Select(node => node.Id).ToArray())).ToArray();
+
     private IReadOnlyList<ResourceObservationGroup> observationGroups = [];
     public IReadOnlyList<ResourceObservationGroup> ObservationGroups
     {
@@ -79,17 +72,14 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
         if (ObservationGroups.Count > 256 || ObservationGroups.Select(x => x.Id).Distinct(StringComparer.Ordinal).Count() != ObservationGroups.Count ||
             members.Length != members.Distinct().Count() || !members.ToHashSet().SetEquals(observational.Select(x => x.Id)))
             throw new InvalidDataException("Observation groups must completely partition observational operations.");
+        var expectedGroups = Groups(Acquisitions).ToDictionary(group => (group.Id, group.Mode));
         foreach (var group in ObservationGroups)
         {
-            if (group.Id is not { Length: > 0 and <= 128 } || group.Operations.Count == 0 || group.Mode is not (ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Reference))
+            if (group.Id is not { Length: > 0 and <= 128 } || group.Operations.Count == 0 ||
+                group.Mode is not (ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Adopt))
                 throw new InvalidDataException("Invalid observation group.");
-            if (group.Mode == ResourceAcquisitionMode.ImportUseAndRetain)
-            {
-                var requests = group.Operations.Select(id => Acquisitions.Resource(Nodes.Single(n => n.Id == id).ResourceId).ImportGroupId).Distinct().ToArray();
-                if (requests.Length != 1 || !group.Operations.ToHashSet().SetEquals(Nodes.Where(n => n.Action.Admission.Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
-                    Acquisitions.Resource(n.ResourceId).ImportGroupId == requests[0]).Select(n => n.Id)))
-                    throw new InvalidDataException("Import group does not match its exact protected request.");
-            }
+            if (!expectedGroups.TryGetValue((group.Id, group.Mode), out var expected) || !expected.Operations.ToHashSet().SetEquals(group.Operations))
+                throw new InvalidDataException("Observation group does not match its exact acquisition members.");
             foreach (var id in group.Operations)
             {
                 var node = Nodes.Single(x => x.Id == id);
@@ -109,17 +99,17 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
             Retirement?.Document is { Shape: not "Initial" } || Correction is not null || WorkloadUpdate is not null || Baseline is not null)
             throw new InvalidDataException("Invalid Workload adoption proof.");
         return new(Nodes, ReusedResources, Baseline, RetainedResources)
-        { Import = Import, Acquisitions = acquisition, ObservationGroups = ObservationGroups, Retirement = Retirement, AdoptionProof = Array.AsReadOnly(items) };
+        { Acquisitions = acquisition, ObservationGroups = ObservationGroups, Retirement = Retirement, AdoptionProof = Array.AsReadOnly(items) };
     }
     internal CorrectiveInventory? Correction { get; private init; }
     internal DurableOperationGraph WithCorrection(CorrectiveInventory inventory) =>
-        new(Nodes, ReusedResources, Baseline, RetainedResources) { Import = Import, Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, Correction = inventory };
+        new(Nodes, ReusedResources, Baseline, RetainedResources) { Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, Correction = inventory };
     internal InitialRetirementInventory? Retirement { get; private init; }
     internal WorkloadUpdateInventory? WorkloadUpdate { get; private init; }
     internal DurableOperationGraph WithWorkloadUpdate(WorkloadUpdateInventory inventory) =>
-        new(Nodes, ReusedResources, Baseline, RetainedResources) { Import = Import, Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, WorkloadUpdate = inventory };
+        new(Nodes, ReusedResources, Baseline, RetainedResources) { Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, WorkloadUpdate = inventory };
     internal DurableOperationGraph WithRetirement(InitialRetirementInventory inventory) =>
-        new(Nodes, ReusedResources, Baseline, RetainedResources) { Import = Import, Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, Retirement = inventory, AdoptionProof = AdoptionProof };
+        new(Nodes, ReusedResources, Baseline, RetainedResources) { Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, Retirement = inventory, AdoptionProof = AdoptionProof };
     public DurableOperationGraph(IEnumerable<DurableOperationNode> nodes,
         IEnumerable<ResourceReuse>? reusedResources = null, ResourceReuseBaseline? baseline = null, IEnumerable<ResourceReuse>? retainedResources = null)
     {
@@ -180,12 +170,6 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
         Acquisitions = new ResourceAcquisitionIntent(ordered.GroupBy(x => x.ResourceId).Select(g => new ResourceAcquisitionRequest(g.Key,
             g.First().Action.Admission.Mode, g.First().Action.Admission.Mode == ResourceAcquisitionMode.Provision ? null : g.First().Input))
             .Concat(active.Select(x => new ResourceAcquisitionRequest(x.Resource, ResourceAcquisitionMode.Provision))));
-        var groups = new List<ResourceObservationGroup>();
-        var imported = ordered.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.ImportUseAndRetain).Select(x => x.Id).ToArray();
-        if (imported.Length > 0) groups.Add(new("import", ResourceAcquisitionMode.ImportUseAndRetain, Array.AsReadOnly(imported)));
-        groups.AddRange(ordered.Where(x => x.Action.Admission.Mode == ResourceAcquisitionMode.Reference).GroupBy(x => x.ResourceId)
-            .Select(g => new ResourceObservationGroup("reference." + g.Key.Value, ResourceAcquisitionMode.Reference, Array.AsReadOnly(g.Select(x => x.Id).ToArray()))));
-        ObservationGroups = groups.AsReadOnly();
         GeneratedCredentialContracts.ValidateGraph(this);
     }
 
@@ -201,8 +185,6 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
         if (Nodes.GroupBy(x => x.ResourceId).Any(g => g.Select(x => x.Sharing).Distinct().Count() != 1))
             throw new InvalidDataException("A Resource requires one exact sharing authorization.");
         if (!Acquisitions.Equals(inputs.Acquisitions)) throw new InvalidDataException("Acquisition set differs from accepted graph.");
-        if (!Equals(Import, inputs.Import) || Import is not null && (Baseline is not null || ReusedResources.Count != 0 || RetainedResources.Count != 0))
-            throw new InvalidDataException("Import intent does not match the accepted graph.");
         var active = Nodes.Select(n => n.ResourceId).Concat(ReusedResources.Select(r => r.Resource)).ToHashSet();
         if (!active.SetEquals(inputs.Providers.Declaration.Spec.Resources.Keys))
             throw new InvalidDataException("Graph Resource coverage does not match the exact input set.");
@@ -235,7 +217,7 @@ public static class DurableOperationGraphCodec
     public static string Encode(DurableOperationGraph graph)
     {
         graph.ValidateObservationGroups();
-        return JsonSerializer.Serialize(new GraphDocument(8,
+        return JsonSerializer.Serialize(new GraphDocument(9,
         graph.Nodes.Select(n => new NodeDocument(n.Id.Value, n.ResourceId.Value,
             n.Action.Admission.ResourceContract.Value, n.Action.Admission.ProviderKind.Value,
             n.Action.Admission.ConfigurationContract.Value, n.Action.Admission.ImplementationId.Value,
@@ -246,7 +228,7 @@ public static class DurableOperationGraphCodec
             n.RequiredOutput is { } required ? new(n.Id.Value, required.Contract, required.Key) : null, (int)n.Action.Admission.Mode, n.Sharing)).ToArray(),
         graph.ReusedResources.Count == 0 ? null : graph.ReusedResources.Select(r => new ReuseDocument(r.Resource.Value, r.ManagementId, r.SourceGeneration, r.EvidenceFingerprint, r.Reintroduced)).ToArray(),
         graph.Baseline is { } b ? new BaselineDocument(b.Deployment.ToString(), b.Generation, b.Fingerprint, b.ConfirmedImportGeneration) : null,
-        graph.RetainedResources.Count == 0 ? null : graph.RetainedResources.Select(r => new ReuseDocument(r.Resource.Value, r.ManagementId, r.SourceGeneration, r.EvidenceFingerprint, false)).ToArray(), graph.Retirement?.Document, graph.WorkloadUpdate?.Document, ResourceImportIntentCodec.Encode(graph.Import), ResourceAcquisitionIntentCodec.Encode(graph.Acquisitions),
+        graph.RetainedResources.Count == 0 ? null : graph.RetainedResources.Select(r => new ReuseDocument(r.Resource.Value, r.ManagementId, r.SourceGeneration, r.EvidenceFingerprint, false)).ToArray(), graph.Retirement?.Document, graph.WorkloadUpdate?.Document, ResourceAcquisitionIntentCodec.Encode(graph.Acquisitions),
         graph.ObservationGroups.Select(g => new ObservationGroupDocument(g.Id, (int)g.Mode, g.Operations.Select(x => x.Value).ToArray())).ToArray(), graph.Correction?.Document, graph.AdoptionProof.Count == 0 ? null : graph.AdoptionProof.ToArray()), GraphJsonContext.Default.GraphDocument);
     }
 
@@ -256,7 +238,7 @@ public static class DurableOperationGraphCodec
         {
             if (Encoding.UTF8.GetByteCount(json) > 2097152) throw new InvalidDataException("Operation graph exceeds bound.");
             var document = JsonSerializer.Deserialize(json, GraphJsonContext.Default.GraphDocument);
-            if (document is null || document.Version != 8 || document.Nodes is null || new object?[] { document.Retirement, document.WorkloadUpdate, document.Correction }.Count(x => x is not null) > 1)
+            if (document is null || document.Version != 9 || document.Nodes is null || new object?[] { document.Retirement, document.WorkloadUpdate, document.Correction }.Count(x => x is not null) > 1)
                 throw new InvalidDataException("Unsupported operation graph format.");
             var graph = new DurableOperationGraph(document.Nodes.Select(n => new DurableOperationNode(OperationId.Create(n.Id),
                 ManifestLocalId.Create(n.Resource), new(new(ResourceTypeId.Create(n.ResourceContract),
@@ -278,7 +260,6 @@ public static class DurableOperationGraphCodec
                 { ConfirmedImportGeneration = b.ConfirmedImportGeneration } : null,
                 (document.Retained ?? []).Select(r => new ResourceReuse(ManifestLocalId.Create(r.Resource), r.Management, r.Generation, r.Evidence) { Reintroduced = r.Reintroduced }))
             {
-                Import = ResourceImportIntentCodec.Decode(document.Import),
                 Acquisitions = ResourceAcquisitionIntentCodec.Decode(document.Acquisitions),
                 ObservationGroups = Array.AsReadOnly(document.Groups.Select(g => new ResourceObservationGroup(g.Id, (ResourceAcquisitionMode)g.Mode,
                     Array.AsReadOnly(g.Operations.Select(OperationId.Create).ToArray()))).ToArray())
@@ -320,7 +301,7 @@ internal sealed record GraphDocument(int Version, NodeDocument[] Nodes,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ReuseDocument[]? Retained = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] InitialRetirementDocument? Retirement = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkloadUpdateDocument? WorkloadUpdate = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Import = null, string Acquisitions = "", ObservationGroupDocument[] Groups = null!,
+    string Acquisitions = "", ObservationGroupDocument[] Groups = null!,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveDocument? Correction = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DurableActionPayload[]? Adoption = null);
 internal sealed record ReuseDocument(string Resource, Guid Management, long Generation, string Evidence,

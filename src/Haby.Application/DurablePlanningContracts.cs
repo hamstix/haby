@@ -7,26 +7,18 @@ public sealed record DurablePlanningInputs(EnvironmentRecordId Environment, Envi
     ManifestRevisionRef Revision, ExactProviderResolutionSet Providers)
 {
     public ConfigurationPlanningSnapshot? Configuration { get; init; }
-    private ResourceImportIntent? import;
     public ResourceAcquisitionIntent Acquisitions { get; init; } = ResourceAcquisitionIntent.Provision(Providers.Declaration.Spec.Resources.Keys);
-    public ResourceImportIntent? Import
-    {
-        get => import;
-        init { import = value; if (value is not null) Acquisitions = ResourceAcquisitionIntent.Import(value); }
-    }
-
-    internal bool SameProvidersApartFromImportedRevisions(DurablePlanningInputs target) =>
+    internal bool SameProvidersApartFromResourceConnections(DurablePlanningInputs target) =>
         Environment == target.Environment && EnvironmentKey == target.EnvironmentKey && Revision == target.Revision &&
         Providers.Entries.Count == target.Providers.Entries.Count && Providers.Entries.All(pair =>
             target.Providers.Entries.TryGetValue(pair.Key, out var selected) && (selected == pair.Value ||
-                pair.Key is ProviderInput.Resource resource && Acquisitions.Resource(resource.Id).Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
+                pair.Key is ProviderInput.Resource resource && (Acquisitions.Resource(resource.Id).GroupId is not null ||
+                    Configuration?.ConnectionFor(resource.Id) is not null || target.Configuration?.ConnectionFor(resource.Id) is not null) &&
                 selected == pair.Value with { Configuration = selected.Configuration }));
 
     public void Validate()
     {
         Acquisitions.Validate(Providers.Declaration.Spec);
-        if (Import is not null && !Acquisitions.Equals(ResourceAcquisitionIntent.Import(Import)))
-            throw new InvalidDataException("Import intake differs from acquisition set.");
         if (Providers.Environment != Environment || Configuration is { } frozen &&
             (frozen.Revision != Revision || !frozen.Manifest.Equals(Providers.Declaration) ||
                 frozen.Exports.Any(source => source.Delivery.Environment != Environment)))
@@ -48,13 +40,16 @@ public sealed record DurablePlan(DeploymentPlanId Id,
 public enum DurablePlanStatus
 {
     Planned, InvalidInput, EnvironmentNotFound, PlanStale, RevisionNotFound, AliasNotResolved,
-    ProviderRevisionUnavailable, ProviderCapabilityMismatch, UnsupportedShape, ConfigurationRefused, PlanInputUnavailable, ImportNotSupported, ReferenceNotSupported,
+    ProviderRevisionUnavailable, ProviderCapabilityMismatch, UnsupportedShape, ConfigurationRefused, PlanInputUnavailable, AdoptNotSupported, ReferenceNotSupported,
     DeploymentPending, NoAppliedDeployment
 }
+
+internal sealed record AcquisitionModeRefusal(ManifestLocalId Resource, bool ReferenceAvailable);
 
 public sealed record DurablePlanResult(DurablePlanStatus Status, DurablePlan? Plan = null, ProfileExpansionResult? ConfigurationReport = null)
 {
     internal WorkloadUpdateRefusal? UpdateRefusal { get; init; }
+    internal AcquisitionModeRefusal? AcquisitionRefusal { get; init; }
 }
 
 public enum DurablePlanCurrentStatus

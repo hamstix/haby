@@ -15,9 +15,9 @@ public sealed class CreatePreparedOperatorImportTests
         var f = await Fixture.Create();
         var request = clientPrepared ? f.Request with { Input = new("fixture.prepared/v1", "{}") } : f.Request with { RequestId = Guid.Empty };
 
-        var result = await new PrepareResourceImport(f.Query, [f.Adapter]).ExecuteAsync(request, default);
+        var result = await new PrepareResourceAcquisition([f.Adapter]).ExecuteAsync(request, f.Revision, default);
 
-        Assert.Equal(clientPrepared ? ResourceImportPreparationStatus.ImportNotSupported : ResourceImportPreparationStatus.InvalidInput, result.Status);
+        Assert.Equal(clientPrepared ? ResourceAcquisitionPreparationStatus.UnsupportedMode : ResourceAcquisitionPreparationStatus.InvalidInput, result.Status);
         Assert.Null(result.Binding);
         Assert.Empty(f.Calls);
     }
@@ -26,37 +26,37 @@ public sealed class CreatePreparedOperatorImportTests
     public async Task Protected_preparation_can_bind_one_new_group_without_resubmitting_retained_resources()
     {
         var f = await Fixture.Create(true);
-        var result = await new PrepareResourceImport(f.Query, [f.Adapter]).ExecuteAsync(f.Request, default);
-        Assert.Equal(ResourceImportPreparationStatus.Prepared, result.Status);
+        var result = await new PrepareResourceAcquisition([f.Adapter]).ExecuteAsync(f.Request, f.Revision, default);
+        Assert.Equal(ResourceAcquisitionPreparationStatus.Prepared, result.Status);
         Assert.Equal(f.Binding with { InputSlot = "application-password" }, result.Binding);
-        Assert.Equal(new[] { "revision", "prepare" }, f.Calls);
+        Assert.Equal(new[] { "prepare" }, f.Calls);
     }
 
     [Theory]
-    [InlineData("sample", ResourceImportPreparationStatus.Prepared)]
-    [InlineData("different-service", ResourceImportPreparationStatus.ImportNotSupported)]
+    [InlineData("sample", ResourceAcquisitionPreparationStatus.Prepared)]
+    [InlineData("different-service", ResourceAcquisitionPreparationStatus.UnsupportedMode)]
     public async Task Preparation_supplies_the_exact_revision_logical_owner(string serviceName,
-        ResourceImportPreparationStatus expected)
+        ResourceAcquisitionPreparationStatus expected)
     {
         var fixture = await Fixture.Create(retained: true);
         fixture.Adapter.RequiredLogicalOwner = serviceName;
         var request = fixture.Request with { ApplicationId = LogicalApplicationId.Create("caller-claim") };
-        var result = await new PrepareResourceImport(fixture.Query, [fixture.Adapter]).ExecuteAsync(request, default);
+        var result = await new PrepareResourceAcquisition([fixture.Adapter]).ExecuteAsync(request, fixture.Revision, default);
 
         Assert.Equal(expected, result.Status);
-        Assert.Equal(expected == ResourceImportPreparationStatus.Prepared
+        Assert.Equal(expected == ResourceAcquisitionPreparationStatus.Prepared
             ? fixture.Binding with { InputSlot = "application-password" }
             : null, result.Binding);
-        Assert.Equal(new[] { "revision", "prepare" }, fixture.Calls);
+        Assert.Equal(new[] { "prepare" }, fixture.Calls);
     }
 
     [Theory]
-    [InlineData("exact", ResourceImportPreparationStatus.Prepared)]
-    [InlineData("omitted", ResourceImportPreparationStatus.ImportNotSupported)]
-    [InlineData("substituted", ResourceImportPreparationStatus.ImportNotSupported)]
-    [InlineData("duplicate", ResourceImportPreparationStatus.InvalidInput)]
+    [InlineData("exact", ResourceAcquisitionPreparationStatus.Prepared)]
+    [InlineData("omitted", ResourceAcquisitionPreparationStatus.UnsupportedMode)]
+    [InlineData("substituted", ResourceAcquisitionPreparationStatus.UnsupportedMode)]
+    [InlineData("duplicate", ResourceAcquisitionPreparationStatus.InvalidInput)]
     public async Task Direct_plan_preparation_requires_the_exact_selected_resource_group(string selection,
-        ResourceImportPreparationStatus expected)
+        ResourceAcquisitionPreparationStatus expected)
     {
         var fixture = await Fixture.Create(retained: true);
         var database = ManifestLocalId.Create("db");
@@ -70,17 +70,17 @@ public sealed class CreatePreparedOperatorImportTests
             _ => throw new ArgumentOutOfRangeException(nameof(selection))
         };
         var request = fixture.Request with { SelectedResources = resources };
-        var result = await new PrepareResourceImport(fixture.Query, [fixture.Adapter]).ExecuteAsync(request, default);
+        var result = await new PrepareResourceAcquisition([fixture.Adapter]).ExecuteAsync(request, fixture.Revision, default);
 
         Assert.Equal(expected, result.Status);
-        Assert.Equal(expected == ResourceImportPreparationStatus.Prepared
+        Assert.Equal(expected == ResourceAcquisitionPreparationStatus.Prepared
             ? fixture.Binding with { InputSlot = "application-password" }
             : null, result.Binding);
-        Assert.Equal(selection == "duplicate" ? Array.Empty<string>() : new[] { "revision", "prepare" }, fixture.Calls);
+        Assert.Equal(selection == "duplicate" ? Array.Empty<string>() : new[] { "prepare" }, fixture.Calls);
     }
 
-    private sealed record Fixture(ResourceImportPreparationRequest Request, PreparedResourceImportGroup Binding,
-        List<string> Calls, Query Query, Adapter Adapter)
+    private sealed record Fixture(ResourceAcquisitionPreparationRequest Request, PreparedResourceAcquisitionGroup Binding,
+        List<string> Calls, ManifestRevision Revision, Adapter Adapter)
     {
         internal static async Task<Fixture> Create(bool retained = false)
         {
@@ -103,33 +103,24 @@ public sealed class CreatePreparedOperatorImportTests
                 imported = next;
             }
             var calls = new List<string>();
-            var request = new ResourceImportPreparationRequest(Guid.NewGuid(), EnvironmentRecordId.New(), imported.ManifestRevisionRef, new("fixture.names/v1", "{}"))
+            var request = new ResourceAcquisitionPreparationRequest(Guid.NewGuid(), EnvironmentRecordId.New(), imported.ManifestRevisionRef, new("fixture.names/v1", "{}"))
             {
+                CredentialSlot = "application-password",
                 SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("login")]
             };
-            var binding = new PreparedResourceImportGroup(request.RequestId, request.Environment, request.Revision, ManifestLocalId.Create("login"),
+            var binding = new PreparedResourceAcquisitionGroup(request.RequestId, request.Environment, request.Revision, ManifestLocalId.Create("login"),
                 new([new(ManifestLocalId.Create("db"), new("fixture.prepared/v1", "{}")), new(ManifestLocalId.Create("login"), new("fixture.prepared/v1", "{}"))]));
-            var query = new Query(calls, revisions);
-            return new(request, binding, calls, query, new Adapter(calls, binding));
+            return new(request, binding, calls, revisions.Find(imported.ManifestRevisionRef)!, new Adapter(calls, binding));
         }
     }
 
-    private sealed class Query(List<string> calls, InMemoryManifestImportStore revisions) : IManifestRevisionQuery
-    {
-        public ValueTask<ManifestRevision?> FindAsync(ManifestRevisionRef reference, CancellationToken cancellationToken = default)
-        {
-            calls.Add("revision");
-            return ValueTask.FromResult(revisions.Find(reference));
-        }
-    }
-
-    private sealed class Adapter(List<string> calls, PreparedResourceImportGroup binding) : IResourceImportPreparer
+    private sealed class Adapter(List<string> calls, PreparedResourceAcquisitionGroup binding) : IResourceAcquisitionPreparer
     {
         public string InputFormat => "fixture.names/v1";
-        public ImportCredentialSlot? CredentialSlot => new("application-password", SecretPurpose.ApplicationLogin);
+        public AcquisitionCredentialSlot? CredentialSlot => new("application-password", SecretPurpose.ApplicationLogin);
         public string? RequiredLogicalOwner { get; set; }
 
-        public ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request,
+        public ValueTask<ResourceAcquisitionPreparationResult> PrepareAsync(ResourceAcquisitionPreparationRequest request,
             IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
         {
             calls.Add("prepare");
@@ -137,8 +128,8 @@ public sealed class CreatePreparedOperatorImportTests
             Assert.Equal(binding.Revision, request.Revision);
             Assert.Equal(LogicalApplicationId.Create("sample"), request.ApplicationId);
             if (RequiredLogicalOwner is not null && request.ApplicationId?.Value != RequiredLogicalOwner)
-                return ValueTask.FromResult(new ResourceImportPreparationResult(ResourceImportPreparationStatus.ImportNotSupported));
-            return ValueTask.FromResult(new ResourceImportPreparationResult(ResourceImportPreparationStatus.Prepared, binding));
+                return ValueTask.FromResult(new ResourceAcquisitionPreparationResult(ResourceAcquisitionPreparationStatus.UnsupportedMode));
+            return ValueTask.FromResult(new ResourceAcquisitionPreparationResult(ResourceAcquisitionPreparationStatus.Prepared, binding));
         }
     }
 }

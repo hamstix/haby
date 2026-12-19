@@ -35,7 +35,7 @@ internal static class DurableOperationTransitions
         DurableOperationKey key, DateTimeOffset at, CancellationToken token, string? actor,
         ResourceReuseValidationResult? verification, bool updatePermit)
     {
-        if (!await ImportAdmissionAuthority.BeforeExecutionAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token)) return null;
+        if (!await AcquisitionAdmissionAuthority.BeforeExecutionAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token)) return null;
         if (!await PostgreSqlReuseVerificationScopes.BeforeAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value,
             key.OperationId, PostgreSqlReuseVerificationScopes.Transition.Begin, token, verification: verification)) return null;
         if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, token)) return null;
@@ -47,7 +47,7 @@ internal static class DurableOperationTransitions
     {
         if (db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel != System.Data.IsolationLevel.RepeatableRead ||
             !invocation.Binds(key) || !await invocation.HasCurrentAuthorityAsync(db, codecs, token) ||
-            !await ImportAdmissionAuthority.BeforeExecutionAsync(db, invocation.Source.DeploymentId, key.Generation.Value, key.OperationId, token))
+            !await AcquisitionAdmissionAuthority.BeforeExecutionAsync(db, invocation.Source.DeploymentId, key.Generation.Value, key.OperationId, token))
             return null;
         var row = await BeginStateAsync(db, key, at, token, actor, updatePermit: false);
         if (row?.CurrentAttemptId is not { } attempt || !await WriteMarkerAsync(db, key, attempt, at, token)) return null;
@@ -94,7 +94,7 @@ internal static class DurableOperationTransitions
     }
     internal static async Task<bool> MarkerAsync(ManifestCatalogDbContext db, DurableOperationKey key, Guid attempt, DateTimeOffset at, CancellationToken token, ResourceReuseValidationResult? verification = null)
     {
-        if (!await ImportAdmissionAuthority.BeforeExecutionAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token)) return false;
+        if (!await AcquisitionAdmissionAuthority.BeforeExecutionAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token)) return false;
         if (!await PostgreSqlReuseVerificationScopes.BeforeAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value,
             key.OperationId, PostgreSqlReuseVerificationScopes.Transition.Marker, token, attempt, verification)) return false;
         if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, token)) return false;
@@ -117,7 +117,7 @@ internal static class DurableOperationTransitions
 
     internal static async Task<bool> RecoverAsync(ManifestCatalogDbContext db, DurableOperationKey key, DateTimeOffset at, CancellationToken token, ResourceReuseValidationResult? verification = null)
     {
-        if (!await ImportAdmissionAuthority.BeforeExecutionAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token)) return false;
+        if (!await AcquisitionAdmissionAuthority.BeforeExecutionAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token)) return false;
         if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, token)) return false;
         var row = await Operation(db, key).AsNoTracking().SingleOrDefaultAsync(token);
         if (row?.State != nameof(DurableOperationState.Dispatching)) return false;

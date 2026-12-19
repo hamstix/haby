@@ -95,14 +95,6 @@ public sealed partial class ManifestOperatorService
                 RetainedResources = ready.Resources.Count(x => x.Retained),
                 OriginalResults = ready.Resources.Sum(x => x.Operations.Count)
             };
-            progress.ResourcesReady.ResourceManagement.AddRange(ready.ManagementGrants.Select(x => new ConfirmedResourceManagement
-            {
-                Resource = x.Resource,
-                Capability = x.Capability,
-                ManagementId = x.ManagementId.ToString(),
-                PlanId = x.PlanId.ToString(),
-                TechnicalActorId = x.Actor
-            }));
         }
         if (value.StoppedAt is { } stopped) progress.StoppedOperationId = stopped.Operation.Key.OperationId.Value;
         foreach (var node in value.Nodes)

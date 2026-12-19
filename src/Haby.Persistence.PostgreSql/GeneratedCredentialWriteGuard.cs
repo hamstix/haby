@@ -37,7 +37,7 @@ public sealed partial class ManifestCatalogDbContext
         ChangeTracker.DetectChanges();
         await ValidateSharedCredentialWritesAsync(asynchronous, cancellationToken);
         await ValidateDocumentSharedUsesAsync(asynchronous, cancellationToken);
-        await ValidateImportAuthorityWritesAsync(asynchronous, cancellationToken);
+        await ValidateAcquisitionAuthorityWritesAsync(asynchronous, cancellationToken);
         if (ChangeTracker.Entries<DirectPlanImportGroupRow>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
             throw new InvalidOperationException("Direct Plan import groups are immutable.");
         if (ChangeTracker.Entries<ResourceObservationReceiptRow>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))

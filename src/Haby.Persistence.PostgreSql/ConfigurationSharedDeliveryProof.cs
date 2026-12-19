@@ -15,13 +15,12 @@ public sealed partial class PostgreSqlExternalOperationOutputs
         var scope = use.Scope;
         var mode = pin.ProducerAction.Admission.Mode;
         if (pin.Component != target.Component || scope.Environment != artifact.Environment || scope.Use != SharedCredentialUse.ApplicationDelivery ||
-            mode is not (ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Provision)) return null;
+            mode is not (ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Adopt or ResourceAcquisitionMode.Provision)) return null;
         if (use.Export is { } export)
         {
-            if (export.Delivery != scope || export.Attempt != use.Attempt || !export.Matches(use.Output) ||
+            if (!export.Delivery.Contains(scope) || export.Attempt != use.Attempt || !export.Matches(use.Output) ||
                 export.Revision.ApplicationRecordId == artifact.Revision.Metadata.Revision.ApplicationRecordId ||
-                await FindExportAsync(db, artifact.Environment, new(export.Owner, export.Export, export.Contract), token,
-                    requireCurrentUse: false) is not { } current ||
+                await FindExportAsync(db, artifact.Environment, new(export.Owner, export.Export, export.Contract), token) is not { } current ||
                 !export.SameConnection(current) && (!export.SameProducer(current) ||
                     export.EffectivePayload is null && current.EffectivePayload is null)) return null;
             return export.Association;
@@ -33,6 +32,7 @@ public sealed partial class PostgreSqlExternalOperationOutputs
         var targetSource = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x =>
             x.DeploymentId == deploymentId && x.Generation == target.Generation.Value, token);
         if (targetSource is null) return null;
+        var targetInputs = targetSource.Inputs();
         var graph = DurableOperationGraphCodec.Decode(targetSource.GraphJson);
         var reuse = graph.ReusedResources.SingleOrDefault(x => x.Resource == pin.ResourceLocalId);
         // The saved target and original attempt select this Resource's source. Peer activity
@@ -46,8 +46,12 @@ public sealed partial class PostgreSqlExternalOperationOutputs
             accepted.Inputs.Revision.ApplicationRecordId != artifact.Revision.Metadata.Revision.ApplicationRecordId ||
             accepted.Node.ResourceId != pin.ResourceLocalId || accepted.Node.Action != pin.ProducerAction ||
             !accepted.Spec.Resources.TryGetValue(pin.ResourceLocalId, out var resource) || resource.Type != pin.Resource ||
-            accepted.Provider.Instance != scope.Provider || accepted.Provider.Configuration != scope.Revision ||
+            accepted.Provider.Instance != scope.Provider ||
             !await ConfirmAsync(db, key, use.Attempt, use.Output, token, validateAccepted: false, associationResource: pin.ResourceLocalId)) return null;
+        var targetProvider = targetInputs.Providers.Resource(pin.ResourceLocalId);
+        if (!ResourceContinuity.SameProviderScope(accepted.Provider, targetProvider) || targetProvider.Instance != scope.Provider ||
+            targetProvider.Configuration != scope.Revision || accepted.Provider.Configuration != scope.Revision &&
+            targetInputs.Configuration!.ConnectionFor(pin.ResourceLocalId)?.Apply(use.Output) is null) return null;
         var environment = Guid.Parse(artifact.Environment.ToString());
         var application = Guid.Parse(artifact.Revision.Metadata.Revision.ApplicationRecordId.ToString());
         var associations = db.ResourceManagement.AsNoTracking().Where(x => x.Environment == environment &&

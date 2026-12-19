@@ -11,18 +11,18 @@ internal sealed record CliReconfigureComponentImpact(string Component, string Ac
 internal sealed partial class CliCommandContext
 {
     internal Task<int> SelectReconfigureAsync(string[] applications, bool preview, bool all, string? provider, string? profile,
-        string? importedLogin, long? expectedApplied, bool stdin, CancellationToken token)
+        string? acquisitionPath, bool stdin, CancellationToken token)
     {
         applications = applications.Distinct(StringComparer.Ordinal).ToArray();
         var selectors = (applications.Length != 0 ? 1 : 0) + (all ? 1 : 0) + (provider is null ? 0 : 1) + (profile is null ? 0 : 1);
         if (selectors != 1 || applications.Any(application => !ProfilePresentation.ValidProfileId(application)) ||
             provider is not null && !ProfilePresentation.ValidProfileId(provider) || profile is not null && !ProfilePresentation.ValidProfileId(profile) ||
-            (preview || applications.Length != 1) && (importedLogin is not null || expectedApplied is not null || stdin))
+            (preview || applications.Length != 1) && (acquisitionPath is not null || stdin))
         {
             error.WriteLine("Choose one selector: names, --all, --provider or --profile. Protected replacement requires one Application without --preview.");
             return Task.FromResult(CliApplication.UsageError);
         }
-        if (!preview && applications.Length == 1) return ReconfigureAsync(applications[0], token, importedLogin, expectedApplied, stdin);
+        if (!preview && applications.Length == 1) return ReconfigureAsync(applications[0], token, acquisitionPath, stdin);
         return ExecutePlanningAsync(async (client, environment, ct) =>
         {
             var request = new PreviewReconfigureRequest { Environment = environment, All = all, Provider = provider ?? "", Profile = profile ?? "" };

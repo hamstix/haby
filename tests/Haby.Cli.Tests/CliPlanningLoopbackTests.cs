@@ -103,7 +103,7 @@ public sealed partial class CliLoopbackTests
             if (request.HasExpectedGeneration) Assert.Equal(request.HasCorrectiveDeploymentId ? 2 : 1, request.ExpectedGeneration);
             if (request.Acquisitions is { } acquired)
             {
-                var group = Assert.Single(acquired.Imports);
+                var group = Assert.Single(acquired.ReferenceGroups);
                 Assert.Equal(["db"], group.Resources);
                 Assert.Equal("sample.import/v1", group.Input.Format);
                 if (group.Credentialless)
@@ -228,7 +228,7 @@ public sealed partial class CliLoopbackTests
         try
         {
             await File.WriteAllTextAsync(acquisitions, """
-                {"imports":[{"resources":["db"],"input":{"format":"sample.import/v1","input":{"name":"db"}},"credentialless":true}],
+                {"referenceGroups":[{"resources":["db"],"input":{"format":"sample.import/v1","input":{"name":"db"}},"credentialless":true}],
                 "references":[{"resource":"shared","input":{"format":"sample.reference/v1","input":{"name":"shared"}},
                  "sharingRequest":{"format":"sample.sharing/v1","input":{"name":"shared"}}}]}
                 """);
@@ -375,7 +375,7 @@ public sealed partial class CliLoopbackTests
                     environmentId: pilot
                 """);
             await File.WriteAllTextAsync(acquisitions, """
-                {"imports":[{"resources":["db"],"input":{"format":"sample.import/v1","input":{"name":"existing"}},"credential":{"slot":"application-password","inputName":"fixture-secret"}}]}
+                {"referenceGroups":[{"resources":["db"],"input":{"format":"sample.import/v1","input":{"name":"existing"}},"credential":{"slot":"application-password","inputName":"fixture-secret"}}]}
                 """);
             using var output = new StringWriter();
             using var error = new StringWriter();

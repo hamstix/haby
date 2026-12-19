@@ -204,6 +204,8 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
 
     private sealed record Definition(ConfigurationObject? SuppliedDefaults = null) : ConfigurationRendererContract(RendererId, Type, Output.Contract, Output.Key, Action, FormatterId)
     {
+        public override IReadOnlyList<string> SharedApplicationDeliverySlots(DurableActionExecutionKey producer, ConfigurationObject options) =>
+            SupportsProducer(producer) ? ["application"] : [];
         public override ConfigurationObject Defaults => SuppliedDefaults ?? Options("1", "5000", "10", "default");
         public override bool ValidateOptions(ConfigurationObject options, bool complete) => options.Members.All(x => x.Key switch
         {

@@ -16,10 +16,10 @@ public sealed partial class ConfigurationDeliveryTests
     private static readonly ResourceTypeId Resource = ResourceTypeId.Create("sample.resource/v1");
     private static readonly DurableActionExecutionKey Action = new(new(Resource, ProviderKindId.Create("sample/v1"),
         ProviderConfigurationContractId.Create("sample.configuration/v1"), ProviderImplementationId.Create("sample/v1")), OperationContractId.Create("sample.create/v1"));
-    private sealed record Definition(DurableActionExecutionKey? Producer = null, string? SharedSlot = null) : ConfigurationRendererContract(Renderer, ConfigurationDeliveryTests.Resource, "sample.output/v1", "value", Producer ?? Action, ConfigurationDeliveryTests.Formatter)
+    private sealed record Definition(DurableActionExecutionKey? Producer = null, string? SharedSlot = null, IReadOnlyList<string>? SharedSlots = null) : ConfigurationRendererContract(Renderer, ConfigurationDeliveryTests.Resource, "sample.output/v1", "value", Producer ?? Action, ConfigurationDeliveryTests.Formatter)
     {
-        public override string? SharedApplicationDeliverySlot(DurableActionExecutionKey producer) =>
-            producer == Producer ? SharedSlot : null;
+        public override IReadOnlyList<string> SharedApplicationDeliverySlots(DurableActionExecutionKey producer, ConfigurationObject options) =>
+            producer == Producer ? SharedSlots ?? (SharedSlot is not null ? [SharedSlot] : []) : [];
 
         public override ConfigurationObject Defaults => new([]);
         public override bool ValidateOptions(ConfigurationObject options, bool complete) => options.Members.Count == 0;
@@ -60,11 +60,18 @@ public sealed partial class ConfigurationDeliveryTests
         public int? FailureOnCall;
         public SecretPurpose Purpose = SecretPurpose.ApplicationLogin;
         public SharedCredentialScope? SharedUse;
+        public SharedCredentialScope? SigningUse;
+        public SecretRef? SigningReference;
+        public string OutputPayload => Reference.SecretId + ":" + Reference.SecretVersionId +
+            (SigningReference is { } signing ? "|" + signing.SecretId + ":" + signing.SecretVersionId : "");
         public bool ValidateMaterial(ReadOnlySpan<char> material) => !material.IsEmpty;
-        public SecretResolutionReference? Bind(ConfigurationRenderPin pin, ExternalOperationOutput output, ConfigurationDeferredValue value) =>
-            output.Payload == Reference.SecretId + ":" + Reference.SecretVersionId && value.Formatter == Formatter &&
-            new FormatDefinition().ValidateArguments(value.Arguments) && value.Arguments.Members["credential"] is ConfigurationSecretReference r && r.Reference == Reference
-                ? new(Reference, Purpose, SharedUse) : null;
+        public SecretResolutionReference? Bind(ConfigurationRenderPin pin, ExternalOperationOutput output, ConfigurationDeferredValue value)
+        {
+            if (output.Payload != OutputPayload || value.Formatter != Formatter || !new FormatDefinition().ValidateArguments(value.Arguments) ||
+                value.Arguments.Members["credential"] is not ConfigurationSecretReference reference) return null;
+            if (reference.Reference == Reference) return new(Reference, Purpose, SharedUse);
+            return SigningReference is { } signing && reference.Reference == signing ? new(signing, Purpose, SigningUse) : null;
+        }
         public ConfidentialConfigurationValue? Format(ConfigurationObject arguments, ReadOnlySpan<char> material)
         {
             Calls++;
@@ -76,14 +83,27 @@ public sealed partial class ConfigurationDeliveryTests
     private sealed class Evidence(Adapter adapter) : IConfigurationOutputEvidence
     {
         public ValueTask<ExternalOperationOutput?> ReadAsync(DurableOperationKey producer, ManagedResourceKey owner, DurableActionExecutionKey action, string contract, string key, CancellationToken cancellationToken) =>
-            ValueTask.FromResult<ExternalOperationOutput?>(new(contract, key, adapter.Reference.SecretId + ":" + adapter.Reference.SecretVersionId));
+            ValueTask.FromResult<ExternalOperationOutput?>(new(contract, key, adapter.OutputPayload));
     }
-    private sealed class SyntheticRenderer(Adapter adapter) : IConfigurationRenderer
+    private sealed class SyntheticRenderer(Adapter adapter, bool structured = false) : IConfigurationRenderer
     {
         public ConfigurationRendererId Contract => Renderer;
         public ManifestLocalId Identity => Implementation;
-        public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject settings) =>
-            new(new ConfigurationDeferredValue(Formatter, new(new Dictionary<string, ConfigurationValue> { ["credential"] = new ConfigurationSecretReference(adapter.Reference) })));
+        public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject settings)
+        {
+            ConfigurationDeferredValue Deferred(SecretRef reference) => new(Formatter, new(new Dictionary<string, ConfigurationValue>
+            { ["credential"] = new ConfigurationSecretReference(reference) }));
+            var deferred = Deferred(adapter.Reference);
+            if (!structured) return new(deferred);
+            var fields = new Dictionary<string, ConfigurationValue>
+            {
+                ["namespace"] = new ConfigurationString("allocated-namespace"),
+                ["endpoint"] = new ConfigurationString("https://sample.invalid/"),
+                ["apiToken"] = deferred
+            };
+            if (adapter.SigningReference is { } signing) fields.Add("signingKey", Deferred(signing));
+            return new(new ConfigurationObject(fields));
+        }
     }
     private sealed class Store : IConfigurationAccessStore, IConfigurationDeliveryDocumentStore, ISecretStore
     {
@@ -93,6 +113,8 @@ public sealed partial class ConfigurationDeliveryTests
         public int Reads;
         public int Resolutions;
         public byte[] Bytes = Encoding.UTF8.GetBytes("synthetic-private-material");
+        public Dictionary<SecretRef, byte[]> SharedMaterials { get; } = [];
+        public List<SecretRef> ResolvedReferences { get; } = [];
         public SecretRef? ConfigurationReference;
         public byte[] ConfigurationBytes = Encoding.UTF8.GetBytes("{\"enabled\":true}");
         public SecretMaterial? LastMaterial;
@@ -105,6 +127,7 @@ public sealed partial class ConfigurationDeliveryTests
         public ValueTask<SecretMaterial?> ResolveBoundedAsync(SecretDefinition definition, SecretRef reference, int maximumBytes, CancellationToken cancellationToken)
         {
             Resolutions++;
+            ResolvedReferences.Add(reference);
             if (definition.Purpose == SecretPurpose.Configuration)
             {
                 Assert.Equal(new SecretOwner.Environment(Artifact.Environment), definition.Owner);
@@ -122,7 +145,8 @@ public sealed partial class ConfigurationDeliveryTests
             Assert.Equal(65536, maximumBytes);
             if (Cancel) throw new OperationCanceledException();
             if (Throw) throw new ConfigurationDeliveryStorageException();
-            LastMaterial = Missing ? null : new(definition.Purpose == SecretPurpose.Configuration ? ConfigurationBytes : Bytes);
+            LastMaterial = Missing ? null : new(definition.Purpose == SecretPurpose.Configuration ? ConfigurationBytes :
+                SharedMaterials.GetValueOrDefault(reference, Bytes));
             CancelAfterRead?.Cancel();
             return ValueTask.FromResult(LastMaterial);
         }
@@ -140,7 +164,7 @@ public sealed partial class ConfigurationDeliveryTests
         public ValueTask<ConfigurationDeliveryResult> Run() => Service().ExecuteAsync("opaque", Store.Grant.Document.Id, default);
     }
     private static async Task<Harness> Prepare(int projections = 1, bool separateRequests = false, bool configurationSecret = false,
-        int ordinaryPadding = 0, bool ordinaryOutput = false, bool pinnedFormatter = false, ResourceAcquisitionMode? sharedMode = null, bool pinSharedSlot = true)
+        int ordinaryPadding = 0, bool ordinaryOutput = false, bool pinnedFormatter = false, ResourceAcquisitionMode? sharedMode = null, bool pinSharedSlot = true, bool structuredSharedOutput = false, bool multipleSharedSlots = false)
     {
         var declaration = JsonNode.Parse("""
             {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"sample"},"spec":{
@@ -182,12 +206,18 @@ public sealed partial class ConfigurationDeliveryTests
         {
             action = Action with { Admission = Action.Admission with { Mode = mode } };
             adapter.Purpose = SecretPurpose.SharedApplicationCredential;
-            adapter.SharedUse = new(environment, provider, providerRevision, "application", SharedCredentialUse.ApplicationDelivery, adapter.Reference);
+            adapter.SharedUse = new(environment, provider, providerRevision, multipleSharedSlots ? "api-token" : "application", SharedCredentialUse.ApplicationDelivery, adapter.Reference);
+            if (multipleSharedSlots)
+            {
+                adapter.SigningReference = new(SecretId.New(), SecretVersionId.New());
+                adapter.SigningUse = new(environment, provider, providerRevision, "signing-key", SharedCredentialUse.ApplicationDelivery, adapter.SigningReference);
+            }
         }
         var hasFormatter = !ordinaryOutput || pinnedFormatter;
         var formatters = hasFormatter ? new ConfigurationFormatterCatalog([new FormatDefinition()], [new(Implementation, Formatter)]) : new([], []);
-        ConfigurationRendererContract definition = hasFormatter ? new Definition(action, sharedMode is not null && pinSharedSlot ? "application" : null) : new OrdinaryDefinition();
-        IConfigurationRenderer renderer = ordinaryOutput ? new OrdinaryRenderer() : new SyntheticRenderer(adapter);
+        ConfigurationRendererContract definition = hasFormatter ? new Definition(action, sharedMode is not null && pinSharedSlot ? "application" : null,
+            multipleSharedSlots ? ["signing-key", "api-token"] : null) : new OrdinaryDefinition();
+        IConfigurationRenderer renderer = ordinaryOutput ? new OrdinaryRenderer() : new SyntheticRenderer(adapter, structuredSharedOutput);
         var catalog = new ConfigurationRenderingCatalog([definition], [renderer], formatters, hasFormatter ? [adapter] : []);
         var configurationReference = new SecretRef(SecretId.New(), SecretVersionId.New());
         var named = configurationSecret ? Assert.Single(Assert.Single(profile.Contributions).SecretProjections).SecretRef : null;
@@ -213,12 +243,122 @@ public sealed partial class ConfigurationDeliveryTests
             Grant = new(Guid.CreateVersion7(), revision.Metadata, "tester", DateTimeOffset.UnixEpoch, null, null, null),
             ConfigurationReference = configurationSecret ? configurationReference : null
         };
+        if (adapter.SigningReference is { } signing) store.SharedMaterials.Add(signing, Encoding.UTF8.GetBytes("synthetic-signing-material"));
         // Delivery has no renderer registration at all, proving that it cannot rerender.
         return new(store, adapter, new([definition], [], formatters, ordinaryOutput ? [] : [adapter]));
     }
 
+    [Fact]
+    public async Task Confirmed_shared_binding_delivers_selected_nonsecret_field_and_named_secret_field()
+    {
+        var h = await Prepare(sharedMode: ResourceAcquisitionMode.Provision, structuredSharedOutput: true);
+        var authorization = new StructuredAuthorization(h);
+        using var delivered = await new DeliverConfiguration(h.Store, h.Store, h.Store, h.Catalog, [h.Adapter], authorization)
+            .ExecuteAsync("opaque", h.Store.Grant.Document.Id, default);
+        Assert.Equal(ConfigurationDeliveryStatus.Delivered, delivered.Status);
+        Assert.Equal(1, h.Store.Resolutions);
+        using var json = JsonDocument.Parse(delivered.Json);
+        var value = json.RootElement.GetProperty("value"u8);
+        Assert.Equal("allocated-namespace", value.GetProperty("namespace"u8).GetString());
+        Assert.True(value.GetProperty("apiToken"u8).GetString() == Encoding.UTF8.GetString(h.Store.Bytes));
+        Assert.Equal(new[] { "/value/apiToken" }, ConfigurationJson.Preview(h.Store.Artifact.Revision.Tree).RedactedPaths);
+    }
+
+    [Fact]
+    public async Task Named_shared_fields_validate_the_entire_set_before_reads_and_deliver_distinct_material()
+    {
+        var h = await Prepare(sharedMode: ResourceAcquisitionMode.Provision, structuredSharedOutput: true, multipleSharedSlots: true);
+        var authorization = new StructuredAuthorization(h) { Allowed = false };
+        var service = new DeliverConfiguration(h.Store, h.Store, h.Store, h.Catalog, [h.Adapter], authorization);
+        var exactSigning = h.Adapter.SigningUse!;
+        foreach (var invalid in new[]
+        {
+            exactSigning with { Slot = "api-token" }, exactSigning with { Slot = "system", Use = SharedCredentialUse.SystemAccess },
+            exactSigning with { Reference = new(SecretId.New(), SecretVersionId.New()) }, exactSigning with { Environment = EnvironmentRecordId.New() }
+        })
+        {
+            h.Adapter.SigningUse = invalid;
+            using var refused = await service.ExecuteAsync("opaque", h.Store.Grant.Document.Id, default);
+            Assert.Equal(ConfigurationDeliveryStatus.InputUnavailable, refused.Status);
+            Assert.True(refused.Json.IsEmpty);
+            Assert.Equal(0, h.Store.Resolutions);
+            Assert.Equal(0, authorization.Calls);
+        }
+        h.Adapter.SigningUse = exactSigning;
+        using (var denied = await service.ExecuteAsync("opaque", h.Store.Grant.Document.Id, default))
+        {
+            Assert.Equal(ConfigurationDeliveryStatus.Denied, denied.Status);
+            Assert.True(denied.Json.IsEmpty);
+        }
+        Assert.Equal(0, h.Store.Resolutions);
+        authorization.Allowed = true;
+        using var delivered = await service.ExecuteAsync("opaque", h.Store.Grant.Document.Id, default);
+        Assert.Equal(ConfigurationDeliveryStatus.Delivered, delivered.Status);
+        Assert.Equal(2, h.Store.Resolutions);
+        Assert.True(new[] { h.Adapter.Reference, h.Adapter.SigningReference! }.ToHashSet().SetEquals(h.Store.ResolvedReferences));
+        using var json = JsonDocument.Parse(delivered.Json);
+        var value = json.RootElement.GetProperty("value"u8);
+        Assert.Equal("allocated-namespace", value.GetProperty("namespace"u8).GetString());
+        Assert.Equal("https://sample.invalid/", value.GetProperty("endpoint"u8).GetString());
+        Assert.True(value.GetProperty("apiToken"u8).GetString() == Encoding.UTF8.GetString(h.Store.Bytes));
+        Assert.True(value.GetProperty("signingKey"u8).GetString() == Encoding.UTF8.GetString(h.Store.SharedMaterials[h.Adapter.SigningReference!]));
+    }
+
+    [Fact]
+    public async Task Export_named_delivery_capabilities_require_exact_distinct_scopes_without_order_dependence()
+    {
+        var harness = await Prepare(sharedMode: ResourceAcquisitionMode.Provision);
+        var api = harness.Adapter.SharedUse! with { Slot = "apiToken" };
+        var signing = api with { Slot = "signingKey", Reference = new(SecretId.Parse(Guid.CreateVersion7().ToString()), SecretVersionId.Parse(Guid.CreateVersion7().ToString())) };
+        var delivery = new SharedApplicationDelivery([signing, api]);
+        Assert.Equal(delivery, new SharedApplicationDelivery([api, signing]));
+        Assert.Equal(new[] { "apiToken", "signingKey" }, delivery.Scopes.Select(scope => scope.Slot));
+        Assert.True(delivery.Allows(["apiToken"]));
+        Assert.False(delivery.Allows(["missing"]));
+        Assert.False(delivery.Contains(signing with { Reference = api.Reference }));
+        Assert.Throws<ArgumentException>(() => new SharedApplicationDelivery([api, api]));
+        Assert.Throws<ArgumentException>(() => new SharedApplicationDelivery([api, signing with { Use = SharedCredentialUse.SystemAccess }]));
+        Assert.Throws<ArgumentException>(() => new SharedApplicationDelivery([api, signing with { Revision = ProviderConfigurationRevisionNumber.Create(api.Revision.Value + 1) }]));
+    }
+
+    [Fact]
+    public async Task Effective_document_ignores_unselected_provider_metadata_in_confirmed_output()
+    {
+        var harness = await Prepare(sharedMode: ResourceAcquisitionMode.Provision, structuredSharedOutput: true);
+        var artifact = harness.Store.Artifact.Revision;
+        var before = ConfigurationPlanningSnapshotCodec.Decode(artifact.FrozenInputs, artifact.Metadata.Revision);
+        var pin = Assert.Single(before.RenderPins);
+        var original = new ExternalOperationOutput(pin.OutputContract, pin.OutputKey, harness.Adapter.OutputPayload);
+        var projected = original with { Payload = original.Payload + "|unselected-provider-metadata" };
+        var after = before.WithConnections([new(pin.ResourceLocalId, ApplicationExportSource.Fingerprint(original), projected)]);
+        var renderer = new SyntheticRenderer(harness.Adapter, structured: true);
+        Assert.Equal(renderer.Render(original, pin.Options)!.Value, renderer.Render(projected, pin.Options)!.Value);
+        var definition = new Definition(pin.ProducerAction, "application");
+        var formatters = new ConfigurationFormatterCatalog([new FormatDefinition()], [new(Implementation, Formatter)]);
+        var rendering = new ConfigurationRenderingCatalog([definition], [renderer], formatters, [harness.Adapter]);
+        Assert.True(before.SameDocuments(after, pin.Component, [ManifestLocalId.Create("settings")], rendering, (_, _) => original));
+        Assert.False(before.SameDocuments(after, pin.Component, [ManifestLocalId.Create("settings")], rendering, (_, _) => projected));
+    }
+
+    private sealed class StructuredAuthorization(Harness harness) : IConfigurationApplicationAuthorization
+    {
+        public bool Allowed = true;
+        public int Calls;
+        public ValueTask<bool> AuthorizeAsync(ConfigurationDeliveryArtifact artifact, IReadOnlyList<ConfigurationSharedCredentialUse> uses, CancellationToken token)
+        {
+            Assert.Same(harness.Store.Artifact, artifact);
+            Assert.Equal(0, harness.Store.Resolutions);
+            Calls++;
+            var expected = new Dictionary<string, SharedCredentialScope> { ["/value/apiToken"] = harness.Adapter.SharedUse! };
+            if (harness.Adapter.SigningUse is { } signing) expected.Add("/value/signingKey", signing);
+            Assert.Equal(expected.Count, uses.Count);
+            Assert.All(uses, use => Assert.Equal(expected[use.Projection], use.Scope));
+            return ValueTask.FromResult(Allowed);
+        }
+    }
+
     [Theory]
-    [InlineData(ResourceAcquisitionMode.ImportUseAndRetain)]
+    [InlineData(ResourceAcquisitionMode.Reference)]
     [InlineData(ResourceAcquisitionMode.Provision)]
     public async Task Confirmed_shared_delivery_requires_exact_document_and_application_authority_before_material(ResourceAcquisitionMode mode)
     {
@@ -243,7 +383,7 @@ public sealed partial class ConfigurationDeliveryTests
     }
 
     [Theory]
-    [InlineData(ResourceAcquisitionMode.ImportUseAndRetain)]
+    [InlineData(ResourceAcquisitionMode.Reference)]
     [InlineData(ResourceAcquisitionMode.Provision)]
     public async Task Shared_delivery_refuses_undeclared_capability_wrong_slot_and_system_use(ResourceAcquisitionMode mode)
     {

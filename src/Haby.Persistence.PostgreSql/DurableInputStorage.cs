@@ -6,7 +6,7 @@ namespace Haby.Persistence.PostgreSql;
 /// <summary>One current durable format across every accepted-history reader.</summary>
 internal static class DurableInputStorage
 {
-    internal const int Version = 10;
+    internal const int Version = 11;
     internal static DurablePlanningInputs Inputs(this DurablePlanRow row) => Read(row.SnapshotFormatVersion,
         row.EnvironmentRecordId, row.EnvironmentKey, row.ApplicationRecordId, row.RevisionNumber,
         row.ConfigurationJson, row.ProviderInputsJson, row.GraphJson, row.Fingerprint);
@@ -24,8 +24,9 @@ internal static class DurableInputStorage
             throw new InvalidDataException("Durable parameter environment mismatch.");
         var environmentId = EnvironmentRecordId.Parse(environment.ToString());
         var providers = ExactProviderResolutionSetCodec.Decode(providerInputsJson, configuration.Manifest, environmentId);
-        var inputs = new DurablePlanningInputs(environmentId, EnvironmentId.Create(environmentKey), reference, providers) { Configuration = configuration, Import = DurableOperationGraphCodec.Decode(graphJson).Import, Acquisitions = DurableOperationGraphCodec.Decode(graphJson).Acquisitions };
-        if (DurableOperationGraphCodec.Fingerprint(inputs, DurableOperationGraphCodec.Decode(graphJson)) != fingerprint)
+        var graph = DurableOperationGraphCodec.Decode(graphJson);
+        var inputs = new DurablePlanningInputs(environmentId, EnvironmentId.Create(environmentKey), reference, providers) { Configuration = configuration, Acquisitions = graph.Acquisitions };
+        if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != fingerprint)
             throw new InvalidDataException("Durable input fingerprint mismatch.");
         return inputs;
     }

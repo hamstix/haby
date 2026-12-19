@@ -18,6 +18,27 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         owner is not null && await db.DeploymentGenerations.AsNoTracking().AnyAsync(x => x.DeploymentId == owner.Id &&
             x.Generation == owner.DesiredGeneration && x.InternalEffects, token);
 
+    private static async Task<Dictionary<(Guid, long, string), ResourceObservationReceiptIntegrity.ExactMember>> ReadComparisonOutputsAsync(
+        ManifestCatalogDbContext db, Guid deployment, DurableOperationGraph graph, ConfigurationPlanningSnapshot snapshot, CancellationToken token)
+    {
+        var local = graph.ReusedResources.Select(reuse => (deployment, reuse.SourceGeneration));
+        var exported = snapshot.Exports.Select(export => (Guid.Parse(export.Producer.DeploymentId.ToString()), export.Producer.Generation.Value));
+        var sources = local.Concat(exported).Distinct().ToArray();
+        if (sources.Length == 0) return [];
+        var ids = sources.Select(source => source.Item1).ToArray();
+        var generations = sources.Select(source => source.Item2).ToArray();
+        var operations = snapshot.RenderPins.Select(pin => pin.Producer.Value).Distinct(StringComparer.Ordinal).ToArray();
+        var exact = db.DeploymentGenerations.FromSqlInterpolated($"""
+            SELECT source.* FROM unnest({ids}, {generations}) AS accepted(deployment_id, generation)
+            JOIN application_deployment_generations AS source ON source.deployment_id = accepted.deployment_id AND source.generation = accepted.generation
+            """).AsNoTracking();
+        var rows = await (from member in ResourceObservationReceiptIntegrity.ConfirmedMembers(db)
+                          join source in exact on new { DeploymentId = member.Deployment, member.Generation } equals new { source.DeploymentId, source.Generation }
+                          where operations.Contains(member.Operation)
+                          select member).ToArrayAsync(token);
+        return rows.ToDictionary(row => (row.Deployment, row.Generation, row.Operation));
+    }
+
     private sealed record CompanionPlanningObservation(IInternalWorkloadUpdatePlanner Adapter, InternalActionContext Context, WorkloadCompanionUpdate[] Updates);
 
     internal Task<WorkloadUpdateInventory> CaptureWorkloadUpdateAsync(ManifestCatalogDbContext db,
@@ -54,8 +75,29 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         var equivalent = replacedDesired is null && previous.Revision == inputs.Revision && previous.Configuration!.Equals(inputs.Configuration) && previous.Providers.Equals(inputs.Providers);
         if (source.Fingerprint != graph.Baseline.Fingerprint)
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
-        var selective = replacedDesired is null && previous.SameProvidersApartFromImportedRevisions(inputs) &&
+        var selective = replacedDesired is null && previous.SameProvidersApartFromResourceConnections(inputs) &&
             previous.Acquisitions.Resources.SequenceEqual(inputs.Acquisitions.Resources);
+        var beforeConfiguration = previous.Configuration!;
+        var afterConfiguration = inputs.Configuration!;
+        var compareOutputs = !beforeConfiguration.Connections.SequenceEqual(afterConfiguration.Connections) ||
+            !beforeConfiguration.Exports.SequenceEqual(afterConfiguration.Exports) ||
+            !beforeConfiguration.RenderPins.Select(pin => pin.Options).SequenceEqual(afterConfiguration.RenderPins.Select(pin => pin.Options));
+        var confirmedOutputs = compareOutputs
+            ? await ReadComparisonOutputsAsync(db, owner.Id, graph, beforeConfiguration, token) : [];
+        ExternalOperationOutput? OriginalOutput(ConfigurationRenderPin pin, ApplicationExportSource? export)
+        {
+            var producer = export?.Producer;
+            if (producer is null)
+            {
+                var reuse = graph.ReusedResources.SingleOrDefault(resource => resource.Resource == pin.ResourceLocalId);
+                if (reuse is null) return null;
+                producer = new(ApplicationDeploymentId.Parse(owner.Id.ToString()), DeploymentGeneration.Create(reuse.SourceGeneration), pin.Producer);
+            }
+            var key = (Guid.Parse(producer.DeploymentId.ToString()), producer.Generation.Value, producer.OperationId.Value);
+            if (!confirmedOutputs.TryGetValue(key, out var output) || output.Contract != pin.OutputContract || output.Key != pin.OutputKey ||
+                export is not null && (output.Attempt != export.Attempt || !export.Matches(new ExternalOperationOutput(output.Contract, output.Key, output.Payload)))) return null;
+            return new(output.Contract, output.Key, output.Payload);
+        }
         var priorUpdate = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document;
         var managed = await db.ManagedWorkloads.AsNoTracking().Where(x => x.DeploymentId == owner.Id).OrderBy(x => x.Component).ThenBy(x => x.Workload).ToArrayAsync(token);
         if (managed.Length != selected.Count || managed.Any(x => x.EnvironmentId != source.EnvironmentRecordId || x.ApplicationId != source.ApplicationRecordId) ||
@@ -129,7 +171,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var frozenCompanions = graph.WorkloadUpdate?.Document.Members.Single(item => item.ManagedIdentity == stable.Id).CompanionUpdates;
             var companions = adapter.CaptureCompanionUpdates(oldContext, previous, versions[source.RevisionNumber], inputs, version, output.Payload, currentCompanions ?? originalObjects, frozenCompanions);
             if (observe is not null && companions is { Length: > 0 }) observe.Add(new(adapter, oldContext, companions));
-            var retained = (selective || companions is not null) && previous.Configuration!.SameDocuments(inputs.Configuration!, subject.Component, selected[subject]);
+            var retained = (selective || companions is not null) && beforeConfiguration.SameDocuments(afterConfiguration, subject.Component, selected[subject], _rendering, OriginalOutput);
             if (companions is not null && !retained) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             members.Add(new(stable.Component, stable.Workload, stable.Id, stable.TargetContract, stable.TargetFormat,
                 stable.TargetPayload, intent.OperationId, operation.CurrentAttemptId.Value, observation?.Id, delta,

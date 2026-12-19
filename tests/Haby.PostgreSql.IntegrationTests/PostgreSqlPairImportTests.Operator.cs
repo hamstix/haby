@@ -46,9 +46,9 @@ public sealed partial class PostgreSqlPairImportTests
         var configPath = Path.Combine(directory, "cli.yaml");
         var inputPath = Path.Combine(directory, "names.json");
         await File.WriteAllBytesAsync(certificatePath, certificate.Export(X509ContentType.Pfx, "test-only"));
-        var pairInput = PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
+        var pairInput = PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, pair.Input.Schema));
         await File.WriteAllTextAsync(inputPath, $$$"""
-            {"imports":[{"resources":["db","app-login"],"input":{"format":"{{{pairInput.Format}}}","input":{{{pairInput.Json}}}},
+            {"referenceGroups":[{"resources":["db","app-login"],"input":{"format":"{{{pairInput.Format}}}","input":{{{pairInput.Json}}}},
             "credential":{"slot":"application-password","inputName":"application-password"}}]}
             """);
         var catalogName = "import_operator_" + Guid.NewGuid().ToString("N"); databases.Add(catalogName);
@@ -193,14 +193,14 @@ public sealed partial class PostgreSqlPairImportTests
                 Assert.Equal(commit.Commit.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
                 var receipt = await host.Services.GetRequiredService<IResourceObservationAcceptance>().FindAsync(new(ApplicationDeploymentId.Parse(commit.Commit.DeploymentId),
                     DeploymentGeneration.Create(commit.Commit.Generation), OperationId.Create("app-login-access")), default);
-                var observed = PostgreSqlImportObservation.Decode(receipt!.Evidence)!;
+                var observed = PostgreSqlExistingPairEvidence.Decode(receipt!.Evidence)!;
                 Assert.True(observed.AdministratorTls && observed.ApplicationTls);
             }
             Assert.True(before == await Snapshot(pair), "Public import changed external identity, owner, ACL or data.");
             Assert.True(await PasswordUnchanged(passwordGuard, pair), "Public import changed the existing password verifier.");
             var serverLogs = await fixture.ReadServerLogsAsync();
             Assert.False(serverLogs.Contains(pair.Password, StringComparison.Ordinal) || serverLogs.Contains(rejected, StringComparison.Ordinal), "Public import leaked credential material into server logs.");
-            var verification = serverLogs.Split('\n').Where(x => x.StartsWith(PostgreSqlImportVerifier.ApplicationName + "|" + pair.Database + "|", StringComparison.Ordinal)).ToArray();
+            var verification = serverLogs.Split('\n').Where(x => x.StartsWith(PostgreSqlExistingPairVerifier.ApplicationName + "|" + pair.Database + "|", StringComparison.Ordinal)).ToArray();
             Assert.NotEmpty(verification);
             Assert.False(System.Text.RegularExpressions.Regex.IsMatch(string.Join('\n', verification),
                 @"(?:statement:|execute[^:]*:)\s*(?:CREATE|ALTER|GRANT|REVOKE|DROP|TRUNCATE|INSERT|UPDATE|DELETE)\b",

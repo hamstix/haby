@@ -155,7 +155,7 @@ Document the initial and successive adoption commands without catalog resets.
 Import the complete first ManifestRevision with all Resources and configuration-only
 Components. Apply each exact Provider revision and alias, then call
 `StageResourceImport` with `credential_slot: "application-password"` and separate
-credential material. For PostgreSQL, `haby.postgresql.import-names/v1` prepares its
+credential material. For PostgreSQL, `haby.postgresql.existing-pair-names/v1` prepares its
 complete database/login pair even when another Provider supplies other Resources.
 The adapter still requires exactly one matching coupled pair and performs read-only
 identity/permission preparation; staging never confirms or accepts desired state.

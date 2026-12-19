@@ -11,7 +11,7 @@ internal sealed record CliReconfigureExecution(CliReconfigureResult Result, int 
 internal sealed partial class CliCommandContext
 {
     internal Task<int> ReconfigureAsync(string application, CancellationToken token,
-        string? importedLogin = null, long? expectedApplied = null, bool stdin = false)
+        string? acquisitionPath = null, bool stdin = false)
     {
         if (!ProfilePresentation.ValidProfileId(application))
         {
@@ -19,16 +19,19 @@ internal sealed partial class CliCommandContext
             return Task.FromResult(CliApplication.UsageError);
         }
 
-        if (importedLogin is null ? expectedApplied is not null || stdin :
-            !ProfilePresentation.ValidVariant(importedLogin) || expectedApplied is null or < 1)
+        if (acquisitionPath is null && stdin)
         {
-            error.WriteLine("Credential replacement requires a valid imported Resource ID and an exact Applied generation.");
+            error.WriteLine("--stdin requires --acquisitions for one protected Reference group.");
             return Task.FromResult(CliApplication.UsageError);
         }
 
         return ExecutePlanningAsync(async (client, environment, ct) =>
         {
-            var execution = await ExecuteReconfigureAsync(client, environment, application, ct, importedLogin, expectedApplied, stdin);
+            var acquisitions = acquisitionPath is null ? null : await CliResourceAcquisitions.ReadDirectAsync(acquisitionPath, ct);
+            if (acquisitions is not null && (acquisitions.ReferenceGroups.Count != 1 || acquisitions.ReferenceGroups[0].Credential is null ||
+                acquisitions.Provisions.Count != 0 || acquisitions.References.Count != 0 || acquisitions.AdoptGroups.Count != 0 || acquisitions.Workloads is not null))
+                throw new InvalidDataException("Reconfiguration requires one existing protected Reference group.");
+            var execution = await ExecuteReconfigureAsync(client, environment, application, ct, acquisitions, stdin);
             if (!execution.SuppressOutput)
             {
                 if (jsonOutput()) jsonPresenter.PrintReconfigure(execution.Result);
@@ -39,7 +42,7 @@ internal sealed partial class CliCommandContext
     }
 
     private async Task<CliReconfigureExecution> ExecuteReconfigureAsync(IRegistryClient client, string environment, string application,
-        CancellationToken ct, string? importedLogin = null, long? expectedApplied = null, bool stdin = false,
+        CancellationToken ct, DirectPlanAcquisitions? acquisitions = null, bool stdin = false,
         ReconfigurePlanExpectation? expectation = null, bool batch = false, ReconfigureApplicationImpact? pending = null)
     {
         string? planId = null;
@@ -51,35 +54,19 @@ internal sealed partial class CliCommandContext
         {
             if (pending is not null) return await ResumeAsync(pending);
             var request = new CreatePlanRequest { EnvironmentId = environment, InstalledApplicationId = application, ReconfigureExpectation = expectation };
+            request.Acquisitions = acquisitions;
             PlanningReply proposed;
-            if (importedLogin is null) proposed = await client.CreatePlanAsync(request, ct);
-            else
+            try { proposed = await CreateDirectPlanAsync(client, request, null, stdin, ct); }
+            catch (InvalidDataException) when (acquisitions is not null)
             {
-                byte[] material;
-                try { material = await SecretInput.ReadAsync(secretTerminal, stdin, error, ct); }
-                catch (InvalidDataException)
-                {
-                    error.WriteLine("Secret input requires 1..65,536 bytes; redirected input requires --stdin.");
-                    return Report("blocked", "invalid-protected-input", CliApplication.UsageError, suppressOutput: true);
-                }
-                try
-                {
-                    request.CredentialReplacement = new()
-                    {
-                        ExpectedAppliedGeneration = expectedApplied!.Value,
-                        Resource = importedLogin,
-                        ProtectedMaterial = Google.Protobuf.ByteString.CopyFrom(material)
-                    };
-                    proposed = await client.CreatePlanAsync(request, ct);
-                }
-                finally { request.CredentialReplacement = null; Array.Clear(material); }
+                error.WriteLine("Secret input requires 1..65,536 bytes; redirected input requires --stdin.");
+                return Report("blocked", "invalid-protected-input", CliApplication.UsageError, suppressOutput: true);
             }
             if (proposed.Status != PlanningStatus.Planned)
                 return Report(proposed.Status == PlanningStatus.DeploymentPending ? "pending" : batch && proposed.Status == PlanningStatus.PlanStale ? "stale" : "blocked", PlanningPresentation.Outcome(proposed.Status));
             var plan = proposed.Plan;
             if (plan is null || plan.EnvironmentId != environment || !ExactId(plan.PlanId) ||
                 plan.Precondition != PlanningPrecondition.ExpectedGeneration || !plan.HasExpectedGeneration || plan.ExpectedGeneration < 1 ||
-                expectedApplied is { } exact && plan.ExpectedGeneration != exact ||
                 expectation is not null && (plan.ExpectedGeneration != expectation.AppliedGeneration || !expectation.Revision.Equals(plan.Reference)) ||
                 plan.Reference is not { RevisionNumber: > 0 } revision || !ExactId(revision.ApplicationRecordId))
                 return Report("blocked", "invalid-reply", CliApplication.TransportError);
@@ -93,7 +80,7 @@ internal sealed partial class CliCommandContext
             var commit = accepted.Commit;
             if (commit is null || commit.PlanId != plan.PlanId || !ExactId(commit.DeploymentId) ||
                 commit.Generation < plan.ExpectedGeneration || commit.Generation - plan.ExpectedGeneration > 1 ||
-                importedLogin is not null && commit.Generation == plan.ExpectedGeneration ||
+                acquisitions is not null && commit.Generation == plan.ExpectedGeneration ||
                 expectation is not null && commit.DeploymentId != expectation.DeploymentId)
                 return Report("unknown", "invalid-reply", CliApplication.TransportError);
             target = new() { DeploymentId = commit.DeploymentId, Generation = commit.Generation };

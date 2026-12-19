@@ -1,21 +1,17 @@
 # Initial downstream Reference admission (275-E)
 
-> **Historical planning examples.** The current Host and CLI use direct Plans
-> under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
-> [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
-> and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
-> for current commands and request shapes. The
-> [Provider authoring guide](provider-authoring.md) starts with a credentialless
-> Reference and covers the current public registration and verification path.
+> **Current Reference entry point.** The original #275-E acceptance is historical;
+> [ADR-081](../adr/0081-resource-acquisition.md) and [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md)
+> define the current acquisition API. The [archived original card](https://github.com/hamstix/haby/blob/6e93b1f07acd2095195d744983d2deb8d7a7e683/docs/development/275-public-reference-admission.md)
+> retains the old qualification details. Use the [Provider authoring guide](provider-authoring.md)
+> and [current operator sequence](staged-resource-acquisition.md#public-operator-sequence).
 
-The existing authenticated operator API admits an initial Reference Resource stage
-with configuration-only Components and local Bindings. It uses the shared
-ChangeSet -> Plan -> Commit -> Execute pipeline and ordinary confirmed outputs.
-This extends [trusted Host composition](239-public-host-composition.md) with
-additive typed catalog contributions. It does not register a production Reference
-adapter, package an SDK or complete #275/P3. Retirement remains unsupported under
-[ADR-063 section 25](../adr/0063-resource-capabilities-rendering-and-provider-status.md#25-retirement-not-early-declaration-removal).
-
+The authenticated operator admits explicit Reference with ordinary confirmed
+outputs and independent configuration authority. Reference preserves consumption-only
+semantics. Existing protected groups also use Reference; explicit Adopt transfers
+managed lifecycle authority only after verified parity. Omitted first acquisition
+mode means Provision, subject to exact registered support. Neither a Reference nor
+an omitted unsupported mode falls back to another acquisition mode.
 ## Build-time composition
 
 A downstream Web SDK executable references `Haby.Operator.Host` and calls
@@ -88,111 +84,56 @@ callback change requires no catalog migration or reset.
 
 ## Operator intake
 
-Create Environment and protected named SharedApplicationCredential versions, then
-ApplyProvider with exact SystemAccess and ApplicationDelivery slot bindings and
-set its alias. Provider revisions own endpoints and credential references; do not
-copy material into Resource properties, acquisition inputs or outputs. Import the
-existing Application/Profile declarations and assignments normally.
+Create the Environment and protected named SharedApplicationCredential versions,
+apply the exact Provider declarations with selected SystemAccess and ApplicationDelivery
+bindings and set the alias. Import the Application/Profile declarations and assignments.
+Do not put material in Resource properties, acquisition payloads or outputs.
 
-Pass an explicit complete acquisition set to the existing generated RPC:
+For a simple Reference, select the exact Resource in `CreatePlanRequest`:
 
 ```csharp
-var request = new CreateChangeSetRequest
+var request = new CreatePlanRequest
 {
     EnvironmentId = "pilot",
     Reference = importedRevision,
     Precondition = PlanningPrecondition.ExpectedAbsence,
-    Acquisitions = new ResourceAcquisitionSet()
+    Acquisitions = new DirectPlanAcquisitions()
 };
-request.Acquisitions.Resources.Add(new ResourceAcquisitionMember
+request.Acquisitions.References.Add(new PlanReference
 {
     Resource = "service",
-    Mode = AcquisitionMode.Reference,
     Input = new AcquisitionPayload
     {
         Format = "sample.reference-input/v1",
         Json = "{\"Identity\":\"sample-service\"}"
     }
 });
-var change = await client.CreateChangeSetAsync(request, cancellationToken: token);
+var plan = await client.CreatePlanAsync(request, cancellationToken: token);
 ```
 
-Include every Resource exactly once. An absent set retains the existing Provision
-path; a present empty set is deliberate and valid only for a zero-Resource
-declaration. Missing/unknown member modes never default to Provision. Keep the
-existing mode semantics and spellings: Provision, ImportUseAndRetain, Reference.
-ImportUseAndRetain is explicitly refused through this new intake; use the existing
-protected Resource Import request instead. This envelope has no credential-material
-or protected-owner fields.
+A protected group or credentialless prepared group uses `ReferenceGroups` and
+an explicit group roster, as shown in the [current acquisition guide](staged-resource-acquisition.md).
+Haby validates the complete effective Binding and acquisition selection before
+prepared-group external reads. The ordinary Plan retains the expected-generation
+compare and swap. On an existing Applied deployment, supply only new eligible
+acquisition members. Existing members preserve exact frozen acquisition and
+confirmed evidence; a closed Reference retirement and later reintroduction use
+the separate safe transition described in the current Reference contract.
 
-### Add Reference Resources to Applied imported state
+Continue through optional CheckPlan, CommitPlan and ExecuteGeneration. The
+read-only handler verifies the exact target before atomic association/receipt/output
+confirmation. Restart and retry use durable accepted state. Configuration delivery
+remains independently authorized and validates the complete selected named
+ApplicationDelivery set before material is resolved. No partial delivery or
+unrelated Provider slot exposure is allowed. Administrative use revocation
+remains immediate. Reference acquires no external lifecycle authority.
 
-For the configuration-only transition in [ADR-064](../adr/0064-composable-resource-acquisition-transitions.md),
-import the next Application revision with unchanged existing Resource identities
-and the additional Reference Resources. Each new Resource may select its own
-Provider alias. Existing Resources retain their exact Provider instance, revision,
-implementation, acquisition mode, credential references and original evidence.
+## Evidence boundaries
 
-Use the same authenticated RPC with `ExpectedGeneration` and include only the new
-Reference Resources in `Acquisitions`:
-
-```csharp
-request.Reference = nextRevision;
-request.Precondition = PlanningPrecondition.ExpectedGeneration;
-request.ExpectedGeneration = appliedGeneration;
-// The service member above is new. Do not resubmit existing imported Resources.
-var change = await client.CreateChangeSetAsync(request, cancellationToken: token);
-```
-
-The server derives the retained acquisition set from that exact fully Applied
-baseline, then validates and freezes the combined target coverage. Plan, Check
-and Commit retain the expected-generation CAS. Original imported state is
-reverified before consequential execution and atomic group acceptance; missing
-capability, drift or revoked authority prevents completion. Configuration for the
-new generation becomes available only after reused and newly observed Resources
-complete together. Retry/restart uses original receipts without reimporting or
-substituting credentials. Changed, removed or renamed existing Resources and
-caller-supplied retained acquisition replacements receive typed refusals. This
-path does not admit new Import Resources, initial mixed Providers or Workloads;
-those separate slices remain governed by ADR-064.
-
-The limit is 256 members, 128 characters per payload format, 65,536 characters per
-input JSON, 65,536 UTF-8 bytes per sharing payload, and 1 MiB for the encoded durable
-set. The existing 1 MiB receive limit also applies. Typed adapter schema, complete
-coverage and encoded bounds are checked before accepting a ChangeSet, including
-for direct public planner callers. Invalid requests return safe typed outcomes
-without partial ChangeSet acceptance or external effects. Missing exact Reference
-support returns ReferenceNotSupported; there is no CREATE fallback.
-
-Continue through CreatePlan/CheckPlan, CommitDesiredState and ExecuteGeneration.
-The exact observation handler verifies before atomic association/receipt/output
-confirmation; retries and restart use durable accepted state. Materialize and
-deliver with the existing configuration RPCs and independent document grants.
-Shared delivery still requires the own active association, original confirmed
-attempt/output, frozen projection/options and exact unrevoked ApplicationDelivery
-binding. Preview remains redacted; delivery buffers the whole response.
-
-## Supported preparation and closed shapes
-
-After the Resource-only generation is Applied, a new Application revision may add
-existing supported Workloads through the ordinary operator preparation path with
-ExpectedGeneration. Reference Resource membership, type, properties, deletion
-policy, Provider identity/revision and acquisition/sharing inputs must remain
-unchanged. The existing Plan/Check/Commit gates and confirmed original evidence
-still govern reuse. SubmitGeneration prepares documents, runtime identity and
-publication without new Reference verification effects; it does not qualify
-rollout by merely completing preparation.
-
-Direct initial Reference plus Workloads, general Reference UPDATE, new/removal or
-reintroduction of Reference Resources, credential/Provider/input substitution,
-Reference retirement and general public Workload UPDATE remain unsupported.
-Administrative use revocation is immediate for subsequent authorizations; planned
-removal must wait for the separate safe retirement contract. No external lifecycle
-authority, automatic cleanup or old-grant revival is introduced.
-
-The published-process acceptance case exercises stock generated RPCs, real
-operator authentication, sharing, exact bindings, frozen configuration, restart,
-revocation and the existing preparation bridge. Its Kubernetes HTTP backend is
-synthetic and intentionally stops at Deployment; refusal or bounded request
-closure there carries no rollout evidence. Existing A-D negative matrices and all
-applicable final-source gates remain required. No migration is introduced.
+The original published-process acceptance exercised a stock generated RPC client,
+real operator authentication, exact bindings, frozen configuration, restart,
+sharing, revocation and preparation. Its Kubernetes backend was synthetic and
+carried no rollout credit. The current supported lifecycle and qualification
+matrix comes from the current ADRs and exact candidate evidence, not the original
+#275-E result. No historical API aliases or legacy ChangeSet examples remain in
+this guide.

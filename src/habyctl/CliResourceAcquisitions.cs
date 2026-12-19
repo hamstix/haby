@@ -9,14 +9,13 @@ namespace Haby.Cli;
 [JsonSerializable(typeof(CliDirectAcquisitionInput))]
 internal partial class CliAcquisitionInputJsonContext : JsonSerializerContext;
 
-internal sealed record CliImportInput(string Format, JsonElement Input);
+internal sealed record CliAcquisitionPayload(string Format, JsonElement Input);
 internal sealed record CliDirectAcquisitionInput(string[]? Provisions = null, CliDirectReference[]? References = null,
-    CliDirectImport[]? Imports = null, CliWorkloadInput? Workloads = null);
+    CliDirectAcquisitionGroup[]? ReferenceGroups = null, CliDirectAcquisitionGroup[]? AdoptGroups = null, CliWorkloadInput? Workloads = null);
 internal sealed record CliWorkloadInput(string Mode);
-internal sealed record CliDirectReference(string Resource, CliImportInput Input, CliImportInput? SharingRequest = null);
-internal sealed record CliDirectImport(string[] Resources, CliImportInput Input, CliDirectCredential? Credential = null,
-    bool Credentialless = false, CliDirectManagement[]? Management = null);
-internal sealed record CliDirectManagement(string Resource, string Capability);
+internal sealed record CliDirectReference(string Resource, CliAcquisitionPayload Input, CliAcquisitionPayload? SharingRequest = null);
+internal sealed record CliDirectAcquisitionGroup(string[] Resources, CliAcquisitionPayload Input, CliDirectCredential? Credential = null,
+    bool Credentialless = false);
 internal sealed record CliDirectCredential(string Slot, string InputName);
 
 internal static class CliResourceAcquisitions
@@ -57,28 +56,27 @@ internal static class CliResourceAcquisitions
                     SharingRequest = reference.SharingRequest is null ? null : Payload(reference.SharingRequest)
                 });
             }
-            foreach (var group in value.Imports ?? [])
-            {
-                token.ThrowIfCancellationRequested();
-                if (group is null || group.Resources is not { Length: > 0 } || group.Input is null ||
-                    group.Credentialless == (group.Credential is not null)) throw Invalid();
-                var import = new PlanImportGroup { Input = Payload(group.Input) };
-                import.Resources.AddRange(group.Resources.Select(UniqueResource));
-                if (group.Credentialless) import.Credentialless = true;
-                else if (group.Credential is { } credential && ValidName(credential.Slot) &&
-                    ValidName(credential.InputName) && inputNames.Add(credential.InputName))
-                    import.Credential = new() { Slot = credential.Slot, InputName = credential.InputName };
-                else throw Invalid();
-                var managed = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var transfer in group.Management ?? [])
-                {
-                    if (transfer is null || !import.Resources.Contains(transfer.Resource) || !managed.Add(transfer.Resource) ||
-                        transfer.Capability is not { Length: > 0 and <= 128 }) throw Invalid();
-                    import.Management.Add(new PlanImportManagement { Resource = transfer.Resource, Capability = transfer.Capability });
-                }
-                result.Imports.Add(import);
-            }
+            ReadGroups(value.ReferenceGroups, result.ReferenceGroups);
+            ReadGroups(value.AdoptGroups, result.AdoptGroups);
             return result;
+
+            void ReadGroups(CliDirectAcquisitionGroup[]? groups, Google.Protobuf.Collections.RepeatedField<PlanAcquisitionGroup> target)
+            {
+                foreach (var group in groups ?? [])
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (group is null || group.Resources is not { Length: > 0 } || group.Input is null ||
+                        group.Credentialless == (group.Credential is not null)) throw Invalid();
+                    var acquisition = new PlanAcquisitionGroup { Input = Payload(group.Input) };
+                    acquisition.Resources.AddRange(group.Resources.Select(UniqueResource));
+                    if (group.Credentialless) acquisition.Credentialless = true;
+                    else if (group.Credential is { } credential && ValidName(credential.Slot) &&
+                        ValidName(credential.InputName) && inputNames.Add(credential.InputName))
+                        acquisition.Credential = new() { Slot = credential.Slot, InputName = credential.InputName };
+                    else throw Invalid();
+                    target.Add(acquisition);
+                }
+            }
 
             string UniqueResource(string resource) =>
                 ValidName(resource) && resources.Add(resource) && resources.Count <= 256 ? resource : throw Invalid();
@@ -91,7 +89,7 @@ internal static class CliResourceAcquisitions
         char.IsAsciiLetterLower(value[0]) && value[^1] != '-' &&
         value.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c == '-');
 
-    private static AcquisitionPayload Payload(CliImportInput input)
+    private static AcquisitionPayload Payload(CliAcquisitionPayload input)
     {
         if (input.Format is not { Length: > 0 and <= 128 } || input.Input.ValueKind != JsonValueKind.Object)
             throw Invalid();

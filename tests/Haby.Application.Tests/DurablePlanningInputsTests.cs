@@ -40,8 +40,8 @@ public sealed class DurablePlanningInputsTests
         var scopes = ConfigurationPlanningSnapshot.Targets(manifest).Select(target =>
             new ConfigurationPlanningScope(target, null, new(target, [])));
         var input = new DurableActionPayload("sample.import/v1", "{}");
-        var acquisition = new ResourceAcquisitionRequest(resource, ResourceAcquisitionMode.ImportUseAndRetain, input)
-        { ImportGroupId = Guid.NewGuid() };
+        var acquisition = new ResourceAcquisitionRequest(resource, ResourceAcquisitionMode.Reference, input)
+        { GroupId = Guid.NewGuid() };
         var inputs = new DurablePlanningInputs(environment, EnvironmentId.Create("pilot"), revision,
             new(manifest, environment, workloads.Prepend(provider)))
         {
@@ -51,7 +51,7 @@ public sealed class DurablePlanningInputsTests
         var admission = new DurableActionAdmissionKey(ResourceTypeId.Create("sample.resource/v1"),
             new("sample/v1", "sample.configuration/v1", "sample/v1"))
         {
-            Mode = ResourceAcquisitionMode.ImportUseAndRetain
+            Mode = ResourceAcquisitionMode.Reference
         };
         var node = new DurableOperationNode(OperationId.Create("observe"), resource,
             new(admission, OperationContractId.Create("sample.observe/v1")),
@@ -67,9 +67,9 @@ public sealed class DurablePlanningInputsTests
         { Acquisitions = inputs.Acquisitions, ObservationGroups = [] }));
         Assert.False(InternalResourceStage.IsInitialAcquisition(inputs with
         {
-            Acquisitions = new([acquisition with { ImportGroupId = Guid.NewGuid() }])
+            Acquisitions = new([acquisition with { GroupId = Guid.NewGuid() }])
         }, graph));
-        Assert.False(InternalResourceStage.SupportsProtectedAcquisition(new([acquisition with { ImportGroupId = null }])));
+        Assert.False(InternalResourceStage.SupportsProtectedAcquisition(new([acquisition with { GroupId = null }])));
         var mixed = new ResourceAcquisitionIntent([acquisition, new(ManifestLocalId.Create("foreign"), ResourceAcquisitionMode.Provision)]);
         Assert.True(InternalResourceStage.SupportsProtectedAcquisition(mixed));
         Assert.False(InternalResourceStage.IsInitialAcquisition(inputs with { Acquisitions = mixed }, graph));

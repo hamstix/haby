@@ -51,9 +51,12 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
             await providers.AddRevisionAsync(environment, instance, ProviderConfigurationRevisionNumber.Create(1), configuration, default);
             Assert.Equal(ProviderAliasChangeOutcome.Changed, (await arrange.GetRequiredService<IProviderAliasStore>().ChangeAsync(environment,
                 ProviderAlias.Create("postgresql.primary"), null, new(instance, ProviderConfigurationRevisionNumber.Create(1)), "tester", default)).Outcome);
-            var group = new PreparedResourceImportGroup(Guid.CreateVersion7(), environment, revision, owner.ResourceLocalId,
-                new([new(ManifestLocalId.Create("db"), PostgreSqlImportContracts.Encode(input)),
-                     new(owner.ResourceLocalId, PostgreSqlImportContracts.Encode(input))]));
+            var prepared = new DurableActionPayload(PostgreSqlExistingPairPreparer.PreparedFormat, JsonSerializer.Serialize(
+                new PostgreSqlPreparedExistingPairInput(input, environment.ToString(), instance.ToString(), 1, configuration.ImplementationId),
+                PostgreSqlExistingPairPreparationJsonContext.Default.PostgreSqlPreparedExistingPairInput));
+            var group = new PreparedResourceAcquisitionGroup(Guid.CreateVersion7(), environment, revision, owner.ResourceLocalId,
+                new([new(ManifestLocalId.Create("db"), prepared),
+                     new(owner.ResourceLocalId, prepared)]));
             var planner = arrange.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
             var result = await planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
                 "tester", [], default, preparedImports: [(group, password)], mode: DeploymentAdmissionMode.ResourceOnly);
@@ -79,7 +82,7 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
             }
             var service = dispatch.GetRequiredService<IResourceObservationAcceptance>();
             var request = new ResourceObservationAcceptance(confirmations, [new(owner, staged)],
-                PostgreSqlImportOutputContract.Reservations(PostgreSqlPairPlanningTests.Projection.Select(plan.Inputs, owner.ResourceLocalId), input), Observation(input));
+                PostgreSqlExistingPairOutputContract.Reservations(PostgreSqlPairPlanningTests.Projection.Select(plan.Inputs, owner.ResourceLocalId), input), Observation(input));
             Assert.False((await service.CompleteAsync(request with { Operations = [confirmations[0]] }, DateTimeOffset.UtcNow, default)).IsSuccess);
             var corrupt = confirmations.Select(x => x.Key.OperationId.Value == "db-import"
                 ? x with { Output = PostgreSqlDatabaseOutputContract.Encode(new("wrong_database", 123, 125)) } : x).ToArray();
@@ -88,7 +91,7 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
         }
         await AssertUnconfirmed(connection, staged);
         var acceptance = new ResourceObservationAcceptance(confirmations, [new(owner, staged)],
-            PostgreSqlImportOutputContract.Reservations(PostgreSqlPairPlanningTests.Projection.Select(plan.Inputs, owner.ResourceLocalId), input), Observation(input));
+            PostgreSqlExistingPairOutputContract.Reservations(PostgreSqlPairPlanningTests.Projection.Select(plan.Inputs, owner.ResourceLocalId), input), Observation(input));
         await using (var act = Services(connection))
         {
             // Concurrent exact replay must converge; an ignored successful response is recovered after restart below.
@@ -112,11 +115,11 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
                 restart.GetRequiredService<DurableActionAdmission>(), default));
             var documents = new PostgreSqlConfigurationDocumentStore(restart.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
                 new(PostgreSqlConnectionRendering.CreateCatalog(), PostgreSqlConnectionRendering.FormatterCatalog(),
-                    restart.GetRequiredService<IConfigurationOutputEvidence>()), TimeProvider.System);
+                    restart.GetRequiredService<IConfigurationOutputEvidence>(), [new PostgreSqlConnectionResolutionBinding()]), TimeProvider.System);
             var document = await documents.MaterializeAsync(new(commit.DeploymentId, commit.Generation,
                 ManifestLocalId.Create("worker"), ManifestLocalId.Create("settings")), "tester", default);
             Assert.Equal(ConfigurationDocumentStatus.Created, document.Status);
-            Assert.Equal(PostgreSqlImportContracts.Login, Assert.Single(plan.Inputs.Configuration!.RenderPins).ProducerAction);
+            Assert.Equal(PostgreSqlExistingPairContracts.LoginFor(ResourceAcquisitionMode.Reference), Assert.Single(plan.Inputs.Configuration!.RenderPins).ProducerAction);
             var access = new PostgreSqlConfigurationAccessStore(restart.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), documents, TimeProvider.System);
             var grant = await access.CreateAsync(new(EnvironmentId.Create("pilot"), document.Revision!.Metadata.Application,
                 ManifestLocalId.Create("worker"), ManifestLocalId.Create("settings"), commit.Generation), "tester", null, default);
@@ -139,8 +142,9 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
         await using (var db = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
         {
             Assert.Equal(2, await db.OperationOutputs.CountAsync());
-            Assert.Equal(2, await db.ResourceManagement.CountAsync(x => x.Origin == ResourceOrigin.Imported && x.Authority == ResourceLifecycleAuthority.UseAndRetain));
-            Assert.Equal(4, await db.ProviderResourceReservations.CountAsync());
+            Assert.Equal(2, await db.ResourceManagement.CountAsync(x => x.Origin == ResourceOrigin.Referenced && x.Authority == ResourceLifecycleAuthority.ConsumptionOnly));
+            Assert.Empty(await db.ProviderResourceReservations.AsNoTracking().ToArrayAsync());
+            Assert.Equal(4, await db.ResourceIdentityClaims.CountAsync());
             var savedReceipt = await db.ResourceObservationReceipts.AsNoTracking().SingleAsync();
             Assert.Equal(receipt, savedReceipt.Id);
             receiptDocument = savedReceipt.Document;
@@ -201,7 +205,7 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
         Assert.False(await db.Secrets.AnyAsync(x => x.Id == Guid.Parse(staged.Reference.SecretId.ToString())));
     }
 
-    private static DurableActionPayload Observation(PostgreSqlExistingPairInput input) => PostgreSqlImportObservation.Encode(
+    private static DurableActionPayload Observation(PostgreSqlExistingPairInput input) => PostgreSqlExistingPairEvidence.Encode(
         new(input.DatabaseName, input.DatabaseOid, input.LoginName, input.LoginOid, input.Schema, input.SchemaOid, input.PublicSchemaOid,
             input.LoginName, input.LoginOid, "postgres", 10, "postgres", 10,
             null, "{=UC/postgres,postgres=UC/postgres}", "{=UC/postgres,postgres=UC/postgres}",
@@ -217,10 +221,10 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
             .AddPostgreSqlDurableDesiredStateCommitter().AddPostgreSqlDurableOperationJournal().AddPostgreSqlResourceObservationAcceptance();
         foreach (var type in new[] { PostgreSqlDatabaseContract.Id, PostgreSqlApplicationLoginContract.Id })
         {
-            services.AddSingleton<IDurableActionAdmissionHandler>(new PostgreSqlImportAdmission(type));
+            services.AddSingleton<IDurableActionAdmissionHandler>(new PostgreSqlExistingPairAdmission(type, ResourceAcquisitionMode.Reference));
             services.AddSingleton<IDurableActionHandler>(new StubHandler(type));
-            services.AddSingleton<IExternalOperationOutputContract>(p => new PostgreSqlImportOutputContract(type,
-                p.GetRequiredService<PostgreSqlProviderConfigurationCodec>(), p.GetRequiredService<IApplicationCredentialReader>()));
+            services.AddSingleton<IExternalOperationOutputContract>(p => new PostgreSqlExistingPairOutputContract(type,
+                p.GetRequiredService<PostgreSqlProviderConfigurationCodec>(), p.GetRequiredService<IApplicationCredentialReader>(), ResourceAcquisitionMode.Reference));
         }
         return services.BuildServiceProvider();
     }
@@ -230,14 +234,14 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
         public ValueTask<ProviderPreflightResult> CheckAsync(EnvironmentRecordId environment, ProviderAliasBinding target, CancellationToken cancellationToken) =>
             ValueTask.FromResult(new ProviderPreflightResult(ProviderPreflightOutcome.Ready));
     }
-    private sealed class StubHandler(ResourceTypeId type) : IDurableActionHandler
+    private sealed class StubHandler(ResourceTypeId type) : IReadOnlyResourceObservationHandler
     {
-        public DurableActionExecutionKey Key => type == PostgreSqlDatabaseContract.Id ? PostgreSqlImportContracts.Database : PostgreSqlImportContracts.Login;
+        public DurableActionExecutionKey Key => type == PostgreSqlDatabaseContract.Id ? PostgreSqlExistingPairContracts.DatabaseFor(ResourceAcquisitionMode.Reference) : PostgreSqlExistingPairContracts.LoginFor(ResourceAcquisitionMode.Reference);
         public bool RequiresExternalOutput => true;
         public ExternalOperationOutputIdentity OutputIdentity => type == PostgreSqlDatabaseContract.Id
             ? new(PostgreSqlDatabaseOutputContract.Contract, PostgreSqlDatabaseOutputContract.Key)
             : new(PostgreSqlApplicationConnectionContract.Contract, PostgreSqlApplicationConnectionContract.Key);
-        public bool Supports(DurableOperationNode node) => node.Action == Key && PostgreSqlImportContracts.Decode(node) is not null;
+        public bool Supports(DurableOperationNode node) => node.Action == Key && PostgreSqlExistingPairContracts.Decode(node) is not null;
         public ValueTask<DurableExecutionResult> ExecuteAsync(DurableOperation operation, CancellationToken cancellationToken) =>
             throw new InvalidOperationException("Catalog fixture does not execute external verification.");
     }

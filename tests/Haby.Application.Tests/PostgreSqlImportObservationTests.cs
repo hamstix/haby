@@ -9,14 +9,15 @@ public sealed class PostgreSqlImportObservationTests
     public void Existing_effective_permissions_qualify_without_claiming_schema_ownership_or_private_public_acl()
     {
         var (input, observed) = Example();
-        Assert.Equal(PostgreSqlImportVerificationStatus.Confirmed, PostgreSqlImportObservation.Verify(input, observed));
-        var payload = PostgreSqlImportObservation.Encode(observed);
-        Assert.Equal(observed, PostgreSqlImportObservation.Decode(payload));
-        Assert.Equal("postgres", PostgreSqlImportObservation.Decode(payload)!.SchemaOwner);
-        Assert.Equal("{=UC/postgres,postgres=UC/postgres}", PostgreSqlImportObservation.Decode(payload)!.SchemaAcl);
-        Assert.Equal(PostgreSqlImportVerificationStatus.Confirmed, PostgreSqlImportObservation.Verify(input,
+        Assert.Null(PostgreSqlExistingPairPreparer.Decode(new("haby.postgresql.existing-pair/v1", System.Text.Json.JsonSerializer.Serialize(input))));
+        Assert.Equal(PostgreSqlExistingPairVerificationStatus.Confirmed, PostgreSqlExistingPairEvidence.Verify(input, observed));
+        var payload = PostgreSqlExistingPairEvidence.Encode(observed);
+        Assert.Equal(observed, PostgreSqlExistingPairEvidence.Decode(payload));
+        Assert.Equal("postgres", PostgreSqlExistingPairEvidence.Decode(payload)!.SchemaOwner);
+        Assert.Equal("{=UC/postgres,postgres=UC/postgres}", PostgreSqlExistingPairEvidence.Decode(payload)!.SchemaAcl);
+        Assert.Equal(PostgreSqlExistingPairVerificationStatus.Confirmed, PostgreSqlExistingPairEvidence.Verify(input,
             observed with { SchemaOwner = "separate_owner", SchemaOwnerOid = 92, PublicSchemaOwner = "separate_owner", PublicSchemaOwnerOid = 92 }));
-        Assert.Null(PostgreSqlImportObservation.Decode(payload with { Json = payload.Json[..^1] + ",\"password\":\"forbidden\"}" }));
+        Assert.Null(PostgreSqlExistingPairEvidence.Decode(payload with { Json = payload.Json[..^1] + ",\"password\":\"forbidden\"}" }));
     }
 
     [Fact]
@@ -32,7 +33,7 @@ public sealed class PostgreSqlImportObservationTests
             observed with { HasRoleMembership = true }, observed with { CredentialAuthenticated = false },
             observed with { EffectiveConnect = false }, observed with { EffectiveDatabaseCreate = false },
             observed with { EffectiveSchemaUsage = false }, observed with { EffectiveSchemaCreate = false }, observed with { ApplicationTls = true }
-        }) Assert.Equal(PostgreSqlImportVerificationStatus.Conflict, PostgreSqlImportObservation.Verify(input, invalid));
+        }) Assert.Equal(PostgreSqlExistingPairVerificationStatus.Conflict, PostgreSqlExistingPairEvidence.Verify(input, invalid));
     }
 
     private static (PostgreSqlExistingPairInput, PostgreSqlExistingPairObservation) Example() =>

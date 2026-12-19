@@ -12,12 +12,12 @@ public sealed class PostgreSqlImportedConnectionTests
     public void Imported_resolution_uses_exact_import_producer_and_existing_material_without_weakening_provision()
     {
         var contract = new PostgreSqlConnectionRendererContract();
-        Assert.True(contract.SupportsProducer(PostgreSqlImportContracts.Login));
-        Assert.False(contract.SupportsProducer(PostgreSqlImportContracts.Database));
+        Assert.True(contract.SupportsProducer(PostgreSqlExistingPairContracts.LoginFor(ResourceAcquisitionMode.Reference)));
+        Assert.False(contract.SupportsProducer(PostgreSqlExistingPairContracts.DatabaseFor(ResourceAcquisitionMode.Reference)));
         var pin = new ConfigurationRenderPin(ManifestLocalId.Create("worker"), 0, contract.Id,
             PostgreSqlConnectionRendering.Implementation, contract.Formatter, PostgreSqlConnectionRendering.Implementation,
             contract.Resource, ManifestLocalId.Create("login"), contract.OutputContract, contract.OutputKey,
-            OperationId.Create("login-access"), PostgreSqlImportContracts.Login, contract.Defaults, contract.Defaults,
+            OperationId.Create("login-access"), PostgreSqlExistingPairContracts.LoginFor(ResourceAcquisitionMode.Reference), contract.Defaults, contract.Defaults,
             ImmutableDictionary<string, ProfileOptionScope>.Empty);
         IConfigurationResolutionBinding binding = new PostgreSqlConnectionResolutionBinding();
         Assert.True(binding.ValidateMaterial(pin, "existing password;with=punctuation"));

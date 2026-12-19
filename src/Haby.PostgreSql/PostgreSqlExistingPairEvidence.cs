@@ -12,36 +12,36 @@ public sealed record PostgreSqlExistingPairObservation(string DatabaseName, uint
     string? DatabaseAcl, string? SchemaAcl, string? PublicSchemaAcl,
     bool CanLogin, bool SuperUser, bool CreateDatabase, bool CreateRole, bool Replication, bool BypassRowSecurity,
     bool HasRoleMembership, bool CredentialAuthenticated, bool EffectiveConnect, bool EffectiveDatabaseCreate,
-    bool EffectiveSchemaUsage, bool EffectiveSchemaCreate, bool AdministratorTls, bool ApplicationTls);
+    bool EffectiveSchemaUsage, bool EffectiveSchemaCreate, bool AdministratorTls, bool ApplicationTls, bool ManagedParity = false);
 
-public enum PostgreSqlImportVerificationStatus { Confirmed, Conflict, InputUnavailable, SecretUnavailable, Connectivity }
+public enum PostgreSqlExistingPairVerificationStatus { Confirmed, Conflict, InputUnavailable, SecretUnavailable, Connectivity }
 
-public static class PostgreSqlImportObservation
+public static class PostgreSqlExistingPairEvidence
 {
     public const string Format = "haby.postgresql.existing-pair-observation/v1";
 
-    public static PostgreSqlImportVerificationStatus Verify(PostgreSqlExistingPairInput input, PostgreSqlExistingPairObservation observed)
+    public static PostgreSqlExistingPairVerificationStatus Verify(PostgreSqlExistingPairInput input, PostgreSqlExistingPairObservation observed, bool requireManagedParity = false)
     {
-        if (PostgreSqlImportContracts.Decode(PostgreSqlImportContracts.Encode(input)) is null || !Bounded(observed))
-            return PostgreSqlImportVerificationStatus.InputUnavailable;
+        if (!PostgreSqlExistingPairContracts.ValidPair(input) || !Bounded(observed))
+            return PostgreSqlExistingPairVerificationStatus.InputUnavailable;
         // This is deliberately separate from fresh provisioning's private ACL/schema-ownership policy.
-        // Import never repairs owners, memberships, ACLs, search_path or existing object ownership.
+        // Observation never repairs owners, memberships, ACLs, search_path or existing object ownership.
         return observed.DatabaseName == input.DatabaseName && observed.DatabaseOid == input.DatabaseOid &&
             observed.LoginName == input.LoginName && observed.LoginOid == input.LoginOid && observed.Schema == input.Schema &&
             observed.SchemaOid == input.SchemaOid && observed.PublicSchemaOid == input.PublicSchemaOid &&
             observed.DatabaseOwner == input.LoginName && observed.DatabaseOwnerOid == input.LoginOid &&
             observed.CanLogin && !observed.SuperUser && !observed.CreateDatabase && !observed.CreateRole &&
             !observed.Replication && !observed.BypassRowSecurity && !observed.HasRoleMembership &&
-            observed.CredentialAuthenticated && observed.EffectiveConnect && observed.EffectiveDatabaseCreate &&
+            (!requireManagedParity || observed.ManagedParity) && observed.CredentialAuthenticated && observed.EffectiveConnect && observed.EffectiveDatabaseCreate &&
             observed.EffectiveSchemaUsage && observed.EffectiveSchemaCreate && observed.AdministratorTls == observed.ApplicationTls
-                ? PostgreSqlImportVerificationStatus.Confirmed : PostgreSqlImportVerificationStatus.Conflict;
+                ? PostgreSqlExistingPairVerificationStatus.Confirmed : PostgreSqlExistingPairVerificationStatus.Conflict;
     }
 
     public static DurableActionPayload Encode(PostgreSqlExistingPairObservation observation)
     {
         if (!Bounded(observation)) throw new InvalidDataException("Unsupported import observation.");
-        var json = JsonSerializer.Serialize(observation, PostgreSqlImportObservationJsonContext.Default.PostgreSqlExistingPairObservation);
-        if (System.Text.Encoding.UTF8.GetByteCount(json) > 65536) throw new InvalidDataException("Import observation exceeds bound.");
+        var json = JsonSerializer.Serialize(observation, PostgreSqlExistingPairEvidenceJsonContext.Default.PostgreSqlExistingPairObservation);
+        if (System.Text.Encoding.UTF8.GetByteCount(json) > 65536) throw new InvalidDataException("Existing pair observation exceeds bound.");
         return new(Format, json);
     }
 
@@ -50,7 +50,7 @@ public static class PostgreSqlImportObservation
         if (payload.Format != Format || System.Text.Encoding.UTF8.GetByteCount(payload.Json) > 65536) return null;
         try
         {
-            var value = JsonSerializer.Deserialize(payload.Json, PostgreSqlImportObservationJsonContext.Default.PostgreSqlExistingPairObservation);
+            var value = JsonSerializer.Deserialize(payload.Json, PostgreSqlExistingPairEvidenceJsonContext.Default.PostgreSqlExistingPairObservation);
             return value is not null && Bounded(value) ? value : null;
         }
         catch (JsonException) { return null; }
@@ -68,4 +68,4 @@ public static class PostgreSqlImportObservation
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true)]
 [JsonSerializable(typeof(PostgreSqlExistingPairObservation))]
-internal partial class PostgreSqlImportObservationJsonContext : JsonSerializerContext;
+internal partial class PostgreSqlExistingPairEvidenceJsonContext : JsonSerializerContext;

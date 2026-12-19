@@ -115,7 +115,7 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
             var origin = group.First();
             var receipt = origin.Receipt;
             var acceptedGroup = origin.Accepted.Graph.ObservationGroups.SingleOrDefault(item => item.Operations.Contains(origin.Accepted.Node.Id));
-            if (acceptedGroup is null || acceptedGroup.Mode != ResourceAcquisitionMode.ImportUseAndRetain ||
+            if (acceptedGroup is null || acceptedGroup.Mode == ResourceAcquisitionMode.Provision ||
                 acceptedGroup.Operations.Count != receipt.Operations.Count ||
                 !acceptedGroup.Operations.ToHashSet().SetEquals(receipt.Operations.Select(item => item.Key.OperationId)) ||
                 receipt.Operations.Any(item => item.Key.DeploymentId != origin.Key.DeploymentId || item.Key.Generation != origin.Key.Generation) ||

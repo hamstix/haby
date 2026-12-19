@@ -10,8 +10,6 @@ using Haby.Operator.Contracts;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
@@ -54,6 +52,7 @@ public sealed partial class PostgreSqlPairImportTests
             RevisionReference? additiveRevision = null;
             JsonNode? additiveManifest = null;
             string? executionId = null;
+            Guid[] protectedGroups = [];
             for (var startup = 0; startup < 2; startup++)
             {
                 var port = OperatorHostCompositionTests.AvailablePort();
@@ -163,14 +162,14 @@ public sealed partial class PostgreSqlPairImportTests
                         };
                         foreach (var resource in new[] { "archive", "audit" })
                         {
-                            var group = new PlanImportGroup
+                            var group = new PlanAcquisitionGroup
                             {
                                 Input = new() { Format = "sample.import-names/v1", Json = JsonSerializer.Serialize(
                                     new { Resource = resource, Identity = "sample-service", Companion = resource + "-proof" }) },
                                 Credential = new() { Slot = "application-password", InputName = resource }
                             };
                             group.Resources.AddRange([resource, resource + "-proof"]);
-                            request.Acquisitions.Imports.Add(group);
+                            request.Acquisitions.ReferenceGroups.Add(group);
                             request.Acquisitions.ProtectedInputs.Add(new PlanProtectedInput { Name = resource, Material = ByteString.CopyFromUtf8(
                                 resource == "audit" && scenario == "partial" ? "rejected-material" : "synthetic-import-material") });
                         }
@@ -187,16 +186,16 @@ public sealed partial class PostgreSqlPairImportTests
                     }
 
                     var unknownInput = Request();
-                    unknownInput.Acquisitions.Imports[1].Credential.InputName = "missing-input";
+                    unknownInput.Acquisitions.ReferenceGroups[1].Credential.InputName = "missing-input";
                     Assert.Equal(PlanningStatus.InvalidRequest, (await Create(unknownInput)).Status);
                     var wrongSlot = Request();
-                    wrongSlot.Acquisitions.Imports[1].Credential.Slot = "provider-administrator";
-                    Assert.Equal(PlanningStatus.ImportNotSupported, (await Create(wrongSlot)).Status);
+                    wrongSlot.Acquisitions.ReferenceGroups[1].Credential.Slot = "provider-administrator";
+                    Assert.Equal(PlanningStatus.ReferenceNotSupported, (await Create(wrongSlot)).Status);
                     await OperatorHostIntegrationTests.AuthDenied(async () => await new ManifestOperator.ManifestOperatorClient(channel).CreatePlanAsync(Request()));
                     var mismatched = Request();
-                    var firstInput = mismatched.Acquisitions.Imports[0].Input;
-                    mismatched.Acquisitions.Imports[0].Input = mismatched.Acquisitions.Imports[1].Input;
-                    mismatched.Acquisitions.Imports[1].Input = firstInput;
+                    var firstInput = mismatched.Acquisitions.ReferenceGroups[0].Input;
+                    mismatched.Acquisitions.ReferenceGroups[0].Input = mismatched.Acquisitions.ReferenceGroups[1].Input;
+                    mismatched.Acquisitions.ReferenceGroups[1].Input = firstInput;
                     Assert.NotEqual(PlanningStatus.Planned, (await Create(mismatched)).Status);
                     await using (var afterInvalid = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
                     {
@@ -218,11 +217,11 @@ public sealed partial class PostgreSqlPairImportTests
                             switch (variant)
                             {
                                 case "omit-group":
-                                    altered.Acquisitions.Imports.RemoveAt(1);
+                                    altered.Acquisitions.ReferenceGroups.RemoveAt(1);
                                     altered.Acquisitions.ProtectedInputs.RemoveAt(1);
                                     break;
                                 case "omit-member":
-                                    altered.Acquisitions.Imports[1].Resources.Remove("audit-proof");
+                                    altered.Acquisitions.ReferenceGroups[1].Resources.Remove("audit-proof");
                                     break;
                                 case "omit-reference":
                                     altered.Acquisitions.References.Clear();
@@ -360,7 +359,7 @@ public sealed partial class PostgreSqlPairImportTests
                         x.Deployment == incomplete.DeploymentId && x.SourceGeneration == incomplete.Generation && x.Resource.StartsWith("archive")).ToArrayAsync();
                     Assert.Equal(2, archiveHeads.Length);
                     foreach (var head in archiveHeads)
-                        Assert.NotNull(await ResourceContinuity.ConfirmedImportGroupEvidenceAsync(afterRetry, incomplete, head, default));
+                        Assert.NotNull(await ResourceContinuity.ConfirmedAcquisitionGroupEvidenceAsync(afterRetry, incomplete, head, default));
                     var correction = new CreatePlanRequest
                     {
                         EnvironmentId = "pilot",
@@ -369,7 +368,7 @@ public sealed partial class PostgreSqlPairImportTests
                         ExpectedGeneration = committed.Generation,
                         Acquisitions = new()
                         {
-                            Imports = { new PlanImportGroup
+                            ReferenceGroups = { new PlanAcquisitionGroup
                             {
                                 Resources = { "audit", "audit-proof" },
                                 Input = new() { Format = "sample.import-names/v1", Json = JsonSerializer.Serialize(
@@ -472,33 +471,17 @@ public sealed partial class PostgreSqlPairImportTests
                 Assert.Equal("synthetic-import-material", json.RootElement.GetProperty("archive"u8).GetProperty("credential"u8).GetString());
                 Assert.Equal("synthetic-import-material", json.RootElement.GetProperty("audit"u8).GetProperty("credential"u8).GetString());
                 await child.SendAsync("stop"); await child.ExpectAsync("composition-stopped"); await child.RequireExitAsync(0);
-                if (startup == 1 && scenario == "success")
+                if (scenario == "success")
                 {
                     var acceptedId = Guid.Parse(committed.PlanId);
-                    Guid[] protectedGroups;
-                    await using (var beforeMigration = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
-                    {
-                        protectedGroups = await beforeMigration.DirectPlanImportGroups.AsNoTracking().Where(x => x.Plan == acceptedId)
-                            .OrderBy(x => x.Group).Select(x => x.Group).ToArrayAsync();
-                        Assert.Equal(2, protectedGroups.Length);
-                    }
-                    await using (var migration = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options))
-                    {
-                        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                            migration.GetService<IMigrator>().MigrateAsync("20261213173209_PersistPrivateDirectPlanCandidates"));
-                        Assert.Equal(PostgresErrorCodes.ObjectNotInPrerequisiteState, Assert.IsType<PostgresException>(failure.InnerException).SqlState);
-                    }
-                    await using var afterMigration = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
-                    Assert.Equal(protectedGroups, await afterMigration.DirectPlanImportGroups.AsNoTracking().Where(x => x.Plan == acceptedId)
-                        .OrderBy(x => x.Group).Select(x => x.Group).ToArrayAsync());
-                    // The rename was already reversed before the older Import-group downgrade refused.
-                    Assert.True(await afterMigration.Database.SqlQuery<bool>($"""
-                        SELECT EXISTS (SELECT 1 FROM change_set_commits WHERE plan_id = {acceptedId}
-                            AND deployment_id = {Guid.Parse(committed.DeploymentId)} AND generation = {committed.Generation}) AS "Value"
-                        """).SingleAsync());
-                    var appliedMigrations = await afterMigration.Database.GetAppliedMigrationsAsync();
-                    Assert.Contains("20261213174808_PersistDirectPlanImportGroups", appliedMigrations);
-                    Assert.DoesNotContain("20261213195004_NamePlanCommitStorage", appliedMigrations);
+                    await using var catalogRead = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
+                    var groups = await catalogRead.DirectPlanImportGroups.AsNoTracking().Where(x => x.Plan == acceptedId)
+                        .OrderBy(x => x.Group).Select(x => x.Group).ToArrayAsync();
+                    Assert.Equal(2, groups.Length);
+                    if (startup == 0) protectedGroups = groups;
+                    else Assert.Equal(protectedGroups, groups);
+                    Assert.True(await catalogRead.DeploymentPlanCommits.AsNoTracking().AnyAsync(row => row.PlanId == acceptedId &&
+                        row.DeploymentId == Guid.Parse(committed.DeploymentId) && row.Generation == committed.Generation));
                 }
             }
             Assert.True(before == await Snapshot(pair), "Transition mutated existing PostgreSQL state.");

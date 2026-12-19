@@ -1,5 +1,10 @@
 # Credentialless import and shared delivery: code and review cards
 
+> The original #334 and #335 cards below describe historical implementation
+> requirements. [ADR-081](../adr/0081-resource-acquisition.md) supersedes their
+> Resource Import contracts. The public usage and registration sections describe
+> the current model.
+
 Authority: [ADR-067](../adr/0067-credentialless-import-and-shared-resource-delivery.md),
 ADRs 026/033/035/042/062/063/064/066 and current CONTRIBUTING/ROADMAP P3.
 The coordinator publishes/deduplicates two issues and schedules them without
@@ -41,7 +46,9 @@ No path may reinterpret credentialless as permission to bypass external checks.
 
 Call `CreatePlan` with the exact Environment and manifest revision and the
 appropriate generation precondition. Put the complete member list and the
-registered adapter's exact typed `input` in one `acquisitions.imports` group.
+registered adapter's exact typed `input` in one `acquisitions.reference_groups`
+or `acquisitions.adopt_groups` group, selecting the mode explicitly. Adopt
+requires the adapter's equivalent managed lifecycle and exact ownership proof.
 Set that group's `credentialless` variant to true. A format without the
 explicit adapter capability refuses this variant.
 
@@ -76,25 +83,28 @@ contain no material. Existing Reference and owned ApplicationLogin paths still p
 
 ### Registering a shared delivery producer
 
-A downstream Provider can keep one portable Resource and a Component binding.
+A downstream Provider can keep one portable Resource and a Component Binding.
 Its renderer definition names the exact Resource, output contract/key and typed
-producer action. For each supported Import or Provision action, override
-`SharedApplicationDeliverySlot` to return the exact Provider ApplicationDelivery
-slot. The default capability is absent. Reference keeps its existing behavior.
+producer action. For each explicitly supported Provision, Adopt or Reference
+action, override `SharedApplicationDeliverySlots(producer, options)` to return
+only the exact named Provider ApplicationDelivery slots selected by normalized
+options. The default capability is empty. The selection may contain zero, one
+or several names.
 
-The renderer projects the confirmed identity and pinned settings/options into a
-deferred node. Its resolution binding verifies the exact node against those
-inputs and supplies the matching scope. Document acceptance records that scope
-against the original attempt and management association. Static and runtime
-delivery independently authorize document access and then revalidate current
-shared use before resolving material. The formatter receives that material only
-after authorization and builds the connection string without external I/O.
+The renderer projects confirmed output and selected pinned settings into a
+structured fragment. Each confidential field is its own deferred node, with one
+exact named scope and SecretRef version. The binding verifies every node against
+those immutable inputs. Document acceptance records those scopes against the
+original attempt and management association. Static and runtime delivery
+independently authorize document access and the complete selected set before
+resolving material. A formatter receives only its own authorized material and
+performs no external I/O.
 
-The canonical render pin records the optional slot for opted-in producers. Old
-pins omit it and retain their original authority. A later registration cannot
-retarget that slot or give an old pin shared-use authority. The output association
-and shared-use rows retain provenance without a catalog migration, wire change or
-reset.
+The canonical render pin freezes the selected names. Registration changes cannot
+retarget a frozen pin or give an old document additional authority. Exports also
+require separate typed eligibility, and consumers select only an eligible subset.
+For the precise API and current catalog boundary see the
+[Provider authoring guide](provider-authoring.md) and [ADR-081](../adr/0081-resource-acquisition.md).
 
 Reviewer: examine materialization AND every delivery authorization path, current
 revocation versus historical receipts, exact provider-input/output association,

@@ -14,7 +14,7 @@ public sealed class ComposeConfigurationDocument(ConfigurationRenderingCatalog r
     IEnumerable<IConfigurationResolutionBinding>? resolutionBindings = null)
 {
     internal bool RequiresSharedUseValidation(ConfigurationRenderPin pin) =>
-        pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference || pin.SharedApplicationDeliverySlot is not null;
+        pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference || pin.SharedApplicationDeliverySlots.Length != 0;
 
     internal ConfigurationResolutionPlan ResolutionPlan(ConfigurationDeliveryArtifact artifact, CancellationToken token) =>
         ConfigurationResolutionPlan.Build(artifact, rendering, resolutionBindings ?? [], token);
@@ -65,7 +65,7 @@ public sealed class ComposeConfigurationDocument(ConfigurationRenderingCatalog r
             var connection = export is null ? frozen.ConnectionFor(pin.ResourceLocalId) : null;
             var effective = export is not null ? export.Apply(output) : connection is null ? output : connection.Apply(output);
             if (effective is null || rendering.Render(pin, effective) is not { } fragment ||
-                export is not null && fragment.Value is not ConfigurationDeferredValue) return null;
+                export is not null && pin.SharedApplicationDeliverySlots.Length == 0) return null;
             ConfigurationDocumentCodec.ValidateTree(fragment.Value);
             outputs.Add(new(pin, output) { Export = export });
             foreach (var projection in targets) projections.Add(new(projection.Path, fragment, request.BindingId));

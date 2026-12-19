@@ -144,7 +144,7 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
         var placementRows = await db.PlacementSelections.AsNoTracking().Where(row => row.EnvironmentRecordId == environment.Id).ToArrayAsync(token);
         var placements = placementRows.ToLookup(row => row.ProviderAlias, StringComparer.Ordinal);
         var connectionItems = relevant.Where(item => item.Snapshot.Exports.Count != 0 || item.Snapshot.Manifest.Spec.Exports.Count != 0 ||
-            item.Inputs.Providers.Entries.Values.Any(pin => !SameProvider(pin, aliasIndex.GetValueOrDefault(pin.Alias.Value))) || item.Snapshot.RenderPins.Any(pin => pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference || pin.SharedApplicationDeliverySlot is not null)).ToArray();
+            item.Inputs.Providers.Entries.Values.Any(pin => !SameProvider(pin, aliasIndex.GetValueOrDefault(pin.Alias.Value))) || item.Snapshot.RenderPins.Any(pin => pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference || pin.SharedApplicationDeliverySlots.Length != 0)).ToArray();
         var connections = connectionItems.Length == 0 ? ConnectionEvidence.Empty : await ReadConnectionEvidenceAsync(db, connectionItems, originIndex, aliasIndex, environment.Id, token);
 
         var recipients = await db.WorkloadConfigurationRecipients.FromSqlInterpolated($"""
@@ -226,6 +226,17 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
                 continue;
             }
             configuration = configuration.WithConnections(impact.Connections);
+            var selectedExportUnavailable = configuration.SelectedExportDelivery().Any(scope => !HasUse(scope, connections));
+            if (selectedExportUnavailable) reasons.Add("export-authority-unavailable");
+            ExternalOperationOutput? OriginalOutput(ConfigurationRenderPin pin, ApplicationExportSource? export)
+            {
+                var producer = item;
+                if (export is not null && !byApplication.TryGetValue(export.Owner, out producer)) return null;
+                var confirmed = FindConfirmed(db, producer, pin.ResourceLocalId, pin.OutputContract, originIndex, connections);
+                return confirmed is not null && confirmed.Accepted.Node.Id == pin.Producer && confirmed.Accepted.Node.Action == pin.ProducerAction &&
+                    (export is null || confirmed.Attempt == export.Attempt && confirmed.Association.Id == export.Association && export.Matches(confirmed.Output))
+                    ? confirmed.Output : null;
+            }
             var components = new List<ReconfigureComponentImpact>();
             var oldCatalog = new ConfigurationProfileCatalog(frozen.Profiles);
             var newCatalog = new ConfigurationProfileCatalog(exactProfiles);
@@ -233,7 +244,7 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
             {
                 var after = configuration.Layouts.Single(layout => layout.Component == before.Component);
                 var documents = before.Documents.Select(document => document.Definition.Id).Union(after.Documents.Select(document => document.Definition.Id))
-                    .Where(document => !frozen.SameDocuments(configuration, before.Component, [document])).Select(document => document.Value)
+                    .Where(document => !frozen.SameDocuments(configuration, before.Component, [document], rendering, OriginalOutput)).Select(document => document.Value)
                     .Order(StringComparer.Ordinal).ToArray();
                 var applied = ProfileInspection.Selections(before, oldCatalog);
                 var current = ProfileInspection.Selections(after, newCatalog);
@@ -262,7 +273,7 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
                 components.Add(new(before.Component, action, documents, [.. affectedWorkloads.Order(StringComparer.Ordinal)], documents.Length != 0 ? workloadEvidenceMissing ? ["effective-documents", "workload-recipient-verification-required"] : ["effective-documents"] :
                     action == ReconfigureImpactAction.Refresh ? ["selection-pin"] : [], applied, current));
             }
-            var applicationAction = impact.Blocked || reasons.Any(reason => reason is "resource-naming-changed" or "placement-changed") ? ReconfigureImpactAction.Blocked : impact.Unknown || components.Any(component => component.Action == ReconfigureImpactAction.Unknown) ? ReconfigureImpactAction.Unknown :
+            var applicationAction = impact.Blocked || selectedExportUnavailable || reasons.Any(reason => reason is "resource-naming-changed" or "placement-changed") ? ReconfigureImpactAction.Blocked : impact.Unknown || components.Any(component => component.Action == ReconfigureImpactAction.Unknown) ? ReconfigureImpactAction.Unknown :
                 components.Any(component => component.Action == ReconfigureImpactAction.Restart) ? ReconfigureImpactAction.Restart :
                 impact.PinsChanged || !frozen.Equals(configuration) ? ReconfigureImpactAction.Refresh : ReconfigureImpactAction.Current;
             var expectation = selectedProviders.Count == item.Inputs.Providers.Entries.Count

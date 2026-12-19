@@ -78,8 +78,7 @@ public sealed class PostgreSqlReuseVerificationScopes
         if (row is null) return true;
         var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
         if (workloadAdvance && row.InternalEffects && InternalResourceStage.IsInitialObservedAcquisition(row.Inputs(), graph)) return true;
-        var ids = graph.ReusedResources.Select(x => x.ManagementId).ToArray();
-        return await db.ResourceManagement.AsNoTracking().AnyAsync(x => ids.Contains(x.Id) && x.Authority == ResourceLifecycleAuthority.UseAndRetain, token);
+        return graph.ReusedResources.Any(x => graph.Acquisitions.Resource(x.Resource).GroupId is not null);
     }
 
     internal static async Task<bool> BeforeAsync(ManifestCatalogDbContext db, Guid deployment, long generation,
@@ -180,7 +179,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                     x.EnvironmentRecordId == source.EnvironmentRecordId && x.RevisionNumber == pinned.Configuration.Value, token);
                 fields.AddRange([instance.ToString(), configuration.ConfigurationShapeId, configuration.PayloadFormatVersion.ToString(CultureInfo.InvariantCulture),
                     configuration.ImplementationId, configuration.IsSealed.ToString(), configuration.PayloadJson]);
-                if (managed.Authority != ResourceLifecycleAuthority.UseAndRetain) continue;
+                if (originalInputs.Acquisitions.Resource(reuse.Resource).GroupId is null) continue;
                 var node = originalGraph.Nodes.First(x => x.ResourceId == reuse.Resource);
                 var key = new DurableOperationKey(ApplicationDeploymentId.Parse(deployment.ToString()), DeploymentGeneration.Create(source.Generation), node.Id);
                 var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(db, key, token);
@@ -214,7 +213,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                     var persisted = receipt is null ? null : await db.ResourceObservationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == receipt.Id, token);
                     if (receipt is null || persisted is null) return null;
                     fields.AddRange([receipt.Id.ToString(), persisted.Fingerprint]);
-                    if (node.Action.Admission.Mode == ResourceAcquisitionMode.ImportUseAndRetain)
+                    if (stageInputs.Acquisitions.Resource(node.ResourceId).GroupId is not null)
                         originals.Add(new(key, new(stageInputs, stageGraph, node, stageInputs.Configuration!.Manifest.Spec), receipt, db.ResourceProjection));
                     else if (!await HasCurrentReferenceAuthorityAsync(db, row, node, codecs, token)) return null;
                 }

@@ -56,7 +56,6 @@ public interface IDurableActionHandler
 /// <summary>Explicit trusted capability for observational verification only. Restart may reverify
 /// the same dispatched attempt because this handler performs no external mutation.</summary>
 public interface IReadOnlyResourceObservationHandler : IDurableActionHandler;
-public interface IReadOnlyResourceImportHandler : IReadOnlyResourceObservationHandler;
 
 /// <summary>Typed preparation stays inside the adapter, without an object target bridge.</summary>
 public abstract class DurableActionAdmissionHandler<TInput> : IDurableActionAdmissionHandler where TInput : class
@@ -108,18 +107,12 @@ public sealed class DurableActionRegistry
 {
     private readonly Dictionary<DurableActionAdmissionKey, IDurableActionAdmissionHandler> admissions = [];
     private readonly Dictionary<DurableActionExecutionKey, IDurableActionHandler> handlers = [];
-    private readonly Dictionary<(DurableActionAdmissionKey, OperationContractId), IResourceManagementCapability> management = [];
     private readonly Dictionary<DurableActionExecutionKey, IExternalOperationOutputContract> outputContracts;
     private readonly Dictionary<DurableActionExecutionKey, ExternalOperationOutputIdentity> outputIdentities;
     internal ResourceOperationProjection Projection { get; }
 
-    internal bool SupportsManagement(DurableActionAdmissionKey adapter, OperationContractId capability, ManifestLocalId resource,
-        NormalizedResource declaration, DurableActionInputReferences provider, PreparedProviderConfiguration configuration) =>
-        management.TryGetValue((adapter, capability), out var registered) && registered.Supports(resource, declaration, provider, configuration);
-
     public DurableActionRegistry(IEnumerable<IDurableActionAdmissionHandler> registrations,
         IEnumerable<IDurableActionHandler> executors, IEnumerable<IExternalOperationOutputContract>? outputs = null,
-        IEnumerable<IResourceManagementCapability>? managementCapabilities = null,
         ResourceOperationProjection? projection = null)
     {
         Projection = projection ?? ResourceOperationProjection.Empty;
@@ -137,10 +130,6 @@ public sealed class DurableActionRegistry
                 !admissions.TryAdd(key.Admission, handler))
                 throw new InvalidOperationException("Durable action registration is invalid or ambiguous.");
         }
-        foreach (var capability in managementCapabilities ?? [])
-            if (capability.ImportAdapter is not { Mode: ResourceAcquisitionMode.ImportUseAndRetain } key ||
-                capability.Capability is not { } id || !admissions.ContainsKey(key) || !management.TryAdd((key, id), capability))
-                throw new InvalidOperationException("Resource management capability registration is invalid or ambiguous.");
         foreach (var executor in executors)
             if (executor.Key is not { } key || key.Admission?.ResourceContract is null || key.ActionContract is null ||
                 key.Admission.ProviderKind is null || key.Admission.ConfigurationContract is null || key.Admission.ImplementationId is null || !Enum.IsDefined(key.Admission.Mode) ||
@@ -175,7 +164,7 @@ public sealed class DurableActionRegistry
     private bool SupportsRequiredEvidence(DurableActionExecutionKey key) => key.Admission.Mode switch
     {
         ResourceAcquisitionMode.Provision => true,
-        ResourceAcquisitionMode.ImportUseAndRetain => outputContracts.GetValueOrDefault(key) is IResourceObservationOutputContract,
+        ResourceAcquisitionMode.Adopt => outputContracts.GetValueOrDefault(key) is IResourceObservationOutputContract,
         ResourceAcquisitionMode.Reference => outputContracts.GetValueOrDefault(key) is IResourceReferenceOutputContract,
         _ => false
     };
@@ -257,30 +246,24 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
         IsResourceFreeStage(inputs, graph) && graph.RetainedResources.Count == 0;
 
     internal DurablePlanStatus PlanningSupportStatus(NormalizedManifestSpec spec, ProviderAdapterKey provider,
-        DurablePlanningInputs inputs, IReadOnlySet<ManifestLocalId>? existingResources = null, IReadOnlyDictionary<ManifestLocalId, ProviderAdapterKey>? exact = null)
+        DurablePlanningInputs inputs, IReadOnlySet<ManifestLocalId>? existingResources = null, IReadOnlyDictionary<ManifestLocalId, ProviderAdapterKey>? exact = null, List<AcquisitionModeRefusal>? refusals = null)
     {
-        foreach (var resource in spec.Resources.Where(x => existingResources?.Contains(x.Key) != true))
-            if (registry.Find(AdmissionKey(resource.Value.Type, exact?.GetValueOrDefault(resource.Key) ?? provider, inputs, resource.Key)) is null)
-                return UnsupportedMode(inputs.Acquisitions.Resource(resource.Key).Mode);
+        foreach (var resource in spec.Resources.Where(x => existingResources?.Contains(x.Key) != true).OrderBy(x => x.Key.Value, StringComparer.Ordinal))
+        {
+            var key = AdmissionKey(resource.Value.Type, exact?.GetValueOrDefault(resource.Key) ?? provider, inputs, resource.Key);
+            if (registry.Find(key) is not null) continue;
+            if (key.Mode == ResourceAcquisitionMode.Provision)
+                refusals?.Add(new(resource.Key, registry.Find(key with { Mode = ResourceAcquisitionMode.Reference }) is not null));
+            return UnsupportedMode(key.Mode);
+        }
         return DurablePlanStatus.Planned;
     }
     private static DurablePlanStatus UnsupportedMode(ResourceAcquisitionMode mode) => mode switch
     {
-        ResourceAcquisitionMode.ImportUseAndRetain => DurablePlanStatus.ImportNotSupported,
+        ResourceAcquisitionMode.Adopt => DurablePlanStatus.AdoptNotSupported,
         ResourceAcquisitionMode.Reference => DurablePlanStatus.ReferenceNotSupported,
         _ => DurablePlanStatus.ProviderCapabilityMismatch
     };
-
-    internal bool SupportsManagement(ManifestLocalId resource, NormalizedResource declaration, ProviderAdapterKey provider,
-        DurablePlanningInputs inputs, PreparedProviderConfiguration configuration)
-    {
-        if (inputs.Acquisitions.Resource(resource) is not
-            { Mode: ResourceAcquisitionMode.ImportUseAndRetain, ImportGroupId: not null, ManagementCapability: { } capability } ||
-            declaration.DeletionPolicy != ResourceDeletionPolicy.Retain) return false;
-        var pin = inputs.Providers.Resource(resource);
-        return registry.SupportsManagement(AdmissionKey(declaration.Type, provider, inputs, resource), capability, resource, declaration,
-            new(pin.Environment, pin.Instance, pin.Configuration, pin.Implementation.Value) { Naming = pin.ResourceNaming() }, configuration);
-    }
 
     public DurablePlanStatus Admit(NormalizedManifestSpec spec, ProviderAdapterKey provider, DurablePlanningInputs inputs,
         PreparedProviderConfiguration? configuration = null, IReadOnlySet<ManifestLocalId>? existingResources = null,
@@ -301,9 +284,6 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
             var selected = exact?.GetValueOrDefault(resource.Key);
             var handler = registry.Find(AdmissionKey(resource.Value.Type, selected?.Provider ?? provider, inputs, resource.Key));
             var prepared = selected?.Configuration ?? configuration;
-            if (inputs.Acquisitions.Resource(resource.Key).ManagementCapability is not null &&
-                (prepared is null || !SupportsManagement(resource.Key, resource.Value, selected?.Provider ?? provider, inputs, prepared)))
-                return DurablePlanStatus.ProviderCapabilityMismatch;
             if (handler is null) return UnsupportedMode(inputs.Acquisitions.Resource(resource.Key).Mode);
             var scope = Projection.Select(inputs, resource.Key);
             var valid = handler is IDurableResourcePlanComposer composer && prepared is not null
@@ -348,7 +328,7 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
                 ? composer.Plan(scope, prepared)
                 : handler.Plan(scope));
         }
-        var graph = new DurableOperationGraph(nodes.Select(n => registry.FreezeEvidence(n, inputs))) { Import = inputs.Import, Acquisitions = inputs.Acquisitions };
+        var graph = new DurableOperationGraph(nodes.Select(n => registry.FreezeEvidence(n, inputs))) { Acquisitions = inputs.Acquisitions };
         if (!ValidateAdmittedGraph(spec, provider, inputs, configuration, graph, exact))
             throw new InvalidDataException("Graph ownership or contracts are inconsistent.");
         return graph;
@@ -471,7 +451,7 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
 
     internal bool Supports(DurableOperationNode n) =>
         (n.Action.Admission.Mode == ResourceAcquisitionMode.Provision ||
-         n.Action.Admission.Mode is ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Reference && n.RequiresExternalOutput && !GeneratedCredentialContracts.IsProducer(n)) &&
+         n.Action.Admission.Mode is ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Adopt && n.RequiresExternalOutput && !GeneratedCredentialContracts.IsProducer(n)) &&
         registry.MatchesEvidence(n) && registry.Find(n.Action)?.Supports(n) == true &&
-        (n.Action.Admission.Mode != ResourceAcquisitionMode.Reference || registry.Find(n.Action) is IReadOnlyResourceObservationHandler);
+        (n.Action.Admission.Mode == ResourceAcquisitionMode.Provision || registry.Find(n.Action) is IReadOnlyResourceObservationHandler);
 }

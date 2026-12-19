@@ -4,9 +4,9 @@ using Microsoft.EntityFrameworkCore;
 namespace Haby.Persistence.PostgreSql;
 
 /// <summary>Catalog-only checks. Mutation callers own the import gate and transaction.</summary>
-internal static class ImportCorrectionRules
+internal static class AcquisitionCorrectionRules
 {
-    internal static async Task<bool> HasOnlyUnconfirmedImportObservationsAsync(ManifestCatalogDbContext db,
+    internal static async Task<bool> HasOnlyUnconfirmedAcquisitionObservationsAsync(ManifestCatalogDbContext db,
         DeploymentGenerationRow source, CancellationToken token)
     {
         var deployment = source.DeploymentId;
@@ -15,10 +15,10 @@ internal static class ImportCorrectionRules
             await db.OperationOutputs.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment, token)) return false;
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
         if (graph.Baseline is not null || graph.ReusedResources.Count != 0 || graph.RetainedResources.Count != 0 || graph.Nodes.Count == 0 ||
-            graph.Nodes.Any(x => x.Action.Admission.Mode != ResourceAcquisitionMode.ImportUseAndRetain)) return false;
+            graph.Nodes.Any(x => x.Action.Admission.Mode != ResourceAcquisitionMode.Reference)) return false;
         var managed = await db.CurrentResourceManagement.AsNoTracking().Where(x => x.Deployment == deployment).ToArrayAsync(token);
         if (!graph.Nodes.Select(x => x.ResourceId.Value).ToHashSet(StringComparer.Ordinal).SetEquals(managed.Select(x => x.Resource)) ||
-            managed.Any(x => x.SourceGeneration != generation || x.Origin != ResourceOrigin.Imported || x.Authority != ResourceLifecycleAuthority.UseAndRetain)) return false;
+            managed.Any(x => x.SourceGeneration != generation || x.Origin != ResourceOrigin.Referenced || x.Authority != ResourceLifecycleAuthority.ConsumptionOnly)) return false;
         var operations = await db.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation).ToArrayAsync(token);
         if (!graph.Nodes.Select(x => x.Id.Value).ToHashSet(StringComparer.Ordinal).SetEquals(operations.Select(x => x.OperationId)) ||
             operations.Any(x => x.State is not (nameof(DurableOperationState.Pending) or nameof(DurableOperationState.Failed)) ||
@@ -30,18 +30,18 @@ internal static class ImportCorrectionRules
     internal static bool MatchesProtectedReplacementGroup(ResourceAcquisitionIntent previous, ResourceAcquisitionIntent requested)
     {
         if (previous.WorkloadAdoption is not null || requested.WorkloadAdoption is not null ||
-            requested.Resources.Count == 0 || requested.Resources.Any(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain) ||
-            requested.Resources.Select(x => x.ImportGroupId).Distinct().ToArray() is not [Guid requestedId] ||
+            requested.Resources.Count == 0 || requested.Resources.Any(x => x.Mode != ResourceAcquisitionMode.Reference) ||
+            requested.Resources.Select(x => x.GroupId).Distinct().ToArray() is not [Guid requestedId] ||
             requested.Resources.Count(x => x.Credential is not null) != 1)
             return false;
         var prior = previous.Resources.Where(x => requested.Resources.Any(member => member.Resource == x.Resource)).ToArray();
-        if (prior.Length != requested.Resources.Count || prior.Any(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain) ||
-            prior.Select(x => x.ImportGroupId).Distinct().ToArray() is not [Guid previousId] || previousId == requestedId ||
-            previous.Resources.Count(x => x.ImportGroupId == previousId) != prior.Length ||
+        if (prior.Length != requested.Resources.Count || prior.Any(x => x.Mode != ResourceAcquisitionMode.Reference) ||
+            prior.Select(x => x.GroupId).Distinct().ToArray() is not [Guid previousId] || previousId == requestedId ||
+            previous.Resources.Count(x => x.GroupId == previousId) != prior.Length ||
             prior.Count(x => x.Credential is not null) != 1)
             return false;
         return prior.Zip(requested.Resources).All(pair =>
-            Equals(pair.First with { ImportGroupId = null, Credential = null }, pair.Second with { ImportGroupId = null, Credential = null }) &&
+            Equals(pair.First with { GroupId = null, Credential = null }, pair.Second with { GroupId = null, Credential = null }) &&
             (pair.First.Credential is null) == (pair.Second.Credential is null));
     }
 
@@ -73,9 +73,9 @@ internal static class ImportCorrectionRules
         if (!MatchesProtectedReplacementGroup(inputs.Acquisitions, changed)) return null;
         var failed = graph.Nodes.Where(x => changed.Resources.Any(member => member.Resource == x.ResourceId)).Select(x => x.Id.Value).ToArray();
         if (graph.ObservationGroups.ToArray() is not { Length: 2 } groups ||
-            groups.Any(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain) ||
+            groups.Any(x => x.Mode != ResourceAcquisitionMode.Reference) ||
             groups.SingleOrDefault(x => x.Operations.Select(operation => operation.Value).ToHashSet().SetEquals(failed)) is not { } failedGroup ||
-            graph.Nodes.Any(x => x.Action.Admission.Mode != ResourceAcquisitionMode.ImportUseAndRetain) ||
+            graph.Nodes.Any(x => x.Action.Admission.Mode != ResourceAcquisitionMode.Reference) ||
             await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation, token) ||
             await db.GenerationStageCheckpoints.AsNoTracking().AnyAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation, token) ||
             await db.ResourceObservationReceipts.AsNoTracking().AnyAsync(x => x.Deployment == source.DeploymentId && x.Generation == source.Generation &&
@@ -107,7 +107,7 @@ internal static class ImportCorrectionRules
         {
             var head = await db.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(x =>
                 x.Deployment == source.DeploymentId && x.SourceGeneration == source.Generation && x.Resource == resource.Value, token);
-            if (head is null || await ResourceContinuity.ConfirmedImportGroupEvidenceAsync(db, source, head, token) is null) return null;
+            if (head is null || await ResourceContinuity.ConfirmedAcquisitionGroupEvidenceAsync(db, source, head, token) is null) return null;
         }
         return source;
     }
@@ -140,17 +140,17 @@ internal static class ImportCorrectionRules
         var target = ResourceAcquisitionIntentCodec.Decode(proposal.AcquisitionIntentJson);
         var oldGroup = previous.Acquisitions.Resources;
         var newGroup = target.Resources;
-        if (previous.Import is not null || previous.Acquisitions.WorkloadAdoption is not null || target.WorkloadAdoption is not null ||
+        if (previous.Acquisitions.WorkloadAdoption is not null || target.WorkloadAdoption is not null ||
             oldGroup.Count == 0 || oldGroup.Count != newGroup.Count) return null;
-        var oldGroupId = oldGroup[0].ImportGroupId;
-        var newGroupId = newGroup[0].ImportGroupId;
+        var oldGroupId = oldGroup[0].GroupId;
+        var newGroupId = newGroup[0].GroupId;
         if (oldGroupId is null || newGroupId is null || oldGroupId == newGroupId ||
-            oldGroup.Any(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain || x.ImportGroupId != oldGroupId) ||
-            newGroup.Any(x => x.Mode != ResourceAcquisitionMode.ImportUseAndRetain || x.ImportGroupId != newGroupId))
+            oldGroup.Any(x => x.Mode != ResourceAcquisitionMode.Reference || x.GroupId != oldGroupId) ||
+            newGroup.Any(x => x.Mode != ResourceAcquisitionMode.Reference || x.GroupId != newGroupId))
             return null;
         for (var index = 0; index < oldGroup.Count; index++)
-            if (!Equals(oldGroup[index] with { ImportGroupId = null, Credential = null },
-                newGroup[index] with { ImportGroupId = null, Credential = null })) return null;
+            if (!Equals(oldGroup[index] with { GroupId = null, Credential = null },
+                newGroup[index] with { GroupId = null, Credential = null })) return null;
         if (oldGroup.Where(x => x.Credential is not null).ToArray() is not [var prior] ||
             newGroup.Where(x => x.Credential is not null).ToArray() is not [var successor] ||
             prior.Credential is not { } oldReference || successor.Credential is not { } newReference ||
@@ -177,6 +177,6 @@ internal static class ImportCorrectionRules
             await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == owner.Id && x.Generation == source.Generation, token) ||
             await db.GenerationStageCheckpoints.AsNoTracking().AnyAsync(x => x.DeploymentId == owner.Id && x.Generation == source.Generation, token))
             return null;
-        return await HasOnlyUnconfirmedImportObservationsAsync(db, source, token) ? source : null;
+        return await HasOnlyUnconfirmedAcquisitionObservationsAsync(db, source, token) ? source : null;
     }
 }

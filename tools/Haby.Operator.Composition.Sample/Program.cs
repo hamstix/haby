@@ -16,13 +16,8 @@ await using var app = await OperatorHostApplication.BuildComposedMigratedAsync(a
     CredentiallessReferenceAdapter.Register(services);
     ReferenceAdapter.Register(services);
     ImportAdapter.Register(services);
-    if (configuration.GetValue<bool>("Sample:EnableFixtureManagement"))
-    {
-        services.AddSingleton<IResourceManagementCapability>(new FixtureManagementCapability("sample.fixture-management/v1"));
-        services.AddSingleton<IResourceManagementCapability>(new FixtureManagementCapability("sample.fixture-alternative/v1"));
-    }
     if (configuration.GetValue<bool>("Sample:InterruptStagedImport"))
-        services.AddSingleton<IPostgreSqlImportFaultHooks, StagedImportInterruptions>();
+        services.AddSingleton<IPostgreSqlExistingPairFaultHooks, StagedImportInterruptions>();
     if (CompositionExceptionDiagnostics.FromEnvironment() is { } diagnostics)
         services.AddLogging(logging => logging.AddProvider(diagnostics).AddFilter<CompositionExceptionDiagnostics>((category, level) => true));
     services.AddSingleton(provider => new SampleValue(
@@ -52,7 +47,7 @@ internal sealed class ProbeService(SampleValue value) : CompositionProbe.Composi
     });
 }
 
-internal sealed class StagedImportInterruptions : IPostgreSqlImportFaultHooks
+internal sealed class StagedImportInterruptions : IPostgreSqlExistingPairFaultHooks
 {
     private int markerBarrier;
 
@@ -69,14 +64,4 @@ internal sealed class StagedImportInterruptions : IPostgreSqlImportFaultHooks
         Console.WriteLine("staged-import-accepted");
         await Task.Delay(Timeout.InfiniteTimeSpan, token);
     }
-}
-
-// The sample is a verification executable. This capability has no external effect handler.
-internal sealed class FixtureManagementCapability(string contract) : IResourceManagementCapability
-{
-    public DurableActionAdmissionKey ImportAdapter => PostgreSqlImportContracts.Database.Admission;
-    public OperationContractId Capability => OperationContractId.Create(contract);
-
-    public bool Supports(ManifestLocalId resource, NormalizedResource declaration, DurableActionInputReferences provider,
-        PreparedProviderConfiguration configuration) => resource.Value == "db" && configuration.ProviderKindId == "postgresql/v1";
 }

@@ -17,8 +17,14 @@ internal static class ConfigurationRenderPinCodec
             w.WriteString("renderer"u8, p.Renderer.Value); w.WriteString("rendererImplementation"u8, p.RendererImplementation.Value);
             if ((p.Formatter is null) != (p.FormatterImplementation is null)) throw new InvalidDataException("Invalid formatter pair.");
             w.WriteString("formatter"u8, p.Formatter?.Value); w.WriteString("formatterImplementation"u8, p.FormatterImplementation?.Value);
-            if (!ValidSharedSlot(p.SharedApplicationDeliverySlot, p.ProducerAction.Admission.Mode, p.Formatter)) throw new InvalidDataException("Invalid shared slot.");
-            if (p.SharedApplicationDeliverySlot is { } slot) w.WriteString("sharedApplicationDeliverySlot"u8, slot);
+            if (!ValidSharedSlots(p.SharedApplicationDeliverySlots, p.Formatter)) throw new InvalidDataException("Invalid shared slots.");
+            if (p.SharedApplicationDeliverySlots.Length != 0)
+            {
+                w.WriteStartArray("sharedApplicationDeliverySlots"u8);
+                foreach (var slot in p.SharedApplicationDeliverySlots) w.WriteStringValue(slot);
+                w.WriteEndArray();
+            }
+            if (p.ProtectedReferenceCredential) w.WriteBoolean("protectedReferenceCredential"u8, true);
             w.WriteString("resource"u8, p.Resource.Value); w.WriteString("resourceLocalId"u8, p.ResourceLocalId.Value); w.WriteString("outputContract"u8, p.OutputContract); w.WriteString("outputKey"u8, p.OutputKey);
             w.WriteString("producer"u8, p.Producer.Value);
             w.WritePropertyName("producerAction"u8);
@@ -37,8 +43,8 @@ internal static class ConfigurationRenderPinCodec
         var formatter = p.GetProperty("formatter"u8).GetString();
         var implementation = p.GetProperty("formatterImplementation"u8).GetString();
         if ((formatter is null) != (implementation is null)) throw new InvalidDataException("Invalid formatter pair.");
-        var slot = p.TryGetProperty("sharedApplicationDeliverySlot"u8, out var selected)
-            ? selected.GetString() ?? throw new InvalidDataException("Invalid shared slot.") : null;
+        var slots = p.TryGetProperty("sharedApplicationDeliverySlots"u8, out var selected)
+            ? selected.EnumerateArray().Select(value => value.GetString() ?? throw new InvalidDataException("Invalid shared slot.")).ToImmutableArray() : [];
         return new ConfigurationRenderPin(ManifestLocalId.Create(p.GetProperty("component"u8).GetString()!), p.GetProperty("request"u8).GetInt32(),
             ConfigurationRendererId.Create(p.GetProperty("renderer"u8).GetString()!), ManifestLocalId.Create(p.GetProperty("rendererImplementation"u8).GetString()!),
             formatter is null ? null : ConfigurationFormatterId.Create(formatter),
@@ -53,7 +59,7 @@ internal static class ConfigurationRenderPinCodec
                     "Binding" => ProfileOptionScope.Binding,
                     _ => throw new InvalidDataException()
                 }, StringComparer.Ordinal))
-        { SharedApplicationDeliverySlot = slot };
+        { SharedApplicationDeliverySlots = slots, ProtectedReferenceCredential = p.TryGetProperty("protectedReferenceCredential"u8, out var own) && own.GetBoolean() };
     }).ToImmutableArray();
     internal static void WriteAction(Utf8JsonWriter w, DurableActionExecutionKey action)
     {
@@ -72,7 +78,7 @@ internal static class ConfigurationRenderPinCodec
         var mode = a.GetProperty("mode"u8).GetInt32() switch
         {
             0 => ResourceAcquisitionMode.Provision,
-            1 => ResourceAcquisitionMode.ImportUseAndRetain,
+            3 => ResourceAcquisitionMode.Adopt,
             2 => ResourceAcquisitionMode.Reference,
             _ => throw new InvalidDataException("Invalid producer acquisition mode.")
         };
@@ -83,9 +89,10 @@ internal static class ConfigurationRenderPinCodec
     private static ConfigurationObject Object(JsonElement p, string key) =>
         ConfigurationValueMapper.FromValidatedJson(p.GetProperty(key)) as ConfigurationObject ?? throw new InvalidDataException();
 
-    internal static bool ValidSharedSlot(string? slot, ResourceAcquisitionMode mode, ConfigurationFormatterId? formatter) =>
-        slot is null || (formatter is not null && mode is ResourceAcquisitionMode.ImportUseAndRetain or ResourceAcquisitionMode.Provision &&
-            slot.Length <= 128 && !string.IsNullOrWhiteSpace(slot) && !slot.Any(char.IsControl));
+    internal static bool ValidSharedSlots(ImmutableArray<string> slots, ConfigurationFormatterId? formatter) =>
+        !slots.IsDefault && slots.Length <= 256 && (slots.Length == 0 || formatter is not null) &&
+        slots.All(slot => slot is { Length: > 0 and <= 128 } && !string.IsNullOrWhiteSpace(slot) && !slot.Any(char.IsControl)) &&
+        slots.SequenceEqual(slots.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
 
     internal static void ValidateFrozen(ConfigurationRenderPin p, ProfileBindingRenderRequest r, NormalizedManifestSpec spec,
         ApplicationExportSource? export = null)
@@ -97,11 +104,12 @@ internal static class ConfigurationRenderPinCodec
             NormalizedApplicationExportTarget binding => export is not null && export.Matches(binding) &&
                 p.ResourceLocalId == export.Resource && p.Producer == export.Producer.OperationId && p.ProducerAction == export.Action &&
                 p.OutputContract == export.Contract.Value && p.OutputKey == export.OutputKey &&
-                p.SharedApplicationDeliverySlot == export.Delivery.Slot,
+                p.SharedApplicationDeliverySlots.Length > 0 && export.Delivery.Allows(p.SharedApplicationDeliverySlots),
             _ => false
         };
-        if ((p.Formatter is null) != (p.FormatterImplementation is null) ||
-            !ValidSharedSlot(p.SharedApplicationDeliverySlot, p.ProducerAction.Admission.Mode, p.Formatter) ||
+        if (p.ProtectedReferenceCredential && (export is not null || p.Formatter is null || p.ProducerAction.Admission.Mode != ResourceAcquisitionMode.Reference) ||
+            (p.Formatter is null) != (p.FormatterImplementation is null) ||
+            !ValidSharedSlots(p.SharedApplicationDeliverySlots, p.Formatter) ||
             p.Renderer != r.Renderer || !targetMatches || p.ProducerAction.Admission.ResourceContract != p.Resource ||
             string.IsNullOrWhiteSpace(p.OutputContract) || string.IsNullOrWhiteSpace(p.OutputKey)) throw new InvalidDataException();
         var options = p.Defaults.Members.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);

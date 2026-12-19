@@ -281,20 +281,48 @@ public sealed partial class PostgreSqlPairImportTests
         await using var changedPassword = await PasswordGuard(pair);
         var physicallyUnchanged = await Snapshot(pair);
 
-        var staleInput = await client.CreatePlanAsync(ReplacementRequest(application, acquired.Generation + 1, password));
-        Assert.Equal(PlanningStatus.PlanStale, staleInput.Status);
-        var wrongResource = ReplacementRequest(application, acquired.Generation, password);
-        wrongResource.CredentialReplacement.Resource = "db";
-        Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(wrongResource)).Status);
-        var badPassword = await client.CreatePlanAsync(ReplacementRequest(application, acquired.Generation, Guid.NewGuid().ToString("N")));
+        using (var removed = new MemoryStream())
+        {
+            using (var wire = new CodedOutputStream(removed, leaveOpen: true))
+            {
+                new CreatePlanRequest { EnvironmentId = "pilot", InstalledApplicationId = application }.WriteTo(wire);
+                wire.WriteTag(9, WireFormat.WireType.LengthDelimited);
+                wire.WriteBytes(ByteString.Empty);
+            }
+            var legacy = CreatePlanRequest.Parser.ParseFrom(removed.ToArray());
+            Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(legacy)).Status);
+        }
+        var badPassword = await client.CreatePlanAsync(ReplacementRequest(application, pair, Guid.NewGuid().ToString("N")));
         Assert.Equal(PlanningStatus.PlanInputUnavailable, badPassword.Status);
+        var wrongResource = ReplacementRequest(application, pair, password);
+        wrongResource.Acquisitions.ReferenceGroups[0].Resources.Remove("app-login");
+        Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(wrongResource)).Status);
+        var wrongTarget = ReplacementRequest(application, pair, password);
+        var differentInput = PostgreSqlExistingPairPreparer.Encode(new(pair.Database, "different_login", pair.Input.Schema));
+        wrongTarget.Acquisitions.ReferenceGroups[0].Input = new() { Format = differentInput.Format, Json = differentInput.Json };
+        Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(wrongTarget)).Status);
+        var wrongSlot = ReplacementRequest(application, pair, password);
+        wrongSlot.Acquisitions.ReferenceGroups[0].Credential.Slot = "wrong-slot";
+        Assert.Equal(PlanningStatus.UnsupportedShape, (await client.CreatePlanAsync(wrongSlot)).Status);
+        var adopt = ReplacementRequest(application, pair, password);
+        adopt.Acquisitions.AdoptGroups.Add(adopt.Acquisitions.ReferenceGroups[0]);
+        adopt.Acquisitions.ReferenceGroups.Clear();
+        Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(adopt)).Status);
         await using (var read = await factory.CreateDbContextAsync())
+        {
             Assert.Equal(1, await read.ProtectedApplicationCredentials.CountAsync());
-
-        var planned = await client.CreatePlanAsync(ReplacementRequest(application, acquired.Generation, password));
+            Assert.Equal(acquired.Generation, await read.ApplicationDeployments.AsNoTracking()
+                .Where(row => row.Id == owner).Select(row => row.DesiredGeneration).SingleAsync());
+        }
+        var planned = await client.CreatePlanAsync(ReplacementRequest(application, pair, password));
         Assert.Equal(PlanningStatus.Planned, planned.Status);
         Assert.False(planned.ToString().Contains(password, StringComparison.Ordinal), "The Plan disclosed protected replacement material.");
-        var competing = await client.CreatePlanAsync(ReplacementRequest(application, acquired.Generation, password));
+        var reordered = ReplacementRequest(application, pair, password);
+        var selected = reordered.Acquisitions.ReferenceGroups[0];
+        selected.Resources.Clear();
+        selected.Resources.AddRange(["app-login", "db"]);
+        selected.Input.Json = JsonSerializer.Serialize(new { schema = pair.Input.Schema, loginName = pair.Login, databaseName = pair.Database });
+        var competing = await client.CreatePlanAsync(reordered);
         Assert.Equal(PlanningStatus.Planned, competing.Status);
         var key = new PlanRequest { PlanId = planned.Plan.PlanId };
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(key)).Status);
@@ -382,18 +410,16 @@ public sealed partial class PostgreSqlPairImportTests
             "Replacement changed the existing database or login.");
     }
 
-    private static CreatePlanRequest ReplacementRequest(string application, long generation, string password) => new()
+    private static CreatePlanRequest ReplacementRequest(string application, Pair pair, string password) => new()
     {
         EnvironmentId = "pilot",
         InstalledApplicationId = application,
-        CredentialReplacement = new()
+        Acquisitions = new()
         {
-            ExpectedAppliedGeneration = generation,
-            Resource = "app-login",
-            ProtectedMaterial = ByteString.CopyFromUtf8(password)
+            ReferenceGroups = { DirectPairGroup(pair, "db", "app-login", "replacement-password") },
+            ProtectedInputs = { new PlanProtectedInput { Name = "replacement-password", Material = ByteString.CopyFromUtf8(password) } }
         }
     };
-
     private static async Task SelectRefreshProviderRevisionAsync(ManifestOperator.ManifestOperatorClient client,
         string alias, int previous, int revision)
     {

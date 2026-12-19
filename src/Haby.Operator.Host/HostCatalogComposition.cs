@@ -36,13 +36,14 @@ internal static class HostCatalogComposition
         bool Complete(DurableActionExecutionKey key) => manifest.TryGet(key.Admission.ResourceContract, out _) &&
             providers.Find(new(key.Admission.ProviderKind.Value, key.Admission.ConfigurationContract.Value, key.Admission.ImplementationId.Value)) is not null &&
             registry.Find(key.Admission)?.Key == key && registry.Find(key) is { } executor &&
-            (key.Admission.Mode != ResourceAcquisitionMode.Reference || executor is IReadOnlyResourceObservationHandler &&
+            (key.Admission.Mode == ResourceAcquisitionMode.Provision || executor is IReadOnlyResourceObservationHandler &&
                 executor.RequiresExternalOutput && executor.OutputIdentity is not null &&
-                evidence.SingleOrDefault(x => x.Producer == key) is IResourceReferenceOutputContract output && output.Identity == executor.OutputIdentity);
+                evidence.SingleOrDefault(x => x.Producer == key) is IResourceObservationOutputContract output && output.Identity == executor.OutputIdentity &&
+                (key.Admission.Mode != ResourceAcquisitionMode.Reference || output is IResourceReferenceOutputContract));
         var references = admissions.Select(x => x.Key).Concat(executors.Select(x => x.Key)).Concat(evidence.Select(x => x.Producer))
-            .Where(x => x.Admission.Mode == ResourceAcquisitionMode.Reference).Distinct();
+            .Where(x => x.Admission.Mode is ResourceAcquisitionMode.Reference or ResourceAcquisitionMode.Adopt).Distinct();
         if (references.Any(key => !Complete(key)))
-            throw new InvalidOperationException("Reference capability registration is incomplete.");
+            throw new InvalidOperationException("Observation capability registration is incomplete.");
         // Only the current build's contributed capabilities are checked, never stored history.
         var contributed = services.GetServices<ResourceTypeDefinition>().Where(x =>
             x.Id != PostgreSqlDatabaseContract.Id && x.Id != PostgreSqlApplicationLoginContract.Id).ToArray();

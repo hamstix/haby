@@ -20,26 +20,27 @@ public sealed partial class PostgreSqlPairImportTests
         var setup = await Prepare(pair, PostgreSqlTransportMode.Disable);
         var before = await Snapshot(pair);
         await VerificationLogging();
-        var request = new ResourceImportPreparationRequest(Guid.NewGuid(), setup.Owner.EnvironmentRecordId,
-            setup.Plan.Inputs.Revision, PostgreSqlImportPreparer.Encode(new(pair.Database, pair.Login, "public")))
+        var request = new ResourceAcquisitionPreparationRequest(Guid.NewGuid(), setup.Owner.EnvironmentRecordId,
+            setup.Plan.Inputs.Revision, PostgreSqlExistingPairPreparer.Encode(new(pair.Database, pair.Login, "public")))
         {
             CredentialSlot = "application-password",
             SelectedResources = [ManifestLocalId.Create("db"), ManifestLocalId.Create("app-login")]
         };
         await using (var services = Services(setup.Connection))
         {
-            var result = await services.GetRequiredService<PrepareResourceImport>().ExecuteAsync(request, default);
-            Assert.Equal(ResourceImportPreparationStatus.Prepared, result.Status);
-            var binding = Assert.IsType<PreparedResourceImportGroup>(result.Binding);
+            var result = await PrepareExactAsync(services, request, default);
+            Assert.Equal(ResourceAcquisitionPreparationStatus.Prepared, result.Status);
+            var binding = Assert.IsType<PreparedResourceAcquisitionGroup>(result.Binding);
             Assert.Equal(request.RequestId, binding.GroupId);
             Assert.All(binding.Input.Resources, x => Assert.Null(x.Credential));
-            Assert.All(binding.Input.Resources, x => Assert.Equal(pair.Input, PostgreSqlImportContracts.Decode(x.Input)));
+            Assert.All(binding.Input.Resources, x => Assert.Equal(pair.Input, PostgreSqlExistingPairPreparer.Decode(x.Input)?.Pair));
             var projection = services.GetRequiredService<ResourceOperationProjection>();
-            ResourceAcquisitionIntent Acquisition(PreparedResourceImportGroup group) =>
+            ResourceAcquisitionIntent Acquisition(PreparedResourceAcquisitionGroup group) =>
                 new(group.Attach(setup.Staged).Resources.Select(x => new ResourceAcquisitionRequest(
-                    x.Resource, ResourceAcquisitionMode.ImportUseAndRetain, x.Input, x.Credential) { ImportGroupId = group.GroupId }));
+                    x.Resource, ResourceAcquisitionMode.Reference, x.Input, x.Credential)
+                { GroupId = group.GroupId }));
             var inputs = setup.Plan.Inputs with { Acquisitions = Acquisition(binding) };
-            Assert.NotNull(PostgreSqlImportAdmission.Prepare(projection.Select(inputs, setup.Owner.ResourceLocalId)));
+            Assert.NotNull(PostgreSqlExistingPairAdmission.Prepare(projection.Select(inputs, setup.Owner.ResourceLocalId)));
             // Pure admission must refuse the same observed OIDs prepared against another exact Provider revision.
             var changed = binding.Input.Resources.Select(x =>
             {
@@ -47,7 +48,7 @@ public sealed partial class PostgreSqlPairImportTests
                 document["providerRevision"] = 999;
                 return x with { Input = new(x.Input.Format, document.ToJsonString()) };
             });
-            Assert.Null(PostgreSqlImportAdmission.Prepare(projection.Select(inputs with
+            Assert.Null(PostgreSqlExistingPairAdmission.Prepare(projection.Select(inputs with
             {
                 Acquisitions = Acquisition(binding with { Input = new(changed) })
             }, setup.Owner.ResourceLocalId)));
@@ -63,7 +64,7 @@ public sealed partial class PostgreSqlPairImportTests
         Assert.True(await PasswordUnchanged(passwordGuard, pair), "Preparation changed the existing password verifier.");
         var logs = await fixture.ReadServerLogsAsync();
         Assert.False(logs.Contains(pair.Password, StringComparison.Ordinal), "Credential material appeared in server logs.");
-        var verification = logs.Split('\n').Where(x => x.StartsWith(PostgreSqlImportVerifier.ApplicationName + "|" + pair.Database + "|", StringComparison.Ordinal)).ToArray();
+        var verification = logs.Split('\n').Where(x => x.StartsWith(PostgreSqlExistingPairVerifier.ApplicationName + "|" + pair.Database + "|", StringComparison.Ordinal)).ToArray();
         Assert.NotEmpty(verification);
         Assert.False(Regex.IsMatch(string.Join('\n', verification), @"(?:statement:|execute[^:]*:)\s*(?:CREATE|ALTER|GRANT|REVOKE|DROP|TRUNCATE|INSERT|UPDATE|DELETE)\b", RegexOptions.IgnoreCase),
             "Preparation dispatched an external mutation command.");

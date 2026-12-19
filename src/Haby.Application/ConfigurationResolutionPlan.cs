@@ -80,38 +80,61 @@ internal sealed record ConfigurationResolutionPlan(
             if (confirmed.TryGetValue(key, out var prior) && (prior.Attempt != output.Attempt || prior.Output != output.Output))
                 throw new InvalidDataException();
             confirmed[key] = (output.Attempt, output.Output);
-            // Every projection of this request copies the same fragment at materialization.
-            if (At(revision.Tree, projections[0].Path) is not ConfigurationDeferredValue)
-            {
-                if (export is not null || !rendering.SupportsOrdinaryDelivery(pin) ||
-                    projections.Any(p => At(revision.Tree, p.Path) is not { } value || !ConfigurationRenderingCatalog.IsOrdinary(value)))
-                    throw new InvalidDataException();
-                continue;
-            }
-
+            // Every projection copies the same confirmed fragment; each confidential field
+            // is tied to a named slot and one exact formatter reference independently.
             var adapters = bindings.Where(x => x.Formatter == pin.Formatter && x.Implementation == pin.FormatterImplementation).ToArray();
-            if (adapters.Length != 1 || !rendering.SupportsDeliveryFormatter(pin)) throw new InvalidDataException();
             foreach (var projection in projections)
             {
-                if (At(revision.Tree, projection.Path) is not ConfigurationDeferredValue deferred) throw new InvalidDataException();
-                var bound = adapters[0].Bind(pin, effective, deferred) ?? throw new InvalidDataException();
-                SecretDefinition definition;
-                if (export is null && bound.Purpose == SecretPurpose.ApplicationLogin && bound.SharedUse is null &&
-                    pin.ProducerAction.Admission.Mode != ResourceAcquisitionMode.Reference)
-                    definition = new(new SecretOwner.Resource(new(artifact.Environment,
-                        revision.Metadata.Revision.ApplicationRecordId, pin.ResourceLocalId)), bound.Purpose);
-                else if (bound.Purpose == SecretPurpose.SharedApplicationCredential && bound.SharedUse is { Use: SharedCredentialUse.ApplicationDelivery } scope &&
-                    rendering.SupportsSharedApplicationDelivery(pin, scope.Slot) && scope.Environment == artifact.Environment &&
-                    scope.Reference == bound.Reference && (export is null || export.Delivery == scope))
+                var selectedSlots = new HashSet<string>(StringComparer.Ordinal);
+                var fragment = At(revision.Tree, projection.Path);
+                if (fragment is not ConfigurationDeferredValue && pin.SharedApplicationDeliverySlots.Length == 0)
                 {
-                    definition = new(new SecretOwner.Environment(artifact.Environment), bound.Purpose);
-                    shared.Add(new(pin, output.Attempt, output.Output, projection.Path, scope) { Export = export });
+                    if (export is not null || !rendering.SupportsOrdinaryDelivery(pin) || !ConfigurationRenderingCatalog.IsOrdinary(fragment))
+                        throw new InvalidDataException();
+                    continue;
                 }
-                else throw new InvalidDataException();
-                if (!rendering.CanFormatDelivery(pin, deferred)) throw new InvalidDataException();
-                var references = References(deferred.Arguments).ToArray();
-                if (references.Length != 1 || references[0] != bound.Reference) throw new InvalidDataException();
-                authorized.Add(projection.Path, new(pin, deferred, definition, bound.Reference, adapters[0]));
+                Visit(fragment, projection.Path, nested: false);
+                if (!selectedSlots.SetEquals(pin.SharedApplicationDeliverySlots)) throw new InvalidDataException();
+
+                void Visit(ConfigurationValue value, string path, bool nested)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (value is ConfigurationObject obj)
+                    {
+                        foreach (var (name, child) in obj.Members) Visit(child, path + "/" + ConfigurationComposer.Escape(name), nested: true);
+                        return;
+                    }
+                    if (value is ConfigurationArray array)
+                    {
+                        for (var index = 0; index < array.Items.Count; index++) Visit(array.Items[index],
+                            path + "/" + index.ToString(System.Globalization.CultureInfo.InvariantCulture), nested: true);
+                        return;
+                    }
+                    if (value is not ConfigurationDeferredValue deferred)
+                    {
+                        if (!ConfigurationRenderingCatalog.IsOrdinary(value)) throw new InvalidDataException();
+                        return;
+                    }
+                    if (adapters.Length != 1 || !rendering.SupportsDeliveryFormatter(pin)) throw new InvalidDataException();
+                    var bound = adapters[0].Bind(pin, effective, deferred) ?? throw new InvalidDataException();
+                    SecretDefinition definition;
+                    if (!nested && export is null && bound.Purpose == SecretPurpose.ApplicationLogin && bound.SharedUse is null &&
+                        (pin.ProducerAction.Admission.Mode != ResourceAcquisitionMode.Reference || pin.ProtectedReferenceCredential))
+                        definition = new(new SecretOwner.Resource(new(artifact.Environment,
+                            revision.Metadata.Revision.ApplicationRecordId, pin.ResourceLocalId)), bound.Purpose);
+                    else if (bound.Purpose == SecretPurpose.SharedApplicationCredential && bound.SharedUse is { Use: SharedCredentialUse.ApplicationDelivery } scope &&
+                        rendering.SupportsSharedApplicationDelivery(pin, scope.Slot) && scope.Environment == artifact.Environment &&
+                        scope.Reference == bound.Reference && selectedSlots.Add(scope.Slot) && (export is null || export.Delivery.Contains(scope)))
+                    {
+                        definition = new(new SecretOwner.Environment(artifact.Environment), bound.Purpose);
+                        shared.Add(new(pin, output.Attempt, output.Output, path, scope) { Export = export });
+                    }
+                    else throw new InvalidDataException();
+                    if (!rendering.CanFormatDelivery(pin, deferred)) throw new InvalidDataException();
+                    var references = References(deferred.Arguments).ToArray();
+                    if (references.Length != 1 || references[0] != bound.Reference) throw new InvalidDataException();
+                    authorized.Add(path, new(pin, deferred, definition, bound.Reference, adapters[0]));
+                }
             }
         }
         if (nextOutput != outputs.Length) throw new InvalidDataException();

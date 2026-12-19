@@ -78,7 +78,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     {
         var intent = CorrectiveIntentCodec.Decode(change.CorrectiveIntentJson) ?? throw new InvalidDataException("Explicit corrective intent required.");
         if (intent.Deployment.ToString() != owner.Id.ToString() || intent.ExpectedIncompleteDesiredGeneration.Value != owner.DesiredGeneration ||
-            owner.AppliedGeneration >= owner.DesiredGeneration || change.ImportIntentJson is not null || change.ExpectedAbsence || change.ExpectedGeneration != owner.DesiredGeneration)
+            owner.AppliedGeneration >= owner.DesiredGeneration || change.ExpectedAbsence || change.ExpectedGeneration != owner.DesiredGeneration)
             throw new InvalidDataException("Exact incomplete desired generation required.");
         // Catalog capture only: this shared lock freezes publication writers, not an executor handoff.
         // No execution authority is granted here. The accepting caller owns the

@@ -59,7 +59,17 @@ First find potential dependencies in the existing catalog. Then compare
 effective documents, typed values, exact protected references, delivery
 permissions and required contracts per Component and Workload. Consider
 direct consumers, inherited and overridden choices, and exported connections.
-A dependency alone is insufficient reason to restart a Pod.
+**A changed dependency triggers recomputation. During reconfiguration,
+restart only Workloads whose effective delivered configuration changes.**
+
+Apply this rule to shared Provider settings and each named application
+secret in a Binding. Compare the values after defaults, overrides and
+projections, including exact authorized secret references and versions.
+A Provider revision alone may require a metadata refresh. If a timeout
+changes from 15 to 30, restart recipients that inherit it. Preserve Pods
+whose timeout is explicitly set to 15 or whose documents omit the field.
+If one of two required secrets is revoked, block delivery of the entire
+affected document. Never treat missing authority as an unchanged value.
 
 | Analysis result | Disposition |
 | --- | --- |
@@ -91,7 +101,7 @@ is required. Block ambiguous or contradictory evidence.
 | --- | --- |
 | Management credential only | Use authorized new management access for subsequent operations. Avoid rollout when delivered inputs are unchanged. |
 | Shared application credential | Recheck sharing authority and update affected connections. |
-| Imported user's password changed externally | Accept a newly supplied version only through explicit authorized replacement and required verification. Never repeat Import to infer consent. |
+| Referenced credential changed externally | Accept a newly supplied version only through explicit authorized reconfiguration using the same typed acquisition selection and protected input for one existing Reference group. Derive and bind the exact Applied generation, verify the same identity and require ordinary Commit freshness. Never repeat acquisition or retry a stale generation automatically. |
 | Provider endpoint | Reuse the confirmed Resource only after the identity and continuity checks. |
 | Default timeout | Skip Workloads whose effective override leaves the result unchanged. |
 

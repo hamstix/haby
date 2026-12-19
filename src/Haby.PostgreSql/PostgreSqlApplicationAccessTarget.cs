@@ -136,7 +136,7 @@ public sealed class PostgreSqlApplicationAccessTarget(PostgreSqlDatabaseCreateTa
             await hooks.BeforeVerificationAsync(token);
             await using var verify = new NpgsqlConnection(resolved.Builder.ConnectionString);
             await verify.OpenAsync(token);
-            if (!await Reserved(input.Login, token) || !await Committed(verify, input, schemaOid, token)) return PostgreSqlLoginOutcome.Uncertain;
+            if (!await Reserved(input.Login, token) || !await VerifyCommittedAccessAsync(verify, null, input.Login.Database, input.Role, input.Schema, schemaOid, input.Login.Administrator, token)) return PostgreSqlLoginOutcome.Uncertain;
             await hooks.BeforeAuthenticationAsync(token);
             if (!await PostgreSqlApplicationLoginTarget.Authenticate(resolved.Builder, input.Login, bytes, token, input.Schema)) return PostgreSqlLoginOutcome.Uncertain;
             return PostgreSqlLoginOutcome.Confirmed;
@@ -188,7 +188,8 @@ public sealed class PostgreSqlApplicationAccessTarget(PostgreSqlDatabaseCreateTa
         command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Oid, input.Login.Database.DatabaseOid);
     }
 
-    private static async Task<bool> Committed(NpgsqlConnection connection, PostgreSqlAccessTargetInput input, uint schemaOid, CancellationToken token)
+    internal static async Task<bool> VerifyCommittedAccessAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, PostgreSqlDatabaseOutput database,
+        PostgreSqlRoleEvidence role, string schema, uint schemaOid, string administrator, CancellationToken token)
     {
         await using var command = new NpgsqlCommand("""
             SELECT r.oid = $1 AND d.oid = $4 AND d.datname = $5 AND NOT d.datistemplate AND d.datallowconn AND d.datdba = r.oid
@@ -213,12 +214,15 @@ public sealed class PostgreSqlApplicationAccessTarget(PostgreSqlDatabaseCreateTa
             FROM pg_catalog.pg_roles r CROSS JOIN pg_catalog.pg_database d
             CROSS JOIN pg_catalog.pg_namespace n CROSS JOIN pg_catalog.pg_namespace p
             WHERE r.rolname = $2 AND d.oid = $4 AND n.nspname = $3 AND p.nspname = 'public'
-            """, connection);
-        Parameters(command, input);
-        command.Parameters.AddWithValue(input.Login.Database.DatabaseName);
-        command.Parameters.AddWithValue(input.Login.Administrator);
+            """, connection, transaction);
+        command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Oid, role.RoleOid);
+        command.Parameters.AddWithValue(role.RoleName);
+        command.Parameters.AddWithValue(schema);
+        command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Oid, database.DatabaseOid);
+        command.Parameters.AddWithValue(database.DatabaseName);
+        command.Parameters.AddWithValue(administrator);
         command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Oid, schemaOid);
-        command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Oid, input.Login.Database.PublicSchemaOid);
+        command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Oid, database.PublicSchemaOid);
         return await command.ExecuteScalarAsync(token) is true;
     }
 }

@@ -5,26 +5,72 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Haby.Persistence.PostgreSql;
 
-internal static class ImportedCredentialRefresh
+internal static class ReferencedCredentialRefresh
 {
     internal const string CandidateSlot = "imported-login-replacement";
 
-    internal sealed record Binding(ManifestLocalId Resource, Guid Group, ImportedCredentialReplacementProof Proof);
+    internal sealed record Binding(ManifestLocalId Resource, Guid Group, ReferencedCredentialReplacementProof Proof);
 
+    internal static async Task<ManifestLocalId?> ResolveSelectionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow applied,
+        InstalledCredentialSelection selection, PrepareResourceAcquisition preparation, CancellationToken token)
+    {
+        try
+        {
+            var current = applied.Inputs();
+            var selected = selection.Members.ToHashSet();
+            if (selected.Count == 0 || selected.Count != selection.Members.Count) return null;
+            var chosen = current.Acquisitions.Resources.Where(member => selected.Contains(member.Resource)).ToArray();
+            if (chosen.Length != selected.Count || chosen.Any(member => member.Mode != ResourceAcquisitionMode.Reference || member.GroupId is null) ||
+                chosen.Select(member => member.GroupId).Distinct().ToArray() is not [Guid group] ||
+                current.Acquisitions.Resources.Count(member => member.GroupId == group) != chosen.Length ||
+                chosen.Where(member => member.Credential is not null).ToArray() is not [var owner] || owner.Credential is not { } intake)
+                return null;
+
+            var resources = selected.Select(member => member.Value).ToArray();
+            var managed = await db.CurrentResourceManagement.AsNoTracking().Where(row => row.Deployment == applied.DeploymentId &&
+                row.Environment == applied.EnvironmentRecordId && row.Application == applied.ApplicationRecordId && resources.Contains(row.Resource) &&
+                row.Origin == ResourceOrigin.Referenced && row.Authority == ResourceLifecycleAuthority.ConsumptionOnly).ToArrayAsync(token);
+            if (managed.Length != selected.Count || managed.Select(row => row.Resource).Distinct().Count() != selected.Count ||
+                managed.Select(row => row.SourceGeneration).Distinct().ToArray() is not [var generation] || generation > applied.Generation)
+                return null;
+            var original = generation == applied.Generation ? applied : await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(row =>
+                row.DeploymentId == applied.DeploymentId && row.Generation == generation, token);
+            if (original is null) return null;
+            var originalInputs = original.Inputs();
+            var originalMembers = originalInputs.Acquisitions.Resources.Where(member => member.GroupId == group).ToArray();
+            if (!originalMembers.SequenceEqual(chosen) || managed.Any(row => !ResourceContinuity.HasAcquisitionAuthority(row, originalInputs))) return null;
+            var prepared = await db.DirectPlanImportGroups.AsNoTracking().SingleOrDefaultAsync(row => row.Plan == original.PlanId && row.Group == group, token);
+            if (prepared is null || prepared.CredentiallessFormat is not null || prepared.CredentialResource != owner.Resource.Value ||
+                ResourceObservationInputsCodec.Decode(prepared.Input) is not { } frozen ||
+                !frozen.Equals(new ResourceObservationInputs(originalMembers.Select(member => new ResourceObservationMemberInput(member.Resource, member.Input!, member.Credential)))))
+                return null;
+            var stage = await PostgreSqlDurableDeploymentPlanner.ReadRequestCredentialAsync(db, intake.Id, token);
+            if (stage is null || stage.Request != group || stage.Environment != applied.EnvironmentRecordId || stage.Application != applied.ApplicationRecordId ||
+                stage.Resource != owner.Resource.Value || stage.Secret != Guid.Parse(intake.Reference.SecretId.ToString()) ||
+                stage.Version != Guid.Parse(intake.Reference.SecretVersionId.ToString()) || stage.InputSlot != selection.Slot ||
+                stage.ConfirmedReceipt is null || stage.CandidatePlan != original.PlanId ||
+                !preparation.MatchesPreparedInput(selection.Input, selection.Slot, frozen.Resources.ToDictionary(member => member.Resource, member => member.Input)))
+                return null;
+            // The ordinary locked BindAsync verifies the same original association, receipt and current credential before any candidate is persisted.
+            return owner.Resource;
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidDataException or InvalidOperationException or System.Text.Json.JsonException)
+        { return null; }
+    }
     internal static async Task<Binding?> BindAsync(ManifestCatalogDbContext db, DeploymentGenerationRow applied,
         ManifestLocalId resource, ProtectedCredentialReference candidate, CancellationToken token)
     {
         var management = await db.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(row =>
             row.Deployment == applied.DeploymentId && row.Environment == applied.EnvironmentRecordId &&
             row.Application == applied.ApplicationRecordId && row.Resource == resource.Value &&
-            row.Origin == ResourceOrigin.Imported && row.Authority == ResourceLifecycleAuthority.UseAndRetain, token);
+            row.Origin == ResourceOrigin.Referenced && row.Authority == ResourceLifecycleAuthority.ConsumptionOnly, token);
         if (management is null || management.SourceGeneration > applied.Generation) return null;
         var original = management.SourceGeneration == applied.Generation ? applied :
             await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == applied.DeploymentId &&
                 row.Generation == management.SourceGeneration, token);
         var inputs = original.Inputs();
         if (!ResourceContinuity.HasAcquisitionAuthority(management, inputs) ||
-            inputs.Acquisitions.Resource(resource) is not { Credential: { } intake, ImportGroupId: { } group }) return null;
+            inputs.Acquisitions.Resource(resource) is not { Credential: { } intake, GroupId: { } group }) return null;
         var graph = DurableOperationGraphCodec.Decode(original.GraphJson);
         if (graph.Nodes.Where(node => node.ResourceId == resource).ToArray() is not [var producer]) return null;
         var key = new DurableOperationKey(ApplicationDeploymentId.Parse(applied.DeploymentId.ToString()),

@@ -101,7 +101,12 @@ Use the existing observation and confirmation path for Reference. Support
 both an ordinary single target and a typed group such as a database and
 login. Confirm all members, credential ownership, reservations, outputs and
 evidence atomically. Never expose a partial group. Keep protected intake,
-expiry, correction, refresh, replay and restart checks. Validate effective
+expiry, correction, refresh, replay and restart checks. Explicit replacement
+uses the same acquisition selection and protected input as the original request,
+limited to one existing protected Reference group. The adapter must positively
+match the typed nonsecret input against frozen prepared evidence. Haby derives
+the exact Applied generation and ownership and requires ordinary Commit
+freshness and authority. Replacement never repeats acquisition. Validate effective
 Bindings before external reads as in [ADR-076](0076-direct-import-validation.md).
 
 A group may require protected application credentials or explicitly support
@@ -109,6 +114,22 @@ input without a dedicated credential. Respect separate system and delivery
 purposes under [ADR-067](0067-credentialless-import-and-shared-resource-delivery.md).
 A shared credential or static setting can contribute to one Resource's
 output without a synthetic account Resource.
+
+One Binding may select zero, one or several named shared ApplicationDelivery
+credentials alongside selected nonsecret Provider settings and a confirmed
+Resource output. The renderer declares its exact selection from normalized
+options. Each deferred field binds its own immutable Provider revision, slot,
+use and SecretRef version; the complete document is authorized before any
+material read. Reordering declarations has no meaning. Missing, revoked,
+ambiguous, system-only or cross-scope inputs cannot produce partial delivery.
+An exported Resource requires separate typed eligibility and authorization;
+its consumer chooses only explicitly eligible named capabilities.
+
+Use the effective nonsecret values and deferred references selected by each
+document for comparison under [ADR-079](0079-application-reconfiguration.md).
+An unrelated Provider setting, unselected secret version or pin-only refresh
+must not restart a recipient whose effective configuration is unchanged.
+Preview is read-only and an explicit ordinary reconfiguration remains required.
 
 Keep exact identity and sharing compatibility checks across modes. Shared
 use requires explicit adapter support and compatible participants. Export

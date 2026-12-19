@@ -19,9 +19,8 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
     private static readonly ResourceTypeId Type = ResourceTypeId.Create("sample.resource/v1");
     private static readonly ManifestLocalId Resource = ManifestLocalId.Create("existing");
     private static readonly ExternalOperationOutputIdentity Receipt = new("sample.observation/v1", "receipt");
-    private static readonly DurableActionExecutionKey ImportKey = new(new(Type, Provider) { Mode = ResourceAcquisitionMode.ImportUseAndRetain }, OperationContractId.Create("sample.import/v1"));
+    private static readonly DurableActionExecutionKey ImportKey = new(new(Type, Provider) { Mode = ResourceAcquisitionMode.Reference }, OperationContractId.Create("sample.import/v1"));
     private static readonly ConfigurationRendererId RendererId = ConfigurationRendererId.Create("sample.import-render/v1");
-    private static readonly ConfigurationFormatterId FormatterId = ConfigurationFormatterId.Create("sample.import-format/v1");
     private static readonly ManifestLocalId RendererImplementation = ManifestLocalId.Create("sample-import-v1");
     private sealed class Boundary { public int Observations; }
     public sealed record ImportInput(string Identity);
@@ -79,18 +78,19 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
             var document = await documents.MaterializeAsync(new(committed.DeploymentId, committed.Generation,
                 ManifestLocalId.Create("worker"), ManifestLocalId.Create("settings")), "tester", default);
             Assert.Equal(ConfigurationDocumentStatus.Created, document.Status);
-            var deferred = Assert.IsType<ConfigurationDeferredValue>(Assert.IsType<ConfigurationObject>(document.Revision!.Tree).Members["Resource"]);
-            Assert.Equal(FormatterId, deferred.Formatter);
-            Assert.Equal(new ConfigurationString("external-42"), deferred.Arguments.Members["identity"]);
+            var delivered = Assert.IsType<ConfigurationObject>(Assert.IsType<ConfigurationObject>(document.Revision!.Tree).Members["Resource"]);
+            Assert.Equal(new ConfigurationString("external-42"), delivered.Members["identity"]);
         }
         await using (var verify = Services(connection, boundary))
         await using (var db = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
         {
             var managed = await db.ResourceManagement.AsNoTracking().SingleAsync();
-            Assert.Equal(ResourceOrigin.Imported, managed.Origin);
-            Assert.Equal(ResourceLifecycleAuthority.UseAndRetain, managed.Authority);
+            Assert.Equal(ResourceOrigin.Referenced, managed.Origin);
+            Assert.Equal(ResourceLifecycleAuthority.ConsumptionOnly, managed.Authority);
             Assert.Equal(1, managed.SourceGeneration);
             Assert.Single(await db.OperationOutputs.AsNoTracking().ToArrayAsync());
+            Assert.Single(await db.ResourceIdentityClaims.AsNoTracking().ToArrayAsync());
+            Assert.Empty(await db.ProviderResourceReservations.AsNoTracking().ToArrayAsync());
             Assert.NotNull((await db.DurableOperationAttempts.AsNoTracking().SingleAsync()).DispatchedAt);
             Assert.Empty(await db.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync());
         }
@@ -143,22 +143,22 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
         await using (var act = Services(connection, boundary))
         {
             var planner = act.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-            ValueTask<DurablePlanResult> Propose(ResourceImportIntent input) =>
+            ValueTask<DurablePlanResult> Propose(ResourceObservationInputs input) =>
                 planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default,
                     preparedImports: [(new(Guid.CreateVersion7(), environment, revision, null, input)
                     { Credentialless = true, CredentiallessInputFormat = "sample.import-input/v1" }, null)],
                     mode: DeploymentAdmissionMode.ResourceOnly);
-            var invalid = new ResourceImportIntent([new(ManifestLocalId.Create("other"), new("sample.import-input/v1", "{}"))]);
+            var invalid = new ResourceObservationInputs([new(ManifestLocalId.Create("other"), new("sample.import-input/v1", "{}"))]);
             Assert.Equal(DurablePlanStatus.InvalidInput, (await Propose(invalid)).Status);
-            var invalidPayload = new ResourceImportIntent([new(Resource, new("sample.import-input/v1", "{\"Identity\":\"external-42\",\"unknown\":true}"))]);
+            var invalidPayload = new ResourceObservationInputs([new(Resource, new("sample.import-input/v1", "{\"Identity\":\"external-42\",\"unknown\":true}"))]);
             Assert.Equal(DurablePlanStatus.UnsupportedShape, (await Propose(invalidPayload)).Status);
-            var intent = new ResourceImportIntent([new(Resource, new("sample.import-input/v1", "{\"Identity\":\"external-42\"}"))]);
+            var intent = new ResourceObservationInputs([new(Resource, new("sample.import-input/v1", "{\"Identity\":\"external-42\"}"))]);
             var planned = await Propose(intent);
             Assert.Equal(DurablePlanStatus.Planned, planned.Status);
             var frozenImport = planned.Plan!.Inputs.Acquisitions.Resource(Resource);
-            Assert.Equal(ResourceAcquisitionMode.ImportUseAndRetain, frozenImport.Mode);
+            Assert.Equal(ResourceAcquisitionMode.Reference, frozenImport.Mode);
             Assert.Equal(Assert.Single(intent.Resources).Input, frozenImport.Input);
-            Assert.NotNull(frozenImport.ImportGroupId);
+            Assert.NotNull(frozenImport.GroupId);
             Assert.Null(frozenImport.Credential);
             Assert.Equal(ImportKey, Assert.Single(planned.Plan.Inputs.Configuration!.RenderPins).ProducerAction);
             Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(planned.Plan.Id, default));
@@ -177,24 +177,31 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
         var (committed, _, _) = await PrepareImportAsync(connection, boundary);
         var key = new DurableOperationKey(committed.DeploymentId, committed.Generation, OperationId.Create("verify-existing"));
         Guid attempt;
+        DurableOperation operation;
         await using (var dispatch = Services(connection, boundary))
         {
             var journal = dispatch.GetRequiredService<IDurableOperationJournal>();
             attempt = Assert.IsType<DurableBeginAttemptResult.Started>(await journal.TryBeginAttemptAsync(key, DateTimeOffset.UtcNow, default)).AttemptId;
             Assert.IsType<DurableMarkerResult.Committed>(await journal.TryCommitDispatchMarkerAsync(key, attempt, DateTimeOffset.UtcNow, default));
             Assert.False(await journal.TryRecordSuccessAsync(key, attempt, DateTimeOffset.UtcNow, default));
+            operation = (await journal.FindAsync(key, default))!;
         }
         await using (var corruption = Services(connection, boundary))
         await using (var db = await corruption.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
             await db.Database.ExecuteSqlRawAsync("UPDATE resource_management SET origin = 'Provisioned', authority = 'Provisioned'");
         await using (var restart = Services(connection, boundary))
         {
-            Assert.False(await restart.GetRequiredService<IExternalOperationOutputs>().CompleteAsync(key, attempt,
-                new(Receipt.Contract, Receipt.Key, "external-42"), DateTimeOffset.UtcNow, default));
+            var outcome = await restart.GetRequiredService<IResourceObservationAcceptance>().CompleteAsync(new(
+                [new(key, attempt, new(Receipt.Contract, Receipt.Key, "external-42"))], [],
+                [Claim(operation.ProviderInstance, operation.Environment, operation.Application)],
+                new("haby.import-observation/v1", "{}")), DateTimeOffset.UtcNow, default);
+            Assert.False(outcome.IsSuccess);
         }
         await using var verify = Services(connection, boundary);
         await using var verification = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Empty(await verification.OperationOutputs.AsNoTracking().ToArrayAsync());
+        Assert.Empty(await verification.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
+        Assert.Empty(await verification.ResourceIdentityClaims.AsNoTracking().ToArrayAsync());
         Assert.Null((await verification.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
     }
 
@@ -228,9 +235,9 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
         }
     }
 
-    private static ConfigurationFormatterCatalog Formatting() => new([new FormatDefinition()], [new(RendererImplementation, FormatterId)]);
-    private static ConfigurationRenderingCatalog Rendering() => new([new RenderDefinition()], [new Renderer()], Formatting(), [new Formatter()]);
-    private sealed record RenderDefinition() : ConfigurationRendererContract(RendererId, Type, Receipt.Contract, Receipt.Key, ImportKey, FormatterId)
+    private static ConfigurationFormatterCatalog Formatting() => new([], []);
+    private static ConfigurationRenderingCatalog Rendering() => new([new RenderDefinition()], [new Renderer()], Formatting(), []);
+    private sealed record RenderDefinition() : ConfigurationRendererContract(RendererId, Type, Receipt.Contract, Receipt.Key, ImportKey, null)
     {
         public override ConfigurationObject Defaults => new([]);
         public override bool ValidateOptions(ConfigurationObject options, bool complete) => options.Members.Count == 0;
@@ -242,21 +249,8 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
         public ManifestLocalId Identity => RendererImplementation;
         public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject settings) =>
             output == new ExternalOperationOutput(Receipt.Contract, Receipt.Key, "external-42")
-                ? new(new ConfigurationDeferredValue(FormatterId, new(new Dictionary<string, ConfigurationValue> { ["identity"] = new ConfigurationString("external-42") }))) : null;
+                ? new(new ConfigurationObject(new Dictionary<string, ConfigurationValue> { ["identity"] = new ConfigurationString("external-42") })) : null;
     }
-    private sealed record FormatDefinition() : ConfigurationFormatterContract(FormatterId)
-    {
-        public override bool ValidateArguments(ConfigurationObject arguments) => arguments.Members.Count == 1 &&
-            arguments.Members.GetValueOrDefault("identity") is ConfigurationString { Value: "external-42" };
-    }
-    private sealed class Formatter : IConfigurationFormatter
-    {
-        public ConfigurationFormatterId Contract => FormatterId;
-        public ManifestLocalId Identity => RendererImplementation;
-        public ConfidentialConfigurationValue? Format(ConfigurationObject arguments, ReadOnlySpan<char> material) =>
-            new FormatDefinition().ValidateArguments(arguments) ? new("external-42") : null;
-    }
-
     private sealed class AcceptPreflight : IProviderRevisionPreflight
     {
         public ValueTask<ProviderPreflightResult> CheckAsync(EnvironmentRecordId environment, ProviderAliasBinding target, CancellationToken cancellationToken) =>
@@ -264,7 +258,7 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
     }
 
     private sealed class ImportHandler(IDurableOperationJournal journal, IResourceObservationAcceptance outputs, Boundary boundary)
-        : IDurableActionAdmissionHandler, IDurableActionHandler, IDurableResourceReusePolicy, IDurableResourceRetentionPolicy
+        : IDurableActionAdmissionHandler, IReadOnlyResourceObservationHandler, IDurableResourceReusePolicy, IDurableResourceRetentionPolicy
     {
         public DurableActionExecutionKey Key => ImportKey;
         public bool RequiresExternalOutput => true;
@@ -276,7 +270,7 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
             catch (JsonException) { return null; }
         }
         public bool Validate(ResourceOperationInputs inputs) =>
-            inputs.Owned.Acquisition is { Mode: ResourceAcquisitionMode.ImportUseAndRetain, Input: { } input } && Decode(input)?.Identity == "external-42";
+            inputs.Owned.Acquisition is { Mode: ResourceAcquisitionMode.Reference, Input: { } input } && Decode(input)?.Identity == "external-42";
         public IReadOnlyList<DurableOperationNode> Plan(ResourceOperationInputs inputs)
         {
             var resourceId = inputs.Resource;
@@ -297,7 +291,8 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
             Assert.IsType<DurableMarkerResult.Committed>(await journal.TryCommitDispatchMarkerAsync(operation.Key, started.AttemptId, DateTimeOffset.UtcNow, cancellationToken));
             Interlocked.Increment(ref boundary.Observations);
             Assert.True((await outputs.CompleteAsync(new([new(operation.Key, started.AttemptId,
-                new(Receipt.Contract, Receipt.Key, "external-42"))], [], [], new("haby.import-observation/v1", "{}")), DateTimeOffset.UtcNow, cancellationToken)).IsSuccess);
+                new(Receipt.Contract, Receipt.Key, "external-42"))], [], [Claim(operation.ProviderInstance, operation.Environment, operation.Application)],
+                new("haby.import-observation/v1", "{}")), DateTimeOffset.UtcNow, cancellationToken)).IsSuccess);
             return new(DurableExecutionOutcome.Succeeded, await journal.FindAsync(operation.Key, cancellationToken));
         }
     }
@@ -308,10 +303,15 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
             ValueTask.FromResult(original.Node.Action == ImportKey && receipt.Evidence == new DurableActionPayload("haby.import-observation/v1", "{}")
                 ? ResourceReuseValidationStatus.Confirmed : ResourceReuseValidationStatus.InputUnavailable);
     }
-    private sealed class ImportOutput : IResourceObservationOutputContract
+    private static ProviderResourceReservation Claim(ProviderInstanceId provider, EnvironmentRecordId environment, ApplicationRecordId owner) =>
+        new(provider, environment, owner, Resource, "sample.identity", "external-42");
+
+    private sealed class ImportOutput : IResourceReferenceOutputContract
     {
         public bool ValidateObservationEvidence(AcceptedOperation accepted, DurableActionPayload evidence) =>
             accepted.Node.Action == ImportKey && evidence == new DurableActionPayload("haby.import-observation/v1", "{}");
+        public bool ValidateReferenceIdentities(AcceptedOperation accepted, IReadOnlyList<ProviderResourceReservation> identities) =>
+            identities is [var identity] && identity == Claim(accepted.Provider.Instance, accepted.Inputs.Environment, accepted.Inputs.Revision.ApplicationRecordId);
         public DurableActionExecutionKey Producer => ImportKey;
         public ExternalOperationOutputIdentity Identity => Receipt;
         public bool Validate(DurableOperationNode node, ExternalOperationOutput output) => node.Action == ImportKey && output == new ExternalOperationOutput(Receipt.Contract, Receipt.Key, "external-42");

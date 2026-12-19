@@ -13,7 +13,7 @@ internal static class ImportAdapter
 {
     internal static readonly ResourceTypeId Resource = ResourceTypeId.Create("sample.import/v1");
     internal static readonly ProviderAdapterKey Provider = new("sample.service/v1", "sample.service.configuration/v1", "sample.service.impl/v1");
-    internal static readonly DurableActionExecutionKey Action = new(new(Resource, Provider) { Mode = ResourceAcquisitionMode.ImportUseAndRetain }, OperationContractId.Create("sample.import-verify/v1"));
+    internal static readonly DurableActionExecutionKey Action = new(new(Resource, Provider) { Mode = ResourceAcquisitionMode.Reference }, OperationContractId.Create("sample.import-verify/v1"));
     internal static readonly ExternalOperationOutputIdentity Output = new("sample.import-access/v1", "access");
     internal static readonly ConfigurationRendererId Renderer = ConfigurationRendererId.Create("sample.import-json/v1");
     internal static readonly ConfigurationFormatterId Formatter = ConfigurationFormatterId.Create("sample.import-format/v1");
@@ -24,7 +24,7 @@ internal static class ImportAdapter
     {
         services.AddSingleton(new ResourceTypeDefinition(Resource, """{"type":"object","additionalProperties":false}""", OptionsSchema));
         services.AddSingleton(new OutputContractDefinition(OutputContractId.Create(Output.Contract), OptionsSchema));
-        services.AddSingleton<IResourceImportPreparer, Preparer>();
+        services.AddSingleton<IResourceAcquisitionPreparer, Preparer>();
         services.AddSingleton<Handler>();
         services.AddSingleton<IDurableActionAdmissionHandler>(p => p.GetRequiredService<Handler>());
         services.AddSingleton<IDurableActionHandler>(p => p.GetRequiredService<Handler>());
@@ -46,8 +46,8 @@ internal static class ImportAdapter
     }
     private static ProtectedCredentialReference? Credential(ResourceOperationInputs inputs, ManifestLocalId resource)
     {
-        var request = inputs.Owned.Acquisition.ImportGroupId;
-        return inputs.Members.Values.Select(member => member.Acquisition).SingleOrDefault(x => x.ImportGroupId == request && x.Credential is not null)?.Credential;
+        var request = inputs.Owned.Acquisition.GroupId;
+        return inputs.Members.Values.Select(member => member.Acquisition).SingleOrDefault(x => x.GroupId == request && x.Credential is not null)?.Credential;
     }
     private static Access AccessFor(AcceptedOperation own, SampleConfiguration config) => new(own.Inputs.Environment.ToString(),
         own.Inputs.Revision.ApplicationRecordId.ToString(), own.Node.ResourceId.Value, own.Provider.Instance.ToString(), own.Provider.Configuration.Value,
@@ -71,45 +71,31 @@ internal static class ImportAdapter
     internal sealed record Access(string Environment, string Application, string Resource, string Provider, long Revision, string Endpoint, string Secret, string Version);
     internal sealed record Observed(string Environment, string Application, string Provider, long Revision, string Identity, string[] Operations);
 
-    private sealed class Preparer(IProviderAliasResolver aliases) : IResourceImportPreparer
+    private sealed class Preparer(IProviderAliasResolver aliases) : IResourceAcquisitionPreparer
     {
         public string InputFormat => "sample.import-names/v1";
-        public ImportCredentialSlot CredentialSlot => new("application-password", SecretPurpose.ApplicationLogin);
-        public bool MatchesPreparedRequest(ResourceImportPreparationRequest request, PreparedResourceImportGroup binding)
-        {
-            try
-            {
-                var names = JsonSerializer.Deserialize(request.Input.Json, ImportJson.Default.Names);
-                return names is { Identity: "sample-service" } &&
-                    binding is { Credentialless: false, CredentialResource: { } credentialResource } &&
-                    credentialResource.Value == names.Resource &&
-                    binding.Input.Resources.Select(x => x.Resource.Value).ToHashSet(StringComparer.Ordinal).SetEquals(names.Companion is null ? [names.Resource] : [names.Resource, names.Companion]) &&
-                    binding.Input.Resources.All(member => Read(member.Input) is { } input && input.Resource == member.Resource.Value &&
-                        input.CredentialResource == names.Resource && input.Environment == binding.Environment.ToString());
-            }
-            catch (JsonException) { return false; }
-        }
-        public async ValueTask<ResourceImportPreparationResult> PrepareAsync(ResourceImportPreparationRequest request, IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
+        public AcquisitionCredentialSlot CredentialSlot => new("application-password", SecretPurpose.ApplicationLogin);
+        public async ValueTask<ResourceAcquisitionPreparationResult> PrepareAsync(ResourceAcquisitionPreparationRequest request, IReadOnlyDictionary<ManifestLocalId, NormalizedResource> resources, CancellationToken token)
         {
             Names? names;
             try { names = JsonSerializer.Deserialize(request.Input.Json, ImportJson.Default.Names); }
-            catch (Exception error) when (error is JsonException or ArgumentException) { return new(ResourceImportPreparationStatus.InvalidInput); }
+            catch (Exception error) when (error is JsonException or ArgumentException) { return new(ResourceAcquisitionPreparationStatus.InvalidInput); }
             if (names is not { Identity: "sample-service" } || Local(names.Resource) is not { } owner || !resources.TryGetValue(owner, out var resource) || resource.Type != Resource)
-                return new(ResourceImportPreparationStatus.ImportNotSupported);
+                return new(ResourceAcquisitionPreparationStatus.UnsupportedMode);
             var selected = await aliases.ResolveAsync(request.Environment, resource.ProviderRef, token);
-            if (selected is null || selected.ImplementationId != Provider.ImplementationId) return new(ResourceImportPreparationStatus.ProviderUnavailable);
+            if (selected is null || selected.ImplementationId != Provider.ImplementationId) return new(ResourceAcquisitionPreparationStatus.ProviderUnavailable);
             var ids = (names.Companion is null ? new[] { names.Resource } : new[] { names.Resource, names.Companion }).Select(Local).ToArray();
-            if (ids.Any(id => id is null)) return new(ResourceImportPreparationStatus.InvalidInput);
+            if (ids.Any(id => id is null)) return new(ResourceAcquisitionPreparationStatus.InvalidInput);
             var group = ids.OfType<ManifestLocalId>().ToArray();
             if (group.Distinct().Count() != group.Length || group.Any(id => !resources.TryGetValue(id, out var member) || member.Type != Resource || member.ProviderRef != resource.ProviderRef))
-                return new(ResourceImportPreparationStatus.ImportNotSupported);
-            return new(ResourceImportPreparationStatus.Prepared, new(request.RequestId, request.Environment, request.Revision, ManifestLocalId.Create(names.Resource),
-                new(group.Select(id => new ResourceImportRequest(id, new("sample.import-input/v1", JsonSerializer.Serialize(new Input(names.Identity, id.Value,
+                return new(ResourceAcquisitionPreparationStatus.UnsupportedMode);
+            return new(ResourceAcquisitionPreparationStatus.Prepared, new(request.RequestId, request.Environment, request.Revision, ManifestLocalId.Create(names.Resource),
+                new(group.Select(id => new ResourceObservationMemberInput(id, new("sample.import-input/v1", JsonSerializer.Serialize(new Input(names.Identity, id.Value,
                     request.Environment.ToString(), selected.Binding.InstanceId.ToString(), selected.Binding.RevisionNumber.Value, selected.ImplementationId, names.Resource), ImportJson.Default.Input)))))));
         }
     }
 
-    private sealed class Evidence(Codec codec) : IResourceObservationOutputContract
+    private sealed class Evidence(Codec codec) : IResourceReferenceOutputContract
     {
         public DurableActionExecutionKey Producer => Action;
         public ExternalOperationOutputIdentity Identity => Output;
@@ -119,9 +105,11 @@ internal static class ImportAdapter
             value.Revision == node.References.ConfigurationRevision.Value;
         public bool ValidatePublicationMetadata(DurableOperationKey key, AcceptedOperation accepted, ExternalOperationOutput output,
             IReadOnlyList<ConfirmedOperationOutput> sources, PreparedProviderConfiguration configuration, IReadOnlyCollection<ProviderResourceReservation> reservations) =>
-            Validate(accepted.Node, output) && output.Payload == JsonSerializer.Serialize(AccessFor(accepted, codec.DecodeTyped(configuration.PayloadJson)), ImportJson.Default.Access) &&
-            reservations.Count(x => x.ProviderInstanceId == accepted.Provider.Instance && x.EnvironmentRecordId == accepted.Inputs.Environment && x.ApplicationRecordId == accepted.Inputs.Revision.ApplicationRecordId &&
-                x.ResourceLocalId == accepted.Node.ResourceId && x.Namespace == "sample.import" && x.Value == Read(accepted.Node.Input)!.Identity + "." + accepted.Node.ResourceId.Value) == 1;
+            Validate(accepted.Node, output) && output.Payload == JsonSerializer.Serialize(AccessFor(accepted, codec.DecodeTyped(configuration.PayloadJson)), ImportJson.Default.Access);
+        public bool ValidateReferenceIdentities(AcceptedOperation accepted, IReadOnlyList<ProviderResourceReservation> identities) =>
+            Read(accepted.Node.Input) is { } input && identities.Count == 1 && identities[0] == new ProviderResourceReservation(
+                accepted.Provider.Instance, accepted.Inputs.Environment, accepted.Inputs.Revision.ApplicationRecordId, accepted.Node.ResourceId,
+                "sample.import", input.Identity + "." + accepted.Node.ResourceId.Value);
         public bool ValidateReuse(DurableOperationKey key, AcceptedOperation accepted, ExternalOperationOutput output,
             IReadOnlyList<ConfirmedOperationOutput> sources, PreparedProviderConfiguration configuration, IReadOnlyCollection<ProviderResourceReservation> reservations) =>
             ValidatePublicationMetadata(key, accepted, output, sources, configuration, reservations);
@@ -155,7 +143,7 @@ internal static class ImportAdapter
 
     private sealed class Handler(IDurableOperationJournal journal, IExternalOperationOutputs outputs, IResourceObservationAcceptance acceptance,
         IProviderConfigurationStore configurations, IProtectedApplicationCredentialIntake credentials, TimeProvider clock) :
-        IDurableActionAdmissionHandler, IDurableResourcePlanComposer, IReadOnlyResourceImportHandler, IDurableResourceReusePolicy, IDurableResourceAdditionPolicy
+        IDurableActionAdmissionHandler, IDurableResourcePlanComposer, IReadOnlyResourceObservationHandler, IDurableResourceReusePolicy, IDurableResourceAdditionPolicy
     {
         public DurableActionExecutionKey Key => Action;
         public bool RequiresExternalOutput => true;
@@ -183,13 +171,13 @@ internal static class ImportAdapter
         {
             var before = accepted.Owned.Declaration;
             var after = target.Owned.Declaration;
-            return target.Owned.Acquisition.Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
+            return target.Owned.Acquisition.Mode == ResourceAcquisitionMode.Reference &&
                 before.Type == after.Type && before.ProviderRef == after.ProviderRef &&
                 before.DeletionPolicy == after.DeletionPolicy && before.Properties.Equals(after.Properties);
         }
         public bool CanAdd(ResourceOperationInputs target, IReadOnlySet<ManifestLocalId> existingMembers,
             PreparedProviderConfiguration configuration) =>
-            !existingMembers.Contains(target.Resource) && target.Owned.Acquisition.Mode == ResourceAcquisitionMode.ImportUseAndRetain &&
+            !existingMembers.Contains(target.Resource) && target.Owned.Acquisition.Mode == ResourceAcquisitionMode.Reference &&
             Validate(target, configuration);
         public async ValueTask<DurableExecutionResult> ExecuteAsync(DurableOperation operation, CancellationToken token)
         {
@@ -232,6 +220,7 @@ internal static class ImportAdapter
 
     private sealed record RenderContract() : ConfigurationRendererContract(Renderer, ImportAdapter.Resource, Output.Contract, Output.Key, Action, ImportAdapter.Formatter)
     {
+        public override bool SupportsProtectedReferenceCredential(DurableActionExecutionKey producer) => producer == ProducerAction;
         public override ConfigurationObject Defaults => new(new Dictionary<string, ConfigurationValue> { ["label"] = new ConfigurationString("default") });
         public override bool ValidateOptions(ConfigurationObject options, bool complete) => (!complete || options.Members.Count == 1) &&
             options.Members.All(x => x.Key == "label" && x.Value is ConfigurationString { Value.Length: > 0 and <= 32 });

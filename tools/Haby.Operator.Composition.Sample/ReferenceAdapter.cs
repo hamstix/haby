@@ -200,6 +200,8 @@ internal static class ReferenceAdapter
 
     private sealed record RenderContract() : ConfigurationRendererContract(Renderer, ReferenceAdapter.Resource, Output.Contract, Output.Key, Action, ReferenceAdapter.Formatter)
     {
+        public override IReadOnlyList<string> SharedApplicationDeliverySlots(DurableActionExecutionKey producer, ConfigurationObject options) =>
+            SupportsProducer(producer) ? ["application"] : [];
         public override ConfigurationObject Defaults => new(new Dictionary<string, ConfigurationValue> { ["label"] = new ConfigurationString("default") });
         public override bool ValidateOptions(ConfigurationObject options, bool complete) => (!complete || options.Members.Count == 1) &&
             options.Members.All(x => x.Key == "label" && x.Value is ConfigurationString { Value.Length: > 0 and <= 32 });

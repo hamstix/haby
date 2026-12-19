@@ -7,7 +7,7 @@ namespace Haby.Application;
 internal sealed record ApplicationExportSource(ApplicationId Owner, ManifestLocalId Export, OutputContractId Contract,
     ManifestLocalId? AccessProfile, ManifestRevisionRef Revision, DeploymentGeneration AppliedGeneration,
     DurableOperationKey Producer, ManifestLocalId Resource, DurableActionExecutionKey Action, string OutputKey,
-    Guid Attempt, Guid Association, SharedCredentialScope Delivery, string OutputFingerprint)
+    Guid Attempt, Guid Association, SharedApplicationDelivery Delivery, string OutputFingerprint)
 {
     internal string? EffectivePayload { get; init; }
 
@@ -33,7 +33,7 @@ internal sealed record ApplicationExportSource(ApplicationId Owner, ManifestLoca
             Delivery = current.Delivery,
             EffectivePayload = current.EffectivePayload
         }) == current && Revision.ApplicationRecordId == current.Revision.ApplicationRecordId &&
-        Delivery.Environment == current.Delivery.Environment && Delivery.Provider == current.Delivery.Provider && Delivery.Slot == current.Delivery.Slot;
+        Delivery.Environment == current.Delivery.Environment && Delivery.Provider == current.Delivery.Provider && Delivery.Scopes.Select(scope => scope.Slot).SequenceEqual(current.Delivery.Scopes.Select(scope => scope.Slot));
 
     internal ExternalOperationOutput? Apply(ExternalOperationOutput original) => Matches(original)
         ? EffectivePayload is null ? original : original with { Payload = EffectivePayload }

@@ -17,14 +17,14 @@ namespace Haby.PostgreSql.IntegrationTests;
 [Collection("Catalog database group")]
 public sealed class OperatorImportRequestPersistenceTests(CatalogServerFixture fixture) : CatalogTestCase(fixture)
 {
-    private static async Task<PreparedResourceImportGroup> ArrangeHistoricalInput(string connection)
+    private static async Task<PreparedResourceAcquisitionGroup> ArrangeHistoricalInput(string connection)
     {
         await using var services = Services(connection);
         var environment = await services.GetRequiredService<ISecretStore>().CreateEnvironmentAsync(EnvironmentId.Create("pilot"), default);
         var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
             services.GetRequiredService<IManifestImportStore>(), new([PostgreSqlDatabaseContract.Definition, PostgreSqlApplicationLoginContract.Definition], [], [], []),
             TimeProvider.System).ExecuteAsync(PostgreSqlPairPlanningTests.Bytes(PostgreSqlPairPlanningTests.Example()), "manifest-author")).ManifestRevisionRef;
-        var input = PostgreSqlImportContracts.Encode(new("db", "app-login", "existing_database", 123, "app_login", 124, "public", 125, 125));
+        var input = new DurableActionPayload("haby.postgresql.existing-pair/v1", """{"databaseResource":"db","loginResource":"app-login","databaseName":"existing_database","databaseOid":123,"loginName":"app_login","loginOid":124,"schema":"public","schemaOid":125,"publicSchemaOid":125}""");
         return new(Guid.NewGuid(), environment, revision, ManifestLocalId.Create("app-login"),
             new([new(ManifestLocalId.Create("db"), input), new(ManifestLocalId.Create("app-login"), input)]));
     }
@@ -32,7 +32,7 @@ public sealed class OperatorImportRequestPersistenceTests(CatalogServerFixture f
     private static SecretMaterial Password() => new(Encoding.UTF8.GetBytes(Guid.NewGuid().ToString() + ";existing"));
 
     [Fact]
-    public async Task Additive_migration_preserves_previous_private_stage_and_import_changeset()
+    public async Task Superseded_private_stage_and_changeset_refuse_without_mutation()
     {
         var connection = await CreateDatabaseAsync("operator_upgrade_");
         await using (var previous = Services(connection))
@@ -51,7 +51,7 @@ public sealed class OperatorImportRequestPersistenceTests(CatalogServerFixture f
         var secret = Guid.Parse(staged.Reference.SecretId.ToString());
         var version = Guid.Parse(staged.Reference.SecretVersionId.ToString());
         var change = Guid.CreateVersion7();
-        var intent = ResourceImportIntentCodec.Encode(binding.Attach(staged));
+        var intent = ResourceObservationInputsCodec.Encode(binding.Attach(staged));
         string[] previousMigrations;
         var created = DateTimeOffset.UtcNow;
         await using (var previous = Services(connection))

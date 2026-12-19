@@ -31,9 +31,11 @@ internal sealed record CliPlanDescription(string Status, CliIntendedAction? Acti
 internal sealed record CliIntendedAction(string Kind, string ResourceId, string ResourceType,
     CliIntendedActionTarget Target);
 internal sealed record CliIntendedActionTarget(string Name);
+internal sealed record CliAcquisitionModeRefusal(string ResourceId, bool ReferenceAvailable);
 internal sealed record CliPlanningData(CliPlan? Plan)
 {
     public string[] ConfigurationErrorCodes { get; init; } = [];
+    public CliAcquisitionModeRefusal? AcquisitionModeRefusal { get; init; }
 }
 
 internal static partial class PlanningPresentation
@@ -60,7 +62,7 @@ internal static partial class PlanningPresentation
         PlanningStatus.PlanInputUnavailable => "planInputUnavailable",
         PlanningStatus.DeploymentPending => "deploymentPending",
         PlanningStatus.NoAppliedDeployment => "noAppliedDeployment",
-        PlanningStatus.ImportNotSupported => "importNotSupported",
+        PlanningStatus.AdoptNotSupported => "adoptNotSupported",
         PlanningStatus.ReferenceNotSupported => "referenceNotSupported",
         _ => throw new InvalidDataException("Unknown server outcome.")
     };
@@ -82,6 +84,8 @@ internal static partial class PlanningPresentation
                 "parameter.assignment.incompatible" or "parameter.value.required" or
                 "render.projection.invalid-path" or "render.projection.template-collision" or "render.projection.path-conflict")))
             throw new InvalidDataException("Invalid configuration refusal metadata.");
+        if (reply.AcquisitionModeRefusal is { } refusal && (reply.Status != PlanningStatus.ProviderCapabilityMismatch || reply.Plan is not null ||
+            !ProfilePresentation.ValidProfileId(refusal.ResourceId))) throw new InvalidDataException("Invalid acquisition refusal metadata.");
         // Reading an existing immutable Plan succeeds even when checking it would reject execution.
         if (command == "plan get" && reply.Plan is not null) return CliApplication.Success;
         return reply.Status is PlanningStatus.Created or PlanningStatus.Found or PlanningStatus.Planned or PlanningStatus.Current
@@ -118,7 +122,10 @@ internal static partial class PlanningPresentation
                 : throw new InvalidDataException("Invalid Application export preview.")).ToArray(),
             RequiresSeparateWorkloadAdvance = plan.RequiresSeparateWorkloadAdvance
         })
-    { ConfigurationErrorCodes = reply.ConfigurationErrorCodes.ToArray() };
+    {
+        ConfigurationErrorCodes = reply.ConfigurationErrorCodes.ToArray(),
+        AcquisitionModeRefusal = reply.AcquisitionModeRefusal is { } refusal ? new(refusal.ResourceId, refusal.ReferenceAvailable) : null
+    };
 
     private static CliWorkloadAcquisition[]? WorkloadAcquisitions(IReadOnlyCollection<AcquisitionPayload> payloads)
     {
@@ -199,6 +206,8 @@ internal sealed partial class CliTextPresenter
         var data = PlanningPresentation.Data(reply);
         _output.WriteLine(PlanningPresentation.Outcome(reply.Status));
         foreach (var code in data.ConfigurationErrorCodes) _output.WriteLine(code);
+        if (data.AcquisitionModeRefusal is { } refusal)
+            _output.WriteLine($"Provision is unavailable for Resource {refusal.ResourceId}.{(refusal.ReferenceAvailable ? " Explicit Reference is registered; its own validation still applies." : "")}");
         if (data.Plan is { } plan)
         {
             _output.WriteLine($"Plan: {plan.PlanId}");
