@@ -89,7 +89,13 @@ producer action. For each explicitly supported Provision, Adopt or Reference
 action, override `SharedApplicationDeliverySlots(producer, options)` to return
 only the exact named Provider ApplicationDelivery slots selected by normalized
 options. The default capability is empty. The selection may contain zero, one
-or several names.
+or several names. When selection depends on the Provider configuration, declare
+only the required non-secret facts with `SharedApplicationDeliveryFactNames`.
+Project those facts from the exact selected revision with the Provider codec's
+`SharedDeliveryFacts` method and implement the three-argument slot selector.
+The canonical render pin freezes these facts and the selected names. Implement
+the renderer overload receiving the exact selected slots to build only those
+confidential fields. See [Provider authoring](provider-authoring.md).
 
 The renderer projects confirmed output and selected pinned settings into a
 structured fragment. Each confidential field is its own deferred node, with one

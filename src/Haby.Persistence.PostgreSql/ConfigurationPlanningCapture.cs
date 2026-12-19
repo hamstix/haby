@@ -81,19 +81,21 @@ internal static class ConfigurationPlanningCapture
     internal static async Task<(ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion)> CaptureAsync(
         ManifestCatalogDbContext context, EnvironmentMetadata environment, ManifestRevisionRef revision,
         NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null,
-        IReadOnlyList<ApplicationExportSource>? exports = null)
+        IReadOnlyList<ApplicationExportSource>? exports = null,
+        Func<ManifestLocalId, ApplicationExportSource?, PreparedProviderConfiguration?>? provider = null)
     {
-        var (snapshot, expansion, _) = await CaptureWithParameterTokenAsync(context, environment, revision, manifest, token, rendering, frozenPins, producers, exports);
+        var (snapshot, expansion, _) = await CaptureWithParameterTokenAsync(context, environment, revision, manifest, token, rendering, frozenPins, producers, exports, provider);
         return (snapshot, expansion);
     }
 
     internal static async Task<(ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion, AssignmentToken? ParameterToken)> CaptureWithParameterTokenAsync(
         ManifestCatalogDbContext context, EnvironmentMetadata environment, ManifestRevisionRef revision,
         NormalizedApplicationManifest manifest, CancellationToken token, ConfigurationRenderingCatalog rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null,
-        IReadOnlyList<DurableOperationNode>? producers = null, IReadOnlyList<ApplicationExportSource>? exports = null)
+        IReadOnlyList<DurableOperationNode>? producers = null, IReadOnlyList<ApplicationExportSource>? exports = null,
+        Func<ManifestLocalId, ApplicationExportSource?, PreparedProviderConfiguration?>? provider = null)
     {
         var (resolved, expansion, parameterToken) = await ResolveAsync(context, environment, revision, manifest, exports, token);
-        var result = resolved is null ? (Snapshot: (ConfigurationPlanningSnapshot?)null, Expansion: expansion) : ConfigurationPlanningSnapshot.Bind(resolved, rendering, frozenPins, producers);
+        var result = resolved is null ? (Snapshot: (ConfigurationPlanningSnapshot?)null, Expansion: expansion) : ConfigurationPlanningSnapshot.Bind(resolved, rendering, frozenPins, producers, provider: provider);
         if (result.Snapshot is { Exports.Count: > 0 } snapshot &&
             !await PostgreSqlConfigurationApplicationAuthorization.HasExportUsesAsync(context, environment.RecordId, snapshot, token))
             throw new InvalidDataException("Selected Application export delivery authority unavailable.");

@@ -146,6 +146,12 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
         var connectionItems = relevant.Where(item => item.Snapshot.Exports.Count != 0 || item.Snapshot.Manifest.Spec.Exports.Count != 0 ||
             item.Inputs.Providers.Entries.Values.Any(pin => !SameProvider(pin, aliasIndex.GetValueOrDefault(pin.Alias.Value))) || item.Snapshot.RenderPins.Any(pin => pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference || pin.SharedApplicationDeliverySlots.Length != 0)).ToArray();
         var connections = connectionItems.Length == 0 ? ConnectionEvidence.Empty : await ReadConnectionEvidenceAsync(db, connectionItems, originIndex, aliasIndex, environment.Id, token);
+        var selectionProviders = relevant.Any(item => item.Snapshot.RenderPins.Any(pin => pin.SharedDeliveryFacts is not null))
+            ? await ResourceProviderDispatch.CaptureSelectionAsync(db, metadata.RecordId,
+                aliases.Select(item => (item.Alias.ProviderInstanceId, item.Alias.RevisionNumber)).Concat(
+                    relevant.SelectMany(item => item.Snapshot.Exports).Select(export =>
+                        (Guid.Parse(export.Delivery.Provider.ToString()), export.Delivery.Revision.Value))), codecs, token)
+            : new Dictionary<(Guid Provider, long Revision), PreparedProviderConfiguration>();
 
         var recipients = await db.WorkloadConfigurationRecipients.FromSqlInterpolated($"""
             SELECT recipient.* FROM unnest({recipientKeys.Select(key => key.Id).ToArray()}, {recipientKeys.Select(key => key.Generation).ToArray()}) AS accepted(deployment_id, generation)
@@ -218,8 +224,15 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
                 if (pin.Input is ProviderInput.Workload && (pin.Placement is null || selectedPlacement != InternalPlacementInput.Decode(pin.Placement).Id))
                     reasons.Add("placement-changed");
             }
+            PreparedProviderConfiguration? SelectionProvider(ManifestLocalId resource, ApplicationExportSource? export)
+            {
+                if (export is not null) return selectionProviders.GetValueOrDefault((Guid.Parse(export.Delivery.Provider.ToString()), export.Delivery.Revision.Value));
+                var pin = item.Inputs.Providers.Resource(resource);
+                return aliasIndex.TryGetValue(pin.Alias.Value, out var selected) ?
+                    selectionProviders.GetValueOrDefault((selected.Alias.ProviderInstanceId, selected.Alias.RevisionNumber)) : null;
+            }
             var captured = ConfigurationPlanningSnapshot.PrepareCore(frozen.Revision, frozen.Manifest, currentScopes, exactProfiles,
-                rendering, producers: producerNodes, frozenSecrets: secrets, parameters: parameter.Snapshot, exports: impact.Exports);
+                rendering, producers: producerNodes, frozenSecrets: secrets, parameters: parameter.Snapshot, exports: impact.Exports, provider: SelectionProvider);
             if (captured.Snapshot is not { } configuration)
             {
                 result.Add(Describe(ReconfigureImpactAction.Blocked, ["configuration-invalid"], []));
@@ -228,6 +241,21 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
             configuration = configuration.WithConnections(impact.Connections);
             var selectedExportUnavailable = configuration.SelectedExportDelivery().Any(scope => !HasUse(scope, connections));
             if (selectedExportUnavailable) reasons.Add("export-authority-unavailable");
+            var selectedLocalUnavailable = configuration.RenderPins.Where(pin => pin.SharedDeliveryFacts is not null &&
+                pin.SharedApplicationDeliverySlots.Length != 0).Any(pin =>
+            {
+                var request = configuration.Layouts.Single(layout => layout.Component == pin.Component).BindingRequests[pin.Request];
+                if (request.Binding.Target is not NormalizedLocalResourceTarget) return false;
+                var prior = item.Inputs.Providers.Resource(pin.ResourceLocalId);
+                if (!aliasIndex.TryGetValue(prior.Alias.Value, out var selected) || SelectionProvider(pin.ResourceLocalId, null) is not { } exact) return true;
+                return pin.SharedApplicationDeliverySlots.Any(slot =>
+                {
+                    var bindings = exact.SecretReferences.Where(reference => reference.Slot == slot && reference.SharedUse == SharedCredentialUse.ApplicationDelivery).Take(2).ToArray();
+                    return bindings is not [var binding] || !HasUse(new(metadata.RecordId, ProviderInstanceId.Parse(selected.Alias.ProviderInstanceId.ToString()),
+                        ProviderConfigurationRevisionNumber.Create(selected.Alias.RevisionNumber), slot, SharedCredentialUse.ApplicationDelivery, binding.Reference), connections);
+                });
+            });
+            if (selectedLocalUnavailable) reasons.Add("shared-authority-unavailable");
             ExternalOperationOutput? OriginalOutput(ConfigurationRenderPin pin, ApplicationExportSource? export)
             {
                 var producer = item;
@@ -273,7 +301,7 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
                 components.Add(new(before.Component, action, documents, [.. affectedWorkloads.Order(StringComparer.Ordinal)], documents.Length != 0 ? workloadEvidenceMissing ? ["effective-documents", "workload-recipient-verification-required"] : ["effective-documents"] :
                     action == ReconfigureImpactAction.Refresh ? ["selection-pin"] : [], applied, current));
             }
-            var applicationAction = impact.Blocked || selectedExportUnavailable || reasons.Any(reason => reason is "resource-naming-changed" or "placement-changed") ? ReconfigureImpactAction.Blocked : impact.Unknown || components.Any(component => component.Action == ReconfigureImpactAction.Unknown) ? ReconfigureImpactAction.Unknown :
+            var applicationAction = impact.Blocked || selectedExportUnavailable || selectedLocalUnavailable || reasons.Any(reason => reason is "resource-naming-changed" or "placement-changed") ? ReconfigureImpactAction.Blocked : impact.Unknown || components.Any(component => component.Action == ReconfigureImpactAction.Unknown) ? ReconfigureImpactAction.Unknown :
                 components.Any(component => component.Action == ReconfigureImpactAction.Restart) ? ReconfigureImpactAction.Restart :
                 impact.PinsChanged || !frozen.Equals(configuration) ? ReconfigureImpactAction.Refresh : ReconfigureImpactAction.Current;
             var expectation = selectedProviders.Count == item.Inputs.Providers.Entries.Count

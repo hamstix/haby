@@ -12,6 +12,10 @@ public abstract record ConfigurationRendererContract(ConfigurationRendererId Id,
     public virtual bool SupportsProducer(DurableActionExecutionKey producer) => producer == ProducerAction;
     /// <summary>Exact producer capability for deferred shared ApplicationDelivery on confirmed Import or Provision.</summary>
     public virtual IReadOnlyList<string> SharedApplicationDeliverySlots(DurableActionExecutionKey producer, ConfigurationObject options) => [];
+    /// <summary>Required non-secret facts from the exact selected Provider revision, if any.</summary>
+    public virtual IReadOnlyList<string> SharedApplicationDeliveryFactNames(DurableActionExecutionKey producer, ConfigurationObject options) => [];
+    public virtual IReadOnlyList<string>? SharedApplicationDeliverySlots(DurableActionExecutionKey producer, ConfigurationObject options,
+        ConfigurationObject facts) => null;
     /// <summary>Exact producer capability for a protected Resource-owned Reference credential.</summary>
     public virtual bool SupportsProtectedReferenceCredential(DurableActionExecutionKey producer) => false;
 
@@ -25,6 +29,8 @@ public interface IConfigurationRenderer
     ConfigurationRendererId Contract { get; }
     ManifestLocalId Identity { get; }
     ConfigurationFragment? Render(ExternalOperationOutput confirmedOutput, ConfigurationObject settings);
+    ConfigurationFragment? Render(ExternalOperationOutput confirmedOutput, ConfigurationObject settings,
+        IReadOnlyList<string> selectedSlots) => Render(confirmedOutput, settings);
 }
 
 /// <summary>Pure formatting only. Supplied material is transient and cannot discover further references.</summary>
@@ -52,6 +58,7 @@ public sealed record ConfigurationRenderPin(ManifestLocalId Component, int Reque
     ImmutableDictionary<string, ProfileOptionScope> OptionOrigins)
 {
     public ImmutableArray<string> SharedApplicationDeliverySlots { get; init; } = [];
+    public ConfigurationObject? SharedDeliveryFacts { get; init; }
     public bool ProtectedReferenceCredential { get; init; }
 }
 
@@ -63,10 +70,11 @@ public sealed class ConfigurationRenderingCatalog
     private readonly ImmutableDictionary<ConfigurationRendererId, IConfigurationRenderer> _renderers;
     private readonly ImmutableDictionary<ConfigurationFormatterId, IConfigurationFormatter> _formatters;
     private readonly ConfigurationFormatterCatalog _contracts;
+    private readonly IProviderConfigurationCodec[] _providerCodecs;
 
     public ConfigurationRenderingCatalog(IEnumerable<ConfigurationRendererContract> definitions,
         IEnumerable<IConfigurationRenderer> renderers, ConfigurationFormatterCatalog contracts,
-        IEnumerable<IConfigurationFormatter> formatters)
+        IEnumerable<IConfigurationFormatter> formatters, IEnumerable<IProviderConfigurationCodec>? providerCodecs = null)
     {
         var definitionsArray = definitions.ToArray();
         if (definitionsArray.GroupBy(x => x.Id).Any(g => g.Distinct().Count() != 1))
@@ -77,6 +85,7 @@ public sealed class ConfigurationRenderingCatalog
             formatterArray.GroupBy(x => x.Contract).Any(g => g.Count() != 1))
             throw new ArgumentException("Ambiguous active configuration implementations.");
         _contracts = contracts;
+        _providerCodecs = (providerCodecs ?? []).ToArray();
         if (rendererArray.Any(x => !_definitions.ContainsKey(x.Contract)) ||
             formatterArray.Any(x => !contracts.Supports(x.Contract, x.Identity)))
             throw new ArgumentException("Configuration implementation has no matching definition.");
@@ -92,14 +101,16 @@ public sealed class ConfigurationRenderingCatalog
 
     internal (ConfigurationRenderPin? Pin, string? Error) Prepare(ManifestLocalId component, int index,
         ProfileBindingRenderRequest request, NormalizedManifestSpec spec, IReadOnlyList<DurableOperationNode> producers,
-        ApplicationExportSource? export, PreparedOptions? options = null)
+        ApplicationExportSource? export, PreparedOptions? options = null,
+        Func<ManifestLocalId, ApplicationExportSource?, PreparedProviderConfiguration?>? provider = null)
     {
-        try { return PrepareCore(component, index, request, spec, producers, export, options); }
+        try { return PrepareCore(component, index, request, spec, producers, export, options, provider); }
         catch (Exception) { return (null, "render.options.invalid"); }
     }
     private (ConfigurationRenderPin? Pin, string? Error) PrepareCore(ManifestLocalId component, int index,
         ProfileBindingRenderRequest request, NormalizedManifestSpec spec, IReadOnlyList<DurableOperationNode> producers,
-        ApplicationExportSource? export, PreparedOptions? options)
+        ApplicationExportSource? export, PreparedOptions? options,
+        Func<ManifestLocalId, ApplicationExportSource?, PreparedProviderConfiguration?>? provider)
     {
         if (!_definitions.TryGetValue(request.Renderer, out var definition)) return (null, "render.renderer.unknown");
         if (!_renderers.TryGetValue(request.Renderer, out var renderer)) return (null, "render.renderer.unavailable");
@@ -134,7 +145,14 @@ public sealed class ConfigurationRenderingCatalog
         var action = export?.Action ?? localProducer!.Action;
         var operation = export?.Producer.OperationId ?? localProducer!.Id;
         var normalized = options ?? NormalizeOptions(definition, resolved);
-        var slots = SharedDeliverySlots(definition, action, normalized.Options);
+        var names = FactNames(definition, action, normalized.Options);
+        var configuration = names.Length == 0 ? null : provider?.Invoke(resource, export);
+        var facts = names.Length == 0 ? null : ProjectFacts(action, configuration, names);
+        if (names.Length != 0 && facts is null) return (null, "render.provider-settings.unavailable");
+        var slots = SharedDeliverySlots(definition, action, normalized.Options, facts);
+        if (facts is not null && (configuration is null || slots.Any(slot => configuration.SecretReferences.Count(reference =>
+            reference.Slot == slot && reference.SharedUse == SharedCredentialUse.ApplicationDelivery) != 1)))
+            return (null, "render.provider-settings.unavailable");
         if (export is not null && (slots.Length == 0 || !export.Delivery.Allows(slots)))
             return (null, "render.export.application-delivery.unavailable");
         if (!ConfigurationRenderPinCodec.ValidSharedSlots(slots, definition.Formatter))
@@ -144,6 +162,7 @@ public sealed class ConfigurationRenderingCatalog
             normalized.Defaults, normalized.Options, normalized.Origins)
         {
             SharedApplicationDeliverySlots = slots,
+            SharedDeliveryFacts = facts,
             ProtectedReferenceCredential = export is null && action.Admission.Mode == ResourceAcquisitionMode.Reference &&
             definition.SupportsProtectedReferenceCredential(action)
         }, null);
@@ -194,7 +213,7 @@ public sealed class ConfigurationRenderingCatalog
     {
         if (!Supports(pin) || confirmedOutput.Contract != pin.OutputContract || confirmedOutput.Key != pin.OutputKey) return null;
         ConfigurationFragment? fragment;
-        try { fragment = _renderers[pin.Renderer].Render(confirmedOutput, pin.Options); }
+        try { fragment = _renderers[pin.Renderer].Render(confirmedOutput, pin.Options, pin.SharedApplicationDeliverySlots); }
         catch (Exception) { return null; }
         if (fragment is null) return null;
         ConfigurationDocumentCodec.ValidateTree(fragment.Value);
@@ -230,24 +249,74 @@ public sealed class ConfigurationRenderingCatalog
         definition.Formatter == pin.Formatter && definition.Resource == pin.Resource &&
         definition.OutputContract == pin.OutputContract && definition.OutputKey == pin.OutputKey &&
         definition.SupportsProducer(pin.ProducerAction) && definition.ValidateOptions(pin.Options, true) &&
-        pin.SharedApplicationDeliverySlots.SequenceEqual(SharedDeliverySlots(definition, pin.ProducerAction, pin.Options)) &&
+        ValidFacts(pin.SharedDeliveryFacts, FactNames(definition, pin.ProducerAction, pin.Options)) &&
+        pin.SharedApplicationDeliverySlots.SequenceEqual(SharedDeliverySlots(definition, pin.ProducerAction, pin.Options, pin.SharedDeliveryFacts)) &&
         (!pin.ProtectedReferenceCredential || definition.SupportsProtectedReferenceCredential(pin.ProducerAction));
 
     private bool HasExactFormatter(ConfigurationRenderPin pin) => pin.Formatter is { } formatter &&
         _formatters.TryGetValue(formatter, out var implementation) && implementation.Identity == pin.FormatterImplementation;
 
     // Saved-artifact delivery uses registered contract metadata without a renderer instance.
-    internal bool SupportsOrdinaryDelivery(ConfigurationRenderPin pin) =>
-        _definitions.TryGetValue(pin.Renderer, out var definition) && MatchesDefinition(pin, definition) &&
-        (pin.Formatter is { } formatter
-            ? pin.FormatterImplementation is { } implementation && _contracts.Supports(formatter, implementation)
-            : pin.FormatterImplementation is null);
+    internal bool SupportsOrdinaryDelivery(ConfigurationRenderPin pin)
+    {
+        try
+        {
+            return _definitions.TryGetValue(pin.Renderer, out var definition) && MatchesDefinition(pin, definition) &&
+                (pin.Formatter is { } formatter
+                    ? pin.FormatterImplementation is { } implementation && _contracts.Supports(formatter, implementation)
+                    : pin.FormatterImplementation is null);
+        }
+        catch (Exception) { return false; }
+    }
 
     internal bool SupportsSharedApplicationDelivery(ConfigurationRenderPin pin, string slot) =>
         pin.SharedApplicationDeliverySlots.Contains(slot, StringComparer.Ordinal);
 
+    private static string[] FactNames(ConfigurationRendererContract definition, DurableActionExecutionKey producer, ConfigurationObject options)
+    {
+        var names = definition.SharedApplicationDeliveryFactNames(producer, options).ToArray();
+        if (names.Length > 256 || names.Any(name => name is not { Length: > 0 and <= 128 } ||
+            string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl)) || names.Distinct(StringComparer.Ordinal).Count() != names.Length) throw new InvalidDataException();
+        return names;
+    }
+
+    internal bool MatchesProviderFacts(ConfigurationRenderPin pin, PreparedProviderConfiguration? configuration)
+    {
+        try
+        {
+            if (!_definitions.TryGetValue(pin.Renderer, out var definition)) return false;
+            var names = FactNames(definition, pin.ProducerAction, pin.Options);
+            return names.Length == 0 ? pin.SharedDeliveryFacts is null : pin.SharedDeliveryFacts is { } facts &&
+                facts.Equals(ProjectFacts(pin.ProducerAction, configuration, names));
+        }
+        catch (Exception) { return false; }
+    }
+
+    private ConfigurationObject? ProjectFacts(DurableActionExecutionKey producer, PreparedProviderConfiguration? configuration, string[] names)
+    {
+        if (configuration is null || configuration.ProviderKindId != producer.Admission.ProviderKind.Value ||
+            configuration.ShapeId != producer.Admission.ConfigurationContract.Value || configuration.ImplementationId != producer.Admission.ImplementationId.Value)
+            return null;
+        var codecs = _providerCodecs.Where(codec => codec.ProviderKindId == configuration.ProviderKindId &&
+            codec.ShapeId == configuration.ShapeId && codec.PayloadFormatVersion == configuration.PayloadFormatVersion).Take(2).ToArray();
+        if (codecs is not [var codec]) return null;
+        var facts = codec.SharedDeliveryFacts(codec.Decode(configuration.PayloadJson), names);
+        return ValidFacts(facts, names) ? facts : null;
+    }
+
+    private static bool ValidFacts(ConfigurationObject? facts, string[] names)
+    {
+        if (names.Length == 0) return facts is null;
+        if (facts is null || facts.Members.Count != names.Length || !names.All(facts.Members.ContainsKey) || !IsOrdinary(facts)) return false;
+        ConfigurationDocumentCodec.ValidateTree(facts);
+        return true;
+    }
+
     private static ImmutableArray<string> SharedDeliverySlots(ConfigurationRendererContract definition, DurableActionExecutionKey producer,
-        ConfigurationObject options) => definition.SharedApplicationDeliverySlots(producer, options).Order(StringComparer.Ordinal).ToImmutableArray();
+        ConfigurationObject options, ConfigurationObject? facts) =>
+        (facts is null ? definition.SharedApplicationDeliverySlots(producer, options) :
+            definition.SharedApplicationDeliverySlots(producer, options, facts) ?? throw new InvalidDataException())
+        .Order(StringComparer.Ordinal).ToImmutableArray();
 
     /// <summary>Delivery requires exact formatter and pure contract metadata, never a renderer instance.</summary>
     public bool SupportsDeliveryFormatter(ConfigurationRenderPin pin) =>

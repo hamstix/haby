@@ -44,10 +44,10 @@ public sealed partial class ResourceReferenceKernelTests
 
     internal sealed record SharedDatabaseInput(string Name, uint? ExistingOid = null);
     internal sealed record SharedDatabaseOutput(string Name, uint Oid, string Host, int Port, string User,
-        string Environment, string Provider, long Revision, string Secret, string Version, int Timeout = 15, string? SigningSecret = null, string? SigningVersion = null);
-    internal sealed record SharedDatabaseSettings(string Host, int Port, string User, int Timeout = 15);
+        string Environment, string Provider, long Revision, string? Secret, string? Version, int Timeout = 15, string? SigningSecret = null, string? SigningVersion = null, string ApplicationSlot = DeliverySlot);
+    internal sealed record SharedDatabaseSettings(string Host, int Port, string User, int Timeout = 15, string Authentication = "certificate");
     internal sealed record SharedDatabaseConfiguration(SharedDatabaseSettings Settings, string SystemSecret, string SystemVersion,
-        string ApplicationSecret, string ApplicationVersion, string? SigningSecret = null, string? SigningVersion = null);
+        string? ApplicationSecret, string? ApplicationVersion, string? SigningSecret = null, string? SigningVersion = null, string ApplicationSlot = DeliverySlot);
     [JsonSerializable(typeof(SharedDatabaseSettings))]
     [JsonSerializable(typeof(SharedDatabaseConfiguration))]
     [JsonSerializable(typeof(SharedDatabaseInput))]
@@ -95,7 +95,7 @@ public sealed partial class ResourceReferenceKernelTests
         public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject settings)
         {
             var database = DecodeSharedOutput(output);
-            return database is null ? null : new(new ConfigurationDeferredValue(DeliveryFormatter, new(new Dictionary<string, ConfigurationValue>
+            return database is not { Secret: not null, Version: not null } ? null : new(new ConfigurationDeferredValue(DeliveryFormatter, new(new Dictionary<string, ConfigurationValue>
             {
                 ["output"] = new ConfigurationString(output.Payload),
                 ["secret"] = new ConfigurationSecretReference(new(SecretId.Parse(database.Secret), SecretVersionId.Parse(database.Version))),
@@ -105,7 +105,7 @@ public sealed partial class ResourceReferenceKernelTests
 
         public SecretResolutionReference? Bind(ConfigurationRenderPin pin, ExternalOperationOutput output, ConfigurationDeferredValue value)
         {
-            if (DecodeSharedOutput(output) is not { } db || !new SharedDatabaseFormatterContract().ValidateArguments(value.Arguments) ||
+            if (DecodeSharedOutput(output) is not { Secret: not null, Version: not null } db || !new SharedDatabaseFormatterContract().ValidateArguments(value.Arguments) ||
                 ((ConfigurationString)value.Arguments.Members["output"]).Value != output.Payload ||
                 !value.Arguments.Members["options"].Equals(pin.Options)) return null;
             var exact = new SecretRef(SecretId.Parse(db.Secret), SecretVersionId.Parse(db.Version));
@@ -140,17 +140,23 @@ public sealed partial class ResourceReferenceKernelTests
         public override string ProviderKindId => DeliveryProvider.ProviderKind;
         public override string ShapeId => DeliveryProvider.ConfigurationContract;
         public override int PayloadFormatVersion => 1;
+        public override ConfigurationObject? SharedDeliveryFacts(SharedDatabaseConfiguration configuration, IReadOnlyList<string> names) =>
+            names is ["authentication"] ? new(new Dictionary<string, ConfigurationValue>
+            { ["authentication"] = new ConfigurationString(configuration.Settings.Authentication) }) : null;
         public override SharedDatabaseConfiguration DecodeTyped(string json) =>
             JsonSerializer.Deserialize(json, SharedDatabaseJson.Default.SharedDatabaseConfiguration)!;
-        public override PreparedProviderConfiguration Encode(SharedDatabaseConfiguration value) => new(ProviderKindId,
-            new(1, $"{value.Settings.Host}:{value.Settings.Port}"), DeliveryProvider.ImplementationId, ShapeId, 1,
-            JsonSerializer.Serialize(value, SharedDatabaseJson.Default.SharedDatabaseConfiguration),
-            value.SigningSecret is null
-                ? [new(SystemSlot, Secret(value.SystemSecret, value.SystemVersion), SharedCredentialUse.SystemAccess),
-                   new(DeliverySlot, Secret(value.ApplicationSecret, value.ApplicationVersion), SharedCredentialUse.ApplicationDelivery)]
-                : [new(SystemSlot, Secret(value.SystemSecret, value.SystemVersion), SharedCredentialUse.SystemAccess),
-                   new(ApiTokenSlot, Secret(value.ApplicationSecret, value.ApplicationVersion), SharedCredentialUse.ApplicationDelivery),
-                   new(SigningKeySlot, Secret(value.SigningSecret, value.SigningVersion!), SharedCredentialUse.ApplicationDelivery)]);
+        public override PreparedProviderConfiguration Encode(SharedDatabaseConfiguration value)
+        {
+            var references = new List<ProviderConfigurationSecretReference> { new(SystemSlot, Secret(value.SystemSecret, value.SystemVersion), SharedCredentialUse.SystemAccess) };
+            if ((value.ApplicationSecret is null) != (value.ApplicationVersion is null) || (value.SigningSecret is null) != (value.SigningVersion is null) ||
+                value.ApplicationSlot == DeliverySlot && (value.ApplicationSecret is null || value.SigningSecret is not null) ||
+                value.ApplicationSlot == ApiTokenSlot && (value.Settings.Authentication is "password" or "certificate" && value.ApplicationSecret is null ||
+                    value.Settings.Authentication == "certificate" && value.SigningSecret is null)) throw new InvalidDataException("Invalid application delivery references.");
+            if (value.ApplicationSecret is { } application) references.Add(new(value.ApplicationSlot, Secret(application, value.ApplicationVersion!), SharedCredentialUse.ApplicationDelivery));
+            if (value.SigningSecret is { } signing) references.Add(new(SigningKeySlot, Secret(signing, value.SigningVersion!), SharedCredentialUse.ApplicationDelivery));
+            return new(ProviderKindId, new(1, $"{value.Settings.Host}:{value.Settings.Port}"), DeliveryProvider.ImplementationId, ShapeId, 1,
+                JsonSerializer.Serialize(value, SharedDatabaseJson.Default.SharedDatabaseConfiguration), references);
+        }
     }
 
     private static SecretRef Secret(string id, string version) => new(SecretId.Parse(id), SecretVersionId.Parse(version));
@@ -159,7 +165,8 @@ public sealed partial class ResourceReferenceKernelTests
     {
         public ProviderAdapterKey Key => DeliveryProvider;
         public IProviderConfigurationCodec Codec => codec;
-        public IReadOnlyList<string> RequiredSecretSlots => opaque ? [SystemSlot, ApiTokenSlot, SigningKeySlot] : [SystemSlot, DeliverySlot];
+        public IReadOnlyList<string> RequiredSecretSlots => opaque ? [SystemSlot] : [SystemSlot, DeliverySlot];
+        public IReadOnlyList<string> AllowedSecretSlots => opaque ? [SystemSlot, ApiTokenSlot, SigningKeySlot] : [SystemSlot, DeliverySlot];
         public IReadOnlyDictionary<string, SharedCredentialUse> SharedCredentialSlots { get; } = opaque
             ? new Dictionary<string, SharedCredentialUse> { [SystemSlot] = SharedCredentialUse.SystemAccess, [ApiTokenSlot] = SharedCredentialUse.ApplicationDelivery, [SigningKeySlot] = SharedCredentialUse.ApplicationDelivery }
             : new Dictionary<string, SharedCredentialUse>
@@ -169,14 +176,18 @@ public sealed partial class ResourceReferenceKernelTests
             };
         public object ParseProperties(JsonElement properties) =>
             properties.Deserialize(SharedDatabaseJson.Default.SharedDatabaseSettings) ?? throw new InvalidDataException();
-        public object Bind(object properties, IReadOnlyDictionary<string, SecretRef> secrets) =>
-            new SharedDatabaseConfiguration((SharedDatabaseSettings)properties, secrets[SystemSlot].SecretId.ToString(),
-                secrets[SystemSlot].SecretVersionId.ToString(), secrets[opaque ? ApiTokenSlot : DeliverySlot].SecretId.ToString(),
-                secrets[opaque ? ApiTokenSlot : DeliverySlot].SecretVersionId.ToString(), opaque ? secrets[SigningKeySlot].SecretId.ToString() : null,
-                opaque ? secrets[SigningKeySlot].SecretVersionId.ToString() : null);
+        public object Bind(object properties, IReadOnlyDictionary<string, SecretRef> secrets)
+        {
+            var slot = opaque ? ApiTokenSlot : DeliverySlot;
+            var application = secrets.GetValueOrDefault(slot);
+            var signing = secrets.GetValueOrDefault(SigningKeySlot);
+            return new SharedDatabaseConfiguration((SharedDatabaseSettings)properties, secrets[SystemSlot].SecretId.ToString(),
+                secrets[SystemSlot].SecretVersionId.ToString(), application?.SecretId.ToString(), application?.SecretVersionId.ToString(),
+                signing?.SecretId.ToString(), signing?.SecretVersionId.ToString(), slot);
+        }
         public bool CanReplace(ProviderAdapterKey previous) => previous == Key;
         public bool Equivalent(object previous, object candidate) => Equals(previous, candidate);
-        public bool SameEndpoint(object previous, object candidate) => ((SharedDatabaseConfiguration)previous).Settings with { Timeout = 0 } == ((SharedDatabaseConfiguration)candidate).Settings with { Timeout = 0 };
+        public bool SameEndpoint(object previous, object candidate) => ((SharedDatabaseConfiguration)previous).Settings with { Timeout = 0, Authentication = "" } == ((SharedDatabaseConfiguration)candidate).Settings with { Timeout = 0, Authentication = "" };
     }
 
     private sealed class SharedDatabasePreflight(SharedDatabaseCodec codec) : ProviderPreflightHandler<SharedDatabaseConfiguration>(codec)
@@ -187,9 +198,13 @@ public sealed partial class ResourceReferenceKernelTests
             ValueTask.FromResult(new ProviderPreflightResult(ProviderPreflightOutcome.Ready));
     }
 
-    private static SharedApplicationDelivery DeliveryCapabilities(SharedDatabaseOutput output) => new(output.SigningSecret is null
-        ? [Scope(output, DeliverySlot, Secret(output.Secret, output.Version))]
-        : [Scope(output, ApiTokenSlot, Secret(output.Secret, output.Version)), Scope(output, SigningKeySlot, Secret(output.SigningSecret, output.SigningVersion!))]);
+    private static SharedApplicationDelivery? DeliveryCapabilities(SharedDatabaseOutput output)
+    {
+        var scopes = new List<SharedCredentialScope>();
+        if (output.Secret is { } application && output.Version is { } version) scopes.Add(Scope(output, output.ApplicationSlot, Secret(application, version)));
+        if (output.SigningSecret is { } signing && output.SigningVersion is { } signingVersion) scopes.Add(Scope(output, SigningKeySlot, Secret(signing, signingVersion)));
+        return scopes.Count == 0 ? null : new(scopes);
+    }
 
     private static SharedCredentialScope Scope(SharedDatabaseOutput output, string slot, SecretRef secret) =>
         new(EnvironmentRecordId.Parse(output.Environment), ProviderInstanceId.Parse(output.Provider),
@@ -229,7 +244,8 @@ public sealed partial class ResourceReferenceKernelTests
                 Version = current.ApplicationVersion,
                 Timeout = current.Settings.Timeout,
                 SigningSecret = current.SigningSecret,
-                SigningVersion = current.SigningVersion
+                SigningVersion = current.SigningVersion,
+                ApplicationSlot = current.ApplicationSlot
             };
             return new(output.Contract, output.Key, JsonSerializer.Serialize(projected, SharedDatabaseJson.Default.SharedDatabaseOutput));
         }
@@ -363,7 +379,7 @@ public sealed partial class ResourceReferenceKernelTests
             var settings = configuration.Settings;
             var accepted = new SharedDatabaseOutput(input.Name, oid.Value, settings.Host, settings.Port, settings.User,
                 operation.Environment.ToString(), operation.ProviderInstance.ToString(), operation.ConfigurationRevision.Value,
-                configuration.ApplicationSecret, configuration.ApplicationVersion, settings.Timeout, configuration.SigningSecret, configuration.SigningVersion);
+                configuration.ApplicationSecret, configuration.ApplicationVersion, settings.Timeout, configuration.SigningSecret, configuration.SigningVersion, configuration.ApplicationSlot);
             var payload = JsonSerializer.Serialize(accepted, SharedDatabaseJson.Default.SharedDatabaseOutput);
             var output = new ExternalOperationOutput(DeliveryOutput.Contract, DeliveryOutput.Key, payload);
             if (mode == ResourceAcquisitionMode.Provision)

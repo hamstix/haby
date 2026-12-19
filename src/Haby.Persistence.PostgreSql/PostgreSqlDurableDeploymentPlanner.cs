@@ -478,10 +478,16 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         {
             if (internalEffects) resourceInputs = InternalResourceStage.Structure(inputs);
             admitted = emptyStage ? DurablePlanStatus.Planned : await AdmitAsync(context, internalEffects ? resourceInputs.Providers.Declaration.Spec : spec, revisionRow!, resourceInputs, cancellationToken, acquisitionRefusals);
-            var producers = !emptyStage && admitted == DurablePlanStatus.Planned
-                ? await DescribeProducersAsync(context, internalEffects ? resourceInputs.Providers.Declaration.Spec : spec, resourceInputs, cancellationToken) : [];
+            var exact = !emptyStage && admitted == DurablePlanStatus.Planned
+                ? await ResourceProviderDispatch.CaptureAsync(context, resourceInputs, _codecs, cancellationToken) : null;
+            var producers = exact is not null
+                ? await DescribeProducersAsync(context, internalEffects ? resourceInputs.Providers.Declaration.Spec : spec, resourceInputs, cancellationToken, exact) : [];
             var exports = await CaptureExportsAsync(context, environmentId, revision.Declaration, cancellationToken);
             if (exports is null) return new(DurablePlanStatus.PlanInputUnavailable);
+            var exportConfigurations = await ResourceProviderDispatch.CaptureSelectionAsync(context, environmentId,
+                exports.Select(ExportProviderKey), _codecs, cancellationToken);
+            PreparedProviderConfiguration? SelectionProvider(ManifestLocalId resource, ApplicationExportSource? export) =>
+                export is null ? exact?.GetValueOrDefault(resource)?.Configuration : exportConfigurations.GetValueOrDefault(ExportProviderKey(export));
             var metadata = new EnvironmentMetadata(environmentId, inputs.EnvironmentKey);
             if (importConfiguration is { } prepared && (prepared.Environment != inputs.EnvironmentKey ||
                 !prepared.Inputs.Manifest.Equals(revision.Declaration) || !prepared.Inputs.Exports.SequenceEqual(exports) ||
@@ -490,14 +496,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             (ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion, AssignmentToken? ParameterToken) configuration;
             if (importConfiguration is { } resolved)
             {
-                var bound = ConfigurationPlanningSnapshot.Bind(resolved.Inputs, _rendering, null, producers, resolved.Options);
+                var bound = ConfigurationPlanningSnapshot.Bind(resolved.Inputs, _rendering, null, producers, resolved.Options, SelectionProvider);
                 if (bound.Snapshot is { Exports.Count: > 0 } preparedSnapshot &&
                     !await PostgreSqlConfigurationApplicationAuthorization.HasExportUsesAsync(context, environmentId, preparedSnapshot, cancellationToken))
                     return new(DurablePlanStatus.PlanInputUnavailable);
                 configuration = (bound.Snapshot, bound.Expansion, resolved.ParameterToken);
             }
             else configuration = await ConfigurationPlanningCapture.CaptureWithParameterTokenAsync(context, metadata, reference, revision.Declaration,
-                cancellationToken, _rendering, producers: producers, exports: exports);
+                cancellationToken, _rendering, producers: producers, exports: exports, provider: SelectionProvider);
             if (configuration.Snapshot is null)
             {
                 var report = configuration.Expansion;
@@ -517,6 +523,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                     providers.Entries.Values.Select(ReconfigureSelectionToken.From), configuration.ParameterToken) != expectation.SelectionToken))
                 return new(DurablePlanStatus.PlanStale);
             inputs = inputs with { Configuration = configuration.Snapshot };
+            if (!await ValidateSelectedDeliveryAsync(context, inputs, SelectionProvider, cancellationToken))
+                return new(DurablePlanStatus.PlanInputUnavailable);
             if (internalEffects && !workloadUpdate && !planAdoption && !await AdmitInternalWorkloadsAsync(context, inputs, revision.ApplicationVersion.Value, handlers, cancellationToken))
                 return new(DurablePlanStatus.UnsupportedShape);
         }
@@ -977,11 +985,46 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         return matches[0].Encode(matches[0].Decode(revision.PayloadJson));
     }
 
+    private static (Guid Provider, long Revision) ExportProviderKey(ApplicationExportSource export) =>
+        (Guid.Parse(export.Delivery.Provider.ToString()), export.Delivery.Revision.Value);
+
+    private async Task<bool> ValidateSelectedDeliveryAsync(ManifestCatalogDbContext db, DurablePlanningInputs inputs,
+        Func<ManifestLocalId, ApplicationExportSource?, PreparedProviderConfiguration?> provider, CancellationToken token)
+    {
+        var scopes = new List<SharedCredentialScope>();
+        var snapshot = inputs.Configuration!;
+        foreach (var pin in snapshot.RenderPins.Where(pin => pin.SharedDeliveryFacts is not null))
+        {
+            var request = snapshot.Layouts.Single(layout => layout.Component == pin.Component).BindingRequests[pin.Request];
+            var export = snapshot.ExportFor(request.Binding.Target);
+            var configuration = provider(pin.ResourceLocalId, export);
+            if (configuration is null || !_rendering.MatchesProviderFacts(pin, configuration)) return false;
+            if (export is not null) continue; // existing exact export use check owns its separate authority.
+            var selected = inputs.Providers.Resource(pin.ResourceLocalId);
+            foreach (var slot in pin.SharedApplicationDeliverySlots)
+            {
+                var matches = configuration.SecretReferences.Where(reference => reference.Slot == slot &&
+                    reference.SharedUse == SharedCredentialUse.ApplicationDelivery).Take(2).ToArray();
+                if (matches is not [var reference]) return false;
+                scopes.Add(new(inputs.Environment, selected.Instance, selected.Configuration, slot, SharedCredentialUse.ApplicationDelivery, reference.Reference));
+            }
+        }
+        return await PostgreSqlConfigurationApplicationAuthorization.HasExactUsesAsync(db, inputs.Environment, scopes, token);
+    }
+
     internal async Task<bool> ValidateGraphAsync(ManifestCatalogDbContext context, NormalizedManifestSpec spec,
         DurablePlanningInputs inputs, DurableOperationGraph graph, CancellationToken token, DeploymentPlanningProposal? directProposal = null)
     {
-        var producers = spec.Resources.Count == 0 ? [] : await DescribeProducersAsync(context, spec, inputs, token);
+        var exact = spec.Resources.Count == 0 ? null : await ResourceProviderDispatch.CaptureAsync(context, inputs, _codecs, token);
+        var producers = exact is null ? [] : await DescribeProducersAsync(context, spec, inputs, token, exact);
         if (inputs.Configuration is not { } configuration) return false;
+        if (configuration.RenderPins.Any(pin => pin.SharedDeliveryFacts is not null))
+        {
+            var exportConfigurations = await ResourceProviderDispatch.CaptureSelectionAsync(context, inputs.Environment,
+                configuration.Exports.Select(ExportProviderKey), _codecs, token);
+            if (!await ValidateSelectedDeliveryAsync(context, inputs, (resource, export) => export is null
+                ? exact?.GetValueOrDefault(resource)?.Configuration : exportConfigurations.GetValueOrDefault(ExportProviderKey(export)), token)) return false;
+        }
         foreach (var pin in configuration.RenderPins)
         {
             var layout = configuration.Layouts.SingleOrDefault(x => x.Component == pin.Component);
@@ -1026,8 +1069,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 (capturedRetirements is null || capturedRetirements.SequenceEqual(transition!.ReferenceRetirements!)) &&
                 (capturedReintroductions is null || capturedReintroductions.SequenceEqual(transition!.ReferenceReintroductions!));
         }
-        if (spec.Resources.Count == 0) return DurableActionAdmission.IsResourceFreeStage(inputs, graph);
-        var exact = await ResourceProviderDispatch.CaptureAsync(context, inputs, _codecs, token);
+        if (exact is null) return DurableActionAdmission.IsResourceFreeStage(inputs, graph);
         var representative = exact.Values.First();
         return admission.ValidateGraph(spec, representative.Provider, inputs, representative.Configuration, graph, exact);
     }
@@ -1269,9 +1311,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
     }
 
     private async Task<IReadOnlyList<DurableOperationNode>> DescribeProducersAsync(ManifestCatalogDbContext context,
-        NormalizedManifestSpec spec, DurablePlanningInputs inputs, CancellationToken token)
+        NormalizedManifestSpec spec, DurablePlanningInputs inputs, CancellationToken token,
+        IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? exact = null)
     {
-        var exact = await ResourceProviderDispatch.CaptureAsync(context, inputs, _codecs, token);
+        exact ??= await ResourceProviderDispatch.CaptureAsync(context, inputs, _codecs, token);
         var representative = exact.Values.First();
         var imported = await AcquiredGroupProducersAsync(context, inputs, token);
         return admission.DescribeProducers(spec, representative.Provider, inputs, representative.Configuration,

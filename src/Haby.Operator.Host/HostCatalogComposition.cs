@@ -21,7 +21,7 @@ internal static class HostCatalogComposition
             p.GetServices<OutputContractDefinition>(), p.GetServices<ConfigurationRendererContract>().Select(x => new ConfigurationRendererDefinition(x.Id))));
         services.AddSingleton(p => new ConfigurationFormatterCatalog(p.GetServices<ConfigurationFormatterContract>(), p.GetServices<ConfigurationFormatterImplementation>()));
         services.AddSingleton(p => new ConfigurationRenderingCatalog(p.GetServices<ConfigurationRendererContract>(), p.GetServices<IConfigurationRenderer>(),
-            p.GetRequiredService<ConfigurationFormatterCatalog>(), p.GetServices<IConfigurationFormatter>()));
+            p.GetRequiredService<ConfigurationFormatterCatalog>(), p.GetServices<IConfigurationFormatter>(), p.GetServices<IProviderConfigurationCodec>()));
     }
 
     internal static void Validate(IServiceProvider services)

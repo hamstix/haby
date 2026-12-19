@@ -46,7 +46,7 @@ internal static class ReferenceAdapter
     }
     private static Access AccessFor(AcceptedOperation own, Configuration config) => new(own.Inputs.Environment.ToString(),
         own.Inputs.Revision.ApplicationRecordId.ToString(), own.Node.ResourceId.Value, own.Provider.Instance.ToString(), own.Provider.Configuration.Value,
-        config.Endpoint, config.Application.SecretId.ToString(), config.Application.SecretVersionId.ToString());
+        config.Endpoint, config.Application?.SecretId.ToString(), config.Application?.SecretVersionId.ToString());
     private static DurableActionPayload Observation(AcceptedOperation own) => new("sample.observation/v1", JsonSerializer.Serialize(
         new Observed(own.Inputs.Environment.ToString(), own.Inputs.Revision.ApplicationRecordId.ToString(), own.Provider.Instance.ToString(),
             own.Provider.Configuration.Value, Read(own.Node.Input)!.Identity, own.ObservationGroup!.Operations.Select(x => x.Value).ToArray()), SampleJson.Default.Observed));
@@ -57,10 +57,10 @@ internal static class ReferenceAdapter
     }
 
     internal sealed record Input(string Identity);
-    internal sealed record Properties(string Endpoint);
-    internal sealed record Configuration(string Endpoint, SecretRef System, SecretRef Application);
-    internal sealed record Stored(string Endpoint, string SystemSecret, string SystemVersion, string ApplicationSecret, string ApplicationVersion);
-    internal sealed record Access(string Environment, string Application, string Resource, string Provider, long Revision, string Endpoint, string Secret, string Version);
+    internal sealed record Properties(string Endpoint, string Authentication = "password");
+    internal sealed record Configuration(string Endpoint, SecretRef System, SecretRef? Application, string Authentication = "password");
+    internal sealed record Stored(string Endpoint, string SystemSecret, string SystemVersion, string? ApplicationSecret, string? ApplicationVersion, string Authentication = "password");
+    internal sealed record Access(string Environment, string Application, string Resource, string Provider, long Revision, string Endpoint, string? Secret, string? Version);
     internal sealed record Observed(string Environment, string Application, string Provider, long Revision, string Identity, string[] Operations);
     internal sealed record Sharing(string Identity);
 
@@ -71,17 +71,25 @@ internal static class ReferenceAdapter
         public override int PayloadFormatVersion => 1;
         public override PreparedProviderConfiguration Encode(Configuration value)
         {
-            if (value.Endpoint != "https://service.example.invalid/") throw new ArgumentException("Invalid sample endpoint.");
+            if (value.Endpoint != "https://service.example.invalid/" || value.Authentication is not ("anonymous" or "password") ||
+                value.Authentication == "password" && value.Application is null) throw new ArgumentException("Invalid sample configuration.");
             return new(ProviderKindId, new(1, value.Endpoint), Provider.ImplementationId, ShapeId, 1,
                 JsonSerializer.Serialize(new Stored(value.Endpoint, value.System.SecretId.ToString(), value.System.SecretVersionId.ToString(),
-                    value.Application.SecretId.ToString(), value.Application.SecretVersionId.ToString()), SampleJson.Default.Stored),
-                [new("system", value.System, SharedCredentialUse.SystemAccess), new("application", value.Application, SharedCredentialUse.ApplicationDelivery)]);
+                    value.Application?.SecretId.ToString(), value.Application?.SecretVersionId.ToString(), value.Authentication), SampleJson.Default.Stored),
+                value.Application is { } application
+                    ? [new("system", value.System, SharedCredentialUse.SystemAccess), new("application", application, SharedCredentialUse.ApplicationDelivery)]
+                    : [new("system", value.System, SharedCredentialUse.SystemAccess)]);
         }
+        public override ConfigurationObject? SharedDeliveryFacts(Configuration configuration, IReadOnlyList<string> names) =>
+            names is ["authentication"] ? new(new Dictionary<string, ConfigurationValue>
+            { ["authentication"] = new ConfigurationString(configuration.Authentication) }) : null;
+
         public override Configuration DecodeTyped(string json)
         {
             var value = JsonSerializer.Deserialize(json, SampleJson.Default.Stored) ?? throw new JsonException();
+            if ((value.ApplicationSecret is null) != (value.ApplicationVersion is null)) throw new JsonException();
             return new(value.Endpoint, new(SecretId.Parse(value.SystemSecret), SecretVersionId.Parse(value.SystemVersion)),
-                new(SecretId.Parse(value.ApplicationSecret), SecretVersionId.Parse(value.ApplicationVersion)));
+                value.ApplicationSecret is { } application ? new(SecretId.Parse(application), SecretVersionId.Parse(value.ApplicationVersion!)) : null, value.Authentication);
         }
     }
 
@@ -89,11 +97,12 @@ internal static class ReferenceAdapter
     {
         public ProviderAdapterKey Key => Provider;
         public IProviderConfigurationCodec Codec => codec;
-        public IReadOnlyList<string> RequiredSecretSlots => ["system", "application"];
+        public IReadOnlyList<string> RequiredSecretSlots => ["system"];
+        public IReadOnlyList<string> AllowedSecretSlots => ["system", "application"];
         public IReadOnlyDictionary<string, SharedCredentialUse> SharedCredentialSlots => new Dictionary<string, SharedCredentialUse>
         { ["system"] = SharedCredentialUse.SystemAccess, ["application"] = SharedCredentialUse.ApplicationDelivery };
         public object ParseProperties(JsonElement properties) => properties.Deserialize(SampleJson.Default.Properties) is { Endpoint: "https://service.example.invalid/" } value ? value : throw new JsonException();
-        public object Bind(object properties, IReadOnlyDictionary<string, SecretRef> secrets) => new Configuration(((Properties)properties).Endpoint, secrets["system"], secrets["application"]);
+        public object Bind(object properties, IReadOnlyDictionary<string, SecretRef> secrets) => new Configuration(((Properties)properties).Endpoint, secrets["system"], secrets.GetValueOrDefault("application"), ((Properties)properties).Authentication);
         public bool CanReplace(ProviderAdapterKey previous) => previous == Provider;
         public bool Equivalent(object previous, object candidate) => previous.Equals(candidate);
         public bool SameEndpoint(object previous, object candidate) => ((Configuration)previous).Endpoint == ((Configuration)candidate).Endpoint;
@@ -200,8 +209,15 @@ internal static class ReferenceAdapter
 
     private sealed record RenderContract() : ConfigurationRendererContract(Renderer, ReferenceAdapter.Resource, Output.Contract, Output.Key, Action, ReferenceAdapter.Formatter)
     {
-        public override IReadOnlyList<string> SharedApplicationDeliverySlots(DurableActionExecutionKey producer, ConfigurationObject options) =>
-            SupportsProducer(producer) ? ["application"] : [];
+        public override IReadOnlyList<string> SharedApplicationDeliveryFactNames(DurableActionExecutionKey producer, ConfigurationObject options) =>
+            SupportsProducer(producer) ? ["authentication"] : [];
+        public override IReadOnlyList<string>? SharedApplicationDeliverySlots(DurableActionExecutionKey producer, ConfigurationObject options, ConfigurationObject facts) =>
+            facts.Members.GetValueOrDefault("authentication") is ConfigurationString authentication ? authentication.Value switch
+            {
+                "anonymous" => [],
+                "password" => ["application"],
+                _ => null
+            } : null;
         public override ConfigurationObject Defaults => new(new Dictionary<string, ConfigurationValue> { ["label"] = new ConfigurationString("default") });
         public override bool ValidateOptions(ConfigurationObject options, bool complete) => (!complete || options.Members.Count == 1) &&
             options.Members.All(x => x.Key == "label" && x.Value is ConfigurationString { Value.Length: > 0 and <= 32 });
@@ -220,10 +236,19 @@ internal static class ReferenceAdapter
         public ManifestLocalId Identity => Implementation;
         public ConfigurationFormatterId Formatter => ReferenceAdapter.Formatter;
         public ManifestLocalId Implementation => ReferenceAdapter.Implementation;
-        public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject options)
+        public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject options) => Render(output, options, ["application"]);
+
+        public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject options, IReadOnlyList<string> selectedSlots)
         {
             var value = Decode(output.Payload);
-            return value is null ? null : new(new ConfigurationDeferredValue(Formatter, new(new Dictionary<string, ConfigurationValue>
+            if (value is not null && selectedSlots.Count == 0)
+                return new(new ConfigurationObject(new Dictionary<string, ConfigurationValue>
+                {
+                    ["endpoint"] = new ConfigurationString(value.Endpoint),
+                    ["label"] = options.Members["label"]
+                }));
+            if (selectedSlots is not ["application"]) return null;
+            return value is not { Secret: not null, Version: not null } ? null : new(new ConfigurationDeferredValue(Formatter, new(new Dictionary<string, ConfigurationValue>
             {
                 ["output"] = new ConfigurationString(output.Payload),
                 ["options"] = options,
@@ -233,7 +258,7 @@ internal static class ReferenceAdapter
         public SecretResolutionReference? Bind(ConfigurationRenderPin pin, ExternalOperationOutput output, ConfigurationDeferredValue deferred)
         {
             var value = Decode(output.Payload);
-            if (value is null || pin.ProducerAction != Action || pin.ResourceLocalId.Value != value.Resource || output.Contract != Output.Contract || output.Key != Output.Key ||
+            if (value is not { Secret: not null, Version: not null } || pin.ProducerAction != Action || pin.ResourceLocalId.Value != value.Resource || output.Contract != Output.Contract || output.Key != Output.Key ||
                 deferred.Formatter != Formatter || !new FormatContract().ValidateArguments(deferred.Arguments) ||
                 deferred.Arguments.Members["output"] is not ConfigurationString text || text.Value != output.Payload ||
                 !deferred.Arguments.Members["options"].Equals(pin.Options) || deferred.Arguments.Members["credential"] is not ConfigurationSecretReference secret ||

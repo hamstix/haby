@@ -68,10 +68,11 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
         IEnumerable<ConfigurationPlanningScope> scopes, IEnumerable<ConfigurationProfileRevision> profiles,
         ConfigurationRenderingCatalog? rendering = null, IReadOnlyList<ConfigurationRenderPin>? frozenPins = null, IReadOnlyList<DurableOperationNode>? producers = null,
         IReadOnlyDictionary<ProfileNamedSecretRef, SecretRef>? frozenSecrets = null, ParameterPlanningSnapshot? parameters = null,
-        IReadOnlyList<ApplicationExportSource>? exports = null)
+        IReadOnlyList<ApplicationExportSource>? exports = null,
+        Func<ManifestLocalId, ApplicationExportSource?, PreparedProviderConfiguration?>? provider = null)
     {
         var (resolved, expansion) = Resolve(revision, manifest, scopes, profiles, frozenSecrets, parameters, exports);
-        return resolved is null ? (null, expansion) : Bind(resolved, rendering, frozenPins, producers);
+        return resolved is null ? (null, expansion) : Bind(resolved, rendering, frozenPins, producers, provider: provider);
     }
 
     internal sealed record Resolved(ManifestRevisionRef Revision, NormalizedApplicationManifest Manifest,
@@ -121,7 +122,8 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
     internal static (ConfigurationPlanningSnapshot? Snapshot, ProfileExpansionResult Expansion) Bind(
         Resolved inputs, ConfigurationRenderingCatalog? rendering, IReadOnlyList<ConfigurationRenderPin>? frozenPins,
         IReadOnlyList<DurableOperationNode>? producers,
-        IReadOnlyDictionary<ProfileBindingRenderRequest, ConfigurationRenderingCatalog.PreparedOptions>? options = null)
+        IReadOnlyDictionary<ProfileBindingRenderRequest, ConfigurationRenderingCatalog.PreparedOptions>? options = null,
+        Func<ManifestLocalId, ApplicationExportSource?, PreparedProviderConfiguration?>? provider = null)
     {
         var result = inputs.Expansion;
         var pins = new List<ConfigurationRenderPin>();
@@ -141,7 +143,7 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
                 }
                 else
                 {
-                    var resolved = (rendering ?? ConfigurationRenderingCatalog.Empty).Prepare(layout.Component, i, request, inputs.Manifest.Spec, producers ?? [], export, options?.GetValueOrDefault(request));
+                    var resolved = (rendering ?? ConfigurationRenderingCatalog.Empty).Prepare(layout.Component, i, request, inputs.Manifest.Spec, producers ?? [], export, options?.GetValueOrDefault(request), provider);
                     if (resolved.Pin is { } pin) pins.Add(pin);
                     else errors.Add(new(resolved.Error!, layout.Component.Value, "", "", request.BindingId.Value));
                 }
@@ -194,19 +196,20 @@ public sealed class ConfigurationPlanningSnapshot : IEquatable<ConfigurationPlan
             var a = left.Pin;
             var b = right.Pin;
             if (left.Binding != right.Binding || !left.Projections.SequenceEqual(right.Projections) ||
-                (a with { Defaults = b.Defaults, Options = b.Options, SharedApplicationDeliverySlots = [] }) != (b with { SharedApplicationDeliverySlots = [] }) ||
+                (a with { Defaults = b.Defaults, Options = b.Options, SharedApplicationDeliverySlots = [], SharedDeliveryFacts = null }) !=
+                (b with { SharedApplicationDeliverySlots = [], SharedDeliveryFacts = null }) ||
                 !a.SharedApplicationDeliverySlots.SequenceEqual(b.SharedApplicationDeliverySlots)) return false;
             var beforeConnection = ConnectionFor(a.ResourceLocalId);
             var afterConnection = other.ConnectionFor(b.ResourceLocalId);
             if (left.Export is { } source)
             {
                 if (right.Export is not { } target || !source.SameProducer(target)) return false;
-                if (a.Options.Equals(b.Options) && source.SameConnection(target)) return true;
+                if (a.Options.Equals(b.Options) && Equals(a.SharedDeliveryFacts, b.SharedDeliveryFacts) && source.SameConnection(target)) return true;
             }
             else
             {
                 if (right.Export is not null) return false;
-                if (a.Options.Equals(b.Options) && beforeConnection == afterConnection) return true;
+                if (a.Options.Equals(b.Options) && Equals(a.SharedDeliveryFacts, b.SharedDeliveryFacts) && beforeConnection == afterConnection) return true;
             }
             if (rendering is null || originalOutput?.Invoke(a, left.Export) is not { } original) return false;
             var beforeOutput = left.Export is { } prior ? prior.Apply(original) : beforeConnection is null ? original : beforeConnection.Apply(original);

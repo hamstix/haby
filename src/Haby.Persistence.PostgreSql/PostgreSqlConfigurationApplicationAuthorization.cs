@@ -118,7 +118,7 @@ public sealed class PostgreSqlConfigurationApplicationAuthorization(IDbContextFa
     internal static Task<bool> HasUsesAsync(ManifestCatalogDbContext db, SharedApplicationDelivery delivery, CancellationToken token) =>
         HasExactUsesAsync(db, delivery.Environment, delivery.Scopes, token);
 
-    private static async Task<bool> HasExactUsesAsync(ManifestCatalogDbContext db, EnvironmentRecordId environment,
+    internal static async Task<bool> HasExactUsesAsync(ManifestCatalogDbContext db, EnvironmentRecordId environment,
         IEnumerable<SharedCredentialScope> uses, CancellationToken token)
     {
         var scopes = uses.Distinct().ToArray();

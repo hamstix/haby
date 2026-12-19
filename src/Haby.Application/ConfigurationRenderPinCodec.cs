@@ -24,6 +24,11 @@ internal static class ConfigurationRenderPinCodec
                 foreach (var slot in p.SharedApplicationDeliverySlots) w.WriteStringValue(slot);
                 w.WriteEndArray();
             }
+            if (p.SharedDeliveryFacts is { } facts)
+            {
+                if (!ConfigurationRenderingCatalog.IsOrdinary(facts)) throw new InvalidDataException();
+                Value("sharedDeliveryFacts", facts);
+            }
             if (p.ProtectedReferenceCredential) w.WriteBoolean("protectedReferenceCredential"u8, true);
             w.WriteString("resource"u8, p.Resource.Value); w.WriteString("resourceLocalId"u8, p.ResourceLocalId.Value); w.WriteString("outputContract"u8, p.OutputContract); w.WriteString("outputKey"u8, p.OutputKey);
             w.WriteString("producer"u8, p.Producer.Value);
@@ -59,7 +64,7 @@ internal static class ConfigurationRenderPinCodec
                     "Binding" => ProfileOptionScope.Binding,
                     _ => throw new InvalidDataException()
                 }, StringComparer.Ordinal))
-        { SharedApplicationDeliverySlots = slots, ProtectedReferenceCredential = p.TryGetProperty("protectedReferenceCredential"u8, out var own) && own.GetBoolean() };
+        { SharedApplicationDeliverySlots = slots, SharedDeliveryFacts = p.TryGetProperty("sharedDeliveryFacts"u8, out _) ? Object(p, "sharedDeliveryFacts") : null, ProtectedReferenceCredential = p.TryGetProperty("protectedReferenceCredential"u8, out var own) && own.GetBoolean() };
     }).ToImmutableArray();
     internal static void WriteAction(Utf8JsonWriter w, DurableActionExecutionKey action)
     {
@@ -110,6 +115,7 @@ internal static class ConfigurationRenderPinCodec
         if (p.ProtectedReferenceCredential && (export is not null || p.Formatter is null || p.ProducerAction.Admission.Mode != ResourceAcquisitionMode.Reference) ||
             (p.Formatter is null) != (p.FormatterImplementation is null) ||
             !ValidSharedSlots(p.SharedApplicationDeliverySlots, p.Formatter) ||
+            p.SharedDeliveryFacts is { } facts && !ConfigurationRenderingCatalog.IsOrdinary(facts) ||
             p.Renderer != r.Renderer || !targetMatches || p.ProducerAction.Admission.ResourceContract != p.Resource ||
             string.IsNullOrWhiteSpace(p.OutputContract) || string.IsNullOrWhiteSpace(p.OutputKey)) throw new InvalidDataException();
         var options = p.Defaults.Members.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);

@@ -53,6 +53,20 @@ public sealed partial class ResourceReferenceKernelTests
                 "api" => [ApiTokenSlot],
                 _ => []
             } : [];
+        public override IReadOnlyList<string> SharedApplicationDeliveryFactNames(DurableActionExecutionKey producer, ConfigurationObject options) =>
+            producer == DeliveryAction(ResourceAcquisitionMode.Reference) ? ["authentication"] : [];
+
+        public override IReadOnlyList<string>? SharedApplicationDeliverySlots(DurableActionExecutionKey producer, ConfigurationObject options,
+            ConfigurationObject facts) => facts.Members.GetValueOrDefault("authentication") is ConfigurationString authentication ? authentication.Value switch
+            {
+                "anonymous" => [],
+                "password" => SharedApplicationDeliverySlots(producer, options).Where(slot => slot == ApiTokenSlot).ToArray(),
+                "certificate" => SharedApplicationDeliverySlots(producer, options),
+                "unknown-slot" => ["unknown"],
+                "system-slot" => [SystemSlot],
+                "duplicate-slot" => [ApiTokenSlot, ApiTokenSlot],
+                _ => null
+            } : null;
     }
 
     private sealed record OpaqueFormatterContract() : ConfigurationFormatterContract(DeliveryFormatter)
@@ -69,9 +83,12 @@ public sealed partial class ResourceReferenceKernelTests
         public ManifestLocalId Identity => DeliveryImplementation;
         public ConfigurationFormatterId Formatter => DeliveryFormatter;
         public ManifestLocalId Implementation => DeliveryImplementation;
-        public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject options)
+        public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject options) =>
+            Render(output, options, new OpaqueRendererContract().SharedApplicationDeliverySlots(DeliveryAction(ResourceAcquisitionMode.Provision), options));
+
+        public ConfigurationFragment? Render(ExternalOperationOutput output, ConfigurationObject options, IReadOnlyList<string> selectedSlots)
         {
-            if (DecodeSharedOutput(output) is not { SigningSecret: not null } db || !new OpaqueRendererContract().ValidateOptions(options, true)) return null;
+            if (DecodeSharedOutput(output) is not { ApplicationSlot: ApiTokenSlot } db || !new OpaqueRendererContract().ValidateOptions(options, true)) return null;
             var fields = new Dictionary<string, ConfigurationValue>
             {
                 ["namespace"] = new ConfigurationString(db.Name),
@@ -79,9 +96,10 @@ public sealed partial class ResourceReferenceKernelTests
             };
             if (options.Members["includeTimeout"] is ConfigurationBoolean { Value: true })
                 fields["timeout"] = options.Members.GetValueOrDefault("timeout") ?? ConfigurationNumber.Parse(db.Timeout.ToString());
-            foreach (var slot in new OpaqueRendererContract().SharedApplicationDeliverySlots(DeliveryAction(ResourceAcquisitionMode.Provision), options))
+            foreach (var slot in selectedSlots)
             {
-                var scope = DeliveryCapabilities(db).Scopes.Single(item => item.Slot == slot);
+                var scope = DeliveryCapabilities(db)?.Scopes.SingleOrDefault(item => item.Slot == slot);
+                if (scope is null) return null;
                 fields.Add(slot, new ConfigurationDeferredValue(DeliveryFormatter, new(new Dictionary<string, ConfigurationValue>
                 { ["slot"] = new ConfigurationString(slot), ["secret"] = new ConfigurationSecretReference(scope.Reference) })));
             }
@@ -89,14 +107,370 @@ public sealed partial class ResourceReferenceKernelTests
         }
         public SecretResolutionReference? Bind(ConfigurationRenderPin pin, ExternalOperationOutput output, ConfigurationDeferredValue value)
         {
-            if (DecodeSharedOutput(output) is not { SigningSecret: not null } db || !new OpaqueFormatterContract().ValidateArguments(value.Arguments)) return null;
+            if (DecodeSharedOutput(output) is not { ApplicationSlot: ApiTokenSlot } db || !new OpaqueFormatterContract().ValidateArguments(value.Arguments)) return null;
             var slot = ((ConfigurationString)value.Arguments.Members["slot"]).Value;
-            var scope = DeliveryCapabilities(db).Scopes.SingleOrDefault(item => item.Slot == slot);
+            var scope = DeliveryCapabilities(db)?.Scopes.SingleOrDefault(item => item.Slot == slot);
             return scope is not null && ((ConfigurationSecretReference)value.Arguments.Members["secret"]).Reference == scope.Reference
                 ? new(scope.Reference, SecretPurpose.SharedApplicationCredential, scope) : null;
         }
         public bool ValidateMaterial(ReadOnlySpan<char> material) => !material.IsEmpty;
         public ConfidentialConfigurationValue Format(ConfigurationObject arguments, ReadOnlySpan<char> material) => new(material.ToString());
+    }
+
+    [Fact]
+    public async Task Public_reference_plan_selects_shared_slots_from_frozen_provider_settings()
+    {
+        var catalog = await CreateDatabaseAsync("selection_catalog_");
+        var source = new NpgsqlConnectionStringBuilder(await CreateDatabaseAsync("selection_source_"));
+        var user = "selection_reader_" + Guid.NewGuid().ToString("N")[..10];
+        var systemMaterial = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
+        SharedCredentialScope? systemScope = null;
+        var apiMaterial = Guid.NewGuid().ToString("N");
+        var signingMaterial = Guid.NewGuid().ToString("N");
+        var rotated = Guid.NewGuid().ToString("N");
+        var signingNext = Guid.NewGuid().ToString("N");
+        await using var kubernetes = new WorkloadPlanAbsenceFixture();
+        await kubernetes.StartAsync();
+        var workload = DurableDeploymentPlanningTests.ImportedWorkloadHandlers(distinctOwnedUids: true);
+        foreach (var component in new[] { "api", "peer" })
+        {
+            kubernetes.ExpectMissing($"/apis/apps/v1/namespaces/test/deployments/selection-{component}-main");
+            kubernetes.ExpectMissing($"/api/v1/namespaces/test/serviceaccounts/selection-{component}-main-runtime");
+        }
+        var runtimeDocuments = new Dictionary<string, Guid>();
+        await using var administrator = new NpgsqlConnection(fixture.ConnectionString);
+        await administrator.OpenAsync();
+        await new NpgsqlCommand($"CREATE ROLE \"{user}\" LOGIN PASSWORD '{systemMaterial}'", administrator).ExecuteNonQueryAsync();
+        try
+        {
+            var args = new[] { "--Haby:PostgreSql:ConnectionString=" + catalog, "--Haby:Tls:Enabled=false", "--Haby:Port=0" };
+            Task<uint?> Observe(string name, SharedCredentialScope scope, IServiceProvider services, CancellationToken token) =>
+                ObserveSharedDatabaseAsync(source, name, user, scope, services, token);
+            void Compose(IServiceCollection services)
+            {
+                ConfigureSharedDatabaseAdapter(services, source.Database!, () => systemScope!, Observe,
+                    (_, _) => throw new InvalidOperationException("Reference cannot dispatch Create."), new OpaqueRendering(), opaque: true);
+                services.AddSingleton<IDurableResourceReuseVerifier>(sp => new ExportImportReuseVerifier(sp, Observe));
+                ConfigureExportWorkloadFixture(services, kubernetes, workload);
+            }
+            await using var host = OperatorHostApplication.Build(args, Compose);
+            await host.Services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync();
+            await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+            var client = OperatorTestCredentials.Client(channel);
+            var environment = EnvironmentRecordId.Parse((await client.CreateEnvironmentAsync(new() { Name = "pilot" })).Environment.RecordId);
+            await PostgreSqlPairImportTests.ArrangeWorkloadProvider(host.Services, environment, kubernetes);
+            var systemSecret = await CreateSecret(client, "system", systemMaterial);
+            SecretRef? rotatedSecret = null;
+            SecretRef? signingNextSecret = null;
+            var declaration = JsonNode.Parse("""
+                {"apiVersion":"haby.dev/v1alpha1","kind":"Provider","metadata":{"name":"opaque","environment":"pilot"},"spec":{
+                "revision":1,"providerKind":"test.shared-database/v1","configurationContract":"test.shared-database-config/v1","implementationId":"test.shared-database/v1",
+                "properties":{},"secretRefs":{"system":{"secretName":"system","version":1}}}}
+                """u8)!;
+            var manifest = JsonNode.Parse("""
+                {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"selection"},"spec":{
+                "resources":{"referenced":{"type":"test.shared-database/v1","providerRef":"opaque.primary","properties":{"name":"placeholder"}}},
+                "components":{"api":{"documents":{"settings":{"fileName":"settings.json","format":"json","template":{}}},"bindings":{"access":{"target":{"kind":"local-resource","resourceRef":"referenced"},"documentProjections":[{"documentRef":"settings","path":"/access","rendererRef":"test.shared-database/v1"}]}}}}}}}
+                """u8)!;
+            manifest["manifest"]!["spec"]!["resources"]!["referenced"]!["properties"]!["name"] = source.Database;
+            var components = manifest["manifest"]!["spec"]!["components"]!.AsObject();
+            components["peer"] = components["api"]!.DeepClone();
+            components["peer"]!["bindings"]!["access"]!["options"] = JsonNode.Parse("""{"selection":"none"}"""u8);
+            foreach (var component in components)
+                component.Value!["workloads"] = JsonNode.Parse("""
+                    {"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/selection:v1"},"configuration":{"documents":["settings"]}}}}
+                    """u8);
+            manifest["manifest"]!["spec"]!["exports"] = JsonNode.Parse("""{"access":{"resourceRef":"referenced","contract":"test.shared-database-output/v1"}}"""u8);
+            var imported = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(manifest.ToJsonString()) });
+            Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+            var request = new CreatePlanRequest
+            {
+                EnvironmentId = "pilot",
+                Reference = imported.Created.Revision.Reference,
+                Precondition = PlanningPrecondition.ExpectedAbsence,
+                Acquisitions = new()
+            };
+            request.Acquisitions.ReferenceGroups.Add(new PlanAcquisitionGroup
+            {
+                Credentialless = true,
+                Resources = { "referenced" },
+                Input = new() { Format = DeliveryFormat, Json = JsonSerializer.Serialize(new SharedDatabaseInput(source.Database!), SharedDatabaseJson.Default.SharedDatabaseInput) }
+            });
+            var pins = new List<ConfigurationRenderPin>();
+            DurableCommitSummary? installed = null;
+            DurableCommitSummary? consumer = null;
+            var consumerGrants = new Dictionary<string, (string Document, ConfigurationAccessReply Access)>();
+            string? stalePlan = null;
+            string? originalPlan = null;
+
+            ProviderInstanceId? instance = null;
+            var planner = host.Services.GetRequiredService<IDurableDeploymentPlanner>();
+            foreach (var (revision, authentication) in new[] { (1, "anonymous"), (2, "password"), (3, "certificate"), (4, "certificate"), (5, "anonymous"), (6, "anonymous") })
+            {
+                declaration["spec"]!["revision"] = revision;
+                declaration["spec"]!["properties"] = JsonSerializer.SerializeToNode(
+                    new SharedDatabaseSettings(source.Host!, source.Port, user, Authentication: authentication), SharedDatabaseJson.Default.SharedDatabaseSettings);
+                if (revision == 2)
+                {
+                    Assert.Equal(ProviderStatus.ConfigurationUnavailable, (await client.ApplyProviderAsync(new() { Declaration = ByteString.CopyFromUtf8(declaration.ToJsonString()) })).Status);
+                    await CreateSecret(client, "api-token", apiMaterial);
+                    declaration["spec"]!["secretRefs"]!["apiToken"] = JsonNode.Parse("""{"secretName":"api-token","version":1}"""u8);
+                }
+                if (revision == 3)
+                {
+                    await CreateSecret(client, "signing-key", signingMaterial);
+                    declaration["spec"]!["secretRefs"]!["signingKey"] = JsonNode.Parse("""{"secretName":"signing-key","version":1}"""u8);
+                }
+                if (revision == 4)
+                {
+                    signingNextSecret = await CreateSecret(client, "signing-next", signingNext);
+                    declaration["spec"]!["secretRefs"]!["signingKey"]!["secretName"] = "signing-next";
+                }
+                if (revision == 6)
+                {
+                    rotatedSecret = await CreateSecret(client, "rotated", rotated);
+                    declaration["spec"]!["secretRefs"]!["apiToken"]!["secretName"] = "rotated";
+                }
+                var provider = await client.ApplyProviderAsync(new() { Declaration = ByteString.CopyFromUtf8(declaration.ToJsonString()) });
+                Assert.Equal(ProviderStatus.Created, provider.Status);
+                instance ??= ProviderInstanceId.Parse(provider.Provider.InstanceId);
+                Assert.Equal(instance.ToString(), provider.Provider.InstanceId);
+                systemScope = new(environment, instance, ProviderConfigurationRevisionNumber.Create(revision), SystemSlot, SharedCredentialUse.SystemAccess, systemSecret);
+                var alias = new SetProviderAliasRequest { Environment = "pilot", Alias = "opaque.primary", Target = new() { Name = "opaque", Revision = revision } };
+                if (revision == 1) alias.ExpectedAbsent = true;
+                else alias.Expected = new() { Name = "opaque", Revision = revision - 1 };
+                Assert.Equal(ProviderAccessStatus.Changed, (await client.SetProviderAliasAsync(alias)).Status);
+                if (stalePlan is not null)
+                {
+                    Assert.Equal(PlanningStatus.PlanStale, (await client.CheckPlanAsync(new() { PlanId = stalePlan })).Status);
+                    Assert.Equal(CommitStatus.PlanStale, (await client.CommitPlanAsync(new() { PlanId = stalePlan })).Status);
+                    stalePlan = null;
+                }
+                PlanningReply plan;
+                if (installed is null)
+                {
+                    plan = await client.CreatePlanAsync(request);
+                    Assert.Equal(PlanningStatus.Planned, plan.Status);
+                    originalPlan = plan.Plan.PlanId;
+                    stalePlan = (await client.CreatePlanAsync(request)).Plan.PlanId;
+                }
+                else
+                {
+                    var preview = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Provider = "opaque.primary" });
+                    Assert.Equal(ReconfigureImpactStatus.Found, preview.Status);
+                    var selected = preview.Applications.Single(value => value.ApplicationId == "selection");
+                    Assert.Equal(revision == 6 ? [] : new[] { "api" }, selected.Components.Where(component => component.Documents.Count != 0).Select(component => component.Component));
+                    Assert.Equal(revision == 6 ? [] : new[] { "api" }, selected.Components.Where(component => component.Workloads.Count != 0).Select(component => component.Component));
+                    var expectation = new Haby.Operator.Contracts.ReconfigurePlanExpectation
+                    {
+                        DeploymentId = selected.DeploymentId,
+                        AppliedGeneration = selected.AppliedGeneration,
+                        Revision = selected.TargetRevision.Clone(),
+                        SelectionToken = selected.SelectionToken
+                    };
+                    expectation.Owners.AddRange(selected.Owners.Select(owner => owner.Clone()));
+                    plan = await client.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "selection", ReconfigureExpectation = expectation });
+                    Assert.Equal(PlanningStatus.Planned, plan.Status);
+                    Assert.Empty(plan.Plan.Operations);
+                    Assert.Single(plan.Plan.ReusedResources);
+                }
+                Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
+                var frozen = await planner.FindPlanAsync(DeploymentPlanId.Parse(plan.Plan.PlanId), default);
+                Assert.NotNull(frozen);
+                if (installed is null) Assert.Equal(DeliveryAction(ResourceAcquisitionMode.Reference), Assert.Single(frozen.Graph.Nodes).Action);
+                Assert.Equal(revision, frozen.Inputs.Providers.Resource(Referenced).Configuration.Value);
+                pins.Add(frozen.Inputs.Configuration!.RenderPins.Single(pin => pin.Component.Value == "api"));
+                Assert.Empty(frozen.Inputs.Configuration.RenderPins.Single(pin => pin.Component.Value == "peer").SharedApplicationDeliverySlots);
+                installed = await CommitAndExecute(client, plan, withWorkload: true);
+                await using var verify = await host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+                var deployment = Guid.Parse(installed.DeploymentId);
+                if (revision == 1)
+                {
+                    var providerId = Guid.Parse(instance!.ToString());
+                    Assert.Equal(SystemSlot, Assert.Single(await verify.ProviderRevisionSecretRefs.AsNoTracking().Where(row => row.ProviderInstanceId == providerId).ToArrayAsync()).Slot);
+                    Assert.Equal("SystemAccess", Assert.Single(await verify.SharedCredentialBindings.AsNoTracking().Where(row => row.ProviderInstanceId == providerId).ToArrayAsync()).Use);
+                }
+                var documents = await verify.ConfigurationDocuments.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation == installed.Generation)
+                    .ToDictionaryAsync(row => row.Component, row => row.Id);
+                Assert.Equal(revision == 1 ? 2 : revision == 6 ? 0 : 1, documents.Count);
+                if (revision is > 1 and < 6) Assert.Equal("api", Assert.Single(documents).Key);
+                foreach (var (component, document) in documents) runtimeDocuments[component] = document;
+                Assert.Equal(2, workload.CreateWrites());
+                Assert.Equal(Math.Min(revision - 1, 4), workload.UpdateWrites());
+                foreach (var component in new[] { "api", "peer" })
+                {
+                    var delivered = await Deliver(component, installed);
+                    using var json = JsonDocument.Parse(delivered.Json.Memory);
+                    var value = json.RootElement.GetProperty("access"u8);
+                    Assert.Equal(source.Database, value.GetProperty("namespace"u8).GetString());
+                    var api = component == "api" && authentication != "anonymous";
+                    var signing = component == "api" && authentication == "certificate";
+                    Assert.Equal(api, value.TryGetProperty(ApiTokenSlot, out var apiValue));
+                    Assert.Equal(signing, value.TryGetProperty(SigningKeySlot, out var signingValue));
+                    if (api) Assert.True(apiValue.GetString() == apiMaterial);
+                    if (signing) Assert.True(signingValue.GetString() == (revision == 3 ? signingMaterial : signingNext));
+                }
+                Assert.Single(await verify.OperationOutputs.AsNoTracking().Where(row => row.Contract == DeliveryOutput.Contract).ToArrayAsync());
+                Assert.Single(await verify.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
+                if (revision == 3)
+                {
+                    var consumerManifest = JsonNode.Parse("""
+                        {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"selection-consumer"},"spec":{
+                        "components":{"api-only":{"documents":{"settings":{"fileName":"settings.json","format":"json","template":{}}},"bindings":{"access":{
+                        "target":{"kind":"application-export","applicationId":"selection","exportRef":"access","contract":"test.shared-database-output/v1"},
+                        "options":{"selection":"api"},"documentProjections":[{"documentRef":"settings","path":"/access","rendererRef":"test.shared-database/v1"}]}}}}}}}
+                        """u8)!;
+                    var consumerComponents = consumerManifest["manifest"]!["spec"]!["components"]!.AsObject();
+                    consumerComponents["both"] = consumerComponents["api-only"]!.DeepClone();
+                    consumerComponents["both"]!["bindings"]!["access"]!.AsObject().Remove("options");
+                    var importedConsumer = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(consumerManifest.ToJsonString()) });
+                    Assert.Equal(ImportReply.OutcomeOneofCase.Created, importedConsumer.OutcomeCase);
+                    var proposed = await client.CreatePlanAsync(new() { EnvironmentId = "pilot", Reference = importedConsumer.Created.Revision.Reference, Precondition = PlanningPrecondition.ExpectedAbsence });
+                    Assert.Equal(PlanningStatus.Planned, proposed.Status);
+                    Assert.Empty(proposed.Plan.Operations);
+                    consumer = await CommitAndExecute(client, proposed);
+                    await CheckConsumer(signingMaterial);
+                }
+                if (revision == 4)
+                {
+                    var previewConsumer = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Applications = { "selection-consumer" } });
+                    Assert.Equal(ReconfigureImpactStatus.Found, previewConsumer.Status);
+                    var selectedConsumer = Assert.Single(previewConsumer.Applications);
+                    Assert.Equal(new[] { "both" }, selectedConsumer.Components.Where(component => component.Documents.Count != 0).Select(component => component.Component));
+                    var expectation = new Haby.Operator.Contracts.ReconfigurePlanExpectation
+                    {
+                        DeploymentId = selectedConsumer.DeploymentId,
+                        AppliedGeneration = selectedConsumer.AppliedGeneration,
+                        Revision = selectedConsumer.TargetRevision.Clone(),
+                        SelectionToken = selectedConsumer.SelectionToken
+                    };
+                    expectation.Owners.AddRange(selectedConsumer.Owners.Select(owner => owner.Clone()));
+                    var proposed = await client.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "selection-consumer", ReconfigureExpectation = expectation });
+                    Assert.Equal(PlanningStatus.Planned, proposed.Status);
+                    Assert.Empty(proposed.Plan.Operations);
+                    consumer = await CommitAndExecute(client, proposed);
+                    await CheckConsumer(signingNext);
+                    var signingScope = new SharedCredentialScope(environment, instance!, ProviderConfigurationRevisionNumber.Create(4), SigningKeySlot,
+                        SharedCredentialUse.ApplicationDelivery, signingNextSecret!);
+                    Assert.Equal(SharedCredentialRevocationOutcome.Revoked, await host.Services.GetRequiredService<ISharedCredentialAdministration>().RevokeAsync(signingScope, "fixture", default));
+                    var denied = await Assert.ThrowsAsync<RpcException>(() => Deliver("api", installed));
+                    Assert.Equal(StatusCode.PermissionDenied, denied.StatusCode);
+                    var consumerDenied = await Assert.ThrowsAsync<RpcException>(() => DeliverConsumer("both"));
+                    Assert.Equal(StatusCode.PermissionDenied, consumerDenied.StatusCode);
+                    Assert.NotEmpty((await Deliver("peer", installed)).Json);
+                    Assert.NotEmpty((await DeliverConsumer("api-only")).Json);
+                }
+                if (revision == 5)
+                {
+                    var previewConsumer = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Applications = { "selection-consumer" } });
+                    Assert.Equal(Haby.Operator.Contracts.ReconfigureImpactAction.Blocked, Assert.Single(previewConsumer.Applications).Action);
+                    var proposed = await client.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "selection-consumer" });
+                    Assert.Equal(PlanningStatus.ConfigurationRefused, proposed.Status);
+                    Assert.NotEmpty((await DeliverConsumer("api-only")).Json);
+                }
+            }
+            Assert.All(pins, pin => Assert.Equal(pins[0].Options, pin.Options));
+            Assert.Empty(pins[0].SharedApplicationDeliverySlots);
+            Assert.Equal(new[] { ApiTokenSlot }, pins[1].SharedApplicationDeliverySlots);
+            Assert.Equal(new[] { ApiTokenSlot, SigningKeySlot }, pins[2].SharedApplicationDeliverySlots);
+            Assert.Equal(new[] { ApiTokenSlot, SigningKeySlot }, pins[3].SharedApplicationDeliverySlots);
+            Assert.All(pins.Skip(4), pin => Assert.Empty(pin.SharedApplicationDeliverySlots));
+            Assert.Empty((await planner.FindPlanAsync(DeploymentPlanId.Parse(originalPlan!), default))!.Inputs.Configuration!.RenderPins.Single(pin => pin.Component.Value == "api").SharedApplicationDeliverySlots);
+            var revoked = new SharedCredentialScope(environment, instance!, ProviderConfigurationRevisionNumber.Create(6), ApiTokenSlot, SharedCredentialUse.ApplicationDelivery, rotatedSecret!);
+            Assert.Equal(SharedCredentialRevocationOutcome.Revoked, await host.Services.GetRequiredService<ISharedCredentialAdministration>().RevokeAsync(revoked, "fixture", default));
+            Assert.NotEmpty((await Deliver("api", installed!)).Json);
+            Assert.NotEmpty((await Deliver("peer", installed!)).Json);
+            await host.StopAsync();
+            await using var restarted = OperatorHostApplication.Build(args, Compose);
+            await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
+            using var restartedChannel = GrpcChannel.ForAddress(restarted.Urls.Single());
+            var restartedClient = OperatorTestCredentials.Client(restartedChannel);
+            var restartedPlanner = restarted.Services.GetRequiredService<IDurableDeploymentPlanner>();
+            Assert.Empty((await restartedPlanner.FindPlanAsync(DeploymentPlanId.Parse(originalPlan!), default))!.Inputs.Configuration!.RenderPins.Single(pin => pin.Component.Value == "api").SharedApplicationDeliverySlots);
+            var replay = await restartedClient.ExecuteGenerationAsync(new() { DeploymentId = installed!.DeploymentId, Generation = installed.Generation });
+            Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, replay.Status);
+            Assert.NotEmpty((await Deliver("api", installed, restarted.Services, restartedChannel)).Json);
+            Assert.NotEmpty((await Deliver("peer", installed, restarted.Services, restartedChannel)).Json);
+            Assert.Equal(2, workload.CreateWrites());
+            Assert.Equal(4, workload.UpdateWrites());
+
+            var invalidModes = new[] { "invalid", "unknown-slot", "system-slot", "duplicate-slot" };
+            for (var index = 0; index < invalidModes.Length; index++)
+            {
+                var revision = 7 + index;
+                declaration["spec"]!["revision"] = revision;
+                declaration["spec"]!["properties"] = JsonSerializer.SerializeToNode(
+                    new SharedDatabaseSettings(source.Host!, source.Port, user, Authentication: invalidModes[index]), SharedDatabaseJson.Default.SharedDatabaseSettings);
+                Assert.Equal(ProviderStatus.Created, (await restartedClient.ApplyProviderAsync(new() { Declaration = ByteString.CopyFromUtf8(declaration.ToJsonString()) })).Status);
+                Assert.Equal(ProviderAccessStatus.Changed, (await restartedClient.SetProviderAliasAsync(new()
+                {
+                    Environment = "pilot",
+                    Alias = "opaque.primary",
+                    Target = new() { Name = "opaque", Revision = revision },
+                    Expected = new() { Name = "opaque", Revision = revision - 1 }
+                })).Status);
+                systemScope = new(environment, instance!, ProviderConfigurationRevisionNumber.Create(revision), SystemSlot, SharedCredentialUse.SystemAccess, systemSecret);
+                Assert.Equal(PlanningStatus.ConfigurationRefused, (await restartedClient.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "selection" })).Status);
+            }
+            Assert.NotEmpty((await Deliver("api", installed, restarted.Services, restartedChannel)).Json);
+            Assert.NotEmpty((await Deliver("peer", installed, restarted.Services, restartedChannel)).Json);
+            Assert.Equal(2, workload.CreateWrites());
+            Assert.Equal(4, workload.UpdateWrites());
+            await using (var verified = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+            {
+                Assert.Single(await verified.OperationOutputs.AsNoTracking().Where(row => row.Contract == DeliveryOutput.Contract).ToArrayAsync());
+                Assert.Single(await verified.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
+            }
+
+            async Task CheckConsumer(string signing)
+            {
+                foreach (var component in new[] { "api-only", "both" })
+                {
+                    var selector = new ConfigurationDocumentRequest
+                    {
+                        Environment = "pilot",
+                        ApplicationId = "selection-consumer",
+                        Generation = consumer!.Generation,
+                        ComponentId = component,
+                        DocumentId = "settings"
+                    };
+                    var document = await client.MaterializeConfigurationAsync(selector);
+                    Assert.True(document.Status is ConfigurationDocumentStatus.Created or ConfigurationDocumentStatus.Found);
+                    var access = await client.CreateConfigurationAccessAsync(new() { Selector = selector });
+                    Assert.Equal(ConfigurationAccessStatus.Created, access.Status);
+                    consumerGrants[component] = (document.Artifact.RevisionId, access);
+                    using var json = JsonDocument.Parse((await DeliverConsumer(component)).Json.Memory);
+                    var value = json.RootElement.GetProperty("access"u8);
+                    Assert.True(value.GetProperty(ApiTokenSlot).GetString() == apiMaterial);
+                    Assert.Equal(component == "both", value.TryGetProperty(SigningKeySlot, out var key));
+                    if (component == "both") Assert.True(key.GetString() == signing);
+                }
+            }
+
+            Task<DeliverConfigurationReply> DeliverConsumer(string component)
+            {
+                var grant = consumerGrants[component];
+                return new ConfigurationDelivery.ConfigurationDeliveryClient(channel).DeliverAsync(new() { RevisionId = grant.Document },
+                    new Metadata { { "authorization", "Bearer " + grant.Access.Credential } }).ResponseAsync;
+            }
+
+            async Task<DeliverConfigurationReply> Deliver(string component, DurableCommitSummary commit, IServiceProvider? services = null, GrpcChannel? activeChannel = null)
+            {
+                await using var verify = await (services ?? host.Services).GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+                var deployment = Guid.Parse(commit.DeploymentId);
+                var managed = await verify.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment && row.Component == component);
+                var binding = await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync(row => row.ManagedWorkloadId == managed.Id);
+                var account = RuntimeIdentityCodec.Receipt((await verify.OwnedObjects.AsNoTracking().SingleAsync(row => row.ManagedWorkloadId == managed.Id && row.Role == RuntimeIdentityCodec.Role)).Payload);
+                var document = runtimeDocuments[component];
+                var pod = $"fixture-{component}-{document:N}";
+                var token = pod + "-token";
+                kubernetes.ExpectTokenReview(binding.Audience, account.Intent.Namespace, account.Intent.Name, account.Uid, token, pod);
+                return await new ConfigurationDelivery.ConfigurationDeliveryClient(activeChannel ?? channel).DeliverRuntimeAsync(new() { BindingId = binding.Id.ToString("D"), RevisionId = document.ToString("D") },
+                    new Metadata { { "authorization", "Bearer " + token } });
+            }
+        }
+        finally { await new NpgsqlCommand($"DROP ROLE \"{user}\"", administrator).ExecuteNonQueryAsync(); }
     }
 
     [Fact]
