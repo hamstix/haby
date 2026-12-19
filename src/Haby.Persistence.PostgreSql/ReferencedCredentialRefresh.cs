@@ -41,13 +41,14 @@ internal static class ReferencedCredentialRefresh
             if (!originalMembers.SequenceEqual(chosen) || managed.Any(row => !ResourceContinuity.HasAcquisitionAuthority(row, originalInputs))) return null;
             var prepared = await db.DirectPlanImportGroups.AsNoTracking().SingleOrDefaultAsync(row => row.Plan == original.PlanId && row.Group == group, token);
             if (prepared is null || prepared.CredentiallessFormat is not null || prepared.CredentialResource != owner.Resource.Value ||
-                ResourceObservationInputsCodec.Decode(prepared.Input) is not { } frozen ||
+                ResourceObservationInputsCodec.DecodePrepared(prepared.Input, out var slot) is not { } frozen ||
                 !frozen.Equals(new ResourceObservationInputs(originalMembers.Select(member => new ResourceObservationMemberInput(member.Resource, member.Input!, member.Credential)))))
                 return null;
             var stage = await PostgreSqlDurableDeploymentPlanner.ReadRequestCredentialAsync(db, intake.Id, token);
             if (stage is null || stage.Request != group || stage.Environment != applied.EnvironmentRecordId || stage.Application != applied.ApplicationRecordId ||
                 stage.Resource != owner.Resource.Value || stage.Secret != Guid.Parse(intake.Reference.SecretId.ToString()) ||
                 stage.Version != Guid.Parse(intake.Reference.SecretVersionId.ToString()) || stage.InputSlot != selection.Slot ||
+                slot is not null && slot != selection.Slot ||
                 stage.ConfirmedReceipt is null || stage.CandidatePlan != original.PlanId ||
                 !preparation.MatchesPreparedInput(selection.Input, selection.Slot, frozen.Resources.ToDictionary(member => member.Resource, member => member.Input)))
                 return null;

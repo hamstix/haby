@@ -145,7 +145,15 @@ public sealed class PostgreSqlReuseVerificationScopes
                 internalResourceStage: internalResourceStage, completedRead: internalResourceStage, captureContinuity: validateMaterial);
             var observedResourceStage = internalResourceStage &&
                 (InternalResourceStage.IsInitialObservedAcquisition(inputs, graph) || InternalResourceStage.HasReferenceReintroductions(inputs, graph));
-            if (metadata is null || !await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token)) return null;
+            if (metadata is null) return null;
+            IReadOnlyList<PendingObservationCredential> pending = [];
+            if (!await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token))
+            {
+                if (operation is null || internalResourceStage ||
+                    await CapturePendingObservationCredentialsAsync(db, row, inputs, graph, operation, token) is not { Count: > 0 } captured ||
+                    !await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, captured.Select(item => item.Stage).ToHashSet(), token)) return null;
+                pending = captured;
+            }
             if (observedResourceStage)
             {
                 if (await DurableAggregateCompletion.ReadAsync(db, row, token, internalResourceStage: true) is null)
@@ -161,6 +169,10 @@ public sealed class PostgreSqlReuseVerificationScopes
             }
             var fields = new List<string> { deployment.ToString(), generation.ToString(CultureInfo.InvariantCulture), row.Fingerprint,
                 row.GraphJson, owner.DesiredGeneration.ToString(CultureInfo.InvariantCulture), owner.AppliedGeneration?.ToString(CultureInfo.InvariantCulture) ?? "-" };
+            foreach (var credential in pending.OrderBy(item => item.Stage))
+                fields.AddRange([credential.Stage.ToString(), credential.Request.ToString(), credential.Resource, credential.Secret.ToString(),
+                    credential.Version.ToString(), credential.Slot, credential.Format, credential.FormatVersion.ToString(CultureInfo.InvariantCulture),
+                    credential.MaterialLength.ToString(CultureInfo.InvariantCulture)]);
             var originals = new List<Original>();
             IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? targetProviders = null;
             var refreshPins = new HashSet<(ProviderInstanceId, ProviderConfigurationRevisionNumber)>();
@@ -264,6 +276,66 @@ public sealed class PostgreSqlReuseVerificationScopes
                 own, originals, metadata);
         }
         catch (Exception e) when (e is InvalidDataException or JsonException or ArgumentException) { return null; }
+    }
+
+    private sealed record PendingObservationCredential(Guid Stage, Guid Request, string Resource, Guid Secret, Guid Version,
+        string Slot, string Format, int FormatVersion, int MaterialLength);
+
+    // A private stage is reusable verification input only while its exact committed
+    // current observation group is pending. This never grants material delivery.
+    private static async Task<IReadOnlyList<PendingObservationCredential>?> CapturePendingObservationCredentialsAsync(
+        ManifestCatalogDbContext db, DeploymentGenerationRow source, DurablePlanningInputs inputs, DurableOperationGraph graph,
+        OperationId operation, CancellationToken token)
+    {
+        if (source.InternalEffects || graph.Nodes.All(node => node.Id != operation) ||
+            !graph.ObservationGroups.Any() ||
+            await AcquisitionAdmissionAuthority.ReadCurrentObservationOwnersAsync(db, source, inputs, token) is not { } expectedOwners)
+            return null;
+        var operations = await db.DurableOperations.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId && row.Generation == source.Generation)
+            .Select(row => new { row.OperationId, row.State }).ToDictionaryAsync(row => row.OperationId, row => row.State, token);
+        var receipts = await db.ResourceObservationReceipts.AsNoTracking().Where(row => row.Deployment == source.DeploymentId && row.Generation == source.Generation)
+            .Select(row => row.Group).ToArrayAsync(token);
+        var pending = new List<PendingObservationCredential>();
+        foreach (var group in graph.ObservationGroups)
+        {
+            var members = graph.Nodes.Where(node => group.Operations.Contains(node.Id)).Select(node => inputs.Acquisitions.Resource(node.ResourceId)).Distinct().ToArray();
+            var credentials = members.Where(member => member.Credential is not null).ToArray();
+            if (credentials.Length == 0) continue;
+            if (credentials is not [var credential] || credential.GroupId is not { } request || group.Id != "group." + request.ToString("N") ||
+                group.Mode != credential.Mode || graph.ReusedResources.Any(reuse => reuse.Resource == credential.Resource)) return null;
+            var states = group.Operations.Select(id => operations.GetValueOrDefault(id.Value)).ToArray();
+            if (states.All(state => state == nameof(DurableOperationState.Succeeded))) continue; // strict receipt validation remains mandatory
+            if (states.Any(state => state is not (nameof(DurableOperationState.Pending) or nameof(DurableOperationState.Preparing) or nameof(DurableOperationState.Dispatching))) ||
+                receipts.Contains(group.Id, StringComparer.Ordinal)) return null;
+            var reference = credential.Credential!;
+            var owner = expectedOwners.SingleOrDefault(item => item.Stage == reference.Id && item.Resource == credential.Resource.Value && item.Request == request);
+            if (owner is null || !await db.ProtectedCredentialOwners.AsNoTracking().AnyAsync(row => row.Stage == owner.Stage && row.Request == owner.Request &&
+                    row.Environment == owner.Environment && row.Application == owner.Application && row.Resource == owner.Resource, token)) return null;
+            var stage = await db.ProtectedApplicationCredentials.AsNoTracking().Where(row => row.Id == reference.Id && row.CandidatePlan == source.PlanId &&
+                row.Environment == owner.Environment && row.Application == owner.Application && row.Resource == owner.Resource && row.Request == request &&
+                row.Secret == Guid.Parse(reference.Reference.SecretId.ToString()) && row.Version == Guid.Parse(reference.Reference.SecretVersionId.ToString()) &&
+                row.ConfirmedReceipt == null).Select(row => new
+                {
+                    row.Id,
+                    row.Request,
+                    row.Resource,
+                    row.Secret,
+                    row.Version,
+                    row.InputSlot,
+                    row.ProtectionFormat,
+                    row.FormatVersion,
+                    Size = row.Material.Length
+                }).SingleOrDefaultAsync(token);
+            if (stage?.InputSlot is not { Length: > 0 and <= 63 } slot || slot == ReferencedCredentialRefresh.CandidateSlot ||
+                ManifestLocalId.Create(slot).Value != slot || !db.SecretProtection.Matches(stage.ProtectionFormat, stage.FormatVersion) ||
+                stage.Size < 1 || stage.Size > (db.SecretProtection.Encrypted ? PostgreSqlSecretProtection.MaximumOpaqueBytes : SecretAdministration.MaxBytes) ||
+                await db.Secrets.AsNoTracking().AnyAsync(row => row.Id == stage.Secret || row.EnvironmentRecordId == owner.Environment &&
+                    row.ApplicationRecordId == owner.Application && row.ResourceLocalId == owner.Resource, token) ||
+                await db.SecretVersions.AsNoTracking().AnyAsync(row => row.Id == stage.Version, token) ||
+                await db.SecretPayloads.AsNoTracking().AnyAsync(row => row.SecretVersionId == stage.Version, token)) return null;
+            pending.Add(new(stage.Id, stage.Request, stage.Resource, stage.Secret, stage.Version, slot, stage.ProtectionFormat, stage.FormatVersion, stage.Size));
+        }
+        return pending;
     }
 
     private static void AppendState(List<string> fields, OperationState state) =>

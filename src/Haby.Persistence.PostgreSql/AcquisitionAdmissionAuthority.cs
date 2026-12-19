@@ -25,12 +25,16 @@ internal static class AcquisitionAdmissionAuthority
         imported.Where(x => x.GroupId is not null)
             .GroupBy(x => x.GroupId).Any(group => group.All(x => x.Credential is null));
 
-    // Callers hold the exact acquisition gate and require the current desired generation.
+    // Callers requiring effects hold the exact acquisition gate and require the current desired generation.
     internal static async Task<bool> HasCurrentCredentiallessAuthorityAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, DurablePlanningInputs inputs, CancellationToken token) =>
+        await ReadCurrentObservationOwnersAsync(db, source, inputs, token) is not null;
+
+    internal static async Task<ProtectedCredentialOwnerRow[]?> ReadCurrentObservationOwnersAsync(ManifestCatalogDbContext db,
         DeploymentGenerationRow source, DurablePlanningInputs inputs, CancellationToken token)
     {
         if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == source.DeploymentId &&
-            x.DesiredGeneration == source.Generation, token)) return false;
+            x.DesiredGeneration == source.Generation, token)) return null;
         var plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == source.PlanId, token);
         if (plan is not { DirectExpectedGeneration: { } prior } || prior != source.Generation - 1 ||
             plan.InternalEffects != source.InternalEffects || plan.EnvironmentRecordId != source.EnvironmentRecordId ||
@@ -40,8 +44,8 @@ internal static class AcquisitionAdmissionAuthority
             plan.ProviderInputsJson != source.ProviderInputsJson || plan.ConfigurationJson != source.ConfigurationJson ||
             !await db.DeploymentPlanCommits.AsNoTracking().AnyAsync(x => x.PlanId == plan.Id &&
                 x.DeploymentId == source.DeploymentId && x.Generation == source.Generation &&
-                x.ActorId == source.ActorId && x.CommittedAt == source.AcceptedAt, token)) return false;
-        return await PostgreSqlDurableDeploymentPlanner.ReadPrivateCandidateOwnersAsync(db, plan.Id, inputs, DurableOperationGraphCodec.Decode(source.GraphJson), token) is not null;
+                x.ActorId == source.ActorId && x.CommittedAt == source.AcceptedAt, token)) return null;
+        return await PostgreSqlDurableDeploymentPlanner.ReadPrivateCandidateOwnersAsync(db, plan.Id, inputs, DurableOperationGraphCodec.Decode(source.GraphJson), token);
     }
 
     internal static async Task<bool> BeforeExecutionAsync(ManifestCatalogDbContext db, Guid deployment, long generation, OperationId operation, CancellationToken token)

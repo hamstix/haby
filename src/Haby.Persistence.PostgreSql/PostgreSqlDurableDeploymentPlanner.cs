@@ -239,7 +239,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                         preparedGroups.Add(new()
                         {
                             Group = binding.GroupId,
-                            Input = ResourceObservationInputsCodec.Encode(input)!,
+                            Input = ResourceObservationInputsCodec.EncodePrepared(input, binding.InputSlot),
                             CredentiallessFormat = binding.CredentiallessInputFormat,
                             CredentialResource = binding.CredentialResource?.Value
                         });
@@ -864,11 +864,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         foreach (var group in groups)
         {
             if (group.Key is not { } groupId || exactGroups.SingleOrDefault(x => x.Group == groupId) is not { } exact) return null;
-            var members = ResourceObservationInputsCodec.Decode(exact.Input);
+            var members = ResourceObservationInputsCodec.DecodePrepared(exact.Input, out var slot);
             if (members is null || !members.Equals(new ResourceObservationInputs(group.Select(x => new ResourceObservationMemberInput(x.Resource, x.Input!, x.Credential)))))
                 return null;
             var protectedMembers = group.Where(x => x.Credential is not null).ToArray();
-            if (exact.CredentiallessFormat is { Length: > 0 } && exact.CredentialResource is null && protectedMembers.Length == 0) continue;
+            if (exact.CredentiallessFormat is { Length: > 0 } && exact.CredentialResource is null && protectedMembers.Length == 0 && slot is null) continue;
             if (exact.CredentiallessFormat is not null || protectedMembers.Length != 1 || protectedMembers[0].Resource.Value != exact.CredentialResource)
                 return null;
             var member = protectedMembers[0];
@@ -877,7 +877,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             if (candidate is null || candidate.CandidatePlan != plan || candidate.Request != groupId ||
                 candidate.Environment != environment || candidate.Application != application || candidate.Resource != member.Resource.Value ||
                 candidate.Secret != Guid.Parse(reference.Reference.SecretId.ToString()) ||
-                candidate.Version != Guid.Parse(reference.Reference.SecretVersionId.ToString())) return null;
+                candidate.Version != Guid.Parse(reference.Reference.SecretVersionId.ToString()) ||
+                slot is not null && (slot == ReferencedCredentialRefresh.CandidateSlot || slot != candidate.InputSlot) ||
+                candidate.ConfirmedReceipt is null && slot is null) return null;
             owners.Add(new() { Environment = environment, Application = application, Resource = candidate.Resource, Stage = candidate.Id, Request = groupId });
         }
         return owners.ToArray();

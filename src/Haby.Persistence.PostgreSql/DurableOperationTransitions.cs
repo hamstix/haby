@@ -143,8 +143,7 @@ internal static class DurableOperationTransitions
     // The complete immutable group is verified before any member changes. The aggregate
     // lock and owning transaction retain that proof through every atomic member transition.
     internal static async Task<bool> ConfirmObservationGroupAsync(ManifestCatalogDbContext db,
-        IReadOnlyList<ObservationOperationConfirmation> members, DateTimeOffset at, CancellationToken token,
-        ResourceReuseValidationResult verification)
+        IReadOnlyList<ObservationOperationConfirmation> members, DateTimeOffset at, CancellationToken token)
     {
         if (members.Count == 0 || db.Database.CurrentTransaction is null) return false;
         var first = members[0].Key;
@@ -153,9 +152,7 @@ internal static class DurableOperationTransitions
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == first.Generation.Value, token);
         if (source is null) return false;
         var group = DurableOperationGraphCodec.Decode(source.GraphJson).ObservationGroups.SingleOrDefault(x => x.Operations.Contains(first.OperationId));
-        if (group is null || group.Operations.Count != members.Count || !group.Operations.ToHashSet().SetEquals(members.Select(x => x.Key.OperationId)) ||
-            !await PostgreSqlReuseVerificationScopes.BeforeAsync(db, deployment, first.Generation.Value, null,
-                PostgreSqlReuseVerificationScopes.Transition.Aggregate, token, verification: verification)) return false;
+        if (group is null || group.Operations.Count != members.Count || !group.Operations.ToHashSet().SetEquals(members.Select(x => x.Key.OperationId))) return false;
         if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, deployment, first.Generation.Value, token)) return false;
         foreach (var member in members)
             if (!await ConfirmCoreAsync(db, member.Key, member.AttemptId, at, false, token)) return false;
