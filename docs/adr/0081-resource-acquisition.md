@@ -21,6 +21,14 @@ Importing manifest revisions, profiles or Provider declarations is unaffected.
 
 ## Decision
 
+**Installation parity.** Installing an Application from scratch and explicitly
+adopting the equivalent existing installation into Haby must lead to
+functionally equivalent managed state. With the same target, capabilities
+and policy, operators can perform the same supported updates, recovery,
+retirement and deletion. Preserve existing identities, data and audit history.
+A reference to an externally managed dependency stays a Reference on either
+path. If parity cannot be verified, refuse Adopt for that type.
+
 Applications declare Resources and consume their outputs through Bindings.
 The registered adapter defines supported operations for each ResourceType.
 The operator selects how Haby acquires an individual Resource or an exact
@@ -51,7 +59,14 @@ Resources use the same Redis instance and the same Resource-to-Binding model.
 | worker-user | redis.acl-user | Omitted, hence Provision | Create a dedicated account if supported |
 | worker-user on a migrated installation | redis.acl-user | Explicit Adopt | Verify the existing account and accept its lifecycle |
 
-Adding the account adapter changes nothing for cache. An Application that
+Extend the existing Redis adapter with another ResourceType. Both Resources
+resolve the same Provider alias, for example `redis-main`, to one registered
+instance. Reuse its endpoints and authorized configuration. Adding a type
+requires no second Provider, duplicate cluster registration or mode switch.
+If account creation requires additional administrative access, verify that
+access separately. Never elevate the shared application credential.
+
+Adding support for accounts changes nothing for cache. An Application that
 needs both declares both. Changing from shared access to a dedicated account
 requires an explicit update of the consuming Binding. Verify the replacement
 and retire obsolete delivery safely. No implicit user creation, conversion
