@@ -303,8 +303,8 @@ public sealed partial class DurableDeploymentPlanningTests
             var codec = new KubernetesPlacementCodec();
             var placement = codec.Decode(Encoding.UTF8.GetBytes("""{"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"standard","revision":1},"spec":{"namespace":"NAMESPACE","runtimeConfiguration":{"endpoint":"https://configuration.example/","tls":{"mode":"system"}}}}""".Replace("NAMESPACE", namespaceName, StringComparison.Ordinal)));
             var placementKey = new PlacementRevisionKey(environment, alias, placement.Name, placement.Revision);
-            await new PostgreSqlPlacementRevisionStore(contexts, codec).CompareAndCreateAsync(placementKey, placement, new("tester", DateTimeOffset.UtcNow), default);
-            await new PostgreSqlPlacementSelectionStore(contexts, codec).ApplyAsync(PlacementSelectionTarget.Create("environment", "", "", ""), placementKey,
+            await new PostgreSqlPlacementRevisionStore(contexts, new PlacementCodecs([codec])).CompareAndCreateAsync(placementKey, placement, new("tester", DateTimeOffset.UtcNow), default);
+            await new PostgreSqlPlacementSelectionStore(contexts, new PlacementCodecs([codec])).ApplyAsync(PlacementSelectionTarget.Create("environment", "", "", ""), placementKey,
                 new PlacementSelectionPrecondition.ExpectedAbsence(), new("tester", DateTimeOffset.UtcNow, null), default);
             var envelope = UpdateEnvelope(baseline, 2);
             envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"] = JsonNode.Parse("""{"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/app:v2"},"configuration":{"documents":["settings"]}}}}"""u8);

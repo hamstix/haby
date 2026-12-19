@@ -142,13 +142,6 @@ public interface IDurableOperationJournal
         CancellationToken cancellationToken);
 }
 
-/// <summary>Read-only pilot operation query; it never resolves a current Provider alias.</summary>
-public interface IDurableOperationQuery
-{
-    ValueTask<DurableOperation?> FindAsync(DurableOperationKey key,
-        CancellationToken cancellationToken);
-}
-
 /// <summary>The bounded, value-free outcome of one execution request.</summary>
 public enum DurableExecutionOutcome
 {

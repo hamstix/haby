@@ -59,7 +59,7 @@ public sealed partial class PostgreSqlRestrictTests(PostgreSqlFixture fixture) :
             .AddSingleton<ICheckpointProviderCapability, PostgreSqlDatabaseCheckpointCapability>()
             .AddPostgreSqlProviderConfigurationCodec().AddPostgreSqlProviderRevisionPreflight()
             .AddPostgreSqlDurableDesiredStateCommitter().AddPostgreSqlDurableOperationJournal()
-            .AddPostgreSqlDurableOperationExecution().AddPostgreSqlDatabaseRecoveryJournal().AddPostgreSqlDatabaseRecovery()
+            .AddPostgreSqlDurableOperationExecution().AddPostgreSqlProvisionRecoveryJournal().AddPostgreSqlDatabaseRecovery().AddSingleton<ProvisionRecovery>()
             .AddPostgreSqlDatabaseRestrict();
         if (!standalone)
         {
@@ -233,12 +233,13 @@ public sealed partial class PostgreSqlRestrictTests(PostgreSqlFixture fixture) :
         Assert.Equal(outcome, (await Execute(scenario, true, fault)).Outcome); Assert.Equal(1, fault.Dispatches);
         await using (var recoveryServices = Services(scenario.Connection))
         {
-            var recovery = recoveryServices.GetRequiredService<IPostgreSqlDatabaseRecovery>();
-            var preview = (await recovery.InspectAsync(scenario.Restrict, default))!;
-            Assert.Null(preview.DatabaseName); Assert.Null(preview.UncertainAttemptId);
-            var command = new AssignExistingPostgreSqlDatabase(scenario.Restrict, preview.Environment,
-                preview.Snapshot.AttemptId!.Value, true, PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase, "Not a create", "tester");
-            Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Rejected, (await recovery.AssignExistingDatabaseAsync(command, default)).Outcome);
+            var recovery = recoveryServices.GetRequiredService<ProvisionRecovery>();
+            var preview = await recovery.InspectAsync(scenario.Restrict, default);
+            Assert.Equal(ProvisionRecoveryStatus.Unsupported, preview.Status);
+            var operation = (await recoveryServices.GetRequiredService<IDurableOperationJournal>().FindAsync(scenario.Restrict, default))!;
+            var command = new ProvisionRecoveryRequest(scenario.Restrict, operation.Environment,
+                operation.AttemptId!.Value, new string('0', 64), ProvisionRecoveryBasis.OperatorAccepted, true, "Not a create", "tester");
+            Assert.Equal(ProvisionRecoveryStatus.Unsupported, (await recovery.DecideAsync(command, default)).Status);
         }
         await using var verify = Context(scenario.Connection);
         Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
@@ -284,10 +285,13 @@ public sealed partial class PostgreSqlRestrictTests(PostgreSqlFixture fixture) :
             await using var act = Services(scenario.Connection);
             var journal = act.GetRequiredService<IDurableOperationJournal>();
             var operation = (await journal.FindAsync(scenario.Create, default))!;
-            var command = new AssignExistingPostgreSqlDatabase(scenario.Create, operation.Environment, attempt, true,
-                PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase, "Explicit fixture assignment", "tester");
-            var assigned = await act.GetRequiredService<IPostgreSqlDatabaseRecovery>().AssignExistingDatabaseAsync(command, default);
-            Assert.Equal(PostgreSqlDatabaseAssignmentOutcome.Rejected, assigned.Outcome);
+            var recovery = act.GetRequiredService<ProvisionRecovery>();
+            var preview = await recovery.InspectAsync(scenario.Create, default);
+            Assert.Null(preview.Preview?.PermittedDecision);
+            var command = new ProvisionRecoveryRequest(scenario.Create, operation.Environment, attempt, new string('0', 64),
+                ProvisionRecoveryBasis.OperatorAccepted, true, "Explicit fixture assignment", "tester");
+            var assigned = await recovery.DecideAsync(command, default);
+            Assert.Equal(ProvisionRecoveryStatus.Rejected, assigned.Status);
             Assert.Equal(DurableExecutionOutcome.NeedsAttention, (await act.GetRequiredService<IDurableOperationExecutor>().ExecuteAsync(scenario.Create, default)).Outcome);
             Assert.Equal(DurableExecutionOutcome.Blocked, (await act.GetRequiredService<IDurableOperationExecutor>().ExecuteAsync(scenario.Restrict, default)).Outcome);
         }

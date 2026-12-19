@@ -184,7 +184,8 @@ public sealed class ProvisionRecovery(IDurableOperationJournal journal, IExterna
             ProvisionRecoveryBasis.ProviderConfirmed => ProvisionObservationState.Confirmed,
             ProvisionRecoveryBasis.OperatorAccepted => ProvisionObservationState.Exists,
             _ => ProvisionObservationState.Absent
-        }, receipt.Target, receipt.Basis, receipt.ObservationId);
+        }, receipt.Target, receipt.ObservationId.Length == 0 ? null : receipt.Basis,
+            receipt.ObservationId.Length == 0 ? null : receipt.ObservationId);
 
     internal static bool SafeText(string value, int maximum) => value.Length is > 0 && value.Length <= maximum &&
         !string.IsNullOrWhiteSpace(value) && !CredentialPattern.IsMatch(value) &&

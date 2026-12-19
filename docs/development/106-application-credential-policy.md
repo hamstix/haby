@@ -16,7 +16,7 @@ Inspected implementation base: 43cd89ebdf67d30d3f70a64dea1b94dc3d0a5e18.
 | [DurableActionAdmission.cs](../../src/Haby.Application/DurableActionAdmission.cs) | Exact Provider-neutral planning/execution keys and typed codecs. |
 | [PostgreSqlDatabaseCreateAction.cs](../../src/Haby.PostgreSql/PostgreSqlDatabaseCreateAction.cs) | Database Create only; no application-login policy yet. |
 | [DurableAggregateCompletion.cs](../../src/Haby.Persistence.PostgreSql/DurableAggregateCompletion.cs) | Transactional all-required-nodes completion. |
-| [PostgreSqlDatabaseRecoveryJournal.cs](../../src/Haby.Persistence.PostgreSql/PostgreSqlDatabaseRecoveryJournal.cs) | Specialized database-create recovery; do not extend it to new actions by analogy. |
+| [ProvisionRecoveryJournal.cs](../../src/Haby.Persistence.PostgreSql/ProvisionRecoveryJournal.cs) | Generic durable Provision recovery with exact adapter and aggregate completion evidence; do not extend recovery to new actions by analogy. |
 
 ## Concrete manifest and exact contracts
 

@@ -5,7 +5,7 @@ using Npgsql;
 
 namespace Haby.Persistence.PostgreSql;
 
-public sealed class PostgreSqlPlacementRevisionStore(IDbContextFactory<ManifestCatalogDbContext> contexts, IPlacementCodec codec) : IPlacementRevisionStore
+public sealed class PostgreSqlPlacementRevisionStore(IDbContextFactory<ManifestCatalogDbContext> contexts, PlacementCodecs codec) : IPlacementRevisionStore
 {
     public async ValueTask<PlacementCreateResult> CompareAndCreateAsync(PlacementRevisionKey key, PlacementDeclaration declaration,
         ImportAuditMetadata audit, CancellationToken token)

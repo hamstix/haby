@@ -20,7 +20,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture fixture, ITestOutputHelper output) : IClassFixture<HostPostgreSqlFixture>
 {
     [Fact]
-    public async Task Pg_dump_restore_preserves_revision_warnings_and_preview_in_fresh_host()
+    public async Task Pg_dump_restore_preserves_revision_warnings_without_deployment_state_in_fresh_host()
     {
         var source = await NewDatabaseAsync();
         var restored = await NewDatabaseAsync();
@@ -36,7 +36,6 @@ public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture f
         {
             RevisionReference reference;
             RevisionSummary originalRevision;
-            PreviewDatabaseReply originalPreview;
             await using (var host = await StartAsync(source, path))
             {
                 using var channel = Channel(host, certificate);
@@ -49,14 +48,13 @@ public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture f
                 Assert.Equal("manifest.resource.unused", Assert.Single(imported.Created.Revision.HistoricalWarnings.Diagnostics).Code);
                 reference = imported.Created.Revision.Reference;
                 originalRevision = imported.Created.Revision;
-                var preview = PreviewRequest(reference);
-                originalPreview = await client.PreviewDatabaseAsync(preview);
-                Assert.Equal(PreviewDatabaseReply.OutcomeOneofCase.WouldCreate, originalPreview.OutcomeCase);
+                Assert.Equal(originalRevision, (await client.GetRevisionAsync(new() { Reference = reference })).Found);
             }
 
             var sourceState = await CatalogStateAsync(source);
             Assert.Equal((1L, 1L), (sourceState.Applications, sourceState.Revisions));
             Assert.NotEmpty(sourceState.Migrations);
+            Assert.Equal(0L, sourceState.Effects);
             await fixture.RunClientUtilityAsync("pg_dump", "-U", "postgres", "--format=custom", "--file=" + dump, "--dbname=" + sourceName);
             await fixture.RunClientUtilityAsync("pg_restore", "-U", "postgres", "--exit-on-error", "--no-owner",
                 "--no-privileges", "--dbname=" + restoredName, dump);
@@ -70,10 +68,7 @@ public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture f
                 var found = await client.GetRevisionAsync(new GetRevisionRequest { Reference = reference });
                 Assert.Equal(GetRevisionReply.OutcomeOneofCase.Found, found.OutcomeCase);
                 Assert.Equal(originalRevision, found.Found);
-                var result = await client.PreviewDatabaseAsync(PreviewRequest(reference));
-                Assert.Equal(PreviewDatabaseReply.OutcomeOneofCase.WouldCreate, result.OutcomeCase);
-                Assert.Equal(targetName, result.WouldCreate.DatabaseName);
-                Assert.Equal(originalPreview, result);
+                Assert.Equal(originalRevision, (await client.GetRevisionAsync(new() { Reference = reference })).Found);
             }
             Assert.Equal(restoredState, await CatalogStateAsync(restored));
             await using var check = new NpgsqlConnection(fixture.ConnectionString);
@@ -103,20 +98,7 @@ public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture f
         }
     }
 
-    private static PreviewDatabaseRequest PreviewRequest(RevisionReference reference)
-    {
-        var request = new PreviewDatabaseRequest { Reference = reference, EnvironmentId = "test" };
-        request.Providers.Add(new PreviewProviderSelection
-        {
-            Alias = "postgresql.primary",
-            InstanceId = "local-postgresql",
-            ConfigurationRevision = 7,
-            ImplementationId = "haby.postgresql.database/v1alpha1"
-        });
-        return request;
-    }
-
-    private static async Task<(long Applications, long Revisions, string Migrations)> CatalogStateAsync(string connectionString)
+    private static async Task<(long Applications, long Revisions, string Migrations, long Effects)> CatalogStateAsync(string connectionString)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
@@ -126,12 +108,15 @@ public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture f
             return (long)(await command.ExecuteScalarAsync())!;
         }
         await using var migrations = new NpgsqlCommand("SELECT string_agg(\"MigrationId\", ',' ORDER BY \"MigrationId\") FROM \"__EFMigrationsHistory\"", connection);
+        var effects = await CountAsync("deployment_plans") + await CountAsync("application_deployments") +
+            await CountAsync("application_deployment_generations") + await CountAsync("durable_create_operations") +
+            await CountAsync("durable_create_operation_attempts") + await CountAsync("configuration_access_grants");
         return (await CountAsync("applications"), await CountAsync("manifest_revisions"),
-            (string)(await migrations.ExecuteScalarAsync())!);
+            (string)(await migrations.ExecuteScalarAsync())!, effects);
     }
 
     [Fact]
-    public async Task Preview_after_restart_is_hypothetical_and_does_not_create_database_or_deployment_state()
+    public async Task Revision_reads_after_restart_do_not_create_database_or_deployment_state()
     {
         var catalogConnection = await NewDatabaseAsync();
         var targetName = "preview_" + Guid.NewGuid().ToString("N");
@@ -140,7 +125,7 @@ public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture f
         await File.WriteAllBytesAsync(path, certificate.Export(X509ContentType.Pfx, "test-only"));
         try
         {
-            RevisionReference reference;
+            RevisionSummary originalRevision;
             await using (var host = await StartAsync(catalogConnection, path))
             {
                 using var channel = Channel(host, certificate);
@@ -149,47 +134,22 @@ public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture f
                     .Replace("sample_db", targetName, StringComparison.Ordinal);
                 var imported = await client.ImportAsync(new EnvelopeRequest
                 { OriginalEnvelope = ByteString.CopyFromUtf8(payload) });
-                reference = imported.Created.Revision.Reference;
+                Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+                originalRevision = imported.Created.Revision;
             }
             await using (var restarted = await StartAsync(catalogConnection, path))
             {
                 using var channel = Channel(restarted, certificate);
                 var client = OperatorTestCredentials.Client(channel);
-                var request = new PreviewDatabaseRequest { Reference = reference, EnvironmentId = "test" };
-                request.Providers.Add(new PreviewProviderSelection
-                {
-                    Alias = "postgresql.primary",
-                    InstanceId = "local-postgresql",
-                    ConfigurationRevision = 7,
-                    ImplementationId = "haby.postgresql.database/v1alpha1"
-                });
+                var request = new GetRevisionRequest { Reference = originalRevision.Reference };
                 for (var attempt = 0; attempt < 2; attempt++)
                 {
-                    var result = await client.PreviewDatabaseAsync(request);
-                    Assert.Equal(PreviewDatabaseReply.OutcomeOneofCase.WouldCreate, result.OutcomeCase);
-                    Assert.Equal(targetName, result.WouldCreate.DatabaseName);
-                    Assert.Equal("db", result.WouldCreate.ResourceId);
-                    Assert.Equal("postgresql.primary", result.WouldCreate.ProviderAlias);
-                    Assert.DoesNotContain("connection", result.ToString(), StringComparison.OrdinalIgnoreCase);
+                    var found = await client.GetRevisionAsync(request);
+                    Assert.Equal(GetRevisionReply.OutcomeOneofCase.Found, found.OutcomeCase);
+                    Assert.Equal(originalRevision, found.Found);
                 }
-                request.Providers[0].Alias = "missing";
-                Assert.Equal(PreviewDatabaseReply.OutcomeOneofCase.AliasNotResolved,
-                    (await client.PreviewDatabaseAsync(request)).OutcomeCase);
-                request.Providers[0].Alias = "postgresql.primary";
-                request.Providers[0].ImplementationId = "wrong-secret-value";
-                var mismatch = await client.PreviewDatabaseAsync(request);
-                Assert.Equal(PreviewDatabaseReply.OutcomeOneofCase.CapabilityMismatch, mismatch.OutcomeCase);
-                Assert.DoesNotContain("secret-value", mismatch.ToString());
-                request.Providers[0].ImplementationId = "haby.postgresql.database/v1alpha1";
-                request.EnvironmentId = "invalid_secret=value";
-                var malformed = await client.PreviewDatabaseAsync(request);
-                Assert.Equal(PreviewDatabaseReply.OutcomeOneofCase.InvalidContext, malformed.OutcomeCase);
-                Assert.DoesNotContain("secret-value", malformed.ToString());
-                request.EnvironmentId = "test";
-                request.Providers.Add(request.Providers[0].Clone());
-                Assert.Equal(PreviewDatabaseReply.OutcomeOneofCase.InvalidContext,
-                    (await client.PreviewDatabaseAsync(request)).OutcomeCase);
-                request.Providers.RemoveAt(1);
+                Assert.Equal(GetRevisionReply.OutcomeOneofCase.NotFound, (await client.GetRevisionAsync(new()
+                { Reference = new RevisionReference { ApplicationRecordId = originalRevision.Reference.ApplicationRecordId, RevisionNumber = 2 } })).OutcomeCase);
                 var unsupportedDocument = JsonNode.Parse(Envelope("preview-unsupported"))!;
                 unsupportedDocument["manifest"]!["spec"]!["resources"]!["other"] = JsonNode.Parse(
                     """{"type":"postgresql.database/v1alpha1","providerRef":"postgresql.primary","properties":{"name":"other_db"}}"""u8);
@@ -197,11 +157,10 @@ public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture f
                 var unsupported = await client.ImportAsync(new EnvelopeRequest
                 { OriginalEnvelope = ByteString.CopyFromUtf8(unsupportedPayload) });
                 Assert.Equal(ImportReply.OutcomeOneofCase.Created, unsupported.OutcomeCase);
-                request.Reference = unsupported.Created.Revision.Reference;
-                Assert.Equal(PreviewDatabaseReply.OutcomeOneofCase.UnsupportedShape,
-                    (await client.PreviewDatabaseAsync(request)).OutcomeCase);
-                var original = await client.GetRevisionAsync(new GetRevisionRequest { Reference = reference });
+                Assert.Equal(unsupported.Created.Revision, (await client.GetRevisionAsync(new() { Reference = unsupported.Created.Revision.Reference })).Found);
+                var original = await client.GetRevisionAsync(request);
                 Assert.Equal(GetRevisionReply.OutcomeOneofCase.Found, original.OutcomeCase);
+                Assert.Equal(originalRevision, original.Found);
                 Assert.Equal("manifest.resource.unused", Assert.Single(original.Found.HistoricalWarnings.Diagnostics).Code);
             }
             await using (var check = new NpgsqlConnection(fixture.ConnectionString))
@@ -211,20 +170,9 @@ public sealed partial class OperatorHostIntegrationTests(HostPostgreSqlFixture f
                 command.Parameters.AddWithValue("name", targetName);
                 Assert.Equal(0L, await command.ExecuteScalarAsync());
             }
-            await using (var check = new NpgsqlConnection(catalogConnection))
-            {
-                await check.OpenAsync();
-                await using var count = new NpgsqlCommand("SELECT count(*) FROM manifest_revisions", check);
-                Assert.Equal(2L, await count.ExecuteScalarAsync());
-                await using var deployment = new NpgsqlCommand(
-                    "SELECT count(*) FROM application_deployments", check);
-                Assert.Equal(0L, await deployment.ExecuteScalarAsync());
-                await using var operations = new NpgsqlCommand(
-                    "SELECT count(*) FROM information_schema.tables WHERE table_name = 'operations'", check);
-                Assert.Equal(0L, await operations.ExecuteScalarAsync());
-                await using var plans = new NpgsqlCommand("SELECT count(*) FROM deployment_plans", check);
-                Assert.Equal(0L, await plans.ExecuteScalarAsync());
-            }
+            var state = await CatalogStateAsync(catalogConnection);
+            Assert.Equal((2L, 2L), (state.Applications, state.Revisions));
+            Assert.Equal(0L, state.Effects);
         }
         finally { File.Delete(path); }
     }

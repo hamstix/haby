@@ -751,8 +751,8 @@ public sealed partial class PostgreSqlPairImportTests
             """u8.ToArray());
         var key = new PlacementRevisionKey(environment, alias, placement.Name, placement.Revision);
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
-        await new PostgreSqlPlacementRevisionStore(factory, codec).CompareAndCreateAsync(key, placement, new("tester", TimeProvider.System.GetUtcNow()), default);
-        await new PostgreSqlPlacementSelectionStore(factory, codec).ApplyAsync(Haby.Application.PlacementSelectionTarget.Create("environment", "", "", ""), key,
+        await new PostgreSqlPlacementRevisionStore(factory, new PlacementCodecs([codec])).CompareAndCreateAsync(key, placement, new("tester", TimeProvider.System.GetUtcNow()), default);
+        await new PostgreSqlPlacementSelectionStore(factory, new PlacementCodecs([codec])).ApplyAsync(Haby.Application.PlacementSelectionTarget.Create("environment", "", "", ""), key,
             new PlacementSelectionPrecondition.ExpectedAbsence(), new("tester", TimeProvider.System.GetUtcNow(), null), default);
     }
 

@@ -305,8 +305,8 @@ public sealed partial class ApplicationGenerationTests
         var planned = await next.CreatePlanAsync(proposal);
         Assert.Equal(uncertain ? PlanningStatus.PlanInputUnavailable : PlanningStatus.Planned, planned.Status);
         // Mixed graphs do not acquire standalone uncertain-create assignment semantics.
-        var recovery = await next.InspectOperationRecoveryAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2, OperationId = "extra-create" });
-        Assert.Equal(RecoveryStatus.Found, recovery.Status); Assert.False(recovery.Preview.HasUncertainAttemptId);
+        var recovery = await next.InspectProvisionRecoveryAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2, OperationId = "extra-create" });
+        Assert.Equal(ProvisionRecoveryOutcome.Found, recovery.Status); Assert.False(recovery.Inspection.HasObservationId);
         await using var verify = Context(scenario.Connection);
         var finalAttempt = await verify.DurableOperationAttempts.AsNoTracking().SingleAsync(x => x.Generation == 2);
         Assert.Equal(uncertain ? 1 : 2, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);

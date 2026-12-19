@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><IsAotCompatible>true</IsAotCompatible></PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Haby.Application/PlacementEnvelope.cs" Link="PlacementEnvelope.cs" />
     <Compile Include="../habyctl/**/*.cs" Exclude="../habyctl/Program.cs;../habyctl/bin/**;../habyctl/obj/**" LinkBase="Implementation" />
     <PackageReference Include="Grpc.Net.Client" />
     <PackageReference Include="System.CommandLine" />

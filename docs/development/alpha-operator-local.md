@@ -73,9 +73,9 @@ is requested.
 ### Alpha JSON result envelope
 
 Every result from `manifest validate`, `manifest import`, `manifest revision get`,
-`manifest revision preview`, `plan create|get|check|commit`,
+`plan create|get|check|commit`,
 `deployment generation get`,
-`operation execute|get`, `operation recovery inspect|assign-existing`, `config view` and `config current-context` emits one
+`operation execute|get|inspect|accept|retry`, `config view` and `config current-context` emits one
 complete JSON object and one newline to stdout with these ordered fields:
 
 ```json
@@ -358,7 +358,7 @@ endpoint cannot identify an individual caller. Keep the endpoint reachable only
 from the intended developer console. A remote deployment, network policy and
 application-level access control require separate review.
 
-## Hypothetical database preview
+## Immutable database manifest rehearsal
 
 Import this exact envelope as `manifest-envelope.json` with the command above:
 
@@ -366,37 +366,12 @@ Import this exact envelope as `manifest-envelope.json` with the command above:
 {"applicationVersion":"v1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"postgres-demo"},"spec":{"resources":{"database":{"type":"postgresql.database/v1alpha1","providerRef":"postgresql.primary","properties":{"name":"postgres_demo_db"}}}}}}
 ```
 
-Use the returned Application record ID and revision number. Create a local
-`preview-context.json` containing only non-secret, explicitly hypothetical
-metadata:
-
-```json
-{
-  "preview": true,
-  "environmentId": "local-test",
-  "providers": [{
-    "alias": "postgresql.primary",
-    "instanceId": "local-postgresql",
-    "configurationRevision": 1,
-    "implementationId": "haby.postgresql.database/v1alpha1"
-  }]
-}
-```
-
-After restarting the host with the same catalog, request the preview:
-
-```powershell
-dotnet run --project .\src\habyctl -- manifest revision preview '<application-record-id>' 1 .\preview-context.json
-```
-
-The CLI reads at most 16 KiB, accepts UTF-8 with or without a BOM, and rejects
-unknown fields, including any secret or connection string. The server validates
-the typed context again. A successful result says it **would create one database**
-with the selected alias and exact metadata. It is hypothetical, cannot be
-applied, and creates no Plan, deployment, generation or target
-database. This context is never saved as authoritative Provider state; the
-later active pilot requires server-owned
-durable inputs and a separately accepted Plan.
+Keep the returned record ID and revision. After restart, use `manifest revision get`
+for the exact revision and historical warnings. The database-only hypothetical
+`WouldCreate` prediction and its local context file have been retired. A revision
+read neither contacts a Provider nor creates a Plan, deployment or generation.
+Verify physical absence independently in a disposable rehearsal. Actual planning
+uses the registered Provider and a separately accepted ordinary Plan.
 
 ## Durable planning (single-database pilot)
 
@@ -690,84 +665,35 @@ separate explicit action.
 ```
 
 Absence alone is insufficient. PostgreSQL database Create offers no retry.
-Its explicit assignment is limited to the exact standalone database and
-supplies no dependent outputs. The existing `operation recovery inspect` and
-`assign-existing` commands remain the PostgreSQL compatibility surface over
-the same durable decision journal.
+Its explicit `operatorAccepted` decision is limited to the exact standalone
+database and supplies no dependent outputs. Use the same `operation inspect`
+and `operation accept` sequence as other Providers. Inspect is read-only and
+can contact the exact pinned Provider. `Absent`, `Unknown`, definitive conflict,
+missing observation ID or any unsupported graph leave uncertainty unresolved.
 
-#### Legacy PostgreSQL database assignment
-
-The legacy metadata preview does not contact the Provider or change the journal.
-A definitive conflict is ineligible.
-
-```powershell
-& $cli operation recovery inspect $deploymentId 1 db-create --config .\config.yaml -o json
-```
-
-Record the exact `preview.operation.environmentRecordId` and
-`preview.uncertainAttemptId`. Independently investigate the Environment,
-Application, generation, Resource, pinned Provider instance/configuration,
-implementation, target name and uncertain attempt shown by inspection. Database
-existence is necessary but does not prove that Haby created it. Proceed only
-when the operator accepts responsibility for the provenance and assignment of
-this exact target. If that judgment cannot be made, leave it `NeedsAttention`.
+Record the exact inspection Environment, operation, attempt and observation ID.
+Independently investigate the pinned Provider, configuration, target identity
+and uncertainty. Existence alone does not establish provenance. Proceed only
+when the operator accepts responsibility for the compatible existing target.
 
 Prepare a separate UTF-8 note file containing a short explanation with no
 credentials, connection strings, tokens, Provider payloads or driver errors.
-The CLI bounds the actual read to 2048 bytes; the server independently requires
-1-512 characters, rejects blank text, controls/bidi and known credential patterns.
-These checks cannot prove arbitrary prose secret-free: excluding secrets remains
-the caller's responsibility. The note is protected audit input and is never
-echoed in text/JSON, stderr, validation errors or ordinary reads. A trailing
-newline is a control character and is rejected; save the note without it.
+The CLI bounds the actual read to 2048 bytes. The server independently requires
+1-512 characters for operator acceptance and rejects blank text, controls/bidi
+and known credential patterns. These checks cannot prove arbitrary prose
+secret-free. Excluding secrets remains the caller's responsibility. The note
+is protected audit input and never echoed. Save the note without a trailing
+newline.
 
-```powershell
-& $cli operation recovery assign-existing $deploymentId 1 db-create `
-    --environment-record-id $environmentRecordId --expected-attempt-id $uncertainAttemptId `
-    --acknowledge-assignment --reason operatorAcceptedExistingDatabase `
-    --note-file .\recovery-note.txt --config .\config.yaml -o json
-```
-
-There is no inherited yes, prompt acceptance, default consent, Provider override
-or actor argument. Before submission the CLI re-inspects and writes the safe
-target/attempt/uncertainty summary to stderr. Stdout remains one JSON envelope.
-It never replaces supplied expected identities with newer preview identities.
-Deployment and Environment record IDs require canonical lowercase UUIDv7.
-Attempt IDs use D-format UUID syntax; hex case does not change their identity,
-and the CLI submits the caller's original spelling.
-Preview is not authorization: the server independently checks consent, exact
-Environment/attempt, eligible uncertainty, fresh existence on the pinned target
-and authoritative transaction guards. A competing state change fails closed.
-No Create is dispatched by assignment, and no new execution attempt is added.
-
-The legacy RPC selects only the exact PostgreSQL database Create registration.
-The decision journal records the original uncertain attempt, operator acceptance
-and standalone Applied proof in one transaction. Repeating the assignment
-returns the immutable receipt.
-
-| Recovery outcome | Meaning |
-| --- | --- |
-| `found` | Safe read-only preview and any original value-free receipt; exit 0. |
-| `assigned` / `alreadyAssigned` | Immutable receipt; exit 0. |
-| `invalidRequest` / `rejected` | Invalid consent/reason/note or stale/mismatched identity/state; exit 1. |
-| `targetAbsent` | Leave uncertainty unresolved; absence does not authorize another Create. |
-| `targetUnavailable` | Exact pinned inputs/target could not be verified; restore those inputs, never substitute another alias target. |
-| `operationNotFound` / `unsupportedRecoveryAction` | No matching operation or no registered handler for that pinned contract/action. |
-
-Other typed rejections exit 1. Local syntax/file/unknown-wire errors exit 2;
-transport/cancellation failures exit 3 and do not establish rollback. The CLI
-never retries automatically. After a lost response inspect, then repeat the
-same complete assignment command with the original Environment and attempt.
-A successful retry reaches application idempotency and returns the original
-receipt, including after restart, without a new Provider existence check.
-The receipt has the decision/operation/attempt identities, controlled reason,
-server-owned technical actor and timestamp. Its optional
-`appliedGenerationAtDecision` is actual aggregate state at decision time, not a
-promise that the target generation completed. It remains unchanged if siblings
-finish later. The receipt contains no free-text note.
-That actor attributes activity to the permitted Host, not to an authenticated
-human. Network isolation and the operator-controlled console remain required.
-No automatic adoption, reset/delete or retry-after-uncertainty policy is added.
+There is no inherited consent, default acceptance, Provider override or actor
+argument. The operator supplies the original inspection identifiers to `accept`;
+the Host compares the exact observation and current authority and performs the
+conditional decision transaction. A competing change fails closed. No Create
+or new execution attempt is dispatched by acceptance. After a lost response,
+inspect the known operation and repeat only the original complete decision with
+its original observation ID. A current recorded receipt is returned without a
+new Provider observation. For standalone PostgreSQL the exact aggregate proof
+must still be present. The receipt contains no audit note.
 
 ### Disposable persistence and native executable rehearsal
 

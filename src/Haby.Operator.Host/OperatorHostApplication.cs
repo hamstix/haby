@@ -181,13 +181,13 @@ public static class OperatorHostApplication
         builder.Services.AddSingleton<ImportApplicationManifest>();
         builder.Services.AddSingleton<ImportConfigurationProfile>();
         builder.Services.AddSingleton<IPlacementCodec, Haby.Kubernetes.Contracts.KubernetesPlacementCodec>();
+        builder.Services.AddSingleton<PlacementCodecs>();
         builder.Services.AddSingleton<IPlacementRevisionStore, PostgreSqlPlacementRevisionStore>();
         builder.Services.AddSingleton<PlacementAdministration>();
         builder.Services.AddSingleton<IPlacementSelectionScopeQuery, PostgreSqlPlacementSelectionScopeQuery>();
         builder.Services.AddSingleton<IPlacementSelectionStore, PostgreSqlPlacementSelectionStore>();
         builder.Services.AddSingleton<PlacementSelectionAdministration>();
         builder.Services.AddSingleton<ICheckpointProviderCapability, PostgreSqlDatabaseCheckpointCapability>();
-        builder.Services.AddSingleton<PreviewImportedDatabase>();
         builder.Services.AddPostgreSqlManifestCatalog(connection!);
         // Execution resolves only the committed exact Provider revision and SecretVersion.
         builder.Services.AddPostgreSqlProviderConfigurationCodec();
@@ -292,10 +292,8 @@ public static class OperatorHostApplication
         builder.Services.AddPostgreSqlApplicationAccess();
         builder.Services.AddPostgreSqlResourceObservationAcceptance();
         builder.Services.AddPostgreSqlExistingPairAcquisition();
-        builder.Services.AddPostgreSqlDatabaseRecoveryJournal();
+        builder.Services.AddPostgreSqlProvisionRecoveryJournal();
         builder.Services.AddPostgreSqlDatabaseRecovery();
-        builder.Services.AddSingleton<PostgreSqlOperationRecoveryAdapter>();
-        builder.Services.AddSingleton<OperationRecoveryAdapter>();
         builder.Services.AddSingleton<ProvisionRecovery>();
 
         builder.Services.AddSingleton<PostgreSqlProviderRevisionPreflight>();

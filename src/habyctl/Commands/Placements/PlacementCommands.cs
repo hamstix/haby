@@ -25,17 +25,20 @@ internal static class PlacementCommands
                         ProviderAlias = parse.GetRequiredValue(alias),
                         Payload = ByteString.CopyFrom(await CliApplication.ReadEnvelopeAsync(parse.GetRequiredValue(file), token))
                     };
-                    return context.PrintPlacement("placement import", await client.ImportPlacementAsync(request, token), environment, request.ProviderAlias);
+                    return context.PrintPlacement("placement import", await client.ImportPlacementAsync(request, token), environment, request.ProviderAlias, request.Payload.Memory);
                 }, ct)
-                : context.ExecuteAsync(async (client, token) => context.PrintPlacement("placement validate", await client.ValidatePlacementAsync(new()
-                { Payload = ByteString.CopyFrom(await CliApplication.ReadEnvelopeAsync(parse.GetRequiredValue(file), token)) }, token), "", ""), ct));
+                : context.ExecuteAsync(async (client, token) =>
+                {
+                    var request = new PlacementPayloadRequest { Payload = ByteString.CopyFrom(await CliApplication.ReadEnvelopeAsync(parse.GetRequiredValue(file), token)) };
+                    return context.PrintPlacement("placement validate", await client.ValidatePlacementAsync(request, token), "", "", request.Payload.Memory);
+                }, ct));
             group.Subcommands.Add(command);
         }
         var revision = new Command("revision", "Read an exact imported revision.");
         revision.SetAction(_ => context.MissingSubcommand());
         var name = new Argument<string>("name"); var number = new Argument<int>("revision");
         var provider = new Option<string>("--provider-alias") { Required = true };
-        var get = new Command("get", "Get exact metadata; JSON includes the complete reusable declaration.") { name, number };
+        var get = new Command("get", "Get exact reference, contract and audit metadata.") { name, number };
         get.Options.Add(provider);
         get.SetAction((parse, ct) => context.ExecutePlanningAsync(async (client, environment, token) =>
         {

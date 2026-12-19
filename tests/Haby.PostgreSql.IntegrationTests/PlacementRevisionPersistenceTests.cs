@@ -102,8 +102,8 @@ public sealed partial class PlacementRevisionPersistenceTests(CatalogServerFixtu
         using var cancellation = new CancellationTokenSource();
         await using (var services = Services(connection))
         {
-            var service = new PlacementAdministration(services.GetRequiredService<IEnvironmentQuery>(), codec,
-                new PostgreSqlPlacementRevisionStore(new Factory(connection, new PrecommitFault(cancel, cancellation)), codec), TimeProvider.System);
+            var service = new PlacementAdministration(services.GetRequiredService<IEnvironmentQuery>(), new PlacementCodecs([codec]),
+                new PostgreSqlPlacementRevisionStore(new Factory(connection, new PrecommitFault(cancel, cancellation)), new PlacementCodecs([codec])), TimeProvider.System);
             if (cancel) await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await service.ImportAsync("dev", "cluster", Bytes(), "actor", cancellation.Token));
             else await Assert.ThrowsAsync<IOException>(async () => await service.ImportAsync("dev", "cluster", Bytes(), "actor", default));
         }
@@ -138,8 +138,8 @@ public sealed partial class PlacementRevisionPersistenceTests(CatalogServerFixtu
         var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(async i =>
         {
             await using var services = Services(connection);
-            var store = new PostgreSqlPlacementRevisionStore(new Factory(connection, barrier), codec);
-            var service = new PlacementAdministration(services.GetRequiredService<IEnvironmentQuery>(), codec, store, TimeProvider.System);
+            var store = new PostgreSqlPlacementRevisionStore(new Factory(connection, barrier), new PlacementCodecs([codec]));
+            var service = new PlacementAdministration(services.GetRequiredService<IEnvironmentQuery>(), new PlacementCodecs([codec]), store, TimeProvider.System);
             return await service.ImportAsync("dev", "cluster", Bytes(different && i % 2 == 1
                 ? PlacementSamples.Full.Replace("\"replicas\":3", "\"replicas\":4") : PlacementSamples.Full), "actor-" + i, default);
         }));
@@ -221,7 +221,7 @@ public sealed partial class PlacementRevisionPersistenceTests(CatalogServerFixtu
     private static byte[] Bytes(string source = PlacementSamples.Full) => Encoding.UTF8.GetBytes(source);
     private static ManifestCatalogDbContext Context(string connection) => new(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(connection).Options);
     private static ServiceProvider Services(string connection) => new ServiceCollection().AddPostgreSqlManifestCatalog(connection)
-        .AddSingleton<IPlacementCodec, KubernetesPlacementCodec>().AddSingleton<IPlacementRevisionStore, PostgreSqlPlacementRevisionStore>()
+        .AddSingleton<IPlacementCodec, KubernetesPlacementCodec>().AddSingleton<PlacementCodecs>().AddSingleton<IPlacementRevisionStore, PostgreSqlPlacementRevisionStore>()
         .AddSingleton<IPlacementSelectionScopeQuery, PostgreSqlPlacementSelectionScopeQuery>()
         .AddSingleton<IPlacementSelectionStore, PostgreSqlPlacementSelectionStore>().AddSingleton<PlacementSelectionAdministration>()
         .AddSingleton(TimeProvider.System).AddSingleton<PlacementAdministration>().BuildServiceProvider();

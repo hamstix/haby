@@ -511,7 +511,7 @@ public static class DurableDesiredStateCommitterServiceCollectionExtensions
     public static IServiceCollection AddPostgreSqlDurableDesiredStateCommitter(this IServiceCollection services)
     {
         services.AddPostgreSqlDurableDeploymentPlanner();
-        services.AddPostgreSqlDurableOperationQuery();
+        services.AddPostgreSqlDurableOperationJournal();
         services.TryAddSingleton<DurableOperationSerialization>();
         services.TryAddSingleton<IDurableDesiredStateCommitter, PostgreSqlDurableDesiredStateCommitter>();
         services.TryAddSingleton<IDeploymentExecutionAdmission, PostgreSqlDeploymentExecutionAdmission>();

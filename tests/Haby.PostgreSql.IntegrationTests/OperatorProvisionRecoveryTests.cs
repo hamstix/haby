@@ -4,6 +4,11 @@ using Grpc.Net.Client;
 using Haby.Application;
 using Haby.Operator.Contracts;
 using Haby.Operator.Host;
+using Haby.Persistence.PostgreSql;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using System.Data.Common;
 using Xunit;
 using Account = Haby.Operator.Composition.Sample.ProvisionRecoveryAdapter;
 
@@ -192,8 +197,10 @@ public sealed partial class OperatorHostIntegrationTests
     {
         await using var scenario = await ExecutionScenarioAsync();
         var key = await UncertainRecoveryOperation(scenario, created: true);
-        using var logs = new ExecutionLogs();
-        await using var host = await StartExecutionLoggedHost(scenario.Connection, scenario.CertificatePath, logs);
+        var lost = new RecoveryCommitResponseLoss();
+        await using var host = OperatorHostApplication.Build(Arguments(scenario.Connection, scenario.CertificatePath), services =>
+            services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(lost)));
+        await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = Channel(host, scenario.Certificate);
         var client = OperatorTestCredentials.Client(channel);
         var inspected = await client.InspectProvisionRecoveryAsync(key);
@@ -217,10 +224,48 @@ public sealed partial class OperatorHostIntegrationTests
         Assert.Equal(before, await RecoveryCatalog(scenario));
         await AlterRecoveryLogin(scenario, "LOGIN");
         var recorded = await client.AcceptProvisionRecoveryAsync(decision);
-        Assert.Equal(ProvisionRecoveryOutcome.Recorded, recorded.Status);
+        Assert.True(lost.Thrown);
+        Assert.Equal(ProvisionRecoveryOutcome.AlreadyRecorded, recorded.Status);
         Assert.Equal(ProvisionDecisionBasis.OperatorAccepted, recorded.Receipt.Basis);
         Assert.DoesNotContain(RecoveryNote, recorded.ToString());
         await AssertRecoveredCatalog(scenario);
+        var acceptedState = await RecoveryCatalog(scenario);
+        await host.StopAsync();
+        await AlterRecoveryLogin(scenario, "NOLOGIN");
+        await using var restarted = await StartRecoveryWithoutManifest(scenario);
+        using var restartedChannel = Channel(restarted, scenario.Certificate);
+        client = OperatorTestCredentials.Client(restartedChannel);
+        var repeated = await client.AcceptProvisionRecoveryAsync(decision);
+        Assert.Equal(ProvisionRecoveryOutcome.AlreadyRecorded, repeated.Status);
+        Assert.Equal(recorded.Receipt, repeated.Receipt);
+        Assert.Equal(acceptedState, await RecoveryCatalog(scenario));
+        // Fault injection in this disposable catalog: a decision alone is not the Aggregate proof.
+        await ExecutionSql(scenario.Connection, """
+            BEGIN;
+            SET LOCAL session_replication_role = replica;
+            UPDATE generation_stage_checkpoints SET evidence_fingerprint = repeat('0',64) WHERE stage = 'ResourcesReady';
+            COMMIT;
+            """);
+        var refused = await client.AcceptProvisionRecoveryAsync(decision);
+        Assert.Equal(ProvisionRecoveryOutcome.Rejected, refused.Status);
+        Assert.Null(refused.Receipt);
+        Assert.Equal(acceptedState, await RecoveryCatalog(scenario));
+    }
+
+    private sealed class RecoveryCommitResponseLoss : DbTransactionInterceptor
+    {
+        internal bool Thrown { get; private set; }
+
+        public override Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData data,
+            CancellationToken cancellationToken = default)
+        {
+            if (!Thrown && data.Context?.ChangeTracker.Entries<ProvisionRecoveryDecisionRow>().Any() == true)
+            {
+                Thrown = true;
+                throw new IOException("Controlled response loss after recovery decision commit.");
+            }
+            return Task.CompletedTask;
+        }
     }
 
     private static async Task<ProvisionRecoveryReply> DecideAsync(ManifestOperator.ManifestOperatorClient client,

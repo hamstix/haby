@@ -127,39 +127,6 @@ public sealed class CliJsonTests
     }
 
     [Fact]
-    public void Preview_covers_hypothetical_success_and_every_rejection()
-    {
-        var success = Check(p => Assert.Equal(0, p.Print(new PreviewDatabaseReply
-        {
-            WouldCreate = new PreviewWouldCreate
-            {
-                EnvironmentId = "dev",
-                ResourceId = "db",
-                DatabaseName = "example",
-                ProviderAlias = "primary",
-                InstanceId = "local",
-                ConfigurationRevision = 2,
-                ImplementationId = "postgres"
-            }
-        })), "manifest revision preview", "wouldCreate");
-        Assert.True(success.GetProperty("data").GetProperty("hypothetical").GetBoolean());
-        Assert.False(success.GetProperty("data").GetProperty("canApply").GetBoolean());
-        Assert.Equal("example", success.GetProperty("data").GetProperty("databaseName").GetString());
-        foreach (var (outcome, reply) in new[]
-        {
-            ("revisionNotFound", new PreviewDatabaseReply { RevisionNotFound = true }),
-            ("invalidContext", new PreviewDatabaseReply { InvalidContext = true }),
-            ("aliasNotResolved", new PreviewDatabaseReply { AliasNotResolved = new PreviewAliasFailure { Alias = "primary" } }),
-            ("capabilityMismatch", new PreviewDatabaseReply { CapabilityMismatch = new PreviewAliasFailure { Alias = "primary" } }),
-            ("unsupportedShape", new PreviewDatabaseReply { UnsupportedShape = true })
-        })
-        {
-            var root = Check(p => Assert.Equal(1, p.Print(reply)), "manifest revision preview", outcome);
-            Assert.False(root.GetProperty("data").GetProperty("canApply").GetBoolean());
-        }
-    }
-
-    [Fact]
     public void Configuration_is_typed_sorted_and_has_no_yaml_or_extra_fields()
     {
         var config = new CliConfiguration("z", new Dictionary<string, CliInstance>

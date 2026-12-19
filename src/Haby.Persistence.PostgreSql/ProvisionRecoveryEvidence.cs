@@ -5,6 +5,8 @@ namespace Haby.Persistence.PostgreSql;
 
 internal static class ProvisionRecoveryEvidence
 {
+    // Historical durable audit rows from the migrated format have no observation stamp.
+    internal const string LegacyAssignmentReason = "OperatorAcceptedExistingDatabase";
     internal static async Task<ProvisionRecoveryDecisionRow?> ReadAcceptedAsync(ManifestCatalogDbContext catalog,
         DurableOperationRow operation, DurableOperationAttemptRow attempt, DurableOperationGraph graph, DurableOperationNode node,
         IReadOnlyList<OperationOutputRow> outputs, CancellationToken token)
@@ -21,7 +23,7 @@ internal static class ProvisionRecoveryEvidence
             row.OperationId == operation.OperationId && row.AttemptId == attempt.AttemptId, token);
         if (decision is null || decision.AttemptNumber != attempt.AttemptNumber || decision.AttemptOutcome != attempt.Outcome ||
             decision.OperationState != nameof(DurableOperationState.Succeeded)) return null;
-        var legacy = decision.Reason == nameof(PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase);
+        var legacy = decision.Reason == LegacyAssignmentReason;
         var accepted = decision.Reason == nameof(ProvisionRecoveryBasis.OperatorAccepted);
         if (legacy || accepted && decision.OutputFingerprint is null && node.RequiresExternalOutput)
             return decision.Acknowledged && outputs.Count == 0 && ProvisionRecovery.IsOutputlessPostgreSql(graph, node) ? decision : null;

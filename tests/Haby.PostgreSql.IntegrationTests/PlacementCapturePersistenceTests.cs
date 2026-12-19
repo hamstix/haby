@@ -37,8 +37,8 @@ public sealed partial class PlacementRevisionPersistenceTests
         var writerFactory = new Factory(connection, signal);
         var codec = new KubernetesPlacementCodec();
         var writer = new PlacementSelectionAdministration(new PostgreSqlEnvironmentQuery(writerFactory),
-            new PostgreSqlPlacementSelectionScopeQuery(writerFactory, writerServices.GetRequiredService<IManifestRevisionQuery>()), new PostgreSqlPlacementRevisionStore(writerFactory, codec),
-            new PostgreSqlPlacementSelectionStore(writerFactory, codec), TimeProvider.System);
+            new PostgreSqlPlacementSelectionScopeQuery(writerFactory, writerServices.GetRequiredService<IManifestRevisionQuery>()), new PostgreSqlPlacementRevisionStore(writerFactory, new PlacementCodecs([codec])),
+            new PostgreSqlPlacementSelectionStore(writerFactory, new PlacementCodecs([codec])), TimeProvider.System);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using var capture = Context(connection);
         await using var transaction = await capture.Database.BeginTransactionAsync(deadline.Token);

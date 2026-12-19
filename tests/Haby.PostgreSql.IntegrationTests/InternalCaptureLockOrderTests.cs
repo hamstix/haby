@@ -39,8 +39,8 @@ public sealed partial class DurableDeploymentPlanningTests
         var codec = new KubernetesPlacementCodec();
         var placement = codec.Decode("""{"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"secondary","revision":1},"spec":{"namespace":"second"}}"""u8.ToArray());
         var placementKey = new PlacementRevisionKey(scenario.Environment, secondaryAlias, placement.Name, placement.Revision);
-        await new PostgreSqlPlacementRevisionStore(factory, codec).CompareAndCreateAsync(placementKey, placement, new("tester", scenario.Time.GetUtcNow()), default);
-        Assert.Equal(PlacementSelectionOutcome.Created, (await new PostgreSqlPlacementSelectionStore(factory, codec).ApplyAsync(
+        await new PostgreSqlPlacementRevisionStore(factory, new PlacementCodecs([codec])).CompareAndCreateAsync(placementKey, placement, new("tester", scenario.Time.GetUtcNow()), default);
+        Assert.Equal(PlacementSelectionOutcome.Created, (await new PostgreSqlPlacementSelectionStore(factory, new PlacementCodecs([codec])).ApplyAsync(
             PlacementSelectionTarget.Create("environment"), placementKey, new PlacementSelectionPrecondition.ExpectedAbsence(), new("tester", scenario.Time.GetUtcNow(), null), default)).Outcome);
         var importer = new ImportApplicationManifest(services.GetRequiredService<IManifestImportStore>(), new ManifestContractCatalog([], [KubernetesContract.Definition], [], []), scenario.Time);
         async Task<NormalizedApplicationManifest> Import(bool reversed)

@@ -60,9 +60,9 @@ public sealed partial class OperatorHostIntegrationTests
             var operation = await client.GetOperationAsync(request);
             Assert.Equal(wireNumber, (int)operation.Operation.Reason);
             Assert.Equal(wireNumber, (int)OperationReply.Parser.ParseFrom(operation.ToByteArray()).Operation.Reason);
-            var recovery = await client.InspectOperationRecoveryAsync(request);
-            Assert.Equal(RecoveryStatus.Found, recovery.Status);
-            Assert.Equal(wireNumber, (int)recovery.Preview.Operation.Reason);
+            var recovery = await client.InspectProvisionRecoveryAsync(request);
+            Assert.Equal(ProvisionRecoveryOutcome.Found, recovery.Status);
+            Assert.Equal(wireNumber, (int)recovery.Inspection.Operation.Reason);
             Assert.Single(operation.Attempts);
             Assert.DoesNotContain(scenario.Password, operation.ToString() + recovery);
             var binary = Environment.GetEnvironmentVariable("HABY_AOT_CLI_PATH");
@@ -74,9 +74,9 @@ public sealed partial class OperatorHostIntegrationTests
                 using var ordinary = JsonDocument.Parse(await RunNativeCommitCli(binary, restarted.Urls.Single(),
                     ["operation", "get", request.DeploymentId, "1", "db-create"]));
                 using var inspection = JsonDocument.Parse(await RunNativeCommitCli(binary, restarted.Urls.Single(),
-                    ["operation", "recovery", "inspect", request.DeploymentId, "1", "db-create"]));
+                    ["operation", "inspect", request.DeploymentId, "1", "db-create"]));
                 Assert.Equal(spellings[wireNumber - 1], ordinary.RootElement.GetProperty("data"u8).GetProperty("operation"u8).GetProperty("reason"u8).GetString());
-                Assert.Equal(spellings[wireNumber - 1], inspection.RootElement.GetProperty("data"u8).GetProperty("preview"u8).GetProperty("operation"u8).GetProperty("reason"u8).GetString());
+                Assert.Equal(spellings[wireNumber - 1], inspection.RootElement.GetProperty("data"u8).GetProperty("inspection"u8).GetProperty("operation"u8).GetProperty("reason"u8).GetString());
             }
         }
     }

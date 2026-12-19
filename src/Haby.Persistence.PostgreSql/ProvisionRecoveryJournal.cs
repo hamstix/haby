@@ -1,16 +1,29 @@
 using Haby.Application;
+using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 
 namespace Haby.Persistence.PostgreSql;
 
-public sealed partial class PostgreSqlDatabaseRecoveryJournal
+/// <summary>Atomic, compare-and-transition decisions in the ordinary durable journal.</summary>
+public sealed class PostgreSqlProvisionRecoveryJournal(IDbContextFactory<ManifestCatalogDbContext> contexts,
+    IEnumerable<IExternalOperationOutputContract>? contracts = null, IEnumerable<IProviderConfigurationCodec>? codecs = null,
+    IEnumerable<IDurableResourceReuseVerifier>? reuseVerifiers = null, Func<DurableActionRegistry>? registry = null) : IProvisionRecoveryJournal
 {
+    private static IQueryable<ProvisionRecoveryDecisionRow> DecisionQuery(ManifestCatalogDbContext catalog, DurableOperationKey key, Guid attemptId)
+    {
+        var deployment = Guid.Parse(key.DeploymentId.ToString());
+        return catalog.ProvisionRecoveryDecisions.AsNoTracking().Where(row => row.DeploymentId == deployment &&
+            row.Generation == key.Generation.Value && row.OperationId == key.OperationId.Value && row.AttemptId == attemptId);
+    }
+
     public async ValueTask<ProvisionRecoveryReceipt?> FindAsync(DurableOperationKey key, Guid attemptId, CancellationToken token)
     {
         await using var catalog = await contexts.CreateDbContextAsync(token);
         var saved = await DecisionQuery(catalog, key, attemptId).SingleOrDefaultAsync(token);
-        return saved is null ? null : ToReceipt(key, saved);
+        return saved is null ? null : await CompletedReceiptAsync(catalog, key, saved, token);
     }
 
     public async ValueTask<ProvisionRecoveryResult> RecordAsync(ProvisionRecoveryRequest request, ProvisionRecoveryTarget target,
@@ -36,7 +49,9 @@ public sealed partial class PostgreSqlDatabaseRecoveryJournal
             await using var transaction = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
             await DurableAggregateCompletion.LockAsync(catalog, deployment, token);
             var original = await DecisionQuery(catalog, key, request.AttemptId).SingleOrDefaultAsync(token);
-            if (original is not null) return ProvisionRecovery.Replayed(request, ToReceipt(key, original));
+            if (original is not null)
+                return await CompletedReceiptAsync(catalog, key, original, token) is { } receipt
+                    ? ProvisionRecovery.Replayed(request, receipt) : Refused();
             var accepted = await PostgreSqlExternalOperationOutputs.AcceptedAsync(catalog, key, token);
             if (accepted is null || !Matches(target, accepted) ||
                 !await catalog.ApplicationDeployments.AsNoTracking().AnyAsync(row => row.Id == deployment &&
@@ -185,10 +200,29 @@ public sealed partial class PostgreSqlDatabaseRecoveryJournal
                     revocation.RevisionNumber == revision && revocation.Slot == binding.Slot))), token);
     }
 
+    private static async Task<ProvisionRecoveryReceipt?> CompletedReceiptAsync(ManifestCatalogDbContext catalog,
+        DurableOperationKey key, ProvisionRecoveryDecisionRow row, CancellationToken token)
+    {
+        // Only a standalone outputless assignment records Applied in the decision transaction.
+        // Its immutable decision is insufficient if the aggregate completion proof is unavailable.
+        if (row.AppliedGeneration is { } applied && (applied != row.Generation ||
+            !await DurableAggregateCompletion.HasProofAsync(catalog, row.DeploymentId, row.Generation, token))) return null;
+        return ToReceipt(key, row);
+    }
+
     private static ProvisionRecoveryReceipt ToReceipt(DurableOperationKey key, ProvisionRecoveryDecisionRow row) =>
-        new(row.Id, key, row.AttemptId, row.Reason == nameof(PostgreSqlRecoveryReason.OperatorAcceptedExistingDatabase)
+        new(row.Id, key, row.AttemptId, row.Reason == ProvisionRecoveryEvidence.LegacyAssignmentReason
             ? ProvisionRecoveryBasis.OperatorAccepted : Enum.Parse<ProvisionRecoveryBasis>(row.Reason),
             row.ObservationId ?? string.Empty, row.Target, row.TechnicalActor, row.DecidedAt, row.AppliedGeneration);
 
     private static ProvisionRecoveryResult Refused() => new(ProvisionRecoveryStatus.Rejected);
+}
+
+public static class PostgreSqlProvisionRecoveryJournalServiceCollectionExtensions
+{
+    public static IServiceCollection AddPostgreSqlProvisionRecoveryJournal(this IServiceCollection services)
+    {
+        services.TryAddSingleton<IProvisionRecoveryJournal, PostgreSqlProvisionRecoveryJournal>();
+        return services;
+    }
 }

@@ -114,12 +114,9 @@ existence is checked independently after the restored Host stops.
 
    ```powershell
    & $cli manifest revision get $applicationRecordId 1 --config .\restored-config.yaml -o json
-   & $cli changeset get $changeId --config .\restored-config.yaml -o json
    & $cli plan get $planId --config .\restored-config.yaml -o json
-   & $cli changeset commit get $changeId --config .\restored-config.yaml -o json
    & $cli deployment generation get $deploymentId 1 --config .\restored-config.yaml -o json
    & $cli operation get $deploymentId 1 db-create --config .\restored-config.yaml -o json
-   & $cli operation recovery inspect $deploymentId 1 db-create --config .\restored-config.yaml -o json
    ```
 
    Compare exact safe historical content, not only row counts. `plan get` also
@@ -127,12 +124,16 @@ existence is checked independently after the restored Host stops.
    Pending remains Pending and Dispatching remains Dispatching. NeedsAttention
    remains uncertain without AppliedGeneration. Both kinds of Succeeded retain
    their original applied generation and attempt; manual success retains its
-   original receipt. Ordinary reads and startup authorize no Provider contact,
+   original receipt. Use `operation inspect` only for an operation already known
+   to have a recorded recovery decision, to read its original receipt and
+   observation ID. Inspection of unresolved uncertainty is a live read-only
+   Provider probe and is outside this isolated restore comparison. Ordinary
+   reads and startup authorize no Provider contact,
    dispatch, recovery decision or reinterpretation of uncertainty.
 5. For a previously assigned operation only, the existing
    [assignment retry](alpha-operator-local.md#explicit-recovery-of-one-uncertain-operation)
-   with the original Environment/attempt and explicit acknowledgment must return
-   `alreadyAssigned` and its original receipt, even while targets are blocked.
+   with the original Environment/attempt/observation ID and explicit acknowledgment
+   must return `alreadyRecorded` and its original receipt, even while targets are blocked.
    Supply the valid bounded note through a protected local note file; never echo
    or attach it. Verify no decision or attempt was added. This idempotent history
    read grants no permission to perform another effect.

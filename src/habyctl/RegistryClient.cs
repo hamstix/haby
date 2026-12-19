@@ -70,8 +70,6 @@ internal interface IRegistryClient : IDisposable
     Task<EnvironmentReply> CreateEnvironmentAsync(EnvironmentNameRequest request, CancellationToken cancellationToken);
     Task<EnvironmentReply> GetEnvironmentAsync(EnvironmentNameRequest request, CancellationToken cancellationToken);
     Task<ListEnvironmentsReply> ListEnvironmentsAsync(ListEnvironmentsRequest request, CancellationToken cancellationToken);
-    Task<RecoveryReply> InspectOperationRecoveryAsync(OperationRequest request, CancellationToken cancellationToken);
-    Task<RecoveryReply> AssignExistingOperationAsync(AssignExistingOperationRequest request, CancellationToken cancellationToken);
     Task<ProvisionRecoveryReply> InspectProvisionRecoveryAsync(OperationRequest request, CancellationToken cancellationToken);
     Task<ProvisionRecoveryReply> AcceptProvisionRecoveryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken);
     Task<ProvisionRecoveryReply> AuthorizeProvisionRetryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken);
@@ -90,7 +88,6 @@ internal interface IRegistryClient : IDisposable
     Task<ValidateReply> ValidateAsync(EnvelopeRequest request, CancellationToken cancellationToken);
     Task<ImportReply> ImportAsync(EnvelopeRequest request, CancellationToken cancellationToken);
     Task<GetRevisionReply> GetRevisionAsync(GetRevisionRequest request, CancellationToken cancellationToken);
-    Task<PreviewDatabaseReply> PreviewDatabaseAsync(PreviewDatabaseRequest request, CancellationToken cancellationToken);
 }
 
 internal interface IRegistryClientFactory
@@ -177,11 +174,6 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
     public async Task<ProfileReply> ValidateProfileAsync(ProfilePayloadRequest request, CancellationToken cancellationToken) =>
         await _client.ValidateProfileAsync(request, headers, cancellationToken: cancellationToken);
 
-    public async Task<RecoveryReply> InspectOperationRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) =>
-        await _client.InspectOperationRecoveryAsync(request, headers, cancellationToken: cancellationToken);
-
-    public async Task<RecoveryReply> AssignExistingOperationAsync(AssignExistingOperationRequest request, CancellationToken cancellationToken) =>
-        await _client.AssignExistingOperationAsync(request, headers, cancellationToken: cancellationToken);
     public async Task<ProvisionRecoveryReply> InspectProvisionRecoveryAsync(OperationRequest request, CancellationToken cancellationToken) =>
         await _client.InspectProvisionRecoveryAsync(request, headers, cancellationToken: cancellationToken);
     public async Task<ProvisionRecoveryReply> AcceptProvisionRecoveryAsync(ProvisionRecoveryDecisionRequest request, CancellationToken cancellationToken) =>
@@ -198,8 +190,6 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
     public async Task<GetRevisionReply> GetRevisionAsync(GetRevisionRequest request, CancellationToken cancellationToken) =>
         await _client.GetRevisionAsync(request, headers, cancellationToken: cancellationToken);
 
-    public async Task<PreviewDatabaseReply> PreviewDatabaseAsync(PreviewDatabaseRequest request, CancellationToken cancellationToken) =>
-        await _client.PreviewDatabaseAsync(request, headers, cancellationToken: cancellationToken);
 
 
 

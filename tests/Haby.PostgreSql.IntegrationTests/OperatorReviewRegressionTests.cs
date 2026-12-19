@@ -100,14 +100,15 @@ public sealed partial class OperatorHostIntegrationTests
         var before = await RestoreCatalogDigests(scenario.Connection, false);
         Assert.Equal(OperationStatus.InvalidRequest, (await client.GetOperationAsync(removed)).Status);
         Assert.Equal(OperationStatus.InvalidRequest, (await client.ExecuteOperationAsync(removed)).Status);
-        Assert.Equal(RecoveryStatus.InvalidRequest, (await client.InspectOperationRecoveryAsync(removed)).Status);
-        Assert.Equal(RecoveryStatus.InvalidRequest, (await client.AssignExistingOperationAsync(new AssignExistingOperationRequest
+        Assert.Equal(ProvisionRecoveryOutcome.InvalidRequest, (await client.InspectProvisionRecoveryAsync(removed)).Status);
+        Assert.Equal(ProvisionRecoveryOutcome.InvalidRequest, (await client.AcceptProvisionRecoveryAsync(new ProvisionRecoveryDecisionRequest
         {
             Key = removed,
             EnvironmentRecordId = scenario.Environment.ToString(),
             ExpectedAttemptId = Guid.NewGuid().ToString("D"),
+            ObservationId = new string('0', 64),
             Acknowledged = true,
-            Reason = RecoveryReason.OperatorAcceptedExistingDatabase,
+            Basis = ProvisionDecisionBasis.OperatorAccepted,
             Note = "checked"
         })).Status);
         Assert.Equal(before, await RestoreCatalogDigests(scenario.Connection, false));

@@ -434,3 +434,14 @@ foreach (var id in group.Operations)
 After the group read, use those exact IDs in `ObservationOperationConfirmation`
 records and submit one CompleteAsync call. This code applies to Reference and
 Adopt. Unknown Provision outcomes follow the audited recovery path.
+
+### Placement contracts
+
+A placement adapter registers `IPlacementCodec` with its exact `Metadata`
+(`PlacementContract`: portable kind and API version, persisted contract and
+format version). The Host selects that registration for decoding and reading
+the adapter declaration; both identities must agree with the portable
+envelope. The same `habyctl placement validate`, `import` and `get` commands
+work for registered placement kinds and display safe metadata. Preserve the
+original portable document for CLI reimport. Authorized typed RPC retrieval
+remains available for catalog-only recovery.
