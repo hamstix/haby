@@ -59,9 +59,10 @@ internal sealed partial class InternalDurableActions
         foreach (var member in call.Set.Members)
         {
             if (member.Loaded.Handler is not IInternalRecipientObserver observer) return await CloseUpdateAsync(result with { CompletionReason = "recipient-evidence-incomplete" });
-            if (observer.MaximumObservationCalls < 1 || observer.MaximumObservationCalls > remainingCalls)
+            var observationCalls = observer.ObservationCalls(member.Loaded.Intent.Payload);
+            if (observationCalls < 1 || observationCalls > remainingCalls)
                 return await CloseUpdateAsync(result with { CompletionReason = "recipient-evidence-incomplete" });
-            remainingCalls -= observer.MaximumObservationCalls;
+            remainingCalls -= observationCalls;
             using var read = CancellationTokenSource.CreateLinkedTokenSource(token);
             read.CancelAfter(TimeSpan.FromMilliseconds(rollout.ReadTimeoutMilliseconds));
             RecipientObservation observed;
@@ -75,6 +76,19 @@ internal sealed partial class InternalDurableActions
             if (retainedEvidenceBytes > 2097152) return await CloseUpdateAsync(result with { CompletionReason = "recipient-evidence-incomplete" });
             observations.Add(new(member.Subject, observed));
         }
+        var inactive = UpdateRetirementCompletion.InactiveRetainedWorkloads(source);
+        foreach (var member in inactive)
+        {
+            const int inactiveObservationCalls = 7;
+            if (remainingCalls < inactiveObservationCalls)
+                return await CloseUpdateAsync(result with { Ready = false, CompletionReason = "recipient-evidence-incomplete" });
+            remainingCalls -= inactiveObservationCalls;
+            using var read = CancellationTokenSource.CreateLinkedTokenSource(token);
+            read.CancelAfter(TimeSpan.FromMilliseconds(rollout.ReadTimeoutMilliseconds));
+            if (!await VerifyInactiveRetainedWorkloadAsync(source, member, read.Token))
+                return await CloseUpdateAsync(result with { Ready = false, CompletionReason = "recipient-evidence-incomplete" });
+        }
+        var appliedReason = inactive.Length == 0 ? "applied" : "applied-with-inactive-workload";
         if (!await ObserveConfirmedCompanionsAsync(source, remainingCalls, rollout.ReadTimeoutMilliseconds, token))
             return await CloseUpdateAsync(result with { Ready = false, CompletionReason = "prerequisite-incomplete" });
         using var reuse = await VerifyReuseAsync(new(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
@@ -92,7 +106,7 @@ internal sealed partial class InternalDurableActions
             if (owner.AppliedGeneration == source.Generation)
             {
                 var proof = await InitialRetirementCompletion.RequireProofAsync(db, source, token);
-                result = result with { Applied = true, Retirement = proof.Id, AppliedGeneration = source.Generation, CompletionReason = "applied" };
+                result = result with { Applied = true, Retirement = proof.Id, AppliedGeneration = source.Generation, CompletionReason = appliedReason };
                 Trace(UpdateCompletionStage.CloseRequest);
                 await CloseRequestAsync(db, call.Request, result, token); await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested();
                 await tx.CommitAsync(CancellationToken.None); return result;
@@ -139,7 +153,7 @@ internal sealed partial class InternalDurableActions
             if (owner.AppliedGeneration == source.Generation)
             {
                 var existing = await InitialRetirementCompletion.RequireProofAsync(db, source, token);
-                result = result with { Applied = true, Retirement = existing.Id, AppliedGeneration = source.Generation, CompletionReason = "applied" };
+                result = result with { Applied = true, Retirement = existing.Id, AppliedGeneration = source.Generation, CompletionReason = appliedReason };
                 Trace(UpdateCompletionStage.CloseRequest);
                 await CloseRequestAsync(db, call.Request, result, token); await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested();
                 await tx.CommitAsync(CancellationToken.None); return result;
@@ -197,7 +211,7 @@ internal sealed partial class InternalDurableActions
                 throw new InvalidDataException("Update Applied compare-and-swap failed.");
             if (inventory.ReferenceRetirements.Length > 0)
                 await ReferenceRetirementAuthority.CloseAsync(db, source, inventory.ReferenceRetirements, token);
-            result = result with { Applied = true, Retirement = proof.Id, AppliedGeneration = source.Generation, CompletionReason = "applied" };
+            result = result with { Applied = true, Retirement = proof.Id, AppliedGeneration = source.Generation, CompletionReason = appliedReason };
             Trace(UpdateCompletionStage.CloseRequest);
             await CloseRequestAsync(db, call.Request, result, token); await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested();
             await tx.CommitAsync(CancellationToken.None);
@@ -235,7 +249,17 @@ internal sealed partial class InternalDurableActions
         var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == source.DeploymentId, token);
         if (owner.DesiredGeneration != source.Generation || owner.AppliedGeneration != inventory.PriorApplied && owner.AppliedGeneration != source.Generation)
             throw new InvalidDataException("Update generation superseded.");
-        if (owner.AppliedGeneration != source.Generation) await RequireReuseTransitionAsync(db, source.DeploymentId, source.Generation, token, verification);
+        if (owner.AppliedGeneration != source.Generation)
+        {
+            await RequireReuseTransitionAsync(db, source.DeploymentId, source.Generation, token, verification);
+            var frozen = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members;
+            if (frozen is not null)
+            {
+                var currentMaintenance = await CaptureMaintenanceBaselinesAsync(db, owner.Id, inventory.PriorApplied ?? throw new InvalidDataException("Applied maintenance baseline unavailable."), token);
+                if (frozen.Any(member => member.Maintenance != currentMaintenance.GetValueOrDefault(member.ManagedIdentity)))
+                    throw new InvalidDataException("Workload maintenance authority changed.");
+            }
+        }
         Trace(UpdateCompletionStage.CaptureSubmitted);
         var set = await CaptureSubmittedAsync(db, source, token, completedRead: true);
         if (set.Members.Length != inventory.MemberCount || set.Members.Any(x => call.Set.Members.Single(m => m.Subject == x.Subject).Attempt.Id != x.Attempt.Id))

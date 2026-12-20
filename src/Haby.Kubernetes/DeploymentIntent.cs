@@ -28,11 +28,14 @@ public sealed record DeploymentIntent(int Format, KubernetesBinding Binding, str
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RemovedSelectedDocument = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AddedSelectedDocument = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool AdoptsObject = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ImmutableSortedDictionary<string, string>? CreateSelector = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ImmutableSortedDictionary<string, string>? CreateSelector = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? StopReference = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool PreviousSuspended = false);
 public enum ConfirmationSource { Response = 1, Observation = 2 }
 public sealed record DeploymentReceipt(int Format, KubernetesBinding Binding, string Namespace, string Name,
     Guid Owner, Guid ManagedWorkload, long TargetGeneration, Guid Operation, string Uid, long KubernetesGeneration,
-    DeploymentProjection Projection, ConfirmationSource Source);
+    DeploymentProjection Projection, ConfirmationSource Source,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? StopReference = null);
 public enum KernelOutcome { Confirmed, Refused, Conflict, Uncertain, CanceledBeforeDispatch, ObservationUnavailable, NotConfirmed }
 /// <summary>Finite value-free diagnostics; never includes SDK exceptions or raw API responses.</summary>
 public sealed record KernelResult(KernelOutcome Outcome, string Code, int WriteDispatches, DeploymentReceipt? Receipt = null);
@@ -52,7 +55,7 @@ public static class DeploymentIntents
 
     internal static DeploymentIntent PrepareWithSelection(EffectiveWorkload workload, Guid owner, Guid managedWorkload,
         long generation, Guid operation, DeploymentReceipt? previous, DeploymentRuntime? runtime, CorrectiveSelectionDelta? selection,
-        KubernetesAdoptionProof? acquisition = null, bool retainedDependencies = false)
+        KubernetesAdoptionProof? acquisition = null, bool retainedDependencies = false, WorkloadMaintenanceBaseline? maintenance = null)
     {
         ValidatePreparation(workload, acquisition is not null || retainedDependencies);
         Need(workload.Declaration.Documents.IsEmpty == (runtime is null), "runtime-preparation-required");
@@ -80,10 +83,18 @@ public static class DeploymentIntents
                 previous.Owner == owner && previous.ManagedWorkload == managedWorkload && previous.Projection.Container == target.Container,
                 "immutable-identity");
         }
+        if (maintenance is not null)
+        {
+            Need(maintenance.Valid && previous is not null && previous.Uid == maintenance.Uid && maintenance.Generation < generation &&
+                (maintenance.EffectiveReplicas > 0 || maintenance.StopReference is not null), "maintenance-baseline");
+            target = target with { Replicas = maintenance.EffectiveReplicas };
+        }
+        var baseline = previous is null || maintenance is null ? previous?.Projection : previous.Projection with { Replicas = maintenance.EffectiveReplicas };
         var intent = new DeploymentIntent(4, binding, workload.Input.Component.Value, workload.Input.Id.Value,
             p.Declaration.Reference.Name.Value, p.Declaration.Reference.Revision, obj.Namespace, obj.Name, owner,
-            managedWorkload, generation, operation, target, previous?.Uid, previous?.Projection, RemovedSelectedDocument: selection?.Removed,
-            AddedSelectedDocument: selection?.Added, CreateSelector: acquisition?.SelectorLabels);
+            managedWorkload, generation, operation, target, previous?.Uid, baseline, RemovedSelectedDocument: selection?.Removed,
+            AddedSelectedDocument: selection?.Added, CreateSelector: acquisition?.SelectorLabels, StopReference: maintenance?.StopReference,
+            PreviousSuspended: baseline?.Replicas == 0);
         Validate(intent); return intent;
     }
 
@@ -151,7 +162,9 @@ public static class DeploymentIntents
             i.Operation != Guid.Empty && i.TargetGeneration > 0 && i.PlacementRevision > 0, "intent-format");
         Binding(i.Binding); Name(i.Namespace); Name(i.Name); Name(i.Component); Name(i.Workload); Name(i.Placement);
         Need(i.Namespace.Length <= 63 && !i.Namespace.Contains('.'), "namespace");
-        Projection(i.Target); Need((i.ExpectedUid is null) == (i.LastConfirmed is null), "intent-update-pair");
+        Need(i.StopReference != Guid.Empty && (i.StopReference is null ? i.Target.Replicas > 0 : i.Target.Replicas == 0 && i.ExpectedUid is not null && !i.AdoptsObject) &&
+            (!i.PreviousSuspended || i.LastConfirmed is { Replicas: 0 } && i.ExpectedUid is not null && !i.AdoptsObject), "intent-suspension");
+        Projection(i.Target, i.StopReference is not null); Need((i.ExpectedUid is null) == (i.LastConfirmed is null), "intent-update-pair");
         if (i.CreateSelector is { } selector)
             Need(i.ExpectedUid is null && selector is { Count: > 0 and <= 64 } &&
                 selector.Keys.All(key => !Reserved.Contains(key)) &&
@@ -170,7 +183,7 @@ public static class DeploymentIntents
         }
         if (i.LastConfirmed is not null)
         {
-            Text(i.ExpectedUid!, 128); Projection(i.LastConfirmed, i.AdoptsObject);
+            Text(i.ExpectedUid!, 128); Projection(i.LastConfirmed, i.AdoptsObject || i.PreviousSuspended);
             Need(JsonNode.DeepEquals(DeploymentPodInputs.Declaration(i.LastConfirmed.PodInputs),
                 DeploymentPodInputs.Declaration(i.Target.PodInputs)), "immutable-pod-inputs");
             Need(i.LastConfirmed.Container == i.Target.Container && i.LastConfirmed.AdoptedSelector == i.Target.AdoptedSelector &&
@@ -201,7 +214,9 @@ public static class DeploymentIntents
     {
         Need(r is { Format: 4, Binding: not null, Projection: not null } && r.Owner != Guid.Empty && r.ManagedWorkload != Guid.Empty &&
             r.Operation != Guid.Empty && r.TargetGeneration > 0 && r.KubernetesGeneration > 0 && Enum.IsDefined(r.Source), "receipt-format");
-        Binding(r.Binding); Name(r.Namespace); Name(r.Name); Text(r.Uid, 128); Projection(r.Projection);
+        Binding(r.Binding); Name(r.Namespace); Name(r.Name); Text(r.Uid, 128);
+        Need(r.StopReference != Guid.Empty && (r.StopReference is null ? r.Projection.Replicas > 0 : r.Projection.Replicas == 0), "receipt-suspension");
+        Projection(r.Projection, r.StopReference is not null);
     }
     internal static void Binding(KubernetesBinding b)
     {

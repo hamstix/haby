@@ -16,19 +16,21 @@ internal sealed record DeploymentStatusEvidence(int Format, string ReceiptHash, 
     long ObservedGeneration, int Desired, int Total, int Updated, int Ready, int Available, int Unavailable,
     int? Terminating, bool Paused, bool Deleting, int ConditionFlags);
 
+internal sealed record DeploymentSuspendedEvidence(Guid StopReference, DeploymentStatusEvidence Status, RecipientObservation Recipients);
+
 /// <summary>apps/v1 completion criteria. This never proves recipient retirement or application correctness.</summary>
 internal static class DeploymentReadiness
 {
     internal const string Contract = "haby.kubernetes.deployment-readiness/v1";
     private static readonly string[] Codes = ["ready", "rollout-pending", "progress-deadline", "status-invalid",
-        "owned-state-conflict", "object-absent", "api-access-denied", "observation-unavailable", "api-rejected", "input-invalid"];
+        "suspended", "owned-state-conflict", "object-absent", "api-access-denied", "observation-unavailable", "api-rejected", "input-invalid"];
     private static string Hash(DeploymentReceipt receipt) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Encode(receipt))));
     private static void Authority(DeploymentIntent intent, DeploymentReceipt receipt)
     {
         DeploymentIntents.Validate(intent); DeploymentIntents.Validate(receipt);
         Need(receipt.Binding == intent.Binding && receipt.Namespace == intent.Namespace && receipt.Name == intent.Name &&
             receipt.Owner == intent.Owner && receipt.ManagedWorkload == intent.ManagedWorkload && receipt.Operation == intent.Operation &&
-            receipt.TargetGeneration == intent.TargetGeneration && Encode(intent with { Target = receipt.Projection }) == Encode(intent), "submission-authority");
+            receipt.TargetGeneration == intent.TargetGeneration && receipt.StopReference == intent.StopReference && Encode(intent with { Target = receipt.Projection }) == Encode(intent), "submission-authority");
     }
     internal static int Budget(string intent, string receipt)
     {
@@ -41,6 +43,16 @@ internal static class DeploymentReadiness
             var target = Decode(intent); var saved = DecodeReceipt(receipt); Authority(target, saved);
             if (!Enum.IsDefined(observation.Outcome) || !Codes.Contains(observation.Code) ||
                 observation.Temporary && observation.Outcome != RolloutOutcome.Unavailable) return false;
+            if (observation.Outcome == RolloutOutcome.Suspended)
+            {
+                if (target.StopReference is not { } stop || observation.Contract != "haby.kubernetes.deployment-suspended/v1" ||
+                    observation.Code != "suspended" || observation.Evidence is not { Length: <= 1_048_576 } suspendedJson || observation.Temporary) return false;
+                var suspended = JsonSerializer.Deserialize(suspendedJson, ReadinessMetadata.Default.DeploymentSuspendedEvidence);
+                return suspended is not null && suspended.StopReference == stop && suspended.Status.ReceiptHash == Hash(saved) &&
+                    suspended.Status.Uid == saved.Uid && suspended.Status.Generation >= saved.KubernetesGeneration &&
+                    Suspended(suspended.Status) && DeploymentRecipients.AllOwnedAbsent(target, saved, suspended.Recipients);
+            }
+            if (observation.Outcome == RolloutOutcome.Ready && target.StopReference is not null) return false;
             if (observation.Evidence is null) return observation.Contract is null && observation.Outcome != RolloutOutcome.Ready;
             if (observation.Contract != Contract || Encoding.UTF8.GetByteCount(observation.Evidence) > 16384) return false;
             var evidence = JsonSerializer.Deserialize(observation.Evidence, ReadinessMetadata.Default.DeploymentStatusEvidence);
@@ -54,9 +66,32 @@ internal static class DeploymentReadiness
     private static bool ValidCounts(DeploymentStatusEvidence e) => e.Generation > 0 && e.ObservedGeneration >= 0 && e.ObservedGeneration <= e.Generation &&
         e.Total >= 0 && e.Updated >= 0 && e.Ready >= 0 && e.Available >= 0 && e.Unavailable >= 0 &&
         e.Updated <= e.Total && e.Ready <= e.Total && e.Available <= e.Ready && e.Terminating is not < 0;
+    private static bool Suspended(DeploymentStatusEvidence e) => e.Format == 1 && ValidCounts(e) &&
+        !e.Paused && !e.Deleting && e.ObservedGeneration == e.Generation && e.Desired == 0 && e.Total == 0 &&
+        e.Updated == 0 && e.Ready == 0 && e.Available == 0 && e.Unavailable == 0 && e.Terminating is null or 0 &&
+        e.ConditionFlags is 0 or 1;
+
+    internal static DeploymentStatusEvidence? SuspensionStatus(JsonObject obj, DeploymentIntent intent, DeploymentReceipt receipt)
+    {
+        if (intent.StopReference is null) return null;
+        Authority(intent, receipt); OwnershipAndProjection(obj, intent, receipt);
+        var observed = EvaluateStatus(obj, receipt, 0);
+        var evidence = observed.Evidence is null ? null : JsonSerializer.Deserialize(observed.Evidence, ReadinessMetadata.Default.DeploymentStatusEvidence);
+        return evidence is not null && Suspended(evidence) ? evidence : null;
+    }
+
+    internal static RolloutObservation Suspension(DeploymentIntent intent, DeploymentReceipt receipt, DeploymentStatusEvidence status, RecipientObservation recipients)
+    {
+        if (intent.StopReference is not { } stop || !Suspended(status) || !DeploymentRecipients.AllOwnedAbsent(intent, receipt, recipients))
+            return new(RolloutOutcome.Pending, "rollout-pending");
+        var evidence = JsonSerializer.Serialize(new DeploymentSuspendedEvidence(stop, status, recipients), ReadinessMetadata.Default.DeploymentSuspendedEvidence);
+        return evidence.Length <= 1_048_576 ? new(RolloutOutcome.Suspended, "suspended", Contract: "haby.kubernetes.deployment-suspended/v1", Evidence: evidence) :
+            new(RolloutOutcome.Unavailable, "observation-unavailable");
+    }
+
     private static RolloutObservation Result(DeploymentStatusEvidence e)
     {
-        var ready = !e.Paused && !e.Deleting && e.ObservedGeneration >= e.Generation &&
+        var ready = e.Desired > 0 && !e.Paused && !e.Deleting && e.ObservedGeneration >= e.Generation &&
             e.Total == e.Desired && e.Updated == e.Desired && e.Ready == e.Desired && e.Available == e.Desired &&
             e.Unavailable == 0 && e.ConditionFlags == 0;
         return new(ready ? RolloutOutcome.Ready : RolloutOutcome.Pending,
@@ -72,6 +107,11 @@ internal static class DeploymentReadiness
         }
         catch (Exception error) when (error is WorkloadContractException or InvalidOperationException or FormatException or OverflowException)
         { return new(RolloutOutcome.Conflict, "owned-state-conflict"); }
+        return EvaluateStatus(obj, receipt, receipt.Projection.Replicas);
+    }
+
+    internal static RolloutObservation EvaluateStatus(JsonObject obj, DeploymentReceipt receipt, int desired)
+    {
         try
         {
             static long Integer(JsonNode? node, long missing = 0) => node is null ? missing :
@@ -98,7 +138,7 @@ internal static class DeploymentReadiness
                 }
             }
             var evidence = new DeploymentStatusEvidence(1, Hash(receipt), receipt.Uid, generation,
-                Integer(status?["observedGeneration"]), receipt.Projection.Replicas, Count("replicas"), Count("updatedReplicas"),
+                Integer(status?["observedGeneration"]), desired, Count("replicas"), Count("updatedReplicas"),
                 Count("readyReplicas"), Count("availableReplicas"), Count("unavailableReplicas"),
                 status?["terminatingReplicas"] is null ? null : Count("terminatingReplicas"), paused,
                 obj["metadata"]?["deletionTimestamp"] is not null, flags);
@@ -130,9 +170,19 @@ public sealed partial class DeploymentKernel
         try
         {
             token.ThrowIfCancellationRequested();
+            if (intent.StopReference is not null)
+                return await ObserveSuspension(token);
             using var lease = await _connect(token);
             if (verifyAdoption is not null) await verifyAdoption(lease.Client, token);
             return admission is null ? await Observe(token) : await admission.RunAsync(Observe, token);
+            async ValueTask<RolloutObservation> ObserveSuspension(CancellationToken ct)
+            {
+                var options = new RecipientObservationOptions();
+                using var bounded = await _connectRecipients(options, ct);
+                if (verifyAdoption is not null) await verifyAdoption(bounded.Client, ct);
+                var (status, recipients) = await ReadSuspendedRecipientsAsync(bounded.Client, intent, receipt, options, ct, admission);
+                return status is null ? new(RolloutOutcome.Pending, "rollout-pending") : DeploymentReadiness.Suspension(intent, receipt, status, recipients);
+            }
             async ValueTask<RolloutObservation> Observe(CancellationToken ct)
             {
                 var current = await Read(lease.Client, intent, ct);
@@ -158,4 +208,5 @@ public sealed partial class DeploymentKernel
 [JsonSourceGenerationOptions(UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true)]
 [JsonSerializable(typeof(DeploymentStatusEvidence))]
+[JsonSerializable(typeof(DeploymentSuspendedEvidence))]
 internal partial class ReadinessMetadata : JsonSerializerContext;

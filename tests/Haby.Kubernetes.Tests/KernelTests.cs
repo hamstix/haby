@@ -39,6 +39,26 @@ public sealed class KernelTests
         _ => ValueTask.FromResult(new KernelClient(new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api))));
 
     [Fact]
+    public void Maintenance_records_live_desired_count_and_refuses_other_drift()
+    {
+        var intent = Intent();
+        var live = Object(intent);
+        var receipt = DeploymentObjects.Receipt(live, intent, ConfirmationSource.Response);
+        live["spec"]!["replicas"] = 5;
+        live["status"] = new JsonObject { ["readyReplicas"] = 2 };
+        var captured = DeploymentMaintenance.Capture(live, intent, receipt);
+        Assert.Equal(5, captured.Replicas);
+        Assert.Equal(receipt.Uid, captured.Uid);
+        live["spec"]!["replicas"] = 0;
+        Assert.Equal(0, DeploymentMaintenance.Capture(live, intent, receipt).Replicas);
+        live["spec"]!.AsObject().Remove("replicas");
+        Assert.Throws<WorkloadContractException>(() => DeploymentMaintenance.Capture(live, intent, receipt));
+        live["spec"]!["replicas"] = 5;
+        live["spec"]!["template"]!["spec"]!["containers"]![0]!["image"] = "foreign:v2";
+        Assert.Throws<WorkloadContractException>(() => DeploymentMaintenance.Capture(live, intent, receipt));
+    }
+
+    [Fact]
     public async Task Adopted_deployment_rejects_foreign_controller_or_termination_after_takeover()
     {
         var original = Intent();

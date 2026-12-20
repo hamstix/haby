@@ -34,6 +34,10 @@ internal static partial class UpdateRetirementCompletion
             document.Publications.Where(x => x.Status == "Published").Select(x => new WorkloadUpdatePublication(x.Permission, x.Binding, x.Revision, x.Token,
                 document.Bindings.Single(binding => binding.Id == x.Binding).Token, x.LastRequest, x.Receipt, x.ReceiptHash)).ToArray(), []);
     }
+    internal static WorkloadUpdateMember[] InactiveRetainedWorkloads(DeploymentGenerationRow source) =>
+        DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members
+            .Where(member => member.RetainsDeployment && member.Maintenance is { StopReference: null, EffectiveReplicas: 0 }).ToArray() ?? [];
+    internal static string AppliedReason(DeploymentGenerationRow source) => InactiveRetainedWorkloads(source).Length == 0 ? "applied" : "applied-with-inactive-workload";
     internal const string Started = "RetirementStarted";
     private const string ObjectTransitions = "ObjectTransitions";
     internal static string Key(DeploymentGenerationRow source, Guid permission) =>
@@ -73,7 +77,7 @@ internal static partial class UpdateRetirementCompletion
         var input = JsonSerializer.Deserialize(request.InputJson, RolloutMetadata.Default.RolloutRequest);
         var result = request.Payload is null ? null : RolloutJson.Decode(request.Payload, inventory.RetainedWorkloads, inventory.MemberCount);
         if (input?.Action != "Observe" || input.Actor != proof.Actor || request.FinishedAt is null || result is not { Ready: true, Applied: true } ||
-            result.Retirement != proof.Id || result.Submitted != proof.Submitted || result.SavedReady != proof.SavedReady || result.AppliedGeneration != source.Generation)
+            result.CompletionReason != AppliedReason(source) || result.Retirement != proof.Id || result.Submitted != proof.Submitted || result.SavedReady != proof.SavedReady || result.AppliedGeneration != source.Generation)
             throw new InvalidDataException("Update completion request mismatch.");
         return proof;
     }

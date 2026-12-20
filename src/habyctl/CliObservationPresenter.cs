@@ -17,8 +17,10 @@ internal static class ObservationPresentation
             value.HasSubmittedId && (!Guid.TryParseExact(value.SubmittedId, "D", out var submitted) || submitted == Guid.Empty) ||
             value.HasSavedReadyId && (!Guid.TryParseExact(value.SavedReadyId, "D", out var saved) || saved == Guid.Empty) || value.CalculateSize() > 2097152 || value.RetainedWorkloads < 0 || value.Members.Count + (long)value.RetainedWorkloads > 512 || value.Total != value.Members.Count ||
             value.Members.Select(x => x.Subject).Distinct(StringComparer.Ordinal).Count() != value.Members.Count ||
-            value.Members.Any(x => x.Budget is not ("Active" or "Expired") || x.Outcome is not ("Ready" or "Pending" or "Conflict" or "Unavailable" or "Refused" or "NotSubmitted" or "NotObserved") ||
+            value.Members.Any(x => x.Budget is not ("Active" or "Expired") || x.Outcome is not ("Ready" or "Suspended" or "Pending" or "Conflict" or "Unavailable" or "Refused" or "NotSubmitted" or "NotObserved") ||
                 x.Code.Length is < 1 or > 128 || x.Code.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '.')) || x.Temporary && x.Outcome != "Unavailable") ||
+            value.CompletionReason == "applied-suspended" && (!value.Members.Any(member => member.Outcome == "Suspended") || value.Members.Any(member => member.Outcome is not ("Ready" or "Suspended") || !member.HasAttemptId || !member.HasDeadlineUtc)) ||
+            value.CompletionReason == "applied-with-inactive-workload" && (value.RetainedWorkloads == 0 || value.Members.Any(member => member.Outcome is not ("Ready" or "Suspended") || !member.HasAttemptId || !member.HasDeadlineUtc)) ||
             value.Replayed && value.CurrentReady || value.CurrentReady && (!value.OriginalRequestReady || resume || value.Members.Count + value.RetainedWorkloads == 0 ||
                 !value.HasSubmittedId || !value.HasSavedReadyId || value.Members.Any(x => x.Outcome != "Ready" || !x.HasAttemptId || !x.HasDeadlineUtc)))
             throw new InvalidDataException("Invalid whole-set readiness result.");

@@ -107,7 +107,7 @@ internal static class InitialRetirementCompletion
                 sample.FinishedAt is null || sample.Request != request || sample.DeploymentId != source.DeploymentId || sample.Generation != source.Generation ||
                 sample.Subject != member.Origin.Subject || attempt.Subject != member.Origin.Subject || attempt.DeploymentId != source.DeploymentId ||
                 attempt.Generation != source.Generation || attempt.OriginJson != RolloutJson.Encode(member.Origin) || round is not null && sample.Ordinal != round ||
-                RolloutJson.Observation(sample.Payload).Outcome != RolloutOutcome.Ready)
+                !RolloutJson.Observation(sample.Payload).Satisfied)
                 throw new InvalidDataException("Fresh readiness sample origin mismatch.");
             round = sample.Ordinal;
         }

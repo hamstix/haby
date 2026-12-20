@@ -3,11 +3,14 @@ using System.Text.Json.Serialization;
 
 namespace Haby.Application;
 
-internal enum RolloutOutcome { Ready, Pending, Conflict, Unavailable, Refused, NotSubmitted, NotObserved }
+internal enum RolloutOutcome { Ready, Pending, Conflict, Unavailable, Refused, NotSubmitted, NotObserved, Suspended }
 internal enum RolloutBudget { Active, Expired }
 internal enum RolloutStop { Complete, CallLimit, RequestDeadline, Canceled, Interrupted }
 internal sealed record RolloutObservation(RolloutOutcome Outcome, string Code, bool Temporary = false,
-    string? Contract = null, string? Evidence = null);
+    string? Contract = null, string? Evidence = null)
+{
+    internal bool Satisfied => Outcome is RolloutOutcome.Ready or RolloutOutcome.Suspended;
+}
 
 /// <summary>Separate from uncertain-write recovery. Pure authority methods never access material or network.</summary>
 internal interface IInternalReadinessHandler
@@ -54,11 +57,12 @@ internal static class RolloutJson
         if (System.Text.Encoding.UTF8.GetByteCount(json) > 2097152) throw new InvalidDataException("Observation result too large.");
         var result = JsonSerializer.Deserialize(json, RolloutMetadata.Default.RolloutResult)
             ?? throw new InvalidDataException("Observation result unavailable.");
-        if (result.CompletionReason is not ("not-ready" or "applied" or "inventory-conflict" or "prerequisite-incomplete" or
+        if (result.CompletionReason is not ("not-ready" or "applied" or "applied-with-inactive-workload" or "inventory-conflict" or "prerequisite-incomplete" or
                 "old-recipients-present" or "recipient-evidence-incomplete" or "generation-superseded" or "current-authority-unavailable" or "unsupported-inventory" or "commit-unconfirmed") ||
             result.Retirement == Guid.Empty || result.AppliedGeneration is <= 0 ||
-            result.Applied && (!result.Ready || result.Retirement is null || result.AppliedGeneration is null || result.CompletionReason != "applied") ||
-            !result.Applied && result.CompletionReason == "applied" || !Enum.IsDefined(result.Stop) || result.Members is not { Length: <= 512 } ||
+            result.Applied && (!result.Ready || result.Retirement is null || result.AppliedGeneration is null || result.CompletionReason is not ("applied" or "applied-with-inactive-workload")) ||
+            !result.Applied && result.CompletionReason is "applied" or "applied-with-inactive-workload" ||
+            result.CompletionReason == "applied-with-inactive-workload" && retainedWorkloads == 0 || !Enum.IsDefined(result.Stop) || result.Members is not { Length: <= 512 } ||
             retainedWorkloads < 0 || result.RetainedWorkloads != retainedWorkloads ||
             result.Members.Length + (long)retainedWorkloads is < 1 or > 512 ||
             affectedWorkloads is { } count && result.Members.Length != count ||
@@ -69,7 +73,7 @@ internal static class RolloutJson
                 (x.Attempt is null) != (x.Deadline is null)) ||
             result.Members.Select(x => x.Subject).Distinct(StringComparer.Ordinal).Count() != result.Members.Length ||
             result.Ready && (result.Submitted is null || result.SavedReady is null || result.Stop != RolloutStop.Complete ||
-                result.Members.Any(x => x.Observation.Outcome != RolloutOutcome.Ready))) throw new InvalidDataException("Observation result invalid.");
+                result.Members.Any(x => !x.Observation.Satisfied))) throw new InvalidDataException("Observation result invalid.");
         return result;
     }
     internal static string Encode(RolloutRequest value) => JsonSerializer.Serialize(value, RolloutMetadata.Default.RolloutRequest);

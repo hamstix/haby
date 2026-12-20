@@ -23,7 +23,7 @@ internal static class DeploymentRecipients
     internal const string Contract = "haby.kubernetes.deployment-recipients/v1";
     private static string Hash(string receipt) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(receipt)));
     internal static RecipientObservation Evaluate(DeploymentIntent intent, DeploymentReceipt receipt,
-        V1ReplicaSetList sets, V1PodList pods, RecipientObservationOptions options, Action<DeploymentRecipientDiagnostic>? diagnostic = null)
+        V1ReplicaSetList sets, V1PodList pods, RecipientObservationOptions options, Action<DeploymentRecipientDiagnostic>? diagnostic = null, string? restartMarker = null)
     {
         options.Validate();
         try
@@ -48,7 +48,7 @@ internal static class DeploymentRecipients
                 Need(owner is null || owner.Uid != receipt.Uid || owned, "set-owner");
                 Need(owner is not { ApiVersion: "apps/v1", Kind: "Deployment" } || owner.Name != receipt.Name || owned, "replacement-controller");
                 var failure = RecipientProjectionFailure.None;
-                var target = owned && Target(set.Spec?.Template, intent, out failure);
+                var target = owned && Target(set.Spec?.Template, intent, out failure, restartMarker);
                 if (owned && !target && parentFailure == RecipientProjectionFailure.None) parentFailure = failure;
                 if (owned) setEvidence.Add(new(set.Metadata.Uid, set.Metadata.Name, owner!.Uid, target));
                 Need(known.TryAdd(set.Metadata.Uid, (set.Metadata.Name, owned, target)), "duplicate-set");
@@ -66,7 +66,7 @@ internal static class DeploymentRecipients
                 if (set.Owned)
                 {
                     var failure = RecipientProjectionFailure.None;
-                    var target = set.Target && Target(new V1PodTemplateSpec { Metadata = pod.Metadata, Spec = pod.Spec }, intent, out failure);
+                    var target = set.Target && Target(new V1PodTemplateSpec { Metadata = pod.Metadata, Spec = pod.Spec }, intent, out failure, restartMarker);
                     if (set.Target && !target && podFailure == RecipientProjectionFailure.None) podFailure = failure;
                     if (!target) old++;
                     podEvidence.Add(new(pod.Metadata.Uid, owner.Uid, target, pod.Metadata.DeletionTimestamp is not null));
@@ -96,10 +96,11 @@ internal static class DeploymentRecipients
         Need(controllers.Length <= 1 && controllers.All(x => !string.IsNullOrEmpty(x.Uid) && !string.IsNullOrEmpty(x.Name)), "controller");
         return controllers.SingleOrDefault();
     }
-    private static bool Target(V1PodTemplateSpec? template, DeploymentIntent intent, out RecipientProjectionFailure failure)
+    private static bool Target(V1PodTemplateSpec? template, DeploymentIntent intent, out RecipientProjectionFailure failure, string? restartMarker)
     {
         failure = RecipientProjectionFailure.None;
-        if (template?.Spec is null) { failure = RecipientProjectionFailure.Shape; return false; }
+        if (template?.Spec is null || restartMarker is not null && (template.Metadata?.Annotations is not { } annotations || !annotations.TryGetValue(DeploymentMaintenance.RestartKey, out var marker) || marker != restartMarker))
+        { failure = RecipientProjectionFailure.Shape; return false; }
         try
         {
             var projection = DeploymentObjects.Read(DeploymentObjects.Create(intent));
@@ -108,6 +109,10 @@ internal static class DeploymentRecipients
         }
         catch (Exception error) when (error is WorkloadContractException or InvalidOperationException or ArgumentException) { failure = DeploymentRecipientDiagnostics.Failure(error); return false; }
     }
+    internal static bool AllOwnedAbsent(DeploymentIntent intent, DeploymentReceipt receipt, RecipientObservation observation) =>
+        Validate(Encode(intent), Encode(receipt), observation) && observation.Evidence is { } payload &&
+        JsonSerializer.Deserialize(payload.Json, RecipientMetadata.Default.RecipientSnapshot) is { OwnedPods.Length: 0 };
+
     internal static bool Validate(string intent, string receipt, RecipientObservation observation)
     {
         try
@@ -137,6 +142,42 @@ internal static class DeploymentRecipients
 
 public sealed partial class DeploymentKernel
 {
+    private static async Task<(DeploymentStatusEvidence? Status, RecipientObservation Recipients)> ReadSuspendedRecipientsAsync(
+        k8s.Kubernetes client, DeploymentIntent intent, DeploymentReceipt receipt, RecipientObservationOptions options, CancellationToken token,
+        IReadinessReadAdmission? admission = null)
+    {
+        if (admission is null) await RequireRuntimeAccount(client, intent, token);
+        else await admission.RunAsync(async ct =>
+        {
+            await RequireRuntimeAccount(client, intent, ct);
+            return new(RolloutOutcome.NotObserved, "runtime-account-read");
+        }, token);
+        var before = await ReadTargetAsync();
+        if (before is null || DeploymentReadiness.SuspensionStatus(before, intent, receipt) is not { } status ||
+            !await NoAutoscaler(client, intent, options, token, admission)) return (null, new(false, "target-not-suspended"));
+        var sets = await KubernetesAdoptionObjects.ReadDependencyAsync(ct => client.AppsV1.ListNamespacedReplicaSetAsync(intent.Namespace,
+            limit: options.MaximumObjects, cancellationToken: ct), admission, token);
+        var pods = await KubernetesAdoptionObjects.ReadDependencyAsync(ct => client.CoreV1.ListNamespacedPodAsync(intent.Namespace,
+            limit: options.MaximumObjects, cancellationToken: ct), admission, token);
+        var recipients = DeploymentRecipients.Evaluate(intent, receipt, sets, pods, options);
+        var after = await ReadTargetAsync();
+        if (after is null || DeploymentReadiness.SuspensionStatus(after, intent, receipt) != status ||
+            !await NoAutoscaler(client, intent, options, token, admission)) return (null, new(false, "target-changed"));
+        if (!DeploymentRecipients.AllOwnedAbsent(intent, receipt, recipients)) return (null, new(false, "old-recipients-present"));
+        return (status, recipients);
+        async Task<JsonObject?> ReadTargetAsync()
+        {
+            if (admission is null) return await Read(client, intent, token);
+            JsonObject? target = null;
+            await admission.RunAsync(async ct =>
+            {
+                target = await Read(client, intent, ct);
+                return new(RolloutOutcome.NotObserved, "suspension-target-read");
+            }, token);
+            return target;
+        }
+    }
+
     internal async Task<RecipientObservation> RecipientsAsync(DeploymentIntent intent, DeploymentReceipt receipt,
         RecipientObservationOptions options, CancellationToken token, Action<DeploymentRecipientDiagnostic>? diagnostic = null)
     {
@@ -146,6 +187,11 @@ public sealed partial class DeploymentKernel
         {
             _ = DeploymentReadiness.Budget(Encode(intent), Encode(receipt)); Need(intent.Binding == _binding, "provider-binding");
             using var lease = await _connectRecipients(options, token);
+            if (intent.StopReference is not null)
+            {
+                var (_, suspended) = await ReadSuspendedRecipientsAsync(lease.Client, intent, receipt, options, token);
+                return suspended;
+            }
             await RequireRuntimeAccount(lease.Client, intent, token);
             var before = await Read(lease.Client, intent, token);
             if (before is null || DeploymentReadiness.Evaluate(before, intent, receipt).Outcome != RolloutOutcome.Ready)

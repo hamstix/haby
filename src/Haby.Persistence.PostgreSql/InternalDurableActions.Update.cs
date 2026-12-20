@@ -102,22 +102,32 @@ internal sealed partial class InternalDurableActions
         prior = prior with
         {
             ReferenceRemovals = inventory.ReferenceRetirements?.Select(x => x.Resource).ToArray(),
-            ReferenceReintroductions = inventory.ReferenceReintroductions?.Select(x => x.Resource).ToArray()
+            ReferenceReintroductions = inventory.ReferenceReintroductions?.Select(x => x.Resource).ToArray(),
+            MaintenanceTarget = member.Maintenance
         };
         DurablePlanningInputs? appliedInputs = null;
-        if (member.CurrentCompanions is { } companions)
+        if (member.CurrentCompanions is not null || member.OriginGeneration is not null)
         {
             var applied = await db.DeploymentGenerations.AsNoTracking().SingleAsync(item => item.DeploymentId == source.DeploymentId && item.Generation == inventory.BaselineGeneration, token);
             _ = await InitialRetirementCompletion.RequireProofAsync(db, applied, token);
-            if (member.OriginGeneration is not null) appliedInputs = applied.Inputs();
-            foreach (var companion in companions)
+            if (member.OriginGeneration is not null)
+            {
+                var priorInventory = DurableOperationGraphCodec.Decode(applied.GraphJson).WorkloadUpdate?.Document;
+                var retained = priorInventory?.Members.SingleOrDefault(item => item.ManagedIdentity == member.ManagedIdentity);
+                if (retained is not { RetainsDeployment: true } || retained.Operation != member.Operation || retained.Attempt != member.Attempt ||
+                    (retained.OriginGeneration ?? priorInventory!.BaselineGeneration) != origin)
+                    throw new InvalidDataException("Retained Workload origin unavailable.");
+                var current = applied.Inputs();
+                if (member.CurrentCompanions is not null || inputs.SameProvidersApartFromResourceConnections(current)) appliedInputs = current;
+            }
+            foreach (var companion in member.CurrentCompanions ?? [])
                 await RequireExactCompanionOriginAsync(db, source, context, companion.Role[8..], companion, token);
         }
         return context with
         {
             ManagedIdentity = member.ManagedIdentity,
             Update = new(prior, member.Delta, original.Payload, output.Payload, Replacement: replacement,
-                RetainedThrough: member.OriginGeneration is null ? null : inventory.BaselineGeneration, AppliedInputs: appliedInputs, CurrentCompanions: member.CurrentCompanions)
+                RetainedThrough: member.OriginGeneration is null ? null : inventory.BaselineGeneration, AppliedInputs: appliedInputs, CurrentCompanions: member.CurrentCompanions, Maintenance: member.Maintenance)
         };
     }
 

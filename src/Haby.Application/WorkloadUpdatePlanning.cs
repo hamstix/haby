@@ -42,6 +42,9 @@ internal sealed record WorkloadUpdateMember(string Component, string Workload, G
     public WorkloadCompanionUpdate[]? CompanionUpdates { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public WorkloadUpdateObject[]? CurrentCompanions { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkloadMaintenanceBaseline? Maintenance { get; init; }
 }
 internal enum WorkloadCompanionTransition { Update, Acquire, Retire }
 internal sealed record WorkloadCompanionUpdate(string Member, WorkloadUpdateObject? Previous, DurableActionPayload Delta)
@@ -100,6 +103,7 @@ internal sealed class WorkloadUpdateInventory
             document.RetainedBindings is not { Length: <= 512 } || document.RetainedPublications is not { Length: <= 512 } || document.ObsoletePublications is not { Length: <= 512 } ||
             document.Members.Any(x => x.ManagedIdentity == Guid.Empty || x.Attempt == Guid.Empty || x.Delta is null || x.PrepareDocuments is null ||
                 x.RetainsDeployment && x.PrepareDocuments.Length != 0 ||
+                x.Maintenance is { } maintenance && (!maintenance.Valid || maintenance.Generation > document.BaselineGeneration) ||
                 x.CurrentCompanions is { } current && (x.RetainsDeployment || current.Length > 16 ||
                     current.Any(item => item.ManagedIdentity != x.ManagedIdentity || item.Retired || !item.Role.StartsWith("adopted-", StringComparison.Ordinal) ||
                         WorkloadAdoptionAction.Member(item.Role[8..]).Length == 0 || item.OriginGeneration < 1 || item.OriginGeneration > document.BaselineGeneration) ||

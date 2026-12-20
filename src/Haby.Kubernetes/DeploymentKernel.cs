@@ -48,7 +48,8 @@ public sealed partial class DeploymentKernel
         {
             Validate(intent); Need(intent.Binding == _binding, "provider-binding"); budget.Token.ThrowIfCancellationRequested();
             validIntent = true;
-            using var lease = await _connect(budget.Token); var client = lease.Client;
+            var limits = new RecipientObservationOptions();
+            using var lease = intent.StopReference is null ? await _connect(budget.Token) : await _connectRecipients(limits, budget.Token); var client = lease.Client;
             if (verifyAdoption is null) await RequireRuntimeAccount(client, intent, budget.Token);
             while (true)
             {
@@ -72,6 +73,8 @@ public sealed partial class DeploymentKernel
                 Need(DeploymentObjects.String(current, "metadata", "uid") == intent.ExpectedUid, "uid-conflict");
                 DeploymentObjects.Matches(current, intent.LastConfirmed!);
                 if (verifyAdoption is not null) await verifyAdoption(client, budget.Token);
+                if (intent.StopReference is not null && !await NoAutoscaler(client, intent, limits, budget.Token))
+                    return new(KernelOutcome.Conflict, "maintenance-autoscaler", writes);
                 var patch = DeploymentObjects.Patch(current, intent);
                 budget.Token.ThrowIfCancellationRequested();
                 if (clock.Elapsed >= TimeSpan.FromSeconds(10)) return new(KernelOutcome.Conflict, "action-budget", writes);
@@ -123,10 +126,13 @@ public sealed partial class DeploymentKernel
         {
             Validate(intent); Need(intent.Binding == _binding, "provider-binding"); budget.Token.ThrowIfCancellationRequested();
             validIntent = true;
-            using var lease = await _connect(budget.Token);
+            var limits = new RecipientObservationOptions();
+            using var lease = intent.StopReference is null ? await _connect(budget.Token) : await _connectRecipients(limits, budget.Token);
             var current = await Read(lease.Client, intent, budget.Token);
             if (current is null) return new(KernelOutcome.NotConfirmed, "object-absent", 0);
             receivedObject = true;
+            if (intent.StopReference is not null && !await NoAutoscaler(lease.Client, intent, limits, budget.Token))
+                return new(KernelOutcome.ObservationUnavailable, "maintenance-autoscaler", 0);
             if (verifyAdoption is null) await RequireRuntimeAccount(lease.Client, intent, budget.Token);
             else await verifyAdoption(lease.Client, budget.Token);
             DeploymentObjects.Ownership(current, intent);

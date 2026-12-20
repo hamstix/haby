@@ -61,6 +61,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
             entity.Property(x => x.KeyCheck).HasColumnName("key_check");
         });
         ConfigureManagedObjectStates(modelBuilder);
+        ConfigureWorkloadMaintenance(modelBuilder);
         ConfigureGenerationObservations(modelBuilder);
         ConfigureRuntimeIdentities(modelBuilder);
         ConfigureRuntimePublication(modelBuilder);

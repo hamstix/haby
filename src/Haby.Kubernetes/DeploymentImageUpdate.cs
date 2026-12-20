@@ -9,7 +9,8 @@ internal sealed record DeploymentImageUpdateDocument(int Version, string Classif
     string TargetImage, string Uid, string PreviousIntent, string PreviousReceipt,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveReplicaDelta? Replicas = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveMinReadySecondsDelta? MinReadySeconds = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveRolloutSecondsDelta? RolloutSeconds = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveRolloutSecondsDelta? RolloutSeconds = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkloadMaintenanceBaseline? Maintenance = null);
 
 internal static class DeploymentImageUpdate
 {
@@ -24,11 +25,11 @@ internal static class DeploymentImageUpdate
             if (previous.Subject is not ProviderInput.Workload workload)
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             var old = InternalDeploymentAction.Resolve(previous);
-            // A retained Deployment keeps its original physical receipt. Compare the
-            // declaration against the exact Applied network-only successor, without
-            // treating its later companion receipts as Deployment confirmation.
-            var comparison = applied is not null && old.Declaration.Services is not null && !correctiveSettings &&
-                WorkloadUpdateInputs.SameApartFromNamedNetwork(previous.Inputs, applied) ? applied : previous.Inputs;
+            // Retain original physical intent and receipt; compare the exact Applied
+            // inputs of a verified retained member for whole-application change admission.
+            var comparison = applied is not null && !correctiveSettings &&
+                (previous.Inputs.SameProvidersApartFromResourceConnections(applied) ||
+                 old.Declaration.Services is not null && WorkloadUpdateInputs.SameApartFromNamedNetwork(previous.Inputs, applied)) ? applied : previous.Inputs;
             var next = InternalDeploymentAction.Resolve(target, targetVersion, workload);
             var intent = DeploymentIntents.Decode(intentJson);
             var receipt = DeploymentIntents.DecodeReceipt(receiptJson);
@@ -76,13 +77,13 @@ internal static class DeploymentImageUpdate
                 ? InternalDeploymentAction.AdoptionIntent(previous, old, receipt.Projection.Runtime)
                 : DeploymentIntents.PrepareWithSelection(old, intent.Owner, intent.ManagedWorkload,
                     intent.TargetGeneration, intent.Operation, previousReceipt, receipt.Projection.Runtime,
-                    InternalDeploymentAction.SelectedDocumentDelta(previous), retainedDependencies: previous.RetainedAdoption is not null);
+                    InternalDeploymentAction.SelectedDocumentDelta(previous), retainedDependencies: previous.RetainedAdoption is not null, maintenance: previous.Update?.Maintenance);
             if (intent.Owner.ToString() != previous.Key.DeploymentId.ToString() || intent.TargetGeneration != previous.Key.Generation.Value ||
                 intent.Operation != previous.Marker || intent.ManagedWorkload != previous.ManagedIdentity ||
                 DeploymentIntents.Encode(expected) != intentJson || receipt.Binding != intent.Binding ||
                 receipt.Namespace != intent.Namespace || receipt.Name != intent.Name || receipt.Owner != intent.Owner ||
                 receipt.ManagedWorkload != intent.ManagedWorkload || receipt.TargetGeneration != intent.TargetGeneration ||
-                receipt.Operation != intent.Operation || DeploymentIntents.Encode(intent with { Target = receipt.Projection }) != intentJson)
+                receipt.Operation != intent.Operation || receipt.StopReference != intent.StopReference || DeploymentIntents.Encode(intent with { Target = receipt.Projection }) != intentJson)
                 throw new InvalidDataException("Original Deployment proof mismatch.");
             var replicas = correctiveSettings ? CaptureReplicas(old, next) : null;
             var minReady = correctiveSettings ? CaptureMinReadySeconds(old, next) : null;
@@ -90,7 +91,10 @@ internal static class DeploymentImageUpdate
             var classification = old.ImageReference != next.ImageReference ? "ImageChanged" :
                 replicas is not null ? "ReplicaChanged" : minReady is not null ? "MinReadySecondsChanged" :
                 rollout is not null ? "RolloutSecondsChanged" : "UnchangedImage";
-            return new(1, classification, old.ImageReference, next.ImageReference, receipt.Uid, intentJson, receiptJson, replicas, minReady, rollout);
+            var maintenance = previous.MaintenanceTarget;
+            if (maintenance is not null && (!maintenance.Valid || maintenance.Uid != receipt.Uid || correctiveSettings))
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+            return new(1, classification, old.ImageReference, next.ImageReference, receipt.Uid, intentJson, receiptJson, replicas, minReady, rollout, maintenance);
         }
         catch (Exception exception) when (exception is WorkloadContractException or JsonException) { throw new InvalidDataException("Deployment update shape or proof refused."); }
     }

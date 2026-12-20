@@ -64,6 +64,11 @@ internal sealed partial class InternalDurableActions
             if (context.Update.Correction is not null) await RequireCorrectiveProjectionAsync(db, source, context, token);
             else await RequireOrdinaryProjectionAsync(db, source, context, token);
         }
+        await RequireRuntimePermissionsAsync(db, context, token);
+    }
+
+    private static async Task RequireRuntimePermissionsAsync(ManifestCatalogDbContext db, InternalActionContext context, CancellationToken token)
+    {
         if (context.Runtime is not { } prepared) return;
         var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == prepared.Binding, token);
         if (InternalRuntimePublication.BindingState(binding).Status != "Prepared") throw new InvalidDataException("Runtime binding revoked.");

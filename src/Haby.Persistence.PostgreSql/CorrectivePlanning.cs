@@ -84,6 +84,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         // No execution authority is granted here. The accepting caller owns the
         // deployment-wide gate, locked recapture and atomic desired-owner CAS.
         await db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM application_deployments WHERE id = {owner.Id} FOR SHARE", token);
+        if (await db.WorkloadMaintenanceMembers.AsNoTracking().AnyAsync(row => row.DeploymentId == owner.Id && row.ActiveHold, token))
+            throw new InvalidDataException("Active Workload maintenance hold blocks corrective replacement.");
         var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == owner.Id && x.Generation == owner.DesiredGeneration, token);
         source = await InternalGenerationAuthority.RequireStageAsync(db, source, token);
         await InternalGenerationAuthority.RequireCurrentStageAsync(db, source, token);

@@ -104,6 +104,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         if (managed.Length != selected.Count || managed.Any(x => x.EnvironmentId != source.EnvironmentRecordId || x.ApplicationId != source.ApplicationRecordId) ||
             managed.Any(x => !selected.Keys.Any(s => s.Component.Value == x.Component && s.Id.Value == x.Workload)))
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
+        var maintenance = await InternalDurableActions.CaptureMaintenanceBaselinesAsync(db, owner.Id, source.Generation, token);
         var carried = priorUpdate?.Members.Where(x => x.RetainsDeployment).ToDictionary(x => x.ManagedIdentity) ?? [];
         var generations = carried.Values.Select(x => x.OriginGeneration ?? priorUpdate!.BaselineGeneration).Distinct().ToArray();
         var origins = generations.Length == 0 ? [] : await db.DeploymentGenerations.AsNoTracking().Where(x =>
@@ -162,23 +163,31 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 output.Contract != intent.OutputContract) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
             var adapter = (IInternalWorkloadUpdatePlanner)match.Handler;
             var named = adapter.UsesCompanionTransitions(oldContext);
+            // A retained member carries the original physical proof. For a selective
+            // same-revision successor, compare whole desired inputs from the exact Applied baseline.
+            var appliedComparison = priorMember is not null && origin.Generation != source.Generation &&
+                (named || originInputs.SameProvidersApartFromResourceConnections(previous)) ? previous : null;
             var delta = adapter.CaptureUpdate(oldContext with
             {
                 ReferenceRemovals = referenceRetirements?.Select(x => x.Resource).ToArray(),
-                ReferenceReintroductions = referenceReintroductions?.Select(x => x.Resource).ToArray()
-            }, inputs, version, intent.Payload, output.Payload, named && origin.Generation != source.Generation ? previous : null);
+                ReferenceReintroductions = referenceReintroductions?.Select(x => x.Resource).ToArray(),
+                MaintenanceTarget = maintenance.GetValueOrDefault(stable.Id)
+            }, inputs, version, intent.Payload, output.Payload, appliedComparison);
             if (named)
                 currentCompanions ??= await CurrentCompanionObjectsAsync(db, source, originalObjects, token);
             var frozenCompanions = graph.WorkloadUpdate?.Document.Members.Single(item => item.ManagedIdentity == stable.Id).CompanionUpdates;
             var companions = adapter.CaptureCompanionUpdates(oldContext, previous, versions[source.RevisionNumber], inputs, version, output.Payload, currentCompanions ?? originalObjects, frozenCompanions);
             if (observe is not null && companions is { Length: > 0 }) observe.Add(new(adapter, oldContext, companions));
-            var retained = (selective || companions is not null) && beforeConfiguration.SameDocuments(afterConfiguration, subject.Component, selected[subject], _rendering, OriginalOutput);
+            var retained = maintenance.GetValueOrDefault(stable.Id)?.StopReference is null && (selective || companions is not null) && beforeConfiguration.SameDocuments(afterConfiguration, subject.Component, selected[subject], _rendering, OriginalOutput);
+            if (maintenance.GetValueOrDefault(stable.Id) is { StopReference: null, EffectiveReplicas: 0 } && !equivalent && !retained)
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             if (companions is not null && !retained) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             members.Add(new(stable.Component, stable.Workload, stable.Id, stable.TargetContract, stable.TargetFormat,
                 stable.TargetPayload, intent.OperationId, operation.CurrentAttemptId.Value, observation?.Id, delta,
                 equivalent || retained ? [] : selected[subject].Select(x => x.Value).Order(StringComparer.Ordinal).ToArray())
             {
                 RetainsDeployment = retained,
+                Maintenance = maintenance.GetValueOrDefault(stable.Id),
                 CompanionUpdates = companions,
                 CurrentCompanions = named && !retained ? LiveCompanions(currentCompanions!, stable.Id) : null,
                 OriginGeneration = origin.Generation == source.Generation ? null : origin.Generation

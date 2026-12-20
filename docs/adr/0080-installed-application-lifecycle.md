@@ -112,25 +112,81 @@ Workload regardless of how many Services expose it.
    Persist a stop reference bound to the installation, Component, Workload,
    Deployment UID and origin generation. Wait for old instances to terminate.
    Repeated Stop and recovery preserve the original count and reference.
-2. An ordinary serialized image or configuration update carries the same
-   reference across generations. Verify the updated template, effective zero
-   and absence of old Pods. Do not wait for running Pods or claim delivery.
-   Failed updates, interrupted migrations and Host restart leave the hold active.
+2. Each serialized image or configuration update preserves the original
+   stop reference and saved count. Record the Workload as `Suspended`
+   only after verifying the active hold, the same Deployment UID, the
+   target Pod template, zero desired and actual replicas, and the absence
+   of old Pods, including terminating ones. Persist this evidence for the
+   exact Workload and generation. Zero replicas alone do not prove a hold.
+
+   Once all other generation requirements are met, mark the generation
+   `Applied`. It is the ordinary baseline for subsequent updates. For a
+   suspended Workload, do not wait for running Pods or claim readiness
+   or configuration delivery. Other Workloads retain their normal checks.
+   Updates never start a suspended Workload. Failed updates, interrupted
+   migrations and Host restarts leave the hold active.
 3. The caller sequences independent Jobs or SQL and links its Start step to
    the original Stop. Haby owns the count and recovery of each operation.
    The caller owns release order, session recovery and the decision to start.
 4. `habyctl start orders --component worker` resolves that active stop.
    Validate the same incarnation and current expected generation. Restore the
-   saved count once and wait for readiness with current authorized configuration.
-   An original zero stays zero. Starting a Deployment adopted at zero with no
-   prior positive count requires explicit intent and a known target.
-   Replaying Start reconciles the result without another restart.
+   saved count once on the updated Deployment. For a positive count, wait for
+   the updated Pods to become ready with the current authorized configuration.
+   If the saved count was zero, release the hold at zero without claiming
+   readiness or delivery. Replaying Start never triggers another restart.
 
-Refuse missing or ambiguous evidence, competing writes, replacement, scale
-changes, conflicting autoscaling and Restart while held. Resolve pending or
-uncertain operations before Start. Outside a hold, `habyctl restart orders`
+Refuse missing or ambiguous evidence, competing writes, replacement, unexpected
+scale drift and conflicting autoscaling. Resolve pending or uncertain operations
+before Start. Refuse Restart while held. Outside a hold, `habyctl restart orders`
 preserves image, configuration and scale, and waits for replacement readiness.
 Reconcile an uncertain request before treating a repeat as a new restart.
+
+#### Selective updates with an inactive Workload
+
+A selective update may leave an unaffected Workload at zero without an
+active Stop. Verify the retained Deployment UID, unchanged template, zero
+desired and actual replicas, and absence of Pods, including terminating
+ones. Require evidence that the member needs no change. Leave it untouched.
+
+When all other requirements are satisfied, report the generation as
+`Applied` with aggregate `CurrentReady=false` and
+`CompletionReason=applied-with-inactive-workload`. This reason adds no
+durable state. Claim neither readiness nor configuration delivery for the
+inactive member. Only an active Stop with matching evidence permits
+`Suspended`.
+
+Refuse a rollout that affects an unheld Workload at zero. The operator
+can explicitly Stop it to update at zero or Scale it to a positive count.
+
+#### Explicit operator scaling
+
+Use the same maintenance path, selectors and per-Workload recovery for
+`habyctl scale orders --replicas 5` and
+`habyctl scale orders --component worker --replicas 5`.
+
+1. Scale sets the live desired replica count without editing the Application
+   manifest. A positive target can start a Deployment adopted at zero when
+   there is no active hold.
+2. Keep the last confirmed scale for the same Deployment across Stop/Start,
+   image and configuration updates and Host restarts. A later Scale or an
+   explicit change to the declared replica count supersedes it. Compare
+   successive manifest values to distinguish a change from an unchanged default.
+3. `--replicas 0` is Stop. Preserve the first saved count and stop reference.
+   If a Deployment is already at zero without a hold, record the hold without
+   rewriting its scale.
+4. Refuse positive Scale while held, even during migrations. Require explicit
+   Start first. Scale cannot release a hold.
+5. Preserve the Deployment UID, image, Pod template and configuration. Do not
+   repeat Resource effects or roll existing Pods to change the replica count.
+6. Revalidate current authority for configured Workloads. New Pods obtain the
+   existing document without republication. Wait for the target readiness.
+7. Refuse manual Scale under an active HorizontalPodAutoscaler (HPA).
+8. After validating the target and authority, an already satisfied scale
+   requires no Deployment write. Reconcile uncertain results before retrying.
+
+For example, adopt at zero with three declared replicas, scale to five, then
+update the image. Stop and Start restore five. Scale to two and reconfigure
+to keep two. A later manifest change from three to four sets four under #422.
 
 ### 6. Uninstall and reinstall with retained data (#426)
 

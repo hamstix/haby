@@ -9,7 +9,7 @@ namespace Haby.Kubernetes;
 /// <summary>Internal exact CREATE or bounded same-identity UPDATE adapter. The UPDATE
 /// registration requires catalog-verified original inputs and generation authority.</summary>
 internal sealed class InternalDeploymentAction(ISecretStore secrets,
-    Func<KubernetesConnection, DeploymentKernel>? fixtureKernel = null, bool update = false, Action<DeploymentRecipientDiagnostic>? recipientDiagnostic = null, bool adoption = false) : IInternalActionHandler, IInternalReadinessHandler, IInternalWorkloadUpdatePlanner, IInternalRecipientObserver, IInternalWorkloadCorrectionPlanner, IInternalWorkloadAdoptionPlanner
+    Func<KubernetesConnection, DeploymentKernel>? fixtureKernel = null, bool update = false, Action<DeploymentRecipientDiagnostic>? recipientDiagnostic = null, bool adoption = false) : IInternalActionHandler, IInternalReadinessHandler, IInternalWorkloadUpdatePlanner, IInternalRecipientObserver, IInternalWorkloadCorrectionPlanner, IInternalWorkloadAdoptionPlanner, IInternalWorkloadMaintenance
 {
     public async ValueTask<ObservedWorkloadAcquisition> ObserveAcquisitionAsync(InternalActionContext context,
         WorkloadAcquisitionMode mode, CancellationToken token)
@@ -82,6 +82,7 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         RecipientObservationOptions options, CancellationToken token) =>
         await Kernel(context).RecipientsAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), options, token, recipientDiagnostic);
     public int MaximumObservationCalls => 5;
+    public int ObservationCalls(string intent) => DeploymentIntents.Decode(intent).StopReference is null ? MaximumObservationCalls : 7;
     public bool ValidateRecipients(string intent, string receipt, RecipientObservation observation) => DeploymentRecipients.Validate(intent, receipt, observation);
     public int ObservationSeconds(string intent, string receipt) => DeploymentReadiness.Budget(intent, receipt);
     public bool ValidateObservation(string intent, string receipt, RolloutObservation observation) => DeploymentReadiness.Validate(intent, receipt, observation);
@@ -129,7 +130,7 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         else if (context.Update is not null) throw new InvalidDataException("CREATE cannot consume update authority.");
         return DeploymentIntents.Encode(DeploymentIntents.PrepareWithSelection(workload, Guid.Parse(context.Key.DeploymentId.ToString()),
             context.ManagedIdentity, context.Key.Generation.Value, context.Marker, previous, runtime, SelectedDocumentDelta(context), retainedDependencies: context.RetainedAdoption is not null ||
-                context.Update?.Original.Inputs.Acquisitions.WorkloadDependencies is not null));
+                context.Update?.Original.Inputs.Acquisitions.WorkloadDependencies is not null, maintenance: context.Update?.Maintenance));
     }
 
     internal static CorrectiveSelectionDelta? SelectedDocumentDelta(InternalActionContext context)
@@ -276,13 +277,34 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
             if (!Validate(context, payload)) return false;
             var intent = DeploymentIntents.Decode(payload); var result = DeploymentIntents.DecodeReceipt(receipt);
             return result.Binding == intent.Binding && result.Namespace == intent.Namespace && result.Name == intent.Name && result.Owner == intent.Owner &&
-                result.ManagedWorkload == intent.ManagedWorkload && result.TargetGeneration == intent.TargetGeneration && result.Operation == intent.Operation &&
+                result.ManagedWorkload == intent.ManagedWorkload && result.TargetGeneration == intent.TargetGeneration && result.Operation == intent.Operation && result.StopReference == intent.StopReference &&
                 result.Source == (observation ? ConfirmationSource.Observation : ConfirmationSource.Response) &&
                 (intent.ExpectedUid is null || result.Uid == intent.ExpectedUid) &&
                 DeploymentIntents.Encode(intent with { Target = result.Projection }) == payload;
         }
         catch (Exception error) when (error is ArgumentException or InvalidDataException) { return false; }
     }
+    private bool ValidateMaintenanceOrigin(InternalActionContext origin, string intent, string receipt) =>
+        ValidateReceipt(origin, intent, receipt, DeploymentIntents.DecodeReceipt(receipt).Source == ConfirmationSource.Observation);
+
+    public async ValueTask<WorkloadMaintenanceSnapshot?> CaptureMaintenanceAsync(InternalActionContext origin, string intent, string receipt, CancellationToken token) =>
+        ValidateMaintenanceOrigin(origin, intent, receipt) ? await Kernel(origin).CaptureMaintenanceAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), token, VerifyAdoption(origin)) : null;
+
+    public WorkloadMaintenanceEffect PrepareMaintenance(InternalActionContext origin, string intent, string receipt, Guid request,
+        WorkloadMaintenanceKind kind, WorkloadMaintenanceSnapshot before, int targetReplicas)
+    {
+        if (!ValidateMaintenanceOrigin(origin, intent, receipt)) throw new InvalidDataException("Maintenance origin unavailable.");
+        return DeploymentMaintenance.Prepare(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), request, kind, before, targetReplicas);
+    }
+
+    public async ValueTask<WorkloadMaintenanceResult> ExecuteMaintenanceAsync(InternalActionContext origin, string intent, string receipt,
+        WorkloadMaintenanceEffect effect, CancellationToken token) =>
+        ValidateMaintenanceOrigin(origin, intent, receipt) ? await Kernel(origin).ExecuteMaintenanceAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), effect, token, VerifyAdoption(origin)) : new(WorkloadMaintenanceOutcome.Conflict, "maintenance-origin-unavailable");
+
+    public async ValueTask<WorkloadMaintenanceResult> ObserveMaintenanceAsync(InternalActionContext origin, string intent, string receipt,
+        WorkloadMaintenanceEffect effect, CancellationToken token) =>
+        ValidateMaintenanceOrigin(origin, intent, receipt) ? await Kernel(origin).ObserveMaintenanceAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), effect, token, VerifyAdoption(origin)) : new(WorkloadMaintenanceOutcome.Conflict, "maintenance-origin-unavailable");
+
     private DeploymentKernel Kernel(InternalActionContext context)
     {
         var config = new KubernetesProviderConfigurationCodec().DecodeTyped(context.Configuration.PayloadJson);
