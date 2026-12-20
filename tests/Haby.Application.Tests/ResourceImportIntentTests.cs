@@ -40,6 +40,17 @@ public sealed class ResourceImportIntentTests
         var encoded = ResourceObservationInputsCodec.Encode(intent)!;
         Assert.Equal(intent, ResourceObservationInputsCodec.Decode(encoded));
         Assert.Equal(credential, ResourceObservationInputsCodec.Decode(encoded)!.Resources.Single().Credential);
+        Assert.Equal(intent, ResourceObservationInputsCodec.DecodePrepared(encoded, out var historicalSlot));
+        Assert.Null(historicalSlot);
+        var prepared = ResourceObservationInputsCodec.EncodePrepared(intent, "application-password");
+        Assert.Equal(intent, ResourceObservationInputsCodec.DecodePrepared(prepared, out var exactSlot));
+        Assert.Equal("application-password", exactSlot);
+        Assert.Throws<InvalidDataException>(() => ResourceObservationInputsCodec.Decode(prepared));
+        Assert.Throws<InvalidDataException>(() => ResourceObservationInputsCodec.DecodePrepared(prepared.Replace("\"CredentialSlot\":\"application-password\"", "\"CredentialSlot\":null", StringComparison.Ordinal), out _));
+        Assert.Throws<InvalidDataException>(() => ResourceObservationInputsCodec.DecodePrepared(prepared.Replace("\"Version\":4", "\"Version\":3", StringComparison.Ordinal), out _));
+        Assert.Throws<InvalidDataException>(() => ResourceObservationInputsCodec.EncodePrepared(intent, null));
+        Assert.Throws<InvalidDataException>(() => ResourceObservationInputsCodec.EncodePrepared(Intent(), "application-password"));
+        Assert.Equal(ResourceObservationInputsCodec.Encode(Intent()), ResourceObservationInputsCodec.EncodePrepared(Intent(), null));
         Assert.Throws<InvalidDataException>(() => ResourceObservationInputsCodec.Decode(encoded.Replace(credential.Reference.SecretVersionId.ToString(), "latest", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ResourceObservationInputsCodec.Decode(encoded.Replace("\"Secret\":", "\"material\":\"forbidden\",\"Secret\":", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ResourceObservationInputsCodec.Decode(encoded.Replace(credential.Reference.SecretVersionId.ToString(), "", StringComparison.Ordinal)));

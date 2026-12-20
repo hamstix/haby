@@ -39,7 +39,7 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
             var replay = await ExistingAsync(acceptance, cancellationToken);
             if (replay is not null) return replay;
             using var verification = await PostgreSqlReuseVerificationScopes.VerifyAsync(contexts, contracts, codecs, reuseVerifiers,
-                () => new DurableActionAdmission(registryFactory()), first.DeploymentId, first.Generation, cancellationToken);
+                () => new DurableActionAdmission(registryFactory()), first.DeploymentId, first.Generation, cancellationToken, operation: first.OperationId);
             if (verification.Status != ResourceReuseValidationStatus.Confirmed) return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             await using var db = await contexts.CreateDbContextAsync(cancellationToken);
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -131,6 +131,11 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
                     return new(ResourceObservationAcceptanceStatus.Conflict);
             if (group.Mode == ResourceAcquisitionMode.Reference && resources.Any(r => !acceptance.Reservations.Any(x => x.ResourceLocalId == r)))
                 return new(ResourceObservationAcceptanceStatus.InputUnavailable);
+            // The permit must rebind while every current stage is still private.
+            // All following promotion and exact attempt confirmation stay inside this locked transaction.
+            if (!await PostgreSqlReuseVerificationScopes.BeforeAsync(db, deployment, source.Generation, null,
+                PostgreSqlReuseVerificationScopes.Transition.Aggregate, cancellationToken, verification: verification))
+                return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             foreach (var member in members)
                 foreach (var dependency in member.Dependencies)
                 {
@@ -203,7 +208,7 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
                 if (metadata?.Candidate is null || !await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, cancellationToken))
                     return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             }
-            if (!await DurableOperationTransitions.ConfirmObservationGroupAsync(db, acceptance.Operations, at, cancellationToken, verification))
+            if (!await DurableOperationTransitions.ConfirmObservationGroupAsync(db, acceptance.Operations, at, cancellationToken))
                 return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             foreach (var result in acceptance.Operations)
             {

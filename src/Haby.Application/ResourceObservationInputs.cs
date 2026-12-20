@@ -37,26 +37,51 @@ public sealed class ResourceObservationInputs : IEquatable<ResourceObservationIn
 
 public static class ResourceObservationInputsCodec
 {
-    public static string? Encode(ResourceObservationInputs? intent)
+    public static string? Encode(ResourceObservationInputs? intent) => Encode(intent, null);
+
+    internal static string EncodePrepared(ResourceObservationInputs intent, string? credentialSlot)
+    {
+        if (intent.Resources.Any(member => member.Credential is not null) != (credentialSlot is not null) ||
+            credentialSlot is not null && ManifestLocalId.Create(credentialSlot).Value != credentialSlot)
+            throw new InvalidDataException("Invalid prepared credential slot.");
+        return Encode(intent, credentialSlot)!;
+    }
+
+    private static string? Encode(ResourceObservationInputs? intent, string? credentialSlot)
     {
         if (intent is null) return null;
-        var json = JsonSerializer.Serialize(new ObservationInputsDocument(3, intent.Resources.Select(x =>
-            new ObservationMemberDocument(x.Resource.Value, x.Input.Format, x.Input.Json, x.Credential?.Id,
-                x.Credential?.Reference.SecretId.ToString(), x.Credential?.Reference.SecretVersionId.ToString())).ToArray()),
-            ObservationInputsJsonContext.Default.ObservationInputsDocument);
+        var members = intent.Resources.Select(x => new ObservationMemberDocument(x.Resource.Value, x.Input.Format, x.Input.Json, x.Credential?.Id,
+            x.Credential?.Reference.SecretId.ToString(), x.Credential?.Reference.SecretVersionId.ToString())).ToArray();
+        var json = credentialSlot is null
+            ? JsonSerializer.Serialize(new ObservationInputsDocument(3, members), ObservationInputsJsonContext.Default.ObservationInputsDocument)
+            : JsonSerializer.Serialize(new PreparedObservationInputsDocument(4, members, credentialSlot), ObservationInputsJsonContext.Default.PreparedObservationInputsDocument);
         if (System.Text.Encoding.UTF8.GetByteCount(json) > 1048576)
             throw new InvalidDataException("Observation inputs exceeds bound.");
         return json;
     }
 
-    public static ResourceObservationInputs? Decode(string? json)
+    public static ResourceObservationInputs? Decode(string? json) => Decode(json, prepared: false, out _);
+
+    internal static ResourceObservationInputs? DecodePrepared(string? json, out string? credentialSlot) => Decode(json, prepared: true, out credentialSlot);
+
+    private static ResourceObservationInputs? Decode(string? json, bool prepared, out string? credentialSlot)
     {
+        credentialSlot = null;
         if (json is null) return null;
         try
         {
             if (System.Text.Encoding.UTF8.GetByteCount(json) > 1048576) throw new InvalidDataException("Observation inputs exceeds bound.");
-            var value = JsonSerializer.Deserialize(json, ObservationInputsJsonContext.Default.ObservationInputsDocument);
-            if (value is null || value.Version != 3) throw new InvalidDataException("Unsupported observation input format.");
+            PreparedObservationInputsDocument? value;
+            if (prepared) value = JsonSerializer.Deserialize(json, ObservationInputsJsonContext.Default.PreparedObservationInputsDocument);
+            else
+            {
+                var original = JsonSerializer.Deserialize(json, ObservationInputsJsonContext.Default.ObservationInputsDocument);
+                value = original is null ? null : new(original.Version, original.Resources);
+            }
+            if (value is null || !(value.Version == 3 && value.CredentialSlot is null || prepared && value.Version == 4 &&
+                    value.CredentialSlot is { } slot && ManifestLocalId.Create(slot).Value == slot && value.Resources.Count(member => member.Credential is not null) == 1))
+                throw new InvalidDataException("Unsupported observation input format.");
+            credentialSlot = value.CredentialSlot;
             return new(value.Resources.Select(x => new ResourceObservationMemberInput(ManifestLocalId.Create(x.Resource), new(x.Format, x.Input),
                 x.Credential is { } id && x.Secret is not null && x.Version is not null
                     ? new(id, new(SecretId.Parse(x.Secret), SecretVersionId.Parse(x.Version)))
@@ -69,8 +94,10 @@ public static class ResourceObservationInputsCodec
 }
 
 internal sealed record ObservationInputsDocument(int Version, ObservationMemberDocument[] Resources);
+internal sealed record PreparedObservationInputsDocument(int Version, ObservationMemberDocument[] Resources, string? CredentialSlot = null);
 internal sealed record ObservationMemberDocument(string Resource, string Format, string Input, Guid? Credential, string? Secret, string? Version);
 [JsonSourceGenerationOptions(UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false,
     RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true)]
 [JsonSerializable(typeof(ObservationInputsDocument))]
+[JsonSerializable(typeof(PreparedObservationInputsDocument))]
 internal partial class ObservationInputsJsonContext : JsonSerializerContext;

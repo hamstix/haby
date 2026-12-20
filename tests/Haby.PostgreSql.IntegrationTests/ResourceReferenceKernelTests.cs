@@ -37,6 +37,9 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         public CancellationTokenSource? CancelBeforeAcceptance;
         public Func<DurableOperation, CancellationToken, Task<bool>>? CredentiallessObservation;
         public DurableActionExecutionKey? CredentiallessAction;
+        public List<string> ProtectedObservations { get; } = [];
+        public bool AcceptProtectedAdopt;
+        public string? RefuseProtectedObservation;
     }
     private sealed record Prepared(DurablePlan Plan, DurablePlanCommit Commit, EnvironmentRecordId Environment, ProviderInstanceId Provider);
     private static DurableActionPayload Payload(string identity, string? sharingClass = null, string? physicalFingerprint = null) =>
@@ -585,7 +588,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         }
     }
     private sealed class Handler(ResourceAcquisitionMode mode, IDurableOperationJournal journal, IExternalOperationOutputs outputs,
-        IResourceObservationAcceptance acceptance, IProviderConfigurationStore configurations, Boundary boundary) : IDurableActionAdmissionHandler, IDurableResourcePlanComposer, IReadOnlyResourceObservationHandler, IDurableResourceReusePolicy, IDurableResourceAdditionPolicy
+        IResourceObservationAcceptance acceptance, IProviderConfigurationStore configurations, Boundary boundary, IProtectedApplicationCredentialIntake? protectedCredentials = null) : IDurableActionAdmissionHandler, IDurableResourcePlanComposer, IReadOnlyResourceObservationHandler, IDurableResourceReusePolicy, IDurableResourceAdditionPolicy
     {
         public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration)
         {
@@ -595,7 +598,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
                 before.Properties.Equals(after.Properties);
         }
         public bool CanAdd(ResourceOperationInputs target, IReadOnlySet<ManifestLocalId> existingMembers,
-            PreparedProviderConfiguration configuration) => mode == ResourceAcquisitionMode.Reference &&
+            PreparedProviderConfiguration configuration) => (mode == ResourceAcquisitionMode.Reference || mode == ResourceAcquisitionMode.Adopt && boundary.AcceptProtectedAdopt) &&
             !existingMembers.Contains(target.Resource);
         public DurableActionExecutionKey Key => boundary.CredentiallessAction ?? ResourceReferenceKernelTests.Key(mode);
         public bool RequiresExternalOutput => true;
@@ -652,7 +655,19 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
             boundary.CancelBeforeAcceptance?.Cancel();
             token.ThrowIfCancellationRequested();
             var identity = Decode(operation.Node.Input)!.Identity;
-            var request = new ResourceObservationAcceptance(confirmations, [], [new(accepted.Provider.Instance, accepted.Inputs.Environment,
+            List<ImportedCredentialConfirmation> credentials = [];
+            if (protectedCredentials is not null)
+            {
+                var staged = accepted.Inputs.Owned.Acquisition.Credential ?? throw new InvalidDataException("Exact stage required.");
+                var owner = new ManagedResourceKey(accepted.Inputs.Environment, accepted.Inputs.Revision.ApplicationRecordId, operation.Node.ResourceId);
+                using var material = await protectedCredentials.ResolveStagedAsync(staged, owner, token);
+                Assert.NotNull(material);
+                boundary.ProtectedObservations.Add(operation.Node.ResourceId.Value);
+                if (boundary.RefuseProtectedObservation == operation.Node.ResourceId.Value)
+                    return new(DurableExecutionOutcome.InputUnavailable, operation);
+                credentials.Add(new(owner, staged));
+            }
+            var request = new ResourceObservationAcceptance(confirmations, credentials, [new(accepted.Provider.Instance, accepted.Inputs.Environment,
                 accepted.Inputs.Revision.ApplicationRecordId, operation.Node.ResourceId, "test.service", identity)], Observation(accepted));
             var result = await acceptance.CompleteAsync(request, DateTimeOffset.UtcNow, token);
             Assert.True(result.IsSuccess, result.Status.ToString());

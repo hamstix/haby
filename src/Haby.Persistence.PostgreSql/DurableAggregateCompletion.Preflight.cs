@@ -382,7 +382,12 @@ internal static partial class DurableAggregateCompletion
         }
         return await ResourceProviderDispatch.ValidateCreationAsync(db, inputs, graph, codecs, admission, token, joinFrozen);
     }
-    internal static async Task<bool> CheckCredentialMetadataAsync(ManifestCatalogDbContext db, ReadinessMetadata metadata, CancellationToken token)
+    internal static Task<bool> CheckCredentialMetadataAsync(ManifestCatalogDbContext db, ReadinessMetadata metadata, CancellationToken token) =>
+        CheckCredentialMetadataAsync(db, metadata, null, token);
+
+    // Only the reuse dispatch scope can supply exact pending current-stage proof.
+    internal static async Task<bool> CheckCredentialMetadataAsync(ManifestCatalogDbContext db, ReadinessMetadata metadata,
+        IReadOnlySet<Guid>? pendingCurrentStages, CancellationToken token)
     {
         foreach (var credential in metadata.Credentials)
         {
@@ -392,7 +397,8 @@ internal static partial class DurableAggregateCompletion
         if (metadata.Purpose != EvidencePurpose.Publication)
             foreach (var source in metadata.Sources)
                 foreach (var request in source.Inputs.Acquisitions.Resources.Where(x => x.Credential is not null))
-                    if (!await PostgreSqlApplicationCredentialReader.ConfirmImportedAsync(db, new(source.Inputs.Environment,
+                    if (!(source.Row.Generation == metadata.Generation && pendingCurrentStages?.Contains(request.Credential!.Id) == true) &&
+                        !await PostgreSqlApplicationCredentialReader.ConfirmImportedAsync(db, new(source.Inputs.Environment,
                         source.Inputs.Revision.ApplicationRecordId, request.Resource), request.Credential!.Reference, token)) return false;
         return true;
     }

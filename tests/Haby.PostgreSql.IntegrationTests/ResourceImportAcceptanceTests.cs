@@ -56,7 +56,8 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
                 PostgreSqlExistingPairPreparationJsonContext.Default.PostgreSqlPreparedExistingPairInput));
             var group = new PreparedResourceAcquisitionGroup(Guid.CreateVersion7(), environment, revision, owner.ResourceLocalId,
                 new([new(ManifestLocalId.Create("db"), prepared),
-                     new(owner.ResourceLocalId, prepared)]));
+                     new(owner.ResourceLocalId, prepared)]))
+            { InputSlot = "application-password" };
             var planner = arrange.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
             var result = await planner.CreateDirectPlanAsync(environment, revision, new DeploymentPrecondition.ExpectedAbsence(),
                 "tester", [], default, preparedImports: [(group, password)], mode: DeploymentAdmissionMode.ResourceOnly);
