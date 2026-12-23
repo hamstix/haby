@@ -2,6 +2,7 @@
   <ItemGroup>
     <ProjectReference Include="../Haby.Kubernetes.Contracts/Haby.Kubernetes.Contracts.csproj" />
     <PackageReference Include="KubernetesClient" />
+    <PackageReference Include="YamlDotNet" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Haby.Kubernetes.Tests" />
