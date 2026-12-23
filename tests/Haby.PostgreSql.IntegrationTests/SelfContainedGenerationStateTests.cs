@@ -1166,7 +1166,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 Regex.IsMatch(command.CommandText, @"\bapplied_generation\s*>=\s*@\w+"))
                 promotionCommands.TryAdd(eventData.CommandId, 0);
             if (MinimumGeneration <= 1 && !(MinimumGeneration == 1 && MeasureInitialGeneration)) return;
-            var methodName = Phase switch { "Plan" => "CreatePlan", "Check" => "CheckPlan", "Commit" => "CommitPlan", "Execute" => "ExecuteGeneration",
+            var methodName = Phase switch { "Scale" or "ScaleBatch" or "ScaleReplay" => "MaintainWorkloads", "Plan" => "CreatePlan", "Check" => "CheckPlan", "Commit" => "CommitPlan", "Execute" => "ExecuteGeneration",
                 "Submit" => "SubmitGeneration", "Wait" or "WaitPending" or "WaitReplay" => "WaitGeneration", "DeliverRuntime" => "DeliverRuntime", "Deliver" => "Deliver", "PreviewReconfigure" => "PreviewReconfigure", "MaterializeApplicationConfiguration" => "MaterializeApplicationConfiguration", "MaterializeConfiguration" => "MaterializeConfiguration", _ => "" };
             var explicitDirect = accessor.HttpContext is null && DirectPhase.Value == Phase;
             if (methodName.Length == 0 || !explicitDirect && accessor.HttpContext?.Request.Path.Value?.EndsWith("/" + methodName, StringComparison.Ordinal) != true)

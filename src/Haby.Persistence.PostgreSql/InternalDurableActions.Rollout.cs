@@ -50,7 +50,8 @@ internal sealed partial class InternalDurableActions
                 completed.SavedReady, RolloutStop.Interrupted, targets.Select(x => new RolloutMember(x, null, null, RolloutBudget.Active,
                     new(RolloutOutcome.NotObserved, "not-observed"))).ToArray(), Retirement: completed.Id, AppliedGeneration: source.Generation, RetainedWorkloads: retainedWorkloads);
             if (historical.Submitted is { } submitted && submitted != completed.Submitted || historical.SavedReady is { } ready && ready != completed.SavedReady ||
-                historical.Applied && (historical.Retirement != completed.Id || historical.AppliedGeneration != source.Generation))
+                historical.Applied && (historical.Retirement != completed.Id || historical.AppliedGeneration != source.Generation ||
+                    historical.CompletionReason != UpdateRetirementCompletion.AppliedReason(source)))
                 throw new InvalidDataException("Historical completion reference mismatch.");
             return new(new(source, targets, [], historical.Submitted, retainedWorkloads), previous, historical with { Replayed = true }, 0);
         }
@@ -90,7 +91,7 @@ internal sealed partial class InternalDurableActions
                 observations.TryGetValue(subject, out var value) ? value : new(member is null ? RolloutOutcome.NotSubmitted : RolloutOutcome.NotObserved,
                     member is null ? "not-submitted" : "not-observed"));
         }).ToArray();
-        return new(set.Checkpoint is not null && members.All(x => x.Observation.Outcome == RolloutOutcome.Ready), set.Checkpoint, ready, stop, members, RetainedWorkloads: set.RetainedWorkloads);
+        return new(set.Checkpoint is not null && members.All(x => x.Observation.Satisfied), set.Checkpoint, ready, stop, members, RetainedWorkloads: set.RetainedWorkloads);
     }
     private async ValueTask<RolloutResult> ObserveRolloutCoreAsync(DurablePlanCommit accepted, string request,
         RolloutOptions options, long started, CancellationToken callerToken, CancellationToken callToken,
@@ -346,10 +347,10 @@ internal sealed partial class InternalDurableActions
         using var lifecycle = CancellationTokenSource.CreateLinkedTokenSource(token, call.LifecycleToken);
         // A partial or non-ready sample only closes its existing reservation. Provider
         // verification belongs to a complete fresh round, never an earlier ready member.
-        var promote = observation.Outcome == RolloutOutcome.Ready && !lifecycle.IsCancellationRequested &&
+        var promote = observation.Satisfied && !lifecycle.IsCancellationRequested &&
             call.Set.Checkpoint is not null && !samples.ContainsKey(member.Subject) && samples.Count + 1 == call.Set.Targets.Length &&
             call.Set.Targets.All(subject => subject == member.Subject || samples.ContainsKey(subject) &&
-                observations.TryGetValue(subject, out var previous) && previous.Outcome == RolloutOutcome.Ready);
+                observations.TryGetValue(subject, out var previous) && previous.Satisfied);
         if (promote) timing?.MarkClosure(SampleClosurePhase.Promotion);
         using var reuse = !promote
             ? new ResourceReuseValidationResult(ResourceReuseValidationStatus.InputUnavailable)
@@ -427,7 +428,7 @@ internal sealed partial class InternalDurableActions
         WaitSubmissionProof? initialProof = null)
     {
         if (call.Set.Checkpoint is null || samples.Count != call.Set.Targets.Length || observations.Count != call.Set.Targets.Length ||
-            observations.Values.Any(x => x.Outcome != RolloutOutcome.Ready)) return null;
+            observations.Values.Any(x => !x.Satisfied)) return null;
         timing?.MarkClosure(SampleClosurePhase.Capture);
         var current = captured is not null
             ? await RebindWaitReadinessAsync(db, call, captured, samples, observations, token)

@@ -50,6 +50,14 @@ internal sealed record WorkloadUpdateMember(string Component, string Workload, G
     public WorkloadCompanionUpdate[]? CompanionUpdates { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public WorkloadUpdateObject[]? CurrentCompanions { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkloadMaintenanceBaseline? Maintenance { get; init; }
+
+    // Only the request that authorized the original physical write, independent
+    // of the current target above. Retaining delivery alone never carries it.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? RetainedMaintenanceRequest { get; init; }
 }
 internal enum WorkloadCompanionTransition { Update, Acquire, Retire }
 internal sealed record WorkloadCompanionUpdate(string Member, WorkloadUpdateObject? Previous, DurableActionPayload Delta)
@@ -168,6 +176,8 @@ internal sealed class WorkloadUpdateInventory
             document.Members.Any(x => x.ManagedIdentity == Guid.Empty || x.Attempt == Guid.Empty || x.Delta is null || x.PrepareDocuments is null ||
                 (x.RetainsDeployment || x.RetainsDelivery) && x.PrepareDocuments.Length != 0 ||
                 x.RetainsDeployment && x.RetainsDelivery ||
+                x.RetainedMaintenanceRequest is { } request && (request == Guid.Empty || !x.RetainsDeployment) ||
+                x.Maintenance is { } maintenance && (!maintenance.Valid || document.Applied is not { Kind: WorkloadAppliedBaselineKind.Workload } || maintenance.Generation > document.BaselineGeneration) ||
                 x.CurrentCompanions is { } current && (x.RetainsDeployment || current.Length > 16 ||
                     current.Any(item => item.ManagedIdentity != x.ManagedIdentity || item.Retired || !item.Role.StartsWith("adopted-", StringComparison.Ordinal) ||
                         WorkloadAdoptionAction.Member(item.Role[8..]).Length == 0 || item.OriginGeneration < 1 || item.OriginGeneration > document.BaselineGeneration) ||
@@ -243,7 +253,7 @@ internal sealed class WorkloadUpdateInventory
         json = JsonSerializer.Serialize(document, WorkloadUpdateMetadata.Default.WorkloadUpdateDocument);
         if (Encoding.UTF8.GetByteCount(json) > 1_048_576) throw new InvalidDataException("Workload update inventory exceeds bound.");
     }
-    private static bool ValidFingerprint(string value) => value is { Length: 67 } && value.StartsWith("v6:", StringComparison.Ordinal) && InitialRetirementInventory.Hash(value[3..]);
+    internal static bool ValidFingerprint(string value) => value is { Length: 67 } && value.StartsWith("v6:", StringComparison.Ordinal) && InitialRetirementInventory.Hash(value[3..]);
     internal WorkloadUpdateDocument Document => JsonSerializer.Deserialize(json, WorkloadUpdateMetadata.Default.WorkloadUpdateDocument)!;
     internal string Fingerprint => ResourcesReadyCheckpointCodec.Hash(json);
 }

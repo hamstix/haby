@@ -9,8 +9,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     internal static async Task<bool> HasAppliedBaselineProofAsync(ManifestCatalogDbContext db, Guid deployment, long generation, CancellationToken token)
     {
         var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
-        if (source is null) return false;
-        if (!source.InternalEffects) return await DurableAggregateCompletion.HasProofAsync(db, deployment, generation, token);
+        return source is not null && await HasAppliedBaselineProofAsync(db, source, token);
+    }
+    internal static async Task<bool> HasAppliedBaselineProofAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
+    {
+        if (!source.InternalEffects) return await DurableAggregateCompletion.HasProofAsync(db, source.DeploymentId, source.Generation, token);
         try { _ = await InitialRetirementCompletion.RequireProofAsync(db, source, token); return true; }
         catch (Exception error) when (error is InvalidDataException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException) { return false; }
     }
@@ -112,6 +115,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         var retainedAcquisition = FrozenWorkloadDependencies(managed);
         var appliedVersion = await db.Revisions.AsNoTracking().Where(row => row.ApplicationRecordId == source.ApplicationRecordId &&
             row.LocalRevisionNumber == source.RevisionNumber).Select(row => row.ApplicationVersion).SingleAsync(token);
+        var maintenance = await InternalDurableActions.CaptureMaintenanceBaselinesAsync(db, owner.Id, source.Generation, token);
 
         var objects = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == owner.Id)
             .OrderBy(x => x.ManagedWorkloadId).ThenBy(x => x.Role).ToArrayAsync(token);
@@ -160,7 +164,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var oldContext = new InternalActionContext(key, previous, subject, previous.Providers.Entries[subject], PreparedConfiguration(intent.ProviderKind, provider),
                 appliedVersion, intent.Marker, stable.Id, InternalPlacementInput.Decode(exact.Placement!).Declaration)
             {
-                ConfirmedFact = new(key, stable.Id, intent.Marker, intent.Payload, output.Payload)
+                ConfirmedFact = await AppliedMemberFacts.PrimaryFactAsync(db, source, key, action, priorUpdate, token)
             };
             if (retainedAcquisition is not null)
                 oldContext = oldContext with { RetainedAdoption = retainedAcquisition.RequireMember(subject).Member };
@@ -171,14 +175,17 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var delta = adapter.CaptureUpdate(oldContext with
             {
                 ReferenceRemovals = referenceRetirements?.Select(x => x.Resource).ToArray(),
-                ReferenceReintroductions = referenceReintroductions?.Select(x => x.Resource).ToArray()
+                ReferenceReintroductions = referenceReintroductions?.Select(x => x.Resource).ToArray(),
+                MaintenanceTarget = maintenance.GetValueOrDefault(stable.Id)
             }, inputs, version, intent.Payload, output.Payload, named && fact.FactGeneration != source.Generation ? previous : null);
             if (named)
                 currentCompanions ??= await CurrentCompanionObjectsAsync(db, source, roster, originalObjects, token);
             var frozenCompanions = graph.WorkloadUpdate?.Document.Members.Single(item => item.ManagedIdentity == stable.Id).CompanionUpdates;
             var companions = adapter.CaptureCompanionUpdates(oldContext, previous, appliedVersion, inputs, version, output.Payload, currentCompanions ?? originalObjects, frozenCompanions);
             if (observe is not null && companions is { Length: > 0 }) observe.Add(new(adapter, oldContext, companions));
-            var retained = (selective || companions is not null) && beforeConfiguration.SameDocuments(afterConfiguration, subject.Component, selected[subject], _rendering, OriginalOutput);
+            var retained = maintenance.GetValueOrDefault(stable.Id)?.StopReference is null && (selective || companions is not null) && beforeConfiguration.SameDocuments(afterConfiguration, subject.Component, selected[subject], _rendering, OriginalOutput);
+            if (maintenance.GetValueOrDefault(stable.Id) is { StopReference: null, EffectiveReplicas: 0 } && !equivalent && !retained)
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             if (companions is not null && !retained) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             var prepareDocuments = selected[subject];
             var retainDelivery = false;
@@ -203,7 +210,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 equivalent || retained || retainDelivery ? [] : prepareDocuments.Select(x => x.Value).Order(StringComparer.Ordinal).ToArray())
             {
                 RetainsDeployment = retained,
+                RetainedMaintenanceRequest = retained ? oldContext.ConfirmedFact!.Maintenance?.Request : null,
                 RetainsDelivery = retainDelivery,
+                Maintenance = maintenance.GetValueOrDefault(stable.Id),
                 CompanionUpdates = companions,
                 CurrentCompanions = named && !retained ? LiveCompanions(currentCompanions!, stable.Id) : null,
                 OriginGeneration = intent.Generation == source.Generation ? null : intent.Generation

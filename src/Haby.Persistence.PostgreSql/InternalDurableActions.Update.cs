@@ -80,6 +80,7 @@ internal sealed partial class InternalDurableActions
                 Marker = physical.Marker,
                 Runtime = null,
                 Update = null,
+                MaintenanceTarget = member.Maintenance,
                 ConfirmedFact = new(physical.Operation, member.ManagedIdentity, intent.Marker, intent.Payload, terminal.Output.Payload)
             };
             var captured = adapter.CapturePhysicalCorrection(physicalContext, context.Inputs, context.ApplicationVersion, physical, confirmed.DesiredDelta?.Document, confirmed.DesiredDelta?.Selection);
@@ -94,7 +95,7 @@ internal sealed partial class InternalDurableActions
             {
                 Update = new(physicalContext, member.Delta, intent.Payload, terminal.Output.Payload,
                 new(inventory.ReplacedDesiredGeneration!.Value, graph.WorkloadUpdate!.Fingerprint, confirmed.Confirmation.Identity, physical, confirmed.DesiredDelta?.Document, confirmed.DesiredDelta?.Selection),
-                CurrentCompanions: confirmedCompanions)
+                CurrentCompanions: confirmedCompanions, Maintenance: member.Maintenance)
             };
         }
         var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == source.DeploymentId && row.Generation == inventory.BaselineGeneration, token);
@@ -123,7 +124,7 @@ internal sealed partial class InternalDurableActions
             Adoption = null,
             RetainedAdoption = null,
             Update = null,
-            ConfirmedFact = new(key, member.ManagedIdentity, original.Intent.Marker, original.Intent.Payload, original.Output.Payload)
+            ConfirmedFact = await AppliedMemberFacts.PrimaryFactAsync(db, baseline, key, original, DurableOperationGraphCodec.Decode(baseline.GraphJson).WorkloadUpdate?.Document, token)
         };
         var retainedAcquisition = PostgreSqlDurableDeploymentPlanner.FrozenWorkloadDependencies(await db.ManagedWorkloads.AsNoTracking()
             .Where(row => row.DeploymentId == source.DeploymentId).Take(513).ToArrayAsync(token));
@@ -144,7 +145,8 @@ internal sealed partial class InternalDurableActions
         prior = prior with
         {
             ReferenceRemovals = inventory.ReferenceRetirements?.Select(x => x.Resource).ToArray(),
-            ReferenceReintroductions = inventory.ReferenceReintroductions?.Select(x => x.Resource).ToArray()
+            ReferenceReintroductions = inventory.ReferenceReintroductions?.Select(x => x.Resource).ToArray(),
+            MaintenanceTarget = member.Maintenance
         };
         DurablePlanningInputs? appliedInputs = null;
         if (member.CurrentCompanions is { } companions)
@@ -159,7 +161,7 @@ internal sealed partial class InternalDurableActions
         {
             ManagedIdentity = member.ManagedIdentity,
             Update = new(prior, member.Delta, original.Intent.Payload, original.Output.Payload, Replacement: replacement,
-                RetainedThrough: member.OriginGeneration is null ? null : inventory.BaselineGeneration, AppliedInputs: appliedInputs, CurrentCompanions: member.CurrentCompanions)
+                RetainedThrough: member.OriginGeneration is null ? null : inventory.BaselineGeneration, AppliedInputs: appliedInputs, CurrentCompanions: member.CurrentCompanions, Maintenance: member.Maintenance)
         };
     }
 

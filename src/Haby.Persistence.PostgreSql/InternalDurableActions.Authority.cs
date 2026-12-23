@@ -38,7 +38,7 @@ internal sealed partial class InternalDurableActions
             var verified = await AppliedMemberFacts.ReadActionAsync(db, fact, token);
             if (fact.FactGeneration != key.Generation.Value || fact.OperationId != key.OperationId.Value || verified.Intent.Marker != marker || verified.Intent.ActionContract != action)
                 throw new InvalidDataException("Current confirmed Workload fact differs.");
-            context = context with { ConfirmedFact = new(key, managed, marker, verified.Intent.Payload, verified.Output.Payload) };
+            context = context with { ConfirmedFact = await AppliedMemberFacts.PrimaryFactAsync(db, source, key, verified, stageGraph.WorkloadUpdate.Document, token) };
         }
         else
         {
@@ -55,7 +55,7 @@ internal sealed partial class InternalDurableActions
     private async Task<(InternalActionContext Context, IInternalActionHandler Handler)> ReadActionContextPinsAsync(
         ManifestCatalogDbContext db, DeploymentGenerationRow source, DurableOperationKey key, ProviderInput subject, string action,
         Guid marker, Guid managed, DurablePlanningInputs inputs, DurableOperationGraph stageGraph, CancellationToken token, bool joinFrozen,
-        bool requireInstallation = false, string actionMember = "", ConfirmedWorkloadFact? confirmedIdentity = null)
+        bool requireInstallation = false, string actionMember = "", ConfirmedWorkloadFact? confirmedIdentity = null, ConfirmedWorkloadFact? retainedPrimary = null)
     {
         if (!inputs.Providers.Entries.TryGetValue(subject, out var exact)) throw new InvalidDataException("Subject is not declared in this generation.");
         var contract = subject switch
@@ -93,7 +93,11 @@ internal sealed partial class InternalDurableActions
                 member.Component == initialSubject.Component.Value && member.Workload == initialSubject.Id.Value) is { } initial &&
             (handler.Contract.Action != initial.Action || handler.Contract.OutputContract != initial.OutputContract))
             throw new InvalidDataException("Frozen initial action contract differs.");
-        if (updatesObject != handler.UpdatesObject && companion is null && !exactIdentityRead)
+        var retainedRead = retainedPrimary is not null && handler is IInternalWorkloadMaintenance &&
+            retainedPrimary.Operation == key && retainedPrimary.ManagedIdentity == managed && retainedPrimary.Marker == marker &&
+            key.Generation.Value < source.Generation && stageGraph.WorkloadUpdate?.Document.Members.Any(member =>
+                member.RetainsDeployment && member.ManagedIdentity == managed && member.Operation == key.OperationId.Value) == true;
+        if (updatesObject != handler.UpdatesObject && companion is null && !exactIdentityRead && !retainedRead)
             throw new InvalidDataException("Action is not authorized for this generation stage.");
         var readers = typedCodecs.Where(x => x.ProviderKindId == instance.ProviderKindId && x.ShapeId == revision.ConfigurationShapeId && x.PayloadFormatVersion == revision.PayloadFormatVersion).ToArray();
         if (readers is not [var codec]) throw new InvalidDataException("Exact action configuration codec unavailable.");
@@ -249,8 +253,16 @@ internal sealed partial class InternalDurableActions
 
     private static void RequireActionIntent(DurableActionIntentRow intent, DeploymentGenerationRow generation, Guid? checkpoint)
     {
-        if (intent.FormatVersion != 1 || intent.Marker == Guid.Empty || intent.ManagedIdentity == Guid.Empty || intent.InputFingerprint != generation.Fingerprint ||
-            checkpoint is null || checkpoint != intent.CheckpointId || intent.Payload.Length is 0 or > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(intent.Payload) > 1_048_576 ||
+        RequireActionIntentShape(intent);
+        if (intent.InputFingerprint != generation.Fingerprint || checkpoint != intent.CheckpointId)
+            throw new InvalidDataException("Immutable action authority mismatch.");
+    }
+
+    private static void RequireActionIntentShape(DurableActionIntentRow intent)
+    {
+        if (intent.FormatVersion != 1 || intent.Marker == Guid.Empty || intent.ManagedIdentity == Guid.Empty ||
+            intent.CheckpointId == Guid.Empty || string.IsNullOrEmpty(intent.InputFingerprint) ||
+            intent.Payload.Length is 0 or > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(intent.Payload) > 1_048_576 ||
             intent.OperationId != "effect-" + intent.RequestId ||
             intent.ActionMember.Length != 0 && (Subject(intent) is not ProviderInput.Workload memberSubject ||
                 !WorkloadAdoptionAction.ValidRole(intent.ActionMember) || WorkloadAdoptionAction.Member(intent.ActionMember) != intent.ActionMember ||
@@ -259,12 +271,19 @@ internal sealed partial class InternalDurableActions
 
     private static void RequireActionContract(DurableActionIntentRow intent, InternalActionContext context, IInternalActionHandler handler)
     {
+        RequireActionRegistration(intent, context, handler);
+        if ((context.ConfirmedFact is null || !handler.UpdatesObject) && handler.Prepare(context) != intent.Payload)
+            throw new InvalidDataException("Immutable action payload or handler mismatch.");
+    }
+
+    private static void RequireActionRegistration(DurableActionIntentRow intent, InternalActionContext context, IInternalActionHandler handler)
+    {
         var contract = handler.Contract;
         if (contract != new InternalActionContract(intent.SubjectContract, intent.ProviderKind, intent.ConfigurationContract, intent.Implementation,
                 intent.ActionContract, intent.InputFormat, intent.OutputContract) || handler.ObservationRecovery != intent.ObservationRecovery ||
             context.ActionMember != intent.ActionMember || context.Provider.Instance.ToString() != intent.ProviderId.ToString() || context.Provider.Configuration.Value != intent.ConfigurationRevision ||
             (context.Provider.Placement is { } placement ? InternalPlacementInput.Decode(placement).Id : (Guid?)null) != intent.PlacementId ||
-            !handler.Validate(context, intent.Payload) || (context.ConfirmedFact is null || !handler.UpdatesObject) && handler.Prepare(context) != intent.Payload)
+            !handler.Validate(context, intent.Payload))
             throw new InvalidDataException("Immutable action payload or handler mismatch.");
     }
 

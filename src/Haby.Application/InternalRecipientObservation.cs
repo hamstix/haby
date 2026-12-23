@@ -13,6 +13,7 @@ internal sealed record RecipientObservation(bool Absent, string Code, DurableAct
 internal interface IInternalRecipientObserver
 {
     int MaximumObservationCalls { get; }
+    int ObservationCalls(string intent) => MaximumObservationCalls;
     ValueTask<RecipientObservation> ObserveRecipientsAsync(InternalActionContext context, string intent, string receipt,
         RecipientObservationOptions options, CancellationToken token);
     bool ValidateRecipients(string intent, string receipt, RecipientObservation observation);

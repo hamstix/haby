@@ -60,6 +60,8 @@ internal sealed partial class CliApplication(
             parent.Subcommands.Add(Commands.Planning.PlanningCommands.Plan(commands));
             parent.Subcommands.Add(Commands.Planning.PlanningCommands.Execute(commands));
             parent.Subcommands.Add(Commands.Planning.ReconfigureCommand.Create(commands));
+            foreach (var action in new[] { Haby.Operator.Contracts.WorkloadMaintenanceAction.Stop, Haby.Operator.Contracts.WorkloadMaintenanceAction.Start, Haby.Operator.Contracts.WorkloadMaintenanceAction.Restart, Haby.Operator.Contracts.WorkloadMaintenanceAction.Scale })
+                parent.Subcommands.Add(Commands.Planning.WorkloadMaintenanceCommand.Create(commands, action));
             parent.Subcommands.Add(Commands.Planning.CommitCommands.Deployment(commands));
             parent.Subcommands.Add(Commands.Operations.OperationCommands.Create(commands));
         }

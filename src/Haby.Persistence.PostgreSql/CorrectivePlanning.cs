@@ -48,6 +48,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         // No execution authority is granted here. The accepting caller owns the
         // deployment-wide gate, locked recapture and atomic desired-owner CAS.
         await db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM application_deployments WHERE id = {owner.Id} FOR SHARE", token);
+        if (await db.WorkloadMaintenanceMembers.AsNoTracking().AnyAsync(row => row.DeploymentId == owner.Id && row.ActiveHold, token))
+            throw new InvalidDataException("Active Workload maintenance hold blocks corrective replacement.");
         var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == owner.Id && x.Generation == owner.DesiredGeneration, token);
         source = await InternalGenerationAuthority.RequireStageAsync(db, source, token);
         await InternalGenerationAuthority.RequireCurrentStageRightsAsync(db, source, token);
@@ -119,6 +121,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 updateBaseline.Fingerprint != appliedState.Source.Fingerprint || updateBaseline.Completion != completion.Id ||
                 updateBaseline.CompletionHash != roster.Anchor.EvidenceFingerprint)
                 throw new InvalidDataException("Exact prior Applied correction baseline required.");
+            await InternalDurableActions.RequireMaintenanceBaselinesAsync(db, owner.Id, appliedState.Source.Generation, updateBaseline.Members, token);
             appliedRoster = roster;
             handoff = await UnusedWorkloadReplacement.CaptureHandoffAsync(db, source, token);
         }
@@ -262,6 +265,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 }
                 else if (last.Intent.ActionContract != original.Contract.Action)
                     throw new InvalidDataException("Exact confirmed adapter unavailable.");
+                var maintenance = updateBaseline?.Members.SingleOrDefault(item => item.ManagedIdentity == managed.Id)?.Maintenance;
+                if (maintenance is not null && (maintenance.StopReference is not null || maintenance.EffectiveReplicas == 0 || image.Replicas is not null))
+                    throw new InvalidDataException("Superseding update requires an unchanged positive maintenance baseline.");
                 var actualInputs = priorApplied ? appliedState!.Inputs : previous;
                 var actualVersion = priorApplied ? await db.Revisions.AsNoTracking().Where(row => row.ApplicationRecordId == appliedState!.Source.ApplicationRecordId &&
                     row.LocalRevisionNumber == appliedState.Source.RevisionNumber).Select(row => row.ApplicationVersion).SingleAsync(token) : oldVersion;
@@ -270,7 +276,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                     managed.Id, InternalPlacementInput.Decode(exact.Placement!).Declaration)
                 {
                     RetainedAdoption = retainedAdoption,
-                    ConfirmedFact = new(physical.Operation, managed.Id, physical.Marker, physical.Intent, physical.Receipt)
+                    MaintenanceTarget = maintenance,
+                    ConfirmedFact = priorApplied
+                        ? await AppliedMemberFacts.PrimaryFactAsync(db, appliedState!.Source, physical.Operation, terminal, appliedState.Graph.WorkloadUpdate?.Document, token)
+                        : new(physical.Operation, managed.Id, physical.Marker, physical.Intent, physical.Receipt)
                 };
                 var adapter = (IInternalWorkloadCorrectionPlanner)original;
                 var captured = adapter.CapturePhysicalCorrection(actual, inputs, target.ApplicationVersion.Value, physical, document, selection);
@@ -295,6 +304,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                     terminal.Intent.OperationId, terminal.Attempt.AttemptId, terminal.Confirmation?.Id, captured.Delta, selected[subject].Select(item => item.Value).Order(StringComparer.Ordinal).ToArray())
                 {
                     OriginGeneration = terminal.Intent.Generation,
+                    Maintenance = maintenance,
                     ConfirmedExisting = new(ResourcesReadyCheckpointCodec.Hash(terminal.Intent.Payload), ResourcesReadyCheckpointCodec.Hash(terminal.Output.Payload),
                         captured.Confirmation, terminal.Intent.ActionContract, captured.Object?.Role, terminal.Output.Contract, captured.Object?.Format,
                         currentState?.OriginGeneration, currentState?.OriginOperation, image, initialTarget,
@@ -376,7 +386,13 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 }
                 var retainsDeployment = candidate.SameDeployment && (documents.Count == 0 || retainsDelivery);
                 if (retainsDeployment || retainsDelivery)
-                    confirmedMembers[index] = member with { RetainsDeployment = retainsDeployment, RetainsDelivery = retainsDelivery && !retainsDeployment, PrepareDocuments = [] };
+                    confirmedMembers[index] = member with
+                    {
+                        RetainsDeployment = retainsDeployment,
+                        RetainedMaintenanceRequest = retainsDeployment ? candidate.Context.ConfirmedFact!.Maintenance?.Request : null,
+                        RetainsDelivery = retainsDelivery && !retainsDeployment,
+                        PrepareDocuments = []
+                    };
             }
         }
         var inheritedPreparations = inheritedTransition?.Preparations ?? [];

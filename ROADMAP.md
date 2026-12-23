@@ -100,12 +100,21 @@ then verify Scale against the same history and width controls.
 | --- | --- | --- |
 | 1 | [#455](https://github.com/hamstix/haby/issues/455) Bounded generation verification | Verify current state and direct dependencies without replaying completed history. Measure per-RPC cost across equivalent updates before resuming #425. |
 | 2 | [#425](https://github.com/hamstix/haby/issues/425) Stop, Start, Restart and Scale | Save live desired replicas once. Update at zero, allow external migrations and explicitly resume the updated version with the same stop reference. |
-| 3 | [#422](https://github.com/hamstix/haby/issues/422) Deployment changes | Separate scaling and policy edits from template rollouts. Preserve UID and unchanged configuration delivery. |
-| 4 | [#424](https://github.com/hamstix/haby/issues/424) Release composition | Add, change and retire members together, including the first and last Workload. Preserve peers and retire obsolete access safely. |
-| 5 | [#426](https://github.com/hamstix/haby/issues/426) Uninstall and reinstall | Preview effects, protect consumers, retain data and reconnect with fresh grants. |
-| 6 | [#427](https://github.com/hamstix/haby/issues/427) Operator walkthrough | Run one public CLI scenario on disposable PostgreSQL and Kubernetes, including interruption and recovery. No purge prerequisite. |
-| 7 | [#440](https://github.com/hamstix/haby/issues/440) Resource deletion policy and purge | Default to Retain. Guard explicit purge and supported automatic deletion against live use and concurrent claims. |
-| 8 | [#441](https://github.com/hamstix/haby/issues/441) PostgreSQL deletion and Provider guide | Implement verified physical deletion for eligible provisioned and adopted assets and document the adapter contract. |
+| 3 | [#456](https://github.com/hamstix/haby/issues/456) First development build | Immediately after #455 and #425, verify and distribute matching Host, CLI tools, schema, notes and checksums as GitHub Actions artifacts. |
+| 4 | [#457](https://github.com/hamstix/haby/issues/457) Orders quickstart | Install the downloaded build, provision a PostgreSQL database and login, verify a real write and read, then update the image and confirm data survives. |
+| 5 | [#458](https://github.com/hamstix/haby/issues/458) Workload labels and selectors | Declare the same labels and selectors for fresh and adopted Workloads. Prove exclusive selection and preserve Service routing. |
+| 6 | [#459](https://github.com/hamstix/haby/issues/459) Explicit Deployment replacement on Adopt | Verify effective Placement and every live Pod input before deletion. Preserve Services and mounted data across a confirmed same-name replacement. |
+| 7 | [#422](https://github.com/hamstix/haby/issues/422) Deployment changes | Separate scaling and policy edits from template rollouts. Preserve UID and unchanged configuration delivery. |
+| 8 | [#424](https://github.com/hamstix/haby/issues/424) Release composition | Add, change and retire members together, including the first and last Workload. Preserve peers and retire obsolete access safely. |
+| 9 | [#426](https://github.com/hamstix/haby/issues/426) Uninstall and reinstall | Preview effects, protect consumers, retain data and reconnect with fresh grants. |
+| 10 | [#427](https://github.com/hamstix/haby/issues/427) Operator walkthrough | Run one public CLI scenario on disposable PostgreSQL and Kubernetes, including interruption and recovery. No purge prerequisite. |
+| 11 | [#440](https://github.com/hamstix/haby/issues/440) Resource deletion policy and purge | Default to Retain. Guard explicit purge and supported automatic deletion against live use and concurrent claims. |
+| 12 | [#441](https://github.com/hamstix/haby/issues/441) PostgreSQL deletion and Provider guide | Implement verified physical deletion for eligible provisioned and adopted assets and document the adapter contract. |
+
+[ADR-085](docs/adr/0085-workload-selectors-and-adoption-replacement.md)
+limits replacement to explicit Adopt. Ordinary updates still refuse immutable
+selector changes. An incomplete Placement or missing environment variable,
+volume or mount blocks deletion.
 
 Use the [Kubernetes ownership rules](docs/adr/0049-kubernetes-object-ownership-and-uncertain-writes.md)
 and [readiness and retirement rules](docs/adr/0051-workload-readiness-wait-and-retirement.md).
@@ -124,6 +133,17 @@ Each supported mode needs typed inputs and outputs, authorized credentials,
 configuration rendering, restart and failure semantics, and real-client
 evidence. Follow the [Provider guide](docs/development/provider-authoring.md).
 Configuration-only integrations need no artificial provisioning effect.
+
+## Development builds and future releases
+
+[ADR-084](docs/adr/0084-development-builds.md) authorizes development
+artifacts only. No public alpha is scheduled. The catalog and contracts
+can change between builds under [ADR-033](docs/adr/0033-development-compatibility-and-catalog-resets.md).
+The first build does not depend on Orders. Subsequent builds include the
+example once available. The website links to the verified source revision.
+
+Revisit a GitHub prerelease separately after #457, #422, #424, #426 and
+#427, with exact release and installation qualification.
 
 ## Release requirements and deferred work
 

@@ -72,11 +72,13 @@ internal sealed partial class PostgreSqlOperatorRolloutObservation(IDbContextFac
             var result = resumes is null
                 ? await actions.ObserveOperatorRolloutAsync(inspected.Accepted!, request, actor, options, started, duration, token, budget.Token, batch, timing)
                 : await actions.ResumeOperatorRolloutAsync(inspected.Accepted!, request, actor, resumes, started, duration, budget.Token);
+            var suspended = result.Members.Any(member => member.Observation.Outcome == RolloutOutcome.Suspended);
+            var inactive = result.CompletionReason == "applied-with-inactive-workload";
             return new(resumes is null ? GenerationReadinessOutcome.Observed : GenerationReadinessOutcome.Resumed, request,
-                result.Ready && !result.Replayed, result.Ready, result.Replayed, result.Submitted, result.SavedReady,
+                result.Ready && !result.Replayed && !suspended && !inactive, result.Ready && !suspended && !inactive, result.Replayed, result.Submitted, result.SavedReady,
                 result.Stop.ToString(), result.Members.Select(x => new GenerationReadinessMember(x.Subject, x.Attempt, x.Deadline,
                     x.Budget.ToString(), x.Observation.Outcome.ToString(), x.Observation.Code, x.Observation.Temporary)).ToArray(), result.Applied && !result.Replayed && result.Ready, result.Applied,
-                result.Retirement, result.AppliedGeneration, result.CompletionReason, result.RetainedWorkloads);
+                result.Retirement, result.AppliedGeneration, result.Applied && suspended && !inactive ? "applied-suspended" : result.CompletionReason, result.RetainedWorkloads);
         }
         catch (RolloutRequestConflictException) { return new(GenerationReadinessOutcome.Conflict, request); }
         catch (RolloutPermissionException) { return new(GenerationReadinessOutcome.Refused, request); }

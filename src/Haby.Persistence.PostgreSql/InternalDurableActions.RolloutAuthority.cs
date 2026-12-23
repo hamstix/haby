@@ -440,7 +440,7 @@ internal sealed partial class InternalDurableActions
                 request is not null && sample.Request != request || round is not null && sample.Ordinal != round)
                 throw new InvalidDataException("Readiness checkpoint evidence mismatch.");
             var observed = RolloutJson.Observation(sample.Payload);
-            if (observed.Outcome != RolloutOutcome.Ready || !((IInternalReadinessHandler)original.Loaded.Handler).ValidateObservation(
+            if (!observed.Satisfied || !((IInternalReadinessHandler)original.Loaded.Handler).ValidateObservation(
                 original.Loaded.Intent.Payload, original.Receipt, observed)) throw new InvalidDataException("Readiness checkpoint evidence invalid.");
             request = sample.Request; round = sample.Ordinal;
         }

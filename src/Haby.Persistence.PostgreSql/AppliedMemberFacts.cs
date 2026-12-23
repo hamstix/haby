@@ -270,6 +270,42 @@ internal static class AppliedMemberFacts
             actual.Contract != confirmation.Contract || actual.Format != confirmation.Format || actual.Payload != confirmation.Payload)
             throw new InvalidDataException("Corrective physical object evidence differs.");
     }
+    internal static async Task<ConfirmedWorkloadFact> PrimaryFactAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        DurableOperationKey key, CompletedActionEvidence action, WorkloadUpdateDocument? applied, CancellationToken token)
+    {
+        var intent = action.Intent;
+        var member = applied?.Members.SingleOrDefault(item => item.ManagedIdentity == intent.ManagedIdentity);
+        var retained = intent.Generation < source.Generation;
+        if (intent.DeploymentId != source.DeploymentId || intent.Generation > source.Generation ||
+            intent.DeploymentId.ToString() != key.DeploymentId.ToString() || intent.Generation != key.Generation.Value ||
+            intent.OperationId != key.OperationId.Value || intent.ActionMember.Length != 0 ||
+            applied is not null && (applied.Deployment != source.DeploymentId || applied.TargetGeneration != source.Generation) ||
+            member is not null && (member.Component != intent.Component || member.Workload != intent.LocalId) ||
+            retained != (member?.RetainsDeployment == true) || !WorkloadUpdateInventory.ValidFingerprint(intent.InputFingerprint) ||
+            !retained && intent.InputFingerprint != source.Fingerprint)
+            throw new InvalidDataException("Applied action member differs.");
+        var maintenance = member?.Maintenance;
+        if (retained)
+        {
+            if (member!.Operation != intent.OperationId || member.Attempt != action.Attempt.AttemptId ||
+                member.Observation != action.Confirmation?.Id || (member.OriginGeneration ?? applied!.BaselineGeneration) != intent.Generation ||
+                applied!.Applied is { } prior && prior.Generation == intent.Generation && prior.Fingerprint != intent.InputFingerprint)
+                throw new InvalidDataException("Retained action origin differs.");
+            if (member.ConfirmedExisting is { } confirmed)
+            {
+                var incomplete = applied.SupersededIncomplete ?? throw new InvalidDataException("Incomplete source required.");
+                RequireConfirmedExisting(source, source.Inputs(), member, intent.Generation,
+                    confirmed.OriginFingerprint ?? incomplete.CheckpointFingerprint, action.Output.Contract, action);
+            }
+            maintenance = member.RetainedMaintenanceRequest is { } request
+                ? await InternalDurableActions.ReadWrittenMaintenanceAsync(db, intent, request, token) : null;
+        }
+        else if (maintenance is not null &&
+            await InternalDurableActions.ReadWrittenMaintenanceAsync(db, intent, maintenance.Request, token) != maintenance)
+            throw new InvalidDataException("Written Workload maintenance authority differs.");
+        return new(key, intent.ManagedIdentity, intent.Marker, intent.Payload, action.Output.Payload) { Maintenance = maintenance };
+    }
+
     internal static void RequireFact(AppliedMemberFactRow fact, CompletedActionEvidence action)
     {
         if (fact.DeploymentId != action.Intent.DeploymentId || fact.FactGeneration != action.Intent.Generation || fact.OperationId != action.Intent.OperationId ||

@@ -69,6 +69,7 @@ service ManifestOperator {
   rpc GetGeneration(GenerationRequest) returns (CommitReply);
   rpc LookupDesiredDeployment(DesiredDeploymentLookupRequest) returns (DesiredDeploymentLookupReply);
   rpc ResolveApplicationTarget(ApplicationTargetRequest) returns (ApplicationTargetReply);
+  rpc MaintainWorkloads(WorkloadMaintenanceRequest) returns (WorkloadMaintenanceReply);
   rpc ExecuteGeneration(GenerationRequest) returns (GenerationExecutionReply);
   rpc SubmitGeneration(GenerationRequest) returns (WorkloadSubmissionReply);
   rpc WaitGeneration(GenerationWaitRequest) returns (GenerationReadinessReply);
@@ -1711,4 +1712,39 @@ message ReconfigureComponentImpact {
   repeated ProfileInspectionSelection applied_profiles = 5;
   repeated ProfileInspectionSelection current_profiles = 6;
   repeated string workloads = 7;
+}
+
+// One request identity freezes the exact selected installed Workload set.
+enum WorkloadMaintenanceAction {
+  WORKLOAD_MAINTENANCE_ACTION_UNSPECIFIED = 0;
+  WORKLOAD_MAINTENANCE_ACTION_STOP = 1;
+  WORKLOAD_MAINTENANCE_ACTION_START = 2;
+  WORKLOAD_MAINTENANCE_ACTION_RESTART = 3;
+  WORKLOAD_MAINTENANCE_ACTION_SCALE = 4;
+}
+message WorkloadMaintenanceRequest {
+  string environment = 1;
+  string application_id = 2;
+  string component = 3;
+  string workload = 4;
+  WorkloadMaintenanceAction action = 5;
+  string request_id = 6;
+  optional string stop_reference = 7;
+  optional int64 expected_generation = 8;
+  optional int32 replicas = 9;
+}
+message WorkloadMaintenanceMember {
+  string component = 1;
+  string workload = 2;
+  string state = 3;
+  string code = 4;
+  optional string stop_reference = 5;
+  optional int32 saved_replicas = 6;
+}
+message WorkloadMaintenanceReply {
+  string request_id = 1;
+  string status = 2;
+  optional string deployment_id = 3;
+  optional int64 generation = 4;
+  repeated WorkloadMaintenanceMember members = 5;
 }

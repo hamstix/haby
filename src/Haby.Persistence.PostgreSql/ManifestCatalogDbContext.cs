@@ -62,6 +62,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
         });
         ConfigureAppliedMemberFacts(modelBuilder);
         ConfigureManagedObjectStates(modelBuilder);
+        ConfigureWorkloadMaintenance(modelBuilder);
         ConfigureGenerationObservations(modelBuilder);
         ConfigureRuntimeIdentities(modelBuilder);
         ConfigureRuntimePublication(modelBuilder);

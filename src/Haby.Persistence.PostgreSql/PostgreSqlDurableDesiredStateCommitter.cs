@@ -143,6 +143,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         {
             await DurableAggregateCompletion.LockAsync(context, actual.Id, cancellationToken);
             activeExecution = await PostgreSqlDeploymentExecutionAdmission.HasActiveAsync(context, actual.Id, cancellationToken);
+            if (await InternalDurableActions.HasPendingMaintenanceAsync(context, actual.Id, cancellationToken))
+                return new DurableCommitResult.ExecutionInProgress();
             actual = await context.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == actual.Id, cancellationToken);
             if (!PostgreSqlDurableDeploymentPlanner.Matches(change, actual)) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.DeploymentPreconditionChanged);
             if (activeHandoff && !activeExecution) return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);

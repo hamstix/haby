@@ -25,7 +25,7 @@ internal static class BatchObservationPresentation
                 !Enum.IsDefined(item.Stop) || item.Replayed && item.CurrentReady ||
                 item.HasSubmittedId && (!Guid.TryParseExact(item.SubmittedId, "D", out var submitted) || submitted == Guid.Empty) ||
                 item.HasSavedReadyId && (!Guid.TryParseExact(item.SavedReadyId, "D", out var saved) || saved == Guid.Empty) ||
-                item.CurrentReady && (item.Outcome != BatchReadinessOutcome.Observed || !item.OriginalRequestReady ||
+                (item.CurrentReady || item.CurrentApplied) && (item.Outcome != BatchReadinessOutcome.Observed || item.OriginalRequestReady != item.CurrentReady ||
                     !item.HasSubmittedId || !item.HasSavedReadyId || item.Stop != BatchReadinessStop.Complete) ||
                 item.Outcome is BatchReadinessOutcome.NotStartedBudget or BatchReadinessOutcome.Refused or BatchReadinessOutcome.Conflict &&
                     (item.CurrentReady || item.OriginalRequestReady || item.Replayed || item.HasSubmittedId || item.HasSavedReadyId)) throw Invalid();

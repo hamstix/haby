@@ -280,10 +280,10 @@ internal static class DeploymentObjects
     {
         Ownership(obj, i); MatchesTarget(obj, i); Need(HasMarkers(obj, i), "operation-marker");
         var result = new DeploymentReceipt(4, i.Binding, i.Namespace, i.Name, i.Owner, i.ManagedWorkload,
-            i.TargetGeneration, i.Operation, String(obj, "metadata", "uid")!, long.Parse(At(obj, "metadata", "generation")?.ToJsonString() ?? "0", CultureInfo.InvariantCulture), i.Target, source);
+            i.TargetGeneration, i.Operation, String(obj, "metadata", "uid")!, long.Parse(At(obj, "metadata", "generation")?.ToJsonString() ?? "0", CultureInfo.InvariantCulture), i.Target, source, i.StopReference);
         Validate(result); return result;
     }
-    private static void MatchesTarget(JsonObject obj, DeploymentIntent intent)
+    internal static void MatchesTarget(JsonObject obj, DeploymentIntent intent)
     {
         Matches(obj, intent.Target);
         if (intent.LastConfirmed is not { } previous) return;

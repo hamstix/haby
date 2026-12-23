@@ -91,11 +91,13 @@ internal sealed class RetainedWorkloadObservation
                     version, intent.Marker, member.ManagedIdentity, InternalPlacementInput.Decode(provider.Placement!).Declaration,
                     RetainedAdoption: acquisitions?.RequireMember(subject).Member)
                 {
-                    ConfirmedFact = new(operation, member.ManagedIdentity, intent.Marker, intent.Payload, terminal.Output.Payload)
+                    ConfirmedFact = await AppliedMemberFacts.PrimaryFactAsync(db, baseline.Source, operation, terminal, baseline.Graph.WorkloadUpdate?.Document, token),
+                    MaintenanceTarget = member.Maintenance
                 };
                 var delta = adapter.CaptureCorrection(baseline.Inputs, version, inputs, targetVersion, subject, context.RetainedAdoption);
                 var captured = adapter.CapturePhysicalCorrection(context, inputs, targetVersion, physical);
-                if (delta.PreviousImage != delta.TargetImage || delta.Replicas is not null || delta.MinReadySeconds is not null ||
+                if (member.RetainedMaintenanceRequest != context.ConfirmedFact.Maintenance?.Request ||
+                    delta.PreviousImage != delta.TargetImage || delta.Replicas is not null || delta.MinReadySeconds is not null ||
                     delta.RolloutSeconds is not null || delta.Document is not null || delta.Selection is not null ||
                     captured.Confirmation != exact.Confirmation || captured.Delta != member.Delta || !handler.Validate(context, intent.Payload))
                     throw new InvalidDataException("Retained Workload full physical target differs.");
@@ -131,7 +133,18 @@ internal sealed class RetainedWorkloadObservation
         foreach (var item in prepared)
         {
             InternalActionResult observed;
-            try { observed = await item.Handler.ObserveAsync(item.Context, item.Physical.Intent, budget.Token); }
+            try
+            {
+                if (item.Context.MaintenanceTarget is { } maintenance)
+                {
+                    if (item.Handler is not IInternalWorkloadMaintenance adapter ||
+                        await adapter.CaptureMaintenanceAsync(item.Context, item.Physical.Intent, item.Physical.Receipt, budget.Token) is not { } current ||
+                        current.Uid != item.Confirmation.Identity || current.Uid != maintenance.Uid || current.Replicas != maintenance.EffectiveReplicas)
+                        throw new InvalidDataException("Retained Workload maintenance projection differs.");
+                    continue;
+                }
+                observed = await item.Handler.ObserveAsync(item.Context, item.Physical.Intent, budget.Token);
+            }
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new InvalidDataException("Retained Workload observation budget expired."); }
             if (observed.Outcome != InternalActionOutcome.Confirmed || observed.Receipt is null ||
                 !item.Handler.ValidateReceipt(item.Context, item.Physical.Intent, observed.Receipt, true) ||

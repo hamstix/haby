@@ -33,7 +33,7 @@ internal sealed partial class InternalDurableActions
         if (update is not null && member is null && update.SupersededIncomplete?.InitialMembers.Any(item =>
                 item.Component == subject.Component.Value && item.Workload == subject.Id.Value && (item.ManagedIdentity is null || item.ManagedIdentity == managed.Id)) != true)
             throw new InvalidDataException("Exact runtime member authority unavailable.");
-        if (member is { RetainsDelivery: true })
+        if (member is { RetainsDelivery: true } || member is { RetainsDeployment: true } && completedRead && context.ConfirmedFact is not null)
         {
             if (selected.Length != 0) throw new InvalidDataException("Retained delivery also has new preparation.");
             var publications = update!.RetainedPublications.Where(item => item.Binding == binding.Id).ToArray();
@@ -86,7 +86,8 @@ internal sealed partial class InternalDurableActions
 
     // Used only after the caller has checked the exact current owner in this
     // decision. Every requested permission and original receipt is read fresh.
-    private static async Task RequireRuntimePermissionsAsync(ManifestCatalogDbContext db, InternalActionContext context, CancellationToken token)
+    private static async Task RequireRuntimePermissionsAsync(ManifestCatalogDbContext db, InternalActionContext context, CancellationToken token,
+        DeploymentGenerationRow? maintenanceSource = null)
     {
         if (context.Runtime is not { } prepared) return;
         var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == prepared.Binding, token);
@@ -116,7 +117,7 @@ internal sealed partial class InternalDurableActions
             var retained = prepared.RetainedPublications?.SingleOrDefault(item => item.Revision == id);
             var expectedOrigin = retained is null
                 ? origin.Generation == context.Key.Generation.Value
-                : origin.Generation < context.Key.Generation.Value && retained.Permission == row.Id && retained.Binding == row.BindingId &&
+                : origin.Generation < (maintenanceSource?.Generation ?? context.Key.Generation.Value) && retained.Permission == row.Id && retained.Binding == row.BindingId &&
                   retained.PermissionToken == row.ConcurrencyToken && retained.BindingToken == binding.ConcurrencyToken &&
                   retained.Receipt == original.Id && retained.Request == row.LastRequest &&
                   ResourcesReadyCheckpointCodec.Hash(receipts.Single(item => item.RequestKey == retained.Request).Payload) == retained.ReceiptHash;

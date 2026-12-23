@@ -38,6 +38,71 @@ public sealed class KernelTests
     private static DeploymentKernel Kernel(DeploymentIntent i, FakeApi api) => new(i.Binding,
         _ => ValueTask.FromResult(new KernelClient(new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api))));
 
+    private static void RequireFrozenReplicaProof(Guid? stop, int replicas)
+    {
+        var workload = PreparationTests.Resolve();
+        var initial = Prepare(workload, Guid.CreateVersion7(), Guid.NewGuid(), 1, Guid.NewGuid());
+        var previous = DeploymentObjects.Receipt(Object(initial), initial, ConfirmationSource.Response);
+        var baseline = new WorkloadMaintenanceBaseline(Guid.NewGuid(), stop, previous.Uid, 1, replicas);
+        var intent = PrepareWithSelection(workload, initial.Owner, initial.ManagedWorkload, 2, Guid.NewGuid(),
+            previous, null, null, maintenance: baseline);
+        var receipt = previous with { TargetGeneration = 2, Operation = intent.Operation, Projection = intent.Target, StopReference = stop };
+        var key = new DurableOperationKey(ApplicationDeploymentId.Parse(initial.Owner.ToString()), DeploymentGeneration.Create(2), OperationId.Create("fixture"));
+        var fact = new ConfirmedWorkloadFact(key, initial.ManagedWorkload, intent.Operation, Encode(intent), Encode(receipt));
+        bool Matches(WorkloadMaintenanceBaseline? frozen) => DeploymentImageUpdate.MatchesConfirmedFact(
+            new(key, null!, workload.Input, workload.Provider, null!, "1.0.0", intent.Operation, initial.ManagedWorkload, null)
+            { ConfirmedFact = fact with { Maintenance = frozen }, MaintenanceTarget = baseline }, fact.Intent, fact.Receipt, workload);
+        Assert.True(Matches(baseline));
+        Assert.False(Matches(baseline with { StopReference = Guid.NewGuid() }));
+        Assert.False(Matches(baseline with { Uid = "foreign" }));
+        Assert.False(Matches(baseline with { Generation = 2 }));
+        Assert.False(Matches(null));
+    }
+
+    [Fact]
+    public void Maintenance_records_live_desired_count_and_refuses_other_drift()
+    {
+        RequireFrozenReplicaProof(Guid.NewGuid(), 0);
+        RequireFrozenReplicaProof(null, 2);
+        var intent = Intent();
+        var live = Object(intent);
+        var receipt = DeploymentObjects.Receipt(live, intent, ConfirmationSource.Response);
+        live["spec"]!["replicas"] = 5;
+        live["status"] = new JsonObject { ["readyReplicas"] = 2 };
+        var captured = DeploymentMaintenance.Capture(live, intent, receipt);
+        Assert.Equal(5, captured.Replicas);
+        var removed = intent with
+        {
+            ExpectedUid = receipt.Uid,
+            LastConfirmed = intent.Target with { NodeSelector = intent.Target.NodeSelector.Add("obsolete", "prior") }
+        };
+        Assert.Equal(5, DeploymentMaintenance.Capture(live, removed, receipt).Replicas);
+        var stale = live.DeepClone().AsObject();
+        var spec = stale["spec"]!["template"]!["spec"]!;
+        spec["nodeSelector"] ??= new JsonObject();
+        spec["nodeSelector"]!["obsolete"] = "prior";
+        Assert.Throws<WorkloadContractException>(() => DeploymentMaintenance.Capture(stale, removed, receipt));
+        Assert.Equal(receipt.Uid, captured.Uid);
+        var request = Guid.NewGuid();
+        var stop = DeploymentMaintenance.Prepare(intent, receipt, request, WorkloadMaintenanceKind.Stop, captured, 0);
+        var patch = DeploymentMaintenance.Patch(live, intent, receipt, stop);
+        Assert.Equal(new[] { "/metadata/uid", "/metadata/resourceVersion", "/spec/replicas" },
+            patch.Where(item => (string?)item!["op"] == "test").Select(item => (string?)item!["path"]));
+        var scale = DeploymentMaintenance.Prepare(intent, receipt, request, WorkloadMaintenanceKind.Scale, captured, 5);
+        Assert.False(scale.RequiresWrite);
+        Assert.Throws<WorkloadContractException>(() => DeploymentMaintenance.Patch(live, intent, receipt, scale));
+        live["spec"]!["replicas"] = 0;
+        var zero = DeploymentMaintenance.Capture(live, intent, receipt);
+        Assert.Equal(0, zero.Replicas);
+        Assert.False(DeploymentMaintenance.Prepare(intent, receipt, request, WorkloadMaintenanceKind.Start, zero, 0).RequiresWrite);
+        Assert.Throws<WorkloadContractException>(() => DeploymentMaintenance.Prepare(intent, receipt, request, WorkloadMaintenanceKind.Restart, zero, 0));
+        live["spec"]!.AsObject().Remove("replicas");
+        Assert.Throws<WorkloadContractException>(() => DeploymentMaintenance.Capture(live, intent, receipt));
+        live["spec"]!["replicas"] = 5;
+        live["spec"]!["template"]!["spec"]!["containers"]![0]!["image"] = "foreign:v2";
+        Assert.Throws<WorkloadContractException>(() => DeploymentMaintenance.Capture(live, intent, receipt));
+    }
+
     [Fact]
     public async Task Adopted_deployment_rejects_foreign_controller_or_termination_after_takeover()
     {

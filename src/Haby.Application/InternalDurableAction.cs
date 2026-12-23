@@ -15,15 +15,17 @@ internal sealed record InternalActionContext(DurableOperationKey Key, DurablePla
     internal WorkloadCompanionUpdate? CompanionUpdate { get; init; }
     internal IReadOnlyList<string>? ReferenceRemovals { get; init; }
     internal IReadOnlyList<string>? ReferenceReintroductions { get; init; }
+    internal WorkloadMaintenanceBaseline? MaintenanceTarget { get; init; }
 }
 // Constructed from an exact, protected Applied or submitted member fact, after terminal evidence validation.
 internal sealed record ConfirmedWorkloadFact(DurableOperationKey Operation, Guid ManagedIdentity, Guid Marker, string Intent, string Receipt)
 {
     internal WorkloadUpdateObject[]? CurrentCompanions { get; init; }
+    internal WorkloadMaintenanceBaseline? Maintenance { get; init; }
 }
 internal sealed record InternalUpdatePreparation(InternalActionContext Original, DurableActionPayload Delta, string Intent, string Receipt,
     InternalCorrectiveUpdateOrigin? Correction = null, InternalWorkloadReplacementOrigin? Replacement = null,
-    long? RetainedThrough = null, DurablePlanningInputs? AppliedInputs = null, WorkloadUpdateObject[]? CurrentCompanions = null);
+    long? RetainedThrough = null, DurablePlanningInputs? AppliedInputs = null, WorkloadUpdateObject[]? CurrentCompanions = null, WorkloadMaintenanceBaseline? Maintenance = null);
 internal sealed record InternalWorkloadReplacementOrigin(long ReplacedDesiredGeneration);
 // Catalog-derived origin for a confirmed member of an explicitly superseded incomplete
 // generation. This is never accepted from an RPC or substituted for the original receipt.

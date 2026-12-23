@@ -841,3 +841,44 @@ expectation; cancellation or a lost response cannot promise rollback after commi
 
 See [PR design notes](provider-check-alias.md) for exact CLI/wire syntax and
 current-build registration and historical compatibility rules.
+
+## Installed Workload maintenance
+
+The selected context supplies the Host and Environment. The Application must have
+an Applied current generation. Select all managed Workloads, narrow to a Component,
+or identify an unambiguous Workload by its local name.
+
+```powershell
+habyctl stop orders --component worker --workload main
+habyctl start orders --component worker --workload main
+habyctl restart orders --component worker
+habyctl scale orders --component worker --replicas 5
+```
+
+Stop saves the live desired replica count and an exact stop reference. While held,
+perform ordinary Plan, Commit, Execute, Submit and Wait for image or configuration
+updates. The generation can be Applied with a verified Suspended Workload at zero.
+No Pods or configuration delivery are claimed for that Workload. Sequence external
+maintenance separately, then explicitly Start the current Applied generation to
+restore the saved count. Start at an original count of zero releases the hold and
+leaves zero replicas. To target an exact hold for automation, pass both `--stop-ref`
+and `--expected-generation` to Start.
+
+Scale changes live desired replicas without changing the manifest or republishing
+configuration. Zero is Stop. Positive Scale requires an unheld Workload and may
+start an unheld zero Workload. Restart or an update requiring running Pods refuses
+unheld zero; Scale positive or Stop explicitly before updating. An unchanged
+inactive peer can remain at zero during a selective update, with Applied and
+aggregate CurrentReady false (`applied-with-inactive-workload`). Manual maintenance
+refuses HPA conflicts and unproven identity or authority. A matching positive Scale
+has no Deployment write.
+
+Each response reports an immutable request identity and per-member result. Resume
+an uncertain or pending result with the same command, selectors and `--request-id`
+printed by the CLI. The CLI observes explicitly pending rollout/recipient evidence
+within a bounded 30-second window; unresolved or uncertain results require the same
+request identity for recovery. A new request intentionally starts new maintenance.
+Completed members are not affected again on replay. `-o json` reports the same
+request and member outcomes as text.
+
+See [ADR-080](../adr/0080-installed-application-lifecycle.md#5-keep-maintenance-state-in-haby-425).

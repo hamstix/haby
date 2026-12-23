@@ -14,6 +14,12 @@ public sealed class ResourceImportMigrationTests
         using var db = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql().Options);
         Assert.False(db.Database.HasPendingModelChanges());
         var migrations = db.Database.GetMigrations().ToArray();
+        var applied = Array.FindIndex(migrations, x => x.EndsWith("_PublishAppliedMemberFacts", StringComparison.Ordinal));
+        var maintenance = Array.FindIndex(migrations, x => x.EndsWith("_PersistWorkloadMaintenance", StringComparison.Ordinal));
+        Assert.True(applied > 0 && maintenance > applied);
+        var upgrade = db.GetService<IMigrator>().GenerateScript(migrations[applied], migrations[maintenance]);
+        Assert.Contains("CREATE TABLE workload_maintenance_members", upgrade);
+        Assert.DoesNotContain("DROP TABLE", upgrade, StringComparison.OrdinalIgnoreCase);
         var index = Array.FindIndex(migrations, x => x.EndsWith("_UnifyResourceAcquisition", StringComparison.Ordinal));
         Assert.True(index > 0);
         var script = db.GetService<IMigrator>().GenerateScript(migrations[index - 1], migrations[index]);

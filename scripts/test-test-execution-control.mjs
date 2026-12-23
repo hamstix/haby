@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync,readFileSync,writeFileSync,rmSync } from 'node:fs';
+import { mkdtempSync,readFileSync,writeFileSync,rmSync,existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { peerFailure,reconcile,execute } from './test-execution-control.mjs';
@@ -136,13 +136,13 @@ test('monitor receipts distinguish snapshot and reconciliation failures without 
  const response=data=>new Response(JSON.stringify(data));
  const broken=()=>{throw new Error(privateValue);};
  const variants=[
-   ['peer-read','transport-unavailable',broken],
+   ['peer-read','transport-unavailable',broken,{monitorRequest:'own-run',monitorBoundary:'fetch'}],
    ['peer-read','http-unavailable',async()=>new Response(privateValue,{status:503}),{monitorRequest:'own-run',monitorHttpStatus:503}],
    ['peer-read','http-unavailable',async url=>url.includes('/88')?response(own):new Response(privateValue,{status:429}),
      {monitorRequest:'run-inventory',monitorHttpStatus:429}],
    ['peer-read','http-unavailable',async url=>url.includes('/jobs?')?new Response(privateValue,{status:403}):
      url.includes('/88')?response(own):response({total_count:1,workflow_runs:[own]}),{monitorRequest:'peer-jobs',monitorHttpStatus:403}],
-   ['peer-read','response-decode',async()=>new Response(privateValue)],
+   ['peer-read','response-decode',async()=>new Response(privateValue),{monitorRequest:'own-run',monitorBoundary:'response-decode'}],
    ['peer-read','own-run-identity',async()=>response({...own,display_title:privateValue})],
    ['peer-read','run-inventory-limit',async url=>url.includes('/88')?response(own):response({total_count:101})],
    ['peer-read','job-inventory-limit',async url=>url.includes('/jobs?')?response({total_count:101}):
@@ -150,9 +150,37 @@ test('monitor receipts distinguish snapshot and reconciliation failures without 
    ['reconcile','reconciliation-failure',async url=>url.includes('/jobs?')?response({total_count:1,jobs:{unexpected:privateValue}}):
      url.includes('/88')?response(own):response({total_count:1,workflow_runs:[own]})],
  ];
+
+ for (const monitorRequest of ['own-run','run-inventory','peer-jobs']) for (const monitorBoundary of ['fetch','response-decode']) {
+   const controller=new AbortController();
+   const budget=context.mock.method(AbortSignal,'timeout',ms=>{assert.equal(ms,15000);return controller.signal;});
+   const requests=[];
+   try {
+     await fixture(async options=>{
+       let starts=0;
+       const fetcher=async (url,{signal})=>{
+         assert.equal(signal,controller.signal);
+         const request=url.includes('/jobs?')?'peer-jobs':url.includes('/88')?'own-run':'run-inventory';
+         requests.push(request);
+         if(request!==monitorRequest)return response(request==='own-run'?own:request==='run-inventory'?{total_count:1,workflow_runs:[own]}:{total_count:0,jobs:[]});
+         if(monitorBoundary==='fetch'){controller.abort();return broken();}
+         return {ok:true,status:200,headers:new Headers(),async json(){controller.abort();return broken();}};
+       };
+       assert.equal(await execute({...options,start:()=>{starts++;},terminate:async()=>assert.fail('unexpected kill'),
+         readPeers:()=>snapshot(repository,privateValue,candidate,88,fetcher)}),125);
+       assert.equal(starts,0);assert.equal(existsSync(options.statePath),false);
+       assert.equal(requests.at(-1),monitorRequest);
+       const raw=readFileSync(options.evidencePath,'utf8');
+       assert(!raw.includes(privateValue));
+       assert.deepEqual(JSON.parse(raw),{repository,candidate,outcome:'monitor-unavailable',monitorStage:'peer-read',
+         monitorCategory:'read-deadline',monitorRequest,monitorBoundary,cleanup:'not-started'});
+     });
+   } finally { budget.mock.restore(); }
+ }
+
  for(const [stage,category,fetcher,details] of variants) await check(stage,category,fetcher,details);
  const deadline=context.mock.method(AbortSignal,'timeout',()=>AbortSignal.abort());
- try { await check('peer-read','read-deadline',broken); }
+ try { await check('peer-read','read-deadline',broken,{monitorRequest:'own-run',monitorBoundary:'fetch'}); }
  finally { deadline.mock.restore(); }
 
  await fixture(async options=>{

@@ -32,11 +32,19 @@ internal static partial class InternalGenerationAuthority
     internal static async Task RequireCurrentStageRightsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token,
         DurableOperationGraph? validatedGraph = null)
     {
-        if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == source.DeploymentId && x.DesiredGeneration == source.Generation, token))
+        var owner = await db.ApplicationDeployments.AsNoTracking().Where(x => x.Id == source.DeploymentId && x.DesiredGeneration == source.Generation)
+            .Select(x => new { x.AppliedGeneration }).SingleOrDefaultAsync(token);
+        if (owner is null)
             throw new InvalidDataException("Superseded generation cannot authorize current effects.");
         var graph = validatedGraph ?? DurableOperationGraphCodec.Decode(source.GraphJson);
         var inventory = graph.WorkloadUpdate?.Document;
         if (inventory is null) return;
+        if (inventory.SupersededIncomplete is not null && inventory.Applied is { Kind: WorkloadAppliedBaselineKind.Workload } prior &&
+            owner.AppliedGeneration != source.Generation)
+        {
+            if (owner.AppliedGeneration != prior.Generation) throw new InvalidDataException("Superseding maintenance baseline differs.");
+            await InternalDurableActions.RequireMaintenanceBaselinesAsync(db, source.DeploymentId, prior.Generation, inventory.Members, token);
+        }
         var bindingIds = inventory.RetainedBindings.Select(item => item.Id).Distinct().ToArray();
         var bindings = bindingIds.Length == 0 ? [] : await db.RuntimeIdentityBindings.AsNoTracking().Where(row => bindingIds.Contains(row.Id))
             .Take(bindingIds.Length + 1).ToArrayAsync(token);
@@ -122,7 +130,9 @@ internal static partial class InternalGenerationAuthority
             var expectedOrigin = carried is { RetainsDeployment: true }
                 ? carried.OriginGeneration ?? baselineUpdate!.BaselineGeneration : baseline.Generation;
             var origin = member.OriginGeneration ?? baseline.Generation;
-            if (origin != expectedOrigin || carried is { RetainsDeployment: true } &&
+            var written = carried is { RetainsDeployment: true } ? carried.RetainedMaintenanceRequest : carried?.Maintenance?.Request;
+            if (origin != expectedOrigin || member.RetainsDeployment && member.RetainedMaintenanceRequest != written ||
+                carried is { RetainsDeployment: true } &&
                 (carried.Operation != member.Operation || carried.Attempt != member.Attempt || carried.Observation != member.Observation))
                 throw new InvalidDataException("Update retained action origin mismatch.");
             if (!facts.TryGetValue(member.ManagedIdentity, out var fact) || fact.FactGeneration != origin || fact.OperationId != member.Operation ||

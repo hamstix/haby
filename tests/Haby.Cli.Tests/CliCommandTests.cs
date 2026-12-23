@@ -150,6 +150,7 @@ public sealed class CliCommandTests
         public Task<ProfileAssignmentReply> ValidateProfileAssignmentAsync(ProfilePayloadRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProfileAssignmentReply> GetProfileAssignmentAsync(GetProfileAssignmentRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<InspectProfilesReply> InspectProfilesAsync(InspectProfilesRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<WorkloadMaintenanceReply> MaintainWorkloadsAsync(WorkloadMaintenanceRequest request, CancellationToken token) => throw new NotSupportedException();
         public Task<PreviewReconfigureReply> PreviewReconfigureAsync(PreviewReconfigureRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProfileAssignmentReply> ApplyProfileAssignmentAsync(ApplyProfileAssignmentRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProfileReply> GetProfileRevisionAsync(ProfileRevisionRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
@@ -286,6 +287,33 @@ public sealed class CliCommandTests
         Assert.Equal(0, factory.Created);
     }
 
+    [Fact]
+    public async Task Scale_requires_explicit_replica_count_and_exposes_Workload_selection()
+    {
+        var factory = new FakeFactory();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var cli = Create(factory, output, error, null);
+        Assert.Equal(CliApplication.Success, await cli.RunAsync(["scale", "orders", "--component", "worker", "--workload", "main", "--replicas", "5", "--help"]));
+        Assert.Contains("--replicas", output.ToString());
+        Assert.Contains("--component", output.ToString());
+        Assert.Equal(CliApplication.UsageError, await cli.RunAsync(["scale", "orders"]));
+        Assert.Equal(0, factory.Created);
+    }
+
+    [Fact]
+    public async Task Stop_exposes_documented_Workload_selection_without_transport()
+    {
+        var factory = new FakeFactory();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var cli = Create(factory, output, error, null);
+        Assert.Equal(CliApplication.Success, await cli.RunAsync(["stop", "orders", "--component", "worker", "--workload", "main", "--help"]));
+        Assert.Contains("--component", output.ToString());
+        Assert.Contains("--workload", output.ToString());
+        Assert.Equal(0, factory.Created);
+        Assert.Equal("", error.ToString());
+    }
     [Theory]
     [InlineData("--help")]
     [InlineData("manifest --help")]
