@@ -12,10 +12,12 @@ using Haby.Kubernetes.Contracts;
 using Haby.Manifest;
 using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql;
+using Haby.PostgreSql.IntegrationTests;
 using k8s;
 using k8s.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Wire = Haby.Operator.Contracts;
 using UpdateStage = ConfiguredDeploymentUpdateDiagnostics.Stage;
 using UpdateState = ConfiguredDeploymentUpdateDiagnostics.State;
 
@@ -23,11 +25,79 @@ internal static class ConfiguredDeploymentUpdateCases
 {
     private sealed class LostUpdateResponse : IOException;
 
-    internal static Haby.Operator.Contracts.GenerationWaitRequest ImageWait(Haby.Operator.Contracts.GenerationRequest request) =>
+    internal static Wire.GenerationWaitRequest ImageWait(Wire.GenerationRequest request) =>
         new()
         {
             DeploymentId = request.DeploymentId, Generation = request.Generation, RequestId = "configured-retain-image"
         };
+
+    internal static async Task WaitImageAsync(Wire.GenerationRequest request, Wire.WorkloadSubmissionProgress submitted,
+        Func<Wire.GenerationWaitRequest, CancellationToken, Task<Wire.GenerationReadinessReply>> observe,
+        Func<CancellationToken, Task<Wire.CommitReply>> inspect, Action<string> stage, CancellationToken token)
+    {
+        static bool ValidId(string id) => Guid.TryParseExact(id, "D", out var value) && value != Guid.Empty;
+        if (submitted.DeploymentId != request.DeploymentId || submitted.Generation != request.Generation ||
+            submitted.DesiredGeneration != request.Generation || !submitted.HasAppliedGeneration ||
+            submitted.AppliedGeneration != request.Generation - 1 || submitted.Submission != "submitted" ||
+            !ValidId(submitted.SubmittedId) || !ValidId(submitted.ResourcesReadyId) ||
+            submitted.Completed != 1 || submitted.Total != 1 || submitted.RetainedWorkloads != 0 ||
+            submitted.Members is not [{ Component: "api", Workload: "main", Submission: "confirmed",
+                Documents: "notApplicable", Identity: "notApplicable", Publication: "notApplicable",
+                RuntimeAuthority: "notApplicable", OperationId.Length: > 0 }])
+            throw new InvalidOperationException("Image submission checkpoint differs.");
+
+        var limits = new RolloutOptions();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(limits.RequestMilliseconds);
+        var ct = budget.Token;
+        var wait = ImageWait(request);
+        Wire.GenerationReadinessReply? previous = null;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            stage("Q243 configured update-image-wait failed");
+            var ready = await observe(wait, ct);
+            ct.ThrowIfCancellationRequested();
+            stage("Q243 configured update-image-shape failed");
+            if (ready is not { Outcome: "observed", Stop: "Complete", Replayed: false, Total: 1, RetainedWorkloads: 0,
+                    CurrentReady: true, OriginalRequestReady: true, HasAppliedGeneration: true } ||
+                ready.RequestId != wait.RequestId || ready.SubmittedId != submitted.SubmittedId || !ValidId(ready.SavedReadyId) ||
+                ready.Members is not [{ Subject: "Workload/api/main", Budget: "Active", Outcome: "Ready", Code: "ready", Temporary: false } member] ||
+                !ValidId(member.AttemptId) || !DateTimeOffset.TryParseExact(member.DeadlineUtc, "O", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out var deadline) || deadline.Offset != TimeSpan.Zero || deadline <= DateTimeOffset.UtcNow ||
+                previous is not null && (previous.SavedReadyId != ready.SavedReadyId || !previous.Members.Equals(ready.Members)))
+                throw new InvalidOperationException("Image readiness evidence differs.");
+            if (PostgreSqlPairImportTests.HasExactMigrationCompletion(ready, submitted.SubmittedId, request.Generation) &&
+                ready.OriginalRequestApplied && ready.CompletionReason == "applied" && ValidId(ready.RetirementId))
+            {
+                stage("Q243 configured update-image-replay failed");
+                var replay = await observe(wait, ct);
+                ct.ThrowIfCancellationRequested();
+                var expected = ready.Clone();
+                expected.Replayed = true;
+                expected.CurrentReady = expected.CurrentApplied = false;
+                if (!replay.Equals(expected)) throw new InvalidOperationException("Image-only Wait replay differs.");
+                return;
+            }
+            if (ready.CompletionReason != "old-recipients-present" || ready.CurrentApplied || ready.OriginalRequestApplied ||
+                ready.RetirementCompleted || ready.HasRetirementId || ready.AppliedGeneration != submitted.AppliedGeneration)
+                throw new InvalidOperationException("Image-only retention did not reach Applied.");
+
+            // This sealed Ready request cannot advance again. Reinspect before the next observation.
+            stage("Q243 configured update-image-pending failed");
+            await Task.Delay(limits.PollMilliseconds, ct);
+            stage("Q243 configured update-image-checkpoint failed");
+            var saved = await inspect(ct);
+            ct.ThrowIfCancellationRequested();
+            if (deadline <= DateTimeOffset.UtcNow || !PostgreSqlPairImportTests.MatchesPublicWaitCheckpoint(saved, request, submitted) ||
+                !saved.WorkloadSubmission.Equals(submitted) ||
+                saved.Progress is not null && !PostgreSqlPairImportTests.MatchesSuccessorWaitProgress(saved, request, submitted))
+                throw new InvalidOperationException("Image-only pending checkpoint changed.");
+            previous = ready;
+            wait = ImageWait(request);
+            wait.RequestId = Guid.NewGuid().ToString("D");
+        }
+    }
 
     internal static async Task Run(Kubernetes admin, ServiceProvider services, DurablePlanCommit baseline, JsonNode envelope,
         string image, IInternalActionHandler identity, IInternalActionHandler create, InternalWorkloadConfiguration configuration,
@@ -128,18 +198,13 @@ internal static class ConfiguredDeploymentUpdateCases
             if (!await ConfiguredDeploymentCases.HasAdmittedResourcesAsync(client, request, token))
                 throw new InvalidOperationException("Image-only execution refused.");
             failure = "Q243 configured update-image-submit failed";
-            if ((await client.SubmitGenerationAsync(request, cancellationToken: token)).Outcome != "submitted")
+            var submission = await client.SubmitGenerationAsync(request, cancellationToken: token);
+            if (submission is not { Outcome: "submitted", RequiresInspection: false, Progress: { } submitted })
                 throw new InvalidOperationException("Image-only submission refused.");
             failure = "Q243 configured update-image-wait failed";
-            var wait = ImageWait(request);
-            var ready = await client.WaitGenerationAsync(wait, cancellationToken: token);
-            if (!ready.CurrentReady || !ready.CurrentApplied || !ready.RetirementCompleted || !ready.HasAppliedGeneration ||
-                ready.AppliedGeneration != request.Generation)
-                throw new InvalidOperationException("Image-only retention did not reach Applied.");
-            failure = "Q243 configured update-image-replay failed";
-            var replay = await client.WaitGenerationAsync(wait, cancellationToken: token);
-            if (!replay.Replayed || !replay.OriginalRequestApplied || replay.CurrentApplied)
-                throw new InvalidOperationException("Image-only Wait replay differs.");
+            await WaitImageAsync(request, submitted,
+                (wait, ct) => client.WaitGenerationAsync(wait, cancellationToken: ct).ResponseAsync,
+                ct => client.GetGenerationAsync(request, cancellationToken: ct).ResponseAsync, value => failure = value, token);
             failure = "Q243 configured update-image-retention failed";
             await using (var read = await contexts.CreateDbContextAsync(token))
             {

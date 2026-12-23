@@ -1236,7 +1236,7 @@ foreach($suffix in @('protected-stage Start','Execute failure protected-exceptio
     if($parsed.Status -cne 'invalid' -or @($parsed.Records).Count){throw 'Unrecognized UPDATE diagnostic value published'}
 }
 Write-Output 'PASS post-U05 UPDATE operation/condition stages, expected loss/normal return, scoped counts and hostile-value rejection (synthetic)'
-foreach($stage in @('update-target-envelope','update-import','update-image-baseline','update-plan','update-image-commit','update-image-execute','update-image-submit','update-image-wait','update-image-replay','update-image-retention','update-profile','update-replacement-commit','update-foreign-pause','update-preparation')){
+foreach($stage in @('update-target-envelope','update-import','update-image-baseline','update-plan','update-image-commit','update-image-execute','update-image-submit','update-image-wait','update-image-shape','update-image-pending','update-image-checkpoint','update-image-replay','update-image-retention','update-profile','update-replacement-commit','update-foreign-pause','update-preparation')){
     foreach($state in @('start','completed','failed')){
         $line="Q243 configured $stage $state"
         $parsed=Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`n"+$line) 'protected-error-sentinel'

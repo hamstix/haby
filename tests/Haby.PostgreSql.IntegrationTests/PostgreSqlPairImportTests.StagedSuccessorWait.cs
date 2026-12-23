@@ -211,7 +211,7 @@ public sealed partial class PostgreSqlPairImportTests
         } member] &&
         member.OperationId.Length != 0;
 
-    private static bool MatchesPublicWaitCheckpoint(CommitReply saved, GenerationRequest generation, WorkloadSubmissionProgress expected) =>
+    internal static bool MatchesPublicWaitCheckpoint(CommitReply saved, GenerationRequest generation, WorkloadSubmissionProgress expected) =>
         saved is
         {
             Status: CommitStatus.Found, DesiredGeneration: { } desired,
@@ -228,7 +228,7 @@ public sealed partial class PostgreSqlPairImportTests
 
     // Public GetGeneration omits execution Progress for a noninitial staged generation.
     // If a projection supplies it, retain the consistency check alongside the public checkpoint.
-    private static bool MatchesSuccessorWaitProgress(CommitReply saved, GenerationRequest generation,
+    internal static bool MatchesSuccessorWaitProgress(CommitReply saved, GenerationRequest generation,
         WorkloadSubmissionProgress submitted) =>
         saved is { Progress: { } progress, WorkloadSubmission: { } proof } &&
         progress.DeploymentId == generation.DeploymentId && progress.Generation == generation.Generation &&
