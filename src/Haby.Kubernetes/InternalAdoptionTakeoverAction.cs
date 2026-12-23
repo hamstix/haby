@@ -68,6 +68,8 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
             delta.Deployment.Owner.ToString() != context.Key.DeploymentId.ToString() || delta.Deployment.ManagedWorkload != context.ManagedIdentity ||
             delta.Deployment.Binding != new KubernetesBinding(context.Provider.Environment.ToString(), context.Provider.Instance.ToString(), context.Provider.Configuration.Value, context.Provider.Implementation.Value) ||
             delta.Deployment.Namespace != workload.Placement.Declaration.Namespace || delta.Deployment.Name != workload.Objects.Single(item => item.Kind == "Deployment").Name ||
+            (delta.Proof.SelectorLabels is null) != (delta.Deployment.Projection.AdoptedSelector is null) ||
+            delta.Proof.SelectorLabels is { } labels && KubernetesAdoptionPlanning.SelectorHash(labels) != delta.Deployment.Projection.AdoptedSelector ||
             update.Transition != (delta.Action == NamedNetworkAction.Create ? WorkloadCompanionTransition.Acquire : delta.Action == NamedNetworkAction.Retire ? WorkloadCompanionTransition.Retire : WorkloadCompanionTransition.Update) ||
             exists == (delta.Action == NamedNetworkAction.Retire))
             throw new InvalidDataException("Exact companion lifecycle target differs.");
@@ -119,7 +121,8 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
             delta.PreviousOwnership != previous.Intent.Ownership || previous.Network is not { } prior || !KubernetesAdoptionObjects.SameNetwork(prior, delta.Previous) ||
             delta.Deployment.Owner.ToString() != context.Key.DeploymentId.ToString() || delta.Deployment.ManagedWorkload != context.ManagedIdentity ||
             delta.Deployment.Binding != new KubernetesBinding(context.Provider.Environment.ToString(), context.Provider.Instance.ToString(), context.Provider.Configuration.Value, context.Provider.Implementation.Value) ||
-            delta.Deployment.Namespace != workload.Placement.Declaration.Namespace || delta.Deployment.Name != workload.Objects.Single(item => item.Kind == "Deployment").Name || delta.NewDeclaration.Headless != target.Headless || delta.NewDeclaration.Ports.Count != target.Ports.Count ||
+            delta.Deployment.Namespace != workload.Placement.Declaration.Namespace || delta.Deployment.Name != workload.Objects.Single(item => item.Kind == "Deployment").Name ||
+            delta.NewDeclaration.Headless != target.Headless || delta.NewDeclaration.Ports.Count != target.Ports.Count ||
             delta.NewDeclaration.Ports.Any(port => !target.Ports.TryGetValue(port.Key, out var actual) || actual != port.Value) ||
             delta.Target.Type != delta.Previous.Type || !delta.Target.Addresses.SequenceEqual(delta.Previous.Addresses) ||
             !delta.Target.Families.SequenceEqual(delta.Previous.Families) || delta.Target.FamilyPolicy != delta.Previous.FamilyPolicy ||

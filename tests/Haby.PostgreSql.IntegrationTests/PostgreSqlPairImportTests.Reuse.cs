@@ -140,22 +140,22 @@ public sealed partial class PostgreSqlPairImportTests
         var journal = services.GetRequiredService<IDurableOperationJournal>();
         var admission = services.GetRequiredService<DurableActionAdmission>();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Task<bool> flowed;
+        Task<DurableGenerationProgress?> flowed;
         using (var validation = await journal.ValidateReuseAsync(next.DeploymentId, next.Generation, admission, default))
         {
             Assert.Equal(ResourceReuseValidationStatus.Confirmed, validation.Status);
             Assert.NotNull(validation.Scope);
             await OwnedPassword(pair, "changed-while-parent-proof-live");
             // Ordinary Task.Run inherits ExecutionContext: it must not borrow the parent's LIVE proof.
-            Assert.False(await Task.Run(() => journal.TryCompleteGenerationAsync(next.DeploymentId, next.Generation, admission, default).AsTask()));
-            Task<bool> independent;
+            Assert.Null(await Task.Run(() => journal.TryCompleteGenerationAsync(next.DeploymentId, next.Generation, admission, default).AsTask()));
+            Task<DurableGenerationProgress?> independent;
             using (ExecutionContext.SuppressFlow())
                 independent = Task.Run(() => journal.TryCompleteGenerationAsync(next.DeploymentId, next.Generation, admission, default).AsTask());
-            Assert.False(await independent);
+            Assert.Null(await independent);
             Assert.Equal(1, (await journal.ProgressAsync(next.DeploymentId, next.Generation, default))!.AppliedGeneration);
             await OwnedPassword(pair, pair.Password);
             var before = probes.Count;
-            Assert.True(await Task.Run(() => journal.TryCompleteGenerationAsync(next.DeploymentId, next.Generation, admission, default).AsTask()));
+            Assert.NotNull(await Task.Run(() => journal.TryCompleteGenerationAsync(next.DeploymentId, next.Generation, admission, default).AsTask()));
             Assert.True(probes.Count > before); // LIVE-parent independent success performs its OWN fresh verification.
             Assert.Equal(2, (await journal.ProgressAsync(next.DeploymentId, next.Generation, default))!.AppliedGeneration);
             await OwnedPassword(pair, "changed-after-independent-completion");
@@ -168,7 +168,7 @@ public sealed partial class PostgreSqlPairImportTests
         }
         var completedProbes = probes.Count;
         release.SetResult();
-        Assert.True(await flowed);
+        Assert.NotNull(await flowed);
         Assert.Equal(completedProbes, probes.Count);
         Assert.Equal(2, (await journal.ProgressAsync(next.DeploymentId, next.Generation, default))!.AppliedGeneration);
         Assert.Null((await services.GetRequiredService<DurableGenerationRunner>().RunAsync(next.DeploymentId, next.Generation, default)).StopOutcome);

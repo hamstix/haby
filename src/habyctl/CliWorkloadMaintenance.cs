@@ -11,31 +11,28 @@ internal sealed partial class CliCommandContext
     internal async Task<int> MaintainWorkloadsAsync(WorkloadMaintenanceAction action, string? application, string? component, string? workload,
         string? requestId, long? expectedGeneration, string? stopReference, int? replicas, CancellationToken token)
     {
-        var id = Guid.CreateVersion7();
-        if (!ProfilePresentation.ValidProfileId(application ?? "") || component is not null && !ProfilePresentation.ValidProfileId(component) ||
-            workload is not null && !ProfilePresentation.ValidProfileId(workload) || requestId is not null && (!Guid.TryParseExact(requestId, "D", out id) || id == Guid.Empty) ||
-            expectedGeneration is <= 0 || action == WorkloadMaintenanceAction.Start && (stopReference is null) != (expectedGeneration is null) ||
-            stopReference is not null && (!Guid.TryParseExact(stopReference, "D", out var stop) || stop == Guid.Empty) ||
-            (action == WorkloadMaintenanceAction.Scale) != replicas.HasValue || replicas is < 0 or > 10000)
+        var request = new WorkloadMaintenanceRequest
+        {
+            ApplicationId = application ?? "",
+            Component = component ?? "",
+            Workload = workload ?? "",
+            Action = action,
+            RequestId = requestId ?? Guid.CreateVersion7().ToString("D")
+        };
+        if (expectedGeneration is { } generation) request.ExpectedGeneration = generation;
+        if (stopReference is not null) request.StopReference = stopReference;
+        if (replicas is { } count) request.Replicas = count;
+        if (!ProfilePresentation.ValidProfileId(request.ApplicationId) || component is not null && !ProfilePresentation.ValidProfileId(component) ||
+            workload is not null && !ProfilePresentation.ValidProfileId(workload) || !request.TryReadOptions(out var id, out _))
         {
             error.WriteLine("Select a valid installed Application, Workload and maintenance request identity.");
             return CliApplication.UsageError;
         }
+        request.RequestId = id.ToString("D");
         var command = action.ToString().ToLowerInvariant();
         var exit = await ExecutePlanningAsync(async (client, environment, ct) =>
         {
-            var request = new WorkloadMaintenanceRequest
-            {
-                Environment = environment,
-                ApplicationId = application!,
-                Component = component ?? "",
-                Workload = workload ?? "",
-                Action = action,
-                RequestId = id.ToString("D")
-            };
-            if (expectedGeneration is { } generation) request.ExpectedGeneration = generation;
-            if (stopReference is not null) request.StopReference = stopReference;
-            if (replicas is { } count) request.Replicas = count;
+            request.Environment = environment;
             var reply = await client.MaintainWorkloadsAsync(request, ct);
             var wait = Stopwatch.StartNew();
             while (true)

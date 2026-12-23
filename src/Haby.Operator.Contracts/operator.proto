@@ -68,6 +68,7 @@ service ManifestOperator {
   // Accepts desired state and Pending work only; never executes a Provider.
   rpc GetGeneration(GenerationRequest) returns (CommitReply);
   rpc LookupDesiredDeployment(DesiredDeploymentLookupRequest) returns (DesiredDeploymentLookupReply);
+  rpc ResolveApplicationTarget(ApplicationTargetRequest) returns (ApplicationTargetReply);
   rpc MaintainWorkloads(WorkloadMaintenanceRequest) returns (WorkloadMaintenanceReply);
   rpc ExecuteGeneration(GenerationRequest) returns (GenerationExecutionReply);
   rpc SubmitGeneration(GenerationRequest) returns (WorkloadSubmissionReply);
@@ -80,6 +81,52 @@ service ManifestOperator {
   rpc InspectProvisionRecovery(OperationRequest) returns (ProvisionRecoveryReply);
   rpc AcceptProvisionRecovery(ProvisionRecoveryDecisionRequest) returns (ProvisionRecoveryReply);
   rpc AuthorizeProvisionRetry(ProvisionRecoveryDecisionRequest) returns (ProvisionRecoveryReply);
+}
+
+// Read-only locators. Check and commit only the reviewed Plan ID. Never select by time.
+enum ApplicationTargetPurpose {
+  APPLICATION_TARGET_PURPOSE_UNSPECIFIED = 0;
+  APPLICATION_TARGET_PURPOSE_REVIEW_PLANS = 1;
+  APPLICATION_TARGET_PURPOSE_EXECUTE_DESIRED = 2;
+}
+message ApplicationTargetRequest {
+  string environment_id = 1;
+  string application_id = 2;
+  ApplicationTargetPurpose purpose = 3;
+}
+enum ApplicationTargetStatus {
+  APPLICATION_TARGET_STATUS_UNSPECIFIED = 0;
+  APPLICATION_TARGET_STATUS_FOUND = 1;
+  APPLICATION_TARGET_STATUS_SCOPE_UNAVAILABLE = 2;
+  APPLICATION_TARGET_STATUS_INVALID_REQUEST = 3;
+  APPLICATION_TARGET_STATUS_UNAVAILABLE = 4;
+  APPLICATION_TARGET_STATUS_TOO_MANY_PLANS = 5;
+}
+message ReviewPlanCandidate {
+  string plan_id = 1;
+  int64 revision_number = 2;
+  string application_version = 3;
+  string fingerprint = 4;
+  string created_at_utc = 5;
+  string expires_at_utc = 6;
+  string technical_actor_id = 7;
+}
+message AcceptedApplicationTarget {
+  string deployment_id = 1;
+  int64 generation = 2;
+  optional int64 applied_generation = 3;
+  string plan_id = 4;
+  int64 revision_number = 5;
+  string application_version = 6;
+}
+message ApplicationTargetReply {
+  ApplicationTargetStatus status = 1;
+  string environment_id = 2;
+  string application_id = 3;
+  string environment_record_id = 4;
+  string application_record_id = 5;
+  AcceptedApplicationTarget desired = 6;
+  repeated ReviewPlanCandidate plans = 7;
 }
 
 // Exact authorized catalog scope, before staging first-install credentials. This reserves nothing.
@@ -452,10 +499,12 @@ message CreatePlanRequest {
   PlanningPrecondition precondition = 3;
   optional int64 expected_generation = 4;
   DirectPlanAcquisitions acquisitions = 5;
-  optional string corrective_deployment_id = 6;
+  reserved 6;
+  reserved "corrective_deployment_id";
   reserved 9;
   reserved "credential_replacement";
   ReconfigurePlanExpectation reconfigure_expectation = 10;
+  bool supersede = 11;
 }
 message PlanRevisionVersion { string application_id = 1; string application_version = 2; }
 message DirectPlanAcquisitions {

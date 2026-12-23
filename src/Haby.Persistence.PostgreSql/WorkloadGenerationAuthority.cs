@@ -22,7 +22,7 @@ internal static class WorkloadGenerationAuthority
         var accepted = new DurablePlanCommit(DeploymentPlanId.Parse(commit.PlanId.ToString()), deployment, generation, commit.CommittedAt, commit.ActorId);
         if (source.SnapshotFormatVersion != DurableInputStorage.Version || source.GraphJson.Length > 2097152) return new(null, [], "unsupported-inventory");
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
-        var transition = graph.WorkloadUpdate is not null || graph.Correction is not null;
+        var transition = graph.WorkloadUpdate is not null;
         var retirement = graph.Retirement?.Document;
         if (!transition && (retirement is null || retirement.ObsoleteObjects.Length != 0 || retirement.ObsoletePublications.Length != 0)) return new(null, [], "unsupported-inventory");
         source = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, accepted, token) : await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
@@ -37,11 +37,10 @@ internal static class WorkloadGenerationAuthority
             graph.WorkloadUpdate?.Document.Members.All(x => x.RetainsDeployment) != true ||
             selection.Values.Sum(x => (long)x.Count) > 512 || selection.Values.Any(x => x.Count > 64))
             return new(null, [], "target-bound");
-        if (!transition && graph.Baseline is { } baseline)
+        if (!transition && graph.Baseline is not null)
         {
-            var previous = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == id && x.Generation == baseline.Generation, token);
-            if (previous.InternalEffects || previous.Inputs().Configuration!.Manifest.Spec.Components.Values.Any(x => x.Workloads.Count > 0) || graph.ReusedResources.Any(x => x.Reintroduced))
-                return new(null, [], "unsupported-shape");
+            if (graph.ReusedResources.Any(x => x.Reintroduced)) return new(null, [], "unsupported-shape");
+            await InitialRetirementAuthority.ValidateAsync(db, source, token);
         }
         var companionSubjects = new List<ProviderInput.Workload>();
         foreach (var member in graph.WorkloadUpdate?.Document.Members ?? [])

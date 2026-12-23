@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Haby.Domain;
@@ -138,7 +139,10 @@ public sealed class DurableActionRegistry
     }
 
     public IDurableActionAdmissionHandler? Find(DurableActionAdmissionKey key) => admissions.GetValueOrDefault(key);
-    internal DurableOperationNode FreezeEvidence(DurableOperationNode node, DurablePlanningInputs inputs)
+    internal DurableOperationNode FreezeEvidence(DurableOperationNode node, DurablePlanningInputs inputs) =>
+        FreezeEvidence(node, inputs.Acquisitions.Resource(node.ResourceId));
+
+    internal DurableOperationNode FreezeEvidence(DurableOperationNode node, ResourceAcquisitionRequest acquisition)
     {
         // Exact registered metadata wins while planning. Absence never writes a false
         // obligation over the typed planner's explicit declaration.
@@ -151,7 +155,7 @@ public sealed class DurableActionRegistry
         }
         if (outputIdentities.TryGetValue(node.Action, out var identity) && node.RequiredOutput != identity)
             throw new InvalidDataException("Planned evidence obligation disagrees with the exact output registration.");
-        var request = inputs.Acquisitions.Resource(node.ResourceId).SharingRequest;
+        var request = acquisition.SharingRequest;
         if (request is null) return node with { Sharing = null };
         if (node.Action.Admission.Mode != ResourceAcquisitionMode.Reference ||
             outputContracts.GetValueOrDefault(node.Action) is not IResourceReferenceSharingContract sharing ||
@@ -194,10 +198,14 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
         if (registry.Find(AdmissionKey(declaration.Type, provider, inputs, resource)) is not IDurableResourceNamingCompatibility naming)
             return null;
         var scope = Projection.Select(inputs, resource);
-        var name = naming.PlannedName(scope);
+        return ValidatePlannedName(scope, naming.PlannedName(scope));
+    }
+
+    private static ProviderResourceReservation? ValidatePlannedName(ResourceOperationInputs scope, ProviderResourceReservation? name)
+    {
         if (name is not null && (name.ProviderInstanceId != scope.Owned.Provider.Instance ||
             name.EnvironmentRecordId != scope.Environment || name.ApplicationRecordId != scope.Revision.ApplicationRecordId ||
-            name.ResourceLocalId != resource || name.Namespace is not { Length: > 0 and <= 128 } || name.Value is not { Length: > 0 and <= 512 } ||
+            name.ResourceLocalId != scope.Resource || name.Namespace is not { Length: > 0 and <= 128 } || name.Value is not { Length: > 0 and <= 512 } ||
             name.Namespace.Contains('\0') || name.Value.Contains('\0')))
             throw new InvalidDataException("A planned Resource name has invalid ownership or bounds.");
         return name;
@@ -409,12 +417,78 @@ public sealed class DurableActionAdmission(DurableActionRegistry registry)
             ? policy.SameNames(Projection.Select(original, resource), Projection.Select(proposed, resource))
             : original.Providers.Resource(resource).ResourceNaming() == proposed.Providers.Resource(resource).ResourceNaming();
 
+    private static DurableActionAdmissionKey AdmissionKey(ResourceOperationInputs inputs, ProviderAdapterKey provider) =>
+        new(inputs.Owned.Declaration.Type, provider) { Mode = inputs.Owned.Acquisition.Mode };
+
+    internal bool ValidateScopedCreation(ResourceOperationInputs inputs, ProviderAdapterKey provider,
+        PreparedProviderConfiguration configuration, DurableOperationNode[] ownedNodes,
+        DurableOperationNode[] scopedNodes)
+    {
+        var key = AdmissionKey(inputs, provider);
+        var handler = registry.Find(key);
+        if (handler is null || provider.ImplementationId != inputs.Owned.Provider.Implementation.Value ||
+            ownedNodes.Length == 0 || ownedNodes.Any(node => node.ResourceId != inputs.Resource || node.Action.Admission != key) ||
+            !ownedNodes.All(Supports) || !HasScopedEdges(inputs, scopedNodes)) return false;
+        var naming = inputs.Owned.Provider.ResourceNaming();
+        if (naming.Reference is not null && handler is not IResourceNamingPolicyHandler ||
+            handler is IResourceNamingPolicyHandler policy && !policy.SupportsNaming(naming.Policy)) return false;
+        IReadOnlyList<DurableOperationNode> planned;
+        if (handler is IDurableResourcePlanComposer composer)
+        {
+            if (!composer.Validate(inputs, configuration) || !composer.ValidateGraph(inputs, configuration, scopedNodes)) return false;
+            planned = composer.Plan(inputs, configuration);
+        }
+        else
+        {
+            if (!handler.Validate(inputs) || ownedNodes.Any(node => node.OutputReferences.Any(output => output.OutputContract != GeneratedCredentialContracts.OutputContract)))
+                return false;
+            planned = handler.Plan(inputs);
+        }
+        return planned.Select(node => registry.FreezeEvidence(node, inputs.Owned.Acquisition))
+            .OrderBy(node => node.Id.Value, StringComparer.Ordinal).Select(CanonicalNode)
+            .SequenceEqual(ownedNodes.OrderBy(node => node.Id.Value, StringComparer.Ordinal).Select(CanonicalNode));
+
+        static string CanonicalNode(DurableOperationNode node) => JsonSerializer.Serialize(
+            DurableOperationGraphCodec.EncodeNode(DurableOperationGraph.OrderNode(node)), GraphJsonContext.Default.NodeDocument);
+    }
+
+    internal ProviderResourceReservation? PlannedName(ResourceOperationInputs inputs, ProviderAdapterKey provider)
+    {
+        if (registry.Find(AdmissionKey(inputs, provider)) is not IDurableResourceNamingCompatibility naming) return null;
+        var name = naming.PlannedName(inputs);
+        return ValidatePlannedName(inputs, name);
+    }
+
+    internal bool SameResourceNames(ResourceOperationInputs original, ExactProviderResolution target, ProviderAdapterKey provider)
+    {
+        if (registry.Find(AdmissionKey(original, provider)) is not IDurableResourceNamingCompatibility policy)
+            return original.Owned.Provider.ResourceNaming() == target.ResourceNaming();
+        var pinned = original.Owned.Provider;
+        var members = original.Members.ToImmutableDictionary(item => item.Key, item =>
+        {
+            var selected = item.Value.Provider;
+            return selected.Alias == pinned.Alias && selected.Instance == pinned.Instance &&
+                selected.Configuration == pinned.Configuration && selected.Implementation == pinned.Implementation
+                ? item.Value with { Provider = selected with { Naming = target.Naming } } : item.Value;
+        });
+        return policy.SameNames(original, new(original.ApplicationId, original.Revision, original.Resource, members));
+    }
+
+    internal bool CanReuseResource(ResourceOperationInputs original, DurablePlanningInputs target,
+        ProviderAdapterKey provider, PreparedProviderConfiguration configuration) =>
+        registry.Find(AdmissionKey(original, provider)) is IDurableResourceReusePolicy policy &&
+        policy.CanReuse(original, Projection.Select(target, original.Resource), configuration);
+
     public bool CanReuseResource(NormalizedManifestSpec accepted, NormalizedManifestSpec target, ManifestLocalId resource,
         ProviderAdapterKey provider, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration, DurablePlanningInputs originalInputs) =>
         accepted.Resources.TryGetValue(resource, out var declared) &&
         registry.Find(AdmissionKey(declared.Type, provider, originalInputs, resource)) is IDurableResourceReusePolicy policy &&
         policy.CanReuse(Projection.Select(originalInputs, resource), Projection.Select(inputs, resource), configuration);
 
+    internal bool CanRetainResource(ResourceOperationInputs original, NormalizedManifestSpec target,
+        ProviderAdapterKey provider, PreparedProviderConfiguration configuration) =>
+        registry.Find(AdmissionKey(original, provider)) is IDurableResourceRetentionPolicy policy &&
+        Retains(policy, original, target, configuration);
     public bool CanRetainResource(NormalizedManifestSpec original, NormalizedManifestSpec target, ManifestLocalId resource,
         ProviderAdapterKey provider, DurablePlanningInputs inputs, PreparedProviderConfiguration configuration, DurablePlanningInputs originalInputs) =>
         original.Resources.TryGetValue(resource, out var declared) &&

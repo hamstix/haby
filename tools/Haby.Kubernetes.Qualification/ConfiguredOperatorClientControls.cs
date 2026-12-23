@@ -21,8 +21,149 @@ internal static class ConfiguredOperatorClientControls
             return Task.FromResult(response);
         }
     }
+    private sealed class AttemptClock : TimeProvider
+    {
+        internal DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private static async Task ImageRetentionAsync(GenerationRequest image)
+    {
+        static string Id() => Guid.NewGuid().ToString("D");
+        var clock = new AttemptClock();
+        var deadline = clock.GetUtcNow().AddMinutes(2);
+        var submitted = new WorkloadSubmissionProgress
+        {
+            DeploymentId = image.DeploymentId, Generation = 2, DesiredGeneration = 2, AppliedGeneration = 1,
+            SubmittedId = Id(), ResourcesReadyId = Id(), Submission = "submitted", Total = 1, Completed = 1,
+            Members = { new WorkloadSubmissionMember
+            {
+                Component = "api", Workload = "main", Documents = "notApplicable", Identity = "notApplicable",
+                Publication = "notApplicable", RuntimeAuthority = "notApplicable", Submission = "confirmed", OperationId = "update"
+            } }
+        };
+        var checkpoint = new CommitReply
+        {
+            Status = CommitStatus.Found, DesiredGeneration = new() { DeploymentId = image.DeploymentId, Generation = 2 },
+            WorkloadStage = new() { Submission = "submitted", AppliedGeneration = 1 }, WorkloadSubmission = submitted.Clone()
+        };
+        var pending = new GenerationReadinessReply
+        {
+            Outcome = "observed", Stop = "Complete", SubmittedId = submitted.SubmittedId, SavedReadyId = Id(),
+            CurrentReady = true, OriginalRequestReady = true, AppliedGeneration = 1,
+            CompletionReason = "old-recipients-present", Total = 1,
+            Members = { new GenerationReadinessMember
+            {
+                Subject = "Workload/api/main", AttemptId = Id(), DeadlineUtc = deadline.ToString("O"),
+                Budget = "Active", Outcome = "Ready", Code = "ready"
+            } }
+        };
+        var applied = pending.Clone();
+        applied.CurrentApplied = applied.OriginalRequestApplied = applied.RetirementCompleted = true;
+        applied.RetirementId = Id();
+        applied.CompletionReason = "applied";
+        applied.AppliedGeneration = 2;
+        var requests = new List<string>();
+        var inspected = 0;
+        await ConfiguredDeploymentUpdateCases.WaitImageAsync(image, submitted, clock, (request, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            requests.Add(request.RequestId);
+            if (request.DeploymentId != image.DeploymentId || request.Generation != 2 || request.Settings is not null)
+                throw new InvalidOperationException("Image Wait changed target or limits.");
+            var reply = (requests.Count == 1 ? pending : applied).Clone();
+            reply.RequestId = request.RequestId;
+            if (requests.Count == 3)
+            {
+                reply.Replayed = true;
+                reply.CurrentApplied = reply.CurrentReady = false;
+            }
+            return Task.FromResult(reply);
+        }, _ =>
+        {
+            inspected++;
+            return Task.FromResult(checkpoint);
+        }, _ => { }, CancellationToken.None);
+        if (inspected != 1 || requests.Count != 3 || requests[0] == requests[1] || requests[1] != requests[2])
+            throw new InvalidOperationException("Image Wait did not advance and replay the successful request.");
+
+        using var cancel = new CancellationTokenSource();
+        try
+        {
+            await ConfiguredDeploymentUpdateCases.WaitImageAsync(image, submitted, clock, (request, _) =>
+            {
+                if (cancel.IsCancellationRequested) throw new InvalidOperationException("Repeated after cancellation.");
+                var result = pending.Clone();
+                result.RequestId = request.RequestId;
+                return Task.FromResult(result);
+            }, _ => throw new InvalidOperationException("Inspected after cancellation."), stage =>
+            {
+                if (stage == "Q243 configured update-image-pending failed") cancel.Cancel();
+            }, cancel.Token);
+            throw new InvalidOperationException("Image Wait ignored cancellation.");
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+
+        foreach (var change in new Action<GenerationReadinessReply>[]
+        {
+            x => x.RequestId = Id(), x => x.SubmittedId = Id(), x => x.Replayed = true, x => x.SavedReadyId = "",
+            x => x.Outcome = "refused", x => x.Outcome = "unknown", x => x.Outcome = "deadline",
+            x => x.AppliedGeneration = 2, x => x.OriginalRequestApplied = true, x => x.RetirementId = Id(),
+            x => x.Members[0].DeadlineUtc = DateTimeOffset.UnixEpoch.ToString("O"),
+            x => x.Members[0].DeadlineUtc = deadline.ToOffset(TimeSpan.FromHours(1)).ToString("O"),
+            x => x.Members[0].Subject = "Workload/peer/main", x => x.Members[0].Budget = "Expired",
+            x => x.Members[0].Outcome = "Pending", x => x.Members[0].Code = "unknown",
+            x => x.CompletionReason = "recipient-evidence-incomplete", x => x.Members.Add(x.Members[0].Clone())
+        }) await RejectAsync(1, change);
+        await RejectAsync(1, _ => { }, stale: true);
+        await RejectAsync(2, x => x.Members[0].AttemptId = Id());
+        await RejectAsync(2, x => x.SavedReadyId = Id());
+        await RejectAsync(2, x => x.RequestId = Id(), replay: true);
+        await RejectAsync(1, _ => { }, expireDuringInspection: true);
+
+        async Task RejectAsync(int expected, Action<GenerationReadinessReply> change, bool stale = false, bool replay = false,
+            bool expireDuringInspection = false)
+        {
+            var calls = 0;
+            var reads = 0;
+            try
+            {
+                await ConfiguredDeploymentUpdateCases.WaitImageAsync(image, submitted, clock, (request, _) =>
+                {
+                    if (++calls > expected) throw new InvalidOperationException("Unexpected repeat.");
+                    var result = (calls == 1 && !replay ? pending : applied).Clone();
+                    result.RequestId = request.RequestId;
+                    if (replay && calls == 2)
+                    {
+                        result.Replayed = true;
+                        result.CurrentApplied = result.CurrentReady = false;
+                    }
+                    if (calls == expected) change(result);
+                    return Task.FromResult(result);
+                }, _ =>
+                {
+                    reads++;
+                    if (expireDuringInspection) clock.Now = deadline;
+                    var saved = checkpoint.Clone();
+                    if (stale) saved.WorkloadSubmission.ResourcesReadyId = Id();
+                    return Task.FromResult(saved);
+                }, _ => { }, CancellationToken.None);
+            }
+            catch (InvalidOperationException) when (calls == expected && reads == (stale || expireDuringInspection || expected == 2 && !replay ? 1 : 0)) { return; }
+            throw new InvalidOperationException("Invalid image readiness evidence accepted.");
+        }
+        Console.WriteLine("PASS configured image Wait pending, checkpoint, replay and strict refusal controls.");
+    }
+
     internal static async Task Run()
     {
+        var image = new GenerationRequest { DeploymentId = Guid.NewGuid().ToString("D"), Generation = 2 };
+        await ImageRetentionAsync(image);
+        var wait = ConfiguredDeploymentUpdateCases.ImageWait(image);
+        if (wait.DeploymentId != image.DeploymentId || wait.Generation != image.Generation ||
+            wait.RequestId != "configured-retain-image" || wait.Settings is not null)
+            throw new InvalidOperationException("Image Wait must use the exact target and Host limits.");
+
         var endpoint = ConfiguredDeploymentCases.LocalOperatorEndpoint("https://0.0.0.0:43219/");
         if (endpoint.AbsoluteUri != "https://127.0.0.1:43219/")
             throw new InvalidOperationException("Local operator destination control failed.");

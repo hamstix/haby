@@ -25,13 +25,7 @@ public sealed partial class ManifestOperatorService
                 WorkloadMaintenanceAction.Scale => WorkloadMaintenanceKind.Scale,
                 _ => throw new ArgumentException()
             };
-            if (!Guid.TryParseExact(request.RequestId, "D", out var id) || id == Guid.Empty || request.HasExpectedGeneration && request.ExpectedGeneration <= 0 ||
-                request.HasStopReference && kind != WorkloadMaintenanceKind.Start ||
-                kind == WorkloadMaintenanceKind.Start && request.HasStopReference != request.HasExpectedGeneration ||
-                (kind == WorkloadMaintenanceKind.Scale) != request.HasReplicas || request.HasReplicas && request.Replicas is < 0 or > 10000)
-                throw new ArgumentException();
-            Guid? stop = request.HasStopReference && Guid.TryParseExact(request.StopReference, "D", out var value) && value != Guid.Empty ? value : null;
-            if (request.HasStopReference && stop is null) throw new ArgumentException();
+            if (!request.TryReadOptions(out var id, out var stop)) throw new ArgumentException();
             selection = new(EnvironmentId.Create(request.Environment), ApplicationId.Create(request.ApplicationId),
                 request.Component.Length == 0 ? null : ManifestLocalId.Create(request.Component), request.Workload.Length == 0 ? null : ManifestLocalId.Create(request.Workload),
                 kind, id, stop, request.HasExpectedGeneration ? request.ExpectedGeneration : null, request.HasReplicas ? request.Replicas : null);

@@ -25,7 +25,7 @@ internal static class DeploymentMaintenance
             obj["metadata"]?["deletionTimestamp"] is null && obj["spec"]?["paused"]?.GetValue<bool>() != true, "maintenance-incarnation");
         var observed = checked((int)Integer(obj["spec"]?["replicas"], "maintenance-replicas"));
         Need(observed is >= 0 and <= 10000, "maintenance-replicas");
-        DeploymentObjects.Matches(obj, receipt.Projection with { Replicas = observed });
+        DeploymentObjects.MatchesTarget(obj, origin with { Target = receipt.Projection with { Replicas = observed } });
         var generation = Integer(obj["metadata"]?["generation"], "maintenance-generation");
         Need(generation >= receipt.KubernetesGeneration, "maintenance-generation");
         var restart = DeploymentObjects.String(obj, "spec", "template", "metadata", "annotations", RestartKey);
@@ -132,10 +132,8 @@ public sealed partial class DeploymentKernel
             Need(origin.Binding == _binding, "maintenance-provider");
             var bounds = new RecipientObservationOptions();
             using var lease = await _connectRecipients(bounds, token);
-            await RequireRuntimeAccount(lease.Client, origin, token);
-            if (verifyAdoption is not null) await verifyAdoption(lease.Client, token);
-            var current = await Read(lease.Client, origin, token);
-            if (current is null || !await NoAutoscaler(lease.Client, origin, bounds, token)) return null;
+            var current = await ReadMaintenanceTargetAsync(lease.Client, origin, bounds, token, verifyAdoption);
+            if (current is null) return null;
             return DeploymentMaintenance.Capture(current, origin, receipt);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
@@ -153,10 +151,8 @@ public sealed partial class DeploymentKernel
             Need(origin.Binding == _binding, "maintenance-provider");
             var bounds = new RecipientObservationOptions();
             using var lease = await _connectRecipients(bounds, budget.Token);
-            await RequireRuntimeAccount(lease.Client, origin, budget.Token);
-            if (verifyAdoption is not null) await verifyAdoption(lease.Client, budget.Token);
-            var current = await Read(lease.Client, origin, budget.Token);
-            if (current is null || !await NoAutoscaler(lease.Client, origin, bounds, budget.Token)) return new(WorkloadMaintenanceOutcome.Conflict, "maintenance-authority-unavailable");
+            var current = await ReadMaintenanceTargetAsync(lease.Client, origin, bounds, budget.Token, verifyAdoption);
+            if (current is null) return new(WorkloadMaintenanceOutcome.Conflict, "maintenance-authority-unavailable");
             var patch = DeploymentMaintenance.Patch(current, origin, receipt, effect);
             budget.Token.ThrowIfCancellationRequested();
             dispatched = true;
@@ -181,10 +177,8 @@ public sealed partial class DeploymentKernel
             Need(origin.Binding == _binding, "maintenance-provider");
             var bounds = new RecipientObservationOptions();
             using var lease = await _connectRecipients(bounds, budget.Token);
-            await RequireRuntimeAccount(lease.Client, origin, budget.Token);
-            if (verifyAdoption is not null) await verifyAdoption(lease.Client, budget.Token);
-            var current = await Read(lease.Client, origin, budget.Token);
-            if (current is null || !await NoAutoscaler(lease.Client, origin, bounds, budget.Token)) return new(WorkloadMaintenanceOutcome.Conflict, "maintenance-authority-unavailable");
+            var current = await ReadMaintenanceTargetAsync(lease.Client, origin, bounds, budget.Token, verifyAdoption);
+            if (current is null) return new(WorkloadMaintenanceOutcome.Conflict, "maintenance-authority-unavailable");
             var observed = DeploymentMaintenance.Capture(current, origin, receipt);
             if (!DeploymentMaintenance.MatchesEffect(current, origin, receipt, effect))
                 return new(observed == effect.Before ? WorkloadMaintenanceOutcome.NotConfirmed : WorkloadMaintenanceOutcome.Conflict, "maintenance-effect-not-confirmed");
@@ -207,6 +201,15 @@ public sealed partial class DeploymentKernel
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception) { return new(WorkloadMaintenanceOutcome.Unavailable, "maintenance-observation-unavailable"); }
+    }
+
+    private async Task<JsonObject?> ReadMaintenanceTargetAsync(k8s.Kubernetes client, DeploymentIntent origin, RecipientObservationOptions bounds,
+        CancellationToken token, Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption)
+    {
+        await RequireRuntimeAccount(client, origin, token);
+        if (verifyAdoption is not null) await verifyAdoption(client, token);
+        var current = await Read(client, origin, token);
+        return current is not null && await NoAutoscaler(client, origin, bounds, token) ? current : null;
     }
 
     private static async Task<bool> NoAutoscaler(k8s.Kubernetes client, DeploymentIntent origin, RecipientObservationOptions bounds, CancellationToken token, IReadinessReadAdmission? admission = null)

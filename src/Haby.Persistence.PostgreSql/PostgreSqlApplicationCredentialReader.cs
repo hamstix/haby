@@ -20,7 +20,7 @@ public sealed class PostgreSqlApplicationCredentialReader(IDbContextFactory<Mani
     }
 
     internal static async Task<bool> ConfirmImportedAsync(ManifestCatalogDbContext db, ManagedResourceKey owner,
-        SecretRef reference, CancellationToken token)
+        SecretRef reference, CancellationToken token, ResourceObservationReceiptIntegrity.VerifiedDirectGroup? verifiedGroup = null)
     {
         var environment = Guid.Parse(owner.EnvironmentRecordId.ToString());
         var application = Guid.Parse(owner.ApplicationRecordId.ToString());
@@ -28,15 +28,18 @@ public sealed class PostgreSqlApplicationCredentialReader(IDbContextFactory<Mani
         var version = Guid.Parse(reference.SecretVersionId.ToString());
         var proof = await db.ProtectedApplicationCredentials.AsNoTracking().Where(x => x.Environment == environment &&
             x.Application == application && x.Resource == owner.ResourceLocalId.Value && x.Secret == secret && x.Version == version)
-            .Select(x => new { x.Id, x.ConfirmedReceipt, x.InputSlot, x.CandidatePlan }).SingleOrDefaultAsync(token);
+            .Select(x => new { x.Id, x.ConfirmedReceipt, x.InputSlot, x.CandidatePlan, x.PromotionJson, x.ProtectionFormat, x.FormatVersion }).SingleOrDefaultAsync(token);
         if (proof is null) return false;
         var maximumOpaque = db.SecretProtection.Encrypted ? PostgreSqlSecretProtection.MaximumOpaqueBytes : SecretAdministration.MaxBytes;
         if (!await db.SecretPayloads.AsNoTracking().AnyAsync(x => x.SecretVersionId == version && x.Bytes.Length > 0 && x.Bytes.Length <= maximumOpaque, token))
             return false;
         if (proof.InputSlot == ReferencedCredentialRefresh.CandidateSlot)
             return proof.ConfirmedReceipt is null && proof.CandidatePlan is { } candidate &&
-                await ReferencedCredentialRefresh.ConfirmAsync(db, candidate, owner, new(proof.Id, reference), token);
-        if (proof.ConfirmedReceipt is not { } receiptId) return false;
+                proof.ProtectionFormat == db.SecretProtection.Format && proof.FormatVersion == db.SecretProtection.Version &&
+                await ReferencedCredentialRefresh.ConfirmAsync(db, candidate, owner, new(proof.Id, reference), proof.PromotionJson, token);
+        if (proof.PromotionJson is not null || proof.ConfirmedReceipt is not { } receiptId) return false;
+        if (verifiedGroup is not null && verifiedGroup.SharesCredentialSnapshot(db))
+            return verifiedGroup.ConfirmsCredential(owner, proof.Id, reference, receiptId);
         var receipt = await db.ResourceObservationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == receiptId, token);
         if (receipt is null) return false;
         var document = ResourceObservationReceiptIntegrity.Decode(receipt.Document);

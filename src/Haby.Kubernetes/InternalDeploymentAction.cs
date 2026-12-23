@@ -26,6 +26,15 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         CaptureUpdate(previous, target, targetVersion, intent, receipt, null);
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt, DurablePlanningInputs? applied) =>
         DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt, applied: applied));
+    public bool CanRetainDelivery(InternalActionContext previous, DurablePlanningInputs target, string targetVersion,
+        string receipt, InternalPreparedRuntime runtime)
+    {
+        if (previous.Subject is not ProviderInput.Workload subject || DeploymentIntents.DecodeReceipt(receipt).Projection.Runtime is not { } before)
+            return false;
+        var workload = Resolve(target, targetVersion, subject);
+        var context = previous with { Inputs = target, Provider = target.Providers.Entries[subject], ApplicationVersion = targetVersion, Runtime = runtime };
+        return PrepareRuntime(context, workload) == before;
+    }
     public bool UsesCompanionTransitions(InternalActionContext deployment) => Resolve(deployment).Declaration.Services is not null;
     public WorkloadCompanionUpdate[]? CaptureCompanionUpdates(InternalActionContext deployment, DurablePlanningInputs previous,
         string previousVersion, DurablePlanningInputs target, string targetVersion, string deploymentReceipt,
@@ -40,16 +49,16 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         catch (Exception error) when (error is k8s.Autorest.HttpOperationException or HttpRequestException or System.Text.Json.JsonException or InvalidOperationException or NullReferenceException)
         { throw new InvalidDataException("Companion observation unavailable."); }
     }
-    public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-        string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null) =>
-        DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt, correctiveSettings: true, document: document, selection: selection));
+    public CorrectivePhysicalUpdate CapturePhysicalCorrection(InternalActionContext current, DurablePlanningInputs target,
+        string targetVersion, CorrectivePhysicalWorkloadFact physical, CorrectiveDocumentDelta? document = null,
+        CorrectiveSelectionDelta? selection = null) => DeploymentImageUpdate.CapturePhysicalCorrection(current, target, targetVersion, physical, document, selection, adoptedTarget: adoption);
     public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt)
     {
         var captured = DeploymentImageUpdate.Capture(previous, previous.Inputs, previous.ApplicationVersion, intent, receipt);
         return new(captured.Uid, captured.PreviousImage);
     }
     public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion,
-        DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject)
+        DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject, WorkloadAdoptionMember? retainedAdoption = null)
     {
         CorrectiveDocumentDelta? document = null;
         CorrectiveSelectionDelta? selection = null;
@@ -64,10 +73,20 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         var next = Resolve(target, targetVersion, subject);
         if (document is not null && old.ImageReference != next.ImageReference)
             throw new InvalidDataException("Unsupported corrective delta refused.");
-        DeploymentIntents.ValidatePreparation(next);
+        ValidateRetainedAdoption(next, retainedAdoption);
+        DeploymentIntents.ValidatePreparation(next, retainedAdoption is not null);
         return new(old.ImageReference, next.ImageReference, DeploymentImageUpdate.CaptureReplicas(old, next),
             DeploymentImageUpdate.CaptureMinReadySeconds(old, next), DeploymentImageUpdate.CaptureRolloutSeconds(old, next), document, selection);
     }
+    internal static void ValidateRetainedAdoption(EffectiveWorkload workload, WorkloadAdoptionMember? retainedAdoption)
+    {
+        if (retainedAdoption is { } member && (member.Component != workload.Input.Component.Value || member.Workload != workload.Input.Id.Value ||
+            member.Provider.ToString() != workload.Provider.Instance.ToString() || member.Configuration != workload.Provider.Configuration.Value ||
+            member.Scope != workload.Placement.Declaration.Namespace || !member.Objects.Select(item => item.Role).ToHashSet(StringComparer.Ordinal)
+                .SetEquals(workload.Objects.Select(item => KubernetesAdoptionPlanning.Role(workload, item)))))
+            throw new InvalidDataException("Retained corrective dependency selection differs.");
+    }
+
     internal const string Create = "haby.kubernetes.deployment-create/v1";
     internal const string Update = "haby.kubernetes.deployment-update/v1";
     internal const string AdoptedDeploy = "haby.kubernetes.adopted-deployment-target/v1";
@@ -97,7 +116,15 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     {
         var original = context;
         while (original.Adoption is null && original.Update is { } previous) original = previous.Original;
-        if (original.Adoption is null) return null;
+        if (original.Adoption is null)
+        {
+            if (context.RetainedAdoption is null) return null;
+            if (original.ConfirmedFact is null)
+                throw new InvalidDataException("Direct retained Workload dependency proof unavailable.");
+            if (context.Update?.CurrentCompanions is null && context.ConfirmedFact?.CurrentCompanions is null)
+                return (client, ct) => KubernetesAdoptionObjects.ConfirmLegacyDependenciesAsync(client, context, ct, admission);
+            return (client, ct) => KubernetesAdoptionObjects.ConfirmCurrentDependenciesAsync(client, context, original, ct, admission);
+        }
         if (context.Update?.CurrentCompanions is not null)
             return (client, ct) => KubernetesAdoptionObjects.ConfirmCurrentDependenciesAsync(client, context, original, ct, admission);
         return (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, original, ct, admission);
@@ -106,6 +133,19 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public string Prepare(InternalActionContext context)
     {
         var workload = Resolve(context);
+        var runtime = PrepareRuntime(context, workload);
+        if (adoption) return DeploymentIntents.Encode(AdoptionIntent(context, workload, runtime));
+        if (context.Adoption is not null) throw new InvalidDataException("Ordinary deployment action cannot consume adoption proof.");
+        DeploymentReceipt? previous = null;
+        if (update) previous = UpdateReceipt(context);
+        else if (context.Update is not null) throw new InvalidDataException("CREATE cannot consume update authority.");
+        return DeploymentIntents.Encode(DeploymentIntents.PrepareWithSelection(workload, Guid.Parse(context.Key.DeploymentId.ToString()),
+            context.ManagedIdentity, context.Key.Generation.Value, context.Marker, previous, runtime, SelectedDocumentDelta(context), retainedDependencies: context.RetainedAdoption is not null ||
+                context.Update?.Original.Inputs.Acquisitions.WorkloadDependencies is not null, maintenance: context.Update?.Maintenance));
+    }
+
+    internal static DeploymentRuntime? PrepareRuntime(InternalActionContext context, EffectiveWorkload workload)
+    {
         DeploymentRuntime? runtime = null;
         if (!workload.Declaration.Documents.IsEmpty)
         {
@@ -123,14 +163,7 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
                 workload.Placement.Declaration.RuntimeConfiguration ?? throw new InvalidDataException("Frozen delivery unavailable."));
             runtime = new(account.Intent.Name, account.Uid, prepared.Audience, RuntimeBootstrapCodec.Encode(bootstrap));
         }
-        if (adoption) return DeploymentIntents.Encode(AdoptionIntent(context, workload, runtime));
-        if (context.Adoption is not null) throw new InvalidDataException("Ordinary deployment action cannot consume adoption proof.");
-        DeploymentReceipt? previous = null;
-        if (update) previous = UpdateReceipt(context);
-        else if (context.Update is not null) throw new InvalidDataException("CREATE cannot consume update authority.");
-        return DeploymentIntents.Encode(DeploymentIntents.PrepareWithSelection(workload, Guid.Parse(context.Key.DeploymentId.ToString()),
-            context.ManagedIdentity, context.Key.Generation.Value, context.Marker, previous, runtime, SelectedDocumentDelta(context), retainedDependencies: context.RetainedAdoption is not null ||
-                context.Update?.Original.Inputs.Acquisitions.WorkloadDependencies is not null, maintenance: context.Update?.Maintenance));
+        return runtime;
     }
 
     internal static CorrectiveSelectionDelta? SelectedDocumentDelta(InternalActionContext context)
@@ -178,9 +211,14 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     {
         if (remaining < 1) throw new InvalidDataException("Update origin history exceeds bound.");
         var authority = context.Update ?? throw new InvalidDataException("Verified update preparation required.");
-        var captured = DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(authority.Original, context.Inputs,
-            context.ApplicationVersion, authority.Intent, authority.Receipt, remaining, correctiveSettings: authority.Correction is not null,
-            document: authority.Correction?.Document, selection: authority.Correction?.Selection, applied: authority.AppliedInputs));
+        if (authority.Correction is { } corrective &&
+            (corrective.Physical.Intent != authority.Intent || corrective.Physical.Receipt != authority.Receipt))
+            throw new InvalidDataException("Frozen corrective physical evidence differs.");
+        var captured = authority.Correction is { } correctionOrigin
+            ? DeploymentImageUpdate.CapturePhysicalCorrection(authority.Original, context.Inputs, context.ApplicationVersion,
+                correctionOrigin.Physical, correctionOrigin.Document, correctionOrigin.Selection).Delta
+            : DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(authority.Original, context.Inputs,
+                context.ApplicationVersion, authority.Intent, authority.Receipt, remaining, applied: authority.AppliedInputs));
         var previous = DeploymentIntents.DecodeReceipt(authority.Receipt);
         var originalGeneration = authority.Original.Key.Generation.Value;
         var baselineGeneration = authority.RetainedThrough ?? originalGeneration;
@@ -210,7 +248,7 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public IReadOnlyList<ManifestLocalId> PreparationDocuments(InternalActionContext context)
     {
         var workload = Resolve(context);
-        if (adoption)
+        if (adoption && (context.ConfirmedFact is null || context.RetainedAdoption is null))
         {
             _ = InternalAdoptionTakeoverAction.Proof(context);
         }
@@ -266,7 +304,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         try
         {
             var intent = DeploymentIntents.Decode(payload);
-            return (update || intent.AdoptsObject) == (intent.ExpectedUid is not null && intent.LastConfirmed is not null) && Prepare(context) == payload;
+            return (update || intent.AdoptsObject) == (intent.ExpectedUid is not null && intent.LastConfirmed is not null) &&
+                (context.ConfirmedFact is { } fact ? DeploymentImageUpdate.MatchesConfirmedFact(context, payload, fact.Receipt, Resolve(context)) : Prepare(context) == payload);
         }
         catch (Exception error) when (error is ArgumentException or InvalidDataException or InvalidOperationException) { return false; }
     }

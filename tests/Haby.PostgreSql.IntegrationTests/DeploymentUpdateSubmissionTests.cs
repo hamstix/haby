@@ -29,12 +29,14 @@ public sealed partial class DurableDeploymentPlanningTests
         public InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt) => adapter.ObjectConfirmation(context, payload, receipt);
         public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string version, string intent, string receipt) =>
             adapter.CaptureUpdate(previous, target, version, intent, receipt);
-        public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-            string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null) =>
-            adapter.CaptureCorrectiveUpdate(previous, target, targetVersion, intent, receipt, document, selection);
+        public bool CanRetainDelivery(InternalActionContext previous, DurablePlanningInputs target, string targetVersion,
+            string receipt, InternalPreparedRuntime runtime) => adapter.CanRetainDelivery(previous, target, targetVersion, receipt, runtime);
+        public CorrectivePhysicalUpdate CapturePhysicalCorrection(InternalActionContext current, DurablePlanningInputs target,
+            string targetVersion, CorrectivePhysicalWorkloadFact physical, CorrectiveDocumentDelta? document = null,
+            CorrectiveSelectionDelta? selection = null) => adapter.CapturePhysicalCorrection(current, target, targetVersion, physical, document, selection);
         public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) => adapter.CaptureConfirmedObject(previous, intent, receipt);
-        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string version, ProviderInput.Workload subject) =>
-            adapter.CaptureCorrection(previous, previousVersion, target, version, subject);
+        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string version, ProviderInput.Workload subject, WorkloadAdoptionMember? retainedAdoption = null) =>
+            adapter.CaptureCorrection(previous, previousVersion, target, version, subject, retainedAdoption);
         private InternalActionResult Confirm(string payload, bool observation)
         {
             var intent = DeploymentIntents.Decode(payload);
@@ -64,10 +66,12 @@ public sealed partial class DurableDeploymentPlanningTests
     [InlineData(true, "forged-old-intent")]
     public async Task Internal_update_confirms_same_UID_and_current_projection_preserving_original_history(bool configured, string fault)
     {
-        var (scenario, envelope) = await AppliedUpdateBaseline(fault != "mixed", configured);
+        var replacesDocuments = configured && fault != "version-only";
+        var (scenario, envelope) = await AppliedUpdateBaseline(fault != "mixed", configured, replacementDocuments: replacesDocuments);
         await using var services = InternalServices(scenario.Connection, scenario.Time);
-        if (fault != "version-only") envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
-        var reference = await ImportUpdate(services, envelope);
+        if (!configured)
+            envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
+        var reference = replacesDocuments ? await ChangeReplacementParameterAsync(services, scenario) : await ImportUpdate(services, envelope);
         var (plan, accepted) = await AcceptDirectUpdate(services, scenario, reference);
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var configuration = ConfigurationPreparation(services).Preparation;
@@ -97,7 +101,7 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(InternalActionOutcome.Confirmed, Assert.Single(reused).Result.Outcome);
             Assert.Equal(0, identity.Writes);
             var publication = await new InternalRuntimePublicationPreparation(new(contexts, configuration, actions, scenario.Time)).PrepareAsync(accepted, "tester", default);
-            Assert.Null(publication.Reason); Assert.Equal(2, publication.Completed.Count);
+            Assert.Null(publication.Reason); Assert.Equal(replacesDocuments ? 2 : 0, publication.Completed.Count);
         }
         if (fault is "revoked-binding" or "revoked-new-permission")
         {
@@ -126,7 +130,8 @@ public sealed partial class DurableDeploymentPlanningTests
             await using (var corrupt = await contexts.CreateDbContextAsync())
             {
                 var oldIntent = await corrupt.ActionIntents.AsNoTracking().Where(x => x.Generation == scenario.Commit.Generation.Value && x.ActionContract == InternalDeploymentAction.Create).Select(x => x.Payload).SingleAsync();
-                await corrupt.ActionIntents.Where(x => x.Generation == accepted.Generation.Value).ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, oldIntent));
+                await CorruptImmutableAsync(scenario.Connection, accepted, db => db.ActionIntents
+                    .Where(x => x.Generation == accepted.Generation.Value).ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, oldIntent)));
             }
             await Assert.ThrowsAsync<InvalidDataException>(() => actions.ExecuteAsync(key, default).AsTask());
             Assert.Equal(0, update.Writes);
@@ -157,8 +162,8 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         Assert.Equal(InternalActionOutcome.Confirmed, result.Outcome);
         var receipt = DeploymentIntents.DecodeReceipt(result.Receipt!);
-        Assert.Equal("deployment-uid", receipt.Uid); Assert.Equal(fault == "version-only" ? "registry.example/app:v1" : "registry.example/app:v2", receipt.Projection.Image);
-        Assert.Contains(fault == "version-only" ? "UnchangedImage" : "ImageChanged", plan.Graph.WorkloadUpdate!.Document.Members.Single().Delta.Json);
+        Assert.Equal("deployment-uid", receipt.Uid); Assert.Equal(configured ? "registry.example/app:v1" : "registry.example/app:v2", receipt.Projection.Image);
+        Assert.Contains(configured ? "UnchangedImage" : "ImageChanged", plan.Graph.WorkloadUpdate!.Document.Members.Single().Delta.Json);
         Assert.Equal(result.Receipt, (await replay.ExecuteAsync(key, default)).Receipt);
         Assert.Equal(1, update.Writes);
         await using var verify = await contexts.CreateDbContextAsync();
@@ -167,7 +172,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(scenario.Commit.Generation.Value, state.OriginGeneration);
         Assert.Equal(scenario.Commit.Generation.Value, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         Assert.All(await verify.OwnedObjects.AsNoTracking().ToArrayAsync(), x => Assert.Equal(scenario.Commit.Generation.Value, x.Generation));
-        Assert.Equal(configured ? 4 : 0, await verify.RuntimeConfigurationPermissions.CountAsync(x => x.Status == "Published"));
+        Assert.Equal(replacesDocuments ? 4 : configured ? 2 : 0, await verify.RuntimeConfigurationPermissions.CountAsync(x => x.Status == "Published"));
         _ = await InternalGenerationAuthority.RequireReadAsync(verify, scenario.Commit, default);
         Assert.Equal(plan.Graph.WorkloadUpdate!.Document.Members.Single().Operation, state.OriginOperation);
         Assert.False(await verify.ActionIntents.AnyAsync(x => x.Generation == accepted.Generation.Value && x.SubjectKind == "Resource"));
@@ -179,10 +184,11 @@ public sealed partial class DurableDeploymentPlanningTests
     [InlineData(true, true)]
     public async Task Internal_update_prepares_exact_successor_documents_without_initial_completion_authority(bool configured, bool multiple)
     {
-        var (scenario, envelope) = await AppliedUpdateBaseline(true, configured, multiple);
+        var (scenario, envelope) = await AppliedUpdateBaseline(true, configured, multiple, replacementDocuments: configured);
         await using var services = InternalServices(scenario.Connection, scenario.Time);
-        envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
-        var reference = await ImportUpdate(services, envelope);
+        if (!configured)
+            envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
+        var reference = configured ? await ChangeReplacementParameterAsync(services, scenario) : await ImportUpdate(services, envelope);
         var (plan, accepted) = await AcceptDirectUpdate(services, scenario, reference);
         var preparation = ConfigurationPreparation(services).Preparation;
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();

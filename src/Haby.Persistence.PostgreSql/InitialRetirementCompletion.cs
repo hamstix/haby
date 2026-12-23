@@ -28,7 +28,9 @@ internal static class InitialRetirementCompletion
     {
         if (graph.Retirement is { } initial) return initial.Document.Targets;
         var members = graph.WorkloadUpdate?.Document.Members.Where(x => !x.RetainsDeployment).Select(x => (x.Component, x.Workload, Documents: x.PrepareDocuments)) ??
-            graph.Correction?.Document.Members.Select(x => (x.Component, x.Workload, x.Documents)) ?? throw new InvalidDataException("Frozen completion inventory required.");
+            throw new InvalidDataException("Frozen completion inventory required.");
+        if (graph.IncompleteSupersession is { } pending)
+            members = members.Concat(pending.InitialMembers.Select(member => (member.Component, member.Workload, member.Documents)));
         return members.Select(member =>
         {
             var subject = new ProviderInput.Workload(Haby.Domain.ManifestLocalId.Create(member.Component), Haby.Domain.ManifestLocalId.Create(member.Workload));
@@ -45,27 +47,25 @@ internal static class InitialRetirementCompletion
     internal static async Task<InitialCompletionProof> RequireProofAsync(ManifestCatalogDbContext db,
         DeploymentGenerationRow source, CancellationToken token)
     {
-        if (DurableOperationGraphCodec.Decode(source.GraphJson) is { } graph && (graph.WorkloadUpdate is not null || graph.Correction is not null))
+        if (DurableOperationGraphCodec.Decode(source.GraphJson) is { } graph && (graph.WorkloadUpdate is not null))
             return await UpdateRetirementCompletion.RequireProofAsync(db, source, token);
         await InitialRetirementAuthority.ValidateAsync(db, source, token);
         var row = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(x =>
             x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.Stage == Stage, token)
             ?? throw new InvalidDataException("Completion proof unavailable.");
-        if (row.FormatVersion != 1 || row.InputFingerprint != source.Fingerprint || Encoding.UTF8.GetByteCount(row.EvidenceJson) > 2097152 ||
+        if (row.FormatVersion != 2 || row.InputFingerprint != source.Fingerprint || Encoding.UTF8.GetByteCount(row.EvidenceJson) > 2097152 ||
             row.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(row.EvidenceJson)) throw new InvalidDataException("Completion proof corrupt.");
         var proof = JsonSerializer.Deserialize(row.EvidenceJson, InitialCompletionMetadata.Default.InitialCompletionProof)
             ?? throw new InvalidDataException("Completion proof unavailable.");
         var inventory = DurableOperationGraphCodec.Decode(source.GraphJson).Retirement!;
         if (proof.Version != 1 || proof.Id != row.Id || proof.Deployment != source.DeploymentId || proof.Generation != source.Generation ||
             proof.Plan != source.PlanId || proof.InputFingerprint != source.Fingerprint ||
-            proof.InventoryHash != inventory.Fingerprint || proof.PriorApplied != inventory.Document.PriorApplied || proof.At != row.ConfirmedAt || proof.FreshReady.Submitted != proof.Submitted ||
+            proof.InventoryHash != inventory.Fingerprint || proof.PriorApplied != inventory.Document.ResourceOnly?.Generation || proof.At != row.ConfirmedAt || proof.FreshReady.Submitted != proof.Submitted ||
             proof.Publications is not { Length: <= 512 } || proof.Publications.Select(x => x.Permission).Distinct().Count() != proof.Publications.Length)
             throw new InvalidDataException("Completion proof origin mismatch.");
-        await RequireCheckpointAsync(db, source, "ResourcesReady", proof.ResourcesReady, proof.ResourcesHash, token);
-        await RequireCheckpointAsync(db, source, "WorkloadsSubmitted", proof.Submitted, proof.SubmittedHash, token);
-        await RequireCheckpointAsync(db, source, "RolloutReady", proof.SavedReady, proof.SavedReadyHash, token);
-        await RequireFreshSamplesAsync(db, source, proof.FreshReady, proof.Request, token);
-        if (await SamplesHashAsync(db, proof.FreshReady, token) != proof.FreshSamplesHash) throw new InvalidDataException("Completion readiness evidence changed.");
+        await RequireCheckpointsAsync(db, source, proof, token);
+        var samples = await RequireFreshSamplesAsync(db, source, proof.FreshReady, proof.Request, token);
+        if (SamplesHash(samples) != proof.FreshSamplesHash) throw new InvalidDataException("Completion readiness evidence changed.");
         if (await CatalogHashAsync(db, source, proof.Publications, token) != proof.CatalogHash)
             throw new InvalidDataException("Completion prerequisite evidence mismatch.");
         var request = await db.ObservationRecords.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
@@ -78,19 +78,29 @@ internal static class InitialRetirementCompletion
         return proof;
     }
 
-    internal static async Task<string> SamplesHashAsync(ManifestCatalogDbContext db, ReadyProof proof, CancellationToken token)
+    internal static string SamplesHash(CompletedSamplesEvidence evidence) =>
+        ResourcesReadyCheckpointCodec.Hash(JsonSerializer.Serialize(evidence, InitialCompletionMetadata.Default.CompletedSamplesEvidence));
+
+    internal static async Task<string> SamplesHashAsync(ManifestCatalogDbContext db, ReadyProof proof, CancellationToken token) =>
+        SamplesHash(await ReadSamplesAsync(db, proof, token));
+
+    private static async Task<CompletedSamplesEvidence> ReadSamplesAsync(ManifestCatalogDbContext db, ReadyProof proof, CancellationToken token)
     {
+        if (proof.Members.Length == 0) return new([], []);
+        if (proof.Members.Length > 512) throw new InvalidDataException("Readiness sample bound exceeded.");
         var ids = proof.Members.Select(x => x.Observation).ToArray();
         var attempts = proof.Members.Select(x => x.Attempt).ToArray();
-        if (await db.ObservationRecords.AsNoTracking().AnyAsync(x => ids.Contains(x.Id) && x.Payload != null && x.Payload.Length > 16384, token))
-            throw new InvalidDataException("Readiness sample exceeds bound.");
-        var samples = await db.ObservationRecords.AsNoTracking().Where(x => ids.Contains(x.Id)).OrderBy(x => x.Id).Take(513).ToArrayAsync(token);
+        // Filter oversized payloads before materialization. Exact coverage below
+        // rejects an excluded row just like a missing or duplicate reference.
+        var samples = await db.ObservationRecords.AsNoTracking().Where(x => ids.Contains(x.Id) && x.Payload != null && x.Payload.Length <= 16384)
+            .OrderBy(x => x.Id).Take(513).ToArrayAsync(token);
         var origins = await db.ObservationAttempts.AsNoTracking().Where(x => attempts.Contains(x.Id)).OrderBy(x => x.Id).Take(513).ToArrayAsync(token);
-        if (samples.Length != ids.Length || origins.Length != attempts.Length || samples.Any(x => x.Payload?.Length > 16384)) throw new InvalidDataException("Readiness sample coverage mismatch.");
-        return ResourcesReadyCheckpointCodec.Hash(JsonSerializer.Serialize(new CompletedSamplesEvidence(samples, origins), InitialCompletionMetadata.Default.CompletedSamplesEvidence));
+        if (samples.Length != ids.Length || origins.Length != attempts.Length || samples.Any(x => x.Payload?.Length > 16384))
+            throw new InvalidDataException("Readiness sample coverage mismatch.");
+        return new(samples, origins);
     }
 
-    internal static async Task RequireFreshSamplesAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+    internal static async Task<CompletedSamplesEvidence> RequireFreshSamplesAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         ReadyProof proof, string request, CancellationToken token)
     {
         var targets = CompletionTargets(source);
@@ -98,12 +108,14 @@ internal static class InitialRetirementCompletion
             proof.InputFingerprint != source.Fingerprint || proof.Members.Length != targets.Length ||
             !proof.Members.Select(x => x.Origin.Subject).SequenceEqual(targets.Select(x => x.Subject)))
             throw new InvalidDataException("Fresh complete-set readiness required.");
+        var evidence = await ReadSamplesAsync(db, proof, token);
+        var samples = evidence.Samples.ToDictionary(x => x.Id);
+        var attempts = evidence.Attempts.ToDictionary(x => x.Id);
         int? round = null;
         foreach (var member in proof.Members)
         {
-            var sample = await db.ObservationRecords.AsNoTracking().SingleOrDefaultAsync(x => x.Id == member.Observation, token);
-            var attempt = await db.ObservationAttempts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == member.Attempt, token);
-            if (sample is null || attempt is null || sample.AttemptId != member.Attempt || sample.Kind != "Read" || sample.Payload is null ||
+            if (!samples.TryGetValue(member.Observation, out var sample) || !attempts.TryGetValue(member.Attempt, out var attempt) ||
+                sample.AttemptId != member.Attempt || sample.Kind != "Read" || sample.Payload is null ||
                 sample.FinishedAt is null || sample.Request != request || sample.DeploymentId != source.DeploymentId || sample.Generation != source.Generation ||
                 sample.Subject != member.Origin.Subject || attempt.Subject != member.Origin.Subject || attempt.DeploymentId != source.DeploymentId ||
                 attempt.Generation != source.Generation || attempt.OriginJson != RolloutJson.Encode(member.Origin) || round is not null && sample.Ordinal != round ||
@@ -111,27 +123,34 @@ internal static class InitialRetirementCompletion
                 throw new InvalidDataException("Fresh readiness sample origin mismatch.");
             round = sample.Ordinal;
         }
+        return evidence;
     }
 
-    internal static async Task RequireResourcesAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, Guid id, string hash, CancellationToken token)
+    internal static async Task RequireCheckpointsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        InitialCompletionProof proof, CancellationToken token)
     {
-        if (DurableOperationGraphCodec.Decode(source.GraphJson).Correction is null)
-        { await RequireCheckpointAsync(db, source, "ResourcesReady", id, hash, token); return; }
-        var proof = await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true, completedRead: true);
-        if (proof is null || proof.Id != id || ResourcesReadyCheckpointCodec.Hash(ResourcesReadyCheckpointCodec.Encode(proof)) != hash)
-            throw new InvalidDataException("Corrective original Resource-stage completion proof mismatch.");
-    }
+        var superseded = DurableOperationGraphCodec.Decode(source.GraphJson).HasIncompleteSupersession;
+        if (superseded)
+        {
+            var original = await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true, completedRead: true);
+            if (original is null || original.Id != proof.ResourcesReady ||
+                ResourcesReadyCheckpointCodec.Hash(ResourcesReadyCheckpointCodec.Encode(original)) != proof.ResourcesHash)
+                throw new InvalidDataException("Corrective original Resource-stage completion proof mismatch.");
+        }
+        var rows = await db.GenerationStageCheckpoints.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId &&
+            x.Generation == source.Generation && (x.Stage == "WorkloadsSubmitted" || x.Stage == "RolloutReady" ||
+            !superseded && x.Stage == "ResourcesReady")).ToArrayAsync(token);
+        if (!superseded) Require("ResourcesReady", proof.ResourcesReady, proof.ResourcesHash, ResourcesReadyCheckpoint.FormatVersion);
+        Require("WorkloadsSubmitted", proof.Submitted, proof.SubmittedHash, 1);
+        Require("RolloutReady", proof.SavedReady, proof.SavedReadyHash, 1);
 
-    internal static async Task<GenerationStageCheckpointRow> RequireCheckpointAsync(ManifestCatalogDbContext db,
-        DeploymentGenerationRow source, string stage, Guid id, string hash, CancellationToken token)
-    {
-        var row = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
-            x.Generation == source.Generation && x.Stage == stage, token);
-        if (row is null || row.Id != id || row.InputFingerprint != source.Fingerprint ||
-            row.FormatVersion != (stage == "ResourcesReady" ? ResourcesReadyCheckpoint.FormatVersion : 1) ||
-            row.EvidenceFingerprint != hash || hash != ResourcesReadyCheckpointCodec.Hash(row.EvidenceJson))
-            throw new InvalidDataException("Completion checkpoint reference mismatch.");
-        return row;
+        void Require(string stage, Guid id, string hash, int format)
+        {
+            var row = rows.SingleOrDefault(x => x.Stage == stage);
+            if (row is null || row.Id != id || row.InputFingerprint != source.Fingerprint || row.FormatVersion != format ||
+                row.EvidenceFingerprint != hash || hash != ResourcesReadyCheckpointCodec.Hash(row.EvidenceJson))
+                throw new InvalidDataException("Completion checkpoint reference mismatch.");
+        }
     }
 
     internal static async Task<CompletionPublication[]> PublicationsAsync(ManifestCatalogDbContext db,
@@ -168,31 +187,28 @@ internal static class InitialRetirementCompletion
     {
         var deployment = source.DeploymentId;
         var generation = source.Generation;
-        var characters = await db.ActionIntents.Where(x => x.DeploymentId == deployment && x.Generation == generation).SumAsync(x => (long)x.Payload.Length, token) +
-            await db.OwnedObjects.Where(x => x.DeploymentId == deployment && x.Generation <= generation).SumAsync(x => (long)x.Payload.Length, token) +
-            await db.OperationOutputs.Where(x => x.DeploymentId == deployment && x.Generation == generation).SumAsync(x => (long)x.Payload.Length, token) +
-            await db.ManagedWorkloads.Where(x => x.DeploymentId == deployment).SumAsync(x => (long)x.TargetPayload.Length, token) +
-            await (from b in db.RuntimeIdentityBindings
-                   join w in db.ManagedWorkloads on b.ManagedWorkloadId equals w.Id
-                   join o in db.OwnedObjects on new { b.ManagedWorkloadId, b.Role } equals new { o.ManagedWorkloadId, o.Role }
-                   where w.DeploymentId == deployment && o.Generation <= generation
-                   select (long)b.ValidationPayload.Length).SumAsync(token);
+        var characters = await db.ActionIntents.Where(x => x.DeploymentId == deployment && x.Generation == generation).Select(x => (long)x.Payload.Length)
+            .Concat(db.OwnedObjects.Where(x => x.DeploymentId == deployment && x.Generation <= generation).Select(x => (long)x.Payload.Length))
+            .Concat(db.OperationOutputs.Where(x => x.DeploymentId == deployment && x.Generation == generation).Select(x => (long)x.Payload.Length))
+            .Concat(db.ManagedWorkloads.Where(x => x.DeploymentId == deployment).Select(x => (long)x.TargetPayload.Length))
+            .Concat(from b in db.RuntimeIdentityBindings
+                    join w in db.ManagedWorkloads on b.ManagedWorkloadId equals w.Id
+                    join o in db.OwnedObjects on new { b.ManagedWorkloadId, b.Role } equals new { o.ManagedWorkloadId, o.Role }
+                    where w.DeploymentId == deployment && o.Generation <= generation
+                    select (long)b.ValidationPayload.Length).SumAsync(token);
         if (characters > 2097152) throw new InvalidDataException("Completion prerequisite text exceeds bound.");
         // Completion proves this immutable generation. Accepted successor actions do
         // not rewrite or invalidate its original proof; current rights are separate.
-        var intents = await db.ActionIntents.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation).OrderBy(x => x.OperationId).Take(1025).ToArrayAsync(token);
-        if (intents.Length > 1024 || intents.Any(x => x.Generation != generation || x.SubjectKind != "Workload" || x.InputFingerprint != source.Fingerprint || x.Payload.Length > 1048576))
-            throw new InvalidDataException("Unexpected action inventory.");
-        var actions = new List<CompletedActionEvidence>();
-        foreach (var intent in intents)
-        {
-            var operation = await db.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == generation && x.OperationId == intent.OperationId, token);
-            var attempt = await db.DurableOperationAttempts.AsNoTracking().SingleAsync(x => x.AttemptId == operation.CurrentAttemptId, token);
-            var confirmation = await db.ActionObservations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation && x.OperationId == intent.OperationId && x.Confirmed, token);
-            var output = await db.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == generation && x.OperationId == intent.OperationId, token);
-            if (operation.State != nameof(DurableOperationState.Succeeded) || output.Payload.Length > 1048576) throw new InvalidDataException("Complete action evidence required.");
-            actions.Add(new(intent, operation, attempt, confirmation, output, intent.ActionMember.Length == 0 ? null : intent.ActionMember));
-        }
+        // Enumerate every action in the generation, including unexpected ones.
+        // Preserve the database order in the canonical evidence after the exact join.
+        var operations = await db.ActionIntents.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation)
+            .OrderBy(x => x.OperationId).Select(x => x.OperationId).Take(1025).ToArrayAsync(token);
+        if (operations.Length > 1024) throw new InvalidDataException("Unexpected action inventory.");
+        var keys = operations.Select(operation => (generation, operation)).ToArray();
+        var selected = await AppliedMemberFacts.ReadSelectedActionsAsync(db, deployment, keys, token);
+        var actions = keys.Select(key => selected[key]).ToArray();
+        if (actions.Any(action => action.Intent.InputFingerprint != source.Fingerprint || action.Intent.Payload.Length > 1048576 ||
+            action.Output.Payload.Length > 1048576)) throw new InvalidDataException("Unexpected action inventory.");
         var managed = await db.ManagedWorkloads.AsNoTracking().Where(x => x.EnvironmentId == source.EnvironmentRecordId && x.ApplicationId == source.ApplicationRecordId)
             .OrderBy(x => x.Id).Take(513).ToArrayAsync(token);
         if (managed.Length > 512 || managed.Any(x => x.DeploymentId != deployment)) throw new InvalidDataException("Managed inventory bound/scope mismatch.");
@@ -201,7 +217,7 @@ internal static class InitialRetirementCompletion
             .OrderBy(x => x.Component).ThenBy(x => x.Workload).ThenBy(x => x.Document).Take(513).ToArrayAsync(token);
         var documents = await db.ConfigurationDocuments.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == generation)
             .OrderBy(x => x.Id).Select(x => new CompletedDocumentEvidence(x.Id, x.DeploymentId, x.Generation, x.Component, x.Document, x.Fingerprint)).Take(513).ToArrayAsync(token);
-        if (owned.Length > 1024 || recipients.Length > 512 || documents.Length > 512 || owned.Any(x => (DurableOperationGraphCodec.Decode(source.GraphJson) is { WorkloadUpdate: null, Correction: null } && x.Generation != generation) || x.Payload.Length > 1048576)) throw new InvalidDataException("Preparation inventory bound exceeded.");
+        if (owned.Length > 1024 || recipients.Length > 512 || documents.Length > 512 || owned.Any(x => (DurableOperationGraphCodec.Decode(source.GraphJson) is { WorkloadUpdate: null } && x.Generation != generation) || x.Payload.Length > 1048576)) throw new InvalidDataException("Preparation inventory bound exceeded.");
         var managedIds = managed.Select(x => x.Id).ToArray();
         var bindings = await (from row in db.RuntimeIdentityBindings.AsNoTracking()
                               join origin in db.OwnedObjects.AsNoTracking() on new { row.ManagedWorkloadId, row.Role } equals new { origin.ManagedWorkloadId, origin.Role }
@@ -246,11 +262,11 @@ internal static class InitialRetirementCompletion
                 throw new InvalidDataException("Retained publication evidence mismatch.");
         }
         if (required.Count != 0) throw new InvalidDataException("Completion publication coverage mismatch.");
-        var evidence = new CompletedCatalogEvidence(actions.ToArray(), managed, owned, bindings, recipients,
+        var evidence = new CompletedCatalogEvidence(actions, managed, owned, bindings, recipients,
             documents, publications.OrderBy(x => x.Permission).ToArray());
         var json = JsonSerializer.Serialize(evidence, InitialCompletionMetadata.Default.CompletedCatalogEvidence);
         if (Encoding.UTF8.GetByteCount(json) > 16777216) throw new InvalidDataException("Completion evidence exceeds bound.");
-        return ResourcesReadyCheckpointCodec.Hash(DurableOperationGraphCodec.Decode(source.GraphJson) is { WorkloadUpdate: null, Correction: null } ? json :
+        return ResourcesReadyCheckpointCodec.Hash(DurableOperationGraphCodec.Decode(source.GraphJson) is { WorkloadUpdate: null } ? json :
             json + await UpdateRetirementCompletion.CatalogHashAsync(db, source, token));
     }
 }

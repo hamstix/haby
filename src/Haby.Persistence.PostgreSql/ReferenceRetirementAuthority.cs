@@ -1,3 +1,5 @@
+using System.Text;
+using System.Text.Json;
 using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -25,13 +27,12 @@ internal static class ReferenceRetirementAuthority
 
         var scope = await CompletedRetirementAsync(db, old, applied, token);
         if (scope is null) return null;
-        var original = (await db.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
-            row.DeploymentId == owner.Id && row.Generation == old.SourceGeneration, token)).Inputs();
-        var originalProvider = original.Providers.Resource(resource);
+        var original = await DirectResourceAdmission.ReadAsync(db, old, token);
+        var originalProvider = original.Inputs.Owned.Provider;
         var targetProvider = target.Providers.Resource(resource);
-        var originalResource = original.Providers.Declaration.Spec.Resources[resource];
+        var originalResource = original.Inputs.Owned.Declaration;
         var targetResource = target.Providers.Declaration.Spec.Resources[resource];
-        if (original.Acquisitions.Resource(resource) != target.Acquisitions.Resource(resource) || originalProvider != targetProvider ||
+        if (original.Inputs.Owned.Acquisition != target.Acquisitions.Resource(resource) || originalProvider != targetProvider ||
             originalResource.Type != targetResource.Type || originalResource.ProviderRef != targetResource.ProviderRef ||
             originalResource.DeletionPolicy != targetResource.DeletionPolicy || !originalResource.Properties.Equals(targetResource.Properties)) return null;
         return scope;
@@ -40,23 +41,28 @@ internal static class ReferenceRetirementAuthority
     internal static async Task<WorkloadReferenceRetirement?> CompletedRetirementAsync(ManifestCatalogDbContext db,
         ResourceManagementRow old, long applied, CancellationToken token)
     {
-        if (old is not { Origin: ResourceOrigin.Referenced, Authority: ResourceLifecycleAuthority.ConsumptionOnly } ||
+        if (old is not
+            {
+                Origin: ResourceOrigin.Referenced, Authority: ResourceLifecycleAuthority.ConsumptionOnly,
+                RetirementGeneration: { } retired, RetirementCheckpoint: { } completion,
+                RetirementCheckpointHash: { } hash, RetirementEvidenceFingerprint: { } evidence
+            } ||
+            retired <= old.SourceGeneration || retired > applied ||
             await db.ResourceManagementHeads.AnyAsync(row => row.Management == old.Id, token)) return null;
-        var exact = "[{\"Association\":\"" + old.Id.ToString("D") + "\"}]";
-        var retirement = await db.Database.SqlQuery<long>($"""
-            SELECT generation AS "Value" FROM application_deployment_generations
-            WHERE deployment_id = {old.Deployment} AND generation > {old.SourceGeneration} AND generation <= {applied}
-                AND (graph_json::jsonb -> 'WorkloadUpdate' -> 'ReferenceRetirements') @> CAST({exact} AS jsonb)
-            ORDER BY generation DESC LIMIT 1
-            """).SingleOrDefaultAsync(token);
-        if (retirement == 0) return null;
-        var closed = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
-            row.DeploymentId == old.Deployment && row.Generation == retirement, token);
-        var proof = await UpdateRetirementCompletion.RequireProofAsync(db, closed, token);
-        var scope = DurableOperationGraphCodec.Decode(closed.GraphJson).WorkloadUpdate?.Document.ReferenceRetirements?
-            .SingleOrDefault(row => row.Association == old.Id && row.Resource == old.Resource && row.SourceGeneration == old.SourceGeneration);
-        if (scope is null || proof.PriorApplied >= retirement) return null;
-        return scope;
+        if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(row => row.Id == old.Deployment &&
+            row.EnvironmentRecordId == old.Environment && row.ApplicationRecordId == old.Application && row.AppliedGeneration == applied, token)) return null;
+        var checkpoint = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(row =>
+            row.Id == completion && row.DeploymentId == old.Deployment && row.Generation == retired &&
+            row.Stage == InitialRetirementCompletion.Stage && row.FormatVersion == 2, token);
+        if (checkpoint is null || checkpoint.EvidenceFingerprint != hash || hash != ResourcesReadyCheckpointCodec.Hash(checkpoint.EvidenceJson) ||
+            Encoding.UTF8.GetByteCount(checkpoint.EvidenceJson) > 2_097_152) return null;
+        var proof = JsonSerializer.Deserialize(checkpoint.EvidenceJson, InitialCompletionMetadata.Default.InitialCompletionProof);
+        if (proof is not { Version: 1, PriorApplied: { } prior } || proof.Id != completion || proof.Deployment != old.Deployment ||
+            proof.Generation != retired || proof.InputFingerprint != checkpoint.InputFingerprint || proof.At != checkpoint.ConfirmedAt ||
+            prior < old.SourceGeneration || prior >= retired) return null;
+        var admitted = await DirectResourceAdmission.ReadAsync(db, old, token);
+        if (await admitted.ReadRetiredReferenceEvidenceAsync(db, token) != evidence) return null;
+        return new(old.Resource, old.Id, old.SourceGeneration, evidence);
     }
 
     internal static async Task<bool> CanCloseAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
@@ -78,23 +84,33 @@ internal static class ReferenceRetirementAuthority
                                       where use.Association == retirement.Association && recipient.Generation <= owner.DesiredGeneration &&
                                           (recipient.Generation > (owner.AppliedGeneration ?? 0) ||
                                            recipient.DeploymentId != source.DeploymentId && recipient.Generation == owner.AppliedGeneration)
-                                      select new { recipient.DeploymentId, recipient.Generation }).Distinct().Take(513).ToArrayAsync(token);
+                                      select recipient).Take(513).ToArrayAsync(token);
             if (preparations.Length > 512 || preparations.Any(x => x.DeploymentId != source.DeploymentId || x.Generation == source.Generation))
                 return false;
             foreach (var preparation in preparations)
-                await InternalGenerationAuthority.RequireSupersededPreparationAsync(db, source, preparation.Generation, token);
+                await InternalGenerationAuthority.RequireSupersededPreparationAsync(db, source, preparation, token);
         }
         return true;
     }
 
     // The Workload completion transaction owns the exact aggregate lock and the Applied transition.
     internal static async Task CloseAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        IReadOnlyList<WorkloadReferenceRetirement> retirements, CancellationToken token)
+        IReadOnlyList<WorkloadReferenceRetirement> retirements, InitialCompletionProof completion, string checkpointHash, CancellationToken token)
     {
         foreach (var retirement in retirements)
-            if (await db.ResourceManagementHeads.Where(row => row.Environment == source.EnvironmentRecordId &&
-                row.Application == source.ApplicationRecordId && row.Resource == retirement.Resource &&
-                row.Management == retirement.Association).ExecuteDeleteAsync(token) != 1)
+        {
+            var closed = await db.ResourceManagement.Where(row => row.Id == retirement.Association && row.Deployment == source.DeploymentId &&
+                row.Environment == source.EnvironmentRecordId && row.Application == source.ApplicationRecordId &&
+                row.Resource == retirement.Resource && row.SourceGeneration == retirement.SourceGeneration &&
+                row.Origin == ResourceOrigin.Referenced && row.Authority == ResourceLifecycleAuthority.ConsumptionOnly && row.RetirementGeneration == null)
+                .ExecuteUpdateAsync(update => update.SetProperty(row => row.RetirementGeneration, source.Generation)
+                    .SetProperty(row => row.RetirementCheckpoint, completion.Id)
+                    .SetProperty(row => row.RetirementCheckpointHash, checkpointHash)
+                    .SetProperty(row => row.RetirementEvidenceFingerprint, retirement.EvidenceFingerprint), token);
+            if (closed != 1 || await db.ResourceManagementHeads.Where(row => row.Environment == source.EnvironmentRecordId &&
+                row.Application == source.ApplicationRecordId && row.Resource == retirement.Resource && row.Management == retirement.Association)
+                .ExecuteDeleteAsync(token) != 1)
                 throw new InvalidDataException("Reference retirement association changed.");
+        }
     }
 }

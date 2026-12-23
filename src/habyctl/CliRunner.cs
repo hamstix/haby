@@ -9,7 +9,7 @@ internal sealed partial class CliApplication(
     TextWriter output,
     TextWriter error,
     Action<RootCommand>? registerAdditionalCommands = null,
-    IConfigEnvironment? configEnvironment = null, ISecretTerminal? secretTerminal = null, HabyCliBuilder? composition = null)
+    IConfigEnvironment? configEnvironment = null, ISecretTerminal? secretTerminal = null, HabyCliBuilder? composition = null, TextReader? approvalInput = null)
 {
     internal const int Success = 0;
     internal const int Rejected = 1;
@@ -42,7 +42,7 @@ internal sealed partial class CliApplication(
             () => (_parsed!.GetValue(configFile), _parsed.GetValue(contextName)),
             () => _parsed!.GetValue(outputFormat) == "json", secretTerminal ?? new SecretTerminal(),
             resolver, composition?.Adapter, Invocation,
-            () => RegistryPrefix(root, composition?.RegistryParent ?? root));
+            () => RegistryPrefix(root, composition?.RegistryParent ?? root), approvalInput);
         if (composition is null || composition.RegistryParent is not null)
         {
             var parent = composition?.RegistryParent ?? root;
@@ -58,6 +58,7 @@ internal sealed partial class CliApplication(
             parent.Subcommands.Add(Commands.Secrets.SecretCommands.Create(commands));
             parent.Subcommands.Add(Commands.Environments.EnvironmentCommands.Create(commands));
             parent.Subcommands.Add(Commands.Planning.PlanningCommands.Plan(commands));
+            parent.Subcommands.Add(Commands.Planning.PlanningCommands.Execute(commands));
             parent.Subcommands.Add(Commands.Planning.ReconfigureCommand.Create(commands));
             foreach (var action in new[] { Haby.Operator.Contracts.WorkloadMaintenanceAction.Stop, Haby.Operator.Contracts.WorkloadMaintenanceAction.Start, Haby.Operator.Contracts.WorkloadMaintenanceAction.Restart, Haby.Operator.Contracts.WorkloadMaintenanceAction.Scale })
                 parent.Subcommands.Add(Commands.Planning.WorkloadMaintenanceCommand.Create(commands, action));

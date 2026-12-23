@@ -188,6 +188,27 @@ For example, adopt at zero with three declared replicas, scale to five, then
 update the image. Stop and Start restore five. Scale to two and reconfigure
 to keep two. A later manifest change from three to four sets four under #422.
 
+#### Verify a retained Deployment after maintenance
+
+An image update may have written six replicas. A later generation can retain
+that Deployment and the operator can then scale it to three. Verify the
+original update against six. Use three for the next update when the declared
+count is unchanged. Stop, Start and Scale preserve the original action evidence.
+
+First check whether the existing protected Applied member, terminal
+`DeploymentIntent` and receipt together prove the original inputs. Match the
+Workload, operation, attempt, UID, input fingerprint, effective replica count
+and any stop reference. A value in the intent alone cannot prove that the
+override was authorized. Reuse every value already verified by these records.
+
+Only if a required link is missing, freeze the minimum missing evidence on
+the existing member when retaining a verified Applied action. Carry it forward
+only for the same action and physical identity. A new confirmed Deployment
+write establishes its own evidence. Reject missing or inconsistent proof before
+any effect. Check current authority, hold and live state separately on every
+maintenance request. Follow ADR-083 without scanning earlier generations.
+Keep the existing tables and public API.
+
 ### 6. Uninstall and reinstall with retained data (#426)
 
 Show exact objects, consumers, access and Resource dispositions with

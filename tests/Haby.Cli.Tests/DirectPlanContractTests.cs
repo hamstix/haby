@@ -14,6 +14,8 @@ public sealed class DirectPlanContractTests
         Assert.Contains(create.InputType.Fields.InFieldNumberOrder(), field => field.Name == "reference");
         Assert.Contains(create.InputType.Fields.InFieldNumberOrder(), field => field.Name == "acquisitions");
 
+        var resolve = Assert.Single(methods, method => method.Name == "ResolveApplicationTarget");
+        Assert.Equal(["environment_id", "application_id", "purpose"], resolve.InputType.Fields.InFieldNumberOrder().Select(field => field.Name));
         var commit = Assert.Single(methods, method => method.Name == "CommitPlan");
         Assert.Equal("plan_id", Assert.Single(commit.InputType.Fields.InFieldNumberOrder()).Name);
         Assert.Null(commit.OutputType.FindFieldByName("actual_generation"));

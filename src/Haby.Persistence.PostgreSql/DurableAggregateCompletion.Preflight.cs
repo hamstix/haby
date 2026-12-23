@@ -4,6 +4,8 @@ using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 
+using GroupProofs = System.Collections.Generic.Dictionary<(System.Guid Deployment, long Generation, string Group), Haby.Persistence.PostgreSql.ResourceObservationReceiptIntegrity.VerifiedDirectGroup>;
+
 namespace Haby.Persistence.PostgreSql;
 
 internal static partial class DurableAggregateCompletion
@@ -30,7 +32,8 @@ internal static partial class DurableAggregateCompletion
     }
 
     internal sealed record ReadinessMetadata(Guid Deployment, long Generation, string Fingerprint,
-        IReadOnlyList<ReadinessSource> Sources, IReadOnlyDictionary<string, Guid> Management, IReadOnlyList<PreparedCredential> Credentials, EvidencePurpose Purpose, bool Complete, ValidatedCandidate? Candidate, SnapshotContinuity? Continuity = null);
+        IReadOnlyList<ReadinessSource> Sources, IReadOnlyDictionary<string, Guid> Management, IReadOnlyList<PreparedCredential> Credentials, EvidencePurpose Purpose, bool Complete, ValidatedCandidate? Candidate, SnapshotContinuity? Continuity = null,
+        IReadOnlyList<ResourceReadyResult>? DirectResults = null);
     internal sealed record ReadinessPreparation(Guid Deployment, long Generation, string Fingerprint,
         IReadOnlyDictionary<long, string> Sources, IReadOnlyDictionary<string, Guid> Management, IReadOnlyList<PreparedCredential> Credentials, PreparedCandidate? Candidate);
 
@@ -39,8 +42,144 @@ internal static partial class DurableAggregateCompletion
     internal static Task<ReadinessMetadata?> InspectMetadataAsync(ManifestCatalogDbContext db, Guid deployment,
         long generation, IEnumerable<IExternalOperationOutputContract> registrations,
         IEnumerable<IProviderConfigurationCodec> codecs, CancellationToken token,
-        DurableActionAdmission? admission = null, PendingResult? pending = null, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, bool captureContinuity = false) =>
-        InspectMetadataCoreAsync(db, deployment, generation, registrations, codecs, token, admission, pending, internalResourceStage ? EvidencePurpose.InternalResourceStage : EvidencePurpose.Aggregate, completedRead, referenceHistory, joinFrozen, snapshotProviderInputs, captureContinuity);
+        DurableActionAdmission? admission = null, PendingResult? pending = null, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, bool captureContinuity = false, GroupProofs? groupProofs = null, Action<ResourceContinuity.DirectOutputFacts>? captureDirectFacts = null) =>
+        InspectMetadataCoreAsync(db, deployment, generation, registrations, codecs, token, admission, pending, internalResourceStage ? EvidencePurpose.InternalResourceStage : EvidencePurpose.Aggregate, completedRead, referenceHistory, joinFrozen, snapshotProviderInputs, captureContinuity, groupProofs, captureDirectFacts);
+
+    internal static Task<ReadinessMetadata?> InspectSubmitMetadataAsync(ManifestCatalogDbContext db, VerifiedEmptyStage empty,
+        IEnumerable<IExternalOperationOutputContract> registrations, IEnumerable<IProviderConfigurationCodec> codecs,
+        DurableActionAdmission admission, CancellationToken token) =>
+        InspectMetadataCoreAsync(db, empty.Source.DeploymentId, empty.Source.Generation, registrations, codecs, token, admission, null,
+            EvidencePurpose.InternalResourceStage, submitEmpty: empty);
+
+    // Invocation-local result of actual stage verification. Only the producer can
+    // create it. Passing it to an immediate nested reader does not authorize effects.
+    internal sealed class VerifiedEmptyStage
+    {
+        private readonly ManifestCatalogDbContext catalog;
+        private readonly IDbContextTransaction? transaction;
+        private readonly bool completedRead;
+        private readonly bool ownerLocked;
+        private VerifiedEmptyStage(ManifestCatalogDbContext db, DeploymentGenerationRow source, ResourcesReadyCheckpoint proof, bool completedRead, bool ownerLocked)
+        {
+            catalog = db; transaction = db.Database.CurrentTransaction; Source = source; Proof = proof; this.completedRead = completedRead; this.ownerLocked = ownerLocked;
+        }
+        internal DeploymentGenerationRow Source { get; }
+        internal ResourcesReadyCheckpoint Proof { get; }
+        internal bool Matches(ManifestCatalogDbContext db, DeploymentGenerationRow source, bool historical) =>
+            ReferenceEquals(catalog, db) && ReferenceEquals(Source, source) && historical == completedRead && transaction is not null &&
+            ReferenceEquals(transaction, db.Database.CurrentTransaction) && (ownerLocked || transaction.GetDbTransaction().IsolationLevel == IsolationLevel.RepeatableRead);
+
+        internal static async Task<VerifiedEmptyStage?> ReadAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+            DurableActionAdmission admission, CancellationToken token, bool completedRead)
+        {
+            if (!IsOrdinaryEmpty(source)) return null;
+            source = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) : await InternalGenerationAuthority.RequireStageAsync(db, source, token);
+            return await CaptureAsync(db, source, admission, token, completedRead, ownerLocked: false);
+        }
+
+        // The reservation owns the actual deployment lock and stage read. Only its
+        // immediate nested submitted-state reader receives this result, before writes.
+        internal static async Task<(DeploymentGenerationRow Source, VerifiedEmptyStage? Empty)> ReadLockedAsync(ManifestCatalogDbContext db,
+            DurablePlanCommit accepted, DurableActionAdmission admission, CancellationToken token)
+        {
+            if (db.Database.CurrentTransaction is null) throw new InvalidDataException("Wait reservation requires the owner transaction.");
+            await LockAsync(db, Guid.Parse(accepted.DeploymentId.ToString()), token);
+            var source = await InternalGenerationAuthority.RequireStageReadAsync(db, accepted, token);
+            var empty = IsOrdinaryEmpty(source) ? await CaptureAsync(db, source, admission, token, completedRead: true, ownerLocked: true) : null;
+            return (source, empty);
+        }
+
+        // Both closures own the deployment lock. Rebind after the sample write or
+        // reuse check, then share only with the immediate submitted-action read.
+        internal static async Task<VerifiedEmptyStage?> ReadUpdateClosureAsync(ManifestCatalogDbContext db,
+            DeploymentGenerationRow source, DurableActionAdmission admission, CancellationToken token)
+        {
+            var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+            if (graph.WorkloadUpdate?.Document is not
+                {
+                    Applied: not null, ReplacedDesiredGeneration: null,
+                    ObsoletePublications.Length: 0, ReferenceRetirements: null or [], ReferenceReintroductions: null
+                } ||
+                !IsOrdinaryEmpty(source.Inputs(), graph)) return null;
+            if (db.Database.CurrentTransaction is null) throw new InvalidDataException("Update closure requires the owner transaction.");
+            var exact = await InternalGenerationAuthority.RequireStageReadAsync(db, source, token);
+            return await CaptureAsync(db, exact, admission, token, completedRead: true, ownerLocked: true)
+                ?? throw new InvalidDataException("Empty Resource-stage authority unavailable.");
+        }
+
+        internal static async Task<(DeploymentGenerationRow Source, DurablePlanningInputs Inputs, DurableOperationGraph Graph, VerifiedEmptyStage? Empty)>
+            ReadSubmitAsync(ManifestCatalogDbContext db,
+            DurablePlanCommit accepted, DurableActionAdmission admission, CancellationToken token)
+        {
+            if (db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel != IsolationLevel.RepeatableRead)
+                throw new InvalidDataException("Submit intake requires a consistent snapshot.");
+            var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
+            var inputs = source.Inputs();
+            var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+            var empty = IsOrdinaryEmpty(inputs, graph) ? await CaptureAsync(db, source, admission, token, completedRead: false,
+                ownerLocked: false, allowMissing: true) : null;
+            return (source, inputs, graph, empty);
+        }
+
+        internal DeploymentGenerationRow BindSubmitSource(ManifestCatalogDbContext db, DeploymentGenerationRow row)
+        {
+            if (db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel != IsolationLevel.RepeatableRead ||
+                !Matches(db, Source, historical: false) || row.DeploymentId != Source.DeploymentId || row.Generation != Source.Generation ||
+                row.StateFormat != Source.StateFormat || row.SnapshotFormatVersion != Source.SnapshotFormatVersion || row.InternalEffects != Source.InternalEffects ||
+                row.Presence != Source.Presence || row.PlanId != Source.PlanId || row.ApplicationRecordId != Source.ApplicationRecordId ||
+                row.EnvironmentRecordId != Source.EnvironmentRecordId || row.EnvironmentKey != Source.EnvironmentKey || row.RevisionNumber != Source.RevisionNumber ||
+                row.Fingerprint != Source.Fingerprint || row.GraphJson != Source.GraphJson || row.ConfigurationJson != Source.ConfigurationJson ||
+                row.ProviderInputsJson != Source.ProviderInputsJson || row.AcceptedAt != Source.AcceptedAt || row.ActorId != Source.ActorId)
+                throw new InvalidDataException("Submit intake source differs from the verified empty stage.");
+            return Source;
+        }
+
+        private static bool IsOrdinaryEmpty(DeploymentGenerationRow source) =>
+            IsOrdinaryEmpty(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson));
+
+        internal static bool IsOrdinaryEmpty(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
+            graph.WorkloadUpdate is not null && !graph.HasIncompleteSupersession && InternalResourceStage.IsEmpty(inputs, graph) && inputs.Acquisitions.Resources.Count == 0;
+
+        private static async Task<VerifiedEmptyStage?> CaptureAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+            DurableActionAdmission admission, CancellationToken token, bool completedRead, bool ownerLocked, bool allowMissing = false)
+        {
+            if (await db.CurrentResourceManagement.AsNoTracking().AnyAsync(row => row.Deployment == source.DeploymentId, token)) return null;
+            var checkpoint = await ReadStoredCheckpointAsync(db, source, token);
+            if (checkpoint is null && allowMissing) return null;
+            var stored = checkpoint ?? throw new InvalidDataException("Resource-stage proof unavailable.");
+            if (!admission.Supports(DurableOperationGraphCodec.Decode(source.GraphJson)) || stored.Proof.Resources.Count != 0 || ResourcesReadyCheckpointCodec.Encode(stored.Proof) != stored.Row.EvidenceJson)
+                throw new InvalidDataException("Empty Resource-stage proof differs from the accepted generation.");
+            return new(db, source, stored.Proof, completedRead, ownerLocked);
+        }
+    }
+
+    // Configuration preparation needs a fully verified stage and exact Resource proof.
+    internal static async Task<(DeploymentGenerationRow Source, ResourcesReadyCheckpoint Proof)> RequireConfigurationEvidenceAsync(
+        ManifestCatalogDbContext db, DeploymentGenerationRow source, IEnumerable<IExternalOperationOutputContract> registrations,
+        IEnumerable<IProviderConfigurationCodec> codecs, DurableActionAdmission admission, CancellationToken token, bool completedRead,
+        VerifiedEmptyStage? verified = null)
+    {
+        if (verified?.Matches(db, source, completedRead) == true) return (verified.Source, verified.Proof);
+        var empty = await VerifiedEmptyStage.ReadAsync(db, source, admission, token, completedRead);
+        if (empty is not null) return (empty.Source, empty.Proof);
+        var snapshot = db.Database.CurrentTransaction;
+        source = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) : await InternalGenerationAuthority.RequireStageAsync(db, source, token);
+        var inputs = source.Inputs();
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var proof = await ReadAsync(db, source, token, internalResourceStage: true, completedRead: completedRead, decodedSource: (inputs, graph))
+            ?? throw new InvalidDataException("Resource-stage proof unavailable.");
+        // The ordinary checkpoint read above does not write or leave the snapshot.
+        // Its exact stage authority covers this one root, never the live metadata checks.
+        var sameSnapshot = snapshot is not null && ReferenceEquals(snapshot, db.Database.CurrentTransaction) &&
+            snapshot.GetDbTransaction().IsolationLevel == IsolationLevel.RepeatableRead &&
+            graph.WorkloadUpdate?.Document is { Applied: not null, ObsoletePublications.Length: 0 } &&
+            ResourceContinuity.IsOrdinaryResourceUpdate(graph);
+        var metadata = await InspectMetadataCoreAsync(db, source.DeploymentId, source.Generation, registrations, codecs, token, admission,
+            null, EvidencePurpose.InternalResourceStage, completedRead, configurationRoot: sameSnapshot ? source : null);
+        if (metadata is null || !await CheckCredentialMetadataAsync(db, metadata, token))
+            throw new InvalidDataException("Current Resource evidence metadata unavailable.");
+        return (source, proof);
+    }
 
     internal static Task<ReadinessMetadata?> InspectPublicationAsync(ManifestCatalogDbContext db, PendingResult pending,
         IEnumerable<IExternalOperationOutputContract> registrations, IEnumerable<IProviderConfigurationCodec> codecs,
@@ -50,14 +189,17 @@ internal static partial class DurableAggregateCompletion
     private static async Task<ReadinessMetadata?> InspectMetadataCoreAsync(ManifestCatalogDbContext db, Guid deployment,
         long generation, IEnumerable<IExternalOperationOutputContract> registrations,
         IEnumerable<IProviderConfigurationCodec> codecs, CancellationToken token,
-        DurableActionAdmission? admission, PendingResult? pending, EvidencePurpose purpose, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, bool captureContinuity = false)
+        DurableActionAdmission? admission, PendingResult? pending, EvidencePurpose purpose, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, bool captureContinuity = false, GroupProofs? groupProofs = null, Action<ResourceContinuity.DirectOutputFacts>? captureDirectFacts = null,
+        VerifiedEmptyStage? submitEmpty = null, DeploymentGenerationRow? configurationRoot = null)
     {
         try
         {
-            var root = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
+            var root = configurationRoot ?? await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
             var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == deployment, token);
             if (root is null || owner is null || root.InternalEffects != (purpose == EvidencePurpose.InternalResourceStage) &&
                 !(root.InternalEffects && purpose == EvidencePurpose.Publication && InternalResourceStage.HasResourceOperations(root.Inputs(), DurableOperationGraphCodec.Decode(root.GraphJson)))) return null;
+            if (submitEmpty is not null)
+                root = submitEmpty.BindSubmitSource(db, root);
             var target = DurableOperationGraphCodec.Decode(root.GraphJson);
             if (pending is not null && (pending.Key.DeploymentId.ToString() != deployment.ToString() || pending.Key.Generation.Value != generation ||
                 target.Nodes.All(x => x.Id != pending.Key.OperationId))) return null;
@@ -78,7 +220,7 @@ internal static partial class DurableAggregateCompletion
             var resourceIds = (closure is null
                 ? target.Nodes.Select(x => x.ResourceId.Value).Concat(target.ReusedResources.Select(x => x.Resource.Value)).Concat(target.RetainedResources.Select(x => x.Resource.Value))
                 : target.Nodes.Where(x => closure.Contains(x.Id)).Select(x => x.ResourceId.Value)).Distinct(StringComparer.Ordinal).ToArray();
-            var currentManagement = await db.CurrentResourceManagement.AsNoTracking().Where(x => x.Deployment == deployment && resourceIds.Contains(x.Resource)).ToArrayAsync(token);
+            var currentManagement = resourceIds.Length == 0 ? [] : await db.CurrentResourceManagement.AsNoTracking().Where(x => x.Deployment == deployment && resourceIds.Contains(x.Resource)).ToArrayAsync(token);
             var sourceGenerations = target.ReusedResources.Concat(target.RetainedResources).Select(x => x.SourceGeneration).Append(generation).Distinct().ToArray();
             var historical = referenceHistory ? await db.ResourceManagement.AsNoTracking().Where(x => x.Deployment == deployment &&
                 resourceIds.Contains(x.Resource) && sourceGenerations.Contains(x.SourceGeneration) && x.Origin == ResourceOrigin.Referenced).ToArrayAsync(token) : [];
@@ -97,13 +239,36 @@ internal static partial class DurableAggregateCompletion
             if (closure is null && target.Baseline is not null && !InternalResourceStage.IsEmpty(root.Inputs(), target) &&
                 (root.InternalEffects || !DurableActionAdmission.IsExportConfigurationOnly(root.Inputs(), target)))
             {
-                if (!await ResourceContinuity.ValidateAsync(db, deployment, target, token, referenceHistory)) return null;
+                if (!await ResourceContinuity.ValidateAsync(db, deployment, target, token, referenceHistory, groupProofs: groupProofs)) return null;
                 if (captureContinuity && purpose == EvidencePurpose.InternalResourceStage && completedRead && !referenceHistory &&
-                    target.WorkloadUpdate is not null && target.Correction is null &&
+                    target.WorkloadUpdate is not null && !target.HasIncompleteSupersession &&
                     db.Database.CurrentTransaction is { } snapshot && snapshot.GetDbTransaction().IsolationLevel == IsolationLevel.RepeatableRead)
                     continuity = new(db, snapshot.TransactionId, deployment, generation, root.Fingerprint, root.GraphJson);
             }
-            var generations = closure is null ? target.ReusedResources.Concat(target.RetainedResources).Select(x => x.SourceGeneration).Append(generation).Distinct().ToArray() : [generation];
+            List<ResourceReadyResult>? directResults = null;
+            var directCredentials = new List<PreparedCredential>();
+            if (purpose != EvidencePurpose.Publication && pending is null && !referenceHistory && admission is not null &&
+                (ResourceContinuity.IsOrdinaryResourceUpdate(target) ||
+                    ResourceContinuity.IsCompletedReferenceRetirement(target) && target.WorkloadUpdate!.Document is { } retirement &&
+                    owner.DesiredGeneration == generation && retirement.TargetGeneration == generation &&
+                    (owner.AppliedGeneration == retirement.BaselineGeneration || owner.AppliedGeneration == generation) ||
+                 target.HasIncompleteSupersession && owner.DesiredGeneration == generation &&
+                    (owner.AppliedGeneration is null || owner.AppliedGeneration < generation)))
+            {
+                var targetInputs = root.Inputs();
+                var reservations = (await db.ProviderResourceReservations.AsNoTracking().Where(row => row.EnvironmentRecordId == root.EnvironmentRecordId &&
+                    row.ApplicationRecordId == root.ApplicationRecordId).ToArrayAsync(token)).Select(row =>
+                    new ProviderResourceReservation(ProviderInstanceId.Parse(row.ProviderInstanceId.ToString()), targetInputs.Environment,
+                        targetInputs.Revision.ApplicationRecordId, ManifestLocalId.Create(row.ResourceLocalId), row.Namespace, row.Value)).ToArray();
+                var results = new List<ResourceReadyResult>();
+                var direct = await ResourceContinuity.ValidateOrdinaryResourceOutputsAsync(db, deployment, target, registrations.ToArray(),
+                    codecs, admission, targetInputs, reservations, false, token, directCredentials, results, groupProofs: groupProofs, captureFacts: captureDirectFacts);
+                if (!direct) return null;
+                directResults = results;
+            }
+            var generations = closure is null && directResults is null
+                ? target.ReusedResources.Concat(target.RetainedResources).Select(x => x.SourceGeneration).Append(generation).Distinct().ToArray()
+                : [generation];
             if (generations.Any(x => x > generation)) return null;
             var sources = new List<ReadinessSource>();
             var contracts = registrations.ToArray();
@@ -122,9 +287,22 @@ internal static partial class DurableAggregateCompletion
                     graph.Nodes.Count + graph.ReusedResources.Count == 0 &&
                         !(row.InternalEffects ? InternalResourceStage.IsEmpty(inputs, graph) : DurableActionAdmission.IsResourceFreeStage(inputs, graph)))
                     return null;
-                var sourceRead = completedRead || number != generation && (target.Correction is not null || target.WorkloadUpdate is not null);
-                if (row.InternalEffects) _ = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, row, token) : sourceRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, row, token) : await InternalGenerationAuthority.RequireStageAsync(db, row, token, joinFrozen);
+                var sourceRead = completedRead || number != generation && (target.WorkloadUpdate is not null);
+                var verifiedSubmit = submitEmpty?.Matches(db, row, historical: false) == true;
+                if (submitEmpty is not null && !verifiedSubmit) return null;
+                var verified = ReferenceEquals(row, configurationRoot) ? row :
+                    !row.InternalEffects || verifiedSubmit ? null : referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, row, token) : sourceRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, row, token, groupProofs) : await InternalGenerationAuthority.RequireStageAsync(db, row, token);
                 if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != row.Fingerprint || admission is not null && !admission.Supports(graph)) return null;
+                // The current stage already checked its joined revision and full manifest.
+                // With no Resource nodes there is no provider contract to validate again.
+                if (verified is not null && number == generation && !referenceHistory && pending is null &&
+                    purpose == EvidencePurpose.InternalResourceStage && admission is not null && groupProofs is null &&
+                    VerifiedEmptyStage.IsOrdinaryEmpty(inputs, graph))
+                {
+                    if (verified.ApplicationRecordId != row.ApplicationRecordId || verified.RevisionNumber != row.RevisionNumber) return null;
+                    sources.Add(new(row, inputs, graph, graph.Nodes));
+                    continue;
+                }
                 var revision = await db.Revisions.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationRecordId == row.ApplicationRecordId && x.LocalRevisionNumber == row.RevisionNumber, token);
                 if (revision is null) return null;
                 var spec = NormalizedSnapshotCodec.Decode(revision.Snapshot, revision.InputApiVersion, revision.NormalizedModelVersion, revision.ApplicationId, revision.SnapshotFormatVersion);
@@ -187,15 +365,15 @@ internal static partial class DurableAggregateCompletion
                         ? matches is not [var validator] || node.RequiredOutput != validator.Identity
                         : matches.Length != 0 || node.RequiredOutput is not null) return null;
                 }
-                if (admission is not null && !await ValidateSourceGraphAsync(db, row, inputs, graph, typedCodecs, admission, token, completedRead, referenceHistory, joinFrozen)) return null;
+                if (admission is not null && !verifiedSubmit && !await ValidateSourceGraphAsync(db, row, inputs, graph, typedCodecs, admission, token, completedRead, referenceHistory, joinFrozen)) return null;
                 sources.Add(new(row, inputs, graph, selected));
             }
             var evidence = await ReadCurrentEvidenceAsync(db, deployment, generation, sources, contracts, typedCodecs, token,
                 pending, purpose, closure is not null, referenceHistory, snapshotProviderInputs);
             if (evidence is null) return null;
             return new(deployment, generation, root.Fingerprint, sources.AsReadOnly(),
-                new System.Collections.ObjectModel.ReadOnlyDictionary<string, Guid>(identities), evidence.Credentials,
-                purpose, evidence.Complete, evidence.Candidate, continuity);
+                new System.Collections.ObjectModel.ReadOnlyDictionary<string, Guid>(identities), evidence.Credentials.Concat(directCredentials).ToArray(),
+                purpose, evidence.Complete, evidence.Candidate, continuity, directResults);
         }
         catch (Exception error) when (error is InvalidDataException or ArgumentException or System.Text.Json.JsonException) { return null; }
     }
@@ -231,13 +409,15 @@ internal static partial class DurableAggregateCompletion
                 InternalResourceStage.IsInitialObservedAcquisition(source.Inputs, source.Graph)
                 ? await CaptureProviderValidationInputsAsync(db, source.Row, source.Inputs, token) : null;
             var ids = source.Nodes.Select(x => x.Id.Value).ToArray();
+            var bounded = boundedOperationSelection || source.Row.InternalEffects || source.Nodes.Count != source.Graph.Nodes.Count;
+            if (bounded && ids.Length == 0) continue;
             var operationsQuery = db.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == source.Row.Generation);
-            if (boundedOperationSelection || source.Row.InternalEffects || source.Nodes.Count != source.Graph.Nodes.Count) operationsQuery = operationsQuery.Where(x => ids.Contains(x.OperationId));
+            if (bounded) operationsQuery = operationsQuery.Where(x => ids.Contains(x.OperationId));
             var operations = await operationsQuery.OrderBy(x => x.OperationId).Take(source.Nodes.Count + 1).ToArrayAsync(token);
             var attemptIds = operations.Where(x => x.CurrentAttemptId is not null).Select(x => x.CurrentAttemptId!.Value).ToArray();
             var attempts = await db.DurableOperationAttempts.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == source.Row.Generation && attemptIds.Contains(x.AttemptId)).ToArrayAsync(token);
             var outputsQuery = db.OperationOutputs.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == source.Row.Generation);
-            if (boundedOperationSelection || source.Row.InternalEffects || source.Nodes.Count != source.Graph.Nodes.Count) outputsQuery = outputsQuery.Where(x => ids.Contains(x.OperationId));
+            if (bounded) outputsQuery = outputsQuery.Where(x => ids.Contains(x.OperationId));
             var outputs = await outputsQuery.OrderBy(x => x.OperationId).ThenBy(x => x.Contract).ThenBy(x => x.Key).Take(source.Nodes.Count + 1).ToArrayAsync(token);
             if (operations.Length != source.Nodes.Count || outputs.Any(x => source.Nodes.All(node => node.Id.Value != x.OperationId))) return null;
             foreach (var node in source.Nodes)
@@ -337,16 +517,41 @@ internal static partial class DurableAggregateCompletion
         return new(credentials.AsReadOnly(), complete, validatedCandidate);
     }
 
-    internal static async Task<bool> RecheckSubmitResourcesAsync(ManifestCatalogDbContext db, ReadinessMetadata frozen,
-        ResourcesReadyCheckpoint proof, IExternalOperationOutputContract[] contracts, IProviderConfigurationCodec[] codecs, CancellationToken token)
+    internal static async Task<bool> RecheckSubmitResourcesAsync(ManifestCatalogDbContext db, DeploymentGenerationRow bound, ReadinessMetadata frozen,
+        ResourcesReadyCheckpoint proof, IExternalOperationOutputContract[] contracts, IProviderConfigurationCodec[] codecs,
+        DurableActionAdmission admission, CancellationToken token)
     {
         var names = frozen.Management.Keys.ToArray();
-        var managed = await db.CurrentResourceManagement.AsNoTracking().Where(row => row.Deployment == frozen.Deployment && names.Contains(row.Resource)).ToArrayAsync(token);
+        var managed = names.Length == 0 ? [] : await db.CurrentResourceManagement.AsNoTracking().Where(row => row.Deployment == frozen.Deployment && names.Contains(row.Resource)).ToArrayAsync(token);
         if (managed.Length != names.Length || managed.Any(row => frozen.Management.GetValueOrDefault(row.Resource) != row.Id ||
-            !frozen.Sources.Any(source => source.Row.Generation == row.SourceGeneration && ResourceContinuity.HasAcquisitionAuthority(row, source.Inputs)))) return false;
-        var numbers = frozen.Sources.Select(item => item.Row.Generation).ToArray();
-        var sources = await db.DeploymentGenerations.AsNoTracking().Where(row => row.DeploymentId == frozen.Deployment && numbers.Contains(row.Generation)).ToArrayAsync(token);
-        if (sources.Length != numbers.Length || frozen.Sources.Any(item => sources.SingleOrDefault(row => row.Generation == item.Row.Generation) is not { } current ||
+            !(frozen.Sources.Any(source => source.Row.Generation == row.SourceGeneration && ResourceContinuity.HasAcquisitionAuthority(row, source.Inputs)) ||
+                frozen.DirectResults?.Any(result => result.ManagementId == row.Id && result.Resource == row.Resource && result.SourceGeneration == row.SourceGeneration) == true))) return false;
+        // The invocation has already recaptured this exact target under its owner lock in
+        // the same transaction. Compare it with the original frozen source alongside any
+        // distinct Resource source facts; never recapture the same accepted target again.
+        if (bound.DeploymentId != frozen.Deployment || bound.Generation != frozen.Generation ||
+            !frozen.Sources.Any(item => item.Row.Generation == bound.Generation)) return false;
+        if (frozen.DirectResults is { } original)
+        {
+            var graph = DurableOperationGraphCodec.Decode(bound.GraphJson);
+            var inputs = bound.Inputs();
+            if ((!ResourceContinuity.IsOrdinaryResourceUpdate(graph) && !ResourceContinuity.IsCompletedReferenceRetirement(graph) && !graph.HasIncompleteSupersession) || bound.Fingerprint != frozen.Fingerprint ||
+                frozen.Sources.Count != 1 || frozen.Sources[0].Row.GraphJson != bound.GraphJson) return false;
+            var reservations = (await db.ProviderResourceReservations.AsNoTracking().Where(row => row.EnvironmentRecordId == bound.EnvironmentRecordId &&
+                row.ApplicationRecordId == bound.ApplicationRecordId).ToArrayAsync(token)).Select(row =>
+                new ProviderResourceReservation(ProviderInstanceId.Parse(row.ProviderInstanceId.ToString()), inputs.Environment,
+                    inputs.Revision.ApplicationRecordId, ManifestLocalId.Create(row.ResourceLocalId), row.Namespace, row.Value)).ToArray();
+            var results = new List<ResourceReadyResult>();
+            var credentials = new List<PreparedCredential>();
+            if (await ResourceContinuity.ValidateOrdinaryResourceOutputsAsync(db, bound.DeploymentId, graph, contracts, codecs, admission,
+                inputs, reservations, false, token, credentials, results) != true) return false;
+            return SameResults(original, results) && SameResults(proof.Resources, results) &&
+                credentials.SequenceEqual(frozen.Credentials) && await CheckCredentialMetadataAsync(db, frozen, token);
+        }
+        var numbers = frozen.Sources.Where(item => item.Row.Generation != bound.Generation).Select(item => item.Row.Generation).ToArray();
+        var sources = numbers.Length == 0 ? [bound] : (await db.DeploymentGenerations.AsNoTracking()
+            .Where(row => row.DeploymentId == frozen.Deployment && numbers.Contains(row.Generation)).ToArrayAsync(token)).Append(bound).ToArray();
+        if (sources.Length != frozen.Sources.Count || frozen.Sources.Any(item => sources.SingleOrDefault(row => row.Generation == item.Row.Generation) is not { } current ||
             current.PlanId != item.Row.PlanId || current.Fingerprint != item.Row.Fingerprint || current.GraphJson != item.Row.GraphJson ||
             current.ConfigurationJson != item.Row.ConfigurationJson || current.ProviderInputsJson != item.Row.ProviderInputsJson ||
             current.EnvironmentRecordId != item.Row.EnvironmentRecordId || current.ApplicationRecordId != item.Row.ApplicationRecordId)) return false;
@@ -356,6 +561,14 @@ internal static partial class DurableAggregateCompletion
         return evidence is { Complete: true } && evidence.Credentials.SequenceEqual(frozen.Credentials) &&
             await CheckCredentialMetadataAsync(db, frozen, token);
     }
+
+    private static bool SameResults(IReadOnlyList<ResourceReadyResult> left, IReadOnlyList<ResourceReadyResult> right) =>
+        left.Count == right.Count && left.All(item => right.SingleOrDefault(other => other.ManagementId == item.ManagementId) is { } match &&
+            item.Resource == match.Resource && item.SourceGeneration == match.SourceGeneration && item.SourceFingerprint == match.SourceFingerprint &&
+            item.Retained == match.Retained && item.Reintroduced == match.Reintroduced && item.Operations.Count == match.Operations.Count &&
+            item.Operations.Zip(match.Operations).All(pair => pair.First.OperationId == pair.Second.OperationId &&
+                pair.First.AttemptId == pair.Second.AttemptId && pair.First.AttemptNumber == pair.Second.AttemptNumber &&
+                pair.First.RecoveryDecisionId == pair.Second.RecoveryDecisionId && pair.First.Outputs.SequenceEqual(pair.Second.Outputs)));
 
     internal static bool SamePublication(ReadinessMetadata before, ReadinessMetadata locked) =>
         before.Purpose == EvidencePurpose.Publication && locked.Purpose == EvidencePurpose.Publication &&
@@ -387,7 +600,7 @@ internal static partial class DurableAggregateCompletion
 
     // Only the reuse dispatch scope can supply exact pending current-stage proof.
     internal static async Task<bool> CheckCredentialMetadataAsync(ManifestCatalogDbContext db, ReadinessMetadata metadata,
-        IReadOnlySet<Guid>? pendingCurrentStages, CancellationToken token)
+        IReadOnlySet<Guid>? pendingCurrentStages, CancellationToken token, GroupProofs? groupProofs = null)
     {
         foreach (var credential in metadata.Credentials)
         {
@@ -397,9 +610,13 @@ internal static partial class DurableAggregateCompletion
         if (metadata.Purpose != EvidencePurpose.Publication)
             foreach (var source in metadata.Sources)
                 foreach (var request in source.Inputs.Acquisitions.Resources.Where(x => x.Credential is not null))
-                    if (!(source.Row.Generation == metadata.Generation && pendingCurrentStages?.Contains(request.Credential!.Id) == true) &&
-                        !await PostgreSqlApplicationCredentialReader.ConfirmImportedAsync(db, new(source.Inputs.Environment,
-                        source.Inputs.Revision.ApplicationRecordId, request.Resource), request.Credential!.Reference, token)) return false;
+                {
+                    if (source.Row.Generation == metadata.Generation && pendingCurrentStages?.Contains(request.Credential!.Id) == true) continue;
+                    var owner = new ManagedResourceKey(source.Inputs.Environment, source.Inputs.Revision.ApplicationRecordId, request.Resource);
+                    var group = groupProofs?.Values.SingleOrDefault(proof => proof.CoversCredentialOwner(owner));
+                    if (group is not null && !group.SharesCredentialSnapshot(db) ||
+                        !await PostgreSqlApplicationCredentialReader.ConfirmImportedAsync(db, owner, request.Credential!.Reference, token, group)) return false;
+                }
         return true;
     }
 
@@ -427,7 +644,9 @@ internal static partial class DurableAggregateCompletion
             if (slot?.Outcome != GeneratedCredentialOutcome.Existing || slot.Reference != credential.Output.Reference) return null;
         }
         return new(metadata.Deployment, metadata.Generation, metadata.Fingerprint,
-            new System.Collections.ObjectModel.ReadOnlyDictionary<long, string>(metadata.Sources.ToDictionary(x => x.Row.Generation, x => x.Row.Fingerprint)), metadata.Management, metadata.Credentials,
+            new System.Collections.ObjectModel.ReadOnlyDictionary<long, string>(metadata.Sources.Select(item => (Generation: item.Row.Generation, Fingerprint: item.Row.Fingerprint))
+                .Concat((metadata.DirectResults ?? []).Select(item => (Generation: item.SourceGeneration, Fingerprint: item.SourceFingerprint)))
+                .Distinct().ToDictionary(item => item.Generation, item => item.Fingerprint)), metadata.Management, metadata.Credentials,
             metadata.Candidate is not { } candidate ? null : new(candidate.Request.Key.Generation.Value, candidate.Request.Key.OperationId.Value,
                 candidate.Request.AttemptId, candidate.AttemptNumber, candidate.Request.Output?.Contract, candidate.Request.Output?.Key,
                 candidate.Request.Output is null ? null : ResourcesReadyCheckpointCodec.Hash(candidate.Request.Output.Payload)));

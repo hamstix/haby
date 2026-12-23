@@ -27,6 +27,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var create = new ConfiguredSubmissionFixture { DistinctOwnedUids = true };
         var identity = new IdentityFixture();
         var update = new UpdateSubmissionFixture();
+        var retirementProbe = new SupersededGenerationReads { MeasureRows = true };
         string? application = null;
         string? workerAssignment = null;
         JsonNode? installedManifest = null;
@@ -57,6 +58,13 @@ public sealed partial class DurableDeploymentPlanningTests
                 await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
                 using var channel = GrpcChannel.ForAddress(host.Urls.Single());
                 var client = OperatorTestCredentials.Client(channel);
+                var secrets = services.GetRequiredService<SecretAdministration>();
+                using var firstSecret = new SecretMaterial("fixture-before"u8.ToArray());
+                using var secondSecret = new SecretMaterial("fixture-after"u8.ToArray());
+                Assert.Equal(SecretOutcome.Created, (await secrets.CreateAsync(key, "profile-secret-before", Guid.NewGuid(),
+                    firstSecret, "tester", default, SecretPurpose.Configuration)).Outcome);
+                Assert.Equal(SecretOutcome.Created, (await secrets.CreateAsync(key, "profile-secret-after", Guid.NewGuid(),
+                    secondSecret, "tester", default, SecretPurpose.Configuration)).Outcome);
                 await ImportProfileAsync(client, "logging", 1, "normal", "/Logging", new JsonObject
                 { ["Level"] = "Information", ["TimeoutSeconds"] = 10 });
                 await ImportProfileAsync(client, "logging", 2, "debug", "/Logging", new JsonObject
@@ -104,6 +112,10 @@ public sealed partial class DurableDeploymentPlanningTests
         var priorDocuments = await catalog.ConfigurationDocuments.AsNoTracking().Where(row => row.DeploymentId == deployment &&
             row.Generation == priorGeneration).ToDictionaryAsync(row => row.Component, row => row.Id);
         Assert.Equal(2, priorDocuments.Count);
+        var priorApiPermission = await catalog.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.RevisionId == priorDocuments["api"]);
+        var priorWorkerPermission = await catalog.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.RevisionId == priorDocuments["worker"]);
+        Assert.Equal("Published", priorApiPermission.Status);
+        Assert.Equal("Published", priorWorkerPermission.Status);
         await ExpectDeliveryAsync(nextChannel, "worker", priorDocuments["worker"], "Information");
         await ExpectDeliveryAsync(nextChannel, "api", priorDocuments["api"], "Information");
         await ImportProfileAsync(current, "logging", 3, "trace", "/Logging", new JsonObject
@@ -198,17 +210,25 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.False(notReady.CurrentApplied);
         await ExpectDeliveryAsync(nextChannel, "api", priorDocuments["api"], "Information");
         update.PendingReadiness = false;
+        retirementProbe.MinimumGeneration = 1;
+        retirementProbe.MeasureInitialGeneration = true;
+        retirementProbe.Phase = "Wait";
+        retirementProbe.MeasureRetirement = true;
         var readyUpdate = await current.WaitGenerationAsync(new()
         {
             DeploymentId = successor.DeploymentId,
             Generation = successor.Generation,
             RequestId = "debug-profile-applied"
         });
+        retirementProbe.MeasureRetirement = false;
+        retirementProbe.MinimumGeneration = 0;
+        Console.WriteLine($"Retirement permission transaction: {Assert.Single(retirementProbe.RetirementTransactionRows)}.");
         Assert.True(readyUpdate.CurrentApplied, readyUpdate.Outcome + "/" + readyUpdate.CompletionReason);
         Assert.True(readyUpdate.RetirementCompleted);
         await ExpectDeliveryAsync(nextChannel, "api", updatedDocument.Id, "Debug");
         await ExpectDeliveryAsync(nextChannel, "worker", priorDocuments["worker"], "Information");
         await ExpectDeliveryAsync(nextChannel, "api", priorDocuments["api"], null);
+        await AssertRetiredMembershipAsync(successor.Generation, updatedDocument.Id);
         var api = await catalog.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment &&
             row.Component == "api" && row.Workload == "main");
         var apiOwned = await catalog.OwnedObjects.AsNoTracking().SingleAsync(row =>
@@ -252,6 +272,7 @@ public sealed partial class DurableDeploymentPlanningTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(resumed);
         using var resumedChannel = GrpcChannel.ForAddress(resumed.Urls.Single());
         var continuation = OperatorTestCredentials.Client(resumedChannel);
+        await ExpectDeliveryAsync(resumedChannel, "api", priorDocuments["api"], null);
         var submittedRestore = await continuation.SubmitGenerationAsync(reversion);
         Assert.True(submittedRestore.Outcome == "submitted", $"{submittedRestore.Outcome}/{submittedRestore.Stage}/{submittedRestore.Reason}");
         Assert.Equal(2, update.Writes);
@@ -280,7 +301,7 @@ public sealed partial class DurableDeploymentPlanningTests
         await ExpectDeliveryAsync(resumedChannel, "api", normal.Id, "Information");
         await ExpectDeliveryAsync(resumedChannel, "worker", priorDocuments["worker"], "Information");
         await ExpectDeliveryAsync(resumedChannel, "api", updatedDocument.Id, null);
-        kubernetes.AssertTokenReviewed(10);
+        kubernetes.AssertTokenReviewed(11);
         Assert.Equal(reversion.Generation, await catalog.ApplicationDeployments.AsNoTracking().Where(row => row.Id == deployment)
             .Select(row => row.AppliedGeneration).SingleAsync());
         Assert.Equal(2, update.Writes);
@@ -316,7 +337,7 @@ public sealed partial class DurableDeploymentPlanningTests
             row.Generation == refresh.Generation).ToArrayAsync());
 
         var workerScope = new JsonObject { ["kind"] = "component", ["applicationId"] = application, ["componentRef"] = "worker" };
-        await Choose(continuation, environmentKey, workerScope, "debug", "internal-target", workerAssignment);
+        var workerDebug = await Choose(continuation, environmentKey, workerScope, "debug", "internal-target", workerAssignment);
         var stale = await continuation.CreatePlanAsync(Proposal(refresh.Generation));
         Assert.Equal(PlanningStatus.Planned, stale.Status);
         await Choose(continuation, environmentKey, appScope, null, expectedToken: normalPin);
@@ -344,7 +365,114 @@ public sealed partial class DurableDeploymentPlanningTests
         await ExpectDeliveryAsync(resumedChannel, "worker", workerDocument.Id, "Debug");
         await ExpectDeliveryAsync(resumedChannel, "api", normal.Id, "Information");
         await ExpectDeliveryAsync(resumedChannel, "worker", priorDocuments["worker"], null);
-        kubernetes.AssertTokenReviewed(13);
+        kubernetes.AssertTokenReviewed(14);
+
+        // The same static contribution and image with a different exact secret
+        // changes only the worker's effective document.
+        await ImportProfileAsync(continuation, "logging", 4, "debug-secret", "/Logging", new JsonObject
+        { ["Level"] = "Debug", ["TimeoutSeconds"] = 20 }, secretName: "profile-secret-after");
+        await Choose(continuation, environmentKey, workerScope, "debug-secret", "internal-target", workerDebug);
+        var secretUpdate = await PlanAndExecuteAsync(workerUpdate.Generation);
+        var submittedSecret = await continuation.SubmitGenerationAsync(secretUpdate);
+        Assert.True(submittedSecret.Outcome == "submitted", submittedSecret.Reason);
+        Assert.Equal(1, submittedSecret.Progress.RetainedWorkloads);
+        Assert.Equal(4, update.Writes);
+        var readySecret = await continuation.WaitGenerationAsync(new()
+        {
+            DeploymentId = secretUpdate.DeploymentId,
+            Generation = secretUpdate.Generation,
+            RequestId = "worker-secret-applied"
+        });
+        Assert.True(readySecret.CurrentApplied, readySecret.CompletionReason);
+        var secretDocument = await catalog.ConfigurationDocuments.AsNoTracking().SingleAsync(row =>
+            row.DeploymentId == deployment && row.Generation == secretUpdate.Generation);
+        Assert.Equal("worker", secretDocument.Component);
+        Assert.NotEqual(workerDocument.Id, secretDocument.Id);
+        await ExpectDeliveryAsync(resumedChannel, "worker", secretDocument.Id, "Debug", "fixture-after");
+        await ExpectDeliveryAsync(resumedChannel, "api", normal.Id, "Information");
+        await ExpectDeliveryAsync(resumedChannel, "worker", workerDocument.Id, null);
+        kubernetes.AssertTokenReviewed(17);
+        Assert.Equal("submitted", (await continuation.SubmitGenerationAsync(secretUpdate)).Outcome);
+        Assert.Equal(4, update.Writes);
+        Assert.Equal(2, create.Writes);
+
+        // Explicit revocation independently denies a still-current revision before any cleanup.
+        var livePermission = await catalog.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.RevisionId == secretDocument.Id);
+        var liveOriginal = InternalRuntimePublication.ReadReceipt(await catalog.RuntimePublicationReceipts.AsNoTracking().SingleAsync(row => row.RequestKey == livePermission.LastRequest));
+        Assert.Equal("Published", livePermission.Status);
+        var explicitRevoke = await resumed.Services.GetRequiredService<InternalRuntimePublication>().ApplyAsync(liveOriginal.Request with
+        {
+            Key = "worker-current-explicit-revoke",
+            Operation = RuntimePublicationOperation.RevokePermission,
+            ExpectedToken = livePermission.ConcurrencyToken,
+            Origin = null
+        }, default);
+        Assert.Equal(RuntimePublicationOutcome.Revoked, explicitRevoke.Receipt.Outcome);
+        await ExpectDeliveryAsync(resumedChannel, "worker", secretDocument.Id, null);
+        await ExpectDeliveryAsync(resumedChannel, "api", normal.Id, "Information");
+        Assert.True(await catalog.ApplicationDeployments.AsNoTracking().AnyAsync(row => row.Id == deployment &&
+            row.AppliedGeneration == secretUpdate.Generation && row.DesiredGeneration == secretUpdate.Generation));
+        kubernetes.AssertTokenReviewed(19);
+
+        async Task AssertRetiredMembershipAsync(long generation, Guid currentDocument)
+        {
+            var owner = await catalog.ApplicationDeployments.AsNoTracking().SingleAsync(row => row.Id == deployment);
+            Assert.Equal(generation, owner.AppliedGeneration);
+            Assert.Equal(generation, owner.DesiredGeneration);
+            var accepted = await catalog.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment && row.Generation == generation);
+            var transition = DurableOperationGraphCodec.Decode(accepted.GraphJson).WorkloadUpdate!.Document;
+            var obsolete = Assert.Single(transition.ObsoletePublications);
+            Assert.Equal(priorApiPermission.Id, obsolete.Permission);
+            Assert.Contains(transition.RetainedPublications, item => item.Permission == priorWorkerPermission.Id);
+            Assert.True(await catalog.GenerationStageCheckpoints.AsNoTracking().AnyAsync(row => row.DeploymentId == deployment &&
+                row.Generation == generation && row.Stage == UpdateRetirementCompletion.Started));
+            _ = await InitialRetirementCompletion.RequireProofAsync(catalog, accepted, default);
+            var originalRow = await catalog.RuntimePublicationReceipts.AsNoTracking().SingleAsync(row => row.RequestKey == priorApiPermission.LastRequest);
+            var original = InternalRuntimePublication.ReadReceipt(originalRow);
+            var retired = await catalog.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.Id == priorApiPermission.Id);
+            var revoke = InternalRuntimePublication.ReadReceipt(await catalog.RuntimePublicationReceipts.AsNoTracking().SingleAsync(row => row.RequestKey == retired.LastRequest));
+            Assert.Equal(UpdateRetirementCompletion.Key(accepted, retired.Id), revoke.Request.Key);
+            Assert.Equal(RuntimePublicationOperation.RevokePermission, revoke.Request.Operation);
+            Assert.Equal(RuntimePublicationOutcome.Revoked, revoke.Outcome);
+            Assert.Equal(priorApiPermission.ConcurrencyToken, revoke.Request.ExpectedToken);
+            Assert.Equal(original.After, revoke.Before);
+            Assert.Equal(InternalRuntimePublication.PermissionState(retired), revoke.After);
+            Assert.Equal("Revoked", retired.Status);
+            var currentPermission = await catalog.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.RevisionId == currentDocument);
+            Assert.True(await catalog.ConfigurationDocuments.AsNoTracking().AnyAsync(row => row.Id == priorApiPermission.RevisionId));
+            Assert.True(await catalog.WorkloadConfigurationRecipients.AsNoTracking().AnyAsync(row => row.RevisionId == priorApiPermission.RevisionId));
+
+            // A rollback-only fault restores just the original mutable grant state. The
+            // actual Applied owner, immutable origin, receipt, document and recipient remain.
+            await using var fault = await next.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+            Assert.StartsWith("haby_plan_", fault.Database.GetDbConnection().Database, StringComparison.Ordinal);
+            await using var transaction = await fault.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            try
+            {
+                await DurableAggregateCompletion.LockAsync(fault, deployment, default);
+                Assert.True(await fault.ApplicationDeployments.AsNoTracking().AnyAsync(row => row.Id == deployment &&
+                    row.AppliedGeneration == generation && row.DesiredGeneration == generation));
+                Assert.Equal(1, await fault.RuntimeConfigurationPermissions.Where(row => row.Id == retired.Id && row.BindingId == retired.BindingId &&
+                    row.RevisionId == retired.RevisionId && row.ConcurrencyToken == retired.ConcurrencyToken && row.LastRequest == retired.LastRequest && row.Status == "Revoked")
+                    .ExecuteUpdateAsync(set => set.SetProperty(row => row.Status, priorApiPermission.Status)
+                        .SetProperty(row => row.ConcurrencyToken, priorApiPermission.ConcurrencyToken)
+                        .SetProperty(row => row.ChangedBy, priorApiPermission.ChangedBy).SetProperty(row => row.ChangedAt, priorApiPermission.ChangedAt)
+                        .SetProperty(row => row.LastRequest, priorApiPermission.LastRequest)));
+                var published = await fault.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.Id == retired.Id);
+                Assert.Equal(original.After, InternalRuntimePublication.PermissionState(published));
+                Assert.Equal(priorApiPermission.OriginPayload, published.OriginPayload);
+                Assert.Equal("Published", published.Status);
+                Assert.Equal("Prepared", await fault.RuntimeIdentityBindings.AsNoTracking().Where(row => row.Id == published.BindingId).Select(row => row.Status).SingleAsync());
+                Assert.Null(await RuntimePublicationAuthorization.AuthorizeInSnapshotAsync(fault, published.BindingId, published.RevisionId, default));
+                Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeInSnapshotAsync(fault, priorWorkerPermission.BindingId, priorWorkerPermission.RevisionId, default));
+                Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeInSnapshotAsync(fault, currentPermission.BindingId, currentPermission.RevisionId, default));
+            }
+            finally { await transaction.RollbackAsync(); }
+            var restored = await catalog.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.Id == retired.Id);
+            Assert.Equal(revoke.After, InternalRuntimePublication.PermissionState(restored));
+            Assert.Equal(originalRow.Payload, await catalog.RuntimePublicationReceipts.AsNoTracking().Where(row => row.Id == originalRow.Id).Select(row => row.Payload).SingleAsync());
+            _ = await InitialRetirementCompletion.RequireProofAsync(catalog, accepted, default);
+        }
 
         async Task<GenerationRequest> PlanAndExecuteAsync(long baseline)
         {
@@ -366,7 +494,7 @@ public sealed partial class DurableDeploymentPlanningTests
             ExpectedGeneration = generation
         };
 
-        async Task ExpectDeliveryAsync(GrpcChannel deliveryChannel, string component, Guid document, string? expectedLevel)
+        async Task ExpectDeliveryAsync(GrpcChannel deliveryChannel, string component, Guid document, string? expectedLevel, string expectedSecret = "fixture-before")
         {
             var workload = await catalog.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment &&
                 row.Component == component && row.Workload == "main");
@@ -393,11 +521,15 @@ public sealed partial class DurableDeploymentPlanningTests
             var logging = json.RootElement.GetProperty("Logging"u8);
             Assert.Equal(expectedLevel, logging.GetProperty("Level"u8).GetString());
             Assert.Equal(expectedLevel == "Debug" ? 20 : 10, logging.GetProperty("TimeoutSeconds"u8).GetInt32());
+            Assert.Equal(expectedSecret, logging.GetProperty("Password"u8).GetString());
             Assert.Equal("preserved", json.RootElement.GetProperty("Annotation"u8).GetString());
         }
 
         void Compose(IServiceCollection services)
         {
+            services.Remove(Assert.Single(services, registration => registration.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService) &&
+                registration.ImplementationType == typeof(DirectPlanExpiryService)));
+            services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(retirementProbe));
             services.Remove(Assert.Single(services, registration =>
                 registration.ServiceType == typeof(IProviderPreflightHandler) && registration.ImplementationType == typeof(KubernetesPreflightHandler)));
             services.AddInternalKubernetesFixturePreflight(provider => new InternalKubernetesFixturePreflight(
@@ -419,7 +551,7 @@ public sealed partial class DurableDeploymentPlanningTests
         };
 
         static async Task ImportProfileAsync(ManifestOperator.ManifestOperatorClient client, string profile, int revision,
-            string variant, string path, JsonNode value)
+            string variant, string path, JsonNode value, string secretName = "profile-secret-before")
         {
             var document = new JsonObject
             {
@@ -434,6 +566,12 @@ public sealed partial class DurableDeploymentPlanningTests
                     }
                 }
             };
+            if (profile == "logging")
+                document["spec"]!["staticContributions"]!["settings"]!["secretProjections"] = new JsonArray(new JsonObject
+                {
+                    ["path"] = "/Password", ["format"] = "string",
+                    ["secretRef"] = new JsonObject { ["name"] = secretName, ["version"] = 1 }
+                });
             Assert.Equal(ProfileStatus.Created, (await client.ImportProfileAsync(new()
             { Payload = ByteString.CopyFromUtf8(document.ToJsonString()) })).Status);
         }

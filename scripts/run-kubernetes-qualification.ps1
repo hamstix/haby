@@ -409,6 +409,23 @@ try {
             'FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'){
             $record.Add('FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.')
         }
+        if(!$ProbeStockTls -and !$DeploymentKernel -and !$DurableActions -and !$ConfiguredDeployment -and
+            $result.Output -is [string] -and [Text.Encoding]::UTF8.GetByteCount($result.Output) -le 1048576){
+            # Only exact completed boundaries from the plain rehearsal. Never copy child output.
+            $observed=[Collections.Generic.HashSet[string]]::new([string[]]($result.Output -split '\r?\n'),[StringComparer]::Ordinal)
+            $boundaries=[ordered]@{
+                'PASS F bearer authenticated identity'='bearer'
+                'PASS adoption real API defaulting, exact identities and read-only replay'='adoption-defaulting'
+                'PASS adoption metadata-only takeover, lost response observation, dependencies and same-UID target'='takeover'
+                'PASS named network exact selector proof and competing scaled-zero refusal'='named-selector'
+                'PASS named network mixed acquisition and exact assigned IP headless identity and route'='named-acquired'
+                'PASS named network conditional update and adopted Service retirement retain Deployment template'='named-updated'
+                'PASS D bound identity'='bound-identity'
+            }
+            foreach($key in $boundaries.Keys){
+                if($observed.Contains($key)){$record.Add('Diagnostic rehearsal: '+$boundaries[$key])}
+            }
+        }
         $reason='nonzero';throw 'Harness failed.'
     }
     if($AdoptionMigration){

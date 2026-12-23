@@ -10,11 +10,18 @@ internal sealed record InternalActionContext(DurableOperationKey Key, DurablePla
     InternalPreparedRuntime? Runtime = null, InternalUpdatePreparation? Update = null, DurableActionPayload? Adoption = null, IReadOnlyDictionary<string, string>? AdoptionReceipts = null,
     WorkloadAdoptionMember? RetainedAdoption = null)
 {
+    internal ConfirmedWorkloadFact? ConfirmedFact { get; init; }
     internal string ActionMember { get; init; } = "";
     internal WorkloadCompanionUpdate? CompanionUpdate { get; init; }
     internal IReadOnlyList<string>? ReferenceRemovals { get; init; }
     internal IReadOnlyList<string>? ReferenceReintroductions { get; init; }
     internal WorkloadMaintenanceBaseline? MaintenanceTarget { get; init; }
+}
+// Constructed from an exact, protected Applied or submitted member fact, after terminal evidence validation.
+internal sealed record ConfirmedWorkloadFact(DurableOperationKey Operation, Guid ManagedIdentity, Guid Marker, string Intent, string Receipt)
+{
+    internal WorkloadUpdateObject[]? CurrentCompanions { get; init; }
+    internal WorkloadMaintenanceBaseline? Maintenance { get; init; }
 }
 internal sealed record InternalUpdatePreparation(InternalActionContext Original, DurableActionPayload Delta, string Intent, string Receipt,
     InternalCorrectiveUpdateOrigin? Correction = null, InternalWorkloadReplacementOrigin? Replacement = null,
@@ -23,7 +30,7 @@ internal sealed record InternalWorkloadReplacementOrigin(long ReplacedDesiredGen
 // Catalog-derived origin for a confirmed member of an explicitly superseded incomplete
 // generation. This is never accepted from an RPC or substituted for the original receipt.
 internal sealed record InternalCorrectiveUpdateOrigin(long ExpectedDesired, string InventoryFingerprint, string ConfirmedIdentity,
-    CorrectiveDocumentDelta? Document = null, CorrectiveSelectionDelta? Selection = null);
+    CorrectivePhysicalWorkloadFact Physical, CorrectiveDocumentDelta? Document = null, CorrectiveSelectionDelta? Selection = null);
 internal enum InternalActionOutcome { Confirmed, Uncertain, Refused, Unavailable, NotConfirmed }
 internal sealed record InternalActionResult(InternalActionOutcome Outcome, string Code, string? Receipt = null);
 
@@ -82,5 +89,8 @@ internal sealed record InternalManagedTarget(string Contract, int Format, string
 internal sealed record InternalIdentityConfirmation(string Role, string InventoryContract, int Format,
     string InventoryPayload, string Authenticator, string Audience, string ValidationContract, string ValidationPayload);
 internal sealed record InternalPreparedRuntime(Guid Binding, string Audience, string IdentityContract, string IdentityReceipt,
-    IReadOnlyDictionary<ManifestLocalId, ConfigurationDocumentRevisionId> Documents);
+    IReadOnlyDictionary<ManifestLocalId, ConfigurationDocumentRevisionId> Documents)
+{
+    internal IReadOnlyList<WorkloadUpdatePublication>? RetainedPublications { get; init; }
+}
 internal sealed record InternalObjectConfirmation(string Role, string Contract, int Format, string Payload, string Identity);

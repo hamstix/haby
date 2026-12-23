@@ -52,6 +52,8 @@ internal sealed partial class InternalDurableActions
         Trace(UpdateCompletionStage.Begin);
         var source = call.Set.Source;
         var inventory = UpdateRetirementCompletion.Inputs(source);
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var inputs = source.Inputs();
         var observations = new List<RetirementRecipient>();
         var remainingCalls = options.MaximumCalls;
         long retainedEvidenceBytes = 0;
@@ -91,64 +93,71 @@ internal sealed partial class InternalDurableActions
         var appliedReason = inactive.Length == 0 ? "applied" : "applied-with-inactive-workload";
         if (!await ObserveConfirmedCompanionsAsync(source, remainingCalls, rollout.ReadTimeoutMilliseconds, token))
             return await CloseUpdateAsync(result with { Ready = false, CompletionReason = "prerequisite-incomplete" });
-        using var reuse = await VerifyReuseAsync(new(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
-            DeploymentGeneration.Create(source.Generation), OperationId.Create("reuse-update")), token, historical: true);
-        RequireReuse(reuse);
-        ReadyProof fresh;
-        await using (var db = await contexts.CreateDbContextAsync(token))
+        // The ordinary completed observation has no retirement work to start or
+        // resume. Its final locked decision verifies every completion prerequisite.
+        var ordinaryNoRetirement = graph.WorkloadUpdate!.Document is
+        { Applied: not null, ReplacedDesiredGeneration: null, SupersededIncomplete: null, ReferenceReintroductions: null } &&
+            inventory.ObsoletePublications.Length == 0 && inventory.ReferenceRetirements.Length == 0 &&
+            graph.Baseline is { ConfirmedImportGeneration: null } && graph.Nodes.Count == 0 && graph.RetainedResources.Count == 0 &&
+            graph.ReusedResources.All(item => !item.Reintroduced) && inputs.Configuration!.Connections.All(item => item.Replacement is null) &&
+            call.Set.Checkpoint is not null && result.SavedReady is not null && result.Ready && call.Set.Members.Length == inventory.MemberCount;
+        if (!ordinaryNoRetirement)
         {
-            await using var tx = await db.Database.BeginTransactionAsync(token);
-            await DurableAggregateCompletion.LockAsync(db, source.DeploymentId, token);
-            var current = await RequireUpdateClosureAsync(db, call, token, reuse);
-            Trace(UpdateCompletionStage.FreshSamples);
-            fresh = await FreshUpdateProofAsync(db, call, current, token);
-            var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == source.DeploymentId, token);
-            if (owner.AppliedGeneration == source.Generation)
+            using var reuse = await VerifyReuseAsync(new(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
+                DeploymentGeneration.Create(source.Generation), OperationId.Create("reuse-update")), token, historical: true);
+            RequireReuse(reuse);
+            await using (var db = await contexts.CreateDbContextAsync(token))
             {
-                var proof = await InitialRetirementCompletion.RequireProofAsync(db, source, token);
-                result = result with { Applied = true, Retirement = proof.Id, AppliedGeneration = source.Generation, CompletionReason = appliedReason };
-                Trace(UpdateCompletionStage.CloseRequest);
-                await CloseRequestAsync(db, call.Request, result, token); await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested();
-                await tx.CommitAsync(CancellationToken.None); return result;
+                await using var tx = await db.Database.BeginTransactionAsync(token);
+                var (current, _) = await RequireUpdateClosureAsync(db, call, token, reuse);
+                Trace(UpdateCompletionStage.FreshSamples);
+                var fresh = await FreshUpdateProofAsync(db, call, current, token);
+                var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == source.DeploymentId, token);
+                if (owner.AppliedGeneration == source.Generation)
+                {
+                    var proof = await InitialRetirementCompletion.RequireProofAsync(db, source, token);
+                    result = result with { Applied = true, Retirement = proof.Id, AppliedGeneration = source.Generation, CompletionReason = appliedReason };
+                    Trace(UpdateCompletionStage.CloseRequest);
+                    await CloseRequestAsync(db, call.Request, result, token); await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested();
+                    await tx.CommitAsync(CancellationToken.None); return result;
+                }
+                if (inventory.ReferenceRetirements.Length > 0 &&
+                    !await ReferenceRetirementAuthority.CanCloseAsync(db, source, inventory.ReferenceRetirements, Now(), token))
+                    return await BlockReferenceRetirementAsync(db, tx, owner.AppliedGeneration);
+                if (inventory.ObsoletePublications.Length > 0 && !await db.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == source.DeploymentId &&
+                    x.Generation == source.Generation && x.Stage == UpdateRetirementCompletion.Started, token))
+                {
+                    var start = new RetirementStart(1, source.DeploymentId, source.Generation, inventory.Fingerprint, fresh, call.Request.Request, observations.ToArray());
+                    Trace(UpdateCompletionStage.RetirementStart);
+                    await CheckpointAsync(db, source, UpdateRetirementCompletion.Started,
+                        JsonSerializer.Serialize(start, UpdateCompletionMetadata.Default.RetirementStart), token);
+                    await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
+                }
             }
-            if (inventory.ReferenceRetirements.Length > 0 &&
-                !await ReferenceRetirementAuthority.CanCloseAsync(db, source, inventory.ReferenceRetirements, Now(), token))
-                return await BlockReferenceRetirementAsync(db, tx, owner.AppliedGeneration);
-            if (inventory.ObsoletePublications.Length > 0 && !await db.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == source.DeploymentId &&
-                x.Generation == source.Generation && x.Stage == UpdateRetirementCompletion.Started, token))
+            if (inventory.ObsoletePublications.Length > 0) fault?.Invoke(InternalActionFault.AfterRetirementStart);
+            foreach (var obsolete in inventory.ObsoletePublications)
             {
-                var start = new RetirementStart(1, source.DeploymentId, source.Generation, inventory.Fingerprint, fresh, call.Request.Request, observations.ToArray());
-                Trace(UpdateCompletionStage.RetirementStart);
-                await CheckpointAsync(db, source, UpdateRetirementCompletion.Started,
-                    JsonSerializer.Serialize(start, UpdateCompletionMetadata.Default.RetirementStart), token);
+                token.ThrowIfCancellationRequested();
+                await using var db = await contexts.CreateDbContextAsync(token);
+                await using var tx = await db.Database.BeginTransactionAsync(token);
+                var (_, target) = await RequireUpdateClosureAsync(db, call, token, reuse, obsolete);
+                Trace(UpdateCompletionStage.Revoke);
+                await RetirePermissionAsync(db, source, target ?? throw new InvalidDataException("Obsolete permission missing."), JsonSerializer.Deserialize(call.Request.InputJson, RolloutMetadata.Default.RolloutRequest)!.Actor, token);
                 await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
+                fault?.Invoke(InternalActionFault.AfterRetirementPermission);
             }
-        }
-        if (inventory.ObsoletePublications.Length > 0) fault?.Invoke(InternalActionFault.AfterRetirementStart);
-        foreach (var obsolete in inventory.ObsoletePublications)
-        {
-            token.ThrowIfCancellationRequested();
-            await using var db = await contexts.CreateDbContextAsync(token);
-            await using var tx = await db.Database.BeginTransactionAsync(token);
-            await DurableAggregateCompletion.LockAsync(db, source.DeploymentId, token);
-            _ = await RequireUpdateClosureAsync(db, call, token, reuse);
-            Trace(UpdateCompletionStage.Revoke);
-            await RetirePermissionAsync(db, source, obsolete, JsonSerializer.Deserialize(call.Request.InputJson, RolloutMetadata.Default.RolloutRequest)!.Actor, token);
-            await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
-            fault?.Invoke(InternalActionFault.AfterRetirementPermission);
         }
         fault?.Invoke(InternalActionFault.BeforeUpdateApplied);
-        reuse.Dispose();
         using var finalReuse = await VerifyReuseAsync(new(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
             DeploymentGeneration.Create(source.Generation), OperationId.Create("reuse-update-applied")), token, historical: true);
         RequireReuse(finalReuse);
+        var retainedObservation = await RetainedWorkloadObservation.ObserveAsync(contexts, inputs, graph, handlers, typedCodecs, accepted: true, token);
         await using (var db = await contexts.CreateDbContextAsync(token))
         {
             await using var tx = await db.Database.BeginTransactionAsync(token);
-            await DurableAggregateCompletion.LockAsync(db, source.DeploymentId, token);
-            var current = await RequireUpdateClosureAsync(db, call, token, finalReuse);
+            var (current, _) = await RequireUpdateClosureAsync(db, call, token, finalReuse);
             Trace(UpdateCompletionStage.FreshSamples);
-            fresh = await FreshUpdateProofAsync(db, call, current, token);
+            var fresh = await FreshUpdateProofAsync(db, call, current, token);
             var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == source.DeploymentId, token);
             if (owner.AppliedGeneration == source.Generation)
             {
@@ -159,17 +168,19 @@ internal sealed partial class InternalDurableActions
                 await tx.CommitAsync(CancellationToken.None); return result;
             }
             if (owner.AppliedGeneration != inventory.PriorApplied) throw new InvalidDataException("Update expected Applied changed.");
+            await RetainedWorkloadObservation.RequireRuntimeMatchAsync(db, retainedObservation, owner, inputs, graph, token);
             if (inventory.ReferenceRetirements.Length > 0 &&
                 !await ReferenceRetirementAuthority.CanCloseAsync(db, source, inventory.ReferenceRetirements, Now(), token))
                 return await BlockReferenceRetirementAsync(db, tx, owner.AppliedGeneration);
             var resourceProof = await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true)
                 ?? throw new InvalidDataException("Exact Resource-stage evidence unavailable.");
-            var resources = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Id == resourceProof.Id && x.Stage == "ResourcesReady", token);
+            var resources = await DurableAggregateCompletion.ReadExactResourceCheckpointAsync(db, resourceProof, token)
+                ?? throw new InvalidDataException("Exact Resource checkpoint unavailable.");
             var submitted = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == current.Checkpoint, token);
             var ready = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == result.SavedReady, token);
             Trace(UpdateCompletionStage.Publications);
             var publications = await InitialRetirementCompletion.PublicationsAsync(db, source, token);
-            if (DurableOperationGraphCodec.Decode(source.GraphJson).Correction is not null) await CaptureCorrectiveCompletionObjectsAsync(db, current, token);
+            if (graph.HasIncompleteSupersession) await CaptureCorrectiveCompletionObjectsAsync(db, current, token);
             else await UpdateRetirementCompletion.CaptureObjectsAsync(db, source, Now(), token);
             var proof = new InitialCompletionProof(1, Guid.CreateVersion7(), source.DeploymentId, source.Generation, source.PlanId,
                 source.Fingerprint, inventory.Fingerprint, inventory.PriorApplied, resources.Id, resources.EvidenceFingerprint,
@@ -188,21 +199,22 @@ internal sealed partial class InternalDurableActions
             }
             var json = JsonSerializer.Serialize(proof, InitialCompletionMetadata.Default.InitialCompletionProof);
             if (System.Text.Encoding.UTF8.GetByteCount(json) > 2097152) throw new InvalidDataException("Update completion exceeds checkpoint bound.");
+            var appliedMemberCount = await AppliedMemberFacts.PublishAsync(db, source, owner.AppliedGeneration, current.Members.Select(member => member.Origin).ToArray(), token);
             db.GenerationStageCheckpoints.Add(new()
             {
                 Id = proof.Id,
                 DeploymentId = source.DeploymentId,
                 Generation = source.Generation,
                 Stage = InitialRetirementCompletion.Stage,
-                FormatVersion = 1,
+                FormatVersion = 2,
+                AppliedMemberCount = appliedMemberCount,
                 InputFingerprint = source.Fingerprint,
                 EvidenceJson = json,
                 EvidenceFingerprint = ResourcesReadyCheckpointCodec.Hash(json),
                 ConfirmedAt = proof.At
             });
-            var applyInputs = source.Inputs();
-            if (applyInputs.Providers.Declaration.Spec.Exports.Count > 0)
-                await ApplicationExportDependencies.LockAsync(db, applyInputs.Environment, token);
+            if (inputs.Providers.Declaration.Spec.Exports.Count > 0)
+                await ApplicationExportDependencies.LockAsync(db, inputs.Environment, token);
             token.ThrowIfCancellationRequested();
             Trace(UpdateCompletionStage.AppliedCas);
             if (await db.ApplicationDeployments.Where(x => x.Id == source.DeploymentId && x.DesiredGeneration == source.Generation &&
@@ -210,7 +222,7 @@ internal sealed partial class InternalDurableActions
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.AppliedGeneration, source.Generation).SetProperty(x => x.ConcurrencyToken, x => x.ConcurrencyToken + 1), token) != 1)
                 throw new InvalidDataException("Update Applied compare-and-swap failed.");
             if (inventory.ReferenceRetirements.Length > 0)
-                await ReferenceRetirementAuthority.CloseAsync(db, source, inventory.ReferenceRetirements, token);
+                await ReferenceRetirementAuthority.CloseAsync(db, source, inventory.ReferenceRetirements, proof, ResourcesReadyCheckpointCodec.Hash(json), token);
             result = result with { Applied = true, Retirement = proof.Id, AppliedGeneration = source.Generation, CompletionReason = appliedReason };
             Trace(UpdateCompletionStage.CloseRequest);
             await CloseRequestAsync(db, call.Request, result, token); await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested();
@@ -241,8 +253,12 @@ internal sealed partial class InternalDurableActions
         }
     }
 
-    private async Task<SubmittedSet> RequireUpdateClosureAsync(ManifestCatalogDbContext db, ObservationCall call, CancellationToken token, ResourceReuseValidationResult verification)
+    private sealed record RevokeTarget(WorkloadUpdatePublication Publication, RuntimeConfigurationPermissionRow Permission, RuntimeIdentityBindingRow Binding, bool Retired);
+
+    private async Task<(SubmittedSet Set, RevokeTarget? Target)> RequireUpdateClosureAsync(ManifestCatalogDbContext db, ObservationCall call,
+        CancellationToken token, ResourceReuseValidationResult verification, WorkloadUpdatePublication? selected = null)
     {
+        await DurableAggregateCompletion.LockAsync(db, call.Set.Source.DeploymentId, token);
         Trace(UpdateCompletionStage.ClosureSource);
         var source = await InternalGenerationAuthority.RequireStageReadAsync(db, call.Set.Source, token);
         var inventory = UpdateRetirementCompletion.Inputs(source);
@@ -253,45 +269,27 @@ internal sealed partial class InternalDurableActions
         {
             await RequireReuseTransitionAsync(db, source.DeploymentId, source.Generation, token, verification);
             var frozen = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members;
-            if (frozen is not null)
+            if (inventory.PriorApplied is null)
             {
-                var currentMaintenance = await CaptureMaintenanceBaselinesAsync(db, owner.Id, inventory.PriorApplied ?? throw new InvalidDataException("Applied maintenance baseline unavailable."), token);
-                if (frozen.Any(member => member.Maintenance != currentMaintenance.GetValueOrDefault(member.ManagedIdentity)))
-                    throw new InvalidDataException("Workload maintenance authority changed.");
+                // A superseded initial submission may have confirmed actions but
+                // has never had an Applied owner eligible for maintenance.
+                if (frozen is null || frozen.Any(member => member.Maintenance is not null) ||
+                    await db.WorkloadMaintenanceRequests.AsNoTracking().AnyAsync(row => row.DeploymentId == owner.Id, token))
+                    throw new InvalidDataException("Unexpected maintenance before first Applied.");
             }
+            else if (frozen is not null)
+                await RequireMaintenanceBaselinesAsync(db, owner.Id, inventory.PriorApplied.Value, frozen, token);
         }
         Trace(UpdateCompletionStage.CaptureSubmitted);
-        var set = await CaptureSubmittedAsync(db, source, token, completedRead: true);
+        var set = await CaptureLockedUpdateAsync(db, source, token);
         if (set.Members.Length != inventory.MemberCount || set.Members.Any(x => call.Set.Members.Single(m => m.Subject == x.Subject).Attempt.Id != x.Attempt.Id))
             throw new InvalidDataException("Update attempts changed.");
         Trace(UpdateCompletionStage.ObsoleteProgress);
-        foreach (var obsolete in inventory.ObsoletePublications)
-        {
-            var permission = await db.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(x => x.Id == obsolete.Permission, token);
-            var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == obsolete.Binding, token);
-            var original = await db.RuntimePublicationReceipts.AsNoTracking().SingleAsync(x => x.RequestKey == obsolete.Request, token);
-            var published = InternalRuntimePublication.ReadReceipt(original);
-            if (permission.BindingId != obsolete.Binding || permission.RevisionId != obsolete.Revision || binding.Status != "Prepared" || binding.ConcurrencyToken != obsolete.BindingToken ||
-                published.Id != obsolete.Receipt || published.Outcome != RuntimePublicationOutcome.Published || published.After?.Token != obsolete.PermissionToken ||
-                ResourcesReadyCheckpointCodec.Hash(original.Payload) != obsolete.ReceiptHash) throw new InvalidDataException("Obsolete inventory changed.");
-            var retired = await db.RuntimePublicationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.RequestKey == UpdateRetirementCompletion.Key(source, obsolete.Permission), token);
-            if (retired is null)
-            {
-                if (published.After != InternalRuntimePublication.PermissionState(permission)) throw new InvalidDataException("Unretired publication changed.");
-            }
-            else
-            {
-                var progress = InternalRuntimePublication.ReadReceipt(retired);
-                if (progress.Before != published.After || progress.Outcome != RuntimePublicationOutcome.Revoked ||
-                    progress.Request.Operation != RuntimePublicationOperation.RevokePermission || progress.Request.ExpectedToken != obsolete.PermissionToken ||
-                    progress.Request.Binding != obsolete.Binding || progress.Request.Revision != obsolete.Revision ||
-                    progress.After != InternalRuntimePublication.PermissionState(permission) || permission.Status != "Revoked")
-                    throw new InvalidDataException("Retirement progress changed.");
-            }
-        }
+        var target = await RequireObsoleteProgressAsync(db, source, inventory.ObsoletePublications, selected, token);
         Trace(UpdateCompletionStage.RetirementMarker);
         var marker = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
             x.Generation == source.Generation && x.Stage == UpdateRetirementCompletion.Started, token);
+        if (selected is not null && marker is null) throw new InvalidDataException("Retirement not started.");
         if (marker is not null)
         {
             var start = JsonSerializer.Deserialize(marker.EvidenceJson, UpdateCompletionMetadata.Default.RetirementStart);
@@ -313,24 +311,75 @@ internal sealed partial class InternalDurableActions
         foreach (var member in set.Members) await RequireCurrentRuntimeAsync(db, member.Loaded.Context, token, observation: true);
         Trace(UpdateCompletionStage.ConfigurationComplete);
         await (configurationPreparation ?? throw new InvalidDataException("Configuration authority required.")).RequireCompleteAsync(db, source, token, completedRead: true);
-        return set;
+        return (set, target);
     }
 
-    private static async Task RequireRetainedPublicationAuthorityAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
+    private static async Task<(Dictionary<Guid, RuntimeConfigurationPermissionRow>, Dictionary<Guid, RuntimeIdentityBindingRow>,
+        Dictionary<string, RuntimePublicationReceiptRow>)> ReadPublicationsAsync(ManifestCatalogDbContext db, Guid deployment,
+        WorkloadUpdatePublication[] publications, IEnumerable<string> progressKeys, CancellationToken token)
+    {
+        var permissionIds = publications.Select(x => x.Permission).ToArray();
+        var bindingIds = publications.Select(x => x.Binding).Distinct().ToArray();
+        var keys = publications.Select(x => x.Request).Concat(progressKeys).ToArray();
+        var permissions = await db.RuntimeConfigurationPermissions.AsNoTracking().Where(x => permissionIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, token);
+        var bindings = await db.RuntimeIdentityBindings.AsNoTracking().Where(x => bindingIds.Contains(x.Id) &&
+            db.ManagedWorkloads.Any(w => w.Id == x.ManagedWorkloadId && w.DeploymentId == deployment)).ToDictionaryAsync(x => x.Id, token);
+        var receipts = await db.RuntimePublicationReceipts.AsNoTracking().Where(x => keys.Contains(x.RequestKey)).ToDictionaryAsync(x => x.RequestKey, StringComparer.Ordinal, token);
+        return (permissions, bindings, receipts);
+    }
+
+    private static async Task<RevokeTarget?> RequireObsoleteProgressAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        WorkloadUpdatePublication[] publications, WorkloadUpdatePublication? selected, CancellationToken token)
+    {
+        if (publications.Length == 0) return null;
+        RevokeTarget? target = null;
+        var (permissions, bindings, receipts) = await ReadPublicationsAsync(db, source.DeploymentId, publications,
+            publications.Select(item => UpdateRetirementCompletion.Key(source, item.Permission)), token);
+        foreach (var obsolete in publications)
+        {
+            if (!permissions.TryGetValue(obsolete.Permission, out var permission) || !bindings.TryGetValue(obsolete.Binding, out var binding) ||
+                !receipts.TryGetValue(obsolete.Request, out var original)) throw new InvalidDataException("Obsolete inventory incomplete.");
+            var published = InternalRuntimePublication.ReadReceipt(original);
+            if (permission.BindingId != obsolete.Binding || permission.RevisionId != obsolete.Revision || binding.Status != "Prepared" || binding.ConcurrencyToken != obsolete.BindingToken ||
+                published.Id != obsolete.Receipt || published.Outcome != RuntimePublicationOutcome.Published || published.After?.Token != obsolete.PermissionToken ||
+                ResourcesReadyCheckpointCodec.Hash(original.Payload) != obsolete.ReceiptHash) throw new InvalidDataException("Obsolete inventory changed.");
+            var retired = receipts.GetValueOrDefault(UpdateRetirementCompletion.Key(source, obsolete.Permission));
+            if (retired is null)
+            {
+                if (published.After != InternalRuntimePublication.PermissionState(permission)) throw new InvalidDataException("Unretired publication changed.");
+            }
+            else
+            {
+                var progress = InternalRuntimePublication.ReadReceipt(retired);
+                if (progress.Before != published.After || progress.Outcome != RuntimePublicationOutcome.Revoked ||
+                    progress.Request.Operation != RuntimePublicationOperation.RevokePermission || progress.Request.ExpectedToken != obsolete.PermissionToken ||
+                    progress.Request.Binding != obsolete.Binding || progress.Request.Revision != obsolete.Revision ||
+                    progress.After != InternalRuntimePublication.PermissionState(permission) || permission.Status != "Revoked")
+                    throw new InvalidDataException("Retirement progress changed.");
+            }
+            if (obsolete == selected)
+                target = new(obsolete, permission, binding, retired is not null);
+        }
+        return target;
+    }
+
+    internal static async Task RequireRetainedPublicationAuthorityAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
     {
         var retained = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.RetainedPublications ?? [];
+        if (retained.Length == 0) return;
+        var (permissions, bindings, receipts) = await ReadPublicationsAsync(db, source.DeploymentId, retained, [], token);
         foreach (var publication in retained)
         {
-            var permission = await db.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(x => x.Id == publication.Permission, token);
-            var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == publication.Binding, token);
-            var original = await db.RuntimePublicationReceipts.AsNoTracking().SingleAsync(x => x.RequestKey == publication.Request, token);
+            if (!permissions.TryGetValue(publication.Permission, out var permission) || !bindings.TryGetValue(publication.Binding, out var binding) ||
+                !receipts.TryGetValue(publication.Request, out var original)) throw new InvalidDataException("Retained inventory incomplete.");
             var published = InternalRuntimePublication.ReadReceipt(original);
             if (permission.BindingId != publication.Binding || permission.RevisionId != publication.Revision ||
                 binding.Status != "Prepared" || binding.ConcurrencyToken != publication.BindingToken ||
                 published.Id != publication.Receipt || published.Outcome != RuntimePublicationOutcome.Published ||
                 published.After is not { Status: "Published" } || published.After.Token != publication.PermissionToken ||
                 published.After != InternalRuntimePublication.PermissionState(permission) ||
-                ResourcesReadyCheckpointCodec.Hash(original.Payload) != publication.ReceiptHash)
+                ResourcesReadyCheckpointCodec.Hash(original.Payload) != publication.ReceiptHash ||
+                publication.OriginHash is not null && ResourcesReadyCheckpointCodec.Hash(permission.OriginPayload) != publication.OriginHash)
                 throw new InvalidDataException("Retained publication evidence mismatch.");
         }
     }
@@ -347,50 +396,37 @@ internal sealed partial class InternalDurableActions
     }
 
     private async Task RetirePermissionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        WorkloadUpdatePublication obsolete, string actor, CancellationToken token)
+        RevokeTarget target, string actor, CancellationToken token)
     {
-        var key = UpdateRetirementCompletion.Key(source, obsolete.Permission);
-        if (!await db.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.Stage == UpdateRetirementCompletion.Started, token))
-            throw new InvalidDataException("Retirement not started.");
-        var permission = await db.RuntimeConfigurationPermissions.SingleAsync(x => x.Id == obsolete.Permission, token);
-        var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == obsolete.Binding, token);
-        if (permission.BindingId != obsolete.Binding || permission.RevisionId != obsolete.Revision ||
-            InternalRuntimePublication.BindingState(binding).Status != "Prepared" || binding.ConcurrencyToken != obsolete.BindingToken)
-            throw new InvalidDataException("Frozen obsolete permission mismatch.");
+        // The deployment lock also serializes publication and binding changes.
+        // Consume only this transaction's validated member, including on replay.
+        var (obsolete, permission, binding, retired) = target;
+        var bindingState = InternalRuntimePublication.BindingState(binding);
+        if (bindingState.Status != "Prepared") throw new InvalidDataException("Frozen obsolete permission mismatch.");
         // Current/other active accepted preparations are checked under the same aggregate lock as preparation acceptance.
         var references = await (from r in db.WorkloadConfigurationRecipients.AsNoTracking()
                                 join owner in db.ApplicationDeployments.AsNoTracking() on r.DeploymentId equals owner.Id
                                 where r.RevisionId == obsolete.Revision && r.Generation <= owner.DesiredGeneration &&
                                     (r.Generation > (owner.AppliedGeneration ?? 0) || r.DeploymentId != source.DeploymentId && r.Generation == owner.AppliedGeneration)
-                                select new { r.DeploymentId, r.Generation }).Distinct().Take(513).ToArrayAsync(token);
+                                select r).Take(513).ToArrayAsync(token);
         if (references.Length > 512) throw new InvalidDataException("Obsolete publication has an active live reference.");
         foreach (var reference in references)
         {
             if (reference.DeploymentId != source.DeploymentId) throw new InvalidDataException("Obsolete publication has an active live reference.");
             // An incomplete ancestor remains history, but its exact accepted handoff is
             // no longer a current preparation. Current/foreign/unlinked references still block.
-            await InternalGenerationAuthority.RequireSupersededPreparationAsync(db, source, reference.Generation, token);
+            await InternalGenerationAuthority.RequireSupersededPreparationAsync(db, source, reference, token);
         }
-        var saved = await db.RuntimePublicationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.RequestKey == key, token);
-        if (saved is not null)
-        {
-            var previous = InternalRuntimePublication.ReadReceipt(saved);
-            if (previous.Request.Operation != RuntimePublicationOperation.RevokePermission || previous.Request.Binding != obsolete.Binding ||
-                previous.Request.Revision != obsolete.Revision || previous.Request.ExpectedToken != obsolete.PermissionToken ||
-                previous.Outcome != RuntimePublicationOutcome.Revoked || previous.After != InternalRuntimePublication.PermissionState(permission))
-                throw new InvalidDataException("Retirement progress mismatch.");
-            return;
-        }
-        var originalRow = await db.RuntimePublicationReceipts.AsNoTracking().SingleAsync(x => x.RequestKey == obsolete.Request, token);
-        var original = InternalRuntimePublication.ReadReceipt(originalRow);
-        if (permission.Status != "Published" || permission.ConcurrencyToken != obsolete.PermissionToken ||
-            original.Id != obsolete.Receipt || original.Outcome != RuntimePublicationOutcome.Published || original.After != InternalRuntimePublication.PermissionState(permission) ||
-            ResourcesReadyCheckpointCodec.Hash(originalRow.Payload) != obsolete.ReceiptHash) throw new InvalidDataException("Current obsolete permission no longer matches inventory.");
+        if (retired) return;
+        if (permission.Status != "Published" || permission.ConcurrencyToken != obsolete.PermissionToken)
+            throw new InvalidDataException("Current obsolete permission no longer matches inventory.");
+        var key = UpdateRetirementCompletion.Key(source, obsolete.Permission);
+        db.RuntimeConfigurationPermissions.Attach(permission);
         var before = InternalRuntimePublication.PermissionState(permission);
         permission.Status = "Revoked"; permission.ConcurrencyToken = Guid.CreateVersion7(); permission.ChangedAt = Now(); permission.ChangedBy = actor; permission.LastRequest = key;
         var intent = new RuntimePublicationRequest(key, RuntimePublicationOperation.RevokePermission, obsolete.Binding, obsolete.Revision, obsolete.PermissionToken, actor);
         var receipt = new RuntimePublicationReceipt(Guid.CreateVersion7(), intent, RuntimePublicationOutcome.Revoked, permission.ChangedAt, before,
-            InternalRuntimePublication.PermissionState(permission), InternalRuntimePublication.BindingState(binding));
+            InternalRuntimePublication.PermissionState(permission), bindingState);
         db.RuntimePublicationReceipts.Add(new() { Id = receipt.Id, RequestKey = key, BindingId = obsolete.Binding, RevisionId = obsolete.Revision, Payload = RuntimePublicationCodec.Encode(receipt) });
     }
 }

@@ -74,20 +74,25 @@ internal static partial class UpdateRetirementCompletion
     private static async Task ValidateCorrectiveObjectsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         CorrectiveObjectTransitionSnapshot snapshot, CancellationToken token)
     {
-        var correction = DurableOperationGraphCodec.Decode(source.GraphJson).Correction?.Document ?? throw new InvalidDataException("Corrective inventory required.");
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var transition = graph.WorkloadUpdate?.Document ?? throw new InvalidDataException("Workload transition unavailable.");
+        var expected = transition.Members.Where(member => !member.RetainsDeployment).Select(member => (member.Component, member.Workload, ManagedIdentity: (Guid?)member.ManagedIdentity, Confirmed: true,
+                member.OriginGeneration, Operation: (string?)member.Operation, Confirmation: (CorrectiveConfirmedObject?)member.ConfirmedExisting!.Confirmation, TargetImage: member.ConfirmedExisting.DesiredDelta!.TargetImage))
+                .Concat(transition.SupersededIncomplete!.InitialMembers.Select(member => (member.Component, member.Workload, member.ManagedIdentity, Confirmed: false,
+                    OriginGeneration: member.AdmittedGeneration, member.Operation, Confirmation: (CorrectiveConfirmedObject?)null, TargetImage: member.DesiredDelta.TargetImage))).ToArray();
         if (snapshot.Version != 1 || snapshot.Deployment != source.DeploymentId || snapshot.Generation != source.Generation || snapshot.InputFingerprint != source.Fingerprint ||
-            snapshot.Members is null || snapshot.Updates is null || snapshot.Creates is null || snapshot.Members.Length != correction.Members.Length ||
+            snapshot.Members is null || snapshot.Updates is null || snapshot.Creates is null || snapshot.Members.Length != expected.Length ||
             snapshot.Members.Select(x => (x.Component, x.Workload)).Distinct().Count() != snapshot.Members.Length ||
             snapshot.Members.Select(x => x.ManagedIdentity).Distinct().Count() != snapshot.Members.Length ||
-            snapshot.Members.Any(x => !correction.Members.Any(m => m.Component == x.Component && m.Workload == x.Workload)) ||
-            snapshot.Updates.Length != correction.Members.Count(x => x.State == "ConfirmedOwned") || snapshot.Creates.Length > snapshot.Members.Length ||
+            snapshot.Members.Any(x => !expected.Any(m => m.Component == x.Component && m.Workload == x.Workload)) ||
+            snapshot.Updates.Length != expected.Count(x => x.Confirmed) || snapshot.Creates.Length > snapshot.Members.Length ||
             snapshot.Updates.Select(x => x.ManagedWorkloadId).Distinct().Count() != snapshot.Updates.Length ||
             snapshot.Updates.Any(x => !snapshot.Members.Any(m => m.ManagedIdentity == x.ManagedWorkloadId)) ||
             snapshot.Creates.Select(x => x.ManagedWorkloadId).Distinct().Count() != snapshot.Creates.Length)
             throw new InvalidDataException("Complete corrective object snapshot required.");
         foreach (var member in snapshot.Members)
         {
-            var frozen = correction.Members.Single(x => x.Component == member.Component && x.Workload == member.Workload);
+            var frozen = expected.Single(x => x.Component == member.Component && x.Workload == member.Workload);
             var intent = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.OperationId == member.Operation, token);
             var output = await db.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.OperationId == member.Operation, token);
             var operation = await db.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.OperationId == member.Operation, token);
@@ -99,9 +104,9 @@ internal static partial class UpdateRetirementCompletion
                 attempt.Generation != source.Generation || attempt.OperationId != member.Operation || attempt.AttemptNumber != operation.AttemptNumber ||
                 attempt.FinishedAt is null || attempt.DispatchedAt is null || attempt.FinishedAt != operation.FinalizedAt || attempt.DispatchedAt != operation.DispatchedAt ||
                 attempt.Outcome is not ("Succeeded" or "Uncertain") || member.Confirmation is not { Identity.Length: > 0 and <= 256 } ||
-                member.Confirmation.Image != frozen.Image.TargetImage)
+                member.Confirmation.Image != frozen.TargetImage)
                 throw new InvalidDataException("Corrective immutable receipt mismatch.");
-            if (frozen.State == "ConfirmedOwned")
+            if (frozen.Confirmed)
             {
                 var state = snapshot.Updates.Single(x => x.ManagedWorkloadId == member.ManagedIdentity);
                 if (frozen.ManagedIdentity != member.ManagedIdentity || member.Confirmation.Identity != frozen.Confirmation!.Identity || member.Object is null ||
@@ -131,7 +136,7 @@ internal static partial class UpdateRetirementCompletion
             }
         }
         if (snapshot.Creates.Any(x => !snapshot.Members.Any(m => m.ManagedIdentity == x.ManagedWorkloadId && m.Object is not null &&
-            correction.Members.Single(c => c.Component == m.Component && c.Workload == m.Workload).State == "NeverConfirmedInitialCreate")))
+            !expected.Single(c => c.Component == m.Component && c.Workload == m.Workload).Confirmed)))
             throw new InvalidDataException("Unexplained corrective CREATE inventory.");
     }
 }

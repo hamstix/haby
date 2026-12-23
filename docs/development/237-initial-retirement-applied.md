@@ -14,25 +14,24 @@ rollback, corrective generation or product-wide transaction is introduced.
 
 ## New accepted inputs
 
-The current alpha model uses operation graph **4**, durable input **5** and Plan
-fingerprint domain **v5**. Every new internal Workload Plan freezes a closed
-version-1 initial retirement inventory, including shape, expected prior Applied,
-complete prior accepted Resource-only provenance, retained Resource obligations
-through the graph, target subjects/contracts and exact Provider/Placement inputs,
-selected document/identity obligations, and explicit empty obsolete object and
-publication arrays. Object roles are validated against the exact accepted action
-contracts and confirmed receipts when closing the generation.
+The [current model](../adr/0083-bounded-generation-verification.md) freezes
+a version-2 initial retirement inventory. It records the target Workloads,
+contracts, exact Provider and Placement inputs, document and identity
+obligations, and explicit empty obsolete object and publication arrays.
 
-ExpectedAbsence plus atomic first-generation acceptance establishes initial
-origin. A baseline addition records every prior accepted generation and its
-Plan/ChangeSet/revision/fingerprint and Resource checkpoint reference. Missing
-retirement rows or a current namespace listing never establishes emptiness.
-Check and Commit revalidate the frozen inventory; accepted bytes are not rewritten.
+For a new installation, ExpectedAbsence and atomic acceptance establish
+initial ownership. For the first Workload on an existing installation, the
+Host pins the current Resource-only Applied generation, accepted Plan,
+application revision, fingerprint and Resource checkpoint ID and hash.
+Check and Commit verify the exact Commit and complete Resource results,
+including direct dependencies and current authority. Missing evidence or
+conflicting Workload ownership blocks the transition. The Host never needs
+a sequence of older generations to establish this baseline.
 
-Bounds are 256 prior generations, 512 target Workloads, 512 total document
-recipients, 64 documents per Workload and 512 KiB inventory JSON inside the
-2 MiB graph. Prior source payloads are limited to 16,777,216 total characters;
-completion prerequisite text is limited to 2,097,152 characters before loading and
+Bounds are 512 target Workloads, 512 total document recipients, 64 documents
+per Workload and 512 KiB inventory JSON inside the 2 MiB graph. The exact
+Resource-only source permits up to 2,097,152 characters each for its graph,
+configuration and Provider inputs. The completion prerequisite text is limited to 2,097,152 characters before loading and
 16 MiB serialized evidence before hashing. Overflow refuses rather than dropping an item. Nonempty or unknown
 retirement obligations remain unsupported and perform no cleanup.
 
@@ -42,7 +41,7 @@ returns an unsupported/incomplete result. There is no compatibility reader,
 automatic reset, migration of accepted bytes, successful-proof backfill or
 inference from scalar AppliedGeneration. Resetting a catalog does not remove
 external Resources or Kubernetes objects; their handling remains an explicit
-operator decision. The schema extension only admits the new checkpoint stage.
+operator decision. Existing accepted evidence is never rewritten.
 
 ## Wait, replay and completion
 

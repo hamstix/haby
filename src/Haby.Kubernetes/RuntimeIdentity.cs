@@ -92,11 +92,17 @@ internal sealed class InternalRuntimeIdentityAction(ISecretStore secrets,
         }
         else
         {
-            DeploymentIntents.ValidatePreparation(workload);
+            DeploymentIntents.ValidatePreparation(workload, context.ConfirmedFact is not null && context.RetainedAdoption is not null);
             Need(!workload.Declaration.Documents.IsEmpty, "configuration-not-selected");
             var target = workload.Objects.Single(x => x.Kind == "ServiceAccount");
             name = target.Name;
             scope = target.Namespace;
+            if (context.RetainedAdoption is { } retained)
+                Need(context.ConfirmedFact is not null && retained.Scope == scope &&
+                    retained.Component == workload.Input.Component.Value && retained.Workload == workload.Input.Id.Value &&
+                    retained.Provider.ToString() == context.Provider.Instance.ToString() && retained.Configuration == context.Provider.Configuration.Value &&
+                    retained.Objects.SingleOrDefault(item => item.Role == AdoptionIdentityRole)?.Action == AdoptionObjectAction.Create,
+                    "runtime-adoption-identity");
         }
         return RuntimeIdentityCodec.Encode(new RuntimeAccountIntent(1,
             new(context.Provider.Environment.ToString(), context.Provider.Instance.ToString(), context.Provider.Configuration.Value, context.Provider.Implementation.Value),

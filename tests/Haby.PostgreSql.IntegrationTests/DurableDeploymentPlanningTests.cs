@@ -134,7 +134,8 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
     public async Task Expired_direct_plan_collection_skips_locked_live_and_accepted_plans()
     {
         var setup = await PrepareCommitAsync();
-        await using var services = Services(setup.Connection, setup.Time);
+        var sweepAudit = new SupersededGenerationReads { MeasureRows = true };
+        await using var services = Services(setup.Connection, setup.Time, commandInterceptor: sweepAudit);
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -159,9 +160,30 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
             Assert.Null(await planner.FindPlanAsync(expired.Id, default));
             Assert.NotNull(await planner.FindPlanAsync(locked.Id, default));
         }
-        // Regular direct planning invokes the bounded sweep before attempting a new proposal.
+        // With the background worker stopped, planning does not collect expired rows.
         var stale = await planner.CreateDirectPlanAsync(setup.Environment, setup.Revision, absence, "stale", [], default);
         Assert.Equal(DurablePlanStatus.PlanStale, stale.Status);
+        Assert.NotNull(await planner.FindPlanAsync(locked.Id, default));
+        Assert.Equal(DurablePlanCurrentStatus.Expired, await planner.CheckPlanAsync(locked.Id, default));
+        Assert.IsType<DurableCommitResult.Expired>(await committer.CommitDirectPlanAsync(locked.Id, "expired-with-worker-stopped", default));
+        await using var restarted = Services(setup.Connection, setup.Time, commandInterceptor: sweepAudit);
+        var restartedPlanner = restarted.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        Assert.Equal(DurablePlanCurrentStatus.Expired, await restartedPlanner.CheckPlanAsync(locked.Id, default));
+        sweepAudit.MinimumGeneration = 2;
+        sweepAudit.Phase = "Plan";
+        sweepAudit.DirectPhase.Value = "Plan";
+        try
+        {
+            Assert.Equal(1, (await Task.WhenAll(planner.CollectExpiredDirectPlansAsync(default),
+                restartedPlanner.CollectExpiredDirectPlansAsync(default))).Sum());
+        }
+        finally
+        {
+            sweepAudit.DirectPhase.Value = null;
+            sweepAudit.MinimumGeneration = 0;
+        }
+        Console.WriteLine($"Concurrent expired Plan sweep: commands={sweepAudit.CommandsFor("Plan")}; outside={sweepAudit.Outside}; rows={sweepAudit.RowSummary}.");
+        Assert.Equal(0, sweepAudit.Outside);
         Assert.Null(await planner.FindPlanAsync(locked.Id, default));
         Assert.Equal(accepted, Assert.IsType<DurableCommitResult.Committed>(
             await committer.CommitDirectPlanAsync(first.Id, "replay", default)).Commit);

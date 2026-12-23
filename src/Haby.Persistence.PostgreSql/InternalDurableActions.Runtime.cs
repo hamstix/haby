@@ -1,20 +1,22 @@
 using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Haby.Persistence.PostgreSql;
 
 internal sealed partial class InternalDurableActions
 {
     // Reconstruct immutable preparation from catalog-owned evidence; never accept caller UUIDs as authority.
-    private async Task<InternalActionContext> RuntimeContextAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        InternalActionContext context, IInternalActionHandler handler, CancellationToken token, bool completedRead = false)
+    private async Task<(InternalActionContext Context, WorkloadConfigurationCompletion? Configuration)> RuntimeContextAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        InternalActionContext context, IInternalActionHandler handler, CancellationToken token, bool completedRead = false,
+        DurableAggregateCompletion.VerifiedEmptyStage? verifiedStage = null)
     {
-        if (!handler.RequiresRuntimePublication || handler.PreparationDocuments(context).Count == 0) return context;
-        var recipients = await (configurationPreparation ?? throw new InvalidDataException("Configuration authority unavailable."))
-            .RequireRecipientsAsync(db, source, token, completedRead);
+        if (!handler.RequiresRuntimePublication || handler.PreparationDocuments(context).Count == 0) return (context, null);
+        var configuration = await (configurationPreparation ?? throw new InvalidDataException("Configuration authority unavailable."))
+            .RequireCompletionEvidenceAsync(db, source, token, completedRead, verifiedStage);
         var subject = (ProviderInput.Workload)context.Subject;
-        var selected = recipients.Where(x => x.Workload == subject).ToArray();
+        var selected = configuration.Recipients.Where(x => x.Workload == subject).ToArray();
         var managed = await db.ManagedWorkloads.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
             x.Component == subject.Component.Value && x.Workload == subject.Id.Value, token) ?? throw new InvalidDataException("Prepared managed Workload required.");
         var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleOrDefaultAsync(x => x.ManagedWorkloadId == managed.Id, token)
@@ -26,13 +28,28 @@ internal sealed partial class InternalDurableActions
             binding.ConfigurationRevision != context.Provider.Configuration.Value || binding.InstallationId != context.InstallationId)
             throw new InvalidDataException("Prepared binding scope mismatch.");
         var identity = await db.OwnedObjects.AsNoTracking().SingleAsync(x => x.ManagedWorkloadId == managed.Id && x.Role == binding.Role, token);
-        var checkpoint = await DurableAggregateCompletion.ReadAsync(db, source, token, true, completedRead) ?? throw new InvalidDataException("Resource proof required.");
+        var update = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document;
+        var member = update?.Members.SingleOrDefault(item => item.ManagedIdentity == managed.Id);
+        if (update is not null && member is null && update.SupersededIncomplete?.InitialMembers.Any(item =>
+                item.Component == subject.Component.Value && item.Workload == subject.Id.Value && (item.ManagedIdentity is null || item.ManagedIdentity == managed.Id)) != true)
+            throw new InvalidDataException("Exact runtime member authority unavailable.");
+        if (member is { RetainsDelivery: true } || member is { RetainsDeployment: true } && completedRead && context.ConfirmedFact is not null)
+        {
+            if (selected.Length != 0) throw new InvalidDataException("Retained delivery also has new preparation.");
+            var publications = update!.RetainedPublications.Where(item => item.Binding == binding.Id).ToArray();
+            var retained = await InternalRuntimePublication.RetainedRuntimeAsync(db, source, managed, binding, identity,
+                publications, handler.PreparationDocuments(context), token);
+            return (context with { ManagedIdentity = managed.Id, Runtime = retained },
+                verifiedStage?.Matches(db, source, completedRead) == true ||
+                db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel == System.Data.IsolationLevel.RepeatableRead ? configuration : null);
+        }
+        var checkpoint = configuration.Proof;
         foreach (var recipient in selected)
         {
             var revision = Guid.Parse(recipient.Revision.ToString());
             var origin = new RuntimePublicationOrigin(source.DeploymentId, source.Generation, source.PlanId, source.AcceptedAt,
                 source.ActorId, source.EnvironmentRecordId, source.ApplicationRecordId, managed.Id, subject.Component.Value, subject.Id.Value,
-                recipient.Document.Value, source.Fingerprint, checkpoint.Id, identity.Generation, identity.OperationId);
+                recipient.Document.Value, source.Fingerprint, checkpoint.Id, identity.Generation, identity.OperationId, source.RevisionNumber, recipient.ArtifactFingerprint);
             var key = InternalRuntimePublicationPreparation.Key(origin, revision);
             var original = await db.RuntimePublicationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.RequestKey == key, token)
                 ?? throw new InvalidDataException("Original publication receipt required.");
@@ -41,12 +58,12 @@ internal sealed partial class InternalDurableActions
                 receipt.Request.Origin != origin || receipt.Outcome != RuntimePublicationOutcome.Published || receipt.After is not { Status: "Published" })
                 throw new InvalidDataException("Original publication proof mismatch.");
         }
-        return context with
+        return (context with
         {
             ManagedIdentity = managed.Id,
             Runtime = new(binding.Id, binding.Audience, identity.Contract, identity.Payload,
             selected.ToDictionary(x => x.Document, x => x.Revision))
-        };
+        }, verifiedStage?.Matches(db, source, completedRead) == true || db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel == System.Data.IsolationLevel.RepeatableRead ? configuration : null);
     }
 
     // Current authority for new effects and fresh public readiness reads, under the deployment lock.
@@ -67,26 +84,49 @@ internal sealed partial class InternalDurableActions
         await RequireRuntimePermissionsAsync(db, context, token);
     }
 
-    private static async Task RequireRuntimePermissionsAsync(ManifestCatalogDbContext db, InternalActionContext context, CancellationToken token)
+    // Used only after the caller has checked the exact current owner in this
+    // decision. Every requested permission and original receipt is read fresh.
+    private static async Task RequireRuntimePermissionsAsync(ManifestCatalogDbContext db, InternalActionContext context, CancellationToken token,
+        DeploymentGenerationRow? maintenanceSource = null)
     {
         if (context.Runtime is not { } prepared) return;
         var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == prepared.Binding, token);
         if (InternalRuntimePublication.BindingState(binding).Status != "Prepared") throw new InvalidDataException("Runtime binding revoked.");
-        foreach (var revision in prepared.Documents.Values)
+        var documents = prepared.Documents.Select(pair => (Document: pair.Key.Value, Revision: Guid.Parse(pair.Value.ToString()))).ToArray();
+        if (documents.Length == 0) return;
+        var ids = documents.Select(item => item.Revision).Distinct().ToArray();
+        if (ids.Length != documents.Length || ids.Length > ConfigurationApplicationLimits.MaxItems)
+            throw new InvalidDataException("Exact runtime recipient inventory required.");
+        var permissions = await db.RuntimeConfigurationPermissions.AsNoTracking().Where(row => row.BindingId == binding.Id && ids.Contains(row.RevisionId))
+            .Take(ids.Length + 1).ToArrayAsync(token);
+        if (permissions.Length != ids.Length || permissions.Select(row => row.RevisionId).Distinct().Count() != ids.Length ||
+            permissions.Any(row => InternalRuntimePublication.PermissionState(row)?.Status != "Published"))
+            throw new InvalidDataException("Required runtime permission unavailable.");
+        var origins = permissions.ToDictionary(row => row.RevisionId, row => RuntimePublicationCodec.Origin(row.OriginPayload));
+        var keys = permissions.SelectMany(row => new[] { row.LastRequest, InternalRuntimePublicationPreparation.Key(origins[row.RevisionId], row.RevisionId) }).Distinct(StringComparer.Ordinal).ToArray();
+        var receipts = await db.RuntimePublicationReceipts.AsNoTracking().Where(row => keys.Contains(row.RequestKey)).Take(keys.Length + 1).ToArrayAsync(token);
+        if (receipts.Length != keys.Length || receipts.Select(row => row.RequestKey).Distinct(StringComparer.Ordinal).Count() != keys.Length)
+            throw new InvalidDataException("Current runtime publication receipts unavailable.");
+        var exact = receipts.ToDictionary(row => row.RequestKey, InternalRuntimePublication.ReadReceipt, StringComparer.Ordinal);
+        foreach (var row in permissions)
         {
-            var id = Guid.Parse(revision.ToString());
-            var row = await db.RuntimeConfigurationPermissions.AsNoTracking().SingleOrDefaultAsync(x => x.BindingId == binding.Id && x.RevisionId == id, token);
-            if (InternalRuntimePublication.PermissionState(row)?.Status != "Published") throw new InvalidDataException("Required runtime permission unavailable.");
-            var receipt = InternalRuntimePublication.ReadReceipt(await db.RuntimePublicationReceipts.AsNoTracking().SingleAsync(x => x.RequestKey == row!.LastRequest, token));
-            var origin = RuntimePublicationCodec.Origin(row!.OriginPayload);
-            var original = InternalRuntimePublication.ReadReceipt(await db.RuntimePublicationReceipts.AsNoTracking()
-                .SingleAsync(x => x.RequestKey == InternalRuntimePublicationPreparation.Key(origin, id), token));
+            var id = row.RevisionId;
+            var origin = origins[id];
+            var receipt = exact[row.LastRequest];
+            var original = exact[InternalRuntimePublicationPreparation.Key(origin, id)];
+            var retained = prepared.RetainedPublications?.SingleOrDefault(item => item.Revision == id);
+            var expectedOrigin = retained is null
+                ? origin.Generation == context.Key.Generation.Value
+                : origin.Generation < (maintenanceSource?.Generation ?? context.Key.Generation.Value) && retained.Permission == row.Id && retained.Binding == row.BindingId &&
+                  retained.PermissionToken == row.ConcurrencyToken && retained.BindingToken == binding.ConcurrencyToken &&
+                  retained.Receipt == original.Id && retained.Request == row.LastRequest &&
+                  ResourcesReadyCheckpointCodec.Hash(receipts.Single(item => item.RequestKey == retained.Request).Payload) == retained.ReceiptHash;
             if (receipt.Outcome != RuntimePublicationOutcome.Published || receipt.After != InternalRuntimePublication.PermissionState(row) ||
                 receipt.Request.Binding != binding.Id || receipt.Request.Revision != id || receipt.Request.Origin != origin || original.Request.Origin != origin ||
-                origin.Deployment.ToString() != context.Key.DeploymentId.ToString() || origin.Generation != context.Key.Generation.Value ||
+                origin.Deployment.ToString() != context.Key.DeploymentId.ToString() || !expectedOrigin ||
                 origin.ManagedWorkload != context.ManagedIdentity || origin.Environment != binding.EnvironmentId ||
                 context.Subject is not ProviderInput.Workload subject || origin.Component != subject.Component.Value || origin.Workload != subject.Id.Value ||
-                !prepared.Documents.Any(x => x.Key.Value == origin.Document && x.Value == revision)) throw new InvalidDataException("Current runtime permission proof mismatch.");
+                !documents.Any(item => item.Document == origin.Document && item.Revision == id)) throw new InvalidDataException("Current runtime permission proof mismatch.");
         }
     }
 
@@ -174,57 +214,88 @@ internal sealed partial class InternalDurableActions
     {
         var update = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document ?? throw new InvalidDataException("Applied UPDATE baseline required.");
         var member = update.Members.Single(x => x.ManagedIdentity == context.ManagedIdentity && !x.RetainsDeployment);
-        var origin = member.OriginGeneration ?? update.BaselineGeneration;
-        var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == origin, token);
+        var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == source.DeploymentId && row.Generation == update.BaselineGeneration, token);
+        var roster = await AppliedMemberFacts.ReadRosterAsync(db, baseline, token);
+        var facts = roster.Facts;
+        var primary = facts.Single(row => row.ManagedWorkloadId == context.ManagedIdentity && row.Role == AppliedMemberFacts.PrimaryRole);
+        if (primary.FactGeneration != (member.OriginGeneration ?? update.BaselineGeneration) || primary.OperationId != member.Operation ||
+            primary.AttemptId != member.Attempt || primary.ConfirmationId != member.Observation)
+            throw new InvalidDataException("Applied primary projection changed.");
         var named = member.CurrentCompanions is not null;
         if (named)
         {
-            var applied = await db.DeploymentGenerations.AsNoTracking().SingleAsync(item => item.DeploymentId == source.DeploymentId && item.Generation == update.BaselineGeneration, token);
             var originals = await db.OwnedObjects.AsNoTracking().Where(item => item.DeploymentId == source.DeploymentId).ToArrayAsync(token);
             var originalObjects = originals.Select(item => new WorkloadUpdateObject(item.ManagedWorkloadId, item.Role, item.Contract, item.Format, item.Payload, item.Generation, item.OperationId)).ToArray();
-            var currentObjects = await PostgreSqlDurableDeploymentPlanner.CurrentCompanionObjectsAsync(db, applied, originalObjects, token);
+            var currentObjects = await PostgreSqlDurableDeploymentPlanner.CurrentCompanionObjectsAsync(db, baseline, roster, originalObjects, token);
             if (!PostgreSqlDurableDeploymentPlanner.LiveCompanions(currentObjects, context.ManagedIdentity).SequenceEqual(member.CurrentCompanions!))
                 throw new InvalidDataException("Applied named companion projection changed.");
         }
-        var frozen = (await UpdateRetirementCompletion.FrozenCurrentObjectsAsync(db, baseline, token)).Where(x => x.ManagedWorkloadId == context.ManagedIdentity && (!named || !x.Role.StartsWith("adopted-", StringComparison.Ordinal)))
-            .OrderBy(x => x.Role, StringComparer.Ordinal).ToArray();
-        var current = await db.ManagedObjectStates.AsNoTracking().Where(x => x.ManagedWorkloadId == context.ManagedIdentity && (!named || !x.Role.StartsWith("adopted-"))).OrderBy(x => x.Role).Take(2).ToArrayAsync(token);
-        if (frozen.Length > 1 || current.Length != frozen.Length || !current.Select(Projection).SequenceEqual(frozen.Select(Projection)))
+        var physical = facts.Where(fact => fact.ManagedWorkloadId == context.ManagedIdentity && fact.Role != AppliedMemberFacts.PrimaryRole &&
+            fact.FactGeneration == primary.FactGeneration && fact.OperationId == primary.OperationId).ToArray();
+        var current = await db.ManagedObjectStates.AsNoTracking().Where(row => row.ManagedWorkloadId == context.ManagedIdentity &&
+            (!named || !row.Role.StartsWith("adopted-"))).Take(2).ToArrayAsync(token);
+        if (physical.Length > 1 || current.Length > 1 || physical.Length == 0 && current.Length != 0)
             throw new InvalidDataException("Applied baseline current-object projection changed.");
+        if (physical is [var expected])
+        {
+            var action = await AppliedMemberFacts.ReadActionAsync(db, expected, token);
+            if (current is [var state])
+            {
+                if (state.DeploymentId != source.DeploymentId || state.Role != expected.Role || state.Generation != expected.FactGeneration ||
+                    state.OperationId != expected.OperationId || state.Contract != expected.OutputContract || state.Format != expected.ObjectFormat || state.Payload != action.Output.Payload)
+                    throw new InvalidDataException("Applied baseline current-object projection changed.");
+            }
+            else if (!await db.OwnedObjects.AsNoTracking().AnyAsync(row => row.DeploymentId == source.DeploymentId && row.ManagedWorkloadId == context.ManagedIdentity &&
+                row.Role == expected.Role && row.Generation == expected.FactGeneration && row.OperationId == expected.OperationId &&
+                row.Contract == expected.OutputContract && row.Format == expected.ObjectFormat && row.Payload == action.Output.Payload, token))
+                throw new InvalidDataException("Applied initial physical-object evidence unavailable.");
+        }
     }
-
-    private static (Guid, string, Guid, long, string, long, string, string, int, string) Projection(ManagedObjectStateRow row) =>
-        (row.ManagedWorkloadId, row.Role, row.DeploymentId, row.OriginGeneration, row.OriginOperation, row.Generation, row.OperationId, row.Contract, row.Format, row.Payload);
 
     private static async Task RequireCorrectiveProjectionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         InternalActionContext context, CancellationToken token)
     {
         var origin = context.Update?.Correction ?? throw new InvalidDataException("Corrective UPDATE origin required.");
-        var inventory = DurableOperationGraphCodec.Decode(source.GraphJson).Correction ?? throw new InvalidDataException("Accepted corrective inventory required.");
-        if (origin.InventoryFingerprint != inventory.Fingerprint || origin.ExpectedDesired != inventory.Document.ExpectedDesired || origin.ExpectedDesired + 1 != source.Generation)
-            throw new InvalidDataException("Corrective UPDATE inventory mismatch.");
-        var member = inventory.Document.Members.Single(x => x.ManagedIdentity == context.ManagedIdentity);
-        var expected = inventory.Document.Objects.Where(x => x.ManagedIdentity == context.ManagedIdentity && x.Role.StartsWith("Current/", StringComparison.Ordinal))
-            .OrderBy(x => x.Role, StringComparer.Ordinal).ToArray();
-        var actual = await db.ManagedObjectStates.AsNoTracking().Where(x => x.ManagedWorkloadId == context.ManagedIdentity).OrderBy(x => x.Role).Take(2).ToArrayAsync(token);
-        if (expected.Length > 1 || actual.Length != expected.Length) throw new InvalidDataException("Corrective current-object inventory changed.");
-        for (var index = 0; index < actual.Length; index++)
+        var graphInventory = DurableOperationGraphCodec.Decode(source.GraphJson);
+        if (graphInventory.WorkloadUpdate is { } transition && transition.Document.SupersededIncomplete is not null)
         {
-            var state = actual[index]; var frozen = expected[index];
-            if (state.DeploymentId != source.DeploymentId || "Current/" + state.Role != frozen.Role || state.Contract != frozen.Contract ||
-                state.Format != frozen.Format || state.Payload != frozen.Payload || state.Generation != frozen.OriginGeneration || state.OperationId != frozen.OriginOperation ||
-                state.Generation != member.OriginGeneration || state.OperationId != member.Operation)
-                throw new InvalidDataException("Corrective current-object projection mismatch.");
-            var previous = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == state.Generation, token);
-            _ = await InternalGenerationAuthority.RequireStageReadAsync(db, previous, token);
-            var graph = DurableOperationGraphCodec.Decode(previous.GraphJson);
-            var previousUpdate = graph.WorkloadUpdate?.Document.Members.SingleOrDefault(x => x.ManagedIdentity == state.ManagedWorkloadId);
-            var previousCorrection = graph.Correction?.Document.Members.SingleOrDefault(x => x.ManagedIdentity == state.ManagedWorkloadId);
-            var generation = previousUpdate is not null ? previousUpdate.OriginGeneration ?? graph.WorkloadUpdate!.Document.BaselineGeneration : previousCorrection?.OriginGeneration;
-            var operation = previousUpdate?.Operation ?? previousCorrection?.Operation;
-            if (generation != state.OriginGeneration || operation != state.OriginOperation)
-                throw new InvalidDataException("Corrective current-object original action mismatch.");
+            var existingMember = transition.Document.Members.Single(item => item.ManagedIdentity == context.ManagedIdentity);
+            var confirmed = existingMember.ConfirmedExisting ?? throw new InvalidDataException("Confirmed existing physical authority unavailable.");
+            if (origin.InventoryFingerprint != transition.Fingerprint || origin.ExpectedDesired != transition.Document.ReplacedDesiredGeneration ||
+                origin.ExpectedDesired + 1 != source.Generation || origin.ConfirmedIdentity != confirmed.Confirmation.Identity ||
+                origin.Physical.Operation.Generation.Value != existingMember.OriginGeneration || origin.Physical.Operation.OperationId.Value != existingMember.Operation ||
+                ResourcesReadyCheckpointCodec.Hash(origin.Physical.Intent) != confirmed.IntentHash || ResourcesReadyCheckpointCodec.Hash(origin.Physical.Receipt) != confirmed.ReceiptHash)
+                throw new InvalidDataException("Confirmed existing physical authority differs.");
+            var named = context.Update!.CurrentCompanions;
+            if (named is not null)
+            {
+                var actual = await ReadConfirmedNamedUpdateCompanionsAsync(db, source, context, transition.Document, completedRead: false, token);
+                if (!named.SequenceEqual(actual)) throw new InvalidDataException("Confirmed named companion projection changed.");
+            }
+            var current = await db.ManagedObjectStates.AsNoTracking().Where(row => row.ManagedWorkloadId == existingMember.ManagedIdentity &&
+                (named == null || !row.Role.StartsWith("adopted-"))).Take(2).ToArrayAsync(token);
+            if (transition.Document.SupersededIncomplete is not null && confirmed.PreviousGeneration is null)
+            {
+                if (confirmed.Role is null)
+                {
+                    if (current.Length != 0 || await db.OwnedObjects.AnyAsync(row => row.DeploymentId == source.DeploymentId &&
+                        row.ManagedWorkloadId == existingMember.ManagedIdentity && row.Contract == confirmed.Contract, token))
+                        throw new InvalidDataException("Unexpected confirmed initial physical inventory.");
+                    return;
+                }
+                var owned = await db.OwnedObjects.AsNoTracking().SingleOrDefaultAsync(row => row.DeploymentId == source.DeploymentId && row.ManagedWorkloadId == existingMember.ManagedIdentity && row.Role == confirmed.Role, token);
+                if (current.Length != 0 || owned is null || owned.Generation != existingMember.OriginGeneration || owned.OperationId != existingMember.Operation ||
+                    owned.Contract != confirmed.Contract || owned.Format != confirmed.Format || owned.Payload != origin.Physical.Receipt)
+                    throw new InvalidDataException("Confirmed initial physical projection changed.");
+                return;
+            }
+            if (current is not [var state] || state.DeploymentId != source.DeploymentId || state.Role != confirmed.Role || state.Contract != confirmed.Contract || state.Format != confirmed.Format ||
+                state.Generation != existingMember.OriginGeneration || state.OperationId != existingMember.Operation || state.OriginGeneration != confirmed.PreviousGeneration ||
+                state.OriginOperation != confirmed.PreviousOperation || state.Payload != origin.Physical.Receipt)
+                throw new InvalidDataException("Confirmed existing physical projection changed.");
+            return;
         }
+        throw new InvalidDataException("Accepted confirmed Workload transition required.");
     }
     private static async Task ValidateObjectAsync(ManifestCatalogDbContext db, Loaded loaded, string receipt, CancellationToken token)
     {
@@ -242,6 +313,24 @@ internal sealed partial class InternalDurableActions
         }
         if (loaded.Handler.UpdatesObject)
         {
+            if (loaded.Context.ConfirmedFact is { } fact)
+            {
+                // The exact Applied reference was checked before constructing this context.
+                // During a pending transition the live physical projection can already be newer.
+                if (fact.Operation != loaded.Context.Key || fact.ManagedIdentity != loaded.Intent.ManagedIdentity ||
+                    fact.Intent != loaded.Intent.Payload || fact.Receipt != receipt)
+                    throw new InvalidDataException("Current confirmed object fact differs.");
+                var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(row => row.Id == loaded.Intent.DeploymentId, token);
+                if (owner.AppliedGeneration != loaded.Intent.Generation) throw new InvalidDataException("Current Applied authority changed.");
+                if (owner.DesiredGeneration == owner.AppliedGeneration)
+                {
+                    var physical = await db.ManagedObjectStates.AsNoTracking().SingleAsync(row => row.ManagedWorkloadId == loaded.Intent.ManagedIdentity && row.Role == value.Role, token);
+                    if (physical.DeploymentId != loaded.Intent.DeploymentId || physical.Generation != loaded.Intent.Generation || physical.OperationId != loaded.Intent.OperationId ||
+                        physical.Contract != value.Contract || physical.Format != value.Format || physical.Payload != value.Payload)
+                        throw new InvalidDataException("Confirmed current object projection differs.");
+                }
+                return;
+            }
             var prior = loaded.Context.Update ?? throw new InvalidDataException("Original update authority required.");
             var desired = await db.ApplicationDeployments.AsNoTracking().Where(x => x.Id == loaded.Intent.DeploymentId).Select(x => x.DesiredGeneration).SingleAsync(token);
             if (desired > loaded.Intent.Generation)

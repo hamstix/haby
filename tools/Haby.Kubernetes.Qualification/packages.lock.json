@@ -405,8 +405,8 @@
       },
       "YamlDotNet": {
         "type": "Transitive",
-        "resolved": "18.1.0",
-        "contentHash": "5K+9KFg2TdTl7VXv88Qzi/0lqK6JFoNP3lRuImPYGRV7K/QYklDyTrj4+A+KAki1JsQi6qKY+hDyY7d6WRqjrw=="
+        "resolved": "18.1.2",
+        "contentHash": "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w=="
       },
       "haby.application": {
         "type": "Project",
@@ -421,7 +421,7 @@
           "Grpc.Net.Client": "[2.84.0, )",
           "Haby.Operator.Contracts": "[1.0.0, )",
           "System.CommandLine": "[2.0.14, )",
-          "YamlDotNet": "[18.1.0, )"
+          "YamlDotNet": "[18.1.2, )"
         }
       },
       "haby.configuration.client": {
@@ -459,7 +459,8 @@
         "type": "Project",
         "dependencies": {
           "Haby.Kubernetes.Contracts": "[1.0.0, )",
-          "KubernetesClient": "[19.0.2, 19.0.2]"
+          "KubernetesClient": "[19.0.2, 19.0.2]",
+          "YamlDotNet": "[18.1.2, )"
         }
       },
       "haby.kubernetes.contracts": {

@@ -51,7 +51,7 @@ export async function snapshot(repository, token, candidate, runId, fetcher = fe
         headers:{authorization:`Bearer ${token}`,accept:'application/vnd.github+json',
           ...(cached?.etag ? {'if-none-match':cached.etag} : {})},signal:deadline});
     } catch {
-      throw peerSnapshotError(deadline.aborted ? 'read-deadline' : 'transport-unavailable');
+      throw peerSnapshotError(deadline.aborted ? 'read-deadline' : 'transport-unavailable',{monitorRequest,monitorBoundary:'fetch'});
     }
     if (response.status === 304 && cached) return cached.data;
     if (!response.ok) {
@@ -63,7 +63,7 @@ export async function snapshot(repository, token, candidate, runId, fetcher = fe
     try {
       data=await response.json();
     } catch {
-      throw peerSnapshotError(deadline.aborted ? 'read-deadline' : 'response-decode');
+      throw peerSnapshotError(deadline.aborted ? 'read-deadline' : 'response-decode',{monitorRequest,monitorBoundary:'response-decode'});
     }
     apiCache.set(path,{etag:response.headers.get('etag'),data});
     return data;

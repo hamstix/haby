@@ -13,11 +13,15 @@ namespace Haby.Cli.Tests;
 
 public sealed partial class CliLoopbackTests
 {
+    private static readonly string[] RetirementReasons =
+        ["old-recipients-present", "recipient-evidence-incomplete", "reference-retirement-blocked"];
+
     private sealed class ObservationRegistry : ManifestOperator.ManifestOperatorBase
     {
         internal static string Mode = "fresh";
         internal static int Calls;
         internal static string LastRequest = "";
+        internal static string ReadyReason = "prerequisite-incomplete";
         public override Task<GenerationReadinessReply> WaitGeneration(GenerationWaitRequest request, ServerCallContext context)
         {
             Interlocked.Increment(ref Calls); Assert.True(Guid.TryParse(request.RequestId, out var id) && id != Guid.Empty);
@@ -62,6 +66,11 @@ public sealed partial class CliLoopbackTests
                 Temporary = Mode == "apiUnavailable"
             });
             if (ready && !Mode.StartsWith("ready", StringComparison.Ordinal)) { value.RetirementId = Guid.NewGuid().ToString("D"); value.RetirementCompleted = true; value.AppliedGeneration = 7; }
+            if (Mode == "readyOnly")
+            {
+                value.CompletionReason = ReadyReason;
+                value.AppliedGeneration = 6;
+            }
             if (Mode.EndsWith("Canceled", StringComparison.Ordinal)) value.Stop = "Canceled";
             if (Mode.EndsWith("Deadline", StringComparison.Ordinal)) value.Stop = "RequestDeadline";
             if (Mode.EndsWith("Missing", StringComparison.Ordinal)) value.ClearStop();
@@ -92,6 +101,7 @@ public sealed partial class CliLoopbackTests
     public async Task Observation_uses_one_generated_RPC_and_truthful_text_JSON_and_native_exits(bool resume, string mode, int expected)
     {
         ObservationRegistry.Mode = mode;
+        ObservationRegistry.ReadyReason = "prerequisite-incomplete";
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2));
         builder.Services.AddGrpc();
@@ -109,6 +119,27 @@ public sealed partial class CliLoopbackTests
                 var before = ObservationRegistry.Calls;
                 Assert.Equal(expected, await cli.RunAsync(arguments.ToArray())); Assert.Equal(1, ObservationRegistry.Calls - before);
                 CheckOutput(output.ToString(), error.ToString());
+                if (mode == "readyOnly" && format == "json")
+                {
+                    foreach (var reason in RetirementReasons)
+                    {
+                        ObservationRegistry.ReadyReason = reason;
+                        output.GetStringBuilder().Clear();
+                        var calls = ObservationRegistry.Calls;
+                        var exit = await cli.RunAsync(arguments.ToArray());
+                        Assert.Equal(calls + 1, ObservationRegistry.Calls);
+                        Assert.True(exit == 1 && error.GetStringBuilder().Length == 0,
+                            $"Observed Wait: exit={exit}, stderr={error.GetStringBuilder().Length != 0}, body={output.GetStringBuilder().Length != 0}");
+                        using var reply = System.Text.Json.JsonDocument.Parse(output.ToString());
+                        Assert.Equal("observed", reply.RootElement.GetProperty("outcome").GetString());
+                        var data = reply.RootElement.GetProperty("data");
+                        Assert.Equal(reason, data.GetProperty("completionReason").GetString());
+                        Assert.False(data.GetProperty("currentApplied").GetBoolean());
+                        Assert.False(data.GetProperty("originalRequestApplied").GetBoolean());
+                        Assert.False(string.IsNullOrWhiteSpace(data.GetProperty("nextAction").GetString()));
+                    }
+                    ObservationRegistry.ReadyReason = "prerequisite-incomplete";
+                }
                 if (binary is null) continue;
                 var start = new ProcessStartInfo(binary) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
                 foreach (var argument in arguments) start.ArgumentList.Add(argument);
@@ -155,6 +186,10 @@ public sealed partial class CliLoopbackTests
         };
         value.Members.Add(new GenerationReadinessMember { Subject = "Workload/api/main", Outcome = "Ready", Budget = "Active", Code = "ready", AttemptId = Guid.NewGuid().ToString(), DeadlineUtc = DateTimeOffset.UtcNow.ToString("O") });
         Assert.Throws<InvalidDataException>(() => ObservationPresentation.Exit(false, value));
+        Assert.Throws<InvalidDataException>(() => GenerationCompletionWire.Validate(true, false, false, false, null, 6, "unknown"));
+        Assert.Throws<InvalidDataException>(() => GenerationCompletionWire.NextAction("unknown"));
+        foreach (var reason in RetirementReasons)
+            Assert.Throws<InvalidDataException>(() => GenerationCompletionWire.Validate(true, false, true, true, Guid.NewGuid().ToString("D"), 7, reason));
         value.Total = 1; value.Replayed = true;
         Assert.Throws<InvalidDataException>(() => ObservationPresentation.Exit(false, value));
     }

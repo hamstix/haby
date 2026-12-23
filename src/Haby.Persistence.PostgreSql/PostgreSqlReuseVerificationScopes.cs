@@ -4,6 +4,9 @@ using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
 
+using Microsoft.EntityFrameworkCore.Storage;
+using GroupProofs = System.Collections.Generic.Dictionary<(System.Guid Deployment, long Generation, string Group), Haby.Persistence.PostgreSql.ResourceObservationReceiptIntegrity.VerifiedDirectGroup>;
+
 namespace Haby.Persistence.PostgreSql;
 
 /// <summary>Invocation/attempt-scoped permits, not cached Provider health. A live permit is consumed
@@ -11,9 +14,20 @@ namespace Haby.Persistence.PostgreSql;
 public sealed class PostgreSqlReuseVerificationScopes
 {
     internal enum Transition { Begin, Marker, Completion, Aggregate }
-    internal sealed record Original(DurableOperationKey Key, AcceptedOperationSnapshot Accepted,
-        ResourceObservationReceipt Receipt, ResourceOperationProjection Projection, ExactProviderResolution? Target = null,
-        ProtectedCredentialReference? Credential = null);
+    internal sealed record Original(DurableOperationKey Key, AcceptedOperation Accepted,
+        ResourceObservationReceipt Receipt, IReadOnlyList<AcceptedOperation> Group, ExactProviderResolution? Target = null,
+        ProtectedCredentialReference? Credential = null)
+    {
+        internal static Original Create(ManifestCatalogDbContext db, DurableOperationKey key, DurablePlanningInputs inputs,
+            DurableOperationGraph graph, DurableOperationNode node, ResourceObservationReceipt receipt,
+            ExactProviderResolution? target = null, ProtectedCredentialReference? credential = null)
+        {
+            var accepted = db.ProjectOperation(inputs, graph, node);
+            var group = accepted.ObservationGroup ?? throw new InvalidDataException("Resource observation group unavailable.");
+            return new(key, accepted, receipt, graph.Nodes.Where(member => group.Operations.Contains(member.Id))
+                .Select(member => db.ProjectOperation(inputs, graph, member)).ToArray(), target, credential);
+        }
+    }
     internal sealed record OperationState(string Id, string State, Guid? Attempt, long Number, DateTimeOffset? Dispatched,
         DateTimeOffset? Finalized, string? Reason, string? Outcome, DateTimeOffset? AttemptFinished);
     internal sealed record Capture(string Fingerprint, OperationState? Operation, IReadOnlyList<Original> Originals,
@@ -141,13 +155,21 @@ public sealed class PostgreSqlReuseVerificationScopes
             if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != row.Fingerprint ||
                 operation is not null && graph.Nodes.All(x => x.Id != operation) &&
                     !(internalResourceStage && await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation && x.OperationId == operation.Value, token))) return null;
+            // Only this read-only, repeatable-read decision can share complete group
+            // proofs with its nested readers. No permit captures these mutable facts.
+            var groupProofs = db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel == System.Data.IsolationLevel.RepeatableRead &&
+                ResourceContinuity.IsOrdinaryResourceUpdate(graph) &&
+                inputs.Configuration!.Connections.All(item => item.Replacement is null) ? new GroupProofs() : null;
+            ResourceContinuity.DirectOutputFacts? directFacts = null;
             var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, deployment, generation, contracts, codecs, token, admission,
-                internalResourceStage: internalResourceStage, completedRead: internalResourceStage, captureContinuity: validateMaterial);
+                internalResourceStage: internalResourceStage, completedRead: internalResourceStage, captureContinuity: validateMaterial, groupProofs: groupProofs,
+                captureDirectFacts: groupProofs is not null ? facts => directFacts = facts : null);
             var observedResourceStage = internalResourceStage &&
                 (InternalResourceStage.IsInitialObservedAcquisition(inputs, graph) || InternalResourceStage.HasReferenceReintroductions(inputs, graph));
-            if (metadata is null) return null;
+            if (metadata is null || groupProofs is not null && (directFacts is null || metadata.Fingerprint != row.Fingerprint || directFacts.SourceFingerprint != row.Fingerprint ||
+                !directFacts.Matches(db, deployment, graph, inputs))) return null;
             IReadOnlyList<PendingObservationCredential> pending = [];
-            if (!await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token))
+            if (!await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, null, token, groupProofs))
             {
                 if (operation is null || internalResourceStage ||
                     await CapturePendingObservationCredentialsAsync(db, row, inputs, graph, operation, token) is not { Count: > 0 } captured ||
@@ -163,9 +185,9 @@ public sealed class PostgreSqlReuseVerificationScopes
             {
                 token.ThrowIfCancellationRequested();
                 if (metadata.Continuity?.Matches(db, row) != true &&
-                    !await ResourceContinuity.ValidateAsync(db, deployment, graph, token)) return null;
+                    !await ResourceContinuity.ValidateAsync(db, deployment, graph, token, groupProofs: groupProofs)) return null;
                 if (!await ResourceContinuity.ValidateOutputsAsync(db, deployment, graph, contracts, codecs, admission,
-                    internalResourceStage ? InternalResourceStage.Project(inputs) : inputs, token, validateMaterial: validateMaterial)) return null;
+                    internalResourceStage ? InternalResourceStage.Project(inputs) : inputs, token, validateMaterial: validateMaterial, groupProofs: groupProofs, prior: directFacts)) return null;
             }
             var fields = new List<string> { deployment.ToString(), generation.ToString(CultureInfo.InvariantCulture), row.Fingerprint,
                 row.GraphJson, owner.DesiredGeneration.ToString(CultureInfo.InvariantCulture), owner.AppliedGeneration?.ToString(CultureInfo.InvariantCulture) ?? "-" };
@@ -176,28 +198,39 @@ public sealed class PostgreSqlReuseVerificationScopes
             var originals = new List<Original>();
             IReadOnlyDictionary<ManifestLocalId, DurableResourceProviderContext>? targetProviders = null;
             var refreshPins = new HashSet<(ProviderInstanceId, ProviderConfigurationRevisionNumber)>();
+            var groups = groupProofs ?? new GroupProofs();
+            var groupMembers = new Dictionary<Guid, AcceptedOperation[]>();
             foreach (var reuse in graph.ReusedResources.OrderBy(x => x.Resource.Value, StringComparer.Ordinal))
             {
-                var managed = await db.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(x => x.Id == reuse.ManagementId, token);
+                var verified = directFacts?.Members.SingleOrDefault(item => item.Admission.Management.Id == reuse.ManagementId);
+                if (directFacts is not null && verified is null) return null;
+                var managed = verified?.Admission.Management ??
+                    await db.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(x => x.Id == reuse.ManagementId, token);
                 if (managed is null) return null;
                 fields.AddRange([managed.Id.ToString(), managed.Environment.ToString(), managed.Application.ToString(), managed.Resource,
                     managed.Deployment.ToString(), managed.SourceGeneration.ToString(CultureInfo.InvariantCulture), managed.Origin.ToString(), managed.Authority.ToString(), reuse.EvidenceFingerprint]);
-                var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == reuse.SourceGeneration, token);
-                var originalInputs = source.Inputs(); var originalGraph = DurableOperationGraphCodec.Decode(source.GraphJson);
-                fields.Add(source.Fingerprint); fields.Add(source.GraphJson);
-                var pinned = originalInputs.Providers.Resource(reuse.Resource);
-                var instance = Guid.Parse(pinned.Instance.ToString());
-                var configuration = await db.ProviderConfigurationRevisions.AsNoTracking().SingleAsync(x => x.ProviderInstanceId == instance &&
-                    x.EnvironmentRecordId == source.EnvironmentRecordId && x.RevisionNumber == pinned.Configuration.Value, token);
-                fields.AddRange([instance.ToString(), configuration.ConfigurationShapeId, configuration.PayloadFormatVersion.ToString(CultureInfo.InvariantCulture),
-                    configuration.ImplementationId, configuration.IsSealed.ToString(), configuration.PayloadJson]);
-                if (originalInputs.Acquisitions.Resource(reuse.Resource).GroupId is null) continue;
-                var node = originalGraph.Nodes.First(x => x.ResourceId == reuse.Resource);
-                var key = new DurableOperationKey(ApplicationDeploymentId.Parse(deployment.ToString()), DeploymentGeneration.Create(source.Generation), node.Id);
-                var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(db, key, token);
-                var receiptRow = receipt is null ? null : await db.ResourceObservationReceipts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == receipt.Id, token);
-                if (receipt is null || receiptRow is null) return null;
-                fields.AddRange([receipt.Id.ToString(), receiptRow.Fingerprint]);
+                var admitted = verified?.Admission ?? await DirectResourceAdmission.ReadAsync(db, managed, token);
+                var directPin = admitted.Inputs.Owned.Provider;
+                var directProvider = verified?.Provider ?? await admitted.ReadProviderAsync(db, codecs, token);
+                if (directProvider is null || !ResourceContinuity.SameProviderScope(directPin, inputs.Providers.Resource(reuse.Resource)))
+                    return null;
+                fields.Add(admitted.Fact.Fingerprint); fields.Add(managed.AdmissionJson);
+                fields.AddRange([directPin.Instance.ToString(), directProvider.Configuration.ShapeId,
+                    directProvider.Configuration.PayloadFormatVersion.ToString(CultureInfo.InvariantCulture), directProvider.Configuration.ImplementationId,
+                    bool.TrueString, directProvider.Configuration.PayloadJson]);
+                if (admitted.Inputs.Owned.Acquisition.GroupId is null) continue;
+                var pinned = directPin;
+                var node = admitted.OwnNodes.First();
+                var key = new DurableOperationKey(ApplicationDeploymentId.Parse(deployment.ToString()), DeploymentGeneration.Create(admitted.Fact.Generation), node.Id);
+                var group = await ResourceObservationReceiptIntegrity.ReadGroupInDecisionAsync(db, admitted, groups, token, sharedSnapshot: groupProofs is not null);
+                if (group is null) return null;
+                var receipt = group.Receipt;
+                fields.AddRange([receipt.Id.ToString(), group.Fingerprint]);
+                if (!groupMembers.TryGetValue(receipt.Id, out var members))
+                {
+                    members = await admitted.ReadGroupAsync(db, token);
+                    groupMembers.Add(receipt.Id, members);
+                }
                 var target = inputs.Providers.Resource(reuse.Resource);
                 if (!ResourceContinuity.SameProviderScope(pinned, target)) return null;
                 if (pinned.Configuration != target.Configuration)
@@ -211,8 +244,8 @@ public sealed class PostgreSqlReuseVerificationScopes
                 }
                 var replacement = inputs.Configuration!.Connections.SingleOrDefault(item => item.Replacement?.Receipt == receipt.Id)?.Replacement;
                 if (replacement is not null) fields.Add(replacement.Candidate.Id.ToString());
-                originals.Add(new(key, new(originalInputs, originalGraph, node, originalInputs.Configuration!.Manifest.Spec), receipt,
-                    db.ResourceProjection, pinned.Configuration == target.Configuration && replacement is null ? null : target, replacement?.Candidate));
+                originals.Add(new(key, admitted.Operation(node), receipt, members,
+                    pinned.Configuration == target.Configuration && replacement is null ? null : target, replacement?.Candidate));
             }
             if (observedResourceStage)
             {
@@ -226,7 +259,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                     if (receipt is null || persisted is null) return null;
                     fields.AddRange([receipt.Id.ToString(), persisted.Fingerprint]);
                     if (stageInputs.Acquisitions.Resource(node.ResourceId).GroupId is not null)
-                        originals.Add(new(key, new(stageInputs, stageGraph, node, stageInputs.Configuration!.Manifest.Spec), receipt, db.ResourceProjection));
+                        originals.Add(Original.Create(db, key, stageInputs, stageGraph, node, receipt));
                     else if (!await HasCurrentReferenceAuthorityAsync(db, row, node, codecs, token)) return null;
                 }
             }

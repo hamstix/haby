@@ -30,6 +30,9 @@
     <Compile Include="..\TestPaths.cs" Link="TestPaths.cs" />
   </ItemGroup>
   <Target Name="RecordCliCompositionTarget" AfterTargets="Build">
+    <ItemGroup><CliTarget Include="@(ReferencePath)" Condition="'%(ReferencePath.Filename)' == 'habyctl'" /></ItemGroup>
+    <Error Condition="'@(CliTarget->Count())' != '1'" Text="CLI target must resolve once." />
+    <WriteLinesToFile File="$(OutDir)cli.target" Lines="@(CliTarget->'%(FullPath)')" Overwrite="true" Encoding="UTF-8" />
     <ItemGroup><CliCompositionTarget Include="@(ReferencePath)" Condition="'%(ReferencePath.Filename)' == 'Haby.Cli.Composition'" /></ItemGroup>
     <Error Condition="'@(CliCompositionTarget->Count())' != '1'" Text="CLI composition target must resolve once." />
     <WriteLinesToFile File="$(OutDir)cli-composition.target" Lines="@(CliCompositionTarget->'%(FullPath)')" Overwrite="true" Encoding="UTF-8" />

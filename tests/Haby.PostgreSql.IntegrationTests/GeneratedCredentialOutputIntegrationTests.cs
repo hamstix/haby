@@ -231,13 +231,13 @@ public sealed partial class ExactActionAdmissionTests
         {
             var foreign = await slots.GetOrCreateAsync(new(owner, input.SlotId), input.GenerationProfile, default);
             var payload = GeneratedCredentialOutputCodec.Encode(new(foreign.Reference!));
-            await using var corrupt = OutputContext(scenario.Connection);
-            await corrupt.OperationOutputs.ExecuteUpdateAsync(s => s.SetProperty(r => r.Payload, payload));
+            await DurableDeploymentPlanningTests.CorruptImmutableAsync(scenario.Connection, scenario.Commit, db =>
+                db.OperationOutputs.ExecuteUpdateAsync(s => s.SetProperty(r => r.Payload, payload)));
             Assert.Null(await outputs.ConsumeAsync(consumer, PasswordSelector, default));
             Assert.False(await outputs.CompleteAsync(producer, Guid.NewGuid(), new(foreign.Reference!), DateTimeOffset.UtcNow, default));
         }
-        await using (var corrupt = OutputContext(scenario.Connection))
-            await corrupt.OperationOutputs.ExecuteUpdateAsync(s => s.SetProperty(r => r.Payload, "{broken"));
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(scenario.Connection, scenario.Commit, db =>
+            db.OperationOutputs.ExecuteUpdateAsync(s => s.SetProperty(r => r.Payload, "{broken")));
         Assert.Null(await outputs.ConsumeAsync(consumer, PasswordSelector, default));
     }
 

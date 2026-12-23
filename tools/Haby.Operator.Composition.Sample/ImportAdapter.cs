@@ -106,10 +106,34 @@ internal static class ImportAdapter
         public bool ValidatePublicationMetadata(DurableOperationKey key, AcceptedOperation accepted, ExternalOperationOutput output,
             IReadOnlyList<ConfirmedOperationOutput> sources, PreparedProviderConfiguration configuration, IReadOnlyCollection<ProviderResourceReservation> reservations) =>
             Validate(accepted.Node, output) && output.Payload == JsonSerializer.Serialize(AccessFor(accepted, codec.DecodeTyped(configuration.PayloadJson)), ImportJson.Default.Access);
-        public bool ValidateReferenceIdentities(AcceptedOperation accepted, IReadOnlyList<ProviderResourceReservation> identities) =>
-            Read(accepted.Node.Input) is { } input && identities.Count == 1 && identities[0] == new ProviderResourceReservation(
-                accepted.Provider.Instance, accepted.Inputs.Environment, accepted.Inputs.Revision.ApplicationRecordId, accepted.Node.ResourceId,
-                "sample.import", input.Identity + "." + accepted.Node.ResourceId.Value);
+        public bool ValidateReferenceIdentities(AcceptedOperation accepted, IReadOnlyList<ProviderResourceReservation> identities)
+        {
+            if (accepted.ObservationGroup is not { Mode: ResourceAcquisitionMode.Reference } group ||
+                accepted.Inputs.Owned.Acquisition.GroupId is not { } request || group.Id != "group." + request.ToString("N") ||
+                !group.Operations.Contains(accepted.Node.Id))
+                return false;
+            var members = accepted.Inputs.Members.Where(item => item.Value.Acquisition.GroupId == request).ToArray();
+            var nodes = accepted.Nodes.Where(node => group.Operations.Contains(node.Id)).ToArray();
+            if (members.Length != group.Operations.Count || nodes.Length != members.Length ||
+                nodes.Select(node => node.Id).Distinct().Count() != nodes.Length ||
+                !nodes.Select(node => node.Id).ToHashSet().SetEquals(group.Operations) ||
+                nodes.Select(node => node.ResourceId).Distinct().Count() != nodes.Length || identities.Count != members.Length)
+                return false;
+            var expected = new HashSet<ProviderResourceReservation>();
+            foreach (var node in nodes)
+            {
+                if (!accepted.Inputs.Members.TryGetValue(node.ResourceId, out var member) ||
+                    member.Acquisition.GroupId != request || member.Acquisition.Mode != ResourceAcquisitionMode.Reference ||
+                    member.Acquisition.Input != node.Input || node.Action != Action || Read(node.Input) is not { } input ||
+                    input.Resource != node.ResourceId.Value || member.Provider.Instance != accepted.Provider.Instance ||
+                    member.Provider.Environment != accepted.Inputs.Environment || member.Provider.Configuration != accepted.Provider.Configuration ||
+                    member.Provider.Implementation != accepted.Provider.Implementation)
+                    return false;
+                expected.Add(new(member.Provider.Instance, accepted.Inputs.Environment, accepted.Inputs.Revision.ApplicationRecordId,
+                    node.ResourceId, "sample.import", input.Identity + "." + node.ResourceId.Value));
+            }
+            return expected.Count == identities.Count && expected.SetEquals(identities);
+        }
         public bool ValidateReuse(DurableOperationKey key, AcceptedOperation accepted, ExternalOperationOutput output,
             IReadOnlyList<ConfirmedOperationOutput> sources, PreparedProviderConfiguration configuration, IReadOnlyCollection<ProviderResourceReservation> reservations) =>
             ValidatePublicationMetadata(key, accepted, output, sources, configuration, reservations);

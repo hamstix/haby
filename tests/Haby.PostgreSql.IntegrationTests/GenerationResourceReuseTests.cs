@@ -33,8 +33,9 @@ public abstract partial class ApplicationLoginScenario
         Assert.NotNull(result.Created ?? (object?)result.ExistingEquivalent);
         return result.Created?.Revision.Reference ?? result.ExistingEquivalent.Revision.Reference;
     }
-    private protected static async Task<DurablePlanSummary> UpdatePlan(ManifestOperator.ManifestOperatorClient client, RevisionReference revision, long expected, string? endpoint = null, int created = 0, bool added = false)
+    private protected static async Task<DurablePlanSummary> UpdatePlan(ManifestOperator.ManifestOperatorClient client, RevisionReference revision, long expected, string? endpoint = null, int created = 0, bool added = false, DurableDeploymentPlanningTests.SupersededGenerationReads? audit = null)
     {
+        if (audit is not null) audit.Phase = "Plan";
         var nativePlan = endpoint is null ? null : await NativeReuseCommand(endpoint, "plan", "create",
             revision.ApplicationRecordId, revision.RevisionNumber.ToString(), "--expected-generation", expected.ToString());
         var planned = nativePlan is { } p ? await client.GetPlanAsync(new() { PlanId = p.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString()! })
@@ -45,6 +46,7 @@ public abstract partial class ApplicationLoginScenario
         Assert.NotNull(planned.Plan);
         Assert.Equal(created, planned.Plan.Operations.Count); Assert.Equal(added ? 3 : 2, planned.Plan.ReusedResources.Count);
         Assert.All(planned.Plan.ReusedResources, x => Assert.Equal(x.ResourceId == "extra" ? 2 : 1, x.SourceGeneration));
+        if (audit is not null) audit.Phase = "Check";
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = planned.Plan.PlanId })).Status);
         return planned.Plan;
     }

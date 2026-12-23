@@ -127,7 +127,7 @@ public sealed class PostgreSqlProvisionRecoveryJournal(IDbContextFactory<Manifes
                     Payload = recovered.Payload
                 });
             await catalog.SaveChangesAsync(token);
-            if (legacy && !await DurableAggregateCompletion.TryAdvanceAsync(catalog, deployment, generation, token)) return Refused();
+            if (legacy && await DurableAggregateCompletion.TryAdvanceAsync(catalog, deployment, generation, token) is null) return Refused();
             if (!legacy && !retry)
                 await PostgreSqlReuseVerificationScopes.UpdatedAsync(catalog, key, token, verification: verification);
             token.ThrowIfCancellationRequested();

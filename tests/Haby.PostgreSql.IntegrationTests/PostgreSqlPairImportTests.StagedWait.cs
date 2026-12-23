@@ -12,13 +12,13 @@ public sealed partial class PostgreSqlPairImportTests
             DeploymentId = RequiredString(json, "deploymentId"u8),
             Generation = json.GetProperty("generation"u8).GetInt64(),
             DesiredGeneration = json.GetProperty("desiredGeneration"u8).GetInt64(),
-            AppliedGeneration = json.GetProperty("appliedGeneration"u8).GetInt64(),
             ResourcesReadyId = RequiredString(json, "resourcesReadyId"u8),
             SubmittedId = RequiredString(json, "submittedId"u8),
             Submission = RequiredString(json, "submission"u8),
             Completed = json.GetProperty("completed"u8).GetInt32(),
             Total = json.GetProperty("total"u8).GetInt32()
         };
+        if (json.TryGetProperty("appliedGeneration"u8, out var applied)) proof.AppliedGeneration = applied.GetInt64();
         var members = json.GetProperty("members"u8);
         if (members.GetArrayLength() != 1) throw new InvalidDataException("Staged Submit did not return one exact member.");
         var member = members[0];

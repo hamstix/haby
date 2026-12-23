@@ -58,11 +58,26 @@ public static class ResourceAcquisitionIntentCodec
 {
     public static string Encode(ResourceAcquisitionIntent intent)
     {
-        var json = JsonSerializer.Serialize(new AcquisitionDocument(3, intent.Resources.Select(x => new AcquisitionMember(x.Resource.Value, (int)x.Mode,
-            x.Input?.Format, x.Input?.Json, x.Credential?.Id, x.Credential?.Reference.SecretId.ToString(), x.Credential?.Reference.SecretVersionId.ToString(), x.SharingRequest, x.GroupId)).ToArray(), intent.WorkloadAdoption), AcquisitionJsonContext.Default.AcquisitionDocument);
+        var json = JsonSerializer.Serialize(new AcquisitionDocument(3, intent.Resources.Select(EncodeMember).ToArray(), intent.WorkloadAdoption), AcquisitionJsonContext.Default.AcquisitionDocument);
         if (System.Text.Encoding.UTF8.GetByteCount(json) > 1048576) throw new InvalidDataException("Acquisition set exceeds bound.");
         return json;
     }
+    internal static string EncodeWorkloadMember(WorkloadAdoptionMember? member) => JsonSerializer.Serialize(
+        member is null ? null : new WorkloadAdoptionIntent([member]).Members.Single(), AcquisitionJsonContext.Default.WorkloadAdoptionMember);
+
+    internal static WorkloadAdoptionMember? DecodeWorkloadMember(string json)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(json) || System.Text.Encoding.UTF8.GetByteCount(json) > 16384) throw new InvalidDataException("Invalid frozen Workload acquisition.");
+            var member = JsonSerializer.Deserialize(json, AcquisitionJsonContext.Default.WorkloadAdoptionMember);
+            if (EncodeWorkloadMember(member) != json) throw new InvalidDataException("Noncanonical frozen Workload acquisition.");
+            return member;
+        }
+        catch (Exception error) when (error is JsonException or ArgumentException or InvalidOperationException)
+        { throw new InvalidDataException("Invalid frozen Workload acquisition.", error); }
+    }
+
     public static ResourceAcquisitionIntent Decode(string json)
     {
         try
@@ -70,22 +85,28 @@ public static class ResourceAcquisitionIntentCodec
             if (System.Text.Encoding.UTF8.GetByteCount(json) > 1048576) throw new InvalidDataException("Acquisition set exceeds bound.");
             var document = JsonSerializer.Deserialize(json, AcquisitionJsonContext.Default.AcquisitionDocument);
             if (document?.Version != 3) throw new InvalidDataException("Unsupported acquisition format.");
-            return new(document.Resources.Select(x => new ResourceAcquisitionRequest(ManifestLocalId.Create(x.Resource), (ResourceAcquisitionMode)x.Mode,
-                x.Format is null && x.Input is null ? null : new(x.Format!, x.Input!),
-                x.Credential is null && x.Secret is null && x.Version is null ? null :
-                new(x.Credential ?? throw new InvalidDataException(), new(SecretId.Parse(x.Secret!), SecretVersionId.Parse(x.Version!))))
-            {
-                SharingRequest = x.SharingRequest,
-                GroupId = x.GroupId
-            }), document.WorkloadAdoption);
+            return new(document.Resources.Select(DecodeMember), document.WorkloadAdoption);
         }
         catch (Exception e) when (e is JsonException or ArgumentException or NullReferenceException or InvalidOperationException)
         { throw new InvalidDataException("Invalid acquisition set.", e); }
     }
+
+    internal static AcquisitionMember EncodeMember(ResourceAcquisitionRequest x) => new(x.Resource.Value, (int)x.Mode,
+        x.Input?.Format, x.Input?.Json, x.Credential?.Id, x.Credential?.Reference.SecretId.ToString(), x.Credential?.Reference.SecretVersionId.ToString(), x.SharingRequest, x.GroupId);
+
+    internal static ResourceAcquisitionRequest DecodeMember(AcquisitionMember x) => new(ManifestLocalId.Create(x.Resource), (ResourceAcquisitionMode)x.Mode,
+            x.Format is null && x.Input is null ? null : new(x.Format!, x.Input!),
+            x.Credential is null && x.Secret is null && x.Version is null ? null :
+            new(x.Credential ?? throw new InvalidDataException(), new(SecretId.Parse(x.Secret!), SecretVersionId.Parse(x.Version!))))
+    {
+        SharingRequest = x.SharingRequest,
+        GroupId = x.GroupId
+    };
 }
 internal sealed record AcquisitionDocument(int Version, AcquisitionMember[] Resources,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkloadAdoptionIntent? WorkloadAdoption = null);
 internal sealed record AcquisitionMember(string Resource, int Mode, string? Format, string? Input, Guid? Credential, string? Secret, string? Version, DurableActionPayload? SharingRequest, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? GroupId = null);
 [JsonSourceGenerationOptions(UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true)]
 [JsonSerializable(typeof(AcquisitionDocument))]
+[JsonSerializable(typeof(WorkloadAdoptionMember))]
 internal partial class AcquisitionJsonContext : JsonSerializerContext;

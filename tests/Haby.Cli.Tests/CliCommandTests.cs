@@ -29,12 +29,15 @@ public sealed class CliCommandTests
     }
 
     [Fact]
-    public async Task Corrective_plan_requires_an_exact_incomplete_generation_before_client_creation()
+    public async Task Superseding_plan_rejects_retired_or_conflicting_selectors_before_client_creation()
     {
         var factory = new FakeFactory(); using var output = new StringWriter(); using var error = new StringWriter();
         var cli = new CliApplication(new Endpoint("http://localhost"), factory, output, error, configEnvironment: new MissingConfig());
         Assert.Equal(CliApplication.UsageError, await cli.RunAsync(["plan", "create", "019a2b70-1234-7123-8123-123456789abc", "1",
             "--corrective-deployment", "019a2b70-1234-7123-8123-123456789abc", "--expected-absence"]));
+        Assert.Equal(CliApplication.UsageError, await cli.RunAsync(["plan", "create", "orders", "--version", "1.0.3", "--supersede", "--expected-generation", "2"]));
+        Assert.Equal(CliApplication.UsageError, await cli.RunAsync(["plan", "create", "orders", "--version", "1.0.3", "--supersede", "--expected-absence"]));
+        Assert.Equal(CliApplication.UsageError, await cli.RunAsync(["plan", "create", "orders", "--version", "1.0.3", "--supersede", "--stdin"]));
         Assert.Equal(0, factory.Created);
     }
 

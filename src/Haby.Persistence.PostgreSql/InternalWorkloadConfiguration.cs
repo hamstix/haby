@@ -5,7 +5,8 @@ using Microsoft.EntityFrameworkCore;
 namespace Haby.Persistence.PostgreSql;
 
 internal sealed record WorkloadConfigurationRecipient(ProviderInput.Workload Workload,
-    ManifestLocalId Document, ConfigurationDocumentRevisionId Revision);
+    ManifestLocalId Document, ConfigurationDocumentRevisionId Revision, string ArtifactFingerprint);
+internal sealed record WorkloadConfigurationCompletion(ProviderInput.Workload[] Subjects, WorkloadConfigurationRecipient[] Recipients, ResourcesReadyCheckpoint Proof);
 internal sealed record WorkloadConfigurationPreparation(IReadOnlyList<WorkloadConfigurationRecipient> Prepared,
     ConfigurationDocumentTarget? Failed = null, ConfigurationDocumentStatus? Failure = null, bool Cancelled = false);
 
@@ -51,8 +52,8 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
                 if (await DurableAggregateCompletion.ReadAsync(db, source, token, true) is null &&
                     (await db.WorkloadConfigurationRecipients.AnyAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation, token) ||
                     await db.ConfigurationDocuments.AnyAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation, token) ||
-                    !await DurableAggregateCompletion.TryAdvanceAsync(db, source.DeploymentId, source.Generation, token,
-                        outputs, admission, codecs, prepared, internalResourceStage: true, verification: reuse)))
+                    await DurableAggregateCompletion.TryAdvanceAsync(db, source.DeploymentId, source.Generation, token,
+                        outputs, admission, codecs, prepared, internalResourceStage: true, verification: reuse) is null))
                     throw new InvalidDataException("Resource-stage proof unavailable or missing after preparation.");
                 token.ThrowIfCancellationRequested(); await transaction.CommitAsync(CancellationToken.None);
             }
@@ -68,7 +69,7 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
                 var result = await documents.MaterializeInternalAsync(target, actor, authority, token);
                 if (result.Revision is null) return new(results.ToArray(), target, result.Status);
                 foreach (var recipient in selection.Where(x => x.Key.Component == target.Component && x.Value.Contains(target.Document)))
-                    results.Add(new(recipient.Key, target.Document, result.Revision.Metadata.Id));
+                    results.Add(new(recipient.Key, target.Document, result.Revision.Metadata.Id, result.Revision.Metadata.Fingerprint));
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             { return new(results.ToArray(), target, ConfigurationDocumentStatus.NotAttempted, true); }
@@ -79,72 +80,79 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
     }
 
     // Read-only downstream authority: a partial PrepareAsync result never authorizes effects.
-    internal async Task<ProviderInput.Workload[]> RequireCompleteAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token, bool completedRead = false)
+    internal async Task<ProviderInput.Workload[]> RequireCompleteAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token, bool completedRead = false,
+        DurableAggregateCompletion.VerifiedEmptyStage? verifiedStage = null) =>
+        (await RequireCompletionEvidenceAsync(db, source, token, completedRead, verifiedStage)).Subjects;
+
+    internal async Task<WorkloadConfigurationCompletion> RequireCompletionEvidenceAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token, bool completedRead = false,
+        DurableAggregateCompletion.VerifiedEmptyStage? verifiedStage = null)
     {
         await db.Database.OpenConnectionAsync(token);
-        try { return await RequireCompleteCoreAsync(db, source, token, completedRead); }
+        try { return await RequireCompleteCoreAsync(db, source, token, completedRead, verifiedStage); }
         finally { await db.Database.CloseConnectionAsync(); }
     }
 
-    private async Task<ProviderInput.Workload[]> RequireCompleteCoreAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token, bool completedRead)
+    private async Task<WorkloadConfigurationCompletion> RequireCompleteCoreAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token, bool completedRead,
+        DurableAggregateCompletion.VerifiedEmptyStage? verifiedStage)
     {
-        source = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) : await InternalGenerationAuthority.RequireStageAsync(db, source, token);
-        var selected = await SelectAsync(db, source, token);
-        var proof = await DurableAggregateCompletion.ReadAsync(db, source, token, true, completedRead)
-            ?? throw new InvalidDataException("Resource-stage proof unavailable.");
-        var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, source.DeploymentId, source.Generation,
-            outputs, codecs, token, admission, internalResourceStage: true, completedRead: completedRead);
-        if (metadata is null || !await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token))
-            throw new InvalidDataException("Current Resource evidence metadata unavailable.");
+        var stage = await DurableAggregateCompletion.RequireConfigurationEvidenceAsync(db, source, outputs, codecs, admission, token, completedRead, verifiedStage);
+        source = stage.Source;
+        var (selected, rows) = await ReadSelectionAsync(db, source, token);
         var pairs = selected.SelectMany(x => x.Value.Select(d => (Workload: x.Key, Document: d))).ToArray();
-        var rows = await db.WorkloadConfigurationRecipients.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation).ToArrayAsync(token);
         if (rows.Length != pairs.Length) throw new InvalidDataException("Complete exact configuration preparation required.");
-        foreach (var (workload, document) in pairs)
+        var recipients = new List<WorkloadConfigurationRecipient>(rows.Length);
+        foreach (var group in pairs.GroupBy(pair => (pair.Workload.Component, pair.Document)))
         {
-            var row = rows.SingleOrDefault(x => x.Component == workload.Component.Value && x.Workload == workload.Id.Value && x.Document == document.Value)
-                ?? throw new InvalidDataException("Exact prepared recipient unavailable.");
             var target = new ConfigurationDocumentTarget(ApplicationDeploymentId.Parse(source.DeploymentId.ToString()),
-                DeploymentGeneration.Create(source.Generation), workload.Component, document);
+                DeploymentGeneration.Create(source.Generation), group.Key.Component, group.Key.Document);
             var revision = await PostgreSqlConfigurationDocumentStore.RequireStoredPreparationAsync(db, source, target, token);
-            if (row.RevisionId.ToString() != revision.Metadata.Id.ToString() || row.CheckpointId != proof.Id || row.InputFingerprint != source.Fingerprint ||
-                row.Actor != revision.Metadata.Actor || row.CreatedAt != revision.Metadata.CreatedAt.AddTicks(-(revision.Metadata.CreatedAt.Ticks % TimeSpan.TicksPerMicrosecond)))
-                throw new InvalidDataException("Exact prepared artifact association mismatch.");
+            foreach (var (workload, document) in group)
+            {
+                var row = rows.SingleOrDefault(x => x.Component == workload.Component.Value && x.Workload == workload.Id.Value && x.Document == document.Value)
+                    ?? throw new InvalidDataException("Exact prepared recipient unavailable.");
+                if (row.RevisionId.ToString() != revision.Metadata.Id.ToString() || row.CheckpointId != stage.Proof.Id || row.InputFingerprint != source.Fingerprint ||
+                    row.Actor != revision.Metadata.Actor || row.CreatedAt != revision.Metadata.CreatedAt.AddTicks(-(revision.Metadata.CreatedAt.Ticks % TimeSpan.TicksPerMicrosecond)))
+                    throw new InvalidDataException("Exact prepared artifact association mismatch.");
+                recipients.Add(new(workload, document, revision.Metadata.Id, revision.Metadata.Fingerprint));
+            }
         }
-        return selected.Where(x => x.Value.Count > 0).Select(x => x.Key).ToArray();
+        var retainedDelivery = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members
+            .Where(item => item.RetainsDelivery).Select(item => (item.Component, item.Workload)).ToHashSet() ?? [];
+        return new(selected.Where(x => x.Value.Count > 0 || retainedDelivery.Contains((x.Key.Component.Value, x.Key.Id.Value)))
+            .Select(x => x.Key).ToArray(), recipients.ToArray(), stage.Proof);
     }
 
     internal async Task<IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>>> SelectAsync(
+        ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token) => (await ReadSelectionAsync(db, source, token)).Selected;
+
+    internal async Task<(IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> Selected, WorkloadConfigurationRecipientRow[] Rows)> ReadSelectionAsync(
         ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
     {
         var version = await db.Revisions.AsNoTracking().Where(x => x.ApplicationRecordId == source.ApplicationRecordId && x.LocalRevisionNumber == source.RevisionNumber)
             .Select(x => x.ApplicationVersion).SingleAsync(token);
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
-        var selected = await planner.SelectInternalDocumentsAsync(db, source.Inputs(), version, handlers, token, graph);
-        if (graph.WorkloadUpdate?.Document.Members is { } members && members.Any(x => x.RetainsDeployment))
+        var selected = await planner.SelectInternalDocumentsAsync(db, source.Inputs(), version, handlers, token, graph, source);
+        if (graph.WorkloadUpdate?.Document.Members is { } members && members.Any(x => x.RetainsDeployment || x.RetainsDelivery))
         {
             var retained = members.Where(x => x.RetainsDeployment).Select(x => (x.Component, x.Workload)).ToHashSet();
+            var delivery = members.Where(x => x.RetainsDelivery).Select(x => (x.Component, x.Workload)).ToHashSet();
             selected = selected.Where(pair => !retained.Contains((pair.Key.Component.Value, pair.Key.Id.Value)))
-                .ToDictionary(pair => pair.Key, pair => pair.Value);
+                .ToDictionary(pair => pair.Key, pair => delivery.Contains((pair.Key.Component.Value, pair.Key.Id.Value))
+                    ? (IReadOnlyList<ManifestLocalId>)Array.Empty<ManifestLocalId>() : pair.Value);
         }
-        var stored = db.WorkloadConfigurationRecipients.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation);
-        if (await stored.CountAsync(token) > ConfigurationApplicationLimits.MaxItems)
+        var associations = await db.WorkloadConfigurationRecipients.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation)
+            .Take(ConfigurationApplicationLimits.MaxItems + 1).ToArrayAsync(token);
+        if (associations.Length > ConfigurationApplicationLimits.MaxItems)
             throw new InvalidDataException("Stored preparation coverage exceeds its bound.");
-        var associations = await stored.ToArrayAsync(token);
         if (associations.Any(x => !selected.Any(pair => pair.Key.Component.Value == x.Component && pair.Key.Id.Value == x.Workload &&
                 pair.Value.Any(document => document.Value == x.Document))))
             throw new InvalidDataException("Stored preparation contains an undeclared recipient or document.");
-        return selected;
+        return (selected, associations);
     }
 
     internal async Task<WorkloadConfigurationRecipient[]> RequireRecipientsAsync(ManifestCatalogDbContext db,
-        DeploymentGenerationRow source, CancellationToken token, bool completedRead = false)
-    {
-        await RequireCompleteAsync(db, source, token, completedRead);
-        return (await db.WorkloadConfigurationRecipients.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId &&
-            x.Generation == source.Generation).ToArrayAsync(token)).Select(x => new WorkloadConfigurationRecipient(
-                new(ManifestLocalId.Create(x.Component), ManifestLocalId.Create(x.Workload)), ManifestLocalId.Create(x.Document),
-                ConfigurationDocumentRevisionId.Parse(x.RevisionId.ToString()))).ToArray();
-    }
+        DeploymentGenerationRow source, CancellationToken token, bool completedRead = false) =>
+        (await RequireCompletionEvidenceAsync(db, source, token, completedRead)).Recipients;
 
     internal sealed class Authority(InternalWorkloadConfiguration owner, DurablePlanCommit accepted, ResourceReuseValidationResult? verification = null,
         WorkloadSubmitInvocation? submission = null)
@@ -153,7 +161,7 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
             ManifestCatalogDbContext db, DeploymentGenerationRow source, ConfigurationDocumentTarget target, CancellationToken token,
             bool useFrozenReadShape = false)
         {
-            var exact = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token, joinFrozen: useFrozenReadShape);
+            var exact = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
             await InternalGenerationAuthority.RequireCurrentStageAsync(db, exact, token);
             if (db.Database.CurrentTransaction is not null)
             {

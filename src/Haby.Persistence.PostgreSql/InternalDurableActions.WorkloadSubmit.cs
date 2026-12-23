@@ -9,7 +9,7 @@ internal sealed partial class InternalDurableActions
 {
     internal Task<(WorkloadSubmitInvocation? Invocation, ResourceReuseValidationStatus Status)> CaptureSubmitAsync(
         DurablePlanCommit accepted, CancellationToken token) => WorkloadSubmitInvocation.CaptureAsync(contexts, accepted,
-            resourceAdmission, resourceOutputs.ToArray(), typedCodecs, (reuseVerifiers ?? []).ToArray(), token);
+            resourceAdmission, resourceOutputs.ToArray(), typedCodecs, (reuseVerifiers ?? []).ToArray(), handlers, token);
 
     internal async ValueTask<InternalActionResult> SubmitActionAsync(WorkloadSubmitInvocation submission, ProviderInput.Workload subject,
         string action, string request, string actor, CancellationToken token, PublicationFailureTiming? identityTiming = null,
@@ -177,8 +177,7 @@ internal sealed partial class InternalDurableActions
             throw new InvalidDataException("Workload Submit dependency ownership mismatch.");
         if (dependencySource is not null)
         {
-            await RefuseUnboundHistoryAsync(db, source.DeploymentId, token);
-            if (handler.RequiresPreparedConfiguration)
+            if (handler.RequiresPreparedConfiguration && exact.Configuration is null)
                 await (configurationPreparation ?? throw new InvalidDataException("Configuration authority required.")).RequireCompleteAsync(db, source, token, true);
         }
         RequireActionContract(intent, exact.Context, handler);

@@ -35,7 +35,7 @@ internal sealed partial class InternalDurableActions
         if (!ReferenceEquals(action.Handler, context.Handler) || context.Context.Subject is not ProviderInput.Workload workload ||
             (await ManagedAsync(db, source, workload, context.Context, context.Handler, false, token)).Id != action.Intent.ManagedIdentity)
             throw new InvalidDataException("Rebound action ownership differs.");
-        if (context.Handler.RequiresPreparedConfiguration)
+        if (context.Handler.RequiresPreparedConfiguration && context.Configuration is null)
             await (configurationPreparation ?? throw new InvalidDataException("Configuration authority required.")).RequireCompleteAsync(db, source, token, completedRead);
         RequireActionContract(action.Intent, context.Context, context.Handler);
         return action with { Context = context.Context };

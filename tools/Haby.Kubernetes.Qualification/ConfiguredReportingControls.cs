@@ -147,6 +147,7 @@ internal static class ConfiguredReportingControls
         var envelope = text.ToString();
         Console.WriteLine("CASE full"); Console.Write(envelope);
         Console.WriteLine("CASE negative"); Console.Write(envelope);
+        Console.WriteLine("Q243 configured update-replacement-commit failed");
         // Worst-case suffix: first failure after all repetitive success callbacks,
         // failed release/namespace/catalog plus CLI termination/output categories.
         // Worst-case conservative suffix retains all nine successes plus a rejected failure.

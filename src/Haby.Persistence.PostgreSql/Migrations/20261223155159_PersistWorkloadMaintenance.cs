@@ -99,18 +99,18 @@ namespace Haby.Persistence.PostgreSql.Migrations
                 filter: "active_hold");
 
             migrationBuilder.CreateIndex(
-                name: "IX_maintenance_replica_baseline",
-                table: "workload_maintenance_members",
-                column: "managed_workload_id",
-                unique: true,
-                filter: "current_replica_baseline");
-
-            migrationBuilder.CreateIndex(
                 name: "IX_maintenance_pending_member",
                 table: "workload_maintenance_members",
                 column: "managed_workload_id",
                 unique: true,
                 filter: "state IN ('Accepted', 'Prepared', 'Dispatched')");
+
+            migrationBuilder.CreateIndex(
+                name: "IX_maintenance_replica_baseline",
+                table: "workload_maintenance_members",
+                column: "managed_workload_id",
+                unique: true,
+                filter: "current_replica_baseline");
 
             migrationBuilder.CreateIndex(
                 name: "IX_workload_maintenance_members_deployment_id_origin_generatio~",

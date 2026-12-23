@@ -214,6 +214,6 @@ public sealed class ConfiguredCorrectiveAdapterObservationTests
         public bool ValidateRecipients(string intent, string receipt, RecipientObservation observation) => ReferenceEquals(observation, Recipients);
         public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt) => Delta;
         public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) => Confirmed;
-        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject) => Correction;
+        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject, WorkloadAdoptionMember? retainedAdoption = null) => Correction;
     }
 }

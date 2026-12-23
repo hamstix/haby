@@ -44,6 +44,13 @@ public sealed partial class CliLoopbackTests
                     Stop = BatchReadinessStop.Complete
                 });
             if (Mode == "readyOnly") foreach (var item in reply.Members) { item.ClearRetirementId(); item.RetirementCompleted = false; }
+            if (Mode == "readyOnly")
+                for (var i = 0; i < RetirementReasons.Length; i++)
+                {
+                    var item = reply.Members[i + 1];
+                    item.CompletionReason = RetirementReasons[i];
+                    item.AppliedGeneration = item.Member.Generation - 1;
+                }
             if (Mode == "malformed") reply.Members.RemoveAt(0);
             return Task.FromResult(reply);
         }
@@ -111,6 +118,12 @@ public sealed partial class CliLoopbackTests
                     if (mode != "invalid") for (var i = 0; i < 200; i++)
                     {
                         Assert.Equal(i + 1, members[i].GetProperty("generation").GetInt64());
+                        if (mode == "readyOnly" && i > 0 && i <= RetirementReasons.Length)
+                        {
+                            Assert.Equal(RetirementReasons[i - 1], members[i].GetProperty("completionReason").GetString());
+                            Assert.False(members[i].GetProperty("currentApplied").GetBoolean());
+                            Assert.False(string.IsNullOrWhiteSpace(members[i].GetProperty("nextAction").GetString()));
+                        }
                         Assert.Equal(BatchObservationKeys.Member(key, deployment, i + 1), members[i].GetProperty("requestId").GetString());
                     }
                 }

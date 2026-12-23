@@ -25,14 +25,10 @@ internal static partial class UpdateRetirementCompletion
         {
             var workload = update.Document;
             var retained = workload.Members.Count(x => x.RetainsDeployment);
-            return new(update.Fingerprint, workload.BaselineGeneration, workload.Members.Length - retained, workload.ObsoletePublications,
+            return new(update.Fingerprint, workload.Applied?.Generation, workload.Members.Length + (workload.SupersededIncomplete?.InitialMembers.Length ?? 0) - retained, workload.ObsoletePublications,
                 workload.ReferenceRetirements ?? [], retained);
         }
-        var correction = graph.Correction ?? throw new InvalidDataException("Frozen Workload transition inventory required.");
-        var document = correction.Document;
-        return new(correction.Fingerprint, document.LastApplied, document.Members.Length,
-            document.Publications.Where(x => x.Status == "Published").Select(x => new WorkloadUpdatePublication(x.Permission, x.Binding, x.Revision, x.Token,
-                document.Bindings.Single(binding => binding.Id == x.Binding).Token, x.LastRequest, x.Receipt, x.ReceiptHash)).ToArray(), []);
+        throw new InvalidDataException("Frozen Workload transition inventory required.");
     }
     internal static WorkloadUpdateMember[] InactiveRetainedWorkloads(DeploymentGenerationRow source) =>
         DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members
@@ -48,7 +44,7 @@ internal static partial class UpdateRetirementCompletion
         var inventory = Inputs(source);
         var row = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId &&
             x.Generation == source.Generation && x.Stage == InitialRetirementCompletion.Stage, token);
-        if (row.FormatVersion != 1 || row.InputFingerprint != source.Fingerprint || row.EvidenceJson.Length > 2097152 ||
+        if (row.FormatVersion != 2 || row.InputFingerprint != source.Fingerprint || row.EvidenceJson.Length > 2097152 ||
             row.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(row.EvidenceJson)) throw new InvalidDataException("Update completion corrupt.");
         var proof = JsonSerializer.Deserialize(row.EvidenceJson, InitialCompletionMetadata.Default.InitialCompletionProof)
             ?? throw new InvalidDataException("Update completion missing.");
@@ -62,14 +58,23 @@ internal static partial class UpdateRetirementCompletion
         if (inventory.ReferenceRetirements.Length > 0)
         {
             var closed = inventory.ReferenceRetirements.Select(item => item.Association).ToArray();
-            if (await db.ResourceManagementHeads.AnyAsync(row => closed.Contains(row.Management), token))
-                throw new InvalidDataException("A completed Reference retirement still has an active association.");
+            var associations = await db.ResourceManagement.AsNoTracking().Where(item => closed.Contains(item.Id)).ToArrayAsync(token);
+            var applied = await db.ApplicationDeployments.AsNoTracking().Where(owner => owner.Id == source.DeploymentId)
+                .Select(owner => owner.AppliedGeneration).SingleAsync(token);
+            if (applied is null || associations.Length != closed.Length) throw new InvalidDataException("Completed Reference retirement unavailable.");
+            foreach (var retirement in inventory.ReferenceRetirements)
+            {
+                var association = associations.Single(item => item.Id == retirement.Association);
+                if (association.Deployment != source.DeploymentId || association.Environment != source.EnvironmentRecordId ||
+                    association.Application != source.ApplicationRecordId || association.RetirementGeneration != source.Generation ||
+                    association.RetirementCheckpoint != proof.Id || association.RetirementCheckpointHash != row.EvidenceFingerprint ||
+                    await ReferenceRetirementAuthority.CompletedRetirementAsync(db, association, applied.Value, token) != retirement)
+                    throw new InvalidDataException("Completed Reference retirement association differs.");
+            }
         }
-        await InitialRetirementCompletion.RequireResourcesAsync(db, source, proof.ResourcesReady, proof.ResourcesHash, token);
-        await InitialRetirementCompletion.RequireCheckpointAsync(db, source, "WorkloadsSubmitted", proof.Submitted, proof.SubmittedHash, token);
-        await InitialRetirementCompletion.RequireCheckpointAsync(db, source, "RolloutReady", proof.SavedReady, proof.SavedReadyHash, token);
-        await InitialRetirementCompletion.RequireFreshSamplesAsync(db, source, proof.FreshReady, proof.Request, token);
-        if (await InitialRetirementCompletion.SamplesHashAsync(db, proof.FreshReady, token) != proof.FreshSamplesHash ||
+        await InitialRetirementCompletion.RequireCheckpointsAsync(db, source, proof, token);
+        var samples = await InitialRetirementCompletion.RequireFreshSamplesAsync(db, source, proof.FreshReady, proof.Request, token);
+        if (InitialRetirementCompletion.SamplesHash(samples) != proof.FreshSamplesHash ||
             await InitialRetirementCompletion.CatalogHashAsync(db, source, proof.Publications, token) != proof.CatalogHash)
             throw new InvalidDataException("Update completion prerequisites changed.");
         var request = await db.ObservationRecords.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId &&
@@ -84,44 +89,28 @@ internal static partial class UpdateRetirementCompletion
 
     internal static async Task<string> CatalogHashAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
     {
-        if (DurableOperationGraphCodec.Decode(source.GraphJson).Correction is not null) return await CorrectiveCatalogHashAsync(db, source, token);
+        if (DurableOperationGraphCodec.Decode(source.GraphJson).HasIncompleteSupersession) return await CorrectiveCatalogHashAsync(db, source, token);
         var inventory = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate!;
         var objects = await ReadOrdinaryObjectsAsync(db, source, token);
         return await CatalogHashCoreAsync(db, source, inventory, objects, token);
-    }
-
-    internal static async Task<ManagedObjectStateRow[]> FrozenCurrentObjectsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
-    {
-        _ = await InitialRetirementCompletion.RequireProofAsync(db, source, token);
-        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
-        if (graph.Correction is not null) return (await ReadCorrectiveSnapshotAsync(db, source, token)).Updates;
-        if (graph.WorkloadUpdate is null) return [];
-        if (!await db.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.Stage == ObjectTransitions, token))
-            throw new InvalidDataException("Frozen baseline object projection required before successor effects.");
-        return await ReadOrdinaryObjectsAsync(db, source, token);
     }
 
     private static async Task<ManagedObjectStateRow[]> ReadOrdinaryObjectsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
     {
         var saved = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
             x.Generation == source.Generation && x.Stage == ObjectTransitions, token);
-        ManagedObjectStateRow[] objects;
-        if (saved is null) objects = await CurrentObjectsAsync(db, source, token); // Existing completion, before its first successor.
-        else
-        {
-            if (saved.FormatVersion != 1 || saved.InputFingerprint != source.Fingerprint || saved.EvidenceJson.Length > 2097152 ||
-                saved.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(saved.EvidenceJson)) throw new InvalidDataException("Object-transition checkpoint corrupt.");
-            var snapshot = JsonSerializer.Deserialize(saved.EvidenceJson, UpdateCompletionMetadata.Default.ObjectTransitionSnapshot);
-            if (snapshot is not { Version: 1 } || snapshot.Deployment != source.DeploymentId || snapshot.Generation != source.Generation || snapshot.InputFingerprint != source.Fingerprint || snapshot.Objects is null)
-                throw new InvalidDataException("Object-transition checkpoint origin mismatch.");
-            objects = snapshot.Objects;
-        }
-        await ValidateObjectsAsync(db, source, objects, token);
-        return objects;
+        if (saved is null) throw new InvalidDataException("Object-transition checkpoint unavailable.");
+        if (saved.FormatVersion != 1 || saved.InputFingerprint != source.Fingerprint || saved.EvidenceJson.Length > 2097152 ||
+            saved.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(saved.EvidenceJson)) throw new InvalidDataException("Object-transition checkpoint corrupt.");
+        var snapshot = JsonSerializer.Deserialize(saved.EvidenceJson, UpdateCompletionMetadata.Default.ObjectTransitionSnapshot);
+        if (snapshot is not { Version: 1 } || snapshot.Deployment != source.DeploymentId || snapshot.Generation != source.Generation || snapshot.InputFingerprint != source.Fingerprint || snapshot.Objects is null)
+            throw new InvalidDataException("Object-transition checkpoint origin mismatch.");
+        await ValidateObjectsAsync(db, source, snapshot.Objects, token);
+        return snapshot.Objects;
     }
 
-    // Called with the owner row locked, in the same transaction as completion or
-    // accepting its successor. Freeze actual projection rows, never synthesized receipts.
+    // Called with the owner row locked in the same transaction as completion.
+    // Freeze actual projection rows before publishing the completed proof.
     internal static async Task CaptureObjectsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, DateTimeOffset at, CancellationToken token)
     {
         if (db.Database.CurrentTransaction is null || !await db.ApplicationDeployments.AsNoTracking().AnyAsync(x =>
@@ -170,24 +159,13 @@ internal static partial class UpdateRetirementCompletion
             objects.Select(x => (x.ManagedWorkloadId, x.Role)).Distinct().Count() != objects.Length ||
             objects.Any(x => x.DeploymentId != source.DeploymentId || x.Generation != source.Generation || x.Payload.Length > 1048576 || x.Format <= 0))
             throw new InvalidDataException("Complete update current-object evidence required.");
+        var keys = objects.Select(obj => (obj.Generation, obj.OperationId)).Distinct().ToArray();
+        var actions = await AppliedMemberFacts.ReadSelectedActionsAsync(db, source.DeploymentId, keys, token);
         foreach (var obj in objects)
         {
-            var output = await db.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.OperationId == obj.OperationId, token);
-            var intent = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.OperationId == obj.OperationId, token);
-            var operation = await db.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.OperationId == obj.OperationId, token);
-            var attempt = await db.DurableOperationAttempts.AsNoTracking().SingleAsync(x => x.AttemptId == operation.CurrentAttemptId, token);
-            var confirmation = await db.ActionObservations.AsNoTracking().SingleOrDefaultAsync(row => row.DeploymentId == source.DeploymentId &&
-                row.Generation == source.Generation && row.OperationId == obj.OperationId && row.Confirmed, token);
-            var terminalProof = attempt.Outcome == nameof(DurableAttemptOutcome.Succeeded)
-                ? confirmation is null && attempt.FinishedAt == operation.FinalizedAt
-                : attempt.Outcome == nameof(DurableAttemptOutcome.Uncertain) && confirmation is { FormatVersion: 1, Outcome: nameof(InternalActionOutcome.Confirmed) } &&
-                    confirmation.AttemptId == attempt.AttemptId && confirmation.Receipt == output.Payload && confirmation.At == operation.FinalizedAt &&
-                    attempt.FinishedAt <= confirmation.At;
-            if (string.IsNullOrWhiteSpace(obj.Role) || obj.Payload != output.Payload || obj.Contract != output.Contract || intent.OutputContract != output.Contract ||
-                intent.ManagedIdentity != obj.ManagedWorkloadId || intent.InputFingerprint != source.Fingerprint || operation.State != "Succeeded" ||
-                attempt.DeploymentId != source.DeploymentId || attempt.Generation != source.Generation || attempt.OperationId != obj.OperationId ||
-                attempt.AttemptNumber != operation.AttemptNumber || attempt.DispatchedAt != operation.DispatchedAt ||
-                attempt.FinishedAt is null || attempt.DispatchedAt is null || !terminalProof)
+            var action = actions[(obj.Generation, obj.OperationId)];
+            if (string.IsNullOrWhiteSpace(obj.Role) || obj.Payload != action.Output.Payload || obj.Contract != action.Output.Contract ||
+                action.Intent.ManagedIdentity != obj.ManagedWorkloadId || action.Intent.InputFingerprint != source.Fingerprint)
                 throw new InvalidDataException("Current-object receipt mismatch.");
         }
     }

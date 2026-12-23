@@ -39,7 +39,7 @@ public sealed partial class PostgreSqlPairImportTests
 
     internal sealed record StagedWorkloadCluster(string KubernetesEndpoint, string CredentialsDirectory, string DeliveryCertificate,
         string DeliveryCa, string DeliveryHost, string Namespace, string Image, Func<CancellationToken, Task> RequireNoWorkloads,
-        Func<GrpcChannel, GenerationRequest, string, CancellationToken, Task> VerifyDelivery, CancellationToken Token)
+        Func<GrpcChannel, GenerationRequest, string, CancellationToken, Task<RuntimeBootstrap>> VerifyDelivery, CancellationToken Token)
     {
         internal bool Adoption { get; init; }
         internal Action? PendingMigrationReadiness { get; init; }
@@ -653,15 +653,12 @@ public sealed partial class PostgreSqlPairImportTests
                             Assert.Equal(generation.DeploymentId, progress.GetProperty("deploymentId"u8).GetString());
                             Assert.Equal(generation.Generation, progress.GetProperty("generation"u8).GetInt64());
                             Assert.False(progress.TryGetProperty("appliedGeneration"u8, out _));
-                            submitted = new()
-                            {
-                                Outcome = "submitted",
-                                Progress = new()
-                                {
-                                    ResourcesReadyId = progress.GetProperty("resourcesReadyId"u8).GetString()!,
-                                    SubmittedId = progress.GetProperty("submittedId"u8).GetString()!
-                                }
-                            };
+                            var initial = ReadStagedSubmission(progress);
+                            Assert.True(initial is { Submission: "submitted", Completed: 1, Total: 1, SubmittedId.Length: > 0 } &&
+                                initial.DesiredGeneration == generation.Generation && initial.Members is
+                                [{ Component: "worker", Workload: "main", Documents: "prepared", Identity: "confirmed",
+                                    Publication: "published", Submission: "confirmed", RuntimeAuthority: "available", OperationId.Length: > 0 }]);
+                            submitted = new() { Outcome = "submitted", Progress = initial };
                         }
                         string? observedSubmittedId = null;
                         if (cluster.Adoption)
@@ -720,7 +717,7 @@ public sealed partial class PostgreSqlPairImportTests
                         Assert.Equal(generation.Generation, ready.AppliedGeneration);
                         if (cluster.Adoption) Console.WriteLine("Q331 migration boundary delivery-start");
                         cluster.StagedPhase?.Invoke(StagedOperatorPhase.InitialDelivery);
-                        await cluster.VerifyDelivery(channel, generation, pair.Password, cluster.Token);
+                        var originalBootstrap = await cluster.VerifyDelivery(channel, generation, pair.Password, cluster.Token);
                         if (cluster.Adoption) Console.WriteLine("Q331 migration boundary delivery-complete");
                         await using var applied = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
                         if (ordinaryEnvelope is not null)
@@ -730,9 +727,19 @@ public sealed partial class PostgreSqlPairImportTests
                             var originalReceipts = await receipts.Where(x => x.Generation == generation.Generation)
                                 .OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token);
                             Assert.Equal(2, originalReceipts.Length);
-                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, cluster.StagedPhase, cluster.SuccessorTiming!.Value, call => ObserveStagedSubmit(StagedOperatorPhase.OrdinarySubmit, call), child, cluster.Token);
+                            var binding = Guid.Parse(originalBootstrap.BindingId);
+                            var grants = applied.RuntimeConfigurationPermissions.AsNoTracking().Where(row => row.BindingId == binding)
+                                .OrderBy(row => row.Id).Select(row => new { row.Id, row.RevisionId, row.Status, row.ConcurrencyToken });
+                            var originalGrants = await grants.ToArrayAsync(cluster.Token);
+                            Assert.Equal(2, originalGrants.Length);
+                            Assert.All(originalGrants, grant => Assert.Equal("Published", grant.Status));
+                            Assert.True(originalGrants.Select(row => row.RevisionId).ToHashSet().SetEquals(originalBootstrap.Documents.Values.Select(Guid.Parse)));
+                            var successor = await RunStagedOrdinaryUpdateAsync(client, Cli, ordinaryEnvelope, generation, applied, cluster.StagedPhase, cluster.SuccessorTiming!.Value, call => ObserveStagedSubmit(StagedOperatorPhase.OrdinarySubmit, call), child, cluster.Token);
                             cluster.StagedPhase?.Invoke(StagedOperatorPhase.OrdinaryDelivery);
                             await cluster.VerifyDelivery(channel, successor, pair.Password, cluster.Token);
+                            Assert.Equal(originalGrants, await grants.ToArrayAsync(cluster.Token));
+                            Assert.False(await applied.WorkloadConfigurationRecipients.AsNoTracking().AnyAsync(row =>
+                                row.DeploymentId == deploymentId && row.Generation == successor.Generation, cluster.Token));
                             Assert.Equal(originalReceipts, await receipts.OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(cluster.Token));
                             Assert.False(await applied.DurableOperationAttempts.AnyAsync(x => x.DeploymentId == deploymentId &&
                                 x.Generation == successor.Generation && (x.OperationId == "db-import" || x.OperationId == "service-reference"), cluster.Token));
@@ -786,7 +793,8 @@ public sealed partial class PostgreSqlPairImportTests
         finally { Directory.Delete(root, true); }
     }
     private static async Task<GenerationRequest> RunStagedOrdinaryUpdateAsync(ManifestOperator.ManifestOperatorClient client,
-        Func<string[], bool, CancellationToken, Task<JsonDocument>> invoke, JsonNode envelope, GenerationRequest original, Action<StagedOperatorPhase>? notePhase,
+        Func<string[], bool, CancellationToken, Task<JsonDocument>> invoke, JsonNode envelope, GenerationRequest original,
+        ManifestCatalogDbContext catalog, Action<StagedOperatorPhase>? notePhase,
         (TimeProvider Clock, Func<TimeSpan> Remaining) timing, Func<Func<Task<JsonDocument>>, Task<JsonDocument>> observeSubmit, OperatorHostIntegrationTests.CompositionProcess child, CancellationToken token)
     {
         Task<JsonDocument> Cli(string[] args) => invoke(args, false, token);
@@ -824,6 +832,11 @@ public sealed partial class PostgreSqlPairImportTests
             submission.GetProperty("resourcesReadyId"u8).GetString());
         notePhase?.Invoke(StagedOperatorPhase.OrdinaryWait);
         var submittedProof = ReadStagedSubmission(submission);
+        var deploymentId = Guid.Parse(generation.DeploymentId);
+        var operation = await catalog.ActionIntents.AsNoTracking().Where(row => row.DeploymentId == deploymentId &&
+            row.Generation == generation.Generation && row.Component == "worker" && row.LocalId == "main" &&
+            row.ActionContract == Haby.Kubernetes.InternalDeploymentAction.Update).Select(row => row.OperationId).SingleAsync(token);
+        Assert.Equal(operation, submittedProof.Members.Single().OperationId);
         var waitCalls = 0;
         var firstBareDeadline = false;
         string? repeatTiming = null;

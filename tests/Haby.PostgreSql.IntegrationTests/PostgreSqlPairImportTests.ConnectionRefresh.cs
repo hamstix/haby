@@ -244,6 +244,7 @@ public sealed partial class PostgreSqlPairImportTests
         var (catalog, _, _) = await PrepareCatalog(Haby.PostgreSql.PostgreSqlTransportMode.Disable, null, null);
         var clock = new CandidateClock(DateTimeOffset.UtcNow.AddDays(-2));
         var commitClock = new AdvanceReplacementCommitClock(clock);
+        var currentReads = new DurableDeploymentPlanningTests.SupersededGenerationReads();
         await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + catalog,
             "--Haby:Tls:Enabled=false", "--Haby:Port=0"], services => services.AddSingleton<TimeProvider>(clock)
                 .AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(commitClock)));
@@ -357,9 +358,49 @@ public sealed partial class PostgreSqlPairImportTests
         Assert.Equal(acquired.Generation + 1, committed.Commit.Generation);
         Assert.Equal(committed.Commit, (await client.CommitPlanAsync(key)).Commit);
         Assert.Equal(CommitStatus.PlanStale, (await client.CommitPlanAsync(new() { PlanId = competing.Plan.PlanId })).Status);
+        await using (var read = await factory.CreateDbContextAsync())
+        {
+            var stages = await read.ProtectedApplicationCredentials.AsNoTracking().Select(row =>
+                new { row.Id, row.CandidatePlan, row.Resource, row.Secret, row.Version, row.ConfirmedReceipt, row.PromotionJson }).ToArrayAsync();
+            var originalStage = Assert.Single(stages, row => row.ConfirmedReceipt == receipt);
+            var promoted = Assert.Single(stages, row => row.PromotionJson is not null);
+            var pending = Assert.Single(stages, row => row.CandidatePlan == competingId);
+            Assert.Null(pending.PromotionJson);
+            Assert.Null(promoted.ConfirmedReceipt);
+            var fact = JsonSerializer.Deserialize(promoted.PromotionJson!, ReferencedCredentialPromotionJsonContext.Default.ReferencedCredentialPromotionFact)!;
+            Assert.Equal(Guid.Parse(planned.Plan.PlanId), fact.Plan);
+            Assert.Equal(owner, fact.Deployment);
+            Assert.Equal(committed.Commit.Generation, fact.Generation);
+            Assert.Equal(receipt, fact.Receipt);
+            Assert.Equal(promoted.Id, fact.Stage);
+            Assert.Equal(originalStage.Secret, fact.PreviousSecret);
+            Assert.Equal(originalStage.Version, fact.PreviousVersion);
+            var resourceOwner = new Haby.Domain.ManagedResourceKey(Haby.Domain.EnvironmentRecordId.Parse(fact.Environment.ToString()),
+                Haby.Domain.ApplicationRecordId.Parse(fact.Application.ToString()), Haby.Domain.ManifestLocalId.Create(fact.Resource));
+            var reference = new Haby.Domain.SecretRef(Haby.Domain.SecretId.Parse(promoted.Secret.ToString()), Haby.Domain.SecretVersionId.Parse(promoted.Version.ToString()));
+            var credential = new Haby.Application.ProtectedCredentialReference(promoted.Id, reference);
+            Assert.False(await ReferencedCredentialRefresh.ConfirmAsync(read, fact.Plan, resourceOwner, credential, null, default));
+            var wrongReceipt = JsonSerializer.Serialize(fact with { Receipt = Guid.NewGuid() }, ReferencedCredentialPromotionJsonContext.Default.ReferencedCredentialPromotionFact);
+            Assert.False(await ReferencedCredentialRefresh.ConfirmAsync(read, fact.Plan, resourceOwner, credential, wrongReceipt, default));
+            // No guard is disabled; the accepted and promoted provenance cannot
+            // be overwritten, and a valid-shaped uncommitted candidate cannot promote.
+            await RejectAsync(trial => trial.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE protected_application_credentials SET promotion_json = NULL WHERE id = {promoted.Id}"));
+            await RejectAsync(trial => trial.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE direct_plan_import_groups SET input = input WHERE plan_id = {originalStage.CandidatePlan}"));
+            var forged = JsonSerializer.Serialize(fact with { Plan = competingId, Stage = pending.Id, Secret = pending.Secret, SecretVersion = pending.Version },
+                ReferencedCredentialPromotionJsonContext.Default.ReferencedCredentialPromotionFact);
+            await RejectAsync(async trial =>
+            {
+                await trial.Database.ExecuteSqlInterpolatedAsync($"UPDATE protected_application_credentials SET promotion_json = {forged} WHERE id = {pending.Id}");
+                await trial.Database.ExecuteSqlRawAsync("SET CONSTRAINTS ALL IMMEDIATE");
+            });
+            Assert.Null(await read.ProtectedApplicationCredentials.AsNoTracking().Where(row => row.Id == pending.Id).Select(row => row.PromotionJson).SingleAsync());
+        }
         await host.StopAsync();
         await using var restarted = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + catalog,
-            "--Haby:Tls:Enabled=false", "--Haby:Port=0"], services => services.AddSingleton<TimeProvider>(clock));
+            "--Haby:Tls:Enabled=false", "--Haby:Port=0"], services => services.AddSingleton<TimeProvider>(clock)
+                .AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(currentReads)));
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
         using var restartedChannel = GrpcChannel.ForAddress(restarted.Urls.Single());
         client = OperatorTestCredentials.Client(restartedChannel);
@@ -393,9 +434,56 @@ public sealed partial class PostgreSqlPairImportTests
         var replay = await client.CommitPlanAsync(new() { PlanId = noChange.Plan.PlanId });
         Assert.Equal(CommitStatus.Committed, replay.Status);
         Assert.Equal(committed.Commit.Generation, replay.Commit.Generation);
+
+        // A later ordinary configuration update must carry the exact promoted
+        // credential without reopening either the acquisition or promotion generation.
+        var next = Declaration(application);
+        next["applicationVersion"] = "credential-retained";
+        next["manifest"]!["spec"]!["components"]!["worker"]!["documents"]!["settings"]!["template"]!["revision"] = "next";
+        var changed = await client.ImportAsync(new() { OriginalEnvelope = ByteString.CopyFromUtf8(next.ToJsonString()) });
+        Assert.Equal(ImportReply.OutcomeOneofCase.Created, changed.OutcomeCase);
+        await ArmAsync(committed.Commit.Generation);
+        currentReads.Phase = "Plan";
+        var later = await client.CreatePlanAsync(new()
+        {
+            EnvironmentId = "pilot", Reference = changed.Created.Revision.Reference,
+            Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = committed.Commit.Generation
+        });
+        Assert.Equal(PlanningStatus.Planned, later.Status);
+        Assert.Empty(later.Plan.Operations);
+        currentReads.Phase = "Check";
+        Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = later.Plan.PlanId })).Status);
+        currentReads.Phase = "Commit";
+        var subsequent = await client.CommitPlanAsync(new() { PlanId = later.Plan.PlanId });
+        Assert.Equal(CommitStatus.Committed, subsequent.Status);
+        Assert.Equal(committed.Commit.Generation + 1, subsequent.Commit.Generation);
+        currentReads.Phase = "Execute";
+        Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(Generation(subsequent.Commit))).Status);
+        currentReads.MinimumGeneration = 0;
+        await ArmAsync(subsequent.Commit.Generation);
+        selector.Generation = subsequent.Commit.Generation;
+        currentReads.Phase = "MaterializeConfiguration";
+        var laterDocument = await client.MaterializeConfigurationAsync(selector);
+        Assert.Equal(Haby.Operator.Contracts.ConfigurationDocumentStatus.Created, laterDocument.Status);
+        currentReads.MinimumGeneration = 0;
+        var laterGrant = await client.CreateConfigurationAccessAsync(new() { Selector = selector });
+        Assert.Equal(ConfigurationAccessStatus.Created, laterGrant.Status);
+        currentReads.MinimumGeneration = subsequent.Commit.Generation;
+        currentReads.Phase = "Deliver";
+        var laterDelivered = await delivery.DeliverAsync(new() { RevisionId = laterDocument.Artifact.RevisionId },
+            new Metadata { { "authorization", "Bearer " + laterGrant.Credential } });
+        currentReads.MinimumGeneration = 0;
+        using (var renderedLater = JsonDocument.Parse(laterDelivered.Json.Memory))
+        {
+            Assert.Equal("next", renderedLater.RootElement.GetProperty("revision"u8).GetString());
+            var laterConnection = new NpgsqlConnectionStringBuilder(renderedLater.RootElement.GetProperty("Connection"u8).GetString());
+            Assert.True(laterConnection.Password == password && laterConnection.Username == pair.Login && laterConnection.Database == pair.Database,
+                "The later authorized document did not retain the exact promoted credential.");
+            laterConnection.Password = null;
+        }
         await using (var read = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
         {
-            Assert.Equal(committed.Commit.Generation, await read.ApplicationDeployments.AsNoTracking()
+            Assert.Equal(subsequent.Commit.Generation, await read.ApplicationDeployments.AsNoTracking()
                 .Where(row => row.Id == owner).Select(row => row.AppliedGeneration).SingleAsync());
             Assert.Equal(receipt, await read.ResourceObservationReceipts.AsNoTracking().Select(row => row.Id).SingleAsync());
             Assert.Equal(attempts, await read.DurableOperationAttempts.AsNoTracking().Where(row => row.DeploymentId == owner)
@@ -408,6 +496,85 @@ public sealed partial class PostgreSqlPairImportTests
         }
         Assert.True(physicallyUnchanged == await Snapshot(pair) && await PasswordUnchanged(changedPassword, pair),
             "Replacement changed the existing database or login.");
+        Assert.True(currentReads.CommandsFor("Deliver") > 0 && currentReads.CommandsFor("Execute") > 0);
+        Console.WriteLine($"Promoted credential subsequent audit: {currentReads.Totals}; outside={currentReads.Outside}; historical={currentReads.Count}.");
+        Assert.True(currentReads.Count == 0, $"Historical promoted credential commands: {currentReads.Summary}.");
+        Assert.Equal(0, currentReads.Outside);
+
+        // A second explicit replacement selects the original acquisition and the
+        // current promoted credential without reopening either old generation.
+        var secondPassword = Guid.NewGuid().ToString("N");
+        await OwnedPassword(pair, secondPassword);
+        await using var secondPasswordGuard = await PasswordGuard(pair);
+        var secondSnapshot = await Snapshot(pair);
+        var secondPhases = new[] { "Plan", "Check", "Commit", "Execute", "MaterializeConfiguration", "Deliver" };
+        var beforeSecond = secondPhases.ToDictionary(phase => phase, currentReads.CommandsFor);
+        await ArmAsync(subsequent.Commit.Generation);
+        currentReads.Phase = "Plan";
+        var secondPlan = await client.CreatePlanAsync(ReplacementRequest(application, pair, secondPassword));
+        Assert.Equal(PlanningStatus.Planned, secondPlan.Status);
+        Assert.Empty(secondPlan.Plan.Operations);
+        currentReads.Phase = "Check";
+        Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = secondPlan.Plan.PlanId })).Status);
+        currentReads.Phase = "Commit";
+        var secondCommit = await client.CommitPlanAsync(new() { PlanId = secondPlan.Plan.PlanId });
+        Assert.Equal(CommitStatus.Committed, secondCommit.Status);
+        Assert.Equal(subsequent.Commit.Generation + 1, secondCommit.Commit.Generation);
+        currentReads.Phase = "Execute";
+        Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(Generation(secondCommit.Commit))).Status);
+        currentReads.MinimumGeneration = 0;
+        await ArmAsync(secondCommit.Commit.Generation);
+        selector.Generation = secondCommit.Commit.Generation;
+        currentReads.Phase = "MaterializeConfiguration";
+        var secondDocument = await client.MaterializeConfigurationAsync(selector);
+        Assert.Equal(Haby.Operator.Contracts.ConfigurationDocumentStatus.Created, secondDocument.Status);
+        currentReads.MinimumGeneration = 0;
+        var secondGrant = await client.CreateConfigurationAccessAsync(new() { Selector = selector });
+        Assert.Equal(ConfigurationAccessStatus.Created, secondGrant.Status);
+        currentReads.MinimumGeneration = secondCommit.Commit.Generation; currentReads.Phase = "Deliver";
+        var secondDelivered = await delivery.DeliverAsync(new() { RevisionId = secondDocument.Artifact.RevisionId },
+            new Metadata { { "authorization", "Bearer " + secondGrant.Credential } });
+        currentReads.MinimumGeneration = 0;
+        using (var renderedSecond = JsonDocument.Parse(secondDelivered.Json.Memory))
+        {
+            var secondConnection = new NpgsqlConnectionStringBuilder(renderedSecond.RootElement.GetProperty("Connection"u8).GetString());
+            Assert.True(secondConnection.Password == secondPassword && secondConnection.Username == pair.Login && secondConnection.Database == pair.Database,
+                "Second replacement must deliver the exact new material and retain the original physical identity.");
+            secondConnection.Password = null;
+        }
+        await using (var read = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+        {
+            Assert.Equal(receipt, await read.ResourceObservationReceipts.AsNoTracking().Select(row => row.Id).SingleAsync());
+            Assert.Equal(attempts, await read.DurableOperationAttempts.AsNoTracking().Where(row => row.DeploymentId == owner)
+                .OrderBy(row => row.AttemptId).Select(row => row.AttemptId).ToArrayAsync());
+            Assert.Equal(originalManagement, await read.CurrentResourceManagement.AsNoTracking().Where(row => row.Deployment == owner)
+                .OrderBy(row => row.Id).Select(row => row.Id).ToArrayAsync());
+        }
+        Assert.True(secondSnapshot == await Snapshot(pair) && await PasswordUnchanged(secondPasswordGuard, pair), "Second replacement changed the existing database or login.");
+        Console.WriteLine($"Second replacement audit: {string.Join(", ", secondPhases.Select(phase => phase + "=" + (currentReads.CommandsFor(phase) - beforeSecond[phase])))}; historical={currentReads.Count}; outside={currentReads.Outside}.");
+        Assert.True(currentReads.Count == 0, $"Historical second replacement commands: {currentReads.Summary}.");
+        Assert.Equal(0, currentReads.Outside);
+        async Task RejectAsync(Func<ManifestCatalogDbContext, Task> fault)
+        {
+            await using var trial = await factory.CreateDbContextAsync();
+            await using var transaction = await trial.Database.BeginTransactionAsync();
+            try
+            {
+                var error = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => fault(trial));
+                Assert.Equal("P0001", error.SqlState);
+            }
+            finally { await transaction.RollbackAsync(); }
+        }
+        async Task ArmAsync(long expected)
+        {
+            await using var catalogRead = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+            var plans = await catalogRead.DeploymentGenerations.AsNoTracking().Where(row => row.DeploymentId == owner && row.Generation < expected)
+                .Select(row => row.PlanId).ToArrayAsync();
+            var stages = await catalogRead.GenerationStageCheckpoints.AsNoTracking().Where(row => row.DeploymentId == owner && row.Generation < expected)
+                .Select(row => row.Id).ToArrayAsync();
+            currentReads.SupersededIds = plans.Concat(stages).ToHashSet();
+            currentReads.MinimumGeneration = expected;
+        }
     }
 
     private static CreatePlanRequest ReplacementRequest(string application, Pair pair, string password) => new()

@@ -487,6 +487,12 @@ public sealed partial class ResourceReferenceKernelTests
         var changedSigning = Guid.NewGuid().ToString("N");
         var administratorSettings = new NpgsqlConnectionStringBuilder(fixture.ConnectionString);
         var rendering = new OpaqueRendering();
+        var retainedDeliveryReads = new DurableDeploymentPlanningTests.SupersededGenerationReads();
+        var exportDeliveryReads = new DurableDeploymentPlanningTests.SupersededGenerationReads();
+        var previewReads = new DurableDeploymentPlanningTests.SupersededGenerationReads();
+        var provisionRefreshReads = new DurableDeploymentPlanningTests.SupersededGenerationReads();
+        var adoptRefreshReads = new DurableDeploymentPlanningTests.SupersededGenerationReads();
+        var duplicateAccepted = false;
         await using var kubernetes = new WorkloadPlanAbsenceFixture();
         await kubernetes.StartAsync();
         var workload = DurableDeploymentPlanningTests.ImportedWorkloadHandlers(distinctOwnedUids: true);
@@ -527,6 +533,7 @@ public sealed partial class ResourceReferenceKernelTests
                     adoptProbe: status => missingNameStatus = status);
                 services.AddSingleton<IDurableResourceReuseVerifier>(sp => new ExportImportReuseVerifier(sp, Observe, ResourceAcquisitionMode.Adopt));
                 ConfigureExportWorkloadFixture(services, kubernetes, workload);
+                services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(retainedDeliveryReads, exportDeliveryReads, provisionRefreshReads, adoptRefreshReads, previewReads));
             }
             var args = new[] { "--Haby:PostgreSql:ConnectionString=" + catalog, "--Haby:Tls:Enabled=false", "--Haby:Port=0" };
             var grants = new Dictionary<string, (ConfigurationAccessReply Access, string Revision)>();
@@ -564,6 +571,22 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.Equal(ResourceObservationAcceptanceStatus.InputUnavailable, missingNameStatus);
                 Assert.Equal(1, writes);
                 await CheckRuntimeDocuments(channel, provision, signingMaterial, 15, host.Services);
+                await using (var proof = await host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+                {
+                    var document = runtimeDocuments["b"];
+                    Assert.Single(await proof.ConfigurationSharedUses.AsNoTracking().Where(row => row.Document == document).ToArrayAsync());
+                    var refused = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => proof.Database.ExecuteSqlInterpolatedAsync($"""
+                        UPDATE configuration_shared_credential_uses SET projection_hash = projection_hash WHERE document_revision_id = {document}
+                        """));
+                    Assert.Equal("P0001", refused.SqlState);
+                    var both = await proof.ConfigurationDocuments.AsNoTracking().SingleAsync(row => row.Id == runtimeDocuments["a"]);
+                    var artifact = new ConfigurationDeliveryArtifact(ConfigurationDocumentCodec.Decode(both.Payload, both.Fingerprint), environment);
+                    var resolution = ConfigurationResolutionPlan.Build(artifact, host.Services.GetRequiredService<ConfigurationRenderingCatalog>(),
+                        host.Services.GetServices<IConfigurationResolutionBinding>(), default);
+                    Assert.Equal(2, resolution.SharedUses.Length);
+                    duplicateAccepted = await host.Services.GetRequiredService<IConfigurationApplicationAuthorization>()
+                        .AuthorizeAsync(artifact, [resolution.SharedUses[0], resolution.SharedUses[0]], default);
+                }
                 Assert.Equal(3, workload.CreateWrites());
                 await CheckDocuments(client, channel, adopted, "opaque-adopted", adoptedDb.Database!, signingMaterial, 15);
                 consumer = await InstallConsumer(client, null);
@@ -575,13 +598,13 @@ public sealed partial class ResourceReferenceKernelTests
                     if (revision == 2) declaration["spec"]!["secretRefs"]!["signingKey"]!["secretName"] = "signing-next";
                     else declaration["spec"]!["properties"] = JsonSerializer.SerializeToNode(new SharedDatabaseSettings(adoptedDb.Host!, adoptedDb.Port, user, timeout), SharedDatabaseJson.Default.SharedDatabaseSettings);
                     await ApplyRevision(client, revision - 1, revision);
-                    provision = await Refresh(client, "opaque-new", provision);
+                    provision = await Refresh(client, "opaque-new", provision, host.Services);
                     Assert.Equal(originalObservations, observations);
-                    adopted = await Refresh(client, "opaque-adopted", adopted);
+                    adopted = await Refresh(client, "opaque-adopted", adopted, host.Services);
                     Assert.True(observations > originalObservations);
                     await CheckDocuments(client, channel, adopted, "opaque-adopted", adoptedDb.Database!, changedSigning, timeout);
                     await CheckRuntimeDocuments(channel, provision, changedSigning, timeout, host.Services);
-                    consumer = await Refresh(client, "opaque-consumer", consumer);
+                    consumer = await Refresh(client, "opaque-consumer", consumer, host.Services);
                     await CheckDocuments(client, channel, consumer, "opaque-consumer", provisioned, changedSigning, timeout);
                     Assert.Equal(1, writes);
                     Assert.Equal(revision - 1, workload.UpdateWrites());
@@ -606,7 +629,7 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.NotEmpty((await DeliverRuntime(channel, provision, "c", restarted.Services)).Json);
                 var denied = await Assert.ThrowsAsync<RpcException>(() => Deliver(channel, "opaque-consumer", "a"));
                 Assert.Equal(StatusCode.PermissionDenied, denied.StatusCode);
-                Assert.NotEmpty((await Deliver(channel, "opaque-consumer", "b")).Json);
+                Assert.NotEmpty((await MeasureExportDelivery(channel, "b")).Json);
                 Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = "opaque-consumer" })).Status);
                 var apiOnly = await InstallConsumer(client, consumer);
                 await CheckDocuments(client, channel, apiOnly, "opaque-consumer", provisioned, changedSigning, 30, components: ["b"]);
@@ -616,6 +639,30 @@ public sealed partial class ResourceReferenceKernelTests
                 await data.OpenAsync();
                 Assert.Equal("preserved", await new NpgsqlCommand("SELECT value FROM retained_data", data).ExecuteScalarAsync());
             }
+
+            Assert.True(retainedDeliveryReads.CommandsFor("DeliverRuntime") > 0);
+            Console.WriteLine($"Retained shared runtime delivery audit: {retainedDeliveryReads.Totals}; outside={retainedDeliveryReads.Outside}; historical={retainedDeliveryReads.Count}.");
+            Assert.True(retainedDeliveryReads.Count == 0, $"Historical shared runtime delivery commands: {retainedDeliveryReads.Summary}.");
+            Assert.Equal(0, retainedDeliveryReads.Outside);
+            Assert.True(exportDeliveryReads.CommandsFor("Deliver") > 0);
+            Console.WriteLine($"Export shared delivery audit: {exportDeliveryReads.Totals}; outside={exportDeliveryReads.Outside}; historical={exportDeliveryReads.Count}; duplicateAccepted={duplicateAccepted}.");
+            Assert.True(exportDeliveryReads.Count == 0 && !duplicateAccepted, $"Historical export commands: {exportDeliveryReads.Summary}; duplicateAccepted={duplicateAccepted}.");
+            Assert.Equal(0, exportDeliveryReads.Outside);
+            DurableDeploymentPlanningTests.SupersededGenerationReads.VerifyDetector();
+            Assert.True(previewReads.CommandsFor("PreviewReconfigure") > 0);
+            Console.WriteLine($"Current-head impact preview audit: {previewReads.Totals}; outside={previewReads.Outside}; historical={previewReads.Count}.");
+            Assert.True(previewReads.Count == 0, $"Historical impact preview commands: {previewReads.Summary}.");
+            Assert.True(previewReads.Outside == 0, $"Outside preview commands: {previewReads.OutsideSummary}.");
+            Assert.Equal(1, previewReads.CurrentAppliedPlanQueries);
+            Assert.True(provisionRefreshReads.CompleteRpcCoverage);
+            Assert.True(provisionRefreshReads.CurrentExportHeadQueries > 0);
+            Console.WriteLine($"Provision current export dependency query count={provisionRefreshReads.CurrentExportHeadQueries}.");
+            Assert.True(new[] { "Plan", "Commit", "Execute" }.All(phase => adoptRefreshReads.CommandsFor(phase) > 0));
+            Console.WriteLine($"Provision refresh audit: {provisionRefreshReads.Totals}; outside={provisionRefreshReads.Outside}; historical={provisionRefreshReads.Count}.");
+            Console.WriteLine($"Adopt refresh audit: {adoptRefreshReads.Totals}; outside={adoptRefreshReads.Outside}; historical={adoptRefreshReads.Count}.");
+            Assert.True(provisionRefreshReads.Count == 0 && adoptRefreshReads.Count == 0,
+                $"Historical Provision refresh commands: {provisionRefreshReads.Summary}; Adopt: {adoptRefreshReads.Summary}.");
+            Assert.Equal(0, provisionRefreshReads.Outside + adoptRefreshReads.Outside);
 
             async Task ApplyRevision(ManifestOperator.ManifestOperatorClient client, int previous, int revision)
             {
@@ -691,9 +738,27 @@ public sealed partial class ResourceReferenceKernelTests
                 Assert.Empty(plan.Plan.Operations);
                 return await CommitAndExecute(client, plan, withWorkload: false);
             }
-            async Task<DurableCommitSummary> Refresh(ManifestOperator.ManifestOperatorClient client, string application, DurableCommitSummary before)
+            async Task<DurableCommitSummary> Refresh(ManifestOperator.ManifestOperatorClient client, string application, DurableCommitSummary before, IServiceProvider services)
             {
-                var preview = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Provider = "opaque.primary" });
+                var measurePreview = before.Generation == 2 && application == "opaque-new";
+                if (measurePreview)
+                {
+                    await using var catalog = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+                    var heads = await catalog.ApplicationDeployments.AsNoTracking().ToArrayAsync();
+                    Assert.Equal(3, heads.Length);
+                    Assert.All(heads, head => { Assert.Equal(2L, head.AppliedGeneration); Assert.Equal(2L, head.DesiredGeneration); });
+                    var ids = heads.Select(head => head.Id).ToArray();
+                    var plans = await catalog.DeploymentGenerations.AsNoTracking().Where(row => ids.Contains(row.DeploymentId) && row.Generation < 2)
+                        .Select(row => row.PlanId).ToArrayAsync();
+                    var stages = await catalog.GenerationStageCheckpoints.AsNoTracking().Where(row => ids.Contains(row.DeploymentId) && row.Generation < 2)
+                        .Select(row => row.Id).ToArrayAsync();
+                    previewReads.SupersededIds = plans.Concat(stages).ToHashSet();
+                    previewReads.Phase = "PreviewReconfigure";
+                    previewReads.MinimumGeneration = 2;
+                }
+                PreviewReconfigureReply preview;
+                try { preview = await client.PreviewReconfigureAsync(new() { Environment = "pilot", Provider = "opaque.primary" }); }
+                finally { previewReads.MinimumGeneration = 0; }
                 Assert.Equal(ReconfigureImpactStatus.Found, preview.Status);
                 var selected = preview.Applications.Single(value => value.ApplicationId == application);
                 Assert.Equal(new[] { "a" }, selected.Components.Where(component => component.Documents.Count != 0).Select(component => component.Component));
@@ -706,15 +771,37 @@ public sealed partial class ResourceReferenceKernelTests
                     SelectionToken = selected.SelectionToken
                 };
                 expectation.Owners.AddRange(selected.Owners.Select(owner => owner.Clone()));
-                var plan = await client.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = application, ReconfigureExpectation = expectation });
-                Assert.Equal(PlanningStatus.Planned, plan.Status);
-                Assert.Empty(plan.Plan.Operations);
-                if (application == "opaque-consumer") Assert.Empty(plan.Plan.ReusedResources);
-                else Assert.Single(plan.Plan.ReusedResources);
-                var accepted = await CommitAndExecute(client, plan, withWorkload: application == "opaque-new");
-                Assert.Equal(before.DeploymentId, accepted.DeploymentId);
-                Assert.Equal(before.Generation + 1, accepted.Generation);
-                return accepted;
+                var audit = before.Generation == 2 ? application switch
+                {
+                    "opaque-new" => provisionRefreshReads,
+                    "opaque-adopted" => adoptRefreshReads,
+                    _ => null
+                } : null;
+                if (audit is not null)
+                {
+                    await using var catalog = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+                    var deployment = Guid.Parse(before.DeploymentId);
+                    var plans = await catalog.DeploymentGenerations.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation < before.Generation)
+                        .Select(row => row.PlanId).ToArrayAsync();
+                    var stages = await catalog.GenerationStageCheckpoints.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation < before.Generation)
+                        .Select(row => row.Id).ToArrayAsync();
+                    audit.SupersededIds = plans.Concat(stages).ToHashSet();
+                    audit.Phase = "Plan";
+                    audit.MinimumGeneration = before.Generation;
+                }
+                try
+                {
+                    var plan = await client.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = application, ReconfigureExpectation = expectation });
+                    Assert.Equal(PlanningStatus.Planned, plan.Status);
+                    Assert.Empty(plan.Plan.Operations);
+                    if (application == "opaque-consumer") Assert.Empty(plan.Plan.ReusedResources);
+                    else Assert.Single(plan.Plan.ReusedResources);
+                    var accepted = await CommitAndExecute(client, plan, withWorkload: application == "opaque-new", audit);
+                    Assert.Equal(before.DeploymentId, accepted.DeploymentId);
+                    Assert.Equal(before.Generation + 1, accepted.Generation);
+                    return accepted;
+                }
+                finally { if (audit is not null) audit.MinimumGeneration = 0; }
             }
             async Task CheckRuntimeDocuments(GrpcChannel channel, DurableCommitSummary commit, string signing, int timeout, IServiceProvider services, bool replay = false)
             {
@@ -751,8 +838,23 @@ public sealed partial class ResourceReferenceKernelTests
                 var pod = $"fixture-{component}-{document:N}";
                 var token = pod + "-token";
                 kubernetes.ExpectTokenReview(binding.Audience, account.Intent.Namespace, account.Intent.Name, account.Uid, token, pod);
-                return await new ConfigurationDelivery.ConfigurationDeliveryClient(channel).DeliverRuntimeAsync(new() { BindingId = binding.Id.ToString("D"), RevisionId = document.ToString("D") },
-                    new Metadata { { "authorization", "Bearer " + token } });
+                var measure = commit.Generation == 3 && component == "b";
+                if (measure)
+                {
+                    var plans = await catalog.DeploymentGenerations.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation < commit.Generation)
+                        .Select(row => row.PlanId).ToArrayAsync();
+                    var stages = await catalog.GenerationStageCheckpoints.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation < commit.Generation)
+                        .Select(row => row.Id).ToArrayAsync();
+                    retainedDeliveryReads.SupersededIds = plans.Concat(stages).ToHashSet();
+                    retainedDeliveryReads.Phase = "DeliverRuntime";
+                    retainedDeliveryReads.MinimumGeneration = commit.Generation;
+                }
+                try
+                {
+                    return await new ConfigurationDelivery.ConfigurationDeliveryClient(channel).DeliverRuntimeAsync(new() { BindingId = binding.Id.ToString("D"), RevisionId = document.ToString("D") },
+                        new Metadata { { "authorization", "Bearer " + token } });
+                }
+                finally { retainedDeliveryReads.MinimumGeneration = 0; }
             }
             async Task CheckDocuments(ManifestOperator.ManifestOperatorClient client, GrpcChannel channel, DurableCommitSummary commit,
                 string application, string name, string signing, int timeout, IReadOnlyList<string>? components = null)
@@ -772,7 +874,9 @@ public sealed partial class ResourceReferenceKernelTests
                     var access = await client.CreateConfigurationAccessAsync(new() { Selector = selector });
                     Assert.Equal(ConfigurationAccessStatus.Created, access.Status);
                     grants[application + "." + component] = (access, document.Artifact.RevisionId);
-                    CheckValue((await Deliver(channel, application, component)).Json, component, name, signing, timeout);
+                    var delivered = application == "opaque-consumer" && commit.Generation == 3
+                        ? await MeasureExportDelivery(channel, component) : await Deliver(channel, application, component);
+                    CheckValue(delivered.Json, component, name, signing, timeout);
                 }
             }
             void CheckValue(ByteString bytes, string component, string name, string signing, int timeout)
@@ -795,6 +899,14 @@ public sealed partial class ResourceReferenceKernelTests
                 }
                 if (component == "a") Assert.True(value.GetProperty("signingKey"u8).GetString() == signing);
                 else Assert.False(value.TryGetProperty("signingKey"u8, out _));
+            }
+            async Task<DeliverConfigurationReply> MeasureExportDelivery(GrpcChannel channel, string component)
+            {
+                exportDeliveryReads.SupersededIds = retainedDeliveryReads.SupersededIds;
+                exportDeliveryReads.Phase = "Deliver";
+                exportDeliveryReads.MinimumGeneration = 3;
+                try { return await Deliver(channel, "opaque-consumer", component); }
+                finally { exportDeliveryReads.MinimumGeneration = 0; }
             }
             Task<DeliverConfigurationReply> Deliver(GrpcChannel channel, string application, string component)
             {
@@ -824,17 +936,21 @@ public sealed partial class ResourceReferenceKernelTests
         return Secret(reply.Secret.SecretId, Assert.Single(reply.Secret.Versions).VersionId);
     }
 
-    private static async Task<DurableCommitSummary> CommitAndExecute(ManifestOperator.ManifestOperatorClient client, PlanningReply plan, bool withWorkload = false)
+    private static async Task<DurableCommitSummary> CommitAndExecute(ManifestOperator.ManifestOperatorClient client, PlanningReply plan, bool withWorkload = false, DurableDeploymentPlanningTests.SupersededGenerationReads? audit = null)
     {
+        if (audit is not null) audit.Phase = "Commit";
         var committed = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
         Assert.Equal(CommitStatus.Committed, committed.Status);
+        if (audit is not null) audit.Phase = "Execute";
         var execution = await client.ExecuteGenerationAsync(new() { DeploymentId = committed.Commit.DeploymentId, Generation = committed.Commit.Generation });
         Assert.Equal(withWorkload ? GenerationExecutionStatus.ResourcesReady : GenerationExecutionStatus.Succeeded, execution.Status);
         if (withWorkload)
         {
             var generation = new GenerationRequest { DeploymentId = committed.Commit.DeploymentId, Generation = committed.Commit.Generation };
+            if (audit is not null) audit.Phase = "Submit";
             var submitted = await client.SubmitGenerationAsync(generation);
             Assert.True(submitted.Outcome == "submitted", submitted.Outcome + "/" + submitted.Reason);
+            if (audit is not null) audit.Phase = "Wait";
             var ready = await client.WaitGenerationAsync(new()
             {
                 DeploymentId = generation.DeploymentId,

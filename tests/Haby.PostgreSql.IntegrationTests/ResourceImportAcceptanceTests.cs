@@ -112,7 +112,7 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
                 await restart.GetRequiredService<IApplicationCredentialReader>().FindAsync(owner, staged.Reference, default));
             using var material = await restart.GetRequiredService<ISecretStore>().ResolveAsync(new(new SecretOwner.Resource(owner), SecretPurpose.ApplicationLogin), staged.Reference, default);
             Assert.NotNull(material);
-            Assert.True(await restart.GetRequiredService<IDurableOperationJournal>().TryCompleteGenerationAsync(commit.DeploymentId, commit.Generation,
+            Assert.NotNull(await restart.GetRequiredService<IDurableOperationJournal>().TryCompleteGenerationAsync(commit.DeploymentId, commit.Generation,
                 restart.GetRequiredService<DurableActionAdmission>(), default));
             var documents = new PostgreSqlConfigurationDocumentStore(restart.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
                 new(PostgreSqlConnectionRendering.CreateCatalog(), PostgreSqlConnectionRendering.FormatterCatalog(),
@@ -149,53 +149,99 @@ public sealed class ResourceImportAcceptanceTests(CatalogServerFixture fixture) 
             var savedReceipt = await db.ResourceObservationReceipts.AsNoTracking().SingleAsync();
             Assert.Equal(receipt, savedReceipt.Id);
             receiptDocument = savedReceipt.Document;
-            foreach (var member in ResourceObservationReceiptIntegrity.Decode(receiptDocument).Operations)
+            var members = ResourceObservationReceiptIntegrity.Decode(receiptDocument).Operations;
+            foreach (var asynchronous in new[] { false, true })
             {
-                var expected = confirmations.Single(x => x.Key.OperationId.Value == member.Operation).Output;
-                foreach (var asynchronous in new[] { false, true })
+                var actual = await ResourceObservationReceiptIntegrity.ReadMembersAsync(db, savedReceipt.Deployment, savedReceipt.Generation, members, asynchronous, default);
+                Assert.NotNull(actual);
+                Assert.Equal(members.Length, actual.Count);
+                foreach (var member in members)
                 {
-                    Assert.True(expected == await ResourceObservationReceiptIntegrity.ReadMemberAsync(db,
-                        savedReceipt.Deployment, savedReceipt.Generation, member, asynchronous, default));
-                    Assert.Null(await ResourceObservationReceiptIntegrity.ReadMemberAsync(db,
-                        savedReceipt.Deployment, savedReceipt.Generation, member with { Attempt = Guid.Empty }, asynchronous, default));
-                    Assert.Null(await ResourceObservationReceiptIntegrity.ReadMemberAsync(db,
-                        savedReceipt.Deployment, savedReceipt.Generation, member with { Key = "missing" }, asynchronous, default));
-                    Assert.Null(await ResourceObservationReceiptIntegrity.ReadMemberAsync(db,
-                        savedReceipt.Deployment, savedReceipt.Generation, member with { Fingerprint = "invalid" }, asynchronous, default));
+                    Assert.Equal(confirmations.Single(item => item.Key.OperationId.Value == member.Operation).Output, actual[member.Operation]);
+                    foreach (var invalid in new[] { member with { Attempt = Guid.Empty }, member with { Key = "missing" }, member with { Fingerprint = "invalid" } })
+                    {
+                        var changed = members.Select(item => item == member ? invalid : item).ToArray();
+                        Assert.Null(await ResourceObservationReceiptIntegrity.ReadMembersAsync(db, savedReceipt.Deployment, savedReceipt.Generation, changed, asynchronous, default));
+                    }
                 }
+                Assert.Null(await ResourceObservationReceiptIntegrity.ReadMembersAsync(db, savedReceipt.Deployment, savedReceipt.Generation,
+                    [.. members, members[0]], asynchronous, default));
             }
             Assert.Empty(await db.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync());
             Assert.All(await db.DurableOperationAttempts.AsNoTracking().ToArrayAsync(), x => Assert.Equal(nameof(DurableAttemptOutcome.Succeeded), x.Outcome));
         }
-        // Historical confirmation is independent of the current association head.
-        await using (var historical = Services(connection))
-        await using (var db = await historical.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await db.Database.ExecuteSqlRawAsync("DELETE FROM resource_management_heads");
-        await using (var historical = Services(connection))
-            Assert.Equal(receipt, (await historical.GetRequiredService<IResourceObservationAcceptance>().FindAsync(confirmations[0].Key, default))?.Id);
-        await using (var corrupt = Services(connection))
-        await using (var db = await corrupt.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await db.Database.ExecuteSqlRawAsync("""
-                UPDATE resource_import_receipts
-                SET document = jsonb_set(document::jsonb, '{{EvidenceJson}}', '"{{}}"'::jsonb)::text
-                """);
-        await using (var restart = Services(connection))
-            Assert.Null(await restart.GetRequiredService<IResourceObservationAcceptance>().FindAsync(confirmations[0].Key, default));
-        await using (var restore = Services(connection))
-        await using (var db = await restore.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE resource_import_receipts SET document = {receiptDocument}");
-        await using (var corrupt = Services(connection))
-        await using (var db = await corrupt.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await db.Database.ExecuteSqlRawAsync("UPDATE protected_application_credentials SET confirmed_receipt_id = NULL");
-        await using (var restart = Services(connection))
+        // Current heads cannot be removed without the accepted Reference closure.
+        await using (var verify = Services(connection))
+        await using (var db = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
         {
+            var ids = ResourceObservationReceiptIntegrity.Decode(receiptDocument).Associations.Select(item => item.Management).ToArray();
+            var unclosed = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => db.ResourceManagementHeads.Where(row => ids.Contains(row.Management)).ExecuteDeleteAsync());
+            Assert.Equal("P0001", unclosed.SqlState);
+            await using (var fault = await db.Database.BeginTransactionAsync())
+            {
+                await db.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+                Assert.Equal(ids.Length, await db.ResourceManagementHeads.Where(row => ids.Contains(row.Management)).ExecuteDeleteAsync());
+                // Immutable receipt readability is independent of the current association head.
+                Assert.Equal(receipt, (await ResourceObservationReceiptIntegrity.ReadAsync(db, confirmations[0].Key, default))?.Id);
+                await fault.RollbackAsync();
+            }
+            var immutableReceipt = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => db.ResourceObservationReceipts.Where(row => row.Id == receipt)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.Document, row => row.Document)));
+            Assert.Equal("P0001", immutableReceipt.SqlState);
+            var immutableCredential = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => db.ProtectedApplicationCredentials.Where(row => row.ConfirmedReceipt == receipt)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.ConfirmedReceipt, row => row.ConfirmedReceipt)));
+            Assert.Equal("P0001", immutableCredential.SqlState);
+        }
+        // The separate service-provider read sees only committed test corruption. Restore
+        // the exact original fact even if an assertion fails; no other catalog is used.
+        await MutateFixtureAsync(db => db.ResourceObservationReceipts.Where(row => row.Id == receipt)
+            .ExecuteUpdateAsync(set => set.SetProperty(row => row.Document, "{}")));
+        try
+        {
+            await using var restart = Services(connection);
+            Assert.Null(await restart.GetRequiredService<IResourceObservationAcceptance>().FindAsync(confirmations[0].Key, default));
+        }
+        finally
+        {
+            await MutateFixtureAsync(db => db.ResourceObservationReceipts.Where(row => row.Id == receipt)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.Document, receiptDocument)));
+        }
+        var stage = staged.Id;
+        await MutateFixtureAsync(db => db.ProtectedApplicationCredentials.Where(row => row.Id == stage && row.ConfirmedReceipt == receipt)
+            .ExecuteUpdateAsync(set => set.SetProperty(row => row.ConfirmedReceipt, (Guid?)null)));
+        try
+        {
+            await using var restart = Services(connection);
             Assert.Null(await restart.GetRequiredService<IResourceObservationAcceptance>().FindAsync(confirmations[0].Key, default));
             Assert.Null(await restart.GetRequiredService<IApplicationCredentialReader>().FindAsync(owner, staged.Reference, default));
             using var unavailable = await restart.GetRequiredService<ISecretStore>().ResolveAsync(new(new SecretOwner.Resource(owner), SecretPurpose.ApplicationLogin), staged.Reference, default);
             Assert.Null(unavailable);
         }
-    }
+        finally
+        {
+            await MutateFixtureAsync(db => db.ProtectedApplicationCredentials.Where(row => row.Id == stage && row.ConfirmedReceipt == null)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.ConfirmedReceipt, receipt)));
+        }
+        await using (var restart = Services(connection))
+            Assert.Equal(receipt, (await restart.GetRequiredService<IResourceObservationAcceptance>().FindAsync(confirmations[0].Key, default))?.Id);
 
+        async Task MutateFixtureAsync(Func<ManifestCatalogDbContext, Task<int>> mutate)
+        {
+            await using var services = Services(connection);
+            await using var db = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+            await db.Database.OpenConnectionAsync();
+            Assert.True(await db.ApplicationDeployments.AnyAsync(row => row.Id == Guid.Parse(commit.DeploymentId.ToString())));
+            await using (var fault = await db.Database.BeginTransactionAsync())
+            {
+                await db.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+                Assert.Equal(1, await mutate(db));
+                await fault.CommitAsync();
+            }
+            await using var role = db.Database.GetDbConnection().CreateCommand();
+            role.CommandText = "SHOW session_replication_role";
+            Assert.Equal("origin", await role.ExecuteScalarAsync());
+        }
+    }
     private static async Task AssertUnconfirmed(string connection, ProtectedCredentialReference staged)
     {
         await using var services = Services(connection);

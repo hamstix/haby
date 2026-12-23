@@ -9,10 +9,11 @@ namespace Haby.Persistence.PostgreSql;
 /// establish a cutoff for this invocation. Current action and delivery authority are separate.</summary>
 internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, DeploymentGenerationRow source,
     DurablePlanningInputs inputs, DurableOperationGraph graph, ResourcesReadyCheckpoint resourceProof,
-    DurableAggregateCompletion.ReadinessMetadata resources, IExternalOperationOutputContract[] outputs)
+    DurableAggregateCompletion.ReadinessMetadata resources, IExternalOperationOutputContract[] outputs, DurableActionAdmission admission)
 {
     internal sealed record ConfirmedAction(InternalDurableActions.Loaded Action, string Receipt);
     private readonly Dictionary<DurableOperationKey, ConfirmedAction> confirmed = [];
+    private RetainedWorkloadObservation? retainedObservation;
 
     internal ConfirmedAction? Confirmed(DurableOperationKey key) => confirmed.GetValueOrDefault(key);
 
@@ -51,19 +52,21 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
         await DurableAggregateCompletion.LockAsync(db, source.DeploymentId, token);
         var bound = await RequireSourceAsync(db, token);
         await InternalGenerationAuthority.RequireCurrentStageAsync(db, bound, token, Graph);
+        if (RetainedWorkloadObservation.Required(Graph))
+        {
+            var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(row => row.Id == bound.DeploymentId, token);
+            await RetainedWorkloadObservation.RequireRuntimeMatchAsync(db, retainedObservation, owner, Inputs, Graph, token);
+        }
         await ResourceContinuity.LockAsync(db, source.DeploymentId, token);
         if (!await PostgreSqlReuseVerificationScopes.LockStagedReferenceAuthoritiesAsync(db, bound, token, Inputs, Graph)) return false;
-        var persisted = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(row => row.DeploymentId == source.DeploymentId &&
-            row.Generation == resourceProof.Generation && row.Stage == ResourcesReadyCheckpoint.Stage, token);
-        if (persisted is null || persisted.Id != resourceProof.Id || persisted.InputFingerprint != resourceProof.InputFingerprint ||
-            persisted.EvidenceJson != ResourcesReadyCheckpointCodec.Encode(resourceProof)) return false;
-        return await DurableAggregateCompletion.RecheckSubmitResourcesAsync(db, Resources, resourceProof, outputs, codecs, token);
+        if (await DurableAggregateCompletion.ReadExactResourceCheckpointAsync(db, resourceProof, token) is null) return false;
+        return await DurableAggregateCompletion.RecheckSubmitResourcesAsync(db, bound, Resources, resourceProof, outputs, codecs, admission, token);
     }
 
     internal static async Task<(WorkloadSubmitInvocation? Invocation, ResourceReuseValidationStatus Status)> CaptureAsync(
         IDbContextFactory<ManifestCatalogDbContext> contexts, DurablePlanCommit accepted, DurableActionAdmission admission,
         IExternalOperationOutputContract[] outputs, IProviderConfigurationCodec[] codecs, IDurableResourceReuseVerifier[] verifiers,
-        CancellationToken token)
+        IInternalActionHandler[] handlers, CancellationToken token)
     {
         WorkloadSubmitInvocation invocation;
         bool validateProvisionMaterial;
@@ -71,10 +74,10 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
         await using (var db = await contexts.CreateDbContextAsync(token))
         await using (var snapshot = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token))
         {
-            var source = await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
-            var inputs = source.Inputs();
-            var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
-            var proof = await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true, decodedSource: (inputs, graph));
+            var (source, inputs, graph, empty) = await DurableAggregateCompletion.VerifiedEmptyStage.ReadSubmitAsync(db, accepted, admission, token);
+            if (empty is null && DurableAggregateCompletion.VerifiedEmptyStage.IsOrdinaryEmpty(inputs, graph))
+                return (null, ResourceReuseValidationStatus.InputUnavailable);
+            var proof = empty?.Proof ?? await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true, decodedSource: (inputs, graph));
             if (proof is null) return (null, ResourceReuseValidationStatus.InputUnavailable);
             DurableAggregateCompletion.ReadinessMetadata? metadata;
             validateProvisionMaterial = InternalResourceStage.IsInitialCreate(inputs, graph);
@@ -82,8 +85,10 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
             {
                 // Initial Provision and Workload-only stages have no reused observation groups.
                 // Bind the ordinary confirmed Resource outputs without requiring a reuse baseline.
-                metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, source.DeploymentId, source.Generation,
-                    outputs, codecs, token, admission, internalResourceStage: true);
+                metadata = empty is not null
+                    ? await DurableAggregateCompletion.InspectSubmitMetadataAsync(db, empty, outputs, codecs, admission, token)
+                    : await DurableAggregateCompletion.InspectMetadataAsync(db, source.DeploymentId, source.Generation,
+                        outputs, codecs, token, admission, internalResourceStage: true);
                 imported = [];
             }
             else
@@ -94,7 +99,7 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
                 imported = capture?.Originals ?? [];
             }
             if (metadata is not { Complete: true }) return (null, ResourceReuseValidationStatus.InputUnavailable);
-            invocation = new(accepted, source, inputs, graph, proof, metadata with { Continuity = null }, outputs);
+            invocation = new(accepted, source, inputs, graph, proof, metadata with { Continuity = null }, outputs, admission);
         }
         if (validateProvisionMaterial)
         {
@@ -103,7 +108,14 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
                 return (null, ResourceReuseValidationStatus.InputUnavailable);
         }
         var observations = await ObserveGroupsAsync(imported, verifiers, token);
-        return observations == ResourceReuseValidationStatus.Confirmed ? (invocation, observations) : (null, observations);
+        if (observations != ResourceReuseValidationStatus.Confirmed) return (null, observations);
+        try
+        {
+            invocation.retainedObservation = await RetainedWorkloadObservation.ObserveAsync(contexts, invocation.Inputs, invocation.Graph, handlers,
+                codecs, accepted: true, token);
+        }
+        catch (InvalidDataException) { return (null, ResourceReuseValidationStatus.InputUnavailable); }
+        return (invocation, observations);
     }
 
     internal static async Task<ResourceReuseValidationStatus> ObserveGroupsAsync(
@@ -114,21 +126,22 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
         {
             var origin = group.First();
             var receipt = origin.Receipt;
-            var acceptedGroup = origin.Accepted.Graph.ObservationGroups.SingleOrDefault(item => item.Operations.Contains(origin.Accepted.Node.Id));
+            var acceptedGroup = origin.Accepted.ObservationGroup;
             if (acceptedGroup is null || acceptedGroup.Mode == ResourceAcquisitionMode.Provision ||
                 acceptedGroup.Operations.Count != receipt.Operations.Count ||
                 !acceptedGroup.Operations.ToHashSet().SetEquals(receipt.Operations.Select(item => item.Key.OperationId)) ||
                 receipt.Operations.Any(item => item.Key.DeploymentId != origin.Key.DeploymentId || item.Key.Generation != origin.Key.Generation) ||
-                group.Any(member => !member.Accepted.Graph.Equals(origin.Accepted.Graph) || member.Receipt.Evidence != receipt.Evidence ||
+                group.Any(member => member.Accepted.ObservationGroup is not { } exactGroup || exactGroup.Id != acceptedGroup.Id || exactGroup.Mode != acceptedGroup.Mode ||
+                    !exactGroup.Operations.ToHashSet().SetEquals(acceptedGroup.Operations) || member.Receipt.Evidence != receipt.Evidence ||
                     member.Key.OperationId != member.Accepted.Node.Id || !receipt.Operations.Any(item => item.Key == member.Key) ||
                     !member.Receipt.Operations.SequenceEqual(receipt.Operations)))
                 return ResourceReuseValidationStatus.InputUnavailable;
-            var groupNodes = origin.Accepted.Graph.Nodes.Where(node => acceptedGroup.Operations.Contains(node.Id)).ToArray();
-            if (groupNodes.Length != acceptedGroup.Operations.Count ||
+            var groupNodes = origin.Group.Select(member => member.Node).ToArray();
+            if (groupNodes.Length != acceptedGroup.Operations.Count || !groupNodes.Select(node => node.Id).ToHashSet().SetEquals(acceptedGroup.Operations) ||
                 verifiers.Where(verifier => groupNodes.All(node => verifier.Supports(node.Action.Admission))).ToArray() is not [var verifier] ||
                 groupNodes.Any(node => verifiers.Count(candidate => candidate.Supports(node.Action.Admission)) != 1))
                 return ResourceReuseValidationStatus.InputUnavailable;
-            var members = groupNodes.Select(node => (origin.Accepted with { Node = node }).Project(origin.Projection)).ToArray();
+            var members = origin.Group;
             ResourceReuseValidationStatus status;
             if (origin.Target is { } target)
             {

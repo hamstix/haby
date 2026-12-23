@@ -15,7 +15,60 @@ public sealed partial class CliLoopbackTests
     [Fact]
     public async Task Maintenance_waits_for_confirmed_rollout_with_same_request_and_surfaces_uncertainty()
     {
-        var registry = new MaintenanceRegistry();
+        // Shared pure wire options, independent from the transport and server authority.
+        var options = new WorkloadMaintenanceRequest { RequestId = Guid.NewGuid().ToString("D"), Action = WorkloadMaintenanceAction.Start };
+        Assert.True(options.TryReadOptions(out _, out _));
+        options.ExpectedGeneration = 1;
+        Assert.False(options.TryReadOptions(out _, out _));
+        options.StopReference = Guid.NewGuid().ToString("D");
+        Assert.True(options.TryReadOptions(out _, out var stop));
+        Assert.Equal(Guid.Parse(options.StopReference), stop);
+        options.Action = WorkloadMaintenanceAction.Stop;
+        Assert.False(options.TryReadOptions(out _, out _));
+        options.ClearStopReference(); options.Action = WorkloadMaintenanceAction.Scale;
+        Assert.False(options.TryReadOptions(out _, out _));
+        options.Replicas = -1;
+        Assert.False(options.TryReadOptions(out _, out _));
+        options.Replicas = 10001;
+        Assert.False(options.TryReadOptions(out _, out _));
+        options.Replicas = 0;
+        Assert.True(options.TryReadOptions(out _, out _));
+        options.RequestId = "invalid";
+        Assert.False(options.TryReadOptions(out _, out _));
+
+        var registry = new MaintenanceRegistry { Mode = "inactive" };
+        var inactive = await registry.WaitGeneration(new() { Generation = 7 }, null!);
+        var member = new GenerationBatchMember { DeploymentId = Guid.CreateVersion7().ToString("D"), Generation = 7, RequestId = "member" };
+        var batch = new GenerationBatchWaitRequest { RequestId = "batch", Members = { member } };
+        var summary = new GenerationBatchSummary
+        {
+            Member = member,
+            CurrentApplied = true,
+            OriginalRequestApplied = true,
+            AppliedGeneration = 7,
+            Outcome = BatchReadinessOutcome.Observed,
+            CompletionReason = inactive.CompletionReason,
+            Stop = BatchReadinessStop.Complete,
+            SubmittedId = inactive.SubmittedId,
+            SavedReadyId = inactive.SavedReadyId,
+            RetirementId = inactive.RetirementId,
+            RetirementCompleted = true
+        };
+        var reply = new GenerationBatchReadinessReply { RequestId = batch.RequestId, CurrentApplied = true, Total = 1, Members = { summary } };
+        Assert.Equal(CliApplication.Success, BatchObservationPresentation.Exit(batch, reply));
+        inactive.Stop = "Canceled";
+        summary.Outcome = BatchReadinessOutcome.Refused;
+        summary.ClearSubmittedId();
+        summary.ClearSavedReadyId();
+        var singleError = Record.Exception(() => ObservationPresentation.Exit(false, inactive));
+        var batchError = Record.Exception(() => BatchObservationPresentation.Exit(batch, reply));
+        Assert.All(new[] { singleError, batchError }, failure => Assert.IsType<InvalidDataException>(failure));
+        inactive.Stop = "Complete";
+        inactive.ClearSubmittedId();
+        Assert.Throws<InvalidDataException>(() => ObservationPresentation.Exit(false, inactive));
+        summary.Outcome = BatchReadinessOutcome.Observed;
+        Assert.Throws<InvalidDataException>(() => BatchObservationPresentation.Exit(batch, reply));
+        registry.Mode = "pending";
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2));
         builder.Services.AddGrpc();

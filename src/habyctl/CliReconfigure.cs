@@ -31,7 +31,7 @@ internal sealed partial class CliCommandContext
             if (acquisitions is not null && (acquisitions.ReferenceGroups.Count != 1 || acquisitions.ReferenceGroups[0].Credential is null ||
                 acquisitions.Provisions.Count != 0 || acquisitions.References.Count != 0 || acquisitions.AdoptGroups.Count != 0 || acquisitions.Workloads is not null))
                 throw new InvalidDataException("Reconfiguration requires one existing protected Reference group.");
-            var execution = await ExecuteReconfigureAsync(client, environment, application, ct, acquisitions, stdin);
+            var execution = await RunApplicationAsync(client, environment, application, ct, acquisitions, stdin);
             if (!execution.SuppressOutput)
             {
                 if (jsonOutput()) jsonPresenter.PrintReconfigure(execution.Result);
@@ -41,9 +41,9 @@ internal sealed partial class CliCommandContext
         }, token);
     }
 
-    private async Task<CliReconfigureExecution> ExecuteReconfigureAsync(IRegistryClient client, string environment, string application,
+    private async Task<CliReconfigureExecution> RunApplicationAsync(IRegistryClient client, string environment, string application,
         CancellationToken ct, DirectPlanAcquisitions? acquisitions = null, bool stdin = false,
-        ReconfigurePlanExpectation? expectation = null, bool batch = false, ReconfigureApplicationImpact? pending = null)
+        ReconfigurePlanExpectation? expectation = null, bool batch = false, ReconfigureApplicationImpact? pending = null, ApplicationTargetReply? selected = null)
     {
         string? planId = null;
         GenerationRequest? target = null;
@@ -52,7 +52,15 @@ internal sealed partial class CliCommandContext
         var retained = 0;
         try
         {
-            if (pending is not null) return await ResumeAsync(pending);
+            if (selected is not null)
+            {
+                var desired = selected.Desired ?? throw new InvalidDataException();
+                return await ResumeAsync(desired.DeploymentId, desired.Generation,
+                    new() { ApplicationRecordId = selected.ApplicationRecordId, RevisionNumber = desired.RevisionNumber },
+                    desired.HasAppliedGeneration ? desired.AppliedGeneration : null);
+            }
+            if (pending is not null) return await ResumeAsync(pending.DeploymentId, pending.DesiredGeneration,
+                pending.TargetRevision, pending.HasAppliedGeneration ? pending.AppliedGeneration : null);
             var request = new CreatePlanRequest { EnvironmentId = environment, InstalledApplicationId = application, ReconfigureExpectation = expectation };
             request.Acquisitions = acquisitions;
             PlanningReply proposed;
@@ -102,6 +110,7 @@ internal sealed partial class CliCommandContext
                 return Report(executed.Status is GenerationExecutionStatus.ExecutionInProgress or GenerationExecutionStatus.AlreadyAdmitted ? "pending" :
                     batch && executed.Status is GenerationExecutionStatus.Failed or GenerationExecutionStatus.RetryableFailure ? "failed" : "blocked",
                     Enum.IsDefined(executed.Status) ? executed.Status.ToString() : "invalid-reply");
+            if (selected is not null) _ = GenerationPresentation.Exit(executed);
             var progress = executed.Progress;
             if (progress is null || progress.DeploymentId != target.DeploymentId || progress.Generation != target.Generation ||
                 progress.DesiredGeneration != target.Generation)
@@ -112,19 +121,21 @@ internal sealed partial class CliCommandContext
             if (executed.Status != GenerationExecutionStatus.ResourcesReady || !progress.RequiresSeparateWorkloadAdvance)
                 return Report("unknown", "invalid-reply", CliApplication.TransportError);
 
-            return await SubmitAsync();
+            return await SubmitAsync(progress.ResourcesReady?.CheckpointId);
         }
 
-        async Task<CliReconfigureExecution> SubmitAsync()
+        async Task<CliReconfigureExecution> SubmitAsync(string? checkpoint)
         {
             if (target is null) throw new InvalidDataException();
             stage = "submit";
             var submitted = await client.SubmitGenerationAsync(target, ct);
             var submitExit = SubmissionPresentation.Exit(submitted);
             if (submitExit != CliApplication.Success)
-                return Report(submitted.RequiresInspection ? "unknown" : "blocked", submitted.Outcome, submitExit);
+                return Report(submitted.RequiresInspection ? "unknown" : "blocked",
+                    submitted.Reason == "adoption-manager-handoff-required" ? submitted.Reason : submitted.Outcome, submitExit);
             if (submitted.Progress is not { } workloads || workloads.DeploymentId != target.DeploymentId ||
                 workloads.Generation != target.Generation || workloads.DesiredGeneration != target.Generation ||
+                selected is not null && workloads.ResourcesReadyId != checkpoint ||
                 workloads.Members.Any(member => !ProfilePresentation.ValidVariant(member.Component) || !ProfilePresentation.ValidVariant(member.Workload)))
                 return Report("unknown", "invalid-reply", CliApplication.TransportError);
             return await WaitAsync(workloads);
@@ -138,12 +149,13 @@ internal sealed partial class CliCommandContext
             if (batch) return Report("pending", "awaiting-readiness", CliApplication.Rejected, awaitingReadiness: true);
 
             stage = "wait";
-            var requestId = "reconfigure-" + Guid.NewGuid().ToString("N");
+            var requestId = (selected is null ? "reconfigure-" : "execute-") + Guid.NewGuid().ToString("N");
             var ready = await client.WaitGenerationAsync(new()
             { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = requestId }, ct);
             var waitExit = ObservationPresentation.Exit(false, ready);
             if (ready.RequestId != requestId ||
                 ready.CurrentApplied && (ready.AppliedGeneration != target.Generation || ready.RetainedWorkloads != retained ||
+                    selected is not null && ready.SubmittedId != workloads.SubmittedId ||
                     !ready.Members.Select(member => member.Subject).ToHashSet(StringComparer.Ordinal)
                         .SetEquals(affected.Select(workload => "Workload/" + workload))))
                 return Report("unknown", "invalid-reply", CliApplication.TransportError);
@@ -151,29 +163,58 @@ internal sealed partial class CliCommandContext
                 ? Report("applied", "applied", CliApplication.Success)
                 : Report("pending", ready.CompletionReason, waitExit);
         }
-        async Task<CliReconfigureExecution> ResumeAsync(ReconfigureApplicationImpact source)
+        async Task<CliReconfigureExecution> ResumeAsync(string deployment, long number, RevisionReference revision, long? applied)
         {
             stage = "inspect";
-            target = new() { DeploymentId = source.DeploymentId, Generation = source.DesiredGeneration };
+            target = new() { DeploymentId = deployment, Generation = number };
             var saved = await client.GetGenerationAsync(target, ct);
             var progress = saved.Progress;
             var generation = saved.DesiredGeneration;
-            if (saved.Status != CommitStatus.Found || generation is null || generation.DeploymentId != target.DeploymentId ||
-                generation.Generation != target.Generation || generation.EnvironmentId != environment || !ExactId(generation.PlanId) || generation.Reference is null ||
-                !generation.Reference.Equals(source.TargetRevision) || generation.DesiredPresence != "Present" || progress is null ||
-                progress.DeploymentId != target.DeploymentId || progress.Generation != target.Generation || progress.DesiredGeneration != target.Generation ||
-                progress.HasSupersededByGeneration) return Report("pending", "inspection-required");
-            planId = generation.PlanId;
-            if (progress.HasAppliedGeneration && progress.AppliedGeneration == target.Generation)
-                return Report("unchanged", "already-applied", CliApplication.Success);
-            if (progress.HasAppliedGeneration != source.HasAppliedGeneration || progress.HasAppliedGeneration && progress.AppliedGeneration != source.AppliedGeneration)
+            var workload = saved.WorkloadSubmission;
+            if (saved.Status != CommitStatus.Found || generation is null || generation.DeploymentId != deployment ||
+                generation.Generation != number || generation.EnvironmentId != environment || !ExactId(generation.PlanId) ||
+                generation.Reference is null || !generation.Reference.Equals(revision) || generation.DesiredPresence != "Present" ||
+                selected is not null && (generation.EnvironmentRecordId != selected.EnvironmentRecordId ||
+                    generation.PlanId != selected.Desired.PlanId) ||
+                progress is not null && (progress.DeploymentId != deployment || progress.Generation != number ||
+                    progress.DesiredGeneration != number || progress.HasSupersededByGeneration))
                 return Report("pending", "inspection-required");
-            if (progress.RequiresSeparateWorkloadAdvance && progress.ResourcesReady is { } resources)
+            planId = generation.PlanId;
+
+            // GetGeneration can omit Resource progress when there are no new Resource operations.
+            // In that case the exact Workload journal is the positive owner and checkpoint evidence.
+            if (selected is not null && workload is not null)
             {
-                var workload = saved.WorkloadSubmission;
-                if (workload is null || workload.DeploymentId != target.DeploymentId || workload.Generation != target.Generation ||
-                    workload.DesiredGeneration != target.Generation || !workload.HasResourcesReadyId || workload.ResourcesReadyId != resources.CheckpointId ||
-                    !ExactId(resources.CheckpointId) || saved.WorkloadStage?.Submission != workload.Submission)
+                if (workload.DeploymentId != deployment || workload.Generation != number ||
+                    workload.DesiredGeneration != number || workload.Submission != saved.WorkloadStage?.Submission ||
+                    workload.HasAppliedGeneration != saved.WorkloadStage.HasAppliedGeneration ||
+                    workload.AppliedGeneration != saved.WorkloadStage.AppliedGeneration ||
+                    !ValidWorkloadProgress(workload) ||
+                    progress is null && (generation.Operations.Count != 0 || generation.ReusedResources.Any(resource =>
+                        !ExactId(resource.ManagementId) || resource.SourceGeneration < 1 || resource.SourceGeneration >= number)) ||
+                    progress is not null && (workload.HasAppliedGeneration != progress.HasAppliedGeneration ||
+                        workload.AppliedGeneration != progress.AppliedGeneration ||
+                        (workload.HasResourcesReadyId ? workload.ResourcesReadyId : null) != progress.ResourcesReady?.CheckpointId))
+                    return Report("pending", "inspection-required");
+            }
+            else if (progress is null || selected is not null && saved.WorkloadStage is not null)
+                return Report("pending", "inspection-required");
+            var actual = progress?.HasAppliedGeneration == true ? progress.AppliedGeneration :
+                selected is not null && workload?.HasAppliedGeneration == true ? workload.AppliedGeneration : (long?)null;
+            if (actual == number)
+            {
+                if (selected is not null && (workload is null ? progress?.ResourcesReady is null : workload.Submission != "submitted"))
+                    return Report("pending", "inspection-required");
+                return Report("unchanged", "already-applied", CliApplication.Success);
+            }
+            if (actual != applied) return Report("pending", "inspection-required");
+            if (selected is null ? progress?.RequiresSeparateWorkloadAdvance == true && progress.ResourcesReady is not null :
+                workload?.HasResourcesReadyId == true)
+            {
+                if (workload is null || workload.DeploymentId != deployment || workload.Generation != number ||
+                    workload.DesiredGeneration != number || !ExactId(workload.ResourcesReadyId) ||
+                    progress is not null && workload.ResourcesReadyId != progress.ResourcesReady?.CheckpointId ||
+                    saved.WorkloadStage?.Submission != workload.Submission)
                     return Report("pending", "inspection-required");
                 if (workload.Submission == "submitted" && workload.Members.All(member =>
                     ProfilePresentation.ValidVariant(member.Component) && ProfilePresentation.ValidVariant(member.Workload)))
@@ -182,10 +223,15 @@ internal sealed partial class CliCommandContext
                         return Report("pending", "inspection-required");
                     return await WaitAsync(workload);
                 }
-                if (workload.Submission == "notSubmitted" && !workload.HasSubmittedId && workload.Completed == 0)
-                    return await SubmitAsync();
+                if (!workload.HasSubmittedId && (workload.Submission == "notSubmitted" && workload.Completed == 0 ||
+                    selected is not null && workload.Submission == "partial"))
+                    return await SubmitAsync(workload.ResourcesReadyId);
                 return Report("pending", "inspection-required");
             }
+            if (selected is not null && workload is not null &&
+                (workload.Submission != "notSubmitted" || workload.Completed != 0 || workload.HasSubmittedId))
+                return Report("pending", "inspection-required");
+            if (progress is null) return await AdvanceAsync();
             if (progress.HasStoppedOperationId || progress.Nodes.Count != progress.Total || progress.Nodes.Any(node =>
                 node.Operation?.Key is not { } key || key.DeploymentId != target.DeploymentId || key.Generation != target.Generation ||
                 node.Operation.State != OperationState.Succeeded &&
@@ -202,13 +248,31 @@ internal sealed partial class CliCommandContext
         }
     }
 
+    private static bool ValidWorkloadProgress(WorkloadSubmissionProgress progress)
+    {
+        if (progress.Total != progress.Members.Count || progress.RetainedWorkloads < 0 ||
+            progress.Total + (long)progress.RetainedWorkloads is < 1 or > 512 ||
+            progress.Completed != progress.Members.Count(x => x.Submission == "confirmed") ||
+            progress.Members.Any(x => !ProfilePresentation.ValidVariant(x.Component) || !ProfilePresentation.ValidVariant(x.Workload) ||
+                x.Submission is not ("notAttempted" or "pending" or "uncertain" or "confirmed")) ||
+            progress.Members.Select(x => (x.Component, x.Workload)).Distinct().Count() != progress.Total ||
+            progress.HasResourcesReadyId && !ExactId(progress.ResourcesReadyId)) return false;
+        return progress.Submission switch
+        {
+            "submitted" => progress.Completed == progress.Total && progress.HasResourcesReadyId && ExactId(progress.SubmittedId),
+            "partial" => progress.HasResourcesReadyId && !progress.HasSubmittedId,
+            "notSubmitted" => !progress.HasSubmittedId && progress.Completed == 0,
+            _ => false
+        };
+    }
+
     private static bool ExactId(string value) => Guid.TryParseExact(value, "D", out var id) && id != Guid.Empty;
 }
 
 internal sealed partial class CliJsonPresenter
 {
-    internal void PrintReconfigure(CliReconfigureResult result) =>
-        Write("reconfigure", result.Status, result, NoDiagnostics, CliOutputJsonContext.Default.CliEnvelopeCliReconfigureResult);
+    internal void PrintReconfigure(CliReconfigureResult result, string command = "reconfigure") =>
+        Write(command, result.Status, result, NoDiagnostics, CliOutputJsonContext.Default.CliEnvelopeCliReconfigureResult);
 }
 
 internal sealed partial class CliTextPresenter

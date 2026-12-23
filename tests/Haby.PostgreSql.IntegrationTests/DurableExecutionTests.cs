@@ -154,8 +154,17 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             "UPDATE provision_recovery_decisions SET note = 'rewritten'");
         await AssertRejectedAsync(prepared.Connection,
             "DELETE FROM provision_recovery_decisions");
-        await AssertRejectedAsync(prepared.Connection,
-            "UPDATE durable_create_operations SET state = 'Pending'", "23514");
+        const string rewrite = "UPDATE durable_create_operations SET state = 'Pending'";
+        await AssertRejectedAsync(prepared.Connection, rewrite);
+        // The immutable terminal trigger fires before the independent row CHECK.
+        await using var probe = await OpenAsync(prepared.Connection);
+        Assert.Matches("^haby_recover_ok_cat_[a-f0-9]{32}$", probe.Database);
+        await using var transaction = await probe.BeginTransactionAsync();
+        await new NpgsqlCommand("SET LOCAL session_replication_role = replica", probe, transaction).ExecuteNonQueryAsync();
+        var error = await Assert.ThrowsAsync<PostgresException>(() => new NpgsqlCommand(rewrite, probe, transaction).ExecuteNonQueryAsync());
+        Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
+        await transaction.RollbackAsync();
+        Assert.Equal("origin", await new NpgsqlCommand("SHOW session_replication_role", probe).ExecuteScalarAsync());
     }
 
 

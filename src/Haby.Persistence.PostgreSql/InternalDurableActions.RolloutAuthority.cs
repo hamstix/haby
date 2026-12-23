@@ -88,7 +88,6 @@ internal sealed partial class InternalDurableActions
         if (loaded.Operation.State != nameof(DurableOperationState.Succeeded) || loaded.Operation.CurrentAttemptId != member.Origin.DispatchAttempt ||
             loaded.Operation.AttemptNumber != member.Loaded.Operation.AttemptNumber || loaded.Operation.FinalizedAt != member.Loaded.Operation.FinalizedAt)
             return null;
-        await RefuseUnboundHistoryAsync(db, target.DeploymentId, token);
         if ((await ManagedAsync(db, source, (ProviderInput.Workload)loaded.Context.Subject, loaded.Context, loaded.Handler, false, token)).Id != candidate.ManagedIdentity)
             return null;
         var currentObjects = await WaitOwnedObjectsAsync(db, member.Origin.Managed, token);
@@ -178,7 +177,7 @@ internal sealed partial class InternalDurableActions
             row.Authenticator, row.Audience, row.Role, row.Contract, row.Format, row.ValidationPayload);
 
     private static string Logical(ProviderInput.Workload value) => "Workload/" + value.Component.Value + "/" + value.Id.Value;
-    private static string[] Targets(DeploymentGenerationRow source, out int retainedWorkloads)
+    private static string[] Targets(DeploymentGenerationRow source, out int retainedWorkloads, out DurableOperationGraph graph)
     {
         var inputs = source.Inputs();
         var targets = inputs.Configuration!.Manifest.Spec.Components.SelectMany(c => c.Value.Workloads.Keys.Select(w =>
@@ -186,7 +185,8 @@ internal sealed partial class InternalDurableActions
         // Retain the accepted configuration-preparation recipient bound; never silently truncate a set.
         if (targets.Length is 0 or > 512 || !targets.SequenceEqual(inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>()
             .Select(Logical).Order(StringComparer.Ordinal))) throw new InvalidDataException("Unsupported observation target set.");
-        var members = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members;
+        graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var members = graph.WorkloadUpdate?.Document.Members;
         var retained = members?.Where(x => x.RetainsDeployment).Select(x => "Workload/" + x.Component + "/" + x.Workload)
             .ToHashSet(StringComparer.Ordinal);
         retainedWorkloads = retained?.Count ?? 0;
@@ -196,15 +196,24 @@ internal sealed partial class InternalDurableActions
         InspectSubmittedAsync(db, source, true, token, completedRead);
 
     private Task<SubmittedSet> CaptureWaitSubmittedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        WaitSubmissionProof? proof, CancellationToken token) =>
-        InspectSubmittedAsync(db, source, true, token, completedRead: true, waitProof: proof);
+        WaitSubmissionProof? proof, CancellationToken token, DurableAggregateCompletion.VerifiedEmptyStage? verifiedStage = null) =>
+        InspectSubmittedAsync(db, source, true, token, completedRead: true, waitProof: proof, verifiedStage: verifiedStage);
 
     private async Task<SubmittedSet> InspectSubmittedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, bool persist, CancellationToken token,
-        bool completedRead = false, WaitSubmissionProof? waitProof = null, WorkloadSubmitInvocation? submission = null, Loaded? provisional = null, bool authorizeRetained = false)
+        bool completedRead = false, WaitSubmissionProof? waitProof = null, WorkloadSubmitInvocation? submission = null, Loaded? provisional = null, bool authorizeRetained = false,
+        DurableAggregateCompletion.VerifiedEmptyStage? verifiedStage = null)
     {
-        source = submission is null ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) :
-            await submission.RequireSourceAsync(db, token);
-        var targets = Targets(source, out var retainedWorkloads); var confirmed = new List<SubmittedMember>();
+        var verified = completedRead && verifiedStage?.Matches(db, source, historical: true) == true;
+        if (!verified)
+            source = submission is null ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) : await submission.RequireSourceAsync(db, token);
+        var targets = Targets(source, out var retainedWorkloads, out var graph);
+        // The locked Wait decision just verified this source. With one target no
+        // earlier member can have crossed a write or an authorization boundary.
+        var singleUpdate = completedRead && persist && submission is null && waitProof is null && targets.Length == 1 &&
+            db.Database.CurrentTransaction is not null && !graph.HasIncompleteSupersession &&
+            graph.WorkloadUpdate?.Document is { Applied: not null, ObsoletePublications.Length: 0 } &&
+            ResourceContinuity.IsOrdinaryResourceUpdate(graph);
+        var confirmed = new List<SubmittedMember>();
         var intents = await SubmittedIntentsAsync(db, source, token);
         foreach (var subject in targets)
         {
@@ -218,14 +227,13 @@ internal sealed partial class InternalDurableActions
             else
             {
                 loaded = waitProof is not null ? await RebindWaitSubmittedActionAsync(db, source, key, candidate, waitProof, token) : null;
-                loaded ??= completedRead ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token);
+                loaded ??= verified || singleUpdate ? await LoadVerifiedWaitActionAsync(db, source, key, candidate, verified ? verifiedStage : null, token) :
+                    completedRead ? await LoadReadAsync(db, key, token) : await LoadAsync(db, key, token);
             }
             if (loaded is null || loaded.Operation.State != nameof(DurableOperationState.Succeeded)) continue;
-            var result = await TerminalAsync(db, loaded, token); // Catalog-only proof; no terminal replay I/O.
-            var observation = await db.ActionObservations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
-                x.Generation == source.Generation && x.OperationId == candidate.OperationId && x.Confirmed, token);
+            var (result, confirmation) = await ReadTerminalAsync(db, loaded, token); // Catalog-only proof; no terminal replay I/O.
             var origin = new RolloutOrigin(subject, candidate.ManagedIdentity, candidate.OperationId, loaded.Operation.CurrentAttemptId!.Value,
-                observation?.Id, candidate.OutputContract, ResourcesReadyCheckpointCodec.Hash(result.Receipt!));
+                confirmation, candidate.OutputContract, ResourcesReadyCheckpointCodec.Hash(result.Receipt!));
             var handler = (IInternalReadinessHandler)loaded.Handler;
             var seconds = handler.ObservationSeconds(candidate.Payload, result.Receipt!);
             if (seconds is < 1 or > 86400 || loaded.Operation.FinalizedAt is null) throw new InvalidDataException("Invalid submitted observation budget.");
@@ -291,7 +299,7 @@ internal sealed partial class InternalDurableActions
             if (source is null || source.PlanId.ToString() != accepted.PlanId.ToString() ||
                 source.ActorId != accepted.ActorId || source.AcceptedAt != accepted.CommittedAt ||
                 DurableOperationGraphCodec.Decode(source.GraphJson).Acquisitions.WorkloadDependencies is not { Members: [var member] } ||
-                !IsDirectConfirmationRoster(member) || Targets(source, out _) is not [var subject])
+                !IsDirectConfirmationRoster(member) || Targets(source, out _, out _) is not [var subject])
                 return null;
             if (replayRequest is not null && await catalog.ObservationRecords.AsNoTracking().AnyAsync(row => row.DeploymentId == id &&
                 row.Generation == source.Generation && row.Kind == "Request" && row.Request == replayRequest, token))
@@ -323,7 +331,6 @@ internal sealed partial class InternalDurableActions
             current.AttemptNumber != observed.AttemptNumber || current.DispatchedAt != observed.DispatchedAt ||
             current.FinalizedAt != observed.FinalizedAt || current.ReasonCode != observed.ReasonCode)
             return null;
-        await RefuseUnboundHistoryAsync(db, source.DeploymentId, token);
         if (!(await WaitOwnedObjectsAsync(db, intent.ManagedIdentity, token)).Select(WaitObjectIdentity).SequenceEqual(proof.Objects.Select(WaitObjectIdentity)) ||
             WaitBindingIdentity(await WaitIdentityBindingAsync(db, intent.ManagedIdentity, token)) != WaitBindingIdentity(proof.Binding) ||
             !(await ReadWaitDependenciesAsync(db, source.DeploymentId,
