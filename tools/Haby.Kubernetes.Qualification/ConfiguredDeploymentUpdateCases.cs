@@ -25,7 +25,7 @@ internal static class ConfiguredDeploymentUpdateCases
     internal static async Task Run(Kubernetes admin, ServiceProvider services, DurablePlanCommit baseline, JsonNode envelope,
         string image, IInternalActionHandler identity, IInternalActionHandler create, InternalWorkloadConfiguration configuration,
         ConcurrentQueue<Guid> requests, CancellationToken token, ConfiguredLifecycle lifetime,
-        Func<string, string, string[], Task<JsonDocument>> cli, bool focusedUpdate = false)
+        Func<string, string, string[], Task<JsonDocument>> cli, Haby.Operator.Contracts.ManifestOperator.ManifestOperatorClient client, bool focusedUpdate = false)
     {
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var secrets = services.GetRequiredService<ISecretStore>();
@@ -33,14 +33,18 @@ internal static class ConfiguredDeploymentUpdateCases
         DeploymentReceipt previous;
         DeploymentIntent baselineIntent;
         Guid binding;
+        int originalReceipts;
         await using (var db = await contexts.CreateDbContextAsync(token))
         {
             var action = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == deploymentId && x.Generation == baseline.Generation.Value && x.ActionContract == InternalDeploymentAction.Create, token);
-            baselineIntent = DeploymentIntents.Decode(action.Payload);
             previous = DeploymentIntents.DecodeReceipt((await db.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == deploymentId && x.Generation == baseline.Generation.Value && x.OperationId == action.OperationId, token)).Payload);
             binding = (await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.ManagedWorkloadId == action.ManagedIdentity, token)).Id;
+            originalReceipts = await db.RuntimePublicationReceipts.CountAsync(x => x.BindingId == binding, token);
         }
-        var oldDocuments = RuntimeBootstrapCodec.Decode(previous.Projection.Runtime!.Bootstrap).Documents.Values.Select(Guid.Parse).ToArray();
+        var originalDocuments = RuntimeBootstrapCodec.Decode(previous.Projection.Runtime!.Bootstrap).Documents;
+        if (!originalDocuments.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(["settings", "other"]))
+            throw new InvalidOperationException("Original delivery selection differs.");
+        var oldDocuments = originalDocuments.Values.Select(Guid.Parse).ToArray();
         Console.WriteLine("Q243 configured update-target-envelope start");
         var targetImage = ConfiguredDeploymentUpdateTarget.PrepareEnvelope(envelope, image);
         Console.WriteLine("Q243 configured update-target-envelope completed");
@@ -58,10 +62,10 @@ internal static class ConfiguredDeploymentUpdateCases
         Console.WriteLine("Q243 configured update-image-baseline start");
         var baselinePods = await admin.CoreV1.ListNamespacedPodAsync(previous.Namespace,
             labelSelector: DeploymentIntents.ManagedKey + "=" + previous.ManagedWorkload.ToString("N"), cancellationToken: token);
-        var held = baselinePods.Items.Single(x => x.Metadata.DeletionTimestamp is null && x.Spec.Containers.Any(c => c.Name == previous.Projection.Container && c.Image == image));
+        _ = baselinePods.Items.Single(x => x.Metadata.DeletionTimestamp is null && x.Spec.Containers.Any(c => c.Name == previous.Projection.Container && c.Image == image));
+        string? failure = null;
         try
         {
-            _ = await ConfiguredUpdateRetirement.HoldAsync(admin, previous, new V1PodList { Items = [held] }, token);
             var baselineImageId = baselinePods.Items.Where(x => x.Spec.Containers.Any(c => c.Name == previous.Projection.Container && c.Image == image))
                 .SelectMany(x => x.Status.ContainerStatuses ?? [])
                 .Where(x => x.Name == previous.Projection.Container && x.State?.Running is not null && !string.IsNullOrEmpty(x.ImageID))
@@ -75,32 +79,130 @@ internal static class ConfiguredDeploymentUpdateCases
                 environment = (await db.Environments.AsNoTracking().SingleAsync(x => x.Id == owner.EnvironmentRecordId, token)).EnvironmentId;
             }
 
-            using var planned = await cli(environment, "planned", ["plan", "create", revision.ApplicationRecordId.ToString(),
-                revision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--expected-generation",
-                baseline.Generation.Value.ToString(CultureInfo.InvariantCulture)]);
+            async Task<string> PlanAsync()
+            {
+                using var planned = await cli(environment, "planned", ["plan", "create", revision.ApplicationRecordId.ToString(),
+                    revision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--expected-generation",
+                    baseline.Generation.Value.ToString(CultureInfo.InvariantCulture)]);
+                var plan = planned.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
+                var planId = plan.GetProperty("planId"u8).GetString()!;
+                using var checkedPlan = await cli(environment, "current", ["plan", "check", planId]);
+                if (plan.GetProperty("expectedGeneration"u8).GetInt64() != baseline.Generation.Value ||
+                    plan.TryGetProperty("correction"u8, out _) ||
+                    checkedPlan.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString() != planId)
+                    throw new InvalidOperationException("Public ordinary update plan differs.");
+                return planId;
+            }
+
+            async Task<DurablePlanCommit> CommitAsync(string planId)
+            {
+                using var committed = await cli(environment, "committed", ["plan", "commit", planId]);
+                var receipt = committed.RootElement.GetProperty("data"u8).GetProperty("commit"u8);
+                var commit = new DurablePlanCommit(
+                    DeploymentPlanId.Parse(receipt.GetProperty("planId"u8).GetString()!),
+                    ApplicationDeploymentId.Parse(receipt.GetProperty("deploymentId"u8).GetString()!),
+                    DeploymentGeneration.Create(receipt.GetProperty("generation"u8).GetInt64()),
+                    receipt.GetProperty("committedAtUtc"u8).GetDateTimeOffset(),
+                    receipt.GetProperty("technicalActorId"u8).GetString()!);
+                if (commit.DeploymentId != baseline.DeploymentId || commit.Generation.Value != baseline.Generation.Value + 1 ||
+                    commit.PlanId.ToString() != planId)
+                    throw new InvalidOperationException("Public ordinary update accepted a different generation.");
+                return commit;
+            }
+
+            var imagePlan = await PlanAsync();
             Console.WriteLine("Q243 configured update-plan completed");
-            var plan = planned.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
-            var planId = plan.GetProperty("planId"u8).GetString()!;
-            using var checkedPlan = await cli(environment, "current", ["plan", "check", planId]);
-            Check(plan.GetProperty("expectedGeneration"u8).GetInt64() == baseline.Generation.Value &&
-                !plan.TryGetProperty("correction"u8, out _) &&
-                checkedPlan.RootElement.GetProperty("data"u8).GetProperty("plan"u8).GetProperty("planId"u8).GetString() == planId,
-                "U01-public-image-update-plan-and-current-check");
-            using var committed = await cli(environment, "committed", ["plan", "commit", planId]);
-            var acceptedCommit = committed.RootElement.GetProperty("data"u8).GetProperty("commit"u8);
-            var accepted = new DurablePlanCommit(
-                DeploymentPlanId.Parse(acceptedCommit.GetProperty("planId"u8).GetString()!),
-                ApplicationDeploymentId.Parse(acceptedCommit.GetProperty("deploymentId"u8).GetString()!),
-                DeploymentGeneration.Create(acceptedCommit.GetProperty("generation"u8).GetInt64()),
-                acceptedCommit.GetProperty("committedAtUtc"u8).GetDateTimeOffset(),
-                acceptedCommit.GetProperty("technicalActorId"u8).GetString()!);
-            if (accepted.DeploymentId != baseline.DeploymentId || accepted.Generation.Value != baseline.Generation.Value + 1 ||
-                accepted.PlanId.ToString() != planId)
-                throw new InvalidOperationException("Public ordinary image update accepted a different generation.");
+            Check(true, "U01-public-image-update-plan-and-current-check");
+            failure = "Q243 configured update-image-commit failed";
+            baseline = await CommitAsync(imagePlan);
+            failure = "Q243 configured update-image-retention failed";
+            var request = new Haby.Operator.Contracts.GenerationRequest { DeploymentId = baseline.DeploymentId.ToString(), Generation = baseline.Generation.Value };
+            requests.Clear();
+            if (!await ConfiguredDeploymentCases.HasAdmittedResourcesAsync(client, request, token) ||
+                (await client.SubmitGenerationAsync(request, cancellationToken: token)).Outcome != "submitted")
+                throw new InvalidOperationException("Image-only advance refused.");
+            var wait = new Haby.Operator.Contracts.GenerationWaitRequest
+            {
+                DeploymentId = request.DeploymentId, Generation = request.Generation, RequestId = "configured-retain-image",
+                Settings = new() { MaximumCalls = 128, MaximumRounds = 128, PollMilliseconds = 250, RequestMilliseconds = 60000 }
+            };
+            var ready = await client.WaitGenerationAsync(wait, cancellationToken: token);
+            if (!ready.CurrentReady || !ready.CurrentApplied || !ready.RetirementCompleted || !ready.HasAppliedGeneration ||
+                ready.AppliedGeneration != request.Generation)
+                throw new InvalidOperationException("Image-only retention did not reach Applied.");
+            var replay = await client.WaitGenerationAsync(wait, cancellationToken: token);
+            if (!replay.Replayed || !replay.OriginalRequestApplied || replay.CurrentApplied)
+                throw new InvalidOperationException("Image-only Wait replay differs.");
+            await using (var read = await contexts.CreateDbContextAsync(token))
+            {
+                var action = await read.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == deploymentId &&
+                    x.Generation == request.Generation && x.ActionContract == InternalDeploymentAction.Update, token);
+                baselineIntent = DeploymentIntents.Decode(action.Payload);
+                var retained = DeploymentIntents.DecodeReceipt((await read.OperationOutputs.AsNoTracking().SingleAsync(x =>
+                    x.DeploymentId == deploymentId && x.Generation == request.Generation && x.OperationId == action.OperationId, token)).Payload);
+                if (retained.Uid != previous.Uid || retained.ManagedWorkload != previous.ManagedWorkload ||
+                    retained.Projection.Image != targetImage || previous.Projection.Image == targetImage ||
+                    retained.Projection.Runtime != previous.Projection.Runtime ||
+                    await read.RuntimePublicationReceipts.CountAsync(x => x.BindingId == binding, token) != originalReceipts ||
+                    await read.RuntimeConfigurationPermissions.CountAsync(x => x.BindingId == binding, token) != oldDocuments.Length ||
+                    await read.WorkloadConfigurationRecipients.AnyAsync(x => x.DeploymentId == deploymentId && x.Generation == request.Generation, token))
+                    throw new InvalidOperationException("Image transition changed delivery or physical identity.");
+                previous = retained;
+            }
+            foreach (var id in oldDocuments)
+                if (await RuntimePublicationAuthorization.AuthorizeAsync(contexts, binding, id, token) is null)
+                    throw new InvalidOperationException("Retained delivery no longer authorizes.");
+            async Task<V1Pod> RequireDeliveryAsync(DeploymentIntent expected, Guid[] documents)
+            {
+                using var startup = CancellationTokenSource.CreateLinkedTokenSource(token);
+                startup.CancelAfter(TimeSpan.FromSeconds(35));
+                var runtime = expected.Target.Runtime!;
+                while (true)
+                {
+                    var pods = await admin.CoreV1.ListNamespacedPodAsync(expected.Namespace,
+                        labelSelector: DeploymentIntents.ManagedKey + "=" + expected.ManagedWorkload.ToString("N"), cancellationToken: startup.Token);
+                    foreach (var pod in pods.Items.Where(x => ConfiguredFreshDelivery.IsExact(x, expected.Namespace,
+                        runtime.ServiceAccount, expected.Target.Container, targetImage, runtime.Bootstrap) &&
+                        x.Status.ContainerStatuses?.Any(c => c.Name == expected.Target.Container && c.State?.Running is not null) == true))
+                    {
+                        var status = pod.Status.ContainerStatuses.Single(x => x.Name == expected.Target.Container);
+                        if (string.IsNullOrEmpty(status.ImageID) || status.ImageID.Split('@')[^1] != baselineImageId)
+                            throw new InvalidOperationException("Updated runtime image identity differs from the pinned baseline.");
+                        if (!documents.All(requests.Contains)) continue;
+                        using var stream = await admin.CoreV1.ReadNamespacedPodLogAsync(pod.Metadata.Name, expected.Namespace,
+                            container: expected.Target.Container, cancellationToken: startup.Token);
+                        if (await ConfiguredFreshDelivery.ReadMarkerAsync(stream, startup.Token)) return pod;
+                    }
+                    await Task.Delay(100, startup.Token);
+                }
+            }
+
+            var active = await RequireDeliveryAsync(baselineIntent, oldDocuments);
+
+            // Change both selected documents without changing the accepted image or revision.
+            failure = "Q243 configured update-profile failed";
+            await ConfiguredCorrectiveCases.AssignProfileAsync(client, environment, envelope, revision, "update-runtime-profile", 1, new JsonObject
+            {
+                ["first"] = new JsonObject { ["documentRef"] = "settings", ["path"] = "/UpdateLiteral", ["value"] = "changed" },
+                ["second"] = new JsonObject { ["documentRef"] = "other", ["path"] = "/UpdateLiteral", ["value"] = "changed" }
+            }, null, token);
+            failure = "Q243 configured update-plan failed";
+            var replacement = await PlanAsync();
+            failure = "Q243 configured update-replacement-commit failed";
+            var accepted = await CommitAsync(replacement);
+            failure = "Q243 configured update-retirement-hold failed";
+            var currentPod = await admin.CoreV1.ReadNamespacedPodAsync(active.Metadata.Name, previous.Namespace, cancellationToken: token);
+            if (currentPod.Metadata.Uid != active.Metadata.Uid || !ConfiguredFreshDelivery.IsExact(currentPod, previous.Namespace,
+                previous.Projection.Runtime!.ServiceAccount, previous.Projection.Container, targetImage, previous.Projection.Runtime.Bootstrap))
+                throw new InvalidOperationException("Retained recipient changed before replacement.");
+            var held = await ConfiguredUpdateRetirement.HoldAsync(admin, previous, new V1PodList { Items = [currentPod] }, token);
+            failure = "Q243 configured update-foreign-pause failed";
+
             // Prevent the injected fixture template from producing an intermediate rollout.
             var beforeForeign = await admin.AppsV1.ReadNamespacedDeploymentAsync(previous.Name, previous.Namespace, cancellationToken: token);
             var foreignPatch = ConfiguredForeignRolloutFixture.Pause(beforeForeign, baselineIntent, previous, image);
             await admin.AppsV1.PatchNamespacedDeploymentAsync(new(foreignPatch.ToJsonString(), V1Patch.PatchType.JsonPatch), previous.Name, previous.Namespace, cancellationToken: token);
+            failure = "Q243 configured update-preparation failed";
             var wire = new PatchEvidence();
             DeploymentKernel? recipientKernel = null;
             var diagnostics = new ConfiguredRetirementDiagnostics.Output();
@@ -115,6 +217,7 @@ internal static class ConfiguredDeploymentUpdateCases
                 { if (point == InternalActionFault.AfterExternalResult && loseResponse) { loseResponse = false; throw new LostUpdateResponse(); } }, configuration, value => diagnostics.Completion(value.Stage.ToString(), value.Predicate.ToString()));
             var actions = Actions();
             Check((await configuration.PrepareAsync(accepted, "qualification", token)).Prepared.Count == 2, "U02-new-exact-documents-prepared");
+            failure = null;
             var reused = await new InternalRuntimeIdentityPreparation(contexts, configuration, actions, identity.Contract.Action).PrepareAsync(accepted, token);
             Check(reused.Count == 1 && reused[0].Binding == binding && reused[0].Result.Outcome == InternalActionOutcome.Confirmed,
                 "U03-stable-account-original-proof-new-generation-use");
@@ -205,34 +308,10 @@ internal static class ConfiguredDeploymentUpdateCases
                 previous.Name, previous.Namespace, cancellationToken: token);
             ConfiguredForeignRolloutFixture.RequireTarget(resumed, intent, response, image, paused: false);
             Check(true, "U07-sidecar-foreign-metadata-and-api-defaulting-preserved");
-            using var startup = CancellationTokenSource.CreateLinkedTokenSource(token); startup.CancelAfter(TimeSpan.FromSeconds(35));
-            var started = false;
-            var sameRuntimeImage = false;
-            while (!started || !target.Documents.Values.Select(Guid.Parse).All(requests.Contains))
-            {
-                var pods = await admin.CoreV1.ListNamespacedPodAsync(previous.Namespace,
-                    labelSelector: DeploymentIntents.ManagedKey + "=" + intent.ManagedWorkload.ToString("N"), cancellationToken: startup.Token);
-                foreach (var pod in pods.Items.Where(x => x.Spec.ServiceAccountName == intent.Target.Runtime.ServiceAccount &&
-                    x.Spec.Containers.Any(c => c.Name == intent.Target.Container && c.Image == targetImage && c.Env?.Any(e => e.Name == RuntimeBootstrap.Variable && e.Value == intent.Target.Runtime.Bootstrap) == true) &&
-                    x.Status.ContainerStatuses?.Any(c => c.Name == intent.Target.Container && c.State?.Running is not null) == true))
-                {
-                    var status = pod.Status.ContainerStatuses.Single(x => x.Name == intent.Target.Container);
-                    if (string.IsNullOrEmpty(status.ImageID) || status.ImageID.Split('@')[^1] != baselineImageId)
-                        throw new InvalidOperationException("Updated runtime image identity differs from the pinned baseline.");
-                    sameRuntimeImage = true;
-                    using var stream = await admin.CoreV1.ReadNamespacedPodLogAsync(pod.Metadata.Name, previous.Namespace, container: intent.Target.Container, cancellationToken: startup.Token);
-                    using var reader = new StreamReader(stream, new UTF8Encoding(false, true));
-                    var buffer = new char[4097];
-                    var length = await reader.ReadBlockAsync(buffer.AsMemory(), startup.Token);
-                    if (length > 4096) throw new InvalidOperationException("Updated consumer marker output exceeds bound.");
-                    started |= new string(buffer, 0, length).Contains("primary-started", StringComparison.Ordinal);
-                }
-                if (started && target.Documents.Values.Select(Guid.Parse).All(requests.Contains)) break;
-                await Task.Delay(100, startup.Token);
-            }
+            await RequireDeliveryAsync(intent, target.Documents.Values.Select(Guid.Parse).ToArray());
             await using var verify = await contexts.CreateDbContextAsync(token);
             var state = await verify.ManagedObjectStates.AsNoTracking().SingleAsync(x => x.DeploymentId == deploymentId, token);
-            Check(sameRuntimeImage && state.Payload == result.Receipt && state.Generation == accepted.Generation.Value && state.OriginGeneration == baseline.Generation.Value &&
+            Check(state.Payload == result.Receipt && state.Generation == accepted.Generation.Value && state.OriginGeneration == baseline.Generation.Value &&
                 (await verify.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == deploymentId, token)).AppliedGeneration == baseline.Generation.Value &&
                 await verify.RuntimeConfigurationPermissions.CountAsync(x => x.BindingId == binding && x.Status == "Published", token) == 4 &&
                 await verify.RuntimeConfigurationPermissions.CountAsync(x => x.BindingId == binding && oldDocuments.Contains(x.RevisionId) && x.Status == "Published", token) == oldDocuments.Length &&
@@ -250,6 +329,7 @@ internal static class ConfiguredDeploymentUpdateCases
         catch (Exception error)
         {
             lifetime.Functional.Fail();
+            if (failure is not null) Console.WriteLine(failure);
             Console.WriteLine(ConfiguredRetirementDiagnostics.Failure("Primary", error));
             throw;
         }

@@ -192,7 +192,12 @@ internal static class AdoptionDefaultingCases
         foreach (var role in new[] { "service:primary", "service:web-discovery", "service:rpc-discovery", "ingress:external" })
             await Execute(Context(role), role, new InternalAdoptionTakeoverAction(null!, WorkloadAdoptionAction.Kind(role), Fresh));
         var deploymentContext = Context("target");
-        await Execute(deploymentContext, "target", new InternalDeploymentAction(null!, connection => new(connection.Binding, Fresh), adoption: true));
+        var targetIntent = await Execute(deploymentContext, "target", new InternalDeploymentAction(null!, connection => new(connection.Binding, Fresh), adoption: true));
+        deploymentContext = deploymentContext with
+        {
+            ConfirmedFact = new(deploymentContext.Key, deploymentContext.ManagedIdentity, deploymentContext.Marker, targetIntent, receipts["target"]),
+            RetainedAdoption = observed.Member
+        };
         var confirmed = await client.AppsV1.ReadNamespacedDeploymentAsync(prefix, scope, cancellationToken: token);
         var service = await client.CoreV1.ReadNamespacedServiceAsync(prefix + "-primary", scope, cancellationToken: token);
         var web = await client.CoreV1.ReadNamespacedServiceAsync(prefix + "-web-discovery", scope, cancellationToken: token);
@@ -247,7 +252,7 @@ internal static class AdoptionDefaultingCases
             throw new InvalidDataException("Network transition changed unrelated identity or template.");
         Console.WriteLine("PASS named network conditional update and adopted Service retirement retain Deployment template");
 
-        async Task Execute(InternalActionContext context, string role, IInternalActionHandler handler)
+        async Task<string> Execute(InternalActionContext context, string role, IInternalActionHandler handler)
         {
             var action = handler.Prepare(context);
             var result = await handler.ExecuteAsync(context, action, token);
@@ -256,6 +261,7 @@ internal static class AdoptionDefaultingCases
             receipts.Add(role, result.Receipt);
             var confirmation = handler.ObjectConfirmation(context, action, result.Receipt) ?? throw new InvalidDataException("Named object confirmation missing.");
             objects.Add(new(managed, confirmation.Role, confirmation.Contract, confirmation.Format, confirmation.Payload, 1, context.Key.OperationId.Value));
+            return action;
         }
     }
 

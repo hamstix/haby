@@ -401,7 +401,7 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
     $stages=@('entry','namespace-create','namespace-created','catalog-init','accepted-plan','host-build','host-start',
         'first-submit','uncertain-submit','cli-submit','pod-startup','readback','prepare-update','cleanup-ownership',
         'cleanup-namespace','cleanup-catalog','completed','unknown')
-    if($Mode -ceq 'configured'){$stages+=@('update-target-envelope','update-import','update-image-baseline','update-plan','update-retirement-hold','update-retirement-ready','update-retirement-release','update-retirement-complete')}
+    if($Mode -ceq 'configured'){$stages+=@('update-target-envelope','update-import','update-image-baseline','update-plan','update-image-commit','update-image-retention','update-profile','update-replacement-commit','update-foreign-pause','update-preparation','update-retirement-hold','update-retirement-ready','update-retirement-release','update-retirement-complete')}
     $outcomes=@('Confirmed','Refused','Conflict','Uncertain','CanceledBeforeDispatch','ObservationUnavailable','NotConfirmed','unknown')
     $codes=@('response-confirmed','observation-confirmed','evidence-not-confirmed','response-unconfirmed','invalid-input',
         'connection-unavailable','dispatch-uncertain','occupied-name','owned-state-conflict','uid-conflict','api-conflict',
