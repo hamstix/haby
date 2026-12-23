@@ -32,7 +32,7 @@ internal static class ConfiguredDeploymentUpdateCases
         };
 
     internal static async Task WaitImageAsync(Wire.GenerationRequest request, Wire.WorkloadSubmissionProgress submitted,
-        Func<Wire.GenerationWaitRequest, CancellationToken, Task<Wire.GenerationReadinessReply>> observe,
+        TimeProvider observationClock, Func<Wire.GenerationWaitRequest, CancellationToken, Task<Wire.GenerationReadinessReply>> observe,
         Func<CancellationToken, Task<Wire.CommitReply>> inspect, Action<string> stage, CancellationToken token)
     {
         static bool ValidId(string id) => Guid.TryParseExact(id, "D", out var value) && value != Guid.Empty;
@@ -64,7 +64,7 @@ internal static class ConfiguredDeploymentUpdateCases
                 ready.RequestId != wait.RequestId || ready.SubmittedId != submitted.SubmittedId || !ValidId(ready.SavedReadyId) ||
                 ready.Members is not [{ Subject: "Workload/api/main", Budget: "Active", Outcome: "Ready", Code: "ready", Temporary: false } member] ||
                 !ValidId(member.AttemptId) || !DateTimeOffset.TryParseExact(member.DeadlineUtc, "O", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var deadline) || deadline.Offset != TimeSpan.Zero || deadline <= DateTimeOffset.UtcNow ||
+                    DateTimeStyles.None, out var deadline) || deadline.Offset != TimeSpan.Zero || deadline <= observationClock.GetUtcNow() ||
                 previous is not null && (previous.SavedReadyId != ready.SavedReadyId || !previous.Members.Equals(ready.Members)))
                 throw new InvalidOperationException("Image readiness evidence differs.");
             if (PostgreSqlPairImportTests.HasExactMigrationCompletion(ready, submitted.SubmittedId, request.Generation) &&
@@ -89,7 +89,7 @@ internal static class ConfiguredDeploymentUpdateCases
             stage("Q243 configured update-image-checkpoint failed");
             var saved = await inspect(ct);
             ct.ThrowIfCancellationRequested();
-            if (deadline <= DateTimeOffset.UtcNow || !PostgreSqlPairImportTests.MatchesPublicWaitCheckpoint(saved, request, submitted) ||
+            if (deadline <= observationClock.GetUtcNow() || !PostgreSqlPairImportTests.MatchesPublicWaitCheckpoint(saved, request, submitted) ||
                 !saved.WorkloadSubmission.Equals(submitted) ||
                 saved.Progress is not null && !PostgreSqlPairImportTests.MatchesSuccessorWaitProgress(saved, request, submitted))
                 throw new InvalidOperationException("Image-only pending checkpoint changed.");
@@ -102,7 +102,8 @@ internal static class ConfiguredDeploymentUpdateCases
     internal static async Task Run(Kubernetes admin, ServiceProvider services, DurablePlanCommit baseline, JsonNode envelope,
         string image, IInternalActionHandler identity, IInternalActionHandler create, InternalWorkloadConfiguration configuration,
         ConcurrentQueue<Guid> requests, CancellationToken token, ConfiguredLifecycle lifetime,
-        Func<string, string, string[], Task<JsonDocument>> cli, Haby.Operator.Contracts.ManifestOperator.ManifestOperatorClient client, bool focusedUpdate = false)
+        Func<string, string, string[], Task<JsonDocument>> cli, Haby.Operator.Contracts.ManifestOperator.ManifestOperatorClient client,
+        TimeProvider observationClock, bool focusedUpdate = false)
     {
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var secrets = services.GetRequiredService<ISecretStore>();
@@ -202,7 +203,7 @@ internal static class ConfiguredDeploymentUpdateCases
             if (submission is not { Outcome: "submitted", RequiresInspection: false, Progress: { } submitted })
                 throw new InvalidOperationException("Image-only submission refused.");
             failure = "Q243 configured update-image-wait failed";
-            await WaitImageAsync(request, submitted,
+            await WaitImageAsync(request, submitted, observationClock,
                 (wait, ct) => client.WaitGenerationAsync(wait, cancellationToken: ct).ResponseAsync,
                 ct => client.GetGenerationAsync(request, cancellationToken: ct).ResponseAsync, value => failure = value, token);
             failure = "Q243 configured update-image-retention failed";

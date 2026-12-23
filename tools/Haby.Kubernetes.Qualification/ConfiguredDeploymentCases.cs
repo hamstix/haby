@@ -284,7 +284,7 @@ internal static class ConfiguredDeploymentCases
                 { HttpHandler = new HttpClientHandler { ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator } });
                 var client = OperatorTestCredentials.Client(channel, OperatorTestCredentials.Credential(activeHost.Urls.Single()));
                 await ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
-                    identity, deployment, configurationPreparation, requests, token, lifetime, RunCli, client, focusedUpdate);
+                    identity, deployment, configurationPreparation, requests, token, lifetime, RunCli, client, observationClock, focusedUpdate);
             });
             await WithHost(async () =>
             {
