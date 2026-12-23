@@ -10,11 +10,13 @@ internal static partial class DurableAggregateCompletion
         DurableOperationGraph graph, IExternalOperationOutputContract[]? contracts, IProviderConfigurationCodec[] codecs, CancellationToken token, bool checkCredential, bool referenceHistory = false, bool useFrozenReceiptLocator = false)
     {
         var ids = graph.Nodes.Select(x => x.Id.Value).ToArray();
-        var current = await db.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == target.DeploymentId && x.Generation == target.Generation && (!target.InternalEffects || ids.Contains(x.OperationId))).ToArrayAsync(token);
+        var current = target.InternalEffects && ids.Length == 0 ? [] : await db.DurableOperations.AsNoTracking().Where(x => x.DeploymentId == target.DeploymentId && x.Generation == target.Generation && (!target.InternalEffects || ids.Contains(x.OperationId))).ToArrayAsync(token);
         if (current.Length != graph.Nodes.Count || graph.Nodes.Any(n => !current.Any(x => x.OperationId == n.Id.Value && x.State == nameof(DurableOperationState.Succeeded)))) return null;
         var resources = graph.Nodes.Select(n => n.ResourceId.Value).Concat(graph.ReusedResources.Select(r => r.Resource.Value))
             .Concat(graph.RetainedResources.Select(r => r.Resource.Value)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal);
         var results = new List<ResourceReadyResult>();
+        AppliedResourceState? applied = null;
+        var groups = new Dictionary<(Guid Deployment, long Generation, string Group), ResourceObservationReceiptIntegrity.VerifiedDirectGroup>();
         foreach (var resource in resources)
         {
             var reuse = graph.ReusedResources.Concat(graph.RetainedResources).SingleOrDefault(x => x.Resource.Value == resource);
@@ -26,6 +28,28 @@ internal static partial class DurableAggregateCompletion
                 : await db.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(x => x.Deployment == target.DeploymentId && x.Resource == resource, token);
             if (managed is null || managed.Environment != target.EnvironmentRecordId || managed.Application != target.ApplicationRecordId ||
                 managed.SourceGeneration != generation || reuse is not null && managed.Id != reuse.ManagementId) return null;
+            if (reuse is not null && graph.Baseline?.ConfirmedImportGeneration != reuse.SourceGeneration && !graph.HasIncompleteSupersession &&
+                !referenceHistory)
+            {
+                if (applied is null)
+                {
+                    var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(row => row.Id == target.DeploymentId, token);
+                    applied = owner is null ? null : await DirectResourceAdmission.ReadAppliedStateAsync(db, owner, token);
+                }
+                var expected = applied?.Proof.Resources.SingleOrDefault(item => item.ManagementId == managed.Id && item.Resource == resource);
+                if (expected is null) return null;
+                var admitted = await DirectResourceAdmission.ReadAsync(db, managed, token);
+                var group = admitted.Inputs.Owned.Acquisition.Mode == ResourceAcquisitionMode.Provision ? null :
+                    await ResourceObservationReceiptIntegrity.ReadGroupInDecisionAsync(db, admitted, groups, token);
+                if (admitted.Inputs.Owned.Acquisition.Mode != ResourceAcquisitionMode.Provision && group is null) return null;
+                var terminal = await admitted.ReadTerminalAsync(db, expected, token, group);
+                if (terminal is null || terminal.EvidenceFingerprint != reuse.EvidenceFingerprint) return null;
+                // TryAdvanceAsync already validates this target's typed reuse and
+                // live credential metadata under the same owner-locked decision.
+                results.Add(new(resource, managed.Id, generation, admitted.Fact.Fingerprint,
+                    graph.RetainedResources.Any(item => item.Resource.Value == resource), reuse.Reintroduced, terminal.Result.Operations));
+                continue;
+            }
             var source = generation == target.Generation ? target : await db.DeploymentGenerations.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.DeploymentId == target.DeploymentId && x.Generation == generation, token);
             if (source is null || source.EnvironmentRecordId != target.EnvironmentRecordId || source.ApplicationRecordId != target.ApplicationRecordId) return null;
@@ -111,7 +135,7 @@ internal static partial class DurableAggregateCompletion
         var providerId = Guid.Parse(exact.Instance.ToString());
         var useBoundedInputs = !publication && source.Generation == 1 && source.InternalEffects &&
             inputs.Acquisitions.WorkloadDependencies is not null &&
-            graph.WorkloadUpdate is null && graph.Correction is null;
+            graph.WorkloadUpdate is null;
         ProviderInstanceRow? instance;
         ProviderConfigurationRevisionRow? revision;
         if (useBoundedInputs)

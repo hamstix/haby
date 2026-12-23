@@ -38,6 +38,7 @@ internal static class RuntimeAuthenticationComposition
             [
                 new InternalRuntimeIdentityAction(secrets),
                 new InternalAdoptionTakeoverAction(secrets, "service"),
+                new InternalAdoptionTakeoverAction(secrets, "headless"),
                 new InternalAdoptionTakeoverAction(secrets, "ingress"),
             ];
             var codecs = p.GetServices<IProviderConfigurationCodec>().ToArray();

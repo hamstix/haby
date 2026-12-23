@@ -7,8 +7,8 @@ namespace Haby.Application.Tests;
 
 public sealed class WorkloadUpdateInventoryTests
 {
-    private static WorkloadUpdateDocument Valid() => new(1, Guid.CreateVersion7(), 1, 2, Guid.CreateVersion7(),
-        "v6:" + new string('A', 64), Guid.CreateVersion7(), new string('B', 64),
+    private static WorkloadUpdateDocument Valid() => new(2, Guid.CreateVersion7(), 2, new(1, Guid.CreateVersion7(),
+        "v6:" + new string('A', 64), Guid.CreateVersion7(), new string('B', 64), WorkloadAppliedBaselineKind.Workload),
         [new("api", "main", Guid.CreateVersion7(), "sample.target/v1", 1, "{}", "original", Guid.CreateVersion7(), null,
             new("sample.delta/v1", "{}"), ["settings"])], [], [], [], []);
 
@@ -29,13 +29,13 @@ public sealed class WorkloadUpdateInventoryTests
         var retired = JsonNode.Parse(encoded)!;
         var update = retired["WorkloadUpdate"]!.AsObject();
         Assert.False(update.ContainsKey("ChangeSet"));
-        Assert.Equal(document.Plan, update["Plan"]!.GetValue<Guid>());
+        Assert.Equal(document.Plan, update["Applied"]!["Plan"]!.GetValue<Guid>());
         update["ChangeSet"] = null;
         Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(retired.ToJsonString()));
         Assert.NotEqual(encoded, DurableOperationGraphCodec.Encode(new([], baseline: baseline)));
         var member = document.Members[0];
         var retained = member with { RetainsDeployment = true, PrepareDocuments = [], OriginGeneration = 1 };
-        var later = document with { BaselineGeneration = 2, TargetGeneration = 3, Members = [retained] };
+        var later = document with { Applied = document.Applied! with { Generation = 2 }, TargetGeneration = 3, Members = [retained] };
         var laterBaseline = new ResourceReuseBaseline(baseline.Deployment, 2, document.Fingerprint);
         var retainedGraph = new DurableOperationGraph([], baseline: laterBaseline).WithWorkloadUpdate(new(later));
         var retainedRoundTrip = DurableOperationGraphCodec.Decode(DurableOperationGraphCodec.Encode(retainedGraph));
@@ -62,10 +62,10 @@ public sealed class WorkloadUpdateInventoryTests
         var document = Valid();
         document = fault switch
         {
-            "version" => document with { Version = 2 },
-            "baseline" => document with { BaselineGeneration = 0 },
+            "version" => document with { Version = 1 },
+            "baseline" => document with { Applied = document.Applied! with { Generation = 0 } },
             "target" => document with { TargetGeneration = 3 },
-            "completion" => document with { CompletionHash = "unproven" },
+            "completion" => document with { Applied = document.Applied! with { CompletionHash = "unproven" } },
             "members" => document with { Members = [] },
             "duplicate" => document with { Members = [document.Members[0], document.Members[0]] },
             "publications" => document with { ObsoletePublications = null! },
@@ -77,35 +77,53 @@ public sealed class WorkloadUpdateInventoryTests
     public void Corrective_inventory_cannot_promote_unconfirmed_members_or_mutate_saved_authority()
     {
         var deployment = Guid.CreateVersion7(); var checkpoint = Guid.CreateVersion7(); var fingerprint = "v6:" + new string('A', 64);
-        var proof = ResourcesReadyCheckpointCodec.Encode(new(checkpoint, deployment, 1, fingerprint, DateTimeOffset.UtcNow, []));
-        var member = new CorrectiveMember("api", "main", "NeverConfirmedInitialCreate", null, null, null, null, null, null, null,
-            new("registry.example/app:bad", "registry.example/app:fixed"), ["settings"]);
-        var document = new CorrectiveDocument(1, deployment, 1, null, Guid.CreateVersion7(), fingerprint,
-            checkpoint, proof, [member], [], [], [], [], []);
-        var inventory = new CorrectiveInventory(document);
-        var graph = new DurableOperationGraph([], baseline: new(ApplicationDeploymentId.Parse(deployment.ToString()), 1, fingerprint)).WithCorrection(inventory);
+        var hash = new string('B', 64);
+        var member = new PositiveNeverDispatchedInitial("api", "main", "sample.create/v1", "sample.receipt/v1", null, null, null, null,
+            new("registry.example/app:bad", "registry.example/app:fixed"), ["settings"],
+            new("Workload/api/main", "sample.workload/v1", Guid.CreateVersion7(), 1, new string('C', 64)));
+        var pending = new WorkloadIncompleteSupersession(Guid.CreateVersion7(), fingerprint, checkpoint, hash, 1, fingerprint, [member], []);
+        var document = new WorkloadUpdateDocument(2, deployment, 2, null, [], [], [], [], [])
+        { ReplacedDesiredGeneration = 1, SupersededIncomplete = pending };
+        var inventory = new WorkloadUpdateInventory(document);
+        var graph = new DurableOperationGraph([], baseline: new(ApplicationDeploymentId.Parse(deployment.ToString()), 1, fingerprint)).WithWorkloadUpdate(inventory);
         var encoded = DurableOperationGraphCodec.Encode(graph);
-        member.Documents[0] = "changed"; inventory.Document.Members[0].Documents[0] = "changed-again";
+        member.Documents[0] = "changed"; inventory.Document.SupersededIncomplete!.InitialMembers[0].Documents[0] = "changed-again";
         var read = DurableOperationGraphCodec.Decode(encoded);
-        Assert.Null(read.WorkloadUpdate); Assert.Null(read.Retirement);
-        Assert.Equal("settings", Assert.Single(read.Correction!.Document.Members).Documents[0]);
-        Assert.Equal(inventory.Fingerprint, read.Correction.Fingerprint);
+        Assert.Null(read.Retirement);
+        Assert.Equal("settings", Assert.Single(read.WorkloadUpdate!.Document.SupersededIncomplete!.InitialMembers).Documents[0]);
+        Assert.Equal(inventory.Fingerprint, read.WorkloadUpdate.Fingerprint);
         Assert.Equal(encoded, DurableOperationGraphCodec.Encode(read));
+        var legacy = JsonNode.Parse(encoded)!;
+        legacy["Correction"] = new JsonObject { ["Version"] = 2 };
+        Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(legacy.ToJsonString()));
+        legacy["Correction"] = null;
+        Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(legacy.ToJsonString()));
         var retired = JsonNode.Parse(encoded)!;
-        var correction = retired["Correction"]!.AsObject();
-        Assert.False(correction.ContainsKey("OriginalChangeSet"));
-        Assert.Equal(document.OriginalPlan, correction["OriginalPlan"]!.GetValue<Guid>());
-        correction["OriginalChangeSet"] = null;
+        var incomplete = retired["WorkloadUpdate"]!["SupersededIncomplete"]!.AsObject();
+        Assert.False(incomplete.ContainsKey("OriginalChangeSet"));
+        Assert.False(incomplete.ContainsKey("InheritedInventoryHashes"));
+        Assert.False(incomplete.ContainsKey("ResourceProof"));
+        Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(document with { Version = 1 }));
+        incomplete["InheritedInventoryHashes"] = new JsonArray();
         Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(retired.ToJsonString()));
-        Assert.Throws<InvalidDataException>(() => new CorrectiveInventory(document with { Members = [member with { State = "ConfirmedOwned" }] }));
-        Assert.Throws<InvalidDataException>(() => new CorrectiveInventory(document with { Members = [member with { Confirmation = new("foreign-uid", "registry.example/app:bad") }] }));
-        // Shape decoding permits a direct older Resource producer. Catalog capture,
-        // accepting CAS and historical reads authenticate the exact accepted chain.
-        var descendant = new CorrectiveInventory(document with { ExpectedDesired = 2 });
-        Assert.Equal(proof, descendant.Document.ResourceProof);
-        Assert.Throws<InvalidDataException>(() => new CorrectiveInventory(document with { ExpectedDesired = 0 }));
-        Assert.Throws<InvalidDataException>(() => new CorrectiveInventory(document with { ResourcesReady = Guid.CreateVersion7() }));
-        Assert.Throws<InvalidDataException>(() => new CorrectiveInventory(document with { LastApplied = 1 }));
+        incomplete.Remove("InheritedInventoryHashes");
+        Assert.Equal(pending.Plan, incomplete["Plan"]!.GetValue<Guid>());
+        incomplete["OriginalChangeSet"] = null;
+        Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(retired.ToJsonString()));
+        incomplete.Remove("OriginalChangeSet");
+        incomplete["InitialMembers"]![0]!["Confirmation"] = new JsonObject { ["Identity"] = "foreign-uid", ["Image"] = "registry.example/app:bad" };
+        Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(retired.ToJsonString()));
+        Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(document with
+        { Members = [Valid().Members[0] with { OriginGeneration = 1 }], SupersededIncomplete = pending with { InitialMembers = [] } }));
+        Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(document with
+        { SupersededIncomplete = pending with { InitialMembers = [member with { Operation = "unproven" }] } }));
+        // Shape decoding permits a direct older Resource producer. Current catalog acceptance independently authenticates it.
+        var descendant = new WorkloadUpdateInventory(document with { TargetGeneration = 3, ReplacedDesiredGeneration = 2 });
+        Assert.Equal(checkpoint, descendant.Document.SupersededIncomplete!.Checkpoint);
+        Assert.Equal(hash, descendant.Document.SupersededIncomplete.CheckpointHash);
+        Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(document with { ReplacedDesiredGeneration = 0 }));
+        Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(document with { SupersededIncomplete = pending with { Checkpoint = Guid.Empty } }));
+        Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(document with { Applied = Valid().Applied }));
     }
 
 }

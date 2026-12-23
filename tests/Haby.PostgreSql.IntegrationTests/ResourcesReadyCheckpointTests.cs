@@ -102,7 +102,12 @@ public sealed partial class ExactActionAdmissionTests
         await WaitForCompletionLock(scenario.Connection, 2);
         Assert.False(first.IsCompleted); Assert.False(second.IsCompleted);
         await transaction.CommitAsync();
-        Assert.All(await Task.WhenAll(first, second), Assert.True);
+        Assert.All(await Task.WhenAll(first, second), progress =>
+        {
+            Assert.NotNull(progress);
+            Assert.Equal(2, progress.AppliedGeneration);
+            Assert.NotNull(progress.ResourcesReady);
+        });
         await using var verify = OutputContext(scenario.Connection);
         var checkpoint = await verify.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Generation == 2);
         Assert.Equal(1, Assert.Single(ResourcesReadyCheckpointCodec.Decode(checkpoint.EvidenceJson).Resources).SourceGeneration);
@@ -169,6 +174,22 @@ public sealed partial class ExactActionAdmissionTests
         Assert.Equal(2, boundary.Calls);
         await using var final = OutputContext(scenario.Connection);
         Assert.Equal(3, await final.DurableOperationAttempts.CountAsync()); Assert.Equal(2, await final.OperationOutputs.CountAsync());
+        var history = new DurableDeploymentPlanningTests.SupersededGenerationReads();
+        await using var exact = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>()
+            .UseNpgsql(scenario.Connection).AddInterceptors(history).Options);
+        await using var snapshot = await exact.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+        var source = await exact.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == key.Generation.Value);
+        history.MeasureResourceGroupProof = true;
+        try
+        {
+            Assert.True(await ResourceContinuity.ValidateOutputsAsync(exact, source.DeploymentId, DurableOperationGraphCodec.Decode(source.GraphJson),
+                services.GetServices<IExternalOperationOutputContract>(), services.GetServices<IProviderConfigurationCodec>(),
+                services.GetRequiredService<DurableActionAdmission>(), source.Inputs(), default, validateMaterial: true,
+                creationGeneration: source.Generation));
+        }
+        finally { history.MeasureResourceGroupProof = false; }
+        Console.WriteLine($"Mixed exact source output queries={history.GroupProofQueries("operation_outputs")}.");
+        Assert.Equal(2, history.GroupProofQueries("operation_outputs"));
     }
 
     [Theory]
@@ -213,7 +234,7 @@ public sealed partial class ExactActionAdmissionTests
         {
             var journal = restart.GetRequiredService<IDurableOperationJournal>();
             var admission = restart.GetRequiredService<DurableActionAdmission>();
-            Assert.All(await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => journal.TryCompleteGenerationAsync(key.DeploymentId, key.Generation, admission, default).AsTask())), Assert.True);
+            Assert.All(await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => journal.TryCompleteGenerationAsync(key.DeploymentId, key.Generation, admission, default).AsTask())), Assert.NotNull);
         }
         await using var final = OutputContext(scenario.Connection);
         Assert.Equal(1, await final.GenerationStageCheckpoints.CountAsync());
@@ -261,7 +282,7 @@ public sealed partial class ExactActionAdmissionTests
             var journal = restart.GetRequiredService<IDurableOperationJournal>();
             var admission = new DurableActionAdmission(new DurableActionRegistry([], []));
             Assert.All(await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => journal.TryCompleteGenerationAsync(
-                scenario.Commit.DeploymentId, scenario.Commit.Generation, admission, default).AsTask())), Assert.True);
+                scenario.Commit.DeploymentId, scenario.Commit.Generation, admission, default).AsTask())), Assert.NotNull);
         }
         await using var final = OutputContext(scenario.Connection);
         Assert.Equal(original, (await final.GenerationStageCheckpoints.AsNoTracking().SingleAsync()).EvidenceJson);
@@ -295,23 +316,16 @@ public sealed partial class ExactActionAdmissionTests
             }
             corrupt = fault == "hash" ? "{}" : json.ToJsonString();
         }
-        await using (var mutate = new NpgsqlConnection(scenario.Connection))
-        {
-            await mutate.OpenAsync();
-            await using var update = new NpgsqlCommand(fault == "missing" ? "DELETE FROM generation_stage_checkpoints" :
-                "UPDATE generation_stage_checkpoints SET evidence_json = $1, evidence_fingerprint = $2", mutate);
-            if (fault != "missing")
-            {
-                update.Parameters.AddWithValue(corrupt);
-                update.Parameters.AddWithValue(fault == "hash" ? new string('A', 64) : ResourcesReadyCheckpointCodec.Hash(corrupt));
-            }
-            await update.ExecuteNonQueryAsync();
-        }
+        var fingerprint = fault == "hash" ? new string('A', 64) : ResourcesReadyCheckpointCodec.Hash(corrupt);
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(scenario.Connection, scenario.Commit, db =>
+            fault == "missing" ? db.GenerationStageCheckpoints.ExecuteDeleteAsync() :
+            db.GenerationStageCheckpoints.ExecuteUpdateAsync(set => set
+                .SetProperty(row => row.EvidenceJson, corrupt).SetProperty(row => row.EvidenceFingerprint, fingerprint)));
         await using (var restart = Services(scenario.Connection, boundary))
         {
             var journal = restart.GetRequiredService<IDurableOperationJournal>();
             await Assert.ThrowsAsync<InvalidDataException>(() => journal.ProgressAsync(scenario.Commit.DeploymentId, scenario.Commit.Generation, default).AsTask());
-            Assert.False(await journal.TryCompleteGenerationAsync(scenario.Commit.DeploymentId, scenario.Commit.Generation,
+            Assert.Null(await journal.TryCompleteGenerationAsync(scenario.Commit.DeploymentId, scenario.Commit.Generation,
                 new DurableActionAdmission(new DurableActionRegistry([], [])), default));
         }
         await using var verify = OutputContext(scenario.Connection);

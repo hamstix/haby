@@ -96,20 +96,26 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
         var items = proof.ToArray();
         if (!acquisition.Resources.SequenceEqual(Acquisitions.Resources) || acquisition.WorkloadAdoption is not { } intent || intent.Members.Length != items.Length ||
             items.Any(x => x.Format is not { Length: > 0 and <= 128 } || x.Json is not { Length: > 0 and <= 32768 }) ||
-            Retirement?.Document is { Shape: not "Initial" } || Correction is not null || WorkloadUpdate is not null || Baseline is not null)
+            Retirement?.Document is { Shape: not "Initial" } || WorkloadUpdate is not null || Baseline is not null)
             throw new InvalidDataException("Invalid Workload adoption proof.");
         return new(Nodes, ReusedResources, Baseline, RetainedResources)
         { Acquisitions = acquisition, ObservationGroups = ObservationGroups, Retirement = Retirement, AdoptionProof = Array.AsReadOnly(items) };
     }
-    internal CorrectiveInventory? Correction { get; private init; }
-    internal DurableOperationGraph WithCorrection(CorrectiveInventory inventory) =>
-        new(Nodes, ReusedResources, Baseline, RetainedResources) { Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, Correction = inventory };
     internal InitialRetirementInventory? Retirement { get; private init; }
     internal WorkloadUpdateInventory? WorkloadUpdate { get; private init; }
+    internal WorkloadIncompleteSupersession? IncompleteSupersession => WorkloadUpdate?.Document.SupersededIncomplete;
+    internal bool HasIncompleteSupersession => IncompleteSupersession is not null;
     internal DurableOperationGraph WithWorkloadUpdate(WorkloadUpdateInventory inventory) =>
         new(Nodes, ReusedResources, Baseline, RetainedResources) { Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, WorkloadUpdate = inventory };
     internal DurableOperationGraph WithRetirement(InitialRetirementInventory inventory) =>
         new(Nodes, ReusedResources, Baseline, RetainedResources) { Acquisitions = Acquisitions, ObservationGroups = ObservationGroups, Retirement = inventory, AdoptionProof = AdoptionProof };
+    internal static DurableOperationNode OrderNode(DurableOperationNode node) => node with
+    {
+        Dependencies = Array.AsReadOnly(node.Dependencies.OrderBy(dependency => dependency.Value, StringComparer.Ordinal).ToArray()),
+        OutputReferences = Array.AsReadOnly(node.OutputReferences.OrderBy(reference => reference.ProducerOperationId.Value, StringComparer.Ordinal)
+            .ThenBy(reference => reference.OutputContract, StringComparer.Ordinal).ThenBy(reference => reference.OutputKey, StringComparer.Ordinal).ToArray())
+    };
+
     public DurableOperationGraph(IEnumerable<DurableOperationNode> nodes,
         IEnumerable<ResourceReuse>? reusedResources = null, ResourceReuseBaseline? baseline = null, IEnumerable<ResourceReuse>? retainedResources = null)
     {
@@ -130,12 +136,7 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
         ReusedResources = Array.AsReadOnly(active.OrderBy(x => x.Resource.Value, StringComparer.Ordinal).ToArray());
         RetainedResources = Array.AsReadOnly(retained);
         Baseline = baseline;
-        var ordered = nodes.OrderBy(n => n.Id.Value, StringComparer.Ordinal).Select(n => n with
-        {
-            Dependencies = Array.AsReadOnly(n.Dependencies.OrderBy(d => d.Value, StringComparer.Ordinal).ToArray()),
-            OutputReferences = Array.AsReadOnly(n.OutputReferences.OrderBy(r => r.ProducerOperationId.Value, StringComparer.Ordinal)
-              .ThenBy(r => r.OutputContract, StringComparer.Ordinal).ThenBy(r => r.OutputKey, StringComparer.Ordinal).ToArray())
-        }).ToArray();
+        var ordered = nodes.OrderBy(n => n.Id.Value, StringComparer.Ordinal).Select(OrderNode).ToArray();
         // An empty Resource-stage graph is structural only. Its accepted full
         // declaration and internal generation authority are checked by admission.
         if (ordered.Length > 256 ||
@@ -218,18 +219,11 @@ public static class DurableOperationGraphCodec
     {
         graph.ValidateObservationGroups();
         return JsonSerializer.Serialize(new GraphDocument(9,
-        graph.Nodes.Select(n => new NodeDocument(n.Id.Value, n.ResourceId.Value,
-            n.Action.Admission.ResourceContract.Value, n.Action.Admission.ProviderKind.Value,
-            n.Action.Admission.ConfigurationContract.Value, n.Action.Admission.ImplementationId.Value,
-            n.Action.ActionContract.Value, n.References.Environment.ToString(), n.References.ProviderInstance.ToString(),
-            n.References.ConfigurationRevision.Value, n.Input.Format, n.Input.Json,
-            n.Dependencies.Select(d => d.Value).ToArray(), n.OutputReferences.Select(r =>
-                new OutputRefDocument(r.ProducerOperationId.Value, r.OutputContract, r.OutputKey)).ToArray(), n.RequiresExternalOutput,
-            n.RequiredOutput is { } required ? new(n.Id.Value, required.Contract, required.Key) : null, (int)n.Action.Admission.Mode, n.Sharing)).ToArray(),
+        graph.Nodes.Select(EncodeNode).ToArray(),
         graph.ReusedResources.Count == 0 ? null : graph.ReusedResources.Select(r => new ReuseDocument(r.Resource.Value, r.ManagementId, r.SourceGeneration, r.EvidenceFingerprint, r.Reintroduced)).ToArray(),
         graph.Baseline is { } b ? new BaselineDocument(b.Deployment.ToString(), b.Generation, b.Fingerprint, b.ConfirmedImportGeneration) : null,
         graph.RetainedResources.Count == 0 ? null : graph.RetainedResources.Select(r => new ReuseDocument(r.Resource.Value, r.ManagementId, r.SourceGeneration, r.EvidenceFingerprint, false)).ToArray(), graph.Retirement?.Document, graph.WorkloadUpdate?.Document, ResourceAcquisitionIntentCodec.Encode(graph.Acquisitions),
-        graph.ObservationGroups.Select(g => new ObservationGroupDocument(g.Id, (int)g.Mode, g.Operations.Select(x => x.Value).ToArray())).ToArray(), graph.Correction?.Document, graph.AdoptionProof.Count == 0 ? null : graph.AdoptionProof.ToArray()), GraphJsonContext.Default.GraphDocument);
+        graph.ObservationGroups.Select(g => new ObservationGroupDocument(g.Id, (int)g.Mode, g.Operations.Select(x => x.Value).ToArray())).ToArray(), graph.AdoptionProof.Count == 0 ? null : graph.AdoptionProof.ToArray()), GraphJsonContext.Default.GraphDocument);
     }
 
     public static DurableOperationGraph Decode(string json)
@@ -238,23 +232,9 @@ public static class DurableOperationGraphCodec
         {
             if (Encoding.UTF8.GetByteCount(json) > 2097152) throw new InvalidDataException("Operation graph exceeds bound.");
             var document = JsonSerializer.Deserialize(json, GraphJsonContext.Default.GraphDocument);
-            if (document is null || document.Version != 9 || document.Nodes is null || new object?[] { document.Retirement, document.WorkloadUpdate, document.Correction }.Count(x => x is not null) > 1)
+            if (document is null || document.Version != 9 || document.Nodes is null || new object?[] { document.Retirement, document.WorkloadUpdate }.Count(x => x is not null) > 1)
                 throw new InvalidDataException("Unsupported operation graph format.");
-            var graph = new DurableOperationGraph(document.Nodes.Select(n => new DurableOperationNode(OperationId.Create(n.Id),
-                ManifestLocalId.Create(n.Resource), new(new(ResourceTypeId.Create(n.ResourceContract),
-                    ProviderKindId.Create(n.Kind), ProviderConfigurationContractId.Create(n.Configuration),
-                    ProviderImplementationId.Create(n.Implementation))
-                { Mode = (ResourceAcquisitionMode)n.Mode }, OperationContractId.Create(n.Action)),
-                new(EnvironmentRecordId.Parse(n.Environment), ProviderInstanceId.Parse(n.Provider),
-                    ProviderConfigurationRevisionNumber.Create(n.Revision), n.Implementation),
-                new(n.Format, n.Input), n.Dependencies.Select(OperationId.Create).ToArray())
-            {
-                OutputReferences = n.Outputs.Select(r => new OperationOutputRef(OperationId.Create(r.Producer), r.Contract, r.Key)).ToArray(),
-                RequiresExternalOutput = n.RequiresExternalOutput,
-                Sharing = n.Sharing,
-                RequiredOutput = n.RequiredOutput is { } required && required.Producer == n.Id ? new(required.Contract, required.Key) :
-                    n.RequiredOutput is null ? null : throw new InvalidDataException("Wrong accepted output producer.")
-            }),
+            var graph = new DurableOperationGraph(document.Nodes.Select(DecodeNode),
                 (document.Reuse ?? []).Select(r => new ResourceReuse(ManifestLocalId.Create(r.Resource), r.Management, r.Generation, r.Evidence) { Reintroduced = r.Reintroduced }),
                 document.Baseline is { } b ? new ResourceReuseBaseline(ApplicationDeploymentId.Parse(b.Deployment), b.Generation, b.Fingerprint)
                 { ConfirmedImportGeneration = b.ConfirmedImportGeneration } : null,
@@ -267,19 +247,43 @@ public static class DurableOperationGraphCodec
             graph.ValidateObservationGroups();
             if (document.Adoption is { } adoption)
             {
-                if (document.Correction is not null || document.WorkloadUpdate is not null)
+                if (document.WorkloadUpdate is not null)
                     throw new InvalidDataException("Conflicting adoption transition.");
                 if (document.Retirement is { } initialRetirement) graph = graph.WithRetirement(new(initialRetirement));
                 return graph.WithAdoption(adoption);
             }
             return
-                document.Correction is { } correction ? graph.WithCorrection(new(correction)) :
                 document.WorkloadUpdate is { } update ? graph.WithWorkloadUpdate(new(update)) :
                 document.Retirement is { } retirement ? graph.WithRetirement(new(retirement)) : graph;
         }
         catch (Exception e) when (e is JsonException or ArgumentException or NullReferenceException or FormatException)
         { throw new InvalidDataException("Invalid operation graph."); }
     }
+
+    internal static NodeDocument EncodeNode(DurableOperationNode n) => new(n.Id.Value, n.ResourceId.Value,
+        n.Action.Admission.ResourceContract.Value, n.Action.Admission.ProviderKind.Value,
+        n.Action.Admission.ConfigurationContract.Value, n.Action.Admission.ImplementationId.Value,
+        n.Action.ActionContract.Value, n.References.Environment.ToString(), n.References.ProviderInstance.ToString(),
+        n.References.ConfigurationRevision.Value, n.Input.Format, n.Input.Json,
+        n.Dependencies.Select(d => d.Value).ToArray(), n.OutputReferences.Select(r =>
+        new OutputRefDocument(r.ProducerOperationId.Value, r.OutputContract, r.OutputKey)).ToArray(), n.RequiresExternalOutput,
+        n.RequiredOutput is { } required ? new(n.Id.Value, required.Contract, required.Key) : null, (int)n.Action.Admission.Mode, n.Sharing);
+
+    internal static DurableOperationNode DecodeNode(NodeDocument n) => new(OperationId.Create(n.Id),
+        ManifestLocalId.Create(n.Resource), new(new(ResourceTypeId.Create(n.ResourceContract),
+            ProviderKindId.Create(n.Kind), ProviderConfigurationContractId.Create(n.Configuration),
+            ProviderImplementationId.Create(n.Implementation))
+        { Mode = (ResourceAcquisitionMode)n.Mode }, OperationContractId.Create(n.Action)),
+        new(EnvironmentRecordId.Parse(n.Environment), ProviderInstanceId.Parse(n.Provider),
+            ProviderConfigurationRevisionNumber.Create(n.Revision), n.Implementation),
+        new(n.Format, n.Input), n.Dependencies.Select(OperationId.Create).ToArray())
+    {
+        OutputReferences = n.Outputs.Select(r => new OperationOutputRef(OperationId.Create(r.Producer), r.Contract, r.Key)).ToArray(),
+        RequiresExternalOutput = n.RequiresExternalOutput,
+        Sharing = n.Sharing,
+        RequiredOutput = n.RequiredOutput is { } required && required.Producer == n.Id ? new(required.Contract, required.Key) :
+            n.RequiredOutput is null ? null : throw new InvalidDataException("Wrong accepted output producer.")
+    };
 
     public static string Fingerprint(DurablePlanningInputs inputs, DurableOperationGraph graph)
     {
@@ -302,7 +306,6 @@ internal sealed record GraphDocument(int Version, NodeDocument[] Nodes,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] InitialRetirementDocument? Retirement = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkloadUpdateDocument? WorkloadUpdate = null,
     string Acquisitions = "", ObservationGroupDocument[] Groups = null!,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CorrectiveDocument? Correction = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DurableActionPayload[]? Adoption = null);
 internal sealed record ReuseDocument(string Resource, Guid Management, long Generation, string Evidence,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Reintroduced = false);

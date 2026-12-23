@@ -139,6 +139,7 @@ public sealed partial class DurableDeploymentPlanningTests
     {
         internal bool Violation;
         internal int DocumentQueries;
+        internal int SourceGenerationQueries;
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
@@ -147,6 +148,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 DocumentQueries++;
                 if (command.CommandText.Contains("payload", StringComparison.Ordinal)) Violation = true;
             }
+            if (command.CommandText.Contains("application_deployment_generations", StringComparison.Ordinal)) SourceGenerationQueries++;
             if (command.CommandText.Contains("secret_payloads", StringComparison.Ordinal) ||
                 command.CommandText.Contains("configuration_json", StringComparison.Ordinal) ||
                 command.CommandText.Contains("graph_json", StringComparison.Ordinal)) Violation = true;
@@ -168,6 +170,33 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Null(await store.AuthorizeAsync(foreign, revision, default));
         Assert.Null(await store.AuthorizeAsync(setup.Identity, ConfigurationDocumentRevisionId.New(), default));
         Assert.True(oracle.DocumentQueries > 0); Assert.False(oracle.Violation);
+        Assert.True(oracle.SourceGenerationQueries > 0);
+        // The metadata result relies on the commit-time immutable document and exact
+        // origin, not on reopening an historical generation. Verify ordinary database
+        // writes cannot change the facts relied on by that read.
+        await Refused(db => db.ConfigurationDocuments.ExecuteUpdateAsync(set => set.SetProperty(row => row.Fingerprint, "corrupt")));
+        await Refused(db => db.WorkloadConfigurationRecipients.ExecuteDeleteAsync());
+        await Refused(db => db.RuntimePublicationReceipts.ExecuteUpdateAsync(set => set.SetProperty(row => row.Payload, "{}")));
+        await Refused(db => db.RuntimeConfigurationPermissions.ExecuteUpdateAsync(set => set.SetProperty(row => row.OriginPayload, row => row.OriginPayload + " ")));
+        await Refused(db => db.RuntimeConfigurationPermissions.ExecuteDeleteAsync());
+
+        Assert.Equal(2, setup.Request.Origin!.Version);
+        using var origin = JsonDocument.Parse(RuntimePublicationCodec.Encode(setup.Request.Origin));
+        Assert.Equal(setup.Scenario.Revision.RevisionNumber.Value, origin.RootElement.GetProperty("ManifestRevision"u8).GetInt64());
+        await using (var verify = contexts.CreateDbContext())
+            Assert.Equal(await verify.ConfigurationDocuments.Select(row => row.Fingerprint).SingleAsync(), origin.RootElement.GetProperty("ArtifactFingerprint"u8).GetString());
+
+        async Task Refused(Func<ManifestCatalogDbContext, Task<int>> mutation)
+        {
+            await using var db = await ((IDbContextFactory<ManifestCatalogDbContext>)contexts).CreateDbContextAsync();
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            try
+            {
+                var error = await Assert.ThrowsAsync<PostgresException>(() => mutation(db));
+                Assert.Equal("P0001", error.SqlState);
+            }
+            finally { await transaction.RollbackAsync(); }
+        }
     }
 
     [Fact]
@@ -206,28 +235,17 @@ public sealed partial class DurableDeploymentPlanningTests
         var authority = (await store.AuthorizeAsync(setup.Identity, ConfigurationDocumentRevisionId.Parse(setup.Request.Revision!.Value.ToString()), default))!;
         var deployment = Guid.Parse(setup.Scenario.Commit.DeploymentId.ToString());
         var generation = setup.Scenario.Commit.Generation.Value;
-        if (fault == "source")
+        await CorruptPublicationFixtureAsync(setup.Scenario, arrange => fault switch
         {
-            // RuntimeDeliverySetup creates a fresh disposable catalog for this case.
-            await using (var connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(setup.Scenario.Connection) { Pooling = false }.ConnectionString))
-            {
-                await connection.OpenAsync();
-                await using var arrange = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(connection).Options);
-                await using var corrupt = await arrange.Database.BeginTransactionAsync();
-                await arrange.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
-                Assert.Equal(1, await arrange.DeploymentGenerations.Where(x => x.DeploymentId == deployment && x.Generation == generation)
-                    .ExecuteUpdateAsync(x => x.SetProperty(r => r.ConfigurationJson, "{}")));
-                await corrupt.CommitAsync();
-            }
-            await using var verifyCorruption = await contexts.CreateDbContextAsync();
-            await AssertRuntimeSourceCorruptionGuardsRestoredAsync(verifyCorruption, deployment, generation);
-        }
-        else await using (var arrange = await contexts.CreateDbContextAsync())
-        {
-            if (fault == "fingerprint") await arrange.ConfigurationDocuments.ExecuteUpdateAsync(x => x.SetProperty(r => r.Fingerprint, "corrupt"));
-            if (fault == "payload") await arrange.ConfigurationDocuments.ExecuteUpdateAsync(x => x.SetProperty(r => r.Payload, "[]"));
-            if (fault == "recipient") await arrange.WorkloadConfigurationRecipients.ExecuteDeleteAsync();
-        }
+            "source" => arrange.DeploymentGenerations.Where(x => x.DeploymentId == deployment && x.Generation == generation)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.ConfigurationJson, "{}")),
+            "fingerprint" => arrange.ConfigurationDocuments.Where(row => row.DeploymentId == deployment && row.Generation == generation)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.Fingerprint, "corrupt")),
+            "payload" => arrange.ConfigurationDocuments.Where(row => row.DeploymentId == deployment && row.Generation == generation)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.Payload, "[]")),
+            _ => arrange.WorkloadConfigurationRecipients.Where(row => row.DeploymentId == deployment && row.Generation == generation)
+                .ExecuteDeleteAsync()
+        });
         await Assert.ThrowsAsync<InvalidDataException>(async () => await store.ReadAsync(authority, default));
         await using var verify = await contexts.CreateDbContextAsync();
         if (fault == "source") await AssertRuntimeSourceCorruptionGuardsRestoredAsync(verify, deployment, generation);
@@ -235,6 +253,48 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
     }
 
+    private static Task CorruptPublicationFixtureAsync(InternalScenario scenario, Func<ManifestCatalogDbContext, Task<int>> mutate, int expected = 1) =>
+        CorruptPublicationFixtureAsync(scenario.Connection, scenario.Commit, mutate, expected);
+
+    private static Task CorruptImmutableAsync(InternalScenario scenario, Func<ManifestCatalogDbContext, Task<int>> mutate) =>
+        CorruptImmutableAsync(scenario.Connection, scenario.Commit, mutate);
+
+    internal static async Task CorruptImmutableAsync(string catalog, DurablePlanCommit commit, Func<ManifestCatalogDbContext, Task<int>> mutate)
+    {
+        Assert.Matches("^(haby_plan|graph)_[a-f0-9]{32}$", new NpgsqlConnectionStringBuilder(catalog).Database!);
+        await using var verify = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
+        var deployment = Guid.Parse(commit.DeploymentId.ToString());
+        var plan = Guid.Parse(commit.PlanId.ToString());
+        Assert.True(await verify.DeploymentPlanCommits.AnyAsync(row => row.DeploymentId == deployment &&
+            row.Generation == commit.Generation.Value && row.PlanId == plan));
+        await using (var probe = await verify.Database.BeginTransactionAsync())
+        {
+            var refusal = await Assert.ThrowsAsync<PostgresException>(() => mutate(verify));
+            Assert.Equal(PostgresErrorCodes.RaiseException, refusal.SqlState);
+            await probe.RollbackAsync();
+        }
+        await CorruptPublicationFixtureAsync(catalog, commit, mutate, 1);
+    }
+
+    // Only the isolated fixture transaction can damage the evidence. Readers use fresh contexts.
+    private static async Task CorruptPublicationFixtureAsync(string catalog, DurablePlanCommit commit,
+        Func<ManifestCatalogDbContext, Task<int>> mutate, int expected)
+    {
+        await using var connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(catalog) { Pooling = false }.ConnectionString);
+        await connection.OpenAsync();
+        await using var arrange = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(connection).Options);
+        var deployment = Guid.Parse(commit.DeploymentId.ToString());
+        Assert.True(await arrange.ApplicationDeployments.AnyAsync(row => row.Id == deployment));
+        await using (var transaction = await arrange.Database.BeginTransactionAsync())
+        {
+            await arrange.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+            Assert.Equal(expected, await mutate(arrange));
+            await transaction.CommitAsync();
+        }
+        await using var check = connection.CreateCommand();
+        check.CommandText = "SHOW session_replication_role";
+        Assert.Equal("origin", await check.ExecuteScalarAsync());
+    }
     private static async Task AssertRuntimeSourceCorruptionGuardsRestoredAsync(ManifestCatalogDbContext fresh, Guid deployment, long generation)
     {
         await fresh.Database.OpenConnectionAsync();

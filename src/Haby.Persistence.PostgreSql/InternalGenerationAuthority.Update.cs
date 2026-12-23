@@ -1,17 +1,16 @@
 using Haby.Application;
 using Microsoft.EntityFrameworkCore;
 
+using GroupProofs = System.Collections.Generic.Dictionary<(System.Guid Deployment, long Generation, string Group), Haby.Persistence.PostgreSql.ResourceObservationReceiptIntegrity.VerifiedDirectGroup>;
+
 namespace Haby.Persistence.PostgreSql;
 
 internal static partial class InternalGenerationAuthority
 {
     private static async Task<DeploymentGenerationRow> RequireUpdateReadAsync(ManifestCatalogDbContext db,
-        DeploymentGenerationRow source, CancellationToken token)
+        DeploymentGenerationRow source, CancellationToken token, GroupProofs? groupProofs = null)
     {
-        var commit = await db.DeploymentPlanCommits.AsNoTracking().SingleAsync(x => x.PlanId == source.PlanId, token);
-        var accepted = new DurablePlanCommit(Haby.Domain.DeploymentPlanId.Parse(commit.PlanId.ToString()), Haby.Domain.ApplicationDeploymentId.Parse(commit.DeploymentId.ToString()),
-            Haby.Domain.DeploymentGeneration.Create(commit.Generation), commit.CommittedAt, commit.ActorId);
-        var verified = await RequireCoreAsync(db, accepted, true, token, true);
+        var verified = await RequireCoreAsync(db, SourceReceipt(source), true, token, true, groupProofs: groupProofs);
         if (verified.GraphJson != source.GraphJson || verified.Fingerprint != source.Fingerprint || verified.PlanId != source.PlanId ||
             verified.ConfigurationJson != source.ConfigurationJson || verified.ProviderInputsJson != source.ProviderInputsJson || !source.InternalEffects)
             throw new InvalidDataException("Update read source mismatch.");
@@ -25,47 +24,49 @@ internal static partial class InternalGenerationAuthority
         if (db.Database.CurrentTransaction is not null &&
             !await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, source.DeploymentId, source.Generation, token))
             throw new InvalidDataException("Execution no longer authorizes a current stage transition.");
+        await RequireCurrentStageRightsAsync(db, source, token, validatedGraph);
+    }
+
+    // Planning may verify the exact current rights under its owner lock without
+    // claiming the executor's active admission. Mutating callers retain the guard above.
+    internal static async Task RequireCurrentStageRightsAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token,
+        DurableOperationGraph? validatedGraph = null)
+    {
         if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == source.DeploymentId && x.DesiredGeneration == source.Generation, token))
             throw new InvalidDataException("Superseded generation cannot authorize current effects.");
         var graph = validatedGraph ?? DurableOperationGraphCodec.Decode(source.GraphJson);
-        if (graph.Correction is { } correction)
-        {
-            foreach (var retained in correction.Document.Bindings)
-            {
-                var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == retained.Id, token);
-                if (InternalRuntimePublication.BindingState(binding).Status != "Prepared" || binding.ConcurrencyToken != retained.Token ||
-                    binding.ManagedWorkloadId != retained.ManagedIdentity || binding.Contract != retained.Contract || binding.Format != retained.Format || binding.ValidationPayload != retained.Payload)
-                    throw new InvalidDataException("Corrective runtime binding no longer authorizes preparation.");
-            }
-            foreach (var retained in correction.Document.Publications)
-            {
-                var permission = await db.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(x => x.Id == retained.Permission, token);
-                if (InternalRuntimePublication.PermissionState(permission)?.Status != retained.Status || permission.ConcurrencyToken != retained.Token ||
-                    permission.BindingId != retained.Binding || permission.RevisionId != retained.Revision || permission.LastRequest != retained.LastRequest ||
-                    ResourcesReadyCheckpointCodec.Hash(permission.OriginPayload) != retained.OriginHash)
-                    throw new InvalidDataException("Corrective runtime permission no longer authorizes preparation.");
-            }
-        }
         var inventory = graph.WorkloadUpdate?.Document;
         if (inventory is null) return;
+        var bindingIds = inventory.RetainedBindings.Select(item => item.Id).Distinct().ToArray();
+        var bindings = bindingIds.Length == 0 ? [] : await db.RuntimeIdentityBindings.AsNoTracking().Where(row => bindingIds.Contains(row.Id))
+            .Take(bindingIds.Length + 1).ToArrayAsync(token);
+        if (bindings.Length != bindingIds.Length) throw new InvalidDataException("Retained runtime binding inventory unavailable.");
+        var bindingById = bindings.ToDictionary(row => row.Id);
         foreach (var retained in inventory.RetainedBindings)
         {
-            var binding = await db.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == retained.Id, token);
-            if (InternalRuntimePublication.BindingState(binding).Status != "Prepared" || binding.ConcurrencyToken != retained.Token)
+            if (!bindingById.TryGetValue(retained.Id, out var binding) || InternalRuntimePublication.BindingState(binding).Status != "Prepared" || binding.ConcurrencyToken != retained.Token ||
+                inventory.SupersededIncomplete is not null && (binding.ManagedWorkloadId != retained.ManagedIdentity || binding.Contract != retained.Contract ||
+                    binding.Format != retained.Format || binding.ValidationPayload != retained.Payload))
                 throw new InvalidDataException("Retained runtime binding no longer authorizes preparation.");
         }
-        foreach (var retained in inventory.RetainedPublications.Concat(inventory.ObsoletePublications))
+        var publications = inventory.RetainedPublications.Concat(inventory.ObsoletePublications).ToArray();
+        var permissionIds = publications.Select(item => item.Permission).Distinct().ToArray();
+        var permissions = permissionIds.Length == 0 ? [] : await db.RuntimeConfigurationPermissions.AsNoTracking().Where(row => permissionIds.Contains(row.Id))
+            .Take(permissionIds.Length + 1).ToArrayAsync(token);
+        if (permissions.Length != permissionIds.Length) throw new InvalidDataException("Retained runtime permission inventory unavailable.");
+        var permissionById = permissions.ToDictionary(row => row.Id);
+        foreach (var retained in publications)
         {
-            var permission = await db.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(x => x.Id == retained.Permission, token);
-            if (InternalRuntimePublication.PermissionState(permission) is not { Status: "Published" } || permission.ConcurrencyToken != retained.PermissionToken ||
-                permission.BindingId != retained.Binding || permission.RevisionId != retained.Revision)
+            if (!permissionById.TryGetValue(retained.Permission, out var permission) || InternalRuntimePublication.PermissionState(permission) is not { Status: "Published" } ||
+                permission.ConcurrencyToken != retained.PermissionToken || permission.BindingId != retained.Binding || permission.RevisionId != retained.Revision ||
+                retained.OriginHash is not null && (permission.LastRequest != retained.Request || ResourcesReadyCheckpointCodec.Hash(permission.OriginPayload) != retained.OriginHash))
                 throw new InvalidDataException("Retained runtime permission no longer authorizes preparation.");
         }
     }
 
     private static async Task RequireUpdateBaselineAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         ApplicationDeploymentRow owner, DurableOperationGraph graph, WorkloadUpdateDocument update, CancellationToken token,
-        bool readOnly, bool exactInheritedAcquisitions)
+        bool readOnly, bool exactInheritedAcquisitions, GroupProofs? groupProofs = null)
     {
         var inputs = source.Inputs();
         if (update.ReplacedDesiredGeneration is not null)
@@ -84,24 +85,27 @@ internal static partial class InternalGenerationAuthority
                 (graph.Nodes.Count != 0 || graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count) ||
             graph.ReusedResources.Any(x => x.Reintroduced) ||
             graph.ReusedResources.Count > 0 && !await ResourceContinuity.ValidateAsync(db, source.DeploymentId, graph, token,
-                referenceHistory: readOnly && owner.AppliedGeneration > source.Generation))
+                referenceHistory: readOnly && owner.AppliedGeneration > source.Generation, groupProofs: groupProofs))
             throw new InvalidDataException("Update baseline authority mismatch.");
         var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == update.BaselineGeneration, token);
-        baseline = await RequireReadAsync(db, baseline, token);
+        baseline = await RequireReadAsync(db, baseline, token, groupProofs);
         if (exactInheritedAcquisitions && !baseline.Inputs().Acquisitions.Resources.SequenceEqual(inputs.Acquisitions.Resources))
             throw new InvalidDataException("Inherited protected acquisition authority mismatch.");
         // RequireReadAsync already validated the complete initial completion proof.
-        var completion = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == baseline.Generation && x.Stage == InitialRetirementCompletion.Stage, token);
+        var roster = await AppliedMemberFacts.ReadRosterAsync(db, baseline, token);
+        var completion = roster.Anchor;
         var proof = System.Text.Json.JsonSerializer.Deserialize(completion.EvidenceJson, InitialCompletionMetadata.Default.InitialCompletionProof)!;
         if (baseline.PlanId != update.Plan || baseline.Fingerprint != update.Fingerprint ||
             baseline.EnvironmentRecordId != source.EnvironmentRecordId || baseline.ApplicationRecordId != source.ApplicationRecordId ||
             proof.Id != update.Completion || completion.EvidenceFingerprint != update.CompletionHash)
             throw new InvalidDataException("Original update completion proof mismatch.");
-        var managed = await db.ManagedWorkloads.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId).ToArrayAsync(token);
+        var managed = roster.Managed;
         var subjects = inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>().ToArray();
         if (managed.Length != update.Members.Length || subjects.Length != managed.Length)
             throw new InvalidDataException("Complete update member inventory required.");
         var baselineUpdate = DurableOperationGraphCodec.Decode(baseline.GraphJson).WorkloadUpdate?.Document;
+        var facts = roster.Facts.Where(fact => fact.Role == AppliedMemberFacts.PrimaryRole).ToDictionary(fact => fact.ManagedWorkloadId);
+        var actions = await AppliedMemberFacts.ReadActionsAsync(db, facts.Values.ToArray(), token);
         foreach (var member in update.Members)
         {
             var stable = managed.SingleOrDefault(x => x.Id == member.ManagedIdentity && x.Component == member.Component && x.Workload == member.Workload);
@@ -109,18 +113,22 @@ internal static partial class InternalGenerationAuthority
             if (stable is null || subject is null || stable.EnvironmentId != source.EnvironmentRecordId || stable.ApplicationId != source.ApplicationRecordId ||
                 stable.TargetContract != member.TargetContract || stable.TargetFormat != member.TargetFormat || stable.TargetPayload != member.TargetPayload ||
                 stable.ProviderId.ToString() != inputs.Providers.Entries[subject].Instance.ToString()) throw new InvalidDataException("Update managed target mismatch.");
-            var carried = baselineUpdate?.Members.Single(x => x.ManagedIdentity == member.ManagedIdentity);
+            if (member.ConfirmedExisting is not null) throw new InvalidDataException("Unexpected incomplete Workload member.");
+            var carried = baselineUpdate?.Members.SingleOrDefault(x => x.ManagedIdentity == member.ManagedIdentity);
+            if (baselineUpdate is not null && carried is null &&
+                baselineUpdate.SupersededIncomplete?.InitialMembers.SingleOrDefault(item => item.Component == member.Component && item.Workload == member.Workload &&
+                    (item.ManagedIdentity is null || item.ManagedIdentity == member.ManagedIdentity)) is null)
+                throw new InvalidDataException("Applied initial member was not in the accepted transition.");
             var expectedOrigin = carried is { RetainsDeployment: true }
                 ? carried.OriginGeneration ?? baselineUpdate!.BaselineGeneration : baseline.Generation;
             var origin = member.OriginGeneration ?? baseline.Generation;
             if (origin != expectedOrigin || carried is { RetainsDeployment: true } &&
                 (carried.Operation != member.Operation || carried.Attempt != member.Attempt || carried.Observation != member.Observation))
                 throw new InvalidDataException("Update retained action origin mismatch.");
-            var intent = await db.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == origin && x.OperationId == member.Operation, token);
-            var operation = await db.DurableOperations.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == origin && x.OperationId == member.Operation, token);
-            if (intent.ManagedIdentity != member.ManagedIdentity || intent.SubjectKind != "Workload" || intent.Component != member.Component || intent.LocalId != member.Workload ||
-                operation.State != nameof(DurableOperationState.Succeeded) || operation.CurrentAttemptId != member.Attempt ||
-                member.Observation != await db.ActionObservations.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == origin && x.OperationId == member.Operation && x.Confirmed).Select(x => (Guid?)x.Id).SingleOrDefaultAsync(token))
+            if (!facts.TryGetValue(member.ManagedIdentity, out var fact) || fact.FactGeneration != origin || fact.OperationId != member.Operation ||
+                fact.AttemptId != member.Attempt || fact.ConfirmationId != member.Observation ||
+                !actions.TryGetValue((member.ManagedIdentity, AppliedMemberFacts.PrimaryRole), out var action) ||
+                action.Intent.Component != member.Component || action.Intent.LocalId != member.Workload)
                 throw new InvalidDataException("Update original action proof mismatch.");
         }
         var objects = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId).ToArrayAsync(token);
@@ -134,7 +142,7 @@ internal static partial class InternalGenerationAuthority
         if (objects.Length != update.RetainedObjects.Length || bindings.Length != update.RetainedBindings.Length)
             throw new InvalidDataException("Owned object or binding inventory differs.");
         var publications = update.RetainedPublications.Concat(update.ObsoletePublications).ToArray();
-        var retainedIds = update.Members.Where(x => x.RetainsDeployment).Select(x => x.ManagedIdentity).ToHashSet();
+        var retainedIds = update.Members.Where(x => x.RetainsDeployment || x.RetainsDelivery).Select(x => x.ManagedIdentity).ToHashSet();
         var retainedBindings = update.RetainedBindings.Where(x => retainedIds.Contains(x.ManagedIdentity)).Select(x => x.Id).ToHashSet();
         var baselinePublications = proof.Publications.Select(x => new WorkloadUpdatePublication(x.Permission, x.Binding,
             x.Revision, x.PermissionToken, x.BindingToken, x.Request, x.Receipt, x.ReceiptHash))

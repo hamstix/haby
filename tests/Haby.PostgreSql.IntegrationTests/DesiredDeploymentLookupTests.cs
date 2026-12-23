@@ -57,11 +57,42 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(PlanningStatus.Planned, first.Status);
         Assert.Equal(PlanningStatus.Planned, competing.Status);
         AssertNoIdentity(await Lookup(request), DesiredDeploymentLookupStatus.Absent);
+        var logical = new ApplicationTargetRequest
+        {
+            EnvironmentId = "pilot", ApplicationId = await catalog.Applications.Select(x => x.ApplicationId).SingleAsync(),
+            Purpose = ApplicationTargetPurpose.ReviewPlans
+        };
+        var forbidden = await Assert.ThrowsAsync<RpcException>(async () => await anonymous.ResolveApplicationTargetAsync(logical));
+        Assert.Equal(StatusCode.Unauthenticated, forbidden.StatusCode);
+        var choices = await client.ResolveApplicationTargetAsync(logical);
+        Assert.Equal(ApplicationTargetStatus.Found, choices.Status);
+        Assert.Equal(request.EnvironmentRecordId, choices.EnvironmentRecordId);
+        Assert.Equal(request.ApplicationRecordId, choices.ApplicationRecordId);
+        Assert.Null(choices.Desired);
+        Assert.Equal(new[] { first.Plan.PlanId, competing.Plan.PlanId }.Order(), choices.Plans.Select(x => x.PlanId).Order());
+        Assert.All(choices.Plans, option => Assert.Equal(first.Plan.Reference.RevisionNumber, option.RevisionNumber));
+        var elsewhere = logical.Clone();
+        elsewhere.EnvironmentId = "other";
+        Assert.Empty((await client.ResolveApplicationTargetAsync(elsewhere)).Plans);
+        elsewhere.Purpose = ApplicationTargetPurpose.Unspecified;
+        Assert.Equal(ApplicationTargetStatus.InvalidRequest, (await client.ResolveApplicationTargetAsync(elsewhere)).Status);
+        logical.Purpose = ApplicationTargetPurpose.ExecuteDesired;
+        Assert.Empty((await client.ResolveApplicationTargetAsync(logical)).Plans);
         var accepted = await client.CommitPlanAsync(new() { PlanId = first.Plan.PlanId });
         Assert.Equal(CommitStatus.Committed, accepted.Status);
         var generation = new GenerationRequest { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation };
         AssertPresent(await Lookup(request), generation);
         Assert.Null((await catalog.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+        var current = await client.ResolveApplicationTargetAsync(logical);
+        Assert.Equal(ApplicationTargetStatus.Found, current.Status);
+        Assert.Empty(current.Plans);
+        Assert.Equal(first.Plan.PlanId, current.Desired.PlanId);
+        Assert.Equal(generation.DeploymentId, current.Desired.DeploymentId);
+        Assert.Equal(generation.Generation, current.Desired.Generation);
+        Assert.False(current.Desired.HasAppliedGeneration);
+        var review = logical.Clone();
+        review.Purpose = ApplicationTargetPurpose.ReviewPlans;
+        Assert.Empty((await client.ResolveApplicationTargetAsync(review)).Plans);
         AssertNoIdentity(await Lookup(new() { EnvironmentRecordId = other.ToString(), ApplicationRecordId = request.ApplicationRecordId }), DesiredDeploymentLookupStatus.Absent);
         var stale = await client.CommitPlanAsync(new() { PlanId = competing.Plan.PlanId });
         Assert.Equal(CommitStatus.PlanStale, stale.Status);
@@ -80,7 +111,13 @@ public sealed partial class DurableDeploymentPlanningTests
         // The exact desired head row may be inconsistent; never turn that into absence.
         var id = Guid.Parse(generation.DeploymentId);
         await catalog.ApplicationDeployments.Where(row => row.Id == id).ExecuteUpdateAsync(set => set.SetProperty(row => row.DesiredGeneration, generation.Generation + 1));
-        try { AssertNoIdentity(await Lookup(request), DesiredDeploymentLookupStatus.Unavailable); }
+        try
+        {
+            AssertNoIdentity(await Lookup(request), DesiredDeploymentLookupStatus.Unavailable);
+            var corrupt = await client.ResolveApplicationTargetAsync(logical);
+            Assert.Equal(ApplicationTargetStatus.Unavailable, corrupt.Status);
+            Assert.Null(corrupt.Desired);
+        }
         finally { await catalog.ApplicationDeployments.Where(row => row.Id == id).ExecuteUpdateAsync(set => set.SetProperty(row => row.DesiredGeneration, generation.Generation)); }
 
         probe.Failure = true;

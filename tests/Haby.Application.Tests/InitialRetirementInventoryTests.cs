@@ -6,7 +6,7 @@ namespace Haby.Application.Tests;
 
 public sealed class InitialRetirementInventoryTests
 {
-    private static InitialRetirementDocument Valid() => new(1, "Initial", null, [],
+    private static InitialRetirementDocument Valid() => new(2, "Initial", null,
         [new("Workload/api/main", "sample.workload/v1", Guid.NewGuid(), 1, new string('A', 64), [], false)], [], []);
 
     [Fact]
@@ -21,16 +21,33 @@ public sealed class InitialRetirementInventoryTests
         Assert.Equal(hash, DurableOperationGraphCodec.Decode(encoded).Retirement!.Fingerprint);
         Assert.NotEqual(encoded, DurableOperationGraphCodec.Encode(new([])));
 
-        var prior = new InitialRetirementHistory(1, Guid.NewGuid(), 1, "v6:" + new string('A', 64),
-            Guid.NewGuid(), new string('B', 64));
-        var resourceBaseline = new InitialRetirementInventory(Valid() with { Shape = "ResourceBaseline", PriorApplied = 1, History = [prior] });
+        var legacy = JsonNode.Parse(encoded)!["Retirement"]!.AsObject();
+        legacy["Version"] = 1;
+        legacy.Remove("ResourceOnly");
+        legacy["PriorApplied"] = null;
+        legacy["History"] = new JsonArray();
+        Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(legacy.Root.ToJsonString()));
+    }
+
+    [Theory]
+    [InlineData(256)]
+    [InlineData(257)]
+    public void Resource_baseline_pins_one_current_accepted_generation(long generation)
+    {
+        var prior = new WorkloadAppliedBaseline(generation, Guid.NewGuid(), "v6:" + new string('A', 64),
+            Guid.NewGuid(), new string('B', 64), WorkloadAppliedBaselineKind.ResourceOnly, 3);
+        var document = Valid() with { Shape = "ResourceBaseline", ResourceOnly = prior };
+        var resourceBaseline = new InitialRetirementInventory(document);
+        foreach (var invalid in new[] { prior with { Revision = null }, prior with { Revision = 0 }, prior with { Generation = 0 },
+                     prior with { Plan = Guid.Empty }, prior with { Completion = Guid.Empty }, prior with { Kind = WorkloadAppliedBaselineKind.Workload } })
+            Assert.Throws<InvalidDataException>(() => new InitialRetirementInventory(document with { ResourceOnly = invalid }));
         var baselineGraph = DurableOperationGraphCodec.Encode(new DurableOperationGraph([]).WithRetirement(resourceBaseline));
         Assert.Equal(resourceBaseline.Fingerprint, DurableOperationGraphCodec.Decode(baselineGraph).Retirement!.Fingerprint);
         var retired = JsonNode.Parse(baselineGraph)!;
-        var saved = retired["Retirement"]!["History"]![0]!.AsObject();
+        var saved = retired["Retirement"]!["ResourceOnly"]!.AsObject();
         Assert.False(saved.ContainsKey("ChangeSet"));
         Assert.Equal(prior.Plan, saved["Plan"]!.GetValue<Guid>());
-        saved["ChangeSet"] = null;
+        retired["Retirement"]!["History"] = new JsonArray();
         Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(retired.ToJsonString()));
     }
 
@@ -40,18 +57,18 @@ public sealed class InitialRetirementInventoryTests
     [InlineData("missing-targets")]
     [InlineData("duplicate-target")]
     [InlineData("missing-obsolete")]
-    [InlineData("baseline-without-history")]
+    [InlineData("baseline-without-anchor")]
     public void Incomplete_or_unknown_inventory_cannot_be_accepted(string fault)
     {
         var valid = Valid();
         var invalid = fault switch
         {
-            "version" => valid with { Version = 2 },
+            "version" => valid with { Version = 1 },
             "shape" => valid with { Shape = "Update" },
             "missing-targets" => valid with { Targets = [] },
             "duplicate-target" => valid with { Targets = [valid.Targets[0], valid.Targets[0]] },
             "missing-obsolete" => valid with { ObsoleteObjects = null! },
-            "baseline-without-history" => valid with { Shape = "ResourceBaseline", PriorApplied = 1 },
+            "baseline-without-anchor" => valid with { Shape = "ResourceBaseline" },
             _ => throw new InvalidOperationException()
         };
         Assert.Throws<InvalidDataException>(() => new InitialRetirementInventory(invalid));

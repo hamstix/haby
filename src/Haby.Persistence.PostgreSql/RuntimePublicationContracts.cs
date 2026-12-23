@@ -11,7 +11,7 @@ internal enum RuntimePublicationOutcome { Published, Revoked, Unchanged, Precond
 internal sealed record RuntimePublicationOrigin(Guid Deployment, long Generation, Guid Plan,
     DateTimeOffset CommittedAt, string CommitActor, Guid Environment, Guid Application, Guid ManagedWorkload,
     string Component, string Workload, string Document, string Fingerprint, Guid Checkpoint,
-    long IdentityGeneration, string IdentityOperation, int Version = 1)
+    long IdentityGeneration, string IdentityOperation, long ManifestRevision, string ArtifactFingerprint, int Version = 2)
 {
     internal DurablePlanCommit Accepted => new(DeploymentPlanId.Parse(Plan.ToString()),
         ApplicationDeploymentId.Parse(Deployment.ToString()), DeploymentGeneration.Create(Generation), CommittedAt, CommitActor);
@@ -55,9 +55,19 @@ internal static class RuntimePublicationCodec
     {
         var value = JsonSerializer.Deserialize(Bound(payload), RuntimePublicationJsonContext.Default.RuntimePublicationOrigin)
             ?? throw new InvalidDataException("Runtime publication origin unavailable.");
-        if (value.Version != 1) throw new InvalidDataException("Unsupported runtime publication origin.");
+        ValidateOrigin(value);
         return value;
     }
+    private static void ValidateOrigin(RuntimePublicationOrigin origin)
+    {
+        const string prefix = "sha256:configuration-revision-v2:";
+        if (origin.Version != 2 || origin.ManifestRevision <= 0 ||
+            origin.ArtifactFingerprint is null || !origin.ArtifactFingerprint.StartsWith(prefix, StringComparison.Ordinal) ||
+            origin.ArtifactFingerprint.Length != prefix.Length + 64 ||
+            origin.ArtifactFingerprint.AsSpan(prefix.Length).IndexOfAnyExcept("0123456789abcdef") >= 0)
+            throw new InvalidDataException("Unsupported runtime publication origin.");
+    }
+
     private static string Bound(string value) => Encoding.UTF8.GetByteCount(value) is > 0 and <= MaximumBytes ? value :
         throw new InvalidDataException("Runtime publication payload exceeds its bound.");
     internal static void Validate(RuntimePublicationRequest value)
@@ -66,7 +76,8 @@ internal static class RuntimePublicationCodec
         if (value.Version != 1 || string.IsNullOrWhiteSpace(value.Key) || Encoding.UTF8.GetByteCount(value.Key) > 128 ||
             value.Binding == Guid.Empty || value.ExpectedToken == Guid.Empty || !Enum.IsDefined(value.Operation) ||
             (value.Operation == RuntimePublicationOperation.RevokeBinding ? value.Revision is not null || value.ExpectedToken is null : value.Revision is null || value.Revision == Guid.Empty) ||
-            (value.Operation == RuntimePublicationOperation.PublishPermission ? value.Origin is not { Version: 1 } : value.Origin is not null))
+            (value.Operation == RuntimePublicationOperation.PublishPermission ? value.Origin is null : value.Origin is not null))
             throw new InvalidDataException("Invalid runtime publication request.");
+        if (value.Origin is { } origin) ValidateOrigin(origin);
     }
 }

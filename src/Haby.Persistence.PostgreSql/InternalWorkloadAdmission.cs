@@ -17,15 +17,15 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     }
     internal async Task<IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>>> SelectInternalDocumentsAsync(
         ManifestCatalogDbContext db, DurablePlanningInputs inputs, string applicationVersion,
-        IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token, DurableOperationGraph? graph = null)
+        IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token, DurableOperationGraph? graph = null, DeploymentGenerationRow? source = null)
     {
         inputs.Validate();
         var spec = inputs.Providers.Declaration.Spec;
         if (spec.Parameters.Count != 0 && inputs.Configuration?.Parameters is null) throw new InvalidDataException("Internal preparation admission refused.");
         var subjects = inputs.Providers.Entries.Values.Where(x => x.Input is ProviderInput.Workload).ToArray();
         if (subjects.Length == 0) throw new InvalidDataException("Internal preparation admission refused.");
-        var retained = graph is not null && graph.Correction is null
-            ? await ReadRetainedWorkloadDependenciesAsync(db, graph.Baseline, token) : null;
+        var retained = graph is not null && (!graph.HasIncompleteSupersession || graph.WorkloadUpdate?.Document.Applied?.Kind == WorkloadAppliedBaselineKind.Workload)
+            ? await ReadRetainedWorkloadDependenciesAsync(db, inputs, graph, source, token) : null;
         var selected = new Dictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>>();
         var key = new DurableOperationKey(ApplicationDeploymentId.New(), DeploymentGeneration.Create(1), OperationId.Create("admission"));
         foreach (var exact in subjects)
@@ -34,9 +34,9 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var contract = spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
             var provider = Guid.Parse(exact.Instance.ToString());
             var environment = Guid.Parse(inputs.Environment.ToString());
-            var instance = await db.ProviderInstances.AsNoTracking().SingleOrDefaultAsync(x => x.Id == provider && x.EnvironmentRecordId == environment, token);
-            var revision = await db.ProviderConfigurationRevisions.AsNoTracking().SingleOrDefaultAsync(x => x.ProviderInstanceId == provider &&
-                x.EnvironmentRecordId == environment && x.RevisionNumber == exact.Configuration.Value && x.IsSealed, token);
+            var pinned = await ResourceProviderDispatch.ReadPinnedProviderAsync(db, provider, environment, exact.Configuration.Value, token);
+            var instance = pinned?.Owner;
+            var revision = pinned?.Revision;
             if (instance is null || revision is null || revision.ImplementationId != exact.Implementation.Value ||
                 !await CodecAvailableAsync(db, revision, token) || exact.Placement is null) throw new InvalidDataException("Internal preparation admission refused.");
             var adoption = inputs.Acquisitions.WorkloadDependencies;
@@ -75,22 +75,93 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     }
 
     private static async Task<WorkloadAdoptionIntent?> ReadRetainedWorkloadDependenciesAsync(ManifestCatalogDbContext db,
-        ResourceReuseBaseline? baseline, CancellationToken token)
+        DurablePlanningInputs inputs, DurableOperationGraph graph, DeploymentGenerationRow? source, CancellationToken token)
     {
-        for (var remaining = 256; baseline is not null && remaining > 0; remaining--)
+        var baseline = graph.Baseline;
+        if (baseline is null)
         {
-            var deployment = Guid.Parse(baseline.Deployment.ToString());
-            var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment &&
-                row.Generation == baseline.Generation && row.Fingerprint == baseline.Fingerprint, token);
-            var prior = DurableOperationGraphCodec.Decode(source.GraphJson);
-            if (prior.Acquisitions.WorkloadDependencies is { } retained) return retained;
-            if (prior.WorkloadUpdate is null) return null;
-            if (prior.Baseline is not { } ancestor || ancestor.Deployment != baseline.Deployment || ancestor.Generation >= baseline.Generation)
-                throw new InvalidDataException("Retained Workload dependency origin differs.");
-            baseline = ancestor;
+            if (graph.HasIncompleteSupersession) throw new InvalidDataException("Retained Workload dependency baseline unavailable.");
+            return null;
         }
-        if (baseline is not null) throw new InvalidDataException("Retained Workload dependency history exceeds bound.");
-        return null;
+        var deployment = Guid.Parse(baseline.Deployment.ToString());
+        var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(row => row.Id == deployment, token);
+        if (owner.EnvironmentRecordId.ToString() != inputs.Environment.ToString() || owner.ApplicationRecordId.ToString() != inputs.Revision.ApplicationRecordId.ToString())
+            throw new InvalidDataException("Retained Workload dependency scope differs.");
+        if (graph.HasIncompleteSupersession)
+        {
+            var update = graph.WorkloadUpdate!.Document;
+            if (update.Applied is not { Kind: WorkloadAppliedBaselineKind.Workload } prior || update.Deployment != owner.Id)
+                throw new InvalidDataException("Retained Workload Applied dependency authority unavailable.");
+            if (source is null)
+            {
+                // A proposed transition has no accepted source yet. Bind the pure
+                // selection to its positively verified current Applied baseline.
+                var applied = await DirectResourceAdmission.ReadAppliedStateAsync(db, owner, token);
+                if (owner.DesiredGeneration != update.ReplacedDesiredGeneration || applied?.Roster is not { } roster ||
+                    applied.Completion?.Id != prior.Completion || applied.Source.Generation != prior.Generation ||
+                    applied.Source.PlanId != prior.Plan || applied.Source.Fingerprint != prior.Fingerprint || roster.Anchor.EvidenceFingerprint != prior.CompletionHash)
+                    throw new InvalidDataException("Retained Workload Applied dependency authority differs.");
+            }
+            // Runtime callers already verify the accepted source through the stage
+            // or completion authority, including truthful historical reads.
+            else if (source.DeploymentId != deployment || source.Generation != update.TargetGeneration ||
+                source.EnvironmentRecordId != owner.EnvironmentRecordId || source.ApplicationRecordId != owner.ApplicationRecordId ||
+                source.GraphJson != DurableOperationGraphCodec.Encode(graph))
+                throw new InvalidDataException("Retained Workload dependency source differs.");
+        }
+        var managed = await db.ManagedWorkloads.AsNoTracking().Where(row => row.DeploymentId == deployment).Take(513).ToArrayAsync(token);
+        if (managed.Length == 0)
+        {
+            // A Resource-only installation can accept its first Workload. An existing Workload
+            // generation may not silently lose all managed acquisition records.
+            if (!graph.HasIncompleteSupersession && owner.AppliedGeneration is { } applied && await db.DeploymentGenerations.AsNoTracking().AnyAsync(row =>
+                row.DeploymentId == deployment && row.Generation == applied && !row.InternalEffects, token)) return null;
+            throw new InvalidDataException("Retained Workload acquisition membership missing.");
+        }
+        var subjects = inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>().ToArray();
+        if (managed.Length > 512 || managed.Any(row => row.EnvironmentId != owner.EnvironmentRecordId ||
+            row.ApplicationId != owner.ApplicationRecordId || !subjects.Any(subject => subject.Component.Value == row.Component && subject.Id.Value == row.Workload &&
+                inputs.Providers.Entries[subject].Instance.ToString() == row.ProviderId.ToString())))
+            throw new InvalidDataException("Retained Workload acquisition membership differs.");
+        if (managed.Length != subjects.Length)
+        {
+            // During the first Workload generation after a Resource-only installation,
+            // runtime identities and CREATE admissions establish members individually.
+            if (source is null || source.DeploymentId != deployment || source.Generation != owner.DesiredGeneration ||
+                owner.AppliedGeneration != baseline.Generation || source.Generation != baseline.Generation + 1 ||
+                graph.Retirement?.Document is not { Shape: "ResourceBaseline" } retirement || retirement.ResourceOnly?.Generation != baseline.Generation ||
+                inputs.Acquisitions.WorkloadDependencies is not null || managed.Any(row => ResourceAcquisitionIntentCodec.DecodeWorkloadMember(row.InitialAcquisitionJson) is not null))
+                throw new InvalidDataException("Retained Workload acquisition membership differs.");
+            _ = await InternalGenerationAuthority.RequireStageAsync(db, source, token);
+            await InitialRetirementAuthority.ValidateAsync(db, source, token);
+            if (retirement.ResourceOnly.Fingerprint != baseline.Fingerprint || retirement.Targets.Length != subjects.Length ||
+                subjects.Any(subject => !retirement.Targets.Any(target => target.Subject == "Workload/" + subject.Component.Value + "/" + subject.Id.Value &&
+                    target.Contract == inputs.Providers.Declaration.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value &&
+                    target.Provider.ToString() == inputs.Providers.Entries[subject].Instance.ToString() &&
+                    target.Configuration == inputs.Providers.Entries[subject].Configuration.Value &&
+                    inputs.Providers.Entries[subject].Placement is { } placement &&
+                    target.PlacementHash == ResourcesReadyCheckpointCodec.Hash(InternalPlacementInput.Decode(placement).Declaration.Payload))))
+                throw new InvalidDataException("Initial Resource-only Workload target membership differs.");
+            var intents = await db.ActionIntents.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation == source.Generation)
+                .Take(2049).ToArrayAsync(token);
+            if (intents.Length > 2048 || intents.Any(intent => !managed.Any(row => row.Id == intent.ManagedIdentity &&
+                row.Component == intent.Component && row.Workload == intent.LocalId && row.ProviderId == intent.ProviderId)))
+                throw new InvalidDataException("Initial Workload admission membership differs.");
+            return null;
+        }
+        return FrozenWorkloadDependencies(managed);
+    }
+
+    internal static WorkloadAdoptionIntent? FrozenWorkloadDependencies(ManagedWorkloadRow[] managed)
+    {
+        if (managed.Length > 512) throw new InvalidDataException("Retained Workload acquisition bound exceeded.");
+        var selected = managed.Select(row => new { Row = row, Member = ResourceAcquisitionIntentCodec.DecodeWorkloadMember(row.InitialAcquisitionJson) }).ToArray();
+        if (selected.Any(item => item.Member is { } member && (member.Component != item.Row.Component || member.Workload != item.Row.Workload || member.Provider != item.Row.ProviderId)))
+            throw new InvalidDataException("Retained Workload acquisition differs from its member.");
+        if (selected.All(item => item.Member is null)) return null;
+        if (selected.Any(item => item.Member is null)) throw new InvalidDataException("Incomplete retained Workload acquisition selection.");
+        var intent = new WorkloadAdoptionIntent(selected.Select(item => item.Member!).ToArray());
+        return intent.RequiresDependencies ? intent : null;
     }
 
     private sealed record AdoptionObservation(IInternalWorkloadAdoptionPlanner Planner, InternalActionContext Context);

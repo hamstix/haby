@@ -202,7 +202,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
             Assert.NotNull(await ReadAsync(act, item));
             Assert.Null(await ReadAsync(act, item, owner: new(item.Environment, ApplicationRecordId.New(), Referenced)));
             receipt = (await act.GetRequiredService<IResourceObservationAcceptance>().FindAsync(Operation(item, "referenced-second"), default))!.Id;
-            Assert.True(await act.GetRequiredService<IDurableOperationJournal>().TryCompleteGenerationAsync(item.Commit.DeploymentId, item.Commit.Generation, act.GetRequiredService<DurableActionAdmission>(), default));
+            Assert.NotNull(await act.GetRequiredService<IDurableOperationJournal>().TryCompleteGenerationAsync(item.Commit.DeploymentId, item.Commit.Generation, act.GetRequiredService<DurableActionAdmission>(), default));
         }
         await using (var restart = Services(connection, boundary))
         {

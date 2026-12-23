@@ -10,13 +10,6 @@ internal sealed partial class InternalDurableActions
     private Task RequireConfigurationAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token) =>
         configurationPreparation?.RequireCompleteAsync(db, source, token) ?? throw new InvalidDataException("Complete configuration preparation authority unavailable.");
 
-    private static async Task RefuseUnboundHistoryAsync(ManifestCatalogDbContext db, Guid deployment, CancellationToken token)
-    {
-        if (await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.SubjectKind == "Workload" &&
-            !db.ManagedWorkloads.Any(w => w.Id == x.ManagedIdentity && w.DeploymentId == x.DeploymentId && w.Component == x.Component && w.Workload == x.LocalId), token))
-            throw new InvalidDataException("Superseded Workload identity requires an explicitly initialized fresh catalog; external resources remain unchanged.");
-    }
-
     internal static async Task<Guid> InstallationAsync(ManifestCatalogDbContext db, CancellationToken token)
     {
         // Different deployment locks cannot serialize installation-wide first initialization.
@@ -52,10 +45,16 @@ internal sealed partial class InternalDurableActions
                 ProviderId = provider,
                 TargetContract = target.Contract,
                 TargetFormat = target.Format,
-                TargetPayload = target.Payload
+                TargetPayload = target.Payload,
+                InitialAcquisitionJson = ResourceAcquisitionIntentCodec.EncodeWorkloadMember(source.Inputs().Acquisitions.WorkloadAdoption?.RequireMember(workload).Member)
             };
             db.ManagedWorkloads.Add(row);
         }
+        var initialAcquisition = ResourceAcquisitionIntentCodec.DecodeWorkloadMember(row.InitialAcquisitionJson);
+        if (source.Inputs().Acquisitions.WorkloadAdoption is { } explicitSelection &&
+            ResourceAcquisitionIntentCodec.EncodeWorkloadMember(explicitSelection.RequireMember(workload).Member) != row.InitialAcquisitionJson ||
+            initialAcquisition is not null && (initialAcquisition.Component != row.Component || initialAcquisition.Workload != row.Workload || initialAcquisition.Provider != row.ProviderId))
+            throw new InvalidDataException("Managed Workload acquisition differs from the accepted member.");
         if (row.EnvironmentId != source.EnvironmentRecordId || row.ApplicationId != source.ApplicationRecordId || row.ProviderId != provider ||
             row.TargetContract != target.Contract || row.TargetFormat != target.Format || row.TargetPayload != target.Payload)
             throw new InvalidDataException("Unsupported managed Workload target change.");
@@ -142,6 +141,108 @@ internal sealed partial class InternalDurableActions
             ?? throw new InvalidDataException("Runtime inventory unavailable.");
         var key = new DurableOperationKey(ApplicationDeploymentId.Parse(inventory.DeploymentId.ToString()),
             DeploymentGeneration.Create(inventory.Generation), OperationId.Create(inventory.OperationId));
+        var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(row => row.Id == inventory.DeploymentId, token);
+        var pendingResourceOnly = false;
+        if (owner.AppliedGeneration is { } applied)
+        {
+            var current = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == inventory.DeploymentId && row.Generation == applied, token);
+            var inputs = current.Inputs();
+            var currentGraph = DurableOperationGraphCodec.Decode(current.GraphJson);
+            if (!current.InternalEffects)
+            {
+                if (applied >= inventory.Generation || inventory.Generation > owner.DesiredGeneration)
+                    throw new InvalidDataException("Identity outside the pending first Workload.");
+                var desired = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
+                    row.DeploymentId == owner.Id && row.Generation == owner.DesiredGeneration, token);
+                var target = DurableOperationGraphCodec.Decode(desired.GraphJson);
+                var prior = target.Retirement?.Document.ResourceOnly ?? target.WorkloadUpdate?.Document.Applied;
+                if (!desired.InternalEffects || prior is not { Kind: WorkloadAppliedBaselineKind.ResourceOnly } ||
+                    await DirectResourceAdmission.ReadResourceOnlyBaselineAsync(db, owner, token) != prior)
+                    throw new InvalidDataException("Pending identity Resource-only baseline differs.");
+                pendingResourceOnly = true;
+            }
+            else if (inputs.Providers.Declaration.Spec.Resources.Count == 0 || ResourceContinuity.IsOrdinaryResourceUpdate(currentGraph) || currentGraph.HasIncompleteSupersession)
+            {
+                if ((inputs.Providers.Declaration.Spec.Resources.Count != 0 || currentGraph.HasIncompleteSupersession) &&
+                    !await ResourceContinuity.ValidateAsync(db, current.DeploymentId, currentGraph, token))
+                    throw new InvalidDataException("Current Applied Resource identity authority differs.");
+                var roster = await AppliedMemberFacts.ReadRosterAsync(db, current, token);
+                var fact = roster.Facts.Single(row => row.ManagedWorkloadId == binding.ManagedWorkloadId && row.Role == binding.Role);
+                var verified = await AppliedMemberFacts.ReadActionAsync(db, fact, token);
+                if (fact.FactGeneration != inventory.Generation || fact.OperationId != inventory.OperationId || verified.Output.Payload != inventory.Payload ||
+                    verified.Intent.ProviderId != binding.ProviderId || verified.Intent.ConfigurationRevision != binding.ConfigurationRevision || binding.EnvironmentId != owner.EnvironmentRecordId)
+                    throw new InvalidDataException("Applied identity fact differs from the binding.");
+                var confirmation = new ConfirmedWorkloadFact(key, binding.ManagedWorkloadId, verified.Intent.Marker, verified.Intent.Payload, verified.Output.Payload);
+                var selected = await ReadActionContextPinsAsync(db, current, key, Subject(verified.Intent), verified.Intent.ActionContract,
+                    verified.Intent.Marker, binding.ManagedWorkloadId, inputs, currentGraph, token, false, requireInstallation: true, confirmedIdentity: confirmation);
+                if (!selected.Handler.EstablishesIdentity) throw new InvalidDataException("Exact identity registration unavailable.");
+                var context = selected.Context;
+                var acquisition = PostgreSqlDurableDeploymentPlanner.FrozenWorkloadDependencies(roster.Managed);
+                if (acquisition is not null)
+                {
+                    var member = acquisition.RequireMember(context.Subject).Member;
+                    if (member.Provider != binding.ProviderId || member.Configuration != binding.ConfigurationRevision ||
+                        member.Objects.SingleOrDefault(item => item.Role == selected.Handler.AdoptionIdentityRole)?.Action != AdoptionObjectAction.Create)
+                        throw new InvalidDataException("Applied identity acquisition differs.");
+                    context = context with { ConfirmedFact = confirmation, RetainedAdoption = member };
+                }
+                RequireActionContract(verified.Intent, context, selected.Handler);
+                var loadedIdentity = new Loaded(verified.Intent, verified.Operation, context, selected.Handler);
+                var result = await TerminalAsync(db, loadedIdentity, token);
+                if (selected.Handler.IdentityConfirmation(context, verified.Intent.Payload, result.Receipt!) is not { } identity ||
+                    identity.Role != binding.Role || identity.ValidationPayload != binding.ValidationPayload || identity.Audience != binding.Audience || identity.Authenticator != binding.Authenticator)
+                    throw new InvalidDataException("Applied identity confirmation differs.");
+                return loadedIdentity;
+            }
+        }
+        if (owner.DesiredGeneration > inventory.Generation &&
+            (owner.AppliedGeneration is null || owner.AppliedGeneration < owner.DesiredGeneration))
+        {
+            var desired = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
+                row.DeploymentId == owner.Id && row.Generation == owner.DesiredGeneration, token);
+            var graph = DurableOperationGraphCodec.Decode(desired.GraphJson);
+            if (graph.HasIncompleteSupersession)
+            {
+                var update = graph.WorkloadUpdate?.Document;
+                var member = update!.Members.Select(item => ((Guid?)item.ManagedIdentity, item.Component, item.Workload, item.PrepareDocuments))
+                        .Concat(update.SupersededIncomplete!.InitialMembers.Select(item => (item.ManagedIdentity, item.Component, item.Workload, item.Documents)))
+                        .SingleOrDefault(item => item.Item1 == binding.ManagedWorkloadId);
+                if (member.Item1 is null) throw new InvalidDataException("Current corrective identity member unavailable.");
+                if (member.Item4.Length > 0)
+                {
+                    var current = await DirectResourceAdmission.ReadPendingCorrectionAsync(db, owner, graph, token);
+                    var frozen = update!.RetainedBindings.SingleOrDefault(item => item.Id == binding.Id && item.ManagedIdentity == binding.ManagedWorkloadId);
+                    var owned = update!.RetainedObjects.SingleOrDefault(item => item.ManagedIdentity == binding.ManagedWorkloadId && item.Role == binding.Role);
+                    if (current is null || !await ResourceContinuity.VerifyPendingCorrectionResourcesAsync(db, owner, graph, current, token) ||
+                        frozen is null || frozen.Token != binding.ConcurrencyToken || binding.Status != "Prepared" ||
+                        frozen.Contract != binding.Contract || frozen.Format != binding.Format || frozen.Payload != binding.ValidationPayload ||
+                        owned is null || owned.OriginGeneration != inventory.Generation || owned.OriginOperation != inventory.OperationId ||
+                        owned.Contract != inventory.Contract || owned.Format != inventory.Format || owned.Payload != inventory.Payload ||
+                        binding.EnvironmentId != owner.EnvironmentRecordId)
+                        throw new InvalidDataException("Current corrective identity authority differs.");
+                    var verified = await AppliedMemberFacts.ReadActionAsync(db, owner.Id, inventory.Generation, inventory.OperationId,
+                        binding.ManagedWorkloadId, inventory.Contract, token);
+                    if (verified.Output.Payload != inventory.Payload || verified.Intent.ProviderId != binding.ProviderId ||
+                        verified.Intent.ConfigurationRevision != binding.ConfigurationRevision ||
+                        verified.Intent.Component != member.Item2 || verified.Intent.LocalId != member.Item3)
+                        throw new InvalidDataException("Corrective identity terminal evidence differs.");
+                    var selected = await ReadActionContextPinsAsync(db, desired, key, Subject(verified.Intent), verified.Intent.ActionContract,
+                        verified.Intent.Marker, binding.ManagedWorkloadId, desired.Inputs(), graph, token, false, requireInstallation: true);
+                    if (!selected.Handler.EstablishesIdentity || selected.Context.InstallationId != binding.InstallationId)
+                        throw new InvalidDataException("Exact corrective identity registration unavailable.");
+                    RequireActionContract(verified.Intent, selected.Context, selected.Handler);
+                    var loadedIdentity = new Loaded(verified.Intent, verified.Operation, selected.Context, selected.Handler);
+                    var result = await TerminalAsync(db, loadedIdentity, token);
+                    if (selected.Handler.IdentityConfirmation(selected.Context, verified.Intent.Payload, result.Receipt!) is not { } identity ||
+                        identity.Role != binding.Role || identity.ValidationPayload != binding.ValidationPayload ||
+                        identity.Audience != binding.Audience || identity.Authenticator != binding.Authenticator)
+                        throw new InvalidDataException("Corrective identity confirmation differs.");
+                    return loadedIdentity;
+                }
+            }
+        }
+        if (pendingResourceOnly && inventory.Generation != owner.DesiredGeneration)
+            throw new InvalidDataException("Exact retained identity required for supersession.");
         var historicalReference = purpose == OriginPurpose.AuthenticationIdentity;
         if (!historicalReference && await db.ApplicationDeployments.AsNoTracking().AnyAsync(row =>
             row.Id == inventory.DeploymentId && row.AppliedGeneration > inventory.Generation, token))

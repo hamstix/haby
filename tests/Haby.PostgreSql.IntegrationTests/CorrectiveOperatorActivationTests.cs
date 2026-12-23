@@ -206,11 +206,21 @@ public sealed partial class DurableDeploymentPlanningTests
             var raw = new ManifestOperator.ManifestOperatorClient(channel);
             var request = new CreatePlanRequest { EnvironmentId = environmentKey,
                 Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
-                CorrectiveDeploymentId = scenario.Commit.DeploymentId.ToString(), ExpectedGeneration = scenario.Commit.Generation.Value,
-                Precondition = PlanningPrecondition.ExpectedGeneration };
+                Supersede = true };
             foreach (var forbidden in new[] { new Metadata(), new Metadata { { "authorization", "Bearer " + ConfigurationDeliveryCredential.Create(Guid.CreateVersion7()) } } })
                 Assert.Equal(StatusCode.Unauthenticated, (await Assert.ThrowsAsync<RpcException>(async () => await raw.CreatePlanAsync(request, forbidden))).StatusCode);
             var client = OperatorTestCredentials.Client(channel);
+            var conflicting = request.Clone();
+            conflicting.Precondition = PlanningPrecondition.ExpectedGeneration;
+            conflicting.ExpectedGeneration = scenario.Commit.Generation.Value;
+            Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(conflicting)).Status);
+            var legacyId = System.Text.Encoding.UTF8.GetBytes(scenario.Commit.DeploymentId.ToString());
+            Assert.Equal(36, legacyId.Length);
+            var mixed = CreatePlanRequest.Parser.ParseFrom([.. request.ToByteArray(), 0x32, 0x24, .. legacyId]);
+            Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(mixed)).Status);
+            conflicting.Supersede = false;
+            var legacy = CreatePlanRequest.Parser.ParseFrom([.. conflicting.ToByteArray(), 0x32, 0x24, .. legacyId]);
+            Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(legacy)).Status);
             (DurablePlanningInputs Before, DurablePlanningInputs After)? compared = null;
             string? targetProfileToken = null;
             if (profileOnly)
@@ -218,7 +228,9 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.False(string.IsNullOrEmpty(profileToken));
                 targetProfileToken = (await SelectProfile(client, environmentKey, 2, profileToken)).ConcurrencyToken;
                 var ordinary = request.Clone();
-                ordinary.ClearCorrectiveDeploymentId();
+                ordinary.Supersede = false;
+                ordinary.ExpectedGeneration = scenario.Commit.Generation.Value;
+                ordinary.Precondition = PlanningPrecondition.ExpectedGeneration;
                 Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(ordinary)).Status);
                 deployment.ObserveCorrectionCapture = (before, after) => compared = (before, after);
             }
@@ -240,6 +252,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal(0, update.Writes);
             }
             Assert.Equal(PlanningStatus.Planned, plan.Status);
+            Assert.NotNull(plan.Plan.Correction);
             var member = Assert.Single(plan.Plan.Correction.Members);
             Assert.Equal(replicasOnly, member.HasPreviousReplicas && member.HasTargetReplicas);
             if (replicasOnly)
@@ -258,6 +271,7 @@ public sealed partial class DurableDeploymentPlanningTests
             }
             var checkedPlan = await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId });
             Assert.Equal(PlanningStatus.Current, checkedPlan.Status);
+            Assert.Equal(plan.Plan.Correction, checkedPlan.Plan.Correction);
             foreach (var review in new[] { member, Assert.Single(checkedPlan.Plan.Correction.Members) })
             {
                 Assert.Equal(documentOnly || profileOnly, review.DocumentDelta is not null);
@@ -481,7 +495,14 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.False(await verify.GenerationStageCheckpoints.AnyAsync(x => x.Generation == scenario.Commit.Generation.Value && x.Stage == InitialRetirementCompletion.Stage));
             var originalResource = ResourcesReadyCheckpointCodec.Encode(resources.Progress.ResourcesReady!);
             var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.Generation == accepted.Generation);
-            Assert.Equal(originalResource, DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof);
+            var unified = DurableOperationGraphCodec.Decode(source.GraphJson);
+
+            var transition = Assert.IsType<WorkloadUpdateInventory>(unified.WorkloadUpdate).Document;
+            var originalCheckpoint = Assert.IsType<WorkloadIncompleteSupersession>(transition.SupersededIncomplete);
+            Assert.Equal(resources.Progress.ResourcesReady!.Id, originalCheckpoint.Checkpoint);
+            Assert.Equal(ResourcesReadyCheckpointCodec.Hash(originalResource), originalCheckpoint.CheckpointHash);
+            Assert.Equal(unified.WorkloadUpdate!.Fingerprint, plan.Plan.Correction.InventoryFingerprint);
+            Assert.Equal(originalCheckpoint.Checkpoint.ToString(), plan.Plan.Correction.ResourcesReadyCheckpointId);
             Assert.Equal(commit.Commit.TechnicalActorId, source.ActorId);
             if (replicasOnly || minReadyOnly || rolloutOnly || documentOnly || selectionOnly || addSelection || profileOnly)
             {
@@ -500,7 +521,7 @@ public sealed partial class DurableDeploymentPlanningTests
                     var prepared = Assert.Single(bootstrap.Documents);
                     Assert.Equal("settings", prepared.Key);
                     Assert.Equal(targetDocument.RevisionId, prepared.Value);
-                    var saved = Assert.Single(DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.Members).Image.Selection;
+                    var saved = Assert.Single(transition.Members).ConfirmedExisting!.DesiredDelta!.Selection;
                     Assert.NotNull(saved);
                     Assert.Equal(member.SelectionRemoval.RemovedDocumentId, saved.Removed);
                     Assert.Equal(member.SelectionRemoval.Before, saved.Before);
@@ -524,7 +545,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 if (documentOnly || profileOnly)
                 {
                     Assert.Equal(member.ConfirmedImage, receipt.Projection.Image);
-                    var saved = Assert.Single(DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.Members).Image.Document;
+                    var saved = Assert.Single(transition.Members).ConfirmedExisting!.DesiredDelta!.Document;
                     Assert.NotNull(saved);
                     Assert.Equal(member.DocumentDelta.TargetFingerprint, saved.TargetFingerprint);
                     if (profileOnly)

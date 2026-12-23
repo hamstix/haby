@@ -46,17 +46,27 @@ internal sealed class PostgreSqlRuntimeConfigurationStore(IDbContextFactory<Mani
                 row.Document != authority.Target.Document.Value || metadata.Plan.ToString() != authority.Plan.ToString() ||
                 metadata.Revision.ApplicationRecordId.ToString() != authority.Application.ToString() ||
                 metadata.Revision.RevisionNumber.Value != authority.ManifestRevision) throw new InvalidDataException();
-            var sources = db.DeploymentGenerations.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == row.Generation);
-            if (await sources.AnyAsync(x => x.ConfigurationJson.Length > ConfigurationDocumentCodec.MaxBytes ||
-                x.GraphJson.Length > ConfigurationDocumentCodec.MaxBytes || x.ProviderInputsJson.Length > ConfigurationDocumentCodec.MaxBytes, token))
-                throw new ConfigurationDocumentLimitException();
-            var source = await sources.SingleOrDefaultAsync(token) ?? throw new InvalidDataException();
-            if (source.EnvironmentRecordId != authority.Identity.Environment || source.ApplicationRecordId != authority.Application ||
-                source.PlanId != authority.Plan || source.RevisionNumber != authority.ManifestRevision || source.Fingerprint != authority.InputFingerprint ||
-                source.EnvironmentKey != metadata.Environment.Value || source.ConfigurationJson != revision.FrozenInputs ||
-                PostgreSqlConfigurationDocumentStore.InputFingerprint(source) != metadata.FrozenInputFingerprint) throw new InvalidDataException();
-            var frozen = ConfigurationPlanningSnapshotCodec.Decode(source.ConfigurationJson, metadata.Revision);
-            if (frozen.Manifest.ApplicationId != metadata.Application) throw new InvalidDataException();
+            var owner = await db.ApplicationDeployments.AsNoTracking().Where(x => x.Id == deployment)
+                .Select(x => new { x.EnvironmentRecordId, x.ApplicationRecordId, x.AppliedGeneration, x.DesiredGeneration }).SingleOrDefaultAsync(token);
+            if (owner is null || owner.EnvironmentRecordId != authority.Identity.Environment || owner.ApplicationRecordId != authority.Application)
+                throw new InvalidDataException();
+            if (row.Generation == owner.AppliedGeneration || row.Generation == owner.DesiredGeneration)
+            {
+                var sources = db.DeploymentGenerations.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation == row.Generation);
+                if (await sources.AnyAsync(x => x.ConfigurationJson.Length > ConfigurationDocumentCodec.MaxBytes ||
+                    x.GraphJson.Length > ConfigurationDocumentCodec.MaxBytes || x.ProviderInputsJson.Length > ConfigurationDocumentCodec.MaxBytes, token))
+                    throw new ConfigurationDocumentLimitException();
+                var source = await sources.SingleOrDefaultAsync(token) ?? throw new InvalidDataException();
+                if (source.EnvironmentRecordId != authority.Identity.Environment || source.ApplicationRecordId != authority.Application ||
+                    source.PlanId != authority.Plan || source.RevisionNumber != authority.ManifestRevision || source.Fingerprint != authority.InputFingerprint ||
+                    source.EnvironmentKey != metadata.Environment.Value || source.ConfigurationJson != revision.FrozenInputs ||
+                    PostgreSqlConfigurationDocumentStore.InputFingerprint(source) != metadata.FrozenInputFingerprint) throw new InvalidDataException();
+            }
+            var frozen = ConfigurationPlanningSnapshotCodec.Decode(revision.FrozenInputs, metadata.Revision);
+            if (frozen.Manifest.ApplicationId != metadata.Application ||
+                !frozen.Layouts.Any(layout => layout.Component == metadata.Target.Component &&
+                    layout.Documents.Any(item => item.Definition.Id == metadata.Target.Document && item.Definition.FileName == metadata.FileName)))
+                throw new InvalidDataException();
             var recipient = await db.WorkloadConfigurationRecipients.AsNoTracking().Where(x => x.DeploymentId == deployment &&
                 x.Generation == row.Generation && x.Component == row.Component && x.Document == row.Document && x.RevisionId == id &&
                 x.CheckpointId == authority.Checkpoint && x.InputFingerprint == authority.InputFingerprint)

@@ -8,15 +8,16 @@ internal sealed partial class InternalDurableActions
     private async Task CaptureCorrectiveCompletionObjectsAsync(ManifestCatalogDbContext db, SubmittedSet current, CancellationToken token)
     {
         var source = current.Source;
-        var inventory = DurableOperationGraphCodec.Decode(source.GraphJson).Correction?.Document ?? throw new InvalidDataException("Corrective inventory required.");
+        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var transition = graph.WorkloadUpdate?.Document ?? throw new InvalidDataException("Workload transition unavailable.");
         var receipts = new List<CorrectiveMemberReceipt>();
         var creates = new List<string>();
         foreach (var member in current.Members.OrderBy(x => x.Subject, StringComparer.Ordinal))
         {
             var loaded = member.Loaded;
-            var frozen = inventory.Members.Single(x => x.Component == loaded.Intent.Component && x.Workload == loaded.Intent.LocalId);
+            var confirmed = transition.Members.Any(x => x.Component == loaded.Intent.Component && x.Workload == loaded.Intent.LocalId);
             if (loaded.Handler is not IInternalWorkloadCorrectionPlanner planner || loaded.Operation.CurrentAttemptId is not { } attempt ||
-                loaded.Handler.UpdatesObject != (frozen.State == "ConfirmedOwned")) throw new InvalidDataException("Corrective completion support mismatch.");
+                loaded.Handler.UpdatesObject != confirmed) throw new InvalidDataException("Corrective completion support mismatch.");
             var confirmation = planner.CaptureConfirmedObject(loaded.Context, loaded.Intent.Payload, member.Receipt);
             var obj = loaded.Handler.ObjectConfirmation(loaded.Context, loaded.Intent.Payload, member.Receipt);
             if (obj is not null && (obj.Identity != confirmation.Identity || obj.Payload != member.Receipt || obj.Contract != loaded.Intent.OutputContract))
@@ -24,7 +25,7 @@ internal sealed partial class InternalDurableActions
             receipts.Add(new(loaded.Intent.ManagedIdentity, loaded.Intent.Component, loaded.Intent.LocalId, loaded.Intent.OperationId, attempt,
                 ResourcesReadyCheckpointCodec.Hash(loaded.Intent.Payload), ResourcesReadyCheckpointCodec.Hash(member.Receipt), confirmation,
                 obj is null ? null : new(obj.Role, obj.Contract, obj.Format)));
-            if (frozen.State == "NeverConfirmedInitialCreate") creates.Add(loaded.Intent.OperationId);
+            if (!confirmed) creates.Add(loaded.Intent.OperationId);
         }
         var updates = await db.ManagedObjectStates.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation)
             .OrderBy(x => x.ManagedWorkloadId).ThenBy(x => x.Role).Take(513).ToArrayAsync(token);

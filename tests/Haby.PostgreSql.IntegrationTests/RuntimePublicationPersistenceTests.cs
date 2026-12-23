@@ -144,8 +144,7 @@ public sealed partial class DurableDeploymentPlanningTests
         await Assert.ThrowsAsync<InvalidDataException>(() => publication.PreparationRequestsAsync(scenario.Commit, "tester", default));
         await IdentityPreparation(services, handler).PrepareAsync(scenario.Commit, default);
         var request = (await publication.PreparationRequestsAsync(scenario.Commit, "tester", default))[0];
-        await using (var arrange = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await arrange.WorkloadConfigurationRecipients.Where(x => x.Document == "z-last").ExecuteUpdateAsync(s => s.SetProperty(x => x.InputFingerprint, "corrupt"));
+        await CorruptPublicationFixtureAsync(scenario, arrange => arrange.WorkloadConfigurationRecipients.Where(x => x.Document == "z-last").ExecuteUpdateAsync(s => s.SetProperty(x => x.InputFingerprint, "corrupt")));
         await Assert.ThrowsAsync<InvalidDataException>(() => publication.ApplyAsync(request, default));
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Empty(await verify.RuntimeConfigurationPermissions.AsNoTracking().ToArrayAsync());
@@ -285,7 +284,7 @@ public sealed partial class DurableDeploymentPlanningTests
         {
             if (lifecycle) await arrange.RuntimeIdentityBindings.ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Revoked")
                 .SetProperty(x => x.RevokedBy, "").SetProperty(x => x.RevokedAt, scenario.Time.GetUtcNow()));
-            else await arrange.OwnedObjects.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}"));
+            else await CorruptImmutableAsync(scenario, db => db.OwnedObjects.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}")));
         }
         await Assert.ThrowsAsync<InvalidDataException>(() => publication.ApplyAsync(request, default));
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();

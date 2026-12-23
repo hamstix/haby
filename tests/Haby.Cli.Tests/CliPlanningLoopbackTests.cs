@@ -98,9 +98,10 @@ public sealed partial class CliLoopbackTests
         public override Task<PlanningReply> CreatePlan(CreatePlanRequest request, ServerCallContext context)
         {
             Assert.Equal("pilot", request.EnvironmentId);
-            Assert.Equal(request.HasExpectedGeneration ? PlanningPrecondition.ExpectedGeneration : PlanningPrecondition.ExpectedAbsence,
+            Assert.Equal(request.Supersede ? PlanningPrecondition.Unspecified : request.HasExpectedGeneration ? PlanningPrecondition.ExpectedGeneration : PlanningPrecondition.ExpectedAbsence,
                 request.Precondition);
-            if (request.HasExpectedGeneration) Assert.Equal(request.HasCorrectiveDeploymentId ? 2 : 1, request.ExpectedGeneration);
+            if (request.HasExpectedGeneration) Assert.Equal(1, request.ExpectedGeneration);
+            if (request.Supersede) Assert.False(request.HasExpectedGeneration);
             if (request.Acquisitions is { } acquired)
             {
                 var group = Assert.Single(acquired.ReferenceGroups);
@@ -126,9 +127,10 @@ public sealed partial class CliLoopbackTests
             if (request.Version is { } version)
             {
                 Assert.Equal("orders", version.ApplicationId);
-                Assert.Equal("1.2.0", version.ApplicationVersion);
-                var resolved = Plan;
-                resolved.Precondition = request.Precondition;
+                Assert.Equal(request.Supersede ? "1.0.3" : "1.2.0", version.ApplicationVersion);
+                var resolved = request.Supersede ? Corrective() : Plan;
+                resolved.Precondition = request.Supersede ? PlanningPrecondition.ExpectedGeneration : request.Precondition;
+                if (request.Supersede) resolved.ExpectedGeneration = 2;
                 resolved.Reference = new() { ApplicationRecordId = ChangeId, RevisionNumber = 3 };
                 return Task.FromResult(new PlanningReply { Status = PlanningStatus.Planned, Plan = resolved });
             }
@@ -142,13 +144,12 @@ public sealed partial class CliLoopbackTests
             }
             if (request.Reference.RevisionNumber == 5) return Task.FromResult(new PlanningReply { Status = PlanningStatus.PlanInputUnavailable });
             Assert.Equal(3, request.Reference.RevisionNumber);
-            var planned = request.HasCorrectiveDeploymentId ? Corrective() : Plan;
-            if (request.HasCorrectiveDeploymentId) Assert.Equal(ChangeId, request.CorrectiveDeploymentId);
+            var planned = request.Supersede ? Corrective() : Plan;
             planned.Precondition = request.Precondition;
             if (request.HasExpectedGeneration)
             {
                 planned.ExpectedGeneration = request.ExpectedGeneration;
-                if (!request.HasCorrectiveDeploymentId) planned.WorkloadCompanions.Add(new WorkloadCompanionReview
+                if (!request.Supersede) planned.WorkloadCompanions.Add(new WorkloadCompanionReview
                 { Component = "api", Workload = "main", Member = "service:old", Action = "Retire", TargetName = "orders-api-main-old", TargetIdentity = "old-service-uid" });
             }
             planned.Reference = request.Reference;
@@ -237,8 +238,7 @@ public sealed partial class CliLoopbackTests
             {
                 (["plan", "create", PlanningRegistry.ChangeId, "3", "--expected-generation", "1"], "plan create", "planned", 0),
                 (["plan", "create", PlanningRegistry.ChangeId, "3", "--expected-absence", "--acquisitions", acquisitions], "plan create", "planned", 0),
-                (["plan", "create", PlanningRegistry.ChangeId, "3", "--corrective-deployment", PlanningRegistry.ChangeId,
-                    "--expected-generation", "2"], "plan create", "planned", 0),
+                (["plan", "create", "orders", "--version", "1.0.3", "--supersede"], "plan create", "planned", 0),
                 (["deployment", "generation", "get", PlanningRegistry.ChangeId, "1"], "deployment generation get", "found", 0),
                 (["plan", "create", PlanningRegistry.ChangeId, "3", "--expected-absence"], "plan create", "planned", 0),
                 (["plan", "create", "orders", "--version", "1.2.0", "--expected-absence"], "plan create", "planned", 0),
@@ -286,7 +286,7 @@ public sealed partial class CliLoopbackTests
                             Assert.Contains("postgresql.database/v1alpha1", text);
                             if (format == "text") Assert.Contains("Intended action: Create; Resource: database", text);
                         }
-                        if (command == "plan create" && args.Contains("--expected-generation") && !args.Contains("--corrective-deployment") && outcome == "planned")
+                        if (command == "plan create" && args.Contains("--expected-generation") && !args.Contains("--supersede") && outcome == "planned")
                         {
                             Assert.Contains("service:old", text);
                             Assert.Contains("orders-api-main-old", text);
@@ -299,7 +299,7 @@ public sealed partial class CliLoopbackTests
                                 Assert.Equal("Retire", companion.GetProperty("action"u8).GetString());
                             }
                         }
-                        if ((command == "plan get" && args.Contains(PlanningRegistry.CorrectivePlanId)) || args.Contains("--corrective-deployment"))
+                        if ((command == "plan get" && args.Contains(PlanningRegistry.CorrectivePlanId)) || args.Contains("--supersede"))
                         {
                             Assert.Contains("neverConfirmedInitialCreate", text);
                             Assert.Contains("registry.example/app:bad", text);

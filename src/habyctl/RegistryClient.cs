@@ -80,6 +80,8 @@ internal interface IRegistryClient : IDisposable
     Task<GenerationBatchReadinessReply> WaitGenerationBatchAsync(GenerationBatchWaitRequest request, CancellationToken token);
     Task<GenerationReadinessReply> ResumeGenerationAsync(GenerationResumeRequest request, CancellationToken token);
     Task<GenerationExecutionReply> ExecuteGenerationAsync(GenerationRequest request, CancellationToken cancellationToken);
+    Task<ApplicationTargetReply> ResolveApplicationTargetAsync(ApplicationTargetRequest request, CancellationToken token) =>
+        throw new NotSupportedException();
     Task<CommitReply> GetGenerationAsync(GenerationRequest request, CancellationToken cancellationToken);
     Task<PlanningReply> CreatePlanAsync(CreatePlanRequest request, CancellationToken cancellationToken);
     Task<CommitReply> CommitPlanAsync(PlanRequest request, CancellationToken cancellationToken);
@@ -219,6 +221,9 @@ internal sealed class GrpcRegistryClient(GrpcChannel channel, GrpcChannel? confi
 
     public async Task<GenerationExecutionReply> ExecuteGenerationAsync(GenerationRequest request, CancellationToken cancellationToken) =>
         await _client.ExecuteGenerationAsync(request, headers, cancellationToken: cancellationToken);
+
+    public async Task<ApplicationTargetReply> ResolveApplicationTargetAsync(ApplicationTargetRequest request, CancellationToken token) =>
+        await _client.ResolveApplicationTargetAsync(request, headers, cancellationToken: token);
 
     public async Task<CommitReply> GetGenerationAsync(GenerationRequest request, CancellationToken cancellationToken) =>
         await _client.GetGenerationAsync(request, headers, cancellationToken: cancellationToken);

@@ -891,7 +891,11 @@ foreach($scenario in $scenarios){
                     if($scenario -like 'workload-invalid*'){$result.Output+="`nQ243 kernel result Confirmed protected-secret 999"}
                     if($scenario -ceq 'workload-oversized-failure'){$result.Output='Q243 kernel entry start'+('x'*1048576)}
                 }
-                if($scenario -eq 'harness-nonzero'){$result.ExitCode=17;$result.Output='protected-raw-harness-sentinel';$result.Error='protected-raw-harness-sentinel'}
+                if($scenario -eq 'harness-nonzero'){
+                    $result.ExitCode=17
+                    $result.Output="PASS named network mixed acquisition and exact assigned IP headless identity and route`nPASS named network conditional update and adopted Service retirement retain Deployment template protected-raw-harness-sentinel"
+                    $result.Error='protected-raw-harness-sentinel'
+                }
                 if($scenario -eq 'stock-marker'){$result.ExitCode=1;$result.Error='FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'}
                 if($scenario -eq 'elapsed-missing'){$result.PSObject.Properties.Remove('ElapsedMilliseconds')}
                 if($scenario -eq 'elapsed-malformed'){$result.ElapsedMilliseconds='protected-raw-sentinel'}
@@ -903,7 +907,7 @@ foreach($scenario in $scenarios){
                 if($scenario -in @('harness-timeout','journal-partial-timeout')){throw $syntheticTimeout}
                 if($scenario -cin @('journal-invalid-primary','journal-partial-primary')){$result.ExitCode=17}
             }
-            if($scenario -cnotin $workloadScenarios){$result.Output='synthetic-sdk/harness'};return $result
+            if($scenario -cnotin $workloadScenarios -and !($scenario -ceq 'harness-nonzero' -and $arguments[0] -ceq 'run')){$result.Output='synthetic-sdk/harness'};return $result
         }
         switch($arguments[0]){
             '--version' {$result.Output='synthetic-runtime'}
@@ -978,6 +982,7 @@ foreach($scenario in $scenarios){
         $lines=@(Get-Content $evidence)
         if($harnessCalls.Count -ne 1 -or 'Harness exit code: 17' -cnotin $lines -or
             'Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output' -cnotin $lines -or
+            'Diagnostic rehearsal: named-acquired' -cnotin $lines -or 'Diagnostic rehearsal: named-updated' -cin $lines -or
             'Harness: FAIL' -cnotin $lines -or $lines -match 'protected-raw-harness-sentinel' -or
             !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private)){throw 'Nonzero harness exposed output or lost cleanup'}
     }elseif($scenario -in @('success','elapsed-missing','elapsed-malformed','elapsed-out-of-range','harness-timeout')){
@@ -1231,7 +1236,7 @@ foreach($suffix in @('protected-stage Start','Execute failure protected-exceptio
     if($parsed.Status -cne 'invalid' -or @($parsed.Records).Count){throw 'Unrecognized UPDATE diagnostic value published'}
 }
 Write-Output 'PASS post-U05 UPDATE operation/condition stages, expected loss/normal return, scoped counts and hostile-value rejection (synthetic)'
-foreach($stage in @('update-target-envelope','update-import','update-image-baseline','update-plan')){
+foreach($stage in @('update-target-envelope','update-import','update-image-baseline','update-plan','update-image-commit','update-image-execute','update-image-submit','update-image-wait','update-image-shape','update-image-pending','update-image-checkpoint','update-image-replay','update-image-retention','update-profile','update-replacement-commit','update-foreign-pause','update-preparation')){
     foreach($state in @('start','completed','failed')){
         $line="Q243 configured $stage $state"
         $parsed=Read-QualificationWorkloadEvidence configured ("Q243 configured entry start`n"+$line) 'protected-error-sentinel'

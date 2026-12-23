@@ -73,6 +73,8 @@ public sealed class PostgreSqlResourceObservationAcceptance(IDbContextFactory<Ma
                     reintroducedReference ? InternalResourceStage.Project(graph) : graph,
                     codecs, admission, cancellationToken)))
                 return new(ResourceObservationAcceptanceStatus.InputUnavailable);
+            if (!await ResourceContinuity.ValidateCurrentAdmissionsAsync(db, source, inputs, graph, cancellationToken))
+                return new(ResourceObservationAcceptanceStatus.InputUnavailable);
             groupId = group.Id;
             var members = graph.Nodes.Where(x => group.Operations.Contains(x.Id)).ToArray();
             if (members.Any(x => registry.Find(x.Action) is not IReadOnlyResourceObservationHandler))

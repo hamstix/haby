@@ -1,9 +1,21 @@
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
 
 namespace Haby.Persistence.PostgreSql;
+
+internal sealed record ReferencedCredentialPromotionFact(int Version, Guid Plan, Guid Deployment, long Generation,
+    string Fingerprint, Guid Environment, Guid Application, string Resource, Guid Association, Guid Receipt,
+    Guid Stage, Guid Secret, Guid SecretVersion, Guid PreviousSecret, Guid PreviousVersion);
+
+[JsonSourceGenerationOptions(UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false,
+    RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true)]
+[JsonSerializable(typeof(ReferencedCredentialPromotionFact))]
+internal partial class ReferencedCredentialPromotionJsonContext : JsonSerializerContext;
 
 internal static class ReferencedCredentialRefresh
 {
@@ -33,13 +45,12 @@ internal static class ReferencedCredentialRefresh
             if (managed.Length != selected.Count || managed.Select(row => row.Resource).Distinct().Count() != selected.Count ||
                 managed.Select(row => row.SourceGeneration).Distinct().ToArray() is not [var generation] || generation > applied.Generation)
                 return null;
-            var original = generation == applied.Generation ? applied : await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(row =>
-                row.DeploymentId == applied.DeploymentId && row.Generation == generation, token);
-            if (original is null) return null;
-            var originalInputs = original.Inputs();
-            var originalMembers = originalInputs.Acquisitions.Resources.Where(member => member.GroupId == group).ToArray();
-            if (!originalMembers.SequenceEqual(chosen) || managed.Any(row => !ResourceContinuity.HasAcquisitionAuthority(row, originalInputs))) return null;
-            var prepared = await db.DirectPlanImportGroups.AsNoTracking().SingleOrDefaultAsync(row => row.Plan == original.PlanId && row.Group == group, token);
+            var admissions = await DirectResourceAdmission.ReadBatchAsync(db, managed, token);
+            var originalMembers = admissions.Values.Select(member => member.Inputs.Owned.Acquisition)
+                .OrderBy(member => member.Resource.Value, StringComparer.Ordinal).ToArray();
+            if (!originalMembers.SequenceEqual(chosen.OrderBy(member => member.Resource.Value, StringComparer.Ordinal)) ||
+                admissions.Values.Select(member => member.Fact.Plan).Distinct().ToArray() is not [var originalPlan]) return null;
+            var prepared = await db.DirectPlanImportGroups.AsNoTracking().SingleOrDefaultAsync(row => row.Plan == originalPlan && row.Group == group, token);
             if (prepared is null || prepared.CredentiallessFormat is not null || prepared.CredentialResource != owner.Resource.Value ||
                 ResourceObservationInputsCodec.DecodePrepared(prepared.Input, out var slot) is not { } frozen ||
                 !frozen.Equals(new ResourceObservationInputs(originalMembers.Select(member => new ResourceObservationMemberInput(member.Resource, member.Input!, member.Credential)))))
@@ -48,8 +59,8 @@ internal static class ReferencedCredentialRefresh
             if (stage is null || stage.Request != group || stage.Environment != applied.EnvironmentRecordId || stage.Application != applied.ApplicationRecordId ||
                 stage.Resource != owner.Resource.Value || stage.Secret != Guid.Parse(intake.Reference.SecretId.ToString()) ||
                 stage.Version != Guid.Parse(intake.Reference.SecretVersionId.ToString()) || stage.InputSlot != selection.Slot ||
-                slot is not null && slot != selection.Slot ||
-                stage.ConfirmedReceipt is null || stage.CandidatePlan != original.PlanId ||
+                slot != selection.Slot ||
+                stage.ConfirmedReceipt is null || stage.CandidatePlan != originalPlan ||
                 !preparation.MatchesPreparedInput(selection.Input, selection.Slot, frozen.Resources.ToDictionary(member => member.Resource, member => member.Input)))
                 return null;
             // The ordinary locked BindAsync verifies the same original association, receipt and current credential before any candidate is persisted.
@@ -66,22 +77,15 @@ internal static class ReferencedCredentialRefresh
             row.Application == applied.ApplicationRecordId && row.Resource == resource.Value &&
             row.Origin == ResourceOrigin.Referenced && row.Authority == ResourceLifecycleAuthority.ConsumptionOnly, token);
         if (management is null || management.SourceGeneration > applied.Generation) return null;
-        var original = management.SourceGeneration == applied.Generation ? applied :
-            await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == applied.DeploymentId &&
-                row.Generation == management.SourceGeneration, token);
-        var inputs = original.Inputs();
-        if (!ResourceContinuity.HasAcquisitionAuthority(management, inputs) ||
-            inputs.Acquisitions.Resource(resource) is not { Credential: { } intake, GroupId: { } group }) return null;
-        var graph = DurableOperationGraphCodec.Decode(original.GraphJson);
-        if (graph.Nodes.Where(node => node.ResourceId == resource).ToArray() is not [var producer]) return null;
-        var key = new DurableOperationKey(ApplicationDeploymentId.Parse(applied.DeploymentId.ToString()),
-            DeploymentGeneration.Create(original.Generation), producer.Id);
-        var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(db, key, token);
+        var original = await DirectResourceAdmission.ReadAsync(db, management, token);
+        if (original.Inputs.Owned.Acquisition is not { Credential: { } intake, GroupId: { } group } ||
+            original.OwnNodes is not [var producer]) return null;
+        var receipt = await ResourceObservationReceiptIntegrity.ReadDirectAsync(db, original, producer, token);
         if (receipt is null || !await db.ProtectedCredentialOwners.AsNoTracking().AnyAsync(row => row.Stage == intake.Id &&
                 row.Request == group && row.Environment == management.Environment && row.Application == management.Application &&
                 row.Resource == management.Resource, token)) return null;
         var previous = applied.Inputs().Configuration!.ConnectionFor(resource)?.Replacement?.Candidate.Reference ?? intake.Reference;
-        var owner = new ManagedResourceKey(inputs.Environment, inputs.Revision.ApplicationRecordId, resource);
+        var owner = new ManagedResourceKey(original.Inputs.Environment, original.Inputs.Revision.ApplicationRecordId, resource);
         if (candidate.Reference == previous || !await PostgreSqlApplicationCredentialReader.ConfirmImportedAsync(db, owner, previous, token)) return null;
         return new(resource, group, new(management.Id, receipt.Id, previous, candidate));
     }
@@ -111,13 +115,14 @@ internal static class ReferencedCredentialRefresh
         return await db.ProtectedApplicationCredentials.AsNoTracking().AnyAsync(row => row.Id == reference.Id &&
             row.CandidatePlan == plan && row.InputSlot == CandidateSlot && row.Environment == environment && row.Application == application &&
             row.Resource == connection.Resource.Value && row.Secret.ToString() == reference.Reference.SecretId.ToString() &&
-            row.Version.ToString() == reference.Reference.SecretVersionId.ToString() && row.ConfirmedReceipt == null, token);
+            row.Version.ToString() == reference.Reference.SecretVersionId.ToString() && row.ConfirmedReceipt == null && row.PromotionJson == null, token);
     }
 
-    internal static async Task<bool> PromoteAsync(ManifestCatalogDbContext db, Guid plan, DurablePlanningInputs inputs,
-        FrozenResourceConnection connection, DateTimeOffset at, CancellationToken token)
+    internal static async Task<bool> PromoteAsync(ManifestCatalogDbContext db, DeploymentPlanCommitRow commit, string fingerprint,
+        DurablePlanningInputs inputs, FrozenResourceConnection connection, CancellationToken token)
     {
-        if (connection.Replacement is not { } replacement || !await IsCandidateAsync(db, plan, inputs, connection, token)) return false;
+        if (connection.Replacement is not { } replacement || !await IsCandidateAsync(db, commit.PlanId, inputs, connection, token)) return false;
+        var at = commit.CommittedAt;
         var row = await db.ProtectedApplicationCredentials.AsNoTracking().SingleAsync(item => item.Id == replacement.Candidate.Id, token);
         byte[]? permanent = null;
         try
@@ -143,7 +148,13 @@ internal static class ReferencedCredentialRefresh
             await db.SaveChangesAsync(token);
             secret.CurrentVersionId = row.Version;
             await db.SaveChangesAsync(token);
-            return true;
+            var fact = new ReferencedCredentialPromotionFact(1, commit.PlanId, commit.DeploymentId, commit.Generation, fingerprint,
+                row.Environment, row.Application, row.Resource, replacement.Association, replacement.Receipt,
+                row.Id, row.Secret, row.Version, Guid.Parse(replacement.Previous.SecretId.ToString()), Guid.Parse(replacement.Previous.SecretVersionId.ToString()));
+            var json = JsonSerializer.Serialize(fact, ReferencedCredentialPromotionJsonContext.Default.ReferencedCredentialPromotionFact);
+            return await db.ProtectedApplicationCredentials.Where(item => item.Id == row.Id && item.CandidatePlan == commit.PlanId &&
+                item.InputSlot == CandidateSlot && item.ConfirmedReceipt == null && item.PromotionJson == null)
+                .ExecuteUpdateAsync(set => set.SetProperty(item => item.PromotionJson, json), token) == 1;
         }
         finally
         {
@@ -153,31 +164,32 @@ internal static class ReferencedCredentialRefresh
     }
 
     internal static async Task<bool> ConfirmAsync(ManifestCatalogDbContext db, Guid plan, ManagedResourceKey owner,
-        ProtectedCredentialReference credential, CancellationToken token)
+        ProtectedCredentialReference credential, string? promotionJson, CancellationToken token)
     {
-        var applied = await (from commit in db.DeploymentPlanCommits.AsNoTracking()
-                             join generation in db.DeploymentGenerations.AsNoTracking()
-                                 on new { commit.DeploymentId, commit.Generation, commit.PlanId }
-                                 equals new { generation.DeploymentId, generation.Generation, generation.PlanId }
-                             where commit.PlanId == plan
-                             select generation).SingleOrDefaultAsync(token);
-        if (applied is null || applied.EnvironmentRecordId.ToString() != owner.EnvironmentRecordId.ToString() ||
-            applied.ApplicationRecordId.ToString() != owner.ApplicationRecordId.ToString()) return false;
-        var inputs = applied.Inputs();
-        var graph = DurableOperationGraphCodec.Decode(applied.GraphJson);
-        var connection = inputs.Configuration!.ConnectionFor(owner.ResourceLocalId);
-        if (connection?.Replacement is not { } proof || proof.Candidate != credential ||
-            DurableOperationGraphCodec.Fingerprint(inputs, graph) != applied.Fingerprint ||
-            graph.ReusedResources.SingleOrDefault(item => item.Resource == owner.ResourceLocalId) is not { } reuse ||
-            reuse.ManagementId != proof.Association) return false;
-        // The original receipt remains authoritative for association and producer identity.
-        var receipt = await db.ResourceObservationReceipts.AsNoTracking().SingleOrDefaultAsync(row => row.Id == proof.Receipt &&
-            row.Deployment == applied.DeploymentId && row.Generation == reuse.SourceGeneration, token);
-        if (receipt is null) return false;
-        var document = ResourceObservationReceiptIntegrity.Decode(receipt.Document);
-        if (!document.Associations.Any(item => item.Management == proof.Association && item.Resource == owner.ResourceLocalId.Value)) return false;
-        var key = new DurableOperationKey(ApplicationDeploymentId.Parse(receipt.Deployment.ToString()), DeploymentGeneration.Create(receipt.Generation),
-            OperationId.Create(document.Operations[0].Operation));
-        return await ResourceObservationReceiptIntegrity.ReadAsync(db, key, token) is not null;
+        if (promotionJson is null || Encoding.UTF8.GetByteCount(promotionJson) > 4096) return false;
+        ReferencedCredentialPromotionFact? fact;
+        try { fact = JsonSerializer.Deserialize(promotionJson, ReferencedCredentialPromotionJsonContext.Default.ReferencedCredentialPromotionFact); }
+        catch (JsonException) { return false; }
+        if (fact is not { Version: 1 } || JsonSerializer.Serialize(fact, ReferencedCredentialPromotionJsonContext.Default.ReferencedCredentialPromotionFact) != promotionJson ||
+            fact.Plan != plan || fact.Generation <= 0 || fact.Fingerprint.Length != 67 || fact.Stage != credential.Id ||
+            fact.Environment != Guid.Parse(owner.EnvironmentRecordId.ToString()) || fact.Application != Guid.Parse(owner.ApplicationRecordId.ToString()) ||
+            fact.Resource != owner.ResourceLocalId.Value || fact.Secret != Guid.Parse(credential.Reference.SecretId.ToString()) ||
+            fact.SecretVersion != Guid.Parse(credential.Reference.SecretVersionId.ToString()) || fact.PreviousSecret == fact.Secret ||
+            fact.Association == Guid.Empty || fact.Receipt == Guid.Empty || fact.Deployment == Guid.Empty ||
+            fact.PreviousSecret == Guid.Empty || fact.PreviousVersion == Guid.Empty) return false;
+        var association = await db.ResourceManagement.AsNoTracking().SingleOrDefaultAsync(row => row.Id == fact.Association &&
+            row.Deployment == fact.Deployment && row.Environment == fact.Environment && row.Application == fact.Application &&
+            row.Resource == fact.Resource && row.SourceGeneration < fact.Generation && row.Origin == ResourceOrigin.Referenced &&
+            row.Authority == ResourceLifecycleAuthority.ConsumptionOnly, token);
+        if (association is null) return false;
+        var original = await DirectResourceAdmission.ReadAsync(db, association, token);
+        if (original.OwnNodes is not [var producer] || original.Inputs.Owned.Acquisition.Credential is null ||
+            await ResourceObservationReceiptIntegrity.ReadDirectAsync(db, original, producer, token) is not { } receipt || receipt.Id != fact.Receipt)
+            return false;
+        var secret = await db.Secrets.AsNoTracking().Where(row => row.Id == fact.Secret && row.CurrentVersionId == fact.SecretVersion &&
+            db.SecretVersions.Any(version => version.Id == fact.SecretVersion && version.SecretId == fact.Secret &&
+                version.ProtectionFormat == db.SecretProtection.Format && version.FormatVersion == db.SecretProtection.Version)).SingleOrDefaultAsync(token);
+        var definition = new SecretDefinition(new SecretOwner.Resource(owner), SecretPurpose.ApplicationLogin);
+        return secret is not null && SecretRowMapping.Matches(definition, secret, db.SecretProtection.Backend);
     }
 }

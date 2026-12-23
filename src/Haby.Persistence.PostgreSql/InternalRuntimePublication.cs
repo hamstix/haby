@@ -33,6 +33,57 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
             row.ChangedBy, row.ChangedAt, row.LastRequest);
     }
 
+    // Direct immutable evidence only. Historical completion/replay may read the
+    // original publication even after it was revoked. New effects separately
+    // establish its fresh current authority from the accepted transition.
+    internal static async Task<InternalPreparedRuntime> RetainedRuntimeAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, ManagedWorkloadRow managed, RuntimeIdentityBindingRow binding, OwnedObjectRow identity,
+        IReadOnlyList<WorkloadUpdatePublication> publications, IReadOnlyList<ManifestLocalId> selected, CancellationToken token)
+    {
+        if (selected.Count == 0 || selected.Count != publications.Count || selected.Distinct().Count() != selected.Count ||
+            publications.Select(item => item.Revision).Distinct().Count() != publications.Count ||
+            publications.Any(item => item.Binding != binding.Id) || binding.ManagedWorkloadId != managed.Id ||
+            identity.ManagedWorkloadId != managed.Id || identity.DeploymentId != source.DeploymentId || identity.Role != binding.Role ||
+            binding.EnvironmentId != source.EnvironmentRecordId || managed.EnvironmentId != source.EnvironmentRecordId ||
+            managed.ApplicationId != source.ApplicationRecordId || managed.DeploymentId != source.DeploymentId ||
+            managed.ProviderId != binding.ProviderId)
+            throw new InvalidDataException("Retained runtime identity or recipient roster differs.");
+        var ids = publications.Select(item => item.Revision).ToArray();
+        var keys = publications.Select(item => item.Request).ToArray();
+        var receipts = await db.RuntimePublicationReceipts.AsNoTracking().Where(row => keys.Contains(row.RequestKey)).ToArrayAsync(token);
+        var documents = await db.ConfigurationDocuments.AsNoTracking().Where(row => ids.Contains(row.Id))
+            .Select(row => new { row.Id, row.DeploymentId, row.Generation, row.Component, row.Document, row.Fingerprint }).ToArrayAsync(token);
+        var recipients = await db.WorkloadConfigurationRecipients.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId &&
+            row.Component == managed.Component && row.Workload == managed.Workload && ids.Contains(row.RevisionId)).Take(ids.Length + 1).ToArrayAsync(token);
+        if (receipts.Length != publications.Count || documents.Length != publications.Count || recipients.Length != publications.Count)
+            throw new InvalidDataException("Retained runtime publication coverage differs.");
+        var mapping = new Dictionary<ManifestLocalId, ConfigurationDocumentRevisionId>();
+        foreach (var publication in publications)
+        {
+            var row = receipts.Single(item => item.RequestKey == publication.Request);
+            var receipt = ReadReceipt(row);
+            var origin = receipt.Request.Origin ?? throw new InvalidDataException("Retained runtime publication origin unavailable.");
+            var document = documents.Single(item => item.Id == publication.Revision);
+            var recipient = recipients.Single(item => item.RevisionId == publication.Revision);
+            if (receipt.Id != publication.Receipt || receipt.Outcome != RuntimePublicationOutcome.Published ||
+                receipt.Request.Operation != RuntimePublicationOperation.PublishPermission || receipt.Request.Binding != binding.Id ||
+                receipt.Request.Revision != publication.Revision || receipt.Binding.Id != binding.Id || receipt.Binding.Token != publication.BindingToken ||
+                receipt.After is not { Status: "Published" } permission || permission.Id != publication.Permission ||
+                permission.Binding != binding.Id || permission.Revision != publication.Revision || permission.LastRequest != publication.Request ||
+                permission.Token != publication.PermissionToken || ResourcesReadyCheckpointCodec.Hash(row.Payload) != publication.ReceiptHash ||
+                origin.Deployment != source.DeploymentId || origin.Generation > source.Generation || origin.Environment != binding.EnvironmentId ||
+                origin.Application != source.ApplicationRecordId || origin.ManagedWorkload != managed.Id || origin.Component != managed.Component ||
+                origin.Workload != managed.Workload || origin.IdentityGeneration != identity.Generation || origin.IdentityOperation != identity.OperationId ||
+                document.DeploymentId != origin.Deployment || document.Generation != origin.Generation || document.Component != origin.Component ||
+                document.Document != origin.Document || document.Fingerprint != origin.ArtifactFingerprint ||
+                recipient.Generation != origin.Generation || recipient.Document != origin.Document || recipient.CheckpointId != origin.Checkpoint ||
+                recipient.InputFingerprint != origin.Fingerprint || !mapping.TryAdd(ManifestLocalId.Create(origin.Document),
+                    ConfigurationDocumentRevisionId.Parse(publication.Revision.ToString())))
+                throw new InvalidDataException("Retained runtime publication proof differs.");
+        }
+        if (!mapping.Keys.ToHashSet().SetEquals(selected)) throw new InvalidDataException("Retained runtime document selection differs.");
+        return new(binding.Id, binding.Audience, identity.Contract, identity.Payload, mapping) { RetainedPublications = publications };
+    }
     internal async Task<RuntimePublicationRequest[]> PreparationRequestsAsync(DurablePlanCommit accepted, string actor, CancellationToken token, PublicationFailureTiming? timing = null)
     {
         try { return await PreparationRequestsCoreAsync(accepted, actor, token, timing); }
@@ -85,7 +136,7 @@ internal sealed class InternalRuntimePublication(IDbContextFactory<ManifestCatal
             ?? throw new InvalidDataException("Runtime publication checkpoint unavailable.");
         return new(source.DeploymentId, source.Generation, source.PlanId, source.AcceptedAt, source.ActorId,
             source.EnvironmentRecordId, source.ApplicationRecordId, managed.Id, recipient.Workload.Component.Value,
-            recipient.Workload.Id.Value, recipient.Document.Value, source.Fingerprint, proof.Id, inventory.Generation, inventory.OperationId);
+            recipient.Workload.Id.Value, recipient.Document.Value, source.Fingerprint, proof.Id, inventory.Generation, inventory.OperationId, source.RevisionNumber, recipient.ArtifactFingerprint);
     }
 
     private async Task RequireNewPublicationAsync(ManifestCatalogDbContext db, RuntimePublicationRequest request,

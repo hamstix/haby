@@ -487,6 +487,45 @@ JSON uses the versioned envelope with `data.plan`. The authenticated server
 assigns the technical actor. Output excludes Provider payloads, protected
 material and driver errors. An unknown server status is a safe local error.
 
+### Review and run an Application by name
+
+Each command uses the selected Environment and can run on a different
+authorized machine. For example, register a corrected version of an
+Application whose rollout is incomplete, then run:
+
+```console
+habyctl plan create orders --version 1.0.3 --supersede
+habyctl plan commit orders
+habyctl execute orders
+```
+
+Use `--supersede` only for an incomplete installation. Creating a Plan leaves
+the old generation running. The Host can accept a replacement only after
+confirming a safe handoff. Inspect any uncertain external operation first.
+
+Name-based approval lists up to 32 unexpired, uncommitted candidates for
+the current deployment precondition. If there are several, enter the exact
+Plan ID. Review the selected Plan and type `yes` to accept. The Host checks
+the Plan again at Commit. Commit records Desired and does not execute it.
+For unattended approval, JSON output, or more than 32 candidates, check and
+commit the exact Plan ID. A hyphenated UUID argument to `plan commit` always
+means a Plan ID. For an Application named like a UUID, use its reviewed Plan ID.
+
+Each `execute orders` resolves the current accepted Desired on the Host.
+It prints the version, Environment, deployment ID, generation and Plan ID to
+stderr before advancing that exact target. The command can run Resource
+actions, submit Workloads and observe readiness and retirement through
+Applied. It returns without new effects for an already Applied target.
+Manager handoff for adoption still needs explicit consent through the
+supported Submit RPC. The CLI grants no such consent.
+
+After a lost Commit reply, use `plan commit <same-plan-id>` to reconcile it.
+After an execution interruption, inspect `deployment generation get <deployment-id> <generation>`.
+A new invocation by name can find a newer target. Use the exact generation
+commands below when recovery must stay on the original generation. A pending
+or uncertain result does not establish that an external action failed.
+Only connection, authentication and context settings are local.
+
 ### Explicit desired-state acceptance
 
 With the same prepared Environment, sealed Provider configuration revision

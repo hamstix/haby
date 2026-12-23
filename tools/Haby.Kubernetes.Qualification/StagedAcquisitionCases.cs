@@ -192,6 +192,7 @@ internal static class StagedAcquisitionCases
         if (image.Length == 0) throw new InvalidDataException("Staged consumer image missing.");
         var ordinaryUpdateImage = !adoption ? ConfiguredDeploymentUpdateTarget.ImageReference(image) : null;
         string? appliedDeploymentUid = null;
+        string? appliedBootstrap = null;
         var name = "haby325-" + Guid.NewGuid().ToString("N")[..12];
         using var rootKey = RSA.Create(2048);
         var rootRequest = new CertificateRequest("CN=Haby staged fixture root", rootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -300,7 +301,7 @@ internal static class StagedAcquisitionCases
             Console.WriteLine(predecessor ? $"Q331 migration pod old {state}" : $"Q331 migration pod initial {state}");
         }
 
-        async Task VerifyDeliveryAsync(GrpcChannel channel, GenerationRequest generation, string expectedPassword, CancellationToken cancellation)
+        async Task<RuntimeBootstrap> VerifyDeliveryAsync(GrpcChannel channel, GenerationRequest generation, string expectedPassword, CancellationToken cancellation)
         {
             var deployment = (await admin.AppsV1.ListNamespacedDeploymentAsync(name, cancellationToken: cancellation)).Items.Single();
             if (baseline is not null) await baseline.RequireRetainedAsync(admin, name, deployment, image, cancellation);
@@ -323,7 +324,15 @@ internal static class StagedAcquisitionCases
                     appliedDeploymentUid = deployment.Metadata.Uid ?? throw new InvalidDataException("Staged Deployment UID missing.");
             }
             var container = pod.Spec.Containers.Single(x => x.Image == expectedImage);
-            var bootstrap = RuntimeBootstrapCodec.Decode(container.Env.Single(x => x.Name == RuntimeBootstrap.Variable).Value);
+            var encoded = container.Env.Single(x => x.Name == RuntimeBootstrap.Variable).Value;
+            var bootstrap = RuntimeBootstrapCodec.Decode(encoded);
+            if (ordinaryUpdateImage is not null)
+            {
+                if (!bootstrap.Documents.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(["settings", "other"]) ||
+                    appliedBootstrap is not null && appliedBootstrap != encoded)
+                    throw new InvalidDataException("Staged image update changed the original delivery selection or binding.");
+                appliedBootstrap = encoded;
+            }
             var audience = pod.Spec.Volumes.Where(x => x.Projected is not null).SelectMany(x => x.Projected.Sources)
                 .Select(x => x.ServiceAccountToken).Single(x => x?.Path == "token").Audience;
             var bound = await admin.CoreV1.CreateNamespacedServiceAccountTokenAsync(new Authenticationv1TokenRequest
@@ -350,6 +359,14 @@ internal static class StagedAcquisitionCases
             connection.Password = null;
             if (ordinaryUpdateImage is not null)
             {
+                var other = await delivery.DeliverRuntimeAsync(new()
+                {
+                    BindingId = bootstrap.BindingId,
+                    RevisionId = bootstrap.Documents["other"]
+                }, headers, cancellationToken: cancellation);
+                using var second = JsonDocument.Parse(other.Json.Memory);
+                if (second.RootElement.ValueKind != JsonValueKind.Object || second.RootElement.EnumerateObject().Any())
+                    throw new InvalidDataException("Staged secondary document differs.");
                 var processing = json.RootElement.GetProperty("Processing"u8);
                 var flags = processing.GetProperty("flags"u8);
                 if (processing.EnumerateObject().Count() != 3 || !processing.GetProperty("enabled"u8).GetBoolean() ||
@@ -363,6 +380,7 @@ internal static class StagedAcquisitionCases
                 throw new InvalidDataException("Runtime delivery credential acquired operator authority.");
             }
             catch (RpcException error) when (error.StatusCode is StatusCode.Unauthenticated or StatusCode.PermissionDenied) { }
+            return bootstrap;
         }
 
         async Task RequireNoWorkloadsAsync(CancellationToken cancellation)

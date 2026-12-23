@@ -146,8 +146,8 @@ public sealed partial class DurableDeploymentPlanningTests
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         await Assert.ThrowsAsync<InvalidDataException>(() => IdentityPreparation(services, handler).PrepareAsync(scenario.Commit, default));
         await ConfigurationPreparation(services).Preparation.PrepareAsync(scenario.Commit, "tester", default);
-        await using (var corrupt = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await corrupt.Database.ExecuteSqlRawAsync("UPDATE workload_configuration_recipients SET actor = 'foreign' WHERE document = 'z-last'");
+        await CorruptImmutableAsync(scenario, db => db.Database.ExecuteSqlRawAsync(
+            "UPDATE workload_configuration_recipients SET actor = 'foreign' WHERE document = 'z-last'"));
         await Assert.ThrowsAsync<InvalidDataException>(() => IdentityPreparation(services, handler).PrepareAsync(scenario.Commit, default));
         Assert.Equal(0, handler.Writes);
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();

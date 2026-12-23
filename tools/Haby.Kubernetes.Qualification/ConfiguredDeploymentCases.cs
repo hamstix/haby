@@ -278,8 +278,14 @@ internal static class ConfiguredDeploymentCases
                 Console.WriteLine("Q243 configured corrective document verified");
                 return;
             }
-            Task RunUpdate() => WithHost(() => ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
-                identity, deployment, configurationPreparation, requests, token, lifetime, RunCli, focusedUpdate));
+            Task RunUpdate() => WithHost(async () =>
+            {
+                using var channel = GrpcChannel.ForAddress(LocalOperatorEndpoint(activeHost!.Urls.Single()), new GrpcChannelOptions
+                { HttpHandler = new HttpClientHandler { ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator } });
+                var client = OperatorTestCredentials.Client(channel, OperatorTestCredentials.Credential(activeHost.Urls.Single()));
+                await ConfiguredDeploymentUpdateCases.Run(admin, services, updateBaseline, updateEnvelope, image,
+                    identity, deployment, configurationPreparation, requests, token, lifetime, RunCli, client, observationClock, focusedUpdate);
+            });
             await WithHost(async () =>
             {
                 var listener = activeHost!.Urls.Single();

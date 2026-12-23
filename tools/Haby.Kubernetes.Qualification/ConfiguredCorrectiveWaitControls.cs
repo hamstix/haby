@@ -60,15 +60,16 @@ internal static class ConfiguredCorrectiveWaitControls
 
     private sealed class CorrectiveCaptureSpy : IInternalActionHandler, IInternalWorkloadUpdatePlanner, IInternalWorkloadCorrectionPlanner
     {
-        internal readonly DurableActionPayload Expected = new("fixture", "{}");
+        internal readonly CorrectivePhysicalUpdate Expected = new(new("fixture", "image"), new("fixture", "{}"), null);
+        internal readonly CorrectivePhysicalWorkloadFact Physical = new(default!, Guid.Empty, Guid.Empty, "intent", "receipt");
         internal CorrectiveDocumentDelta? Document { get; set; }
         internal CorrectiveSelectionDelta? Selection { get; set; }
         internal int Calls { get; private set; }
 
-        public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-            string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null)
+        public CorrectivePhysicalUpdate CapturePhysicalCorrection(InternalActionContext current, DurablePlanningInputs target,
+            string targetVersion, CorrectivePhysicalWorkloadFact physical, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null)
         {
-            if (targetVersion != "target" || intent != "intent" || receipt != "receipt" || !ReferenceEquals(document, Document) || !ReferenceEquals(selection, Selection))
+            if (targetVersion != "target" || !ReferenceEquals(physical, Physical) || !ReferenceEquals(document, Document) || !ReferenceEquals(selection, Selection))
                 throw new InvalidOperationException("Corrective capture arguments differ.");
             Calls++;
             return Expected;
@@ -81,7 +82,7 @@ internal static class ConfiguredCorrectiveWaitControls
         public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) =>
             throw new NotSupportedException();
         public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion,
-            DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject) => throw new NotSupportedException();
+            DurablePlanningInputs target, string targetVersion, ProviderInput.Workload subject, WorkloadAdoptionMember? retainedAdoption = null) => throw new NotSupportedException();
         public InternalActionContract Contract => throw new NotSupportedException();
         public bool ObservationRecovery => false;
         public string Prepare(InternalActionContext context) => throw new NotSupportedException();
@@ -111,7 +112,7 @@ internal static class ConfiguredCorrectiveWaitControls
             inner.Selection = selection;
             try
             {
-                if (!ReferenceEquals(inner.Expected, wrapper.CaptureCorrectiveUpdate(null!, null!, "target", "intent", "receipt", document, selection)))
+                if (!ReferenceEquals(inner.Expected, wrapper.CapturePhysicalCorrection(null!, null!, "target", inner.Physical, document, selection)))
                     throw new InvalidOperationException("Corrective wrapper replaced the captured delta.");
             }
             catch (Exception failure) { failures.Add(failure); }

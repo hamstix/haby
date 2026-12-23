@@ -128,6 +128,21 @@ internal sealed partial class InternalDurableActions
         InternalActionContext current, CancellationToken token, WorkloadSubmitInvocation? submission)
     {
         if (current.Update is not { } update) return current;
+        if (update.Original.ConfirmedFact is not null)
+        {
+            if (current.RetainedAdoption is null || update.CurrentCompanions is not null) return current;
+            var deployment = Guid.Parse(current.Key.DeploymentId.ToString());
+            var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment &&
+                row.Generation == current.Key.Generation.Value, token);
+            var baselineGeneration = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.BaselineGeneration
+                ?? throw new InvalidDataException("Applied legacy dependency baseline unavailable.");
+            var applied = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment && row.Generation == baselineGeneration, token);
+            return current with
+            {
+                AdoptionReceipts = await ReadLegacyDependencyReceiptsAsync(db, current,
+                await AppliedMemberFacts.ReadAsync(db, applied, token), token)
+            };
+        }
         if (update.Original.Inputs.Acquisitions.WorkloadDependencies is null)
         {
             var nested = await RetainedDeploymentDependenciesAsync(db, update.Original, token, submission);
@@ -142,6 +157,41 @@ internal sealed partial class InternalDurableActions
         var original = await AdoptionContextAsync(db, baseline, graph, update.Original, handler, token, historical: true,
             submission: submission, dependencySource: dependencySource);
         return current with { Update = update with { Original = original } };
+    }
+
+    internal static async Task<IReadOnlyDictionary<string, string>> ReadLegacyDependencyReceiptsAsync(ManifestCatalogDbContext db,
+        InternalActionContext current, IReadOnlyList<AppliedMemberFactRow> roster, CancellationToken token)
+    {
+        var deployment = Guid.Parse(current.Key.DeploymentId.ToString());
+        var selection = current.RetainedAdoption ?? throw new InvalidDataException("Legacy dependency selection unavailable.");
+        var expected = selection.Objects.Where(item => item.Role is not ("deployment" or "service-account")).Select(item => "adopted-" + item.Role).ToHashSet(StringComparer.Ordinal);
+        if (expected.Any(role => WorkloadAdoptionAction.Member(role[8..]).Length != 0))
+            throw new InvalidDataException("Legacy dependency selection unavailable.");
+        var facts = roster.Where(fact => fact.ManagedWorkloadId == current.ManagedIdentity &&
+            fact.Role.StartsWith("adopted-", StringComparison.Ordinal)).ToArray();
+        if (facts.Any(fact => fact.Retired) || !expected.SetEquals(facts.Select(fact => fact.Role)))
+            throw new InvalidDataException("Exact legacy dependency roster differs.");
+        var owned = await db.OwnedObjects.AsNoTracking().Where(row => row.ManagedWorkloadId == current.ManagedIdentity && row.Role.StartsWith("adopted-")).Take(17).ToArrayAsync(token);
+        var progress = await db.ManagedObjectStates.AsNoTracking().Where(row => row.ManagedWorkloadId == current.ManagedIdentity && row.Role.StartsWith("adopted-")).Take(17).ToArrayAsync(token);
+        var objects = owned.Select(row => new WorkloadUpdateObject(row.ManagedWorkloadId, row.Role, row.Contract, row.Format, row.Payload, row.Generation, row.OperationId)).ToDictionary(row => row.Role);
+        foreach (var row in progress)
+            objects[row.Role] = new(row.ManagedWorkloadId, row.Role, row.Contract, row.Format, row.Payload, row.Generation, row.OperationId);
+        if (owned.Any(row => row.DeploymentId != deployment) || progress.Any(row => row.DeploymentId != deployment) || !expected.SetEquals(objects.Keys))
+            throw new InvalidDataException("Current legacy dependency roster differs.");
+        var actions = await AppliedMemberFacts.ReadActionsAsync(db, facts, token);
+        var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var fact in facts)
+        {
+            var saved = objects[fact.Role];
+            var action = actions[(fact.ManagedWorkloadId, fact.Role)];
+            if (saved.OriginGeneration != fact.FactGeneration || saved.OriginOperation != fact.OperationId ||
+                saved.Contract != fact.OutputContract || saved.Format != fact.ObjectFormat || saved.Payload != action.Output.Payload ||
+                action.Intent.ActionMember != "" || Subject(action.Intent) != current.Subject ||
+                action.Intent.ProviderId.ToString() != current.Provider.Instance.ToString() || action.Intent.ConfigurationRevision != current.Provider.Configuration.Value)
+                throw new InvalidDataException("Legacy dependency terminal fact differs.");
+            receipts.Add(fact.Role[8..], action.Output.Payload);
+        }
+        return receipts;
     }
 
     private async Task<(Loaded Action, string Receipt)> RequireAdoptionReceiptAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
@@ -184,11 +234,10 @@ internal sealed partial class InternalDurableActions
             predecessors: predecessors, actionMember: intent.ActionMember);
         if (!ReferenceEquals(handler, selected.Handler))
             throw new InvalidDataException("Adoption predecessor handler mismatch.");
-        await RefuseUnboundHistoryAsync(db, source.DeploymentId, token);
         var managed = await ManagedAsync(db, source, subject, selected.Context, selected.Handler, false, token);
         if (managed.Id != intent.ManagedIdentity)
             throw new InvalidDataException("Superseded Workload identity requires an explicitly initialized fresh catalog.");
-        if (handler.RequiresPreparedConfiguration)
+        if (handler.RequiresPreparedConfiguration && selected.Configuration is null)
             await (configurationPreparation ?? throw new InvalidDataException("Configuration authority required.")).RequireCompleteAsync(db, source, token, historical);
         RequireActionContract(intent, selected.Context, selected.Handler);
         return new(intent, await ReadActionStateAsync(db, key, token), selected.Context, selected.Handler);

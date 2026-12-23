@@ -119,10 +119,18 @@ internal static class NamedNetworkChanges
         if (acquiring ? origin is { Retired: false } : origin is null or { Retired: true })
             throw new InvalidDataException("Exact companion membership differs.");
         var prior = origin is null ? null : JsonSerializer.Deserialize(origin.Payload, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt);
-        var original = deployment;
-        while (original.Adoption is null && original.Update is { } update) original = update.Original;
-        var baseline = original.Adoption is { } acquisition ? KubernetesAdoptionObjects.Decode(acquisition) : prior?.Intent.Baseline
-            ?? throw new InvalidDataException("Named companion acquisition origin unavailable.");
+        if (deployment.ConfirmedFact is not { } fact || deployment.RetainedAdoption is null ||
+            !DeploymentImageUpdate.MatchesConfirmedFact(deployment, fact.Intent, fact.Receipt, before) ||
+            DeploymentIntents.Encode(deploymentConfirmation) != fact.Receipt)
+            throw new InvalidDataException("Exact current Deployment fact required for companion lifecycle.");
+        var confirmedIntent = DeploymentIntents.Decode(fact.Intent);
+        var projection = deploymentConfirmation.Projection;
+        var account = projection.Runtime?.ServiceAccount ?? projection.AdoptedAccount ?? "default";
+        var confirmed = KubernetesAdoptionPlanning.TargetDeployment(projection, account, projection.AdoptedSelector);
+        var selector = prior?.Intent.Baseline.SelectorLabels ?? confirmedIntent.CreateSelector;
+        if (selector is not null && KubernetesAdoptionPlanning.SelectorHash(selector) != projection.AdoptedSelector ||
+            !acquiring && projection.AdoptedSelector is not null && selector is null)
+            throw new InvalidDataException("Exact retained Deployment selector unavailable.");
         if (prior is not null && (prior.Retired != origin!.Retired || prior.Intent.Role != change.Member || prior.Intent.Ownership.Managed != deployment.ManagedIdentity ||
             prior.Intent.Ownership.Owner != deploymentConfirmation.Owner || prior.Intent.Ownership.Generation != origin!.OriginGeneration))
             throw new InvalidDataException("Named companion origin differs.");
@@ -134,12 +142,11 @@ internal static class NamedNetworkChanges
         var selected = retiring ? before : after;
         var services = selected.Services.Select(item => new NamedServiceProof("service:" + item.Key, KubernetesAdoptionPlanning.ServiceTarget(selected, item.Headless, item))).ToArray();
         var routes = selected.Ingresses.Select(item => new NamedIngressProof("ingress:" + item.Key, KubernetesAdoptionPlanning.Routes(selected, item))).ToArray();
-        var proof = baseline with
-        {
-            Objects = [new("deployment", "apps", "Deployment", deploymentConfirmation.Name, deploymentConfirmation.Uid, AdoptionObjectAction.Update), exact],
-            NamedServices = services,
-            NamedIngresses = routes
-        };
+        var proof = new KubernetesAdoptionProof(2, confirmedIntent.Component, confirmedIntent.Workload, deploymentConfirmation.Binding,
+            deploymentConfirmation.Namespace, confirmedIntent.Placement, confirmedIntent.PlacementRevision,
+            [new("deployment", "apps", "Deployment", deploymentConfirmation.Name, deploymentConfirmation.Uid, AdoptionObjectAction.Update), exact],
+            confirmed, confirmed, null, null, selector, [], selected.Settings.Ingress!.ClassName, selected.Settings.Ingress.TlsSecret,
+            selected.Declaration.Documents.Select(item => item.Value).Order(StringComparer.Ordinal).ToArray(), [], false, false, services, routes);
         var priorOrigin = prior is null ? null : new NamedCompanionOrigin(prior.Uid, prior.Intent.Ownership, prior.Network,
             prior.Intent.Baseline.NamedServices?.SingleOrDefault(item => item.Role == change.Member)?.ExclusiveSelector,
             prior.Intent.Baseline.NamedIngresses?.SingleOrDefault(item => item.Role == change.Member)?.Routes);
@@ -170,7 +177,13 @@ internal static class NamedNetworkChanges
     {
         if (expected.Delta == frozen.Delta && expected.Previous == frozen.Previous && expected.Transition == frozen.Transition && expected.Member == frozen.Member &&
             expected.TargetName == frozen.TargetName && expected.TargetIdentity == frozen.TargetIdentity && expected.RequiresHandoff == frozen.RequiresHandoff &&
-            (expected.Dependencies ?? []).SequenceEqual(frozen.Dependencies ?? [])) return expected;
+            (expected.Dependencies ?? []).SequenceEqual(frozen.Dependencies ?? []))
+        {
+            if (expected.Delta.Format == LifecycleFormat && JsonSerializer.Deserialize(expected.Delta.Json, NamedNetworkUpdateJson.Default.NamedNetworkLifecycle) is { } lifecycle &&
+                lifecycle.Deployment.Projection.AdoptedSelector is not null && lifecycle.Proof.SelectorLabels is null)
+                throw new InvalidDataException("Observed Deployment selector unavailable.");
+            return expected;
+        }
         if (expected.Member != frozen.Member || expected.Previous != frozen.Previous || expected.Transition != frozen.Transition || expected.TargetName != frozen.TargetName || !(expected.Dependencies ?? []).SequenceEqual(frozen.Dependencies ?? []) ||
             expected.Delta.Format != LifecycleFormat || frozen.Delta.Format != LifecycleFormat || expected.Transition != WorkloadCompanionTransition.Acquire)
             throw new InvalidDataException("Frozen companion transition differs.");
@@ -186,12 +199,18 @@ internal static class NamedNetworkChanges
         if (service is not null && (pureService is null || !KubernetesAdoptionPlanning.SameServicePorts(service.Service.Ports, pureService.Service.Ports, workload) ||
             observed.Target.Action == AdoptionObjectAction.Adopt && !KubernetesAdoptionPlanning.ValidNetwork(service.Service, draft.Service!.Headless)))
             throw new InvalidDataException("Observed Service network differs.");
+        var selector = observed.Proof.SelectorLabels;
+        if ((selector is null) != (draft.Deployment.Projection.AdoptedSelector is null) ||
+            selector is not null && KubernetesAdoptionPlanning.SelectorHash(selector) != draft.Deployment.Projection.AdoptedSelector ||
+            draft.Proof.SelectorLabels is { } expectedSelector && (selector is null || !expectedSelector.SequenceEqual(selector)))
+            throw new InvalidDataException("Observed Deployment selector differs.");
         var normalized = observed with
         {
             Target = draft.Target,
             Proof = observed.Proof with
             {
                 Objects = [observed.Proof.Objects.Single(item => item.Role == "deployment"), draft.Target],
+                SelectorLabels = draft.Proof.SelectorLabels,
                 NamedServices = observed.Proof.NamedServices?.Select(item => item.Role == expected.Member ? pureService! : item).ToArray()
             }
         };
@@ -228,6 +247,15 @@ internal static class NamedNetworkChanges
             var target = delta.Target;
             var acquisition = delta.Action == NamedNetworkAction.Create;
             var proof = delta.Proof;
+            if (receipt.Projection.AdoptedSelector is { } selectorHash)
+            {
+                var labels = deployment.Spec.Selector.MatchLabels?.ToImmutableSortedDictionary(StringComparer.Ordinal)
+                    ?? throw new InvalidDataException("Observed Deployment selector unavailable.");
+                if (labels.IsEmpty || KubernetesAdoptionPlanning.SelectorHash(labels) != selectorHash ||
+                    proof.SelectorLabels is { } expectedLabels && !expectedLabels.SequenceEqual(labels))
+                    throw new InvalidDataException("Observed Deployment selector differs.");
+                proof = proof with { SelectorLabels = labels };
+            }
             if (target.Kind == "Service")
             {
                 var live = await Optional(() => client.CoreV1.ReadNamespacedServiceAsync(target.Name, scope, cancellationToken: token));

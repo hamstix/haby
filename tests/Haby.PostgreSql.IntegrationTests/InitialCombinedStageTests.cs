@@ -60,11 +60,14 @@ public sealed partial class DurableDeploymentPlanningTests
         var revision = await ImportUpdate(restarted, envelope);
         var planner = restarted.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var plan = await planner.CreateDirectPlanAsync(scenario.Environment, revision,
-            new DeploymentPrecondition.ExpectedGeneration(scenario.Commit.Generation), "operator",
-            restarted.GetServices<IInternalActionHandler>().ToArray(), default, correctiveDeployment: scenario.Commit.DeploymentId);
+            null, "operator", restarted.GetServices<IInternalActionHandler>().ToArray(), default, supersede: true);
         Assert.Equal(DurablePlanStatus.Planned, plan.Status);
-        Assert.Null(plan.Plan!.Graph.Correction!.Document.LastApplied);
-        Assert.Equal(original, plan.Plan.Graph.Correction.Document.ResourceProof);
+
+        var transition = Assert.IsType<WorkloadUpdateInventory>(plan.Plan!.Graph.WorkloadUpdate).Document;
+        Assert.Null(transition.Applied);
+        var pendingOrigin = Assert.IsType<WorkloadIncompleteSupersession>(transition.SupersededIncomplete);
+        Assert.Equal(resources.Progress.ResourcesReady!.Id, pendingOrigin.Checkpoint);
+        Assert.Equal(ResourcesReadyCheckpointCodec.Hash(original), pendingOrigin.CheckpointHash);
         var reused = Assert.Single(plan.Plan.Graph.ReusedResources);
         Assert.Equal(scenario.Commit.Generation.Value, reused.SourceGeneration);
         Assert.Equal(resources.Progress.ResourcesReady!.Resources.Single().ManagementId, reused.ManagementId);
@@ -73,6 +76,10 @@ public sealed partial class DurableDeploymentPlanningTests
         var ready = await BatchFacade(restarted, scenario, ConfiguredActions(restarted, deployment, identity), deployment, identity)
             .WaitAsync(scenario.Commit.DeploymentId, scenario.Commit.Generation, "complete-combined", "operator", new(MaximumRounds: 1), null, default);
         Assert.True(ready.CurrentReady); Assert.True(ready.CurrentApplied, ready.CompletionReason);
+        var handlers = restarted.GetServices<IInternalActionHandler>().ToArray();
+        Assert.Equal(DurablePlanCurrentStatus.PlanStale, await planner.CheckOperatorPlanAsync(plan.Plan.Id, handlers, default));
+        var committer = (PostgreSqlDurableDesiredStateCommitter)restarted.GetRequiredService<IDurableDesiredStateCommitter>();
+        Assert.IsType<DurableCommitResult.PlanStale>(await committer.CommitDirectPlanAsync(plan.Plan.Id, "operator", default, handlers));
         await using (var completed = await restarted.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
         {
             Assert.Equal(scenario.Commit.Generation.Value, (await completed.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);

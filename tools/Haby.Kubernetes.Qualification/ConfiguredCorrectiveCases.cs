@@ -218,51 +218,11 @@ internal static class ConfiguredCorrectiveCases
             return result is ImportApplicationManifestResult.Succeeded succeeded ? succeeded.ManifestRevisionRef :
                 throw new InvalidOperationException("Configured corrective manifest refused.");
         }
-        async Task<string> SelectProfile(ManifestRevisionRef manifestRevision, int revision, string value, string? expectedToken)
-        {
-            var profile = new JsonObject
+        Task<string> SelectProfile(ManifestRevisionRef manifestRevision, int revision, string value, string? expectedToken) =>
+            AssignProfileAsync(client, environment, envelope, manifestRevision, ProfileId, revision, new JsonObject
             {
-                ["apiVersion"] = "haby.dev/v1alpha1",
-                ["kind"] = "ConfigurationProfile",
-                ["metadata"] = new JsonObject { ["id"] = ProfileId, ["revision"] = revision },
-                ["spec"] = new JsonObject
-                {
-                    ["staticContributions"] = new JsonObject
-                    {
-                        ["literal"] = new JsonObject
-                        { ["documentRef"] = "settings", ["path"] = "/" + ProfileProperty, ["value"] = value }
-                    }
-                }
-            };
-            var imported = await client.ImportProfileAsync(new() { Payload = ByteString.CopyFromUtf8(profile.ToJsonString()) }, cancellationToken: token);
-            if (imported.Status != ProfileStatus.Created)
-                throw new InvalidOperationException("Configured corrective Profile revision refused.");
-            var application = envelope["manifest"]!["metadata"]!["id"]!.GetValue<string>();
-            var assignment = new JsonObject
-            {
-                ["apiVersion"] = "haby.dev/v1alpha1",
-                ["kind"] = "ConfigurationProfileAssignment",
-                ["spec"] = new JsonObject
-                {
-                    ["target"] = new JsonObject { ["kind"] = "component", ["applicationId"] = application, ["componentRef"] = "api" },
-                    ["decisions"] = new JsonArray(new JsonObject
-                    { ["kind"] = "use", ["profileRef"] = new JsonObject { ["profileId"] = ProfileId, ["revision"] = revision } })
-                }
-            };
-            var request = new ApplyProfileAssignmentRequest { Environment = environment,
-                ApplicationVersion = envelope["applicationVersion"]!.GetValue<string>(), Payload = ByteString.CopyFromUtf8(assignment.ToJsonString()) };
-            if (expectedToken is null) request.ExpectedAbsence = true;
-            else request.ExpectedConcurrencyToken = expectedToken;
-            var result = await client.ApplyProfileAssignmentAsync(request, cancellationToken: token);
-            if (result.Status != (expectedToken is null ? ProfileAssignmentStatus.Created : ProfileAssignmentStatus.Updated) ||
-                result.Assignment is not { } state || state.Target.Kind != "component" || state.Target.ApplicationId != application ||
-                state.Target.ComponentRef != "api" || state.Decisions.Count != 1 || state.Decisions[0].ProfileId != ProfileId ||
-                state.Decisions[0].UseRevision != revision || string.IsNullOrEmpty(state.ConcurrencyToken) || state.ConcurrencyToken == expectedToken ||
-                state.CheckedRevision?.ApplicationRecordId != manifestRevision.ApplicationRecordId.ToString() ||
-                state.CheckedRevision.RevisionNumber != manifestRevision.RevisionNumber.Value)
-                throw new InvalidOperationException("Configured corrective component assignment CAS differs.");
-            return state.ConcurrencyToken;
-        }
+                ["literal"] = new JsonObject { ["documentRef"] = "settings", ["path"] = "/" + ProfileProperty, ["value"] = value }
+            }, expectedToken, token);
         var firstRevision = await Import();
         var profileToken = profileOnly ? await SelectProfile(firstRevision, 1, PreviousLiteral, null) : null;
         var plan = await client.CreatePlanAsync(new()
@@ -392,8 +352,7 @@ internal static class ConfiguredCorrectiveCases
             documentOnly ? MatchesDocumentPlan(member, previous, image, beforeTemplate, afterTemplate) : MatchesRolloutPlan(member, previous, image);
         var fixedRevision = profileOnly ? firstRevision : await Import();
         using var plannedCorrection = await cli("planned", ["plan", "create", fixedRevision.ApplicationRecordId.ToString(),
-            fixedRevision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--corrective-deployment", original.DeploymentId,
-            "--expected-generation", original.Generation.ToString(CultureInfo.InvariantCulture)]);
+            fixedRevision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--supersede"]);
         var correctivePlan = plannedCorrection.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
         var planId = correctivePlan.GetProperty("planId"u8).GetString()!;
         var proof = correctivePlan.GetProperty("correction"u8);
@@ -536,12 +495,15 @@ internal static class ConfiguredCorrectiveCases
         var receipt = DeploymentIntents.DecodeReceipt(current.Payload);
         var runtimeBinding = await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.ManagedWorkloadId == current.ManagedWorkloadId, token);
         var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == id && x.Generation == acceptedGeneration, token);
+        var transition = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document;
+        var originalResourceProof = transition?.SupersededIncomplete is { } pending
+            ? await DirectResourceAdmission.ReadIncompleteCheckpointAsync(verify, id, transition.ReplacedDesiredGeneration!.Value, pending, token) : null;
         var after = await admin.AppsV1.ReadNamespacedDeploymentAsync(receipt.Name, receipt.Namespace, cancellationToken: token);
         if (receipt.Uid != previous.Uid || receipt.Projection.Image != image ||
             !MatchesRolloutProjection(after, receipt, documentOnly ? InitialReplicas : CorrectedReplicas,
                 documentOnly ? InitialMinReadySeconds : CorrectedMinReadySeconds,
                 documentOnly ? InitialRolloutSeconds : CorrectedRolloutSeconds, requireReady: true) ||
-            DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof != resourceProof ||
+            originalResourceProof?.Row.EvidenceJson != resourceProof ||
             await verify.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == id && x.Generation == original.Generation && x.Stage == "RetirementCompleted", token) ||
             await verify.ResourceManagement.CountAsync(x => x.Deployment == id && x.Resource == "db" && x.SourceGeneration == original.Generation, token) != 1 ||
             await ReadDatabaseOid() != originalDatabaseOid)
@@ -702,5 +664,49 @@ internal static class ConfiguredCorrectiveCases
             command.Parameters.AddWithValue("database", databaseName); command.Parameters.AddWithValue("owner", systemRole);
             return await command.ExecuteScalarAsync(token) is uint oid ? oid : throw new InvalidOperationException("Actual owned database evidence unavailable.");
         }
+    }
+
+    internal static async Task<string> AssignProfileAsync(ManifestOperator.ManifestOperatorClient client, string environment,
+        JsonNode envelope, ManifestRevisionRef manifestRevision, string profileId, int revision,
+        JsonObject contributions, string? expectedToken, CancellationToken token)
+    {
+        var profile = new JsonObject
+        {
+            ["apiVersion"] = "haby.dev/v1alpha1",
+            ["kind"] = "ConfigurationProfile",
+            ["metadata"] = new JsonObject { ["id"] = profileId, ["revision"] = revision },
+            ["spec"] = new JsonObject
+            {
+                ["staticContributions"] = contributions
+            }
+        };
+        var imported = await client.ImportProfileAsync(new() { Payload = ByteString.CopyFromUtf8(profile.ToJsonString()) }, cancellationToken: token);
+        if (imported.Status != ProfileStatus.Created)
+            throw new InvalidOperationException("Configured Profile revision refused.");
+        var application = envelope["manifest"]!["metadata"]!["id"]!.GetValue<string>();
+        var assignment = new JsonObject
+        {
+            ["apiVersion"] = "haby.dev/v1alpha1",
+            ["kind"] = "ConfigurationProfileAssignment",
+            ["spec"] = new JsonObject
+            {
+                ["target"] = new JsonObject { ["kind"] = "component", ["applicationId"] = application, ["componentRef"] = "api" },
+                ["decisions"] = new JsonArray(new JsonObject
+                { ["kind"] = "use", ["profileRef"] = new JsonObject { ["profileId"] = profileId, ["revision"] = revision } })
+            }
+        };
+        var request = new ApplyProfileAssignmentRequest { Environment = environment,
+            ApplicationVersion = envelope["applicationVersion"]!.GetValue<string>(), Payload = ByteString.CopyFromUtf8(assignment.ToJsonString()) };
+        if (expectedToken is null) request.ExpectedAbsence = true;
+        else request.ExpectedConcurrencyToken = expectedToken;
+        var result = await client.ApplyProfileAssignmentAsync(request, cancellationToken: token);
+        if (result.Status != (expectedToken is null ? ProfileAssignmentStatus.Created : ProfileAssignmentStatus.Updated) ||
+            result.Assignment is not { } state || state.Target.Kind != "component" || state.Target.ApplicationId != application ||
+            state.Target.ComponentRef != "api" || state.Decisions.Count != 1 || state.Decisions[0].ProfileId != profileId ||
+            state.Decisions[0].UseRevision != revision || string.IsNullOrEmpty(state.ConcurrencyToken) || state.ConcurrencyToken == expectedToken ||
+            state.CheckedRevision?.ApplicationRecordId != manifestRevision.ApplicationRecordId.ToString() ||
+            state.CheckedRevision.RevisionNumber != manifestRevision.RevisionNumber.Value)
+            throw new InvalidOperationException("Configured component assignment CAS differs.");
+        return state.ConcurrencyToken;
     }
 }

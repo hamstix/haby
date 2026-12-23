@@ -276,7 +276,19 @@ public sealed partial class CliLoopbackTests
         reply.Progress.Completed = 1;
         reply.Progress.Nodes[0].Operation.State = OperationState.Succeeded;
         reply.Progress.ResourcesReady = ResourceCheckpoint();
+        // GetGeneration is outside the live execution scope, including for previously submitted Workloads.
+        reply.Progress.DeploymentId = AdmittedExecutionId;
+        reply.Progress.Nodes[0].Operation.Key.DeploymentId = AdmittedExecutionId;
+        Assert.False(reply.Progress.RequiresSeparateWorkloadAdvance);
+        Assert.Equal(reply.Progress.ResourcesReady.CheckpointId, GenerationPresentation.Progress(reply.Progress)!.ResourcesReady!.CheckpointId);
         Assert.Throws<InvalidDataException>(() => GenerationPresentation.Exit(reply));
+        reply.Progress.ResourcesReady.FormatVersion = 1;
+        Assert.Throws<InvalidDataException>(() => GenerationPresentation.Progress(reply.Progress));
+        reply.Progress.ResourcesReady = ResourceCheckpoint();
+        reply.Progress.Nodes.Clear();
+        reply.Progress.Completed = reply.Progress.Total = 0;
+        reply.Progress.ResourcesReady.ActiveResources = reply.Progress.ResourcesReady.OriginalResults = 0;
+        Assert.NotNull(GenerationPresentation.Progress(reply.Progress)!.ResourcesReady);
     }
 
     [Theory]

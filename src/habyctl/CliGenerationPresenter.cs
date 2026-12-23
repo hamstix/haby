@@ -96,7 +96,18 @@ internal static class GenerationPresentation
 
     private static void ValidateSupersession(GenerationProgress p)
     {
-        if (p.HasSupersededByGeneration && (p.SupersededByGeneration <= p.Generation || p.SupersededByGeneration > p.DesiredGeneration || p.ResourcesReady is not null))
+        if (!p.HasSupersededByGeneration) return;
+        // A Workload handoff can supersede an exact completed Resource stage before Applied.
+        if (p.Generation <= 0 || p.SupersededByGeneration <= p.Generation || p.SupersededByGeneration > p.DesiredGeneration ||
+            p.ResourcesReady is { } ready && (!Guid.TryParseExact(p.DeploymentId, "D", out var deployment) || deployment == Guid.Empty || p.ConfigurationOnly ||
+                p.Completed != p.Total || p.Nodes.Count != p.Total || p.HasStoppedOperationId ||
+                p.Nodes.Any(n => n.Operation?.State != OperationState.Succeeded || n.Operation.Key is not { } key ||
+                    key.DeploymentId != p.DeploymentId || key.Generation != p.Generation) ||
+                ready.FormatVersion != 2 || !Guid.TryParseExact(ready.CheckpointId, "D", out var id) || id == Guid.Empty ||
+                string.IsNullOrEmpty(ready.InputFingerprint) || !DateTimeOffset.TryParse(ready.ConfirmedAtUtc, out _) ||
+                ready.ActiveResources < 0 || ready.ActiveResources > (long)p.Total + p.ReusedResources ||
+                ready.RetainedResources != p.RetainedResources || ready.RetainedResources < 0 ||
+                ready.OriginalResults < 0 || ready.ActiveResources > 0 && ready.OriginalResults == 0))
             throw new InvalidDataException("Invalid superseded generation snapshot.");
     }
 

@@ -20,7 +20,7 @@ public sealed partial class ManifestCatalogDbContext
         });
         model.Entity<ManagedWorkloadRow>(e =>
         {
-            e.ToTable("managed_workloads");
+            e.ToTable("managed_workloads", table => table.HasCheckConstraint("CK_managed_workload_acquisition", "octet_length(initial_acquisition_json) BETWEEN 4 AND 16384 AND jsonb_typeof(initial_acquisition_json::jsonb) IN ('null', 'object')"));
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasColumnName("id");
             e.Property(x => x.DeploymentId).HasColumnName("deployment_id");
@@ -32,6 +32,7 @@ public sealed partial class ManifestCatalogDbContext
             e.Property(x => x.TargetContract).HasColumnName("target_contract").HasMaxLength(128);
             e.Property(x => x.TargetFormat).HasColumnName("target_format");
             e.Property(x => x.TargetPayload).HasColumnName("target_payload").HasMaxLength(16384);
+            e.Property(x => x.InitialAcquisitionJson).HasColumnName("initial_acquisition_json");
             e.HasIndex(x => new { x.DeploymentId, x.Component, x.Workload }).IsUnique();
             e.HasOne<ApplicationDeploymentRow>().WithMany().HasForeignKey(x => x.DeploymentId).OnDelete(DeleteBehavior.Restrict);
             e.HasOne<EnvironmentRow>().WithMany().HasForeignKey(x => x.EnvironmentId).OnDelete(DeleteBehavior.Restrict);
@@ -95,6 +96,7 @@ internal sealed class ManagedWorkloadRow
     public required string TargetContract { get; set; }
     public int TargetFormat { get; set; }
     public required string TargetPayload { get; set; }
+    public required string InitialAcquisitionJson { get; set; }
 }
 internal sealed class OwnedObjectRow
 {

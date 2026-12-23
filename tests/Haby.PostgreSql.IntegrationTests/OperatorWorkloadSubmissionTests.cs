@@ -139,13 +139,14 @@ public sealed partial class DurableDeploymentPlanningTests
             var nextRevision = ManifestRevisionRef.Create(ApplicationRecordId.Parse(revised.ApplicationRecordId),
                 ManifestRevisionNumber.Create(revised.RevisionNumber));
             var nextPlan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, nextRevision,
-                new DeploymentPrecondition.ExpectedGeneration(pending.Generation), "planner", handlers, default,
-                corrective ? accepted.DeploymentId : null)).Plan);
+                corrective ? null : new DeploymentPrecondition.ExpectedGeneration(pending.Generation), "planner", handlers, default,
+                supersede: corrective)).Plan);
             if (corrective)
             {
-                var original = Assert.IsType<CorrectiveInventory>(nextPlan.Graph.Correction).Document;
-                Assert.Equal(source.PlanId, original.OriginalPlan);
-                Assert.Null(original.LastApplied);
+
+                var original = Assert.IsType<WorkloadUpdateInventory>(nextPlan.Graph.WorkloadUpdate).Document;
+                Assert.Equal(source.PlanId, original.SupersededIncomplete!.Plan);
+                Assert.Null(original.Applied);
             }
             else
             {
@@ -673,8 +674,18 @@ public sealed partial class DurableDeploymentPlanningTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Operator_submit_refuses_missing_or_corrupt_first_receipt_without_accepting_or_dispatching_second(bool corrupt)
+    public Task Operator_submit_refuses_missing_or_corrupt_first_receipt_without_accepting_or_dispatching_second(bool corrupt) =>
+        CheckConfirmedSubmitPrefixAsync(corrupt);
+
+    [Fact]
+    public Task Operator_submit_resumes_exact_confirmed_prefix_on_independent_Host() => CheckConfirmedSubmitPrefixAsync(null);
+
+    [Fact]
+    public Task Operator_submit_recovery_recaptures_concurrent_pending_suffix() => CheckConfirmedSubmitPrefixAsync(null, race: true);
+
+    private async Task CheckConfirmedSubmitPrefixAsync(bool? corrupt, bool race = false)
     {
+        var audit = new SupersededGenerationReads();
         var deployment = new ConfiguredSubmissionFixture();
         var identity = new IdentityFixture();
         var interrupt = true;
@@ -691,12 +702,22 @@ public sealed partial class DurableDeploymentPlanningTests
                 connection = read.Database.GetConnectionString()!;
             }
             IInternalActionHandler[] handlers = [deployment, identity];
-            await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"],
-                collection => collection.AddSingleton<InternalDurableActions>(p => new(p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
-                    handlers, p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(),
-                    p.GetRequiredService<DurableActionAdmission>(), p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
-                    fault: point => { if (point == InternalActionFault.AfterCompletionCommit && interrupt) { interrupt = false; throw new IOException("Controlled confirmed-prefix interruption."); } },
-                    configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>())));
+            Microsoft.AspNetCore.Builder.WebApplication BuildSubmitHost(Action<InternalActionFault>? fault = null, SupersededGenerationReads? probe = null) =>
+                OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"], collection =>
+                {
+                    if (probe is not null) collection.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(probe));
+                    collection.AddSingleton<InternalDurableActions>(p => new(p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
+                        handlers, p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(),
+                        p.GetRequiredService<DurableActionAdmission>(), p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
+                        fault: fault, configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>()));
+                });
+            var interruption = race ? InternalActionFault.AfterExternalResult : InternalActionFault.AfterCompletionCommit;
+            await using var host = BuildSubmitHost(point =>
+            {
+                if (point != interruption || !interrupt) return;
+                interrupt = false;
+                throw new IOException("Controlled first Workload interruption.");
+            });
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);
@@ -722,15 +743,156 @@ public sealed partial class DurableDeploymentPlanningTests
             var progress = (await client.GetGenerationAsync(request)).WorkloadSubmission;
             Assert.Equal(request.DeploymentId, progress.DeploymentId);
             Assert.Equal(request.Generation, progress.Generation);
-            Assert.Equal("confirmed", progress.Members.Single(x => x.Workload == "main").Submission);
+            Assert.Equal(race ? "uncertain" : "confirmed", progress.Members.Single(x => x.Workload == "main").Submission);
             Assert.Equal("notAttempted", progress.Members.Single(x => x.Workload == "z-last").Submission);
             Assert.Equal(1, deployment.Writes);
+            if (corrupt is null)
+            {
+                string confirmedOperation;
+                Guid? originalAttempt;
+                await using (var read = await factory.CreateDbContextAsync())
+                {
+                    var first = await read.ActionIntents.AsNoTracking().SingleAsync();
+                    confirmedOperation = first.OperationId;
+                    originalAttempt = (await read.DurableOperations.AsNoTracking().SingleAsync(row => row.OperationId == confirmedOperation)).CurrentAttemptId;
+                }
+                await using var independent = BuildSubmitHost(probe: audit);
+                await OperatorTestCredentials.StartWithIssuedOperatorAsync(independent);
+                using var secondChannel = GrpcChannel.ForAddress(independent.Urls.Single());
+                var second = OperatorTestCredentials.Client(secondChannel);
+                audit.PartialSubmitOperation = confirmedOperation;
+                WorkloadSubmissionReply resumed;
+                Guid? peerAttempt = null;
+                try
+                {
+                    if (!race) resumed = await second.SubmitGenerationAsync(request);
+                    else
+                    {
+                        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        var observations = 0;
+                        deployment.BeforeObserve = async token =>
+                        {
+                            if (Interlocked.Increment(ref observations) != 1) return;
+                            entered.TrySetResult();
+                            await release.Task.WaitAsync(token);
+                        };
+                        var firstResume = second.SubmitGenerationAsync(request).ResponseAsync;
+                        try
+                        {
+                            await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                            await using var peer = BuildSubmitHost(point =>
+                            {
+                                if (point == InternalActionFault.AfterExternalResult) throw new IOException("Controlled later Workload interruption.");
+                            });
+                            await OperatorTestCredentials.StartWithIssuedOperatorAsync(peer);
+                            using var peerChannel = GrpcChannel.ForAddress(peer.Urls.Single());
+                            var competing = OperatorTestCredentials.Client(peerChannel);
+                            var interrupted = await competing.SubmitGenerationAsync(request);
+                            Assert.Equal("unavailable", interrupted.Outcome);
+                            Assert.Equal("storage-unavailable", interrupted.Reason);
+                            Assert.True(interrupted.RequiresInspection);
+                            Assert.Equal(2, deployment.Writes);
+                            await using var verifyPeer = await factory.CreateDbContextAsync();
+                            var later = await verifyPeer.ActionIntents.AsNoTracking().SingleAsync(row => row.LocalId == "z-last");
+                            var marked = await verifyPeer.DurableOperations.AsNoTracking().SingleAsync(row => row.OperationId == later.OperationId);
+                            Assert.Equal("Dispatching", marked.State);
+                            peerAttempt = marked.CurrentAttemptId;
+                            Assert.NotNull(peerAttempt);
+                            Assert.Equal(1, marked.AttemptNumber);
+                        }
+                        finally
+                        {
+                            deployment.BeforeObserve = null;
+                            release.TrySetResult();
+                            await firstResume;
+                        }
+                        resumed = await firstResume;
+                    }
+                }
+                finally { audit.PartialSubmitOperation = null; }
+                Assert.Equal("submitted", resumed.Outcome);
+                Assert.Equal(2, deployment.Writes);
+                Assert.All(resumed.Progress.Members, member => Assert.Equal("confirmed", member.Submission));
+                Assert.Equal("submitted", (await second.SubmitGenerationAsync(request)).Outcome);
+                Assert.Equal(2, deployment.Writes);
+                await using var restored = await factory.CreateDbContextAsync();
+                var workloadIds = await restored.ActionIntents.AsNoTracking().Select(row => row.OperationId).ToArrayAsync();
+                var operations = await restored.DurableOperations.AsNoTracking().Where(row => workloadIds.Contains(row.OperationId)).ToArrayAsync();
+                Assert.Equal(2, operations.Length);
+                Assert.All(operations, operation => Assert.Equal(1, operation.AttemptNumber));
+                Assert.Equal(originalAttempt, operations.Single(operation => operation.OperationId == confirmedOperation).CurrentAttemptId);
+                Assert.Single(await restored.GenerationStageCheckpoints.AsNoTracking().Where(row => row.Stage == "WorkloadsSubmitted").ToArrayAsync());
+                Assert.True(audit.PartialSubmitCommands > 0);
+                if (race)
+                {
+                    Assert.Equal(peerAttempt, operations.Single(operation => operation.OperationId != confirmedOperation).CurrentAttemptId);
+                    Assert.Equal(3, deployment.Reads);
+                    Assert.Equal(new[] { 2, 1 }, audit.PartialSubmitRecoveryBatchWidths);
+                }
+                else
+                {
+                    Assert.Equal(4, audit.PartialSubmitReceiptQueries);
+                    Assert.Equal(audit.PartialSubmitReceiptQueries, audit.PartialSubmitObservationQueries);
+                    Assert.Equal(0, audit.PartialSubmitProjectionQueries);
+                    Console.WriteLine($"Partial Submit confirmed-prefix audit: commands={audit.PartialSubmitCommands}; exactPrefixReceiptQueries={audit.PartialSubmitReceiptQueries}; exactPrefixObservationQueries={audit.PartialSubmitObservationQueries}.");
+                    Console.WriteLine($"Confirmed prefix read projection state queries={audit.PartialSubmitProjectionQueries}.");
+                }
+                Console.WriteLine($"Exact pending recovery selection queries={audit.PartialSubmitRecoveryQueries}; batch widths={string.Join(",", audit.PartialSubmitRecoveryBatchWidths)}.");
+                Assert.Equal(race ? 2 : 1, audit.PartialSubmitRecoveryQueries);
+                return accepted;
+            }
+            OperationOutputRow originalOutput;
+            var targetDeployment = Guid.Parse(accepted.DeploymentId.ToString());
             await using (var arrange = await factory.CreateDbContextAsync())
             {
-                var first = await arrange.ActionIntents.AsNoTracking().SingleAsync(x => x.LocalId == "main");
+                Assert.StartsWith("haby_plan_", arrange.Database.GetDbConnection().Database, StringComparison.Ordinal);
+                var first = await arrange.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == targetDeployment &&
+                    x.Generation == accepted.Generation.Value && x.LocalId == "main");
                 var output = arrange.OperationOutputs.Where(x => x.DeploymentId == first.DeploymentId && x.Generation == first.Generation && x.OperationId == first.OperationId);
-                if (corrupt) Assert.Equal(1, await output.ExecuteUpdateAsync(x => x.SetProperty(row => row.Payload, "corrupt-confirmation")));
-                else Assert.Equal(1, await output.ExecuteDeleteAsync());
+                originalOutput = await output.AsNoTracking().SingleAsync();
+                var immutable = await Assert.ThrowsAsync<Npgsql.PostgresException>(async () =>
+                {
+                    if (corrupt == true) await output.ExecuteUpdateAsync(x => x.SetProperty(row => row.Payload, "corrupt-confirmation"));
+                    else await output.ExecuteDeleteAsync();
+                });
+                Assert.Equal("P0001", immutable.SqlState);
+            }
+            var faultApplied = false;
+            async Task SetReceiptFault(bool restore)
+            {
+                await using var exact = new Npgsql.NpgsqlConnection(new Npgsql.NpgsqlConnectionStringBuilder(connection) { Pooling = false }.ConnectionString);
+                await exact.OpenAsync();
+                await using var arrange = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(exact).Options);
+                Assert.StartsWith("haby_plan_", exact.Database, StringComparison.Ordinal);
+                Assert.True(await arrange.DeploymentGenerations.AnyAsync(row => row.DeploymentId == targetDeployment &&
+                    row.Generation == accepted.Generation.Value && row.PlanId == Guid.Parse(accepted.PlanId.ToString())));
+                await using (var tx = await arrange.Database.BeginTransactionAsync())
+                {
+                    await arrange.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+                    var output = arrange.OperationOutputs.Where(row => row.DeploymentId == originalOutput.DeploymentId &&
+                        row.Generation == originalOutput.Generation && row.OperationId == originalOutput.OperationId &&
+                        row.Contract == originalOutput.Contract && row.Key == originalOutput.Key);
+                    if (restore && corrupt == true)
+                        Assert.Equal(1, await output.Where(row => row.Payload == "corrupt-confirmation")
+                            .ExecuteUpdateAsync(set => set.SetProperty(row => row.Payload, originalOutput.Payload)));
+                    else if (restore)
+                    {
+                        Assert.False(await output.AnyAsync());
+                        arrange.OperationOutputs.Add(originalOutput);
+                        Assert.Equal(1, await arrange.SaveChangesAsync());
+                    }
+                    else if (corrupt == true)
+                        Assert.Equal(1, await output.Where(row => row.Payload == originalOutput.Payload)
+                            .ExecuteUpdateAsync(set => set.SetProperty(row => row.Payload, "corrupt-confirmation")));
+                    else
+                        Assert.Equal(1, await output.Where(row => row.Payload == originalOutput.Payload).ExecuteDeleteAsync());
+                    await tx.CommitAsync();
+                    faultApplied = !restore;
+                }
+                await using var role = exact.CreateCommand();
+                role.CommandText = "SHOW session_replication_role";
+                Assert.Equal("origin", await role.ExecuteScalarAsync());
             }
             async Task<string[]> Snapshot()
             {
@@ -746,21 +908,31 @@ public sealed partial class DurableDeploymentPlanningTests
                     .. observations.Select(x => $"observation:{x.Id}:{x.Ordinal}:{x.Confirmed}:{x.Actor}"),
                     .. outputs.Select(x => $"output:{x.OperationId}:{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(x.Payload)))}")];
             }
-            var damaged = await Snapshot();
-            Assert.Equal("unknown", (await client.GetGenerationAsync(request)).WorkloadSubmission.Submission);
-            var refused = await client.SubmitGenerationAsync(request);
-            Assert.Equal("stopped", refused.Outcome); Assert.True(refused.RequiresInspection);
-            Assert.Equal("unknown", refused.Progress.Submission);
-            Assert.Equal(1, deployment.Writes); Assert.Equal(0, deployment.ReadinessReads);
-            Assert.Equal(damaged.Order(StringComparer.Ordinal), (await Snapshot()).Order(StringComparer.Ordinal));
-            await using (var verify = await factory.CreateDbContextAsync())
+            var original = await Snapshot();
+            try
             {
-                Assert.Single(await verify.ActionIntents.AsNoTracking().ToArrayAsync());
-                Assert.Single(await verify.ManagedWorkloads.AsNoTracking().ToArrayAsync());
-                Assert.Empty(await verify.ActionIntents.AsNoTracking().Where(x => x.LocalId == "z-last").ToArrayAsync());
-                Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().Where(x => x.Stage == "WorkloadsSubmitted").ToArrayAsync());
-                Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                await SetReceiptFault(restore: false);
+                var damaged = await Snapshot();
+                Assert.Equal("unknown", (await client.GetGenerationAsync(request)).WorkloadSubmission.Submission);
+                var refused = await client.SubmitGenerationAsync(request);
+                Assert.Equal("stopped", refused.Outcome); Assert.True(refused.RequiresInspection);
+                Assert.Equal("unknown", refused.Progress.Submission);
+                Assert.Equal(1, deployment.Writes); Assert.Equal(0, deployment.ReadinessReads);
+                Assert.Equal(damaged.Order(StringComparer.Ordinal), (await Snapshot()).Order(StringComparer.Ordinal));
+                await using (var verify = await factory.CreateDbContextAsync())
+                {
+                    Assert.Single(await verify.ActionIntents.AsNoTracking().ToArrayAsync());
+                    Assert.Single(await verify.ManagedWorkloads.AsNoTracking().ToArrayAsync());
+                    Assert.Empty(await verify.ActionIntents.AsNoTracking().Where(x => x.LocalId == "z-last").ToArrayAsync());
+                    Assert.Empty(await verify.GenerationStageCheckpoints.AsNoTracking().Where(x => x.Stage == "WorkloadsSubmitted").ToArrayAsync());
+                    Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                }
             }
+            finally
+            {
+                if (faultApplied) await SetReceiptFault(restore: true);
+            }
+            Assert.Equal(original.Order(StringComparer.Ordinal), (await Snapshot()).Order(StringComparer.Ordinal));
             return accepted;
         });
     }

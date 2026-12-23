@@ -48,7 +48,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(DurablePlanStatus.PlanInputUnavailable, (await planner.CreateDirectPlanAsync(scenario.Environment, revision,
             precondition, "operator", handlers, default)).Status);
         ValueTask<DurablePlanResult> Propose(string actor) => planner.CreateDirectPlanAsync(scenario.Environment, revision,
-            precondition, actor, handlers, default, correctiveDeployment: scenario.Commit.DeploymentId);
+            null, actor, handlers, default, supersede: true);
         var planned = await Propose("first-actor");
         Assert.Equal(DurablePlanStatus.Planned, planned.Status);
         var alternative = Assert.IsType<DurablePlan>((await Propose("second-actor")).Plan);
@@ -56,31 +56,37 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(planned.Plan.Fingerprint, alternative.Fingerprint);
         Assert.Equal("first-actor", planned.Plan.ActorId);
         Assert.Equal("second-actor", alternative.ActorId);
-        var plan = planned.Plan!; var captured = plan.Graph.Correction!.Document;
-        Assert.Equal(scenario.Commit.Generation.Value, captured.ExpectedDesired);
-        Assert.Equal(initial ? null : (long?)1, captured.LastApplied);
-        Assert.Equal(beforeProof, captured.ResourceProof);
-        Assert.Equal(scenario.Commit.PlanId.ToString(), captured.OriginalPlan.ToString());
-        Assert.Equal("ConfirmedOwned", captured.Members.Single(x => x.Component == "api").State);
-        Assert.NotNull(captured.Members.Single(x => x.Component == "api").Attempt);
-        Assert.Equal("deployment-uid", captured.Members.Single(x => x.Component == "api").Confirmation!.Identity);
-        Assert.Equal("registry.example/app:v1", captured.Members.Single(x => x.Component == "api").Confirmation!.Image);
+        var plan = planned.Plan!;
+
+        var captured = Assert.IsType<WorkloadUpdateInventory>(plan.Graph.WorkloadUpdate).Document;
+        var pendingOrigin = Assert.IsType<WorkloadIncompleteSupersession>(captured.SupersededIncomplete);
+        Assert.Equal(scenario.Commit.Generation.Value, captured.ReplacedDesiredGeneration);
+        Assert.Equal(initial ? null : (long?)1, captured.Applied?.Generation);
+        Assert.Equal(initial ? null : (WorkloadAppliedBaselineKind?)WorkloadAppliedBaselineKind.ResourceOnly, captured.Applied?.Kind);
+        var checkpoint = ResourcesReadyCheckpointCodec.Decode(beforeProof);
+        Assert.Equal(checkpoint.Id, pendingOrigin.Checkpoint);
+        Assert.Equal(ResourcesReadyCheckpointCodec.Hash(beforeProof), pendingOrigin.CheckpointHash);
+        Assert.Equal(scenario.Commit.PlanId.ToString(), pendingOrigin.Plan.ToString());
+        var confirmed = captured.Members.Single(x => x.Component == "api");
+        Assert.NotEqual(Guid.Empty, confirmed.Attempt);
+        Assert.Equal("deployment-uid", confirmed.ConfirmedExisting!.Confirmation.Identity);
+        Assert.Equal("registry.example/app:v1", confirmed.ConfirmedExisting.Confirmation.Image);
         if (mixed)
         {
-            var pending = captured.Members.Single(x => x.Component == "worker");
-            Assert.Equal("NeverConfirmedInitialCreate", pending.State); Assert.Null(pending.Attempt); Assert.Null(pending.ReceiptHash);
+            var pending = Assert.Single(pendingOrigin.InitialMembers, x => x.Component == "worker");
+            Assert.True(pending.AdmittedGeneration is null || pending.AdmittedGeneration == scenario.Commit.Generation.Value);
         }
-        Assert.Equal(mixed ? 4 : 2, captured.Publications.Length);
+        Assert.Equal(mixed ? 4 : 2, captured.ObsoletePublications.Length);
         Assert.Equal(initial ? 0 : 1, plan.Graph.ReusedResources.Count);
         Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckOperatorPlanAsync(plan.Id, handlers, default));
         await using var restarted = InternalServices(scenario.Connection, scenario.Time);
         var saved = (await restarted.GetRequiredService<IDurableDeploymentPlanner>().FindPlanAsync(plan.Id, default))!;
-        Assert.Equal(plan.Fingerprint, saved.Fingerprint); Assert.Equal(plan.Graph.Correction.Fingerprint, saved.Graph.Correction!.Fingerprint);
+        Assert.Equal(plan.Fingerprint, saved.Fingerprint); Assert.Equal(plan.Graph.WorkloadUpdate!.Fingerprint, saved.Graph.WorkloadUpdate!.Fingerprint);
         Assert.Equal(precondition, saved.Precondition);
         await using (var verify = await contexts.CreateDbContextAsync())
         {
             var owner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
-            Assert.Equal(scenario.Commit.Generation.Value, owner.DesiredGeneration); Assert.Equal(captured.LastApplied, owner.AppliedGeneration);
+            Assert.Equal(scenario.Commit.Generation.Value, owner.DesiredGeneration); Assert.Equal(captured.Applied?.Generation, owner.AppliedGeneration);
             Assert.Equal(beforeOperations, await verify.DurableOperations.CountAsync());
             Assert.False(await verify.DeploymentPlanCommits.AnyAsync(x => x.PlanId == Guid.Parse(plan.Id.ToString())));
             Assert.Equal(beforeProof, (await verify.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Generation == scenario.Commit.Generation.Value && x.Stage == "ResourcesReady")).EvidenceJson);
@@ -99,7 +105,7 @@ public sealed partial class DurableDeploymentPlanningTests
         await using (var verify = await contexts.CreateDbContextAsync())
         {
             var owner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
-            Assert.Equal(scenario.Commit.Generation.Value, owner.DesiredGeneration); Assert.Equal(captured.LastApplied, owner.AppliedGeneration);
+            Assert.Equal(scenario.Commit.Generation.Value, owner.DesiredGeneration); Assert.Equal(captured.Applied?.Generation, owner.AppliedGeneration);
             Assert.Equal(beforeOperations, await verify.DurableOperations.CountAsync());
             Assert.False(await verify.DeploymentPlanCommits.AnyAsync(x => x.PlanId == Guid.Parse(plan.Id.ToString())));
         }
@@ -132,37 +138,84 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.NotNull(await DurableOperationTransitions.BeginAsync(prepare, key, scenario.Time.GetUtcNow(), default, "fixture"));
             await transaction.CommitAsync();
         }
-        if (fault is "missing-proof" or "retirement")
+        GenerationStageCheckpointRow? corrupted = null;
+        var invalidHash = new string('0', 64);
+        try
         {
-            await using var mutate = await contexts.CreateDbContextAsync();
-            var checkpoint = await mutate.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Stage == "ResourcesReady");
-            if (fault == "missing-proof")
-                await mutate.Database.ExecuteSqlInterpolatedAsync($"UPDATE generation_stage_checkpoints SET evidence_fingerprint = {new string('0',64)} WHERE id = {checkpoint.Id}");
-            else
+            if (fault is "missing-proof" or "retirement")
             {
-                mutate.GenerationStageCheckpoints.Add(new() { Id = Guid.CreateVersion7(), DeploymentId = checkpoint.DeploymentId, Generation = checkpoint.Generation,
-                    Stage = "RetirementStarted", FormatVersion = 1, InputFingerprint = checkpoint.InputFingerprint, EvidenceJson = "{}",
-                    EvidenceFingerprint = ResourcesReadyCheckpointCodec.Hash("{}"), ConfirmedAt = scenario.Time.GetUtcNow() });
-                await mutate.SaveChangesAsync();
+                await using var mutate = await contexts.CreateDbContextAsync();
+                var checkpoint = await mutate.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Stage == "ResourcesReady");
+                if (fault == "missing-proof")
+                {
+                    Assert.Equal(ResourcesReadyCheckpointCodec.Hash(checkpoint.EvidenceJson), checkpoint.EvidenceFingerprint);
+                    var immutable = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => mutate.GenerationStageCheckpoints.Where(row => row.Id == checkpoint.Id)
+                        .ExecuteUpdateAsync(set => set.SetProperty(row => row.EvidenceFingerprint, invalidHash)));
+                    Assert.Equal("P0001", immutable.SqlState);
+                    corrupted = checkpoint;
+                    await ChangeFixtureHashAsync(checkpoint, checkpoint.EvidenceFingerprint, invalidHash);
+                }
+                else
+                {
+                    mutate.GenerationStageCheckpoints.Add(new() { Id = Guid.CreateVersion7(), DeploymentId = checkpoint.DeploymentId, Generation = checkpoint.Generation,
+                        Stage = "RetirementStarted", FormatVersion = 1, InputFingerprint = checkpoint.InputFingerprint, EvidenceJson = "{}",
+                        EvidenceFingerprint = ResourcesReadyCheckpointCodec.Hash("{}"), ConfirmedAt = scenario.Time.GetUtcNow() });
+                    await mutate.SaveChangesAsync();
+                }
+            }
+            if (fault != "no-op") envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:corrected";
+            if (fault == "settings") envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["containerName"] = "different";
+            var revision = fault == "no-op" ? scenario.Revision : await ImportUpdate(services, envelope!);
+            var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var handlers = services.GetServices<IInternalActionHandler>().ToArray();
+            ValueTask<DurablePlanResult> Propose(ApplicationDeploymentId deployment, DeploymentGeneration generation) =>
+                planner.CreateDirectPlanAsync(scenario.Environment, revision, new DeploymentPrecondition.ExpectedGeneration(generation),
+                    "operator", handlers, default, correctiveDeployment: deployment);
+            Assert.Equal(DurablePlanStatus.PlanStale, (await Propose(scenario.Commit.DeploymentId,
+                DeploymentGeneration.Create(scenario.Commit.Generation.Value + 1))).Status);
+            Assert.Equal(DurablePlanStatus.PlanStale, (await Propose(ApplicationDeploymentId.New(), scenario.Commit.Generation)).Status);
+            Assert.Equal(DurablePlanStatus.PlanInputUnavailable, (await planner.CreateDirectPlanAsync(scenario.Environment, revision, null, "operator", handlers, default, supersede: true)).Status);
+            await using var verify = await contexts.CreateDbContextAsync();
+            Assert.Empty(await verify.DurablePlans.AsNoTracking().Where(x => x.RevisionNumber == revision.RevisionNumber.Value &&
+                x.DirectExpectedGeneration == scenario.Commit.Generation.Value).ToArrayAsync());
+            var owner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
+            Assert.Null(owner.AppliedGeneration); Assert.Equal(1, owner.DesiredGeneration);
+        }
+        finally
+        {
+            if (corrupted is not null)
+            {
+                await using var verify = await contexts.CreateDbContextAsync();
+                var actual = await verify.GenerationStageCheckpoints.AsNoTracking().SingleAsync(row => row.Id == corrupted.Id);
+                if (actual.EvidenceFingerprint == invalidHash)
+                    await ChangeFixtureHashAsync(corrupted, invalidHash, corrupted.EvidenceFingerprint);
+                var restored = await verify.GenerationStageCheckpoints.AsNoTracking().SingleAsync(row => row.Id == corrupted.Id);
+                Assert.Equal(corrupted.EvidenceFingerprint, restored.EvidenceFingerprint);
+                Assert.Equal(corrupted.EvidenceJson, restored.EvidenceJson);
             }
         }
-        if (fault != "no-op") envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:corrected";
-        if (fault == "settings") envelope!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["containerName"] = "different";
-        var revision = fault == "no-op" ? scenario.Revision : await ImportUpdate(services, envelope!);
-        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-        var handlers = services.GetServices<IInternalActionHandler>().ToArray();
-        ValueTask<DurablePlanResult> Propose(ApplicationDeploymentId deployment, DeploymentGeneration generation) =>
-            planner.CreateDirectPlanAsync(scenario.Environment, revision, new DeploymentPrecondition.ExpectedGeneration(generation),
-                "operator", handlers, default, correctiveDeployment: deployment);
-        Assert.Equal(DurablePlanStatus.PlanStale, (await Propose(scenario.Commit.DeploymentId,
-            DeploymentGeneration.Create(scenario.Commit.Generation.Value + 1))).Status);
-        Assert.Equal(DurablePlanStatus.PlanStale, (await Propose(ApplicationDeploymentId.New(), scenario.Commit.Generation)).Status);
-        Assert.Equal(DurablePlanStatus.PlanInputUnavailable, (await Propose(scenario.Commit.DeploymentId, scenario.Commit.Generation)).Status);
-        await using var verify = await contexts.CreateDbContextAsync();
-        Assert.Empty(await verify.DurablePlans.AsNoTracking().Where(x => x.RevisionNumber == revision.RevisionNumber.Value &&
-            x.DirectExpectedGeneration == scenario.Commit.Generation.Value).ToArrayAsync());
-        var owner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
-        Assert.Null(owner.AppliedGeneration); Assert.Equal(1, owner.DesiredGeneration);
+
+        async Task ChangeFixtureHashAsync(GenerationStageCheckpointRow checkpoint, string before, string after)
+        {
+            await using var db = await contexts.CreateDbContextAsync();
+            await db.Database.OpenConnectionAsync();
+            var catalog = db.Database.GetDbConnection().Database;
+            Assert.StartsWith("haby_plan_", catalog, StringComparison.Ordinal);
+            Assert.Equal(new Npgsql.NpgsqlConnectionStringBuilder(scenario.Connection).Database, catalog);
+            Assert.Equal(Guid.Parse(scenario.Commit.DeploymentId.ToString()), checkpoint.DeploymentId);
+            Assert.True(await db.ApplicationDeployments.AnyAsync(row => row.Id == checkpoint.DeploymentId && row.DesiredGeneration == checkpoint.Generation));
+            await using (var transaction = await db.Database.BeginTransactionAsync())
+            {
+                await db.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+                Assert.Equal(1, await db.GenerationStageCheckpoints.Where(row => row.Id == checkpoint.Id && row.DeploymentId == checkpoint.DeploymentId &&
+                    row.Generation == checkpoint.Generation && row.Stage == "ResourcesReady" && row.EvidenceFingerprint == before && row.EvidenceJson == checkpoint.EvidenceJson)
+                    .ExecuteUpdateAsync(set => set.SetProperty(row => row.EvidenceFingerprint, after)));
+                await transaction.CommitAsync();
+            }
+            await using var role = db.Database.GetDbConnection().CreateCommand();
+            role.CommandText = "SHOW session_replication_role";
+            Assert.Equal("origin", await role.ExecuteScalarAsync());
+        }
     }
 
 }

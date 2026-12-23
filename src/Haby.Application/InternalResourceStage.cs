@@ -13,7 +13,7 @@ internal static class InternalResourceStage
         configuration.Manifest.Spec.Resources.Count == 0 &&
         configuration.Manifest.Spec.Components.Values.Any(c => c.Workloads.Count > 0) &&
         inputs.Providers.Entries.Keys.All(x => x is ProviderInput.Workload) &&
-        (graph.Baseline is null || graph.WorkloadUpdate is not null || graph.Correction is not null) && graph.Nodes.Count == 0 && graph.ReusedResources.Count == 0 && graph.RetainedResources.Count == 0;
+        (graph.Baseline is null || graph.WorkloadUpdate is not null) && graph.Nodes.Count == 0 && graph.ReusedResources.Count == 0 && graph.RetainedResources.Count == 0;
 
     // Only the existing initial Provision graph may precede a first Workload rollout.
     internal static bool IsInitialCreate(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
@@ -48,7 +48,7 @@ internal static class InternalResourceStage
         if (inputs.Configuration is not { } configuration || !configuration.Manifest.Equals(inputs.Providers.Declaration) ||
             !configuration.Manifest.Spec.Components.Values.Any(x => x.Workloads.Count > 0) ||
             graph.Baseline is not null || graph.ReusedResources.Count != 0 || graph.RetainedResources.Count != 0 ||
-            graph.Correction is not null || graph.WorkloadUpdate is not null ||
+            graph.WorkloadUpdate is not null ||
             !graph.Acquisitions.Equals(inputs.Acquisitions) ||
             !ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
                 graph.Nodes.Select(x => x.ResourceId.Value), [])) return false;
@@ -72,7 +72,7 @@ internal static class InternalResourceStage
         IReadOnlyList<WorkloadReferenceRetirement>? reintroductions = null)
     {
         reintroductions ??= graph.WorkloadUpdate?.Document.ReferenceReintroductions;
-        if (reintroductions is not { Count: > 0 } || graph.Baseline is null || graph.Correction is not null ||
+        if (reintroductions is not { Count: > 0 } || graph.Baseline is null ||
             graph.RetainedResources.Count != 0 || graph.ReusedResources.Any(x => x.Reintroduced) ||
             !inputs.Providers.Declaration.Spec.Components.Values.Any(c => c.Workloads.Count > 0)) return false;
         var added = reintroductions.Select(x => x.Resource).ToHashSet(StringComparer.Ordinal);
