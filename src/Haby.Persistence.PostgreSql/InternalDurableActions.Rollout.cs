@@ -33,9 +33,9 @@ internal sealed partial class InternalDurableActions
     {
         await using var db = await contexts.CreateDbContextAsync(token);
         await using var tx = await db.Database.BeginTransactionAsync(token);
-        await DurableAggregateCompletion.LockAsync(db, Guid.Parse(accepted.DeploymentId.ToString()), token);
-        var source = await InternalGenerationAuthority.RequireStageReadAsync(db, accepted, token);
-        var targets = Targets(source, out var retainedWorkloads);
+        var stage = await DurableAggregateCompletion.VerifiedEmptyStage.ReadLockedAsync(db, accepted, resourceAdmission, token);
+        var source = stage.Source;
+        var targets = Targets(source, out var retainedWorkloads, out _);
         var members = resumes ?? targets.Select(x => new RolloutResume(x, Guid.Empty)).ToArray();
         var input = RolloutJson.Encode(new RolloutRequest(resumes is null ? "Observe" : "Resume", actor, options, members, recipientOptions));
         if (Encoding.UTF8.GetByteCount(input) > 131072) throw new InvalidDataException("Observation request too large.");
@@ -54,7 +54,7 @@ internal sealed partial class InternalDurableActions
                 throw new InvalidDataException("Historical completion reference mismatch.");
             return new(new(source, targets, [], historical.Submitted, retainedWorkloads), previous, historical with { Replayed = true }, 0);
         }
-        var set = await CaptureWaitSubmittedAsync(db, source, proof, token);
+        var set = await CaptureWaitSubmittedAsync(db, source, proof, token, stage.Empty);
         if (previous is not null)
         {
             if (previous.InputJson != input) throw publicRequest ? new RolloutRequestConflictException() : new InvalidDataException("Conflicting observation idempotency request.");
@@ -109,7 +109,7 @@ internal sealed partial class InternalDurableActions
             var id = Guid.Parse(accepted.DeploymentId.ToString());
             var graphJson = await db.DeploymentGenerations.AsNoTracking().Where(x => x.DeploymentId == id && x.Generation == accepted.Generation.Value).Select(x => x.GraphJson).SingleAsync(callToken);
             var graph = DurableOperationGraphCodec.Decode(graphJson);
-            updateWait = graph.WorkloadUpdate is not null || graph.Correction is not null;
+            updateWait = graph.WorkloadUpdate is not null;
             if (updateWait) { recipientOptions ??= new(); recipientOptions.Validate(); }
             captureInitial = !updateWait && batch is null && accepted.Generation.Value == 1 &&
                 graph.Acquisitions.WorkloadDependencies is { Members: [var member] } && IsDirectConfirmationRoster(member);
@@ -287,7 +287,13 @@ internal sealed partial class InternalDurableActions
         }
         if (publicRequest || call.UpdateWait)
         {
-            try { await RequireCurrentRuntimeAsync(db, member.Loaded.Context, token, observation: true); }
+            try
+            {
+                var context = member.Loaded.Context;
+                if (context.Key.DeploymentId.ToString() != call.Set.Source.DeploymentId.ToString() || context.Key.Generation.Value != call.Set.Source.Generation)
+                    throw new InvalidDataException("Observation runtime source differs.");
+                await RequireRuntimePermissionsAsync(db, context, token);
+            }
             catch (Exception error) when (error is InvalidDataException or InvalidOperationException)
             { return new(null, false, false, "runtime-authority-unavailable"); }
         }
@@ -338,14 +344,17 @@ internal sealed partial class InternalDurableActions
         RolloutObservation observation, Dictionary<string, Guid> samples, Dictionary<string, RolloutObservation> observations, CancellationToken token, BatchReadBudget? batch = null, WaitFailureTiming? timing = null)
     {
         using var lifecycle = CancellationTokenSource.CreateLinkedTokenSource(token, call.LifecycleToken);
-        // A canceled/non-ready sample only closes its existing reservation under the bounded grace.
-        // It cannot promote readiness or Applied and must not start a new Provider verification.
-        var promote = observation.Outcome == RolloutOutcome.Ready && !lifecycle.IsCancellationRequested;
+        // A partial or non-ready sample only closes its existing reservation. Provider
+        // verification belongs to a complete fresh round, never an earlier ready member.
+        var promote = observation.Outcome == RolloutOutcome.Ready && !lifecycle.IsCancellationRequested &&
+            call.Set.Checkpoint is not null && !samples.ContainsKey(member.Subject) && samples.Count + 1 == call.Set.Targets.Length &&
+            call.Set.Targets.All(subject => subject == member.Subject || samples.ContainsKey(subject) &&
+                observations.TryGetValue(subject, out var previous) && previous.Outcome == RolloutOutcome.Ready);
         if (promote) timing?.MarkClosure(SampleClosurePhase.Promotion);
         using var reuse = !promote
             ? new ResourceReuseValidationResult(ResourceReuseValidationStatus.InputUnavailable)
             : await VerifyReadPromotionAsync(call, lifecycle.Token, token);
-        if (observation.Outcome == RolloutOutcome.Ready && !call.LifecycleToken.IsCancellationRequested) RequireReuse(reuse);
+        if (promote && !call.LifecycleToken.IsCancellationRequested) RequireReuse(reuse);
         WaitReadinessProof? captured = null;
         if (reuse.Status == ResourceReuseValidationStatus.Confirmed && !call.LifecycleToken.IsCancellationRequested &&
             call.PublicWait && call.UpdateWait && batch is null &&
@@ -407,6 +416,12 @@ internal sealed partial class InternalDurableActions
             return new(ResourceReuseValidationStatus.InputUnavailable);
         }
     }
+    private async Task<SubmittedSet> CaptureLockedUpdateAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
+    {
+        var empty = await DurableAggregateCompletion.VerifiedEmptyStage.ReadUpdateClosureAsync(db, source, resourceAdmission, token);
+        return await CaptureWaitSubmittedAsync(db, empty?.Source ?? source, null, token, empty);
+    }
+
     private async Task<RolloutResult?> FinishRoundAsync(ManifestCatalogDbContext db, ObservationCall call, Dictionary<string, Guid> samples,
         Dictionary<string, RolloutObservation> observations, CancellationToken token, ResourceReuseValidationResult verification, WaitFailureTiming? timing = null, WaitReadinessProof? captured = null,
         WaitSubmissionProof? initialProof = null)
@@ -414,9 +429,11 @@ internal sealed partial class InternalDurableActions
         if (call.Set.Checkpoint is null || samples.Count != call.Set.Targets.Length || observations.Count != call.Set.Targets.Length ||
             observations.Values.Any(x => x.Outcome != RolloutOutcome.Ready)) return null;
         timing?.MarkClosure(SampleClosurePhase.Capture);
-        var current = captured is null
-            ? await CaptureWaitSubmittedAsync(db, call.Set.Source, initialProof, token)
-            : await RebindWaitReadinessAsync(db, call, captured, samples, observations, token);
+        var current = captured is not null
+            ? await RebindWaitReadinessAsync(db, call, captured, samples, observations, token)
+            : call.UpdateWait && call.Set.Targets.Length > 0 && initialProof is null
+                ? await CaptureLockedUpdateAsync(db, call.Set.Source, token)
+                : await CaptureWaitSubmittedAsync(db, call.Set.Source, initialProof, token);
         timing?.MarkClosure(SampleClosurePhase.Finish);
         if (current is null) return null;
         if (current.Members.Any(x => call.Set.Members.Single(old => old.Subject == x.Subject).Attempt.Id != x.Attempt.Id)) return null;
@@ -497,7 +514,7 @@ internal sealed partial class InternalDurableActions
             try { _ = publicRequest ? await InternalGenerationAuthority.RequireStageAsync(db, accepted, token) : await InternalGenerationAuthority.RequireStageReadAsync(db, accepted, token); }
             catch (InvalidDataException) when (publicRequest) { throw new RolloutPermissionException(); }
             if (Encoding.UTF8.GetByteCount(input) > 131072) throw new ArgumentException("Resume request too large.");
-            if (publicRequest || DurableOperationGraphCodec.Decode(set.Source.GraphJson) is { } graph && (graph.WorkloadUpdate is not null || graph.Correction is not null))
+            if (publicRequest || DurableOperationGraphCodec.Decode(set.Source.GraphJson) is { } graph && (graph.WorkloadUpdate is not null))
             {
                 try
                 {

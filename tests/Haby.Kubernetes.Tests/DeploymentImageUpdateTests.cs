@@ -56,8 +56,9 @@ public sealed class DeploymentImageUpdateTests
         var target = Target(original, root => Properties(root)["image"]!["members"]!["reference"] = Value("registry.example/app:corrected"));
         var delta = DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(original, target, "corrected", DeploymentIntents.Encode(intent), DeploymentIntents.Encode(receipt)));
         var expected = original.Key.Generation.Value + 1;
+        var physical = new CorrectivePhysicalWorkloadFact(original.Key, original.ManagedIdentity, original.Marker, DeploymentIntents.Encode(intent), DeploymentIntents.Encode(receipt));
         InternalCorrectiveUpdateOrigin? correction = fault == "ordinary" ? null : new(fault == "stale-desired" ? expected + 1 : expected,
-            fault == "invalid-inventory" ? new string('z', 64) : new string('a', 64), fault == "foreign-uid" ? "foreign" : receipt.Uid);
+            fault == "invalid-inventory" ? new string('z', 64) : new string('a', 64), fault == "foreign-uid" ? "foreign" : receipt.Uid, physical);
         var current = original with
         {
             Key = original.Key with { Generation = DeploymentGeneration.Create(expected + 1) },
@@ -270,10 +271,20 @@ public sealed class DeploymentImageUpdateTests
         var intentJson = DeploymentIntents.Encode(intent);
         var receiptJson = DeploymentIntents.Encode(Receipt(intent));
         var adapter = new InternalDeploymentAction(null!);
-        var delta = adapter.CaptureCorrectiveUpdate(current, successor, current.ApplicationVersion, intentJson, receiptJson);
-        var update = JsonSerializer.Deserialize(delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
+        var physical = new CorrectivePhysicalWorkloadFact(current.Key, current.ManagedIdentity, current.Marker, intentJson, receiptJson);
+        var undispatched = current with { Inputs = target };
+        var direct = adapter.CapturePhysicalCorrection(undispatched, successor, current.ApplicationVersion, physical);
+        var update = JsonSerializer.Deserialize(direct.Delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
         Assert.Equal(new CorrectiveReplicaDelta(1, 3), update.Replicas);
         Assert.Equal("original-uid", update.Uid);
+        Assert.Equal("ReplicaChanged", update.Classification);
+        Assert.Equal(intentJson, update.PreviousIntent);
+        Assert.Equal(receiptJson, update.PreviousReceipt);
+        Assert.Equal(new CorrectiveConfirmedObject("original-uid", before.ImageReference), direct.Confirmation);
+        Assert.Throws<InvalidDataException>(() => adapter.CapturePhysicalCorrection(undispatched, successor, current.ApplicationVersion,
+            physical with { ManagedIdentity = Guid.NewGuid() }));
+        Assert.Throws<InvalidDataException>(() => adapter.CapturePhysicalCorrection(undispatched, successor, current.ApplicationVersion,
+            physical with { Receipt = DeploymentIntents.Encode(Receipt(intent) with { Operation = Guid.NewGuid() }) }));
         Assert.Throws<WorkloadUpdateRefusedException>(() =>
             adapter.CaptureUpdate(current, successor, current.ApplicationVersion, intentJson, receiptJson));
     }
@@ -308,8 +319,9 @@ public sealed class DeploymentImageUpdateTests
         var intentJson = DeploymentIntents.Encode(intent);
         var receiptJson = DeploymentIntents.Encode(Receipt(intent));
         var adapter = new InternalDeploymentAction(null!);
-        var delta = adapter.CaptureCorrectiveUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson);
-        var update = JsonSerializer.Deserialize(delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
+        var physical = new CorrectivePhysicalWorkloadFact(current.Key, current.ManagedIdentity, current.Marker, intentJson, receiptJson);
+        var delta = adapter.CapturePhysicalCorrection(current, target, current.ApplicationVersion, physical);
+        var update = JsonSerializer.Deserialize(delta.Delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
         Assert.Equal(captured.MinReadySeconds, update.MinReadySeconds);
         Assert.Equal("original-uid", update.Uid);
         Assert.Throws<WorkloadUpdateRefusedException>(() =>
@@ -350,8 +362,9 @@ public sealed class DeploymentImageUpdateTests
         var intentJson = DeploymentIntents.Encode(intent);
         var receiptJson = DeploymentIntents.Encode(Receipt(intent));
         var adapter = new InternalDeploymentAction(null!);
-        var delta = adapter.CaptureCorrectiveUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson);
-        var update = JsonSerializer.Deserialize(delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
+        var physical = new CorrectivePhysicalWorkloadFact(current.Key, current.ManagedIdentity, current.Marker, intentJson, receiptJson);
+        var delta = adapter.CapturePhysicalCorrection(current, target, current.ApplicationVersion, physical);
+        var update = JsonSerializer.Deserialize(delta.Delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
         Assert.Equal(captured.RolloutSeconds, update.RolloutSeconds);
         Assert.Equal("original-uid", update.Uid);
         Assert.Throws<WorkloadUpdateRefusedException>(() =>
@@ -411,11 +424,12 @@ public sealed class DeploymentImageUpdateTests
         var intentJson = DeploymentIntents.Encode(priorIntent);
         var receiptJson = DeploymentIntents.Encode(Receipt(priorIntent));
         var adapter = new InternalDeploymentAction(null!);
-        var frozen = adapter.CaptureCorrectiveUpdate(current, target, "new-revision-same-image", intentJson, receiptJson, document);
-        Assert.Equal("original-uid", JsonSerializer.Deserialize(frozen.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Uid);
+        var physical = new CorrectivePhysicalWorkloadFact(current.Key, current.ManagedIdentity, current.Marker, intentJson, receiptJson);
+        var frozen = adapter.CapturePhysicalCorrection(current, target, "new-revision-same-image", physical, document);
+        Assert.Equal("original-uid", JsonSerializer.Deserialize(frozen.Delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Uid);
         Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
-        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureCorrectiveUpdate(current, target,
-            current.ApplicationVersion, intentJson, receiptJson, document with { PropertyFingerprint = ResourcesReadyCheckpointCodec.Hash("other") }));
+        Assert.Throws<InvalidDataException>(() => adapter.CapturePhysicalCorrection(current, target,
+            current.ApplicationVersion, physical, document with { PropertyFingerprint = ResourcesReadyCheckpointCodec.Hash("other") }));
         var drifted = current with
         {
             Inputs = Target(current, root =>
@@ -425,7 +439,7 @@ public sealed class DeploymentImageUpdateTests
             })
         };
         Assert.Throws<InvalidDataException>(() =>
-            adapter.CaptureCorrectiveUpdate(drifted, target, current.ApplicationVersion, intentJson, receiptJson, document));
+            adapter.CaptureCorrection(drifted.Inputs, drifted.ApplicationVersion, target, current.ApplicationVersion, subject));
     }
 
     [Fact]
@@ -464,19 +478,18 @@ public sealed class DeploymentImageUpdateTests
             current.ManagedIdentity, current.Key.Generation.Value, current.Marker, runtime: runtime);
         var intentJson = DeploymentIntents.Encode(prior);
         var receiptJson = DeploymentIntents.Encode(Receipt(prior));
-        var proof = adapter.CaptureCorrectiveUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson, delta);
-        Assert.Equal("original-uid", JsonSerializer.Deserialize(proof.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Uid);
+        var physical = new CorrectivePhysicalWorkloadFact(current.Key, current.ManagedIdentity, current.Marker, intentJson, receiptJson);
+        var proof = adapter.CapturePhysicalCorrection(current, target, current.ApplicationVersion, physical, delta);
+        Assert.Equal("original-uid", JsonSerializer.Deserialize(proof.Delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Uid);
         var ordinary = adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson);
         var ordinaryUpdate = JsonSerializer.Deserialize(ordinary.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
         Assert.Equal("original-uid", ordinaryUpdate.Uid);
         Assert.Equal(ordinaryUpdate.PreviousImage, ordinaryUpdate.TargetImage);
         Assert.Equal("UnchangedImage", ordinaryUpdate.Classification);
-        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureCorrectiveUpdate(
-            current with { Inputs = Profile(1, new ConfigurationString("old")) }, target,
-            current.ApplicationVersion, intentJson, receiptJson, delta));
-        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureCorrectiveUpdate(
-            current with { Inputs = Profile(3, new ConfigurationString("another-confirmed-value")) }, target,
-            current.ApplicationVersion, intentJson, receiptJson, delta));
+        Assert.NotEqual(delta, adapter.CaptureCorrection(Profile(1, new ConfigurationString("old")), current.ApplicationVersion,
+            target, current.ApplicationVersion, subject).Document);
+        Assert.NotEqual(delta, adapter.CaptureCorrection(Profile(3, new ConfigurationString("another-confirmed-value")), current.ApplicationVersion,
+            target, current.ApplicationVersion, subject).Document);
         Assert.Throws<InvalidDataException>(() => adapter.CaptureCorrection(current.Inputs, current.ApplicationVersion,
             Profile(2, new ConfigurationString("old")), current.ApplicationVersion, subject));
         Assert.Throws<InvalidDataException>(() => adapter.CaptureCorrection(current.Inputs, current.ApplicationVersion,
@@ -571,14 +584,14 @@ public sealed class DeploymentImageUpdateTests
         var adapter = new InternalDeploymentAction(null!);
         var intentJson = DeploymentIntents.Encode(original);
         var receiptJson = DeploymentIntents.Encode(Receipt(original));
-        var frozen = adapter.CaptureCorrectiveUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson, selection: removal);
-        Assert.Equal("original-uid", JsonSerializer.Deserialize(frozen.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Uid);
+        var physical = new CorrectivePhysicalWorkloadFact(current.Key, current.ManagedIdentity, current.Marker, intentJson, receiptJson);
+        var frozen = adapter.CapturePhysicalCorrection(current, target, current.ApplicationVersion, physical, selection: removal);
+        Assert.Equal("original-uid", JsonSerializer.Deserialize(frozen.Delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Uid);
         Assert.Throws<WorkloadUpdateRefusedException>(() =>
             adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
-        Assert.Throws<WorkloadUpdateRefusedException>(() => adapter.CaptureCorrectiveUpdate(current, target,
-            current.ApplicationVersion, intentJson, receiptJson, selection: removal with { Removed = "settings" }));
-        Assert.Throws<WorkloadUpdateRefusedException>(() =>
-            adapter.CaptureCorrectiveUpdate(current with { Inputs = target }, target, current.ApplicationVersion, intentJson, receiptJson, selection: removal));
+        Assert.Throws<InvalidDataException>(() => adapter.CapturePhysicalCorrection(current, target,
+            current.ApplicationVersion, physical, selection: removal with { Removed = "settings" }));
+        Assert.Null(adapter.CaptureCorrection(target, current.ApplicationVersion, target, current.ApplicationVersion, subject).Selection);
     }
 
     private static JsonObject Value(string text) => new() { ["kind"] = "string", ["value"] = text };

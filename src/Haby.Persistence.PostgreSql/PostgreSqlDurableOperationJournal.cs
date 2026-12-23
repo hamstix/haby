@@ -66,12 +66,23 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
                 var status = await WorkloadSubmitInvocation.ObserveGroupsAsync(refreshed, verifiers, cancellationToken);
                 if (status != ResourceReuseValidationStatus.Confirmed) return new(status);
             }
-            foreach (var original in before.Originals.Where(original => original.Target is null))
+            var unchanged = before.Originals.Where(original => original.Target is null).ToArray();
+            if (internalResourceStage)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var status = await verifiers.Single(x => x.Supports(original.Accepted.Node.Action.Admission))
-                    .VerifyAsync(original.Accepted.Project(original.Projection), original.Receipt, cancellationToken);
+                // The exact Workload group contract is already required at Submit.
+                // Observe it once at this barrier, with the same full receipt and members.
+                var status = await WorkloadSubmitInvocation.ObserveGroupsAsync(unchanged, verifiers, cancellationToken);
                 if (status != ResourceReuseValidationStatus.Confirmed) return new(status);
+            }
+            else
+            {
+                foreach (var original in unchanged)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var status = await verifiers.Single(x => x.Supports(original.Accepted.Node.Action.Admission))
+                        .VerifyAsync(original.Accepted, original.Receipt, cancellationToken);
+                    if (status != ResourceReuseValidationStatus.Confirmed) return new(status);
+                }
             }
             cancellationToken.ThrowIfCancellationRequested();
             await using var db = await contexts.CreateDbContextAsync(cancellationToken);
@@ -91,7 +102,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         { return new(ResourceReuseValidationStatus.InputUnavailable); }
     }
 
-    public async ValueTask<bool> TryCompleteGenerationAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, DurableActionAdmission admission, CancellationToken cancellationToken)
+    public async ValueTask<DurableGenerationProgress?> TryCompleteGenerationAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, DurableActionAdmission admission, CancellationToken cancellationToken)
     {
         await using var db = await contexts.CreateDbContextAsync(cancellationToken);
         var id = Guid.Parse(deployment.ToString());
@@ -99,31 +110,43 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         {
             var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
             var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == id && x.Generation == generation.Value, cancellationToken);
-            if (source is null) return false;
+            if (source is null) return null;
             var internalStage = source.InternalEffects;
             var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
             var inputs = source.Inputs();
             var usualStage = InternalResourceStage.HasResourceOperations(inputs, graph);
             var executionStage = internalStage && ScopedWorkloadExecution(source, inputs, graph);
-            if (internalStage && !usualStage && !executionStage) return false;
+            if (internalStage && !usualStage && !executionStage) return null;
             if (owner?.AppliedGeneration >= generation.Value)
-                return await DurableAggregateCompletion.ReadAsync(db, source, cancellationToken, internalResourceStage: internalStage, completedRead: true) is not null;
+                return await DurableAggregateCompletion.ReadAsync(db, source, cancellationToken, internalResourceStage: internalStage, completedRead: true) is not null
+                    ? await ProgressAsync(deployment, generation, CancellationToken.None) : null;
             if (internalStage) _ = await InternalGenerationAuthority.RequireStageAsync(db, source, cancellationToken);
             using var verification = executionStage && !usualStage
                 ? await ValidateInternalReuseAsync(deployment, generation, admission, cancellationToken)
                 : await PostgreSqlReuseVerificationScopes.VerifyAsync(contexts, outputContracts, codecs ?? [], reuseVerifiers ?? [],
                     () => admission, deployment, generation, cancellationToken);
-            if (verification.Status != ResourceReuseValidationStatus.Confirmed) return false;
+            if (verification.Status != ResourceReuseValidationStatus.Confirmed) return null;
             var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, id, generation.Value, outputContracts, codecs ?? [], cancellationToken, admission, internalResourceStage: internalStage);
             var prepared = await DurableAggregateCompletion.PrepareAsync(db, metadata, cancellationToken);
             await using var tx = await db.Database.BeginTransactionAsync(cancellationToken);
-            if (!await DurableAggregateCompletion.TryAdvanceAsync(db, id, generation.Value, cancellationToken,
-                outputContracts, admission, codecs, prepared, internalResourceStage: internalStage, verification: verification)) return false;
+            var completed = await DurableAggregateCompletion.TryAdvanceAsync(db, id, generation.Value, cancellationToken,
+                outputContracts, admission, codecs, prepared, internalResourceStage: internalStage, verification: verification);
+            if (completed is null) return null;
+            // Project the same exact, owner-locked state before committing it. A
+            // historical or superseded source still requires the separate audit read.
+            DurableGenerationProgress? progress = null;
+            if (completed.Owner.DesiredGeneration == generation.Value &&
+                !await db.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().AnyAsync(row =>
+                    row.DeploymentId == id && row.Generation == generation.Value, cancellationToken))
+            {
+                progress = await ProjectProgressAsync(db, deployment, generation, completed.Source, completed.Owner,
+                    completed.Inputs, completed.Graph, completed.Proof, supersededBy: null, cancellationToken);
+            }
             cancellationToken.ThrowIfCancellationRequested();
             await tx.CommitAsync(CancellationToken.None);
-            return true;
+            return progress ?? await ProgressAsync(deployment, generation, CancellationToken.None);
         }
-        catch (InvalidDataException) { return false; }
+        catch (InvalidDataException) { return null; }
     }
 
     public async ValueTask<DurableGenerationProgress?> ProgressAsync(ApplicationDeploymentId deployment,
@@ -146,8 +169,34 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         var supersededBy = directSuccessor;
         var checkpoint = directSuccessor is null ? await DurableAggregateCompletion.ReadAsync(context, gen, cancellationToken,
             internalResourceStage: gen.InternalEffects, decodedSource: (inputs, graph)) : null;
+        if (directSuccessor is { } successor)
+        {
+            var next = await context.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == id && row.Generation == successor, cancellationToken);
+            var update = DurableOperationGraphCodec.Decode(next.GraphJson).WorkloadUpdate?.Document;
+            if (update?.SupersededIncomplete is { } incomplete)
+            {
+                var plan = await context.DurablePlans.AsNoTracking().SingleAsync(row => row.Id == next.PlanId, cancellationToken);
+                var stored = await DirectResourceAdmission.ReadIncompleteCheckpointAsync(context, id, gen.Generation, incomplete, cancellationToken);
+                if (incomplete.Plan != gen.PlanId || incomplete.Fingerprint != gen.Fingerprint || stored is null ||
+                    !await UnusedWorkloadReplacement.IsAcceptedAsync(context, next, plan, cancellationToken))
+                    throw new InvalidDataException("Superseded incomplete Resource-stage audit proof differs.");
+                checkpoint = stored.Value.Proof;
+            }
+        }
         if (owner.AppliedGeneration >= generation.Value && checkpoint is null && supersededBy is null)
             throw new InvalidDataException("Applied generation has no Resource checkpoint.");
+        return await ProjectProgressAsync(context, deployment, generation, gen, owner, inputs, graph, checkpoint,
+            supersededBy, cancellationToken);
+    }
+
+    private static async Task<DurableGenerationProgress> ProjectProgressAsync(ManifestCatalogDbContext context,
+        ApplicationDeploymentId deployment, DeploymentGeneration generation, DeploymentGenerationRow gen,
+        ApplicationDeploymentRow owner, DurablePlanningInputs inputs, DurableOperationGraph graph,
+        ResourcesReadyCheckpoint? checkpoint, long? supersededBy, CancellationToken cancellationToken)
+    {
+        var id = gen.DeploymentId;
+        var resourceStage = InternalResourceStage.HasResourceOperations(inputs, graph);
+        var executionStage = ScopedWorkloadExecution(gen, inputs, graph);
         var nodes = Array.Empty<DurableNodeProgress>();
         if (graph.Nodes.Count != 0)
         {
@@ -204,7 +253,7 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         scope.Generation == source.Generation && source.InternalEffects &&
         (InternalResourceStage.HasResourceOperations(inputs, graph) ||
             InternalResourceStage.IsEmpty(inputs, graph) || graph.Retirement?.Document.Shape == "ResourceBaseline" ||
-            graph.WorkloadUpdate is not null || graph.Correction is not null);
+            graph.WorkloadUpdate is not null);
 
     public async ValueTask<DurableOperation?> FindAsync(DurableOperationKey key,
         CancellationToken cancellationToken)

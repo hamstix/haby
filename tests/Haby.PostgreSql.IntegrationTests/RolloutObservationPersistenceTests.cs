@@ -268,12 +268,9 @@ public sealed partial class DurableDeploymentPlanningTests
         var scenario = await RolloutScenario(); var deployment = new ConfiguredSubmissionFixture(); var identity = new IdentityFixture();
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         var actions = await PrepareRollout(services, scenario, deployment, identity); var key = await SubmitRollout(actions, scenario, deployment);
-        await using (var arrange = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-        {
-            if (corrupt == "receipt")
-                await arrange.OperationOutputs.Where(x => x.OperationId == key.OperationId.Value).ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}"));
-            else await arrange.OwnedObjects.Where(x => x.Role == "deployment").ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}"));
-        }
+        await CorruptImmutableAsync(scenario, arrange => corrupt == "receipt"
+            ? arrange.OperationOutputs.Where(x => x.OperationId == key.OperationId.Value).ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}"))
+            : arrange.OwnedObjects.Where(x => x.Role == "deployment").ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}")));
         await Assert.ThrowsAsync<InvalidDataException>(async () => await actions.ObserveRolloutAsync(scenario.Commit, "fabricated", OneRound, default));
         Assert.Equal(0, deployment.ReadinessReads);
     }

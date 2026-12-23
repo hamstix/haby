@@ -392,8 +392,7 @@ internal static class ConfiguredCorrectiveCases
             documentOnly ? MatchesDocumentPlan(member, previous, image, beforeTemplate, afterTemplate) : MatchesRolloutPlan(member, previous, image);
         var fixedRevision = profileOnly ? firstRevision : await Import();
         using var plannedCorrection = await cli("planned", ["plan", "create", fixedRevision.ApplicationRecordId.ToString(),
-            fixedRevision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--corrective-deployment", original.DeploymentId,
-            "--expected-generation", original.Generation.ToString(CultureInfo.InvariantCulture)]);
+            fixedRevision.RevisionNumber.Value.ToString(CultureInfo.InvariantCulture), "--supersede"]);
         var correctivePlan = plannedCorrection.RootElement.GetProperty("data"u8).GetProperty("plan"u8);
         var planId = correctivePlan.GetProperty("planId"u8).GetString()!;
         var proof = correctivePlan.GetProperty("correction"u8);
@@ -536,12 +535,15 @@ internal static class ConfiguredCorrectiveCases
         var receipt = DeploymentIntents.DecodeReceipt(current.Payload);
         var runtimeBinding = await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.ManagedWorkloadId == current.ManagedWorkloadId, token);
         var source = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == id && x.Generation == acceptedGeneration, token);
+        var transition = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document;
+        var originalResourceProof = transition?.SupersededIncomplete is { } pending
+            ? await DirectResourceAdmission.ReadIncompleteCheckpointAsync(verify, id, transition.ReplacedDesiredGeneration!.Value, pending, token) : null;
         var after = await admin.AppsV1.ReadNamespacedDeploymentAsync(receipt.Name, receipt.Namespace, cancellationToken: token);
         if (receipt.Uid != previous.Uid || receipt.Projection.Image != image ||
             !MatchesRolloutProjection(after, receipt, documentOnly ? InitialReplicas : CorrectedReplicas,
                 documentOnly ? InitialMinReadySeconds : CorrectedMinReadySeconds,
                 documentOnly ? InitialRolloutSeconds : CorrectedRolloutSeconds, requireReady: true) ||
-            DurableOperationGraphCodec.Decode(source.GraphJson).Correction!.Document.ResourceProof != resourceProof ||
+            originalResourceProof?.Row.EvidenceJson != resourceProof ||
             await verify.GenerationStageCheckpoints.AnyAsync(x => x.DeploymentId == id && x.Generation == original.Generation && x.Stage == "RetirementCompleted", token) ||
             await verify.ResourceManagement.CountAsync(x => x.Deployment == id && x.Resource == "db" && x.SourceGeneration == original.Generation, token) != 1 ||
             await ReadDatabaseOid() != originalDatabaseOid)

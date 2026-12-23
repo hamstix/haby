@@ -37,28 +37,57 @@ public sealed partial class PostgreSqlExternalOperationOutputs
                 x.Resource == export.ResourceRef && x.SourceGeneration == association.SourceGeneration && x.ManagementId == association.Id)))
             return null;
 
-        var origin = association.SourceGeneration == applied ? source : await db.DeploymentGenerations.AsNoTracking().SingleAsync(
-            row => row.DeploymentId == owner.Id && row.Generation == association.SourceGeneration, token);
-        var producers = DurableOperationGraphCodec.Decode(origin.GraphJson).Nodes.Where(node => node.ResourceId == export.ResourceRef &&
-            node.RequiredOutput?.Contract == target.Contract.Value).ToArray();
+        var direct = association.SourceGeneration != applied;
+        DirectResourceAdmission? admitted = null;
+        DirectResourceTerminal? terminal = null;
+        DurableOperationNode[] producers;
+        if (direct)
+        {
+            var state = await DirectResourceAdmission.ReadAppliedStateAsync(db, owner, token);
+            var expected = state?.Proof.Resources.SingleOrDefault(item => item.ManagementId == association.Id && item.Resource == association.Resource && !item.Retained);
+            var reuse = graph.ReusedResources.Single(item => item.ManagementId == association.Id && item.Resource == export.ResourceRef &&
+                item.SourceGeneration == association.SourceGeneration);
+            if (expected is null || state!.Source.Fingerprint != source.Fingerprint) return null;
+            admitted = await DirectResourceAdmission.ReadAsync(db, association, token);
+            terminal = await admitted.ReadTerminalAsync(db, expected, token);
+            if (terminal is null || terminal.EvidenceFingerprint != reuse.EvidenceFingerprint) return null;
+            producers = admitted.OwnNodes.Where(node => node.RequiredOutput?.Contract == target.Contract.Value).ToArray();
+        }
+        else
+        {
+            producers = graph.Nodes.Where(node => node.ResourceId == export.ResourceRef &&
+                node.RequiredOutput?.Contract == target.Contract.Value).ToArray();
+        }
         if (producers is not [var producer] || producer.RequiredOutput is not { } identity) return null;
-        var key = new DurableOperationKey(ApplicationDeploymentId.Parse(owner.Id.ToString()), DeploymentGeneration.Create(origin.Generation), producer.Id);
-        var outputRow = await OutputAsync(db, key, identity.Contract, identity.Key, token);
+        var key = new DurableOperationKey(ApplicationDeploymentId.Parse(owner.Id.ToString()), DeploymentGeneration.Create(association.SourceGeneration), producer.Id);
+        var outputRow = terminal is null ? await OutputAsync(db, key, identity.Contract, identity.Key, token) :
+            terminal.Outputs.SingleOrDefault(row => row.OperationId == producer.Id.Value && row.Contract == identity.Contract && row.Key == identity.Key);
         var operation = await DurableOperationTransitions.Operation(db, key).AsNoTracking().SingleOrDefaultAsync(token);
         if (outputRow is null || operation?.CurrentAttemptId is not { } attempt) return null;
         var output = new ExternalOperationOutput(outputRow.Contract, outputRow.Key, outputRow.Payload);
-        var accepted = await AcceptedAsync(db, key, token);
-        if (accepted is null || accepted.Inputs.Environment != environment ||
-            accepted.Inputs.Revision.ApplicationRecordId != inputs.Revision.ApplicationRecordId ||
-            !ResourceContinuity.HasAcquisitionAuthority(association, accepted.Inputs) ||
-            !await ConfirmAsync(db, key, attempt, output, token, validateAccepted: false, associationResource: export.ResourceRef)) return null;
+        AcceptedOperation historical;
+        if (admitted is not null)
+        {
+            historical = admitted.Operation(producer);
+            if (historical.Inputs.Environment != environment || historical.Inputs.Revision.ApplicationRecordId != inputs.Revision.ApplicationRecordId ||
+                !await ConfirmAcceptedOutputAsync(db, key, attempt, output, historical, terminal!.Observation, null, token,
+                    associationResource: export.ResourceRef)) return null;
+        }
+        else
+        {
+            var accepted = await AcceptedAsync(db, key, token);
+            if (accepted is null || accepted.Inputs.Environment != environment ||
+                accepted.Inputs.Revision.ApplicationRecordId != inputs.Revision.ApplicationRecordId ||
+                !ResourceContinuity.HasAcquisitionAuthority(association, accepted.Inputs) ||
+                !await ConfirmAsync(db, key, attempt, output, token, validateAccepted: false, associationResource: export.ResourceRef)) return null;
+            historical = accepted.Project(db.ResourceProjection);
+        }
 
         var contract = contracts.SingleOrDefault(x => x.Producer == producer.Action);
         var pin = inputs.Providers.Resource(export.ResourceRef);
         var projected = inputs.Configuration!.ConnectionFor(export.ResourceRef);
         var effective = projected is null ? output : projected.Apply(output);
-        if (effective is null || projected?.Replacement is not null || !ResourceContinuity.SameProviderScope(accepted.Provider, pin)) return null;
-        var historical = accepted.Project(db.ResourceProjection);
+        if (effective is null || projected?.Replacement is not null || !ResourceContinuity.SameProviderScope(historical.Provider, pin)) return null;
         var delivery = projected is null ? contract?.ExportApplicationDelivery(historical, output, export.AccessProfile) :
             contract?.ExportRefreshedApplicationDelivery(historical, output, effective, pin, export.AccessProfile);
         if (delivery is null || delivery.Environment != environment || delivery.Provider != pin.Instance ||

@@ -134,22 +134,33 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         {
             using var measurement = timing?.Measure(SubmissionPrefixTimingStage.Recover);
             // Saved immutable history is inspected before current-authority preparation.
-            foreach (var subject in subjects.Concat(companionSubjects).Distinct())
+            var selected = subjects.Concat(companionSubjects).Distinct().ToArray();
+            ILookup<(string Component, string Workload), string>? pending = null;
+            for (var index = 0; index < selected.Length; index++)
             {
                 token.ThrowIfCancellationRequested();
-                string[] pending;
-                await using (var db = await owner.Contexts.CreateDbContextAsync(token))
+                var subject = selected[index];
+                if (pending is null)
                 {
-                    pending = await (from intent in db.ActionIntents.AsNoTracking()
-                                     join operation in db.DurableOperations.AsNoTracking() on new { intent.DeploymentId, intent.Generation, intent.OperationId }
-                                         equals new { operation.DeploymentId, operation.Generation, operation.OperationId }
-                                     where intent.DeploymentId == Guid.Parse(deployment.ToString()) && intent.Generation == generation.Value &&
-                                         intent.Component == subject.Component.Value && intent.LocalId == subject.Id.Value &&
-                                         (operation.State == "Dispatching" || operation.State == "NeedsAttention")
-                                     orderby intent.CreatedAt, intent.OperationId
-                                     select intent.OperationId).ToArrayAsync(token);
+                    var remaining = selected[index..];
+                    var components = remaining.Select(item => item.Component.Value).ToArray();
+                    var workloads = remaining.Select(item => item.Id.Value).ToArray();
+                    await using var db = await owner.Contexts.CreateDbContextAsync(token);
+                    var intents = db.ActionIntents.FromSqlInterpolated($"""
+                        SELECT intent.* FROM unnest({components}, {workloads}) AS selected(component, local_id)
+                        JOIN durable_action_intents intent ON intent.deployment_id = {Guid.Parse(deployment.ToString())}
+                            AND intent.generation = {generation.Value} AND intent.component = selected.component AND intent.local_id = selected.local_id
+                        """).AsNoTracking();
+                    var rows = await (from intent in intents
+                                      join operation in db.DurableOperations.AsNoTracking() on new { intent.DeploymentId, intent.Generation, intent.OperationId }
+                                          equals new { operation.DeploymentId, operation.Generation, operation.OperationId }
+                                      where operation.State == "Dispatching" || operation.State == "NeedsAttention"
+                                      orderby intent.CreatedAt, intent.OperationId
+                                      select new { intent.Component, intent.LocalId, intent.OperationId }).ToArrayAsync(token);
+                    pending = rows.ToLookup(row => (row.Component, row.LocalId), row => row.OperationId);
                 }
-                foreach (var operation in pending)
+                var operations = pending[(subject.Component.Value, subject.Id.Value)];
+                foreach (var operation in operations)
                 {
                     var key = Key(operation);
                     token.ThrowIfCancellationRequested();
@@ -158,6 +169,9 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                     var result = await owner.Actions.ObserveSubmitActionAsync(submission!, key, actor, token);
                     if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject), true);
                 }
+                // Observation crosses an external and catalog boundary. Read the
+                // remaining subjects again before selecting any later recovery.
+                if (operations.Any()) pending = null;
             }
             initialProgressPending = true;
             return new();

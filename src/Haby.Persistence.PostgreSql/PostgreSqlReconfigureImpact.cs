@@ -116,25 +116,12 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
             row => new SecretRef(SecretId.Parse(row.Secret.ToString()), SecretVersionId.Parse(row.Version.ToString())));
         var relevant = candidates.Concat(candidates.SelectMany(item => item.Snapshot.Exports.Select(export => byApplication.GetValueOrDefault(export.Owner))).OfType<Installed>())
             .DistinctBy(item => item.Owner.Id).ToArray();
-        var recipientKeys = candidates.SelectMany(item => (item.Graph.WorkloadUpdate?.Document.Members ?? [])
-                .Where(member => member.RetainsDeployment).Select(member => (item.Owner.Id, Generation: member.OriginGeneration ?? item.Graph.WorkloadUpdate!.Document.BaselineGeneration))
-                .Append((item.Owner.Id, item.Row.Generation))).Distinct().ToArray();
-        var originKeys = relevant.SelectMany(item => item.Graph.ReusedResources.Select(reuse => (item.Owner.Id, reuse.SourceGeneration)))
-            .Concat(recipientKeys.Select(key => (key.Id, SourceGeneration: key.Generation))).Distinct().ToArray();
-        var originIds = originKeys.Select(key => key.Id).ToArray();
-        var originGenerations = originKeys.Select(key => key.SourceGeneration).ToArray();
-        var origins = await ReadExactGenerationsAsync(db, originIds, originGenerations, token);
-        var originIndex = relevant.ToDictionary(item => (item.Row.DeploymentId, item.Row.Generation),
-            item => new CapturedOrigin(item.Row, item.Inputs, item.Graph));
-        foreach (var row in origins)
-        {
-            if (originIndex.ContainsKey((row.DeploymentId, row.Generation))) continue;
-            var inputs = row.Inputs();
-            var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
-            graph.ValidateReferences(inputs);
-            if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != row.Fingerprint) throw new InvalidDataException("Invalid impact producer origin.");
-            originIndex.Add((row.DeploymentId, row.Generation), new(row, inputs, graph));
-        }
+        var completedSources = relevant.Where(item => item.Owner.AppliedGeneration == item.Row.Generation &&
+            (item.Graph.Nodes.Count != 0 || item.Graph.ReusedResources.Count != 0 || item.Inputs.Providers.Entries.Keys.Any(input => input is ProviderInput.Workload)))
+            .Select(item => (item.Row, item.Inputs, item.Graph)).ToArray();
+        var appliedStates = await DirectResourceAdmission.ReadAppliedStatesAsync(db, completedSources, token);
+        var previewResources = await ReadPreviewResourcesAsync(db, appliedStates, token);
+        var previewDocuments = await ReadPreviewDocumentsAsync(db, appliedStates, token);
         var namingRows = await (from selected in db.ResourceNamingSelections.AsNoTracking()
                                 join policy in db.ResourceNamingPolicies.AsNoTracking() on new { selected.Environment, selected.Name, selected.Revision }
                                     equals new { policy.Environment, policy.Name, policy.Revision }
@@ -145,7 +132,7 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
         var placements = placementRows.ToLookup(row => row.ProviderAlias, StringComparer.Ordinal);
         var connectionItems = relevant.Where(item => item.Snapshot.Exports.Count != 0 || item.Snapshot.Manifest.Spec.Exports.Count != 0 ||
             item.Inputs.Providers.Entries.Values.Any(pin => !SameProvider(pin, aliasIndex.GetValueOrDefault(pin.Alias.Value))) || item.Snapshot.RenderPins.Any(pin => pin.ProducerAction.Admission.Mode == ResourceAcquisitionMode.Reference || pin.SharedApplicationDeliverySlots.Length != 0)).ToArray();
-        var connections = connectionItems.Length == 0 ? ConnectionEvidence.Empty : await ReadConnectionEvidenceAsync(db, connectionItems, originIndex, aliasIndex, environment.Id, token);
+        var connections = connectionItems.Length == 0 ? ConnectionEvidence.Empty : await ReadConnectionEvidenceAsync(db, connectionItems, previewResources, previewDocuments, aliasIndex, environment.Id, token);
         var selectionProviders = relevant.Any(item => item.Snapshot.RenderPins.Any(pin => pin.SharedDeliveryFacts is not null))
             ? await ResourceProviderDispatch.CaptureSelectionAsync(db, metadata.RecordId,
                 aliases.Select(item => (item.Alias.ProviderInstanceId, item.Alias.RevisionNumber)).Concat(
@@ -153,12 +140,6 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
                         (Guid.Parse(export.Delivery.Provider.ToString()), export.Delivery.Revision.Value))), codecs, token)
             : new Dictionary<(Guid Provider, long Revision), PreparedProviderConfiguration>();
 
-        var recipients = await db.WorkloadConfigurationRecipients.FromSqlInterpolated($"""
-            SELECT recipient.* FROM unnest({recipientKeys.Select(key => key.Id).ToArray()}, {recipientKeys.Select(key => key.Generation).ToArray()}) AS accepted(deployment_id, generation)
-            JOIN workload_configuration_recipients AS recipient ON recipient.deployment_id = accepted.deployment_id AND recipient.generation = accepted.generation
-            """).AsNoTracking().ToArrayAsync(token);
-        var recipientIndex = recipients.ToLookup(row => row.DeploymentId);
-        var completionTargets = new Dictionary<(Guid, long), InitialRetirementTarget[]>();
         var result = new List<ReconfigureApplicationImpact>();
         foreach (var item in candidates)
         {
@@ -186,6 +167,14 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
                 result.Add(Describe(ReconfigureImpactAction.Pending, ["generation-pending"], []));
                 continue;
             }
+            if (item.Graph.HasIncompleteSupersession &&
+                (!appliedStates.TryGetValue(item.Owner.Id, out var corrected) ||
+                    corrected.Proof.Resources.Any(resource => !resource.Retained && !previewResources.Terminals.Contains(resource.ManagementId)) ||
+                    corrected.Roster is null || corrected.Roster.Managed.Any(member => !previewDocuments.Members.ContainsKey((item.Owner.Id, member.Component, member.Workload)))))
+            {
+                result.Add(Describe(ReconfigureImpactAction.Unknown, ["correction-evidence-unavailable"], []));
+                continue;
+            }
             var frozen = item.Snapshot;
             var currentScopes = byDeployment[item.Owner.Id];
             var selectedProfiles = currentScopes.SelectMany(scope => scope.Declaration.Decisions).OfType<ProfileDecision.Use>()
@@ -203,11 +192,13 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
             var producerNodes = item.Graph.Nodes.ToList();
             foreach (var reused in item.Graph.ReusedResources)
             {
-                if (!originIndex.TryGetValue((item.Owner.Id, reused.SourceGeneration), out var origin) || origin.Row.ApplicationRecordId != item.Owner.ApplicationRecordId || origin.Row.EnvironmentRecordId != environment.Id)
-                    throw new InvalidDataException("Missing impact producer origin.");
-                producerNodes.AddRange(origin.Graph.Nodes.Where(node => node.ResourceId == reused.Resource));
+                if (!previewResources.Admissions.TryGetValue(reused.ManagementId, out var admission) || admission.Fact.Application != item.Owner.ApplicationRecordId ||
+                    admission.Fact.Environment != environment.Id || admission.Fact.Deployment != item.Owner.Id || admission.Fact.Generation != reused.SourceGeneration ||
+                    admission.Inputs.Resource != reused.Resource)
+                    throw new InvalidDataException("Missing impact producer admission.");
+                producerNodes.AddRange(admission.OwnNodes);
             }
-            var impact = CompareConnections(db, item, byApplication, originIndex, aliasIndex, connections);
+            var impact = CompareConnections(item, byApplication, aliasIndex, connections);
             reasons.AddRange(impact.Reasons);
             var selectedProviders = new List<ReconfigureSelectionToken.Provider>();
             foreach (var pin in item.Inputs.Providers.Entries.Values)
@@ -260,7 +251,7 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
             {
                 var producer = item;
                 if (export is not null && !byApplication.TryGetValue(export.Owner, out producer)) return null;
-                var confirmed = FindConfirmed(db, producer, pin.ResourceLocalId, pin.OutputContract, originIndex, connections);
+                var confirmed = FindConfirmed(producer, pin.ResourceLocalId, pin.OutputContract, connections);
                 return confirmed is not null && confirmed.Accepted.Node.Id == pin.Producer && confirmed.Accepted.Node.Action == pin.ProducerAction &&
                     (export is null || confirmed.Attempt == export.Attempt && confirmed.Association.Id == export.Association && export.Matches(confirmed.Output))
                     ? confirmed.Output : null;
@@ -280,20 +271,9 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
                 var workloadEvidenceMissing = false;
                 foreach (var workload in frozen.Manifest.Spec.Components[before.Component].Workloads.Keys)
                 {
-                    var member = item.Graph.WorkloadUpdate?.Document.Members.SingleOrDefault(value => value.Component == before.Component.Value && value.Workload == workload.Value);
-                    var generation = member is { RetainsDeployment: true } ? member.OriginGeneration ?? item.Graph.WorkloadUpdate!.Document.BaselineGeneration : item.Row.Generation;
-                    if (!originIndex.TryGetValue((item.Owner.Id, generation), out var origin)) { workloadEvidenceMissing = true; continue; }
-                    var subject = "Workload/" + before.Component.Value + "/" + workload.Value;
-                    if (!completionTargets.TryGetValue((item.Owner.Id, generation), out var targets))
-                    {
-                        targets = InitialRetirementCompletion.CompletionTargets(origin.Inputs, origin.Graph);
-                        completionTargets.Add((item.Owner.Id, generation), targets);
-                    }
-                    var expected = targets.SingleOrDefault(target => target.Subject == subject);
-                    var saved = recipientIndex[item.Owner.Id].Where(row => row.Component == before.Component.Value && row.Workload == workload.Value && row.Generation == generation)
-                        .Select(row => row.Document).ToHashSet(StringComparer.Ordinal);
-                    if (expected is null || !saved.SetEquals(expected.Documents)) { workloadEvidenceMissing = true; continue; }
-                    if (expected.Documents.Any(documents.Contains)) affectedWorkloads.Add(workload.Value);
+                    if (!previewDocuments.Members.TryGetValue((item.Owner.Id, before.Component.Value, workload.Value), out var expected))
+                    { workloadEvidenceMissing = true; continue; }
+                    if (expected.Any(documents.Contains)) affectedWorkloads.Add(workload.Value);
                 }
                 var action = documents.Length != 0 ? workloadEvidenceMissing ? ReconfigureImpactAction.Unknown :
                         affectedWorkloads.Count != 0 ? ReconfigureImpactAction.Restart : ReconfigureImpactAction.Refresh
@@ -310,10 +290,4 @@ public sealed partial class PostgreSqlReconfigureImpact(IDbContextFactory<Manife
         }
         return result;
     }
-
-    private static Task<DeploymentGenerationRow[]> ReadExactGenerationsAsync(ManifestCatalogDbContext db, Guid[] deployments, long[] generations, CancellationToken token) =>
-        db.DeploymentGenerations.FromSqlInterpolated($"""
-            SELECT source.* FROM unnest({deployments}, {generations}) AS accepted(deployment_id, generation)
-            JOIN application_deployment_generations AS source ON source.deployment_id = accepted.deployment_id AND source.generation = accepted.generation
-            """).AsNoTracking().ToArrayAsync(token);
 }

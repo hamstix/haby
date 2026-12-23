@@ -254,16 +254,17 @@ public sealed partial class DurableDeploymentPlanningTests
         await using var services = Services(scenario.Connection, scenario.Time, internalActions: true);
         var actions = Actions(services, handler);
         var key = await actions.AcceptAsync(scenario.Commit, SyntheticSubject, handler.Contract.Action, "corrupt", default);
-        await using (var arrange = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+        if (corruption != "handler") await CorruptImmutableAsync(scenario, async arrange =>
         {
-            if (corruption == "payload") await arrange.ActionIntents.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}"));
+            if (corruption == "payload") return await arrange.ActionIntents.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}"));
             if (corruption == "checkpoint")
             {
                 var foreign = (await arrange.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Generation == 1)).Id;
-                await arrange.ActionIntents.ExecuteUpdateAsync(s => s.SetProperty(x => x.CheckpointId, foreign));
+                return await arrange.ActionIntents.ExecuteUpdateAsync(s => s.SetProperty(x => x.CheckpointId, foreign));
             }
-            if (corruption == "provider") await arrange.ActionIntents.ExecuteUpdateAsync(s => s.SetProperty(x => x.ConfigurationRevision, 2));
-        }
+            Assert.Equal("provider", corruption);
+            return await arrange.ActionIntents.ExecuteUpdateAsync(s => s.SetProperty(x => x.ConfigurationRevision, 2));
+        });
         if (corruption == "handler") actions = new(services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), [],
             services.GetServices<IProviderConfigurationCodec>(), services.GetServices<IExternalOperationOutputContract>(), services.GetRequiredService<DurableActionAdmission>(),
             services.GetRequiredService<DurableOperationSerialization>(), scenario.Time);

@@ -158,11 +158,11 @@ public sealed partial class CliLoopbackTests
         finally { File.Delete(config); File.Delete(acquisitions); }
     }
 
-    private sealed class ReconfigureRegistry : ManifestOperator.ManifestOperatorBase
+    private class ReconfigureRegistry : ManifestOperator.ManifestOperatorBase
     {
-        private const string Plan = "019a2b70-1234-7123-8123-123456789ab1";
-        private const string Deployment = "019a2b70-1234-7123-8123-123456789ab2";
-        private const string Application = "019a2b70-1234-7123-8123-123456789ab3";
+        protected const string Plan = "019a2b70-1234-7123-8123-123456789ab1";
+        protected const string Deployment = "019a2b70-1234-7123-8123-123456789ab2";
+        protected const string Application = "019a2b70-1234-7123-8123-123456789ab3";
         internal string Scenario { get; set; } = "";
         internal List<string> Calls { get; } = [];
 
@@ -242,8 +242,15 @@ public sealed partial class CliLoopbackTests
                 RequiresSeparateWorkloadAdvance = !configurationOnly
             };
             if (configurationOnly) progress.AppliedGeneration = 7;
+            if (Scenario == "fresh")
+            {
+                progress.ResourcesReady = ResourceCheckpoint();
+                progress.ResourcesReady.ActiveResources = progress.ResourcesReady.OriginalResults = 0;
+                progress.ResourcesReady.CheckpointId = Deployment;
+            }
             return Task.FromResult(new GenerationExecutionReply
             {
+                ExecutionId = Plan,
                 Status = configurationOnly ? GenerationExecutionStatus.Succeeded : GenerationExecutionStatus.ResourcesReady,
                 Progress = progress
             });
@@ -255,25 +262,23 @@ public sealed partial class CliLoopbackTests
             Assert.Equal(Deployment, request.DeploymentId);
             Assert.Equal(7, request.Generation);
             if (Scenario == "lost") throw new RpcException(new Status(StatusCode.Unavailable, "private-transport-detail"));
-            return Task.FromResult(new WorkloadSubmissionReply
-            {
-                Outcome = "submitted",
-                Progress = new()
-                {
-                    DeploymentId = Deployment,
-                    Generation = 7,
-                    DesiredGeneration = 7,
-                    Submission = "submitted",
-                    SubmittedId = Plan,
-                    ResourcesReadyId = Deployment,
-                    Members = { Scenario == "retained-only" ? [] : new[] { new WorkloadSubmissionMember
-                        { Component = "api", Workload = "main", Submission = "confirmed" } } },
-                    Completed = Scenario == "retained-only" ? 0 : 1,
-                    Total = Scenario == "retained-only" ? 0 : 1,
-                    RetainedWorkloads = Scenario == "retained-only" ? 2 : 1
-                }
-            });
+            return Task.FromResult(new WorkloadSubmissionReply { Outcome = "submitted", Progress = SubmittedProgress() });
         }
+
+        protected WorkloadSubmissionProgress SubmittedProgress() => new()
+        {
+            DeploymentId = Deployment,
+            Generation = 7,
+            DesiredGeneration = 7,
+            Submission = "submitted",
+            SubmittedId = Plan,
+            ResourcesReadyId = Deployment,
+            Members = { Scenario == "retained-only" ? [] : new[] { new WorkloadSubmissionMember
+                { Component = "api", Workload = "main", Submission = "confirmed" } } },
+            Completed = Scenario == "retained-only" ? 0 : 1,
+            Total = Scenario == "retained-only" ? 0 : 1,
+            RetainedWorkloads = Scenario == "retained-only" ? 2 : 1
+        };
 
         public override Task<GenerationReadinessReply> WaitGeneration(GenerationWaitRequest request, ServerCallContext context)
         {

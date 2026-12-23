@@ -52,8 +52,11 @@ public sealed partial class DurableDeploymentPlanningTests
 
     [Theory]
     [InlineData(true, "none")]
+    [InlineData(true, "one-permission")]
+    [InlineData(true, "ten-permissions")]
     [InlineData(true, "mixed")]
     [InlineData(true, "competing-waits")]
+    [InlineData(false, "competing-waits")]
     [InlineData(true, "expired-renewal")]
     [InlineData(true, "recipient-budget")]
     [InlineData(false, "missing-workload")]
@@ -70,21 +73,30 @@ public sealed partial class DurableDeploymentPlanningTests
     [InlineData(true, "before-applied")]
     [InlineData(true, "after-applied")]
     [InlineData(true, "cancel")]
+    [InlineData(true, "retained-revoked")]
     [InlineData(true, "target-revoked")]
     [InlineData(true, "obsolete-revoked")]
+    [InlineData(true, "neighbor-revoked")]
     public async Task Internal_UPDATE_requires_fresh_readiness_and_recipient_absence_then_retires_exact_permissions_and_Applies(bool configured, string interruption)
     {
-        var (scenario, envelope) = await AppliedUpdateBaseline(interruption != "mixed", configured, multiple: interruption == "missing-workload");
-        await using var services = InternalServices(scenario.Connection, scenario.Time);
-        envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
-        var (plan, accepted) = await AcceptDirectUpdate(services, scenario, await ImportUpdate(services, envelope));
+        var replace = configured && interruption != "retained-revoked";
+        var documents = interruption switch { "one-permission" => 1, "ten-permissions" => 10, "neighbor-revoked" => 3, _ => 2 };
+        var probe = documents is 1 or 10 ? new SupersededGenerationReads { MeasureRows = true, MeasureRetirement = true } : null;
+        var (scenario, envelope) = await AppliedUpdateBaseline(interruption != "mixed", configured, multiple: interruption == "missing-workload", replacementDocuments: replace, documentCount: documents);
+        await using var services = Services(scenario.Connection, scenario.Time, commandInterceptor: probe, internalActions: true);
+        if (!replace)
+            envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
+        var reference = replace ? await ChangeReplacementParameterAsync(services, scenario) : await ImportUpdate(services, envelope);
+        var (plan, accepted) = await AcceptDirectUpdate(services, scenario, reference);
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var configuration = ConfigurationPreparation(services).Preparation;
         var update = new UpdateSubmissionFixture(); var create = new ConfiguredSubmissionFixture(); var identity = new IdentityFixture { Exists = true };
+        Action? afterPermission = null;
         var armed = true;
         using var canceled = new CancellationTokenSource();
         void Fault(InternalActionFault point)
         {
+            if (point == InternalActionFault.AfterRetirementPermission) afterPermission?.Invoke();
             if (armed && (interruption == "cancel-after-start" && point == InternalActionFault.AfterRetirementStart ||
                 interruption == "cancel-after-permission" && point == InternalActionFault.AfterRetirementPermission))
             { armed = false; canceled.Cancel(); return; }
@@ -96,7 +108,7 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         InternalDurableActions Actions(bool isolated = false) => new(contexts, [create, identity, update], services.GetServices<IProviderConfigurationCodec>(),
             services.GetServices<IExternalOperationOutputContract>(), services.GetRequiredService<DurableActionAdmission>(),
-            isolated ? new DurableOperationSerialization() : services.GetRequiredService<DurableOperationSerialization>(), scenario.Time, Fault, configuration);
+            isolated ? new DurableOperationSerialization() : services.GetRequiredService<DurableOperationSerialization>(), scenario.Time, Fault, configuration, updateDiagnostic: probe is null ? null : probe.ObserveCompletion);
         var actions = Actions();
         Assert.Null((await configuration.PrepareAsync(accepted, "tester", default)).Failure);
         var publisher = new InternalRuntimePublication(contexts, configuration, actions, scenario.Time);
@@ -127,6 +139,70 @@ public sealed partial class DurableDeploymentPlanningTests
         update.PendingReadiness = interruption == "stale-ready";
         if (interruption == "recipient-failure") update.BeforeRecipients = _ => throw new IOException("Simulated recipient observation unavailable.");
         if (interruption == "cancel") update.BeforeRecipients = _ => { canceled.Cancel(); return Task.CompletedTask; };
+        if (interruption == "retained-revoked")
+        {
+            var inventory = plan.Graph.WorkloadUpdate!.Document;
+            Assert.Empty(inventory.ObsoletePublications);
+            Assert.Equal(2, inventory.RetainedPublications.Length);
+            var firstPublication = inventory.RetainedPublications[0];
+            var retained = inventory.RetainedPublications[1];
+            await using (var read = await contexts.CreateDbContextAsync())
+            {
+                var source = await read.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == accepted.Generation.Value);
+                await InternalDurableActions.RequireRetainedPublicationAuthorityAsync(read, source, default);
+                Task Check(WorkloadUpdatePublication first, WorkloadUpdatePublication last)
+                {
+                    source.GraphJson = DurableOperationGraphCodec.Encode(plan.Graph.WithWorkloadUpdate(new(inventory with { RetainedPublications = [first, last] })));
+                    return InternalDurableActions.RequireRetainedPublicationAuthorityAsync(read, source, default);
+                }
+                var missing = await Assert.ThrowsAsync<InvalidDataException>(() => Check(firstPublication, retained with { Request = "unknown-publication" }));
+                Assert.Equal("Retained inventory incomplete.", missing.Message);
+                var swapped = await Assert.ThrowsAsync<InvalidDataException>(() => Check(firstPublication with { Request = retained.Request }, retained with { Request = firstPublication.Request }));
+                Assert.Equal("Retained publication evidence mismatch.", swapped.Message);
+            }
+            await using var revoker = InternalServices(scenario.Connection, scenario.Time);
+            var other = Publications(revoker, identity);
+            update.BeforeRecipients = async ct =>
+            {
+                var original = (await other.ReadAsync(retained.Request, ct))!;
+                var revoked = await other.ApplyAsync(Revoke(original.Receipt.Request, retained.PermissionToken), ct);
+                Assert.Equal(RuntimePublicationOutcome.Revoked, revoked.Receipt.Outcome);
+            };
+            var refused = await actions.WaitUpdateAsync(accepted, "revoke-during-recipients", "tester", options, recipientOptions, default);
+            Assert.NotNull(refused.SavedReady);
+            Assert.False(refused.Applied);
+            Assert.Equal("prerequisite-incomplete", refused.CompletionReason);
+            Assert.Equal(1, update.RecipientReads);
+            Assert.Equal(1, update.Writes);
+            await using var verify = await contexts.CreateDbContextAsync();
+            Assert.Equal("Revoked", (await verify.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(x => x.Id == retained.Permission)).Status);
+            Assert.Equal(scenario.Commit.Generation.Value, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+            Assert.False(await verify.GenerationStageCheckpoints.AnyAsync(x => x.Generation == accepted.Generation.Value && x.Stage == "RetirementCompleted"));
+            return;
+        }
+        if (interruption == "neighbor-revoked")
+        {
+            var obsolete = plan.Graph.WorkloadUpdate!.Document.ObsoletePublications;
+            Assert.Equal(3, obsolete.Length);
+            await using var revoker = InternalServices(scenario.Connection, scenario.Time);
+            var other = Publications(revoker, identity);
+            var original = (await other.ReadAsync(obsolete[2].Request, default))!.Receipt;
+            afterPermission = () =>
+            {
+                afterPermission = null;
+                var revoked = other.ApplyAsync(Revoke(original.Request, obsolete[2].PermissionToken), default).GetAwaiter().GetResult();
+                Assert.Equal(RuntimePublicationOutcome.Revoked, revoked.Receipt.Outcome);
+            };
+            var refused = await actions.WaitUpdateAsync(accepted, "neighbor-changed", "tester", options, recipientOptions, default);
+            Assert.Null(afterPermission);
+            Assert.False(refused.Applied);
+            Assert.Equal("prerequisite-incomplete", refused.CompletionReason);
+            await using var verify = await contexts.CreateDbContextAsync();
+            Assert.Equal(scenario.Commit.Generation.Value, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+            Assert.Equal("Published", (await verify.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.Id == obsolete[1].Permission)).Status);
+            Assert.Single(await verify.RuntimePublicationReceipts.Where(row => row.RequestKey.StartsWith("retire-")).ToArrayAsync());
+            return;
+        }
         if (interruption is "target-revoked" or "obsolete-revoked")
         {
             RuntimePublicationRequest request;
@@ -148,7 +224,27 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         var disrupted = interruption is "after-start" or "after-permission" or "before-applied" or "after-applied" or "missing-progress" or "live-reference-race";
         RolloutResult? first = null;
-        if (interruption == "competing-waits")
+        if (probe is not null)
+        {
+            Assert.Equal(documents, plan.Graph.WorkloadUpdate!.Document.ObsoletePublications.Length);
+            probe.MeasureInitialGeneration = true;
+            probe.MinimumGeneration = scenario.Commit.Generation.Value;
+            probe.Phase = probe.DirectPhase.Value = "Wait";
+            probe.WaitFinalizationGeneration = accepted.Generation.Value;
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            first = await actions.WaitUpdateAsync(accepted, "first-update-wait", "tester", options, recipientOptions, default);
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            probe.MinimumGeneration = 0;
+            probe.DirectPhase.Value = null;
+            Console.WriteLine($"Retirement width={documents}, {probe.Totals}, obsoleteReads={probe.ObsoleteReads}, {probe.RowSummary}, {probe.WaitFinalizationSummary}, historical={probe.Count}, outside={probe.Outside}, readiness={update.ReadinessReads}, recipients={update.RecipientReads}, elapsedMs={elapsed.TotalMilliseconds}.");
+            Assert.True(first.Applied, first.CompletionReason);
+            Assert.Equal(documents, probe.RetirementTransactionRows.Length);
+            Assert.Equal(documents + 2, probe.WaitClosureTransactions);
+            Assert.Equal(0, probe.Count);
+            Assert.Equal(0, probe.Outside);
+            Assert.Equal(3 * probe.WaitClosureTransactions, probe.ObsoleteReads);
+        }
+        else if (interruption == "competing-waits")
         {
             var arrived = 0; var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             update.BeforeRecipients = async ct =>
@@ -189,7 +285,12 @@ public sealed partial class DurableDeploymentPlanningTests
             await using (var arrange = await contexts.CreateDbContextAsync())
             {
                 if (interruption == "missing-progress")
-                    await arrange.RuntimePublicationReceipts.Where(x => x.RequestKey.StartsWith("retire-")).ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "null"));
+                {
+                    var progress = await arrange.RuntimePublicationReceipts.AsNoTracking().Where(x => x.RequestKey.StartsWith("retire-")).SingleAsync();
+                    var wrongReceipt = RuntimePublicationCodec.Encode(InternalRuntimePublication.ReadReceipt(progress) with { Id = Guid.NewGuid() });
+                    await CorruptPublicationFixtureAsync(scenario, db => db.RuntimePublicationReceipts.Where(x => x.RequestKey == progress.RequestKey)
+                        .ExecuteUpdateAsync(set => set.SetProperty(x => x.Payload, wrongReceipt)));
+                }
                 else
                 {
                     var existing = await arrange.WorkloadConfigurationRecipients.AsNoTracking().FirstAsync(x => x.Generation == accepted.Generation.Value);
@@ -236,8 +337,8 @@ public sealed partial class DurableDeploymentPlanningTests
         await using (var verify = await contexts.CreateDbContextAsync())
         {
             Assert.Equal(accepted.Generation.Value, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
-            Assert.Equal(configured ? 2 : 0, await verify.RuntimeConfigurationPermissions.CountAsync(x => x.Status == "Revoked"));
-            Assert.Equal(configured ? 2 : 0, await verify.RuntimeConfigurationPermissions.CountAsync(x => x.Status == "Published"));
+            Assert.Equal(configured ? documents : 0, await verify.RuntimeConfigurationPermissions.CountAsync(x => x.Status == "Revoked"));
+            Assert.Equal(configured ? documents : 0, await verify.RuntimeConfigurationPermissions.CountAsync(x => x.Status == "Published"));
             Assert.Equal(configured, await verify.GenerationStageCheckpoints.AnyAsync(x => x.Generation == accepted.Generation.Value && x.Stage == "RetirementStarted"));
             _ = await InternalGenerationAuthority.RequireStageReadAsync(verify, accepted, default);
             _ = await InternalGenerationAuthority.RequireReadAsync(verify, scenario.Commit, default);

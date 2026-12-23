@@ -7,18 +7,14 @@ namespace Haby.Persistence.PostgreSql;
 
 public sealed partial class PostgreSqlReconfigureImpact
 {
-    private sealed record CapturedOrigin(DeploymentGenerationRow Row, DurablePlanningInputs Inputs, DurableOperationGraph Graph);
     private sealed record AliasSelection(ProviderAliasRow Alias, ProviderConfigurationRevisionRow Revision, string Kind);
-    private sealed record ConnectionEvidence(ILookup<(Guid Deployment, long Generation), ResourceObservationReceiptIntegrity.ExactMember> Outputs,
-        ILookup<(Guid Deployment, long Generation), ResourceObservationReceiptRow> Receipts,
-        IReadOnlyDictionary<(Guid Deployment, string Resource), ResourceManagementRow> Associations,
+    private sealed record ConnectionEvidence(PreviewResources Resources,
+        IReadOnlyDictionary<(Guid Deployment, string Resource), DirectResourceAdmission> Associations,
         ILookup<(Guid Provider, long Revision), ProviderRevisionSecretRefRow> References,
         ILookup<Guid, SharedCredentialBindingRow> Uses, ILookup<Guid, LocalSharedUse> LocalUses)
     {
         internal static ConnectionEvidence Empty { get; } = new(
-            Array.Empty<ResourceObservationReceiptIntegrity.ExactMember>().ToLookup(row => (row.Deployment, row.Generation)),
-            Array.Empty<ResourceObservationReceiptRow>().ToLookup(row => (row.Deployment, row.Generation)),
-            new Dictionary<(Guid, string), ResourceManagementRow>(),
+            PreviewResources.Empty, new Dictionary<(Guid, string), DirectResourceAdmission>(),
             Array.Empty<ProviderRevisionSecretRefRow>().ToLookup(row => (row.ProviderInstanceId, row.RevisionNumber)),
             Array.Empty<SharedCredentialBindingRow>().ToLookup(row => row.ProviderInstanceId), Array.Empty<LocalSharedUse>().ToLookup(row => row.Deployment));
     }
@@ -29,25 +25,10 @@ public sealed partial class PostgreSqlReconfigureImpact
         IReadOnlyList<string> Reasons, bool PinsChanged, bool Unknown, bool Blocked);
 
     private static async Task<ConnectionEvidence> ReadConnectionEvidenceAsync(ManifestCatalogDbContext db, Installed[] relevant,
-        IReadOnlyDictionary<(Guid, long), CapturedOrigin> origins, IReadOnlyDictionary<string, AliasSelection> aliases,
+        PreviewResources resources, PreviewDocuments selectedDocuments, IReadOnlyDictionary<string, AliasSelection> aliases,
         Guid environment, CancellationToken token)
     {
-        var relevantIds = relevant.Select(item => item.Owner.Id).ToHashSet();
-        var keys = origins.Keys.Where(key => relevantIds.Contains(key.Item1)).ToArray();
-        var ids = keys.Select(key => key.Item1).ToArray();
-        var generations = keys.Select(key => key.Item2).ToArray();
-        var exact = db.DeploymentGenerations.FromSqlInterpolated($"""
-            SELECT source.* FROM unnest({ids}, {generations}) AS accepted(deployment_id, generation)
-            JOIN application_deployment_generations AS source ON source.deployment_id = accepted.deployment_id AND source.generation = accepted.generation
-            """).AsNoTracking();
-        var outputs = await (from member in ResourceObservationReceiptIntegrity.ConfirmedMembers(db)
-                             join source in exact on new { DeploymentId = member.Deployment, member.Generation } equals new { source.DeploymentId, source.Generation }
-                             select member).ToArrayAsync(token);
-        var receipts = await (from receipt in db.ResourceObservationReceipts.AsNoTracking()
-                              join source in exact on new { DeploymentId = receipt.Deployment, receipt.Generation } equals new { source.DeploymentId, source.Generation }
-                              select receipt).ToArrayAsync(token);
-        var deployments = relevant.Select(item => item.Owner.Id).ToArray();
-        var associations = await db.CurrentResourceManagement.AsNoTracking().Where(row => row.Environment == environment && deployments.Contains(row.Deployment)).ToArrayAsync(token);
+        var relevantIds = relevant.Select(item => item.Owner.Id).ToArray();
         var aliasNames = aliases.Keys.ToArray();
         var references = await (from reference in db.ProviderRevisionSecretRefs.AsNoTracking()
                                 join alias in db.ProviderAliases.AsNoTracking() on new { reference.ProviderInstanceId, reference.RevisionNumber, reference.EnvironmentRecordId }
@@ -59,17 +40,19 @@ public sealed partial class PostgreSqlReconfigureImpact
         var uses = await PostgreSqlConfigurationApplicationAuthorization.ActiveApplicationUses(db, environment)
             .Where(row => providers.Contains(row.ProviderInstanceId)).ToArrayAsync(token);
         var localUses = await (from document in db.ConfigurationDocuments.AsNoTracking()
-                               join source in exact on new { document.DeploymentId, document.Generation } equals new { source.DeploymentId, source.Generation }
+                               join owner in db.ApplicationDeployments.AsNoTracking() on document.DeploymentId equals owner.Id
                                join use in db.ConfigurationSharedUses.AsNoTracking() on document.Id equals use.Document
-                               where use.Application == source.ApplicationRecordId && use.Environment == environment
+                               where relevantIds.Contains(owner.Id) && owner.EnvironmentRecordId == environment &&
+                                   (document.Generation == owner.AppliedGeneration || selectedDocuments.RetainedRevisions.Contains(document.Id)) &&
+                                   use.Application == owner.ApplicationRecordId && use.Environment == environment
                                select new LocalSharedUse(document.DeploymentId, document.Generation, document.Component, document.Document, use)).ToArrayAsync(token);
-        return new(outputs.ToLookup(row => (row.Deployment, row.Generation)), receipts.ToLookup(row => (row.Deployment, row.Generation)),
-            associations.ToDictionary(row => (row.Deployment, row.Resource)), references.ToLookup(row => (row.ProviderInstanceId, row.RevisionNumber)),
+        return new(resources, resources.Admissions.Values.ToDictionary(row => (row.Management.Deployment, row.Management.Resource)),
+            references.ToLookup(row => (row.ProviderInstanceId, row.RevisionNumber)),
             uses.ToLookup(row => row.ProviderInstanceId), localUses.ToLookup(row => row.Deployment));
     }
 
-    private ConnectionImpact CompareConnections(ManifestCatalogDbContext db, Installed item, IReadOnlyDictionary<ApplicationId, Installed> installed,
-        IReadOnlyDictionary<(Guid, long), CapturedOrigin> origins, IReadOnlyDictionary<string, AliasSelection> aliases, ConnectionEvidence evidence)
+    private ConnectionImpact CompareConnections(Installed item, IReadOnlyDictionary<ApplicationId, Installed> installed,
+        IReadOnlyDictionary<string, AliasSelection> aliases, ConnectionEvidence evidence)
     {
         var connections = item.Snapshot.Connections.ToDictionary(connection => connection.Resource);
         var exports = new List<ApplicationExportSource>();
@@ -88,7 +71,7 @@ public sealed partial class PostgreSqlReconfigureImpact
                 blocked = true; reasons.Add("provider-selection-unavailable"); continue;
             }
             if (pin.Input is not ProviderInput.Resource resource ||
-                Prepared(selected, evidence) is not { } prepared || FindConfirmed(db, item, resource.Id, null, origins, evidence) is not { } confirmed)
+                Prepared(selected, evidence) is not { } prepared || FindConfirmed(item, resource.Id, null, evidence) is not { } confirmed)
             {
                 unknown = true;
                 continue;
@@ -118,16 +101,21 @@ public sealed partial class PostgreSqlReconfigureImpact
                 pin.SharedDeliveryFacts is not null && pin.SharedApplicationDeliverySlots.Length == 0 && !pin.ProtectedReferenceCredential) continue;
             var provider = item.Inputs.Providers.Resource(pin.ResourceLocalId);
             if (!SameProvider(provider, aliases.GetValueOrDefault(provider.Alias.Value))) continue;
-            var confirmed = FindConfirmed(db, item, pin.ResourceLocalId, pin.OutputContract, origins, evidence);
+            var confirmed = FindConfirmed(item, pin.ResourceLocalId, pin.OutputContract, evidence);
             if (confirmed is null)
             {
                 unknown = true; reasons.Add("shared-authority-verification-required"); continue;
             }
             foreach (var document in request.Projections.Select(projection => projection.Document).Distinct())
             {
-                var uses = evidence.LocalUses[item.Owner.Id].Where(row => row.Generation == item.Row.Generation && row.Component == pin.Component.Value && row.Document == document.Value &&
+                var uses = evidence.LocalUses[item.Owner.Id].Where(row => row.Component == pin.Component.Value && row.Document == document.Value &&
                     row.Use.Resource == pin.ResourceLocalId.Value && row.Use.Association == confirmed.Association.Id && row.Use.Attempt == confirmed.Attempt &&
-                    row.Use.Provider.ToString() == provider.Instance.ToString() && row.Use.Revision == provider.Configuration.Value && row.Use.Producer == pin.Producer.Value &&
+                    row.Use.Provider.ToString() == provider.Instance.ToString() && row.Use.Producer == pin.Producer.Value &&
+                    (row.Use.Revision == provider.Configuration.Value || row.Generation < item.Row.Generation &&
+                        evidence.References[(row.Use.Provider, provider.Configuration.Value)].Any(reference => reference.Slot == row.Use.Slot &&
+                            reference.SecretId == row.Use.Secret && reference.SecretVersionId == row.Use.Version) &&
+                        evidence.Uses[row.Use.Provider].Any(use => use.RevisionNumber == provider.Configuration.Value && use.Slot == row.Use.Slot &&
+                            use.SecretId == row.Use.Secret && use.SecretVersionId == row.Use.Version)) &&
                     row.Use.Formatter == pin.Formatter?.Value && row.Use.Implementation == pin.FormatterImplementation?.Value &&
                     pin.SharedApplicationDeliverySlots.Contains(row.Use.Slot, StringComparer.Ordinal)).ToArray();
                 if (uses.Length == 0)
@@ -146,7 +134,7 @@ public sealed partial class PostgreSqlReconfigureImpact
             if (!installed.TryGetValue(previous.Owner, out var owner) || owner.Owner.AppliedGeneration != owner.Row.Generation ||
                 owner.Owner.DesiredGeneration != owner.Row.Generation || !owner.Snapshot.Manifest.Spec.Exports.TryGetValue(previous.Export, out var export) ||
                 export.Contract != previous.Contract || export.ResourceRef != previous.Resource ||
-                FindConfirmed(db, owner, previous.Resource, previous.Contract.Value, origins, evidence) is not { } confirmed ||
+                FindConfirmed(owner, previous.Resource, previous.Contract.Value, evidence) is not { } confirmed ||
                 owner.Snapshot.ConnectionFor(previous.Resource) is { Replacement: not null })
             {
                 reasons.Add("export-verification-required"); unknown = true; exports.Add(previous); continue;
@@ -198,41 +186,41 @@ public sealed partial class PostgreSqlReconfigureImpact
                     row.SecretVersionId.ToString() == reference.Reference.SecretVersionId.ToString())) ? prepared : null;
     }
 
-    private ConfirmedConnection? FindConfirmed(ManifestCatalogDbContext db, Installed item, ManifestLocalId resource, string? outputContract,
-        IReadOnlyDictionary<(Guid, long), CapturedOrigin> origins, ConnectionEvidence evidence)
+    private ConfirmedConnection? FindConfirmed(Installed item, ManifestLocalId resource, string? outputContract, ConnectionEvidence evidence)
     {
-        if (!evidence.Associations.TryGetValue((item.Owner.Id, resource.Value), out var association) || association.Application != item.Owner.ApplicationRecordId ||
-            association.Environment != item.Owner.EnvironmentRecordId || association.SourceGeneration > item.Row.Generation ||
-            association.SourceGeneration != item.Row.Generation && !item.Graph.ReusedResources.Any(reuse => reuse.Resource == resource &&
-                reuse.SourceGeneration == association.SourceGeneration && reuse.ManagementId == association.Id) ||
-            !origins.TryGetValue((item.Owner.Id, association.SourceGeneration), out var captured)) return null;
-        var (source, inputs, graph) = captured;
-        if (source.ApplicationRecordId != association.Application || source.EnvironmentRecordId != association.Environment ||
-            !ResourceContinuity.HasAcquisitionAuthority(association, inputs)) return null;
-        var nodes = graph.Nodes.Where(node => node.ResourceId == resource && node.RequiredOutput is not null &&
+        if (!evidence.Associations.TryGetValue((item.Owner.Id, resource.Value), out var admitted) ||
+            !evidence.Resources.Terminals.Contains(admitted.Management.Id)) return null;
+        var association = admitted.Management;
+        if (association.Application != item.Owner.ApplicationRecordId || association.Environment != item.Owner.EnvironmentRecordId ||
+            association.SourceGeneration > item.Row.Generation || association.SourceGeneration != item.Row.Generation &&
+            !item.Graph.ReusedResources.Any(reuse => reuse.Resource == resource && reuse.SourceGeneration == association.SourceGeneration && reuse.ManagementId == association.Id))
+            return null;
+        var nodes = admitted.OwnNodes.Where(node => node.RequiredOutput is not null &&
             (outputContract is null || node.RequiredOutput.Contract == outputContract)).ToArray();
         if (nodes is not [var node] || node.RequiredOutput is not { } identity) return null;
-        var rows = evidence.Outputs[(source.DeploymentId, source.Generation)].Where(row => row.Operation == node.Id.Value && row.Contract == identity.Contract && row.Key == identity.Key).ToArray();
+        var source = (admitted.Fact.Deployment, admitted.Fact.Generation);
+        var rows = evidence.Resources.Outputs[source].Where(row => row.Operation == node.Id.Value && row.Contract == identity.Contract && row.Key == identity.Key).ToArray();
         if (rows is not [var output] || output.Attempt is not { } attempt) return null;
         var registered = outputContracts.Where(contract => contract.Producer == node.Action && contract.Identity == identity).Take(2).ToArray();
         if (registered is not [var contract]) return null;
         var value = new ExternalOperationOutput(output.Contract, output.Key, output.Payload);
-        var resourceInputs = source.InternalEffects ? InternalResourceStage.Project(inputs) : inputs;
-        var resourceGraph = source.InternalEffects ? InternalResourceStage.Project(graph) : graph;
-        var accepted = db.ProjectOperation(resourceInputs, resourceGraph, node);
+        var accepted = admitted.Operation(node);
         if (!contract.Validate(node, value) || !ResourceContinuity.SameProviderScope(accepted.Provider, item.Inputs.Providers.Resource(resource))) return null;
         if (node.Action.Admission.Mode != ResourceAcquisitionMode.Provision)
         {
-            var group = graph.ObservationGroups.SingleOrDefault(group => group.Operations.Contains(node.Id));
-            if (group is null || contract is not IResourceObservationOutputContract observation) return null;
-            var receipt = evidence.Receipts[(source.DeploymentId, source.Generation)].SingleOrDefault(row => row.Group == group.Id);
-            if (receipt is null || receipt.Fingerprint != ResourceObservationReceiptIntegrity.Fingerprint(source.Fingerprint, receipt.Document)) return null;
+            if (accepted.ObservationGroup is not { } group || contract is not IResourceObservationOutputContract observation) return null;
+            var receipt = evidence.Resources.Receipts[source].SingleOrDefault(row => row.Group == group.Id);
+            if (receipt is null || receipt.Fingerprint != ResourceObservationReceiptIntegrity.Fingerprint(admitted.Fact.Fingerprint, receipt.Document)) return null;
             var document = ResourceObservationReceiptIntegrity.Decode(receipt.Document);
-            if (document.Group != group.Id || document.Mode != (int)group.Mode || !group.Operations.Select(operation => operation.Value).ToHashSet().SetEquals(document.Operations.Select(member => member.Operation)) ||
-                !document.Associations.Select(row => row.Resource).ToHashSet(StringComparer.Ordinal).SetEquals(graph.Nodes.Where(operation => group.Operations.Contains(operation.Id)).Select(operation => operation.ResourceId.Value)) ||
-                document.Associations.Any(row => !evidence.Associations.TryGetValue((source.DeploymentId, row.Resource), out var managed) || managed.Id != row.Management ||
-                    managed.SourceGeneration != source.Generation || !ResourceContinuity.HasAcquisitionAuthority(managed, inputs)) ||
-                document.Operations.Any(member => evidence.Outputs[(source.DeploymentId, source.Generation)].Count(row => row.Operation == member.Operation && row.Attempt == member.Attempt &&
+            var members = admitted.ScopedNodes.Where(member => group.Operations.Contains(member.Id)).ToArray();
+            if (document.Group != group.Id || document.Mode != (int)group.Mode ||
+                !group.Operations.Select(operation => operation.Value).ToHashSet(StringComparer.Ordinal).SetEquals(document.Operations.Select(member => member.Operation)) ||
+                document.Associations.Length != members.Select(member => member.ResourceId).Distinct().Count() ||
+                !document.Associations.Select(row => row.Resource).ToHashSet(StringComparer.Ordinal).SetEquals(members.Select(member => member.ResourceId.Value)) ||
+                document.Associations.Any(row => !evidence.Associations.TryGetValue((source.Deployment, row.Resource), out var peer) ||
+                    peer.Management.Id != row.Management || peer.Fact.Generation != source.Generation || peer.Fact.Plan != admitted.Fact.Plan ||
+                    peer.Fact.Fingerprint != admitted.Fact.Fingerprint || !evidence.Resources.Terminals.Contains(peer.Management.Id)) ||
+                document.Operations.Any(member => evidence.Resources.Outputs[source].Count(row => row.Operation == member.Operation && row.Attempt == member.Attempt &&
                     row.Contract == member.Contract && row.Key == member.Key && member.Fingerprint == ResourcesReadyCheckpointCodec.Hash(row.Payload)) != 1) ||
                 !observation.ValidateObservationEvidence(accepted, new(document.EvidenceFormat, document.EvidenceJson))) return null;
         }

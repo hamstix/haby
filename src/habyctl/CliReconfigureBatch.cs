@@ -119,7 +119,7 @@ internal sealed partial class CliCommandContext
                 return Result(name, "unchanged", "current", item, CliApplication.Success);
             if (item.Action == ReconfigureImpactAction.Pending)
                 return item.TargetRevision is null ? Result(name, "pending", "inspection-required", item) :
-                    await ExecuteReconfigureAsync(client, environment, name, token, batch: true, pending: item);
+                    await RunApplicationAsync(client, environment, name, token, batch: true, pending: item);
             if (item.SelectionToken.Length != 64) return Result(name, "blocked", "input-unavailable", item);
             var expectation = new ReconfigurePlanExpectation
             {
@@ -129,7 +129,7 @@ internal sealed partial class CliCommandContext
                 SelectionToken = item.SelectionToken
             };
             expectation.Owners.AddRange(owners);
-            return await ExecuteReconfigureAsync(client, environment, name, token, expectation: expectation, batch: true);
+            return await RunApplicationAsync(client, environment, name, token, expectation: expectation, batch: true);
         }
 
         async Task<CliReconfigureExecution[]> WaitBatchAsync(CliReconfigureExecution[] awaiting)

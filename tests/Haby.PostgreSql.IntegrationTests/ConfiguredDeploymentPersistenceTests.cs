@@ -25,6 +25,7 @@ public sealed partial class DurableDeploymentPlanningTests
         internal bool OldRecipients { get; set; }
         internal int RecipientReads;
         internal Func<CancellationToken, Task>? BeforeRead;
+        internal Func<CancellationToken, Task>? BeforeObserve;
         public int ObservationSeconds(string intent, string receipt) => adapter.ObservationSeconds(intent, receipt);
         public bool ValidateObservation(string intent, string receipt, RolloutObservation observation) => adapter.ValidateObservation(intent, receipt, observation);
         public async ValueTask<RolloutObservation> ReadinessAsync(InternalActionContext context, string payload, string receipt, CancellationToken token)
@@ -53,15 +54,15 @@ public sealed partial class DurableDeploymentPlanningTests
         public InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt) => adapter.ObjectConfirmation(context, payload, receipt);
         public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string version, string intent, string receipt) =>
             adapter.CaptureUpdate(previous, target, version, intent, receipt);
-        public DurableActionPayload CaptureCorrectiveUpdate(InternalActionContext previous, DurablePlanningInputs target,
-            string targetVersion, string intent, string receipt, CorrectiveDocumentDelta? document = null, CorrectiveSelectionDelta? selection = null) =>
-            adapter.CaptureCorrectiveUpdate(previous, target, targetVersion, intent, receipt, document, selection);
+        public CorrectivePhysicalUpdate CapturePhysicalCorrection(InternalActionContext current, DurablePlanningInputs target,
+            string targetVersion, CorrectivePhysicalWorkloadFact physical, CorrectiveDocumentDelta? document = null,
+            CorrectiveSelectionDelta? selection = null) => adapter.CapturePhysicalCorrection(current, target, targetVersion, physical, document, selection);
         public CorrectiveConfirmedObject CaptureConfirmedObject(InternalActionContext previous, string intent, string receipt) => adapter.CaptureConfirmedObject(previous, intent, receipt);
         internal Action<DurablePlanningInputs, DurablePlanningInputs>? ObserveCorrectionCapture { get; set; }
-        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string version, ProviderInput.Workload subject)
+        public CorrectiveImageDelta CaptureCorrection(DurablePlanningInputs previous, string previousVersion, DurablePlanningInputs target, string version, ProviderInput.Workload subject, WorkloadAdoptionMember? retainedAdoption = null)
         {
             ObserveCorrectionCapture?.Invoke(previous, target);
-            return adapter.CaptureCorrection(previous, previousVersion, target, version, subject);
+            return adapter.CaptureCorrection(previous, previousVersion, target, version, subject, retainedAdoption);
         }
         public int MaximumObservationCalls => 5;
         public ValueTask<RecipientObservation> ObserveRecipientsAsync(InternalActionContext context, string intent, string receipt, RecipientObservationOptions options, CancellationToken token)
@@ -99,8 +100,13 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         public ValueTask<InternalActionResult> ExecuteAsync(InternalActionContext context, string payload, CancellationToken token)
         { token.ThrowIfCancellationRequested(); Writes++; return ValueTask.FromResult(LoseResponse ? new(InternalActionOutcome.Uncertain, "fixture-response-lost") : Confirm(payload, false)); }
-        public ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token)
-        { token.ThrowIfCancellationRequested(); Reads++; return ValueTask.FromResult(Confirm(payload, true)); }
+        public async ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (BeforeObserve is { } before) await before(token);
+            Reads++;
+            return Confirm(payload, true);
+        }
     }
     private static InternalDurableActions ConfiguredActions(ServiceProvider services, ConfiguredSubmissionFixture deployment, IdentityFixture identity,
         Action<InternalActionFault>? fault = null) => new(services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), [deployment, identity],

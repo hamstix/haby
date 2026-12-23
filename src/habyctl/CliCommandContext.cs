@@ -14,7 +14,7 @@ internal sealed partial class CliCommandContext(
     Func<(string? File, string? Context)> options,
     Func<bool> jsonOutput, ISecretTerminal secretTerminal,
     ICliContextResolver? contextResolver = null, ICliConfigurationAdapter? configAdapter = null,
-    Func<CliInvocationContext>? invocationContext = null, Func<string>? commandPrefix = null)
+    Func<CliInvocationContext>? invocationContext = null, Func<string>? commandPrefix = null, TextReader? approvalInput = null)
 {
     internal int PrintEnvironment(string command, EnvironmentReply reply) =>
         jsonOutput() ? jsonPresenter.PrintEnvironment(command, reply) : presenter.PrintEnvironment(command, reply);

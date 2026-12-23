@@ -227,13 +227,8 @@ public sealed partial class DurableDeploymentPlanningTests
         var actions = await PrepareRollout(services, scenario, deployment, identity); await SubmitRollout(actions, scenario, deployment);
         _ = await actions.ObserveRolloutAsync(scenario.Commit, "historical-only", OneRound, default);
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
-        await using (var corrupt = await contexts.CreateDbContextAsync())
+        await CorruptImmutableAsync(scenario, corrupt =>
         {
-            await corrupt.Database.OpenConnectionAsync();
-            // Deliberately corrupt only this test-owned catalog, using the existing
-            // session-local fault-injection convention; normal writers retain immutable guards.
-            if (fault is "old-input" or "missing-inventory" or "nonempty-inventory")
-                await corrupt.Database.ExecuteSqlRawAsync("SET session_replication_role = replica");
             var sql = fault switch
             {
                 "ResourcesReady" => "UPDATE generation_stage_checkpoints SET evidence_fingerprint = repeat('0',64) WHERE stage = 'ResourcesReady'",
@@ -242,13 +237,13 @@ public sealed partial class DurableDeploymentPlanningTests
                 "nonempty-inventory" => "UPDATE application_deployment_generations SET graph_json = jsonb_set(graph_json::jsonb, '{Retirement,ObsoleteObjects}', '[\"obsolete\"]'::jsonb)::text",
                 "artifact" => "UPDATE configuration_document_revisions SET payload = '{bad'",
                 "recipient" => "DELETE FROM workload_configuration_recipients",
-                "identity" => "UPDATE owned_objects SET payload = '{}'",
+                "identity" => "UPDATE owned_objects SET payload = '{}' WHERE role = 'runtime-identity'",
                 "old-input" => "UPDATE application_deployment_generations SET snapshot_format_version = 4",
                 "missing-inventory" => "UPDATE application_deployment_generations SET graph_json = (graph_json::jsonb - 'Retirement')::text",
                 _ => throw new InvalidOperationException()
             };
-            await corrupt.Database.ExecuteSqlRawAsync(sql.Replace("{", "{{", StringComparison.Ordinal).Replace("}", "}}", StringComparison.Ordinal));
-        }
+            return corrupt.Database.ExecuteSqlRawAsync(sql.Replace("{", "{{", StringComparison.Ordinal).Replace("}", "}}", StringComparison.Ordinal));
+        });
         var result = await BatchFacade(services, scenario, actions, deployment, identity).WaitAsync(scenario.Commit.DeploymentId,
             scenario.Commit.Generation, "refuse-corrupt", "operator", new(MaximumRounds: 1), null, default);
         Assert.False(result.CurrentApplied); Assert.Null(result.Retirement);

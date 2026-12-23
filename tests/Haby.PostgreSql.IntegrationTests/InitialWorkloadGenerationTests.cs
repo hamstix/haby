@@ -37,7 +37,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Null(await services.GetRequiredService<IDurableOperationJournal>().ProgressAsync(key.DeploymentId, key.Generation, default));
         await using (var act = await factory.CreateDbContextAsync())
         {
-            Assert.False(await DurableAggregateCompletion.TryAdvanceAsync(act, Guid.Parse(key.DeploymentId.ToString()), 1, default));
+            Assert.Null(await DurableAggregateCompletion.TryAdvanceAsync(act, Guid.Parse(key.DeploymentId.ToString()), 1, default));
             var generation = await act.DeploymentGenerations.AsNoTracking().SingleAsync();
             await Assert.ThrowsAsync<InvalidDataException>(() => DurableAggregateCompletion.ReadAsync(act, generation, default));
         }

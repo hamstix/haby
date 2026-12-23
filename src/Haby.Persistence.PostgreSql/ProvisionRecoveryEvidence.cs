@@ -8,7 +8,7 @@ internal static class ProvisionRecoveryEvidence
     // Historical durable audit rows from the migrated format have no observation stamp.
     internal const string LegacyAssignmentReason = "OperatorAcceptedExistingDatabase";
     internal static async Task<ProvisionRecoveryDecisionRow?> ReadAcceptedAsync(ManifestCatalogDbContext catalog,
-        DurableOperationRow operation, DurableOperationAttemptRow attempt, DurableOperationGraph graph, DurableOperationNode node,
+        DurableOperationRow operation, DurableOperationAttemptRow attempt, DurableOperationGraph? graph, DurableOperationNode node,
         IReadOnlyList<OperationOutputRow> outputs, CancellationToken token)
     {
         if (node.Action.Admission.Mode != ResourceAcquisitionMode.Provision ||
@@ -26,7 +26,7 @@ internal static class ProvisionRecoveryEvidence
         var legacy = decision.Reason == LegacyAssignmentReason;
         var accepted = decision.Reason == nameof(ProvisionRecoveryBasis.OperatorAccepted);
         if (legacy || accepted && decision.OutputFingerprint is null && node.RequiresExternalOutput)
-            return decision.Acknowledged && outputs.Count == 0 && ProvisionRecovery.IsOutputlessPostgreSql(graph, node) ? decision : null;
+            return decision.Acknowledged && outputs.Count == 0 && graph is not null && ProvisionRecovery.IsOutputlessPostgreSql(graph, node) ? decision : null;
         if (!(accepted && decision.Acknowledged || decision.Reason == nameof(ProvisionRecoveryBasis.ProviderConfirmed)) ||
             decision.ObservationId is null || decision.Target is null) return null;
         if (!node.RequiresExternalOutput)

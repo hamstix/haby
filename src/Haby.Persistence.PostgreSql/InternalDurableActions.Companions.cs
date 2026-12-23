@@ -19,21 +19,18 @@ internal sealed partial class InternalDurableActions
 
     private static async Task RequireExactCompanionOriginAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, InternalActionContext context, string member, WorkloadUpdateObject origin, CancellationToken token)
     {
-        var row = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(item => item.DeploymentId == source.DeploymentId &&
-            item.Generation == origin.OriginGeneration && item.OperationId == origin.OriginOperation, token);
-        var operation = await db.DurableOperations.AsNoTracking().SingleOrDefaultAsync(item => item.DeploymentId == source.DeploymentId &&
-            item.Generation == origin.OriginGeneration && item.OperationId == origin.OriginOperation, token);
-        var output = await db.OperationOutputs.AsNoTracking().SingleOrDefaultAsync(item => item.DeploymentId == source.DeploymentId &&
-            item.Generation == origin.OriginGeneration && item.OperationId == origin.OriginOperation, token);
-        var historical = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(item => item.DeploymentId == source.DeploymentId &&
-            item.Generation == origin.OriginGeneration, token);
-        if (origin.OriginGeneration >= source.Generation || row is null || historical is null || row.InputFingerprint != historical.Fingerprint ||
-            row.ActionMember != member || row.ManagedIdentity != origin.ManagedIdentity || Subject(row) != context.Subject ||
-            row.ProviderId.ToString() != context.Provider.Instance.ToString() || row.ConfigurationRevision != context.Provider.Configuration.Value ||
-            operation is not { State: nameof(DurableOperationState.Succeeded), CurrentAttemptId: not null } || output is null || output.Contract != origin.Contract ||
-            row.OutputContract != origin.Contract || output.Payload != origin.Payload)
+        var baselineGeneration = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.BaselineGeneration
+            ?? throw new InvalidDataException("Applied companion baseline required.");
+        var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(item => item.DeploymentId == source.DeploymentId && item.Generation == baselineGeneration, token);
+        var fact = (await AppliedMemberFacts.ReadAsync(db, baseline, token)).SingleOrDefault(item => item.ManagedWorkloadId == origin.ManagedIdentity && item.Role == origin.Role);
+        if (fact is null || origin.Role != "adopted-" + member || fact.FactGeneration != origin.OriginGeneration || fact.OperationId != origin.OriginOperation ||
+            fact.OutputContract != origin.Contract || fact.ObjectFormat != origin.Format || fact.Retired != origin.Retired)
+            throw new InvalidDataException("Exact prior companion fact unavailable.");
+        var action = await AppliedMemberFacts.ReadActionAsync(db, fact, token);
+        var row = action.Intent;
+        if (origin.OriginGeneration >= source.Generation || row.ActionMember != member || Subject(row) != context.Subject ||
+            row.ProviderId.ToString() != context.Provider.Instance.ToString() || row.ConfigurationRevision != context.Provider.Configuration.Value || action.Output.Payload != origin.Payload)
             throw new InvalidDataException("Exact prior companion receipt unavailable.");
-        _ = await InitialRetirementCompletion.RequireProofAsync(db, historical, token);
     }
 
     private static async Task RequireCurrentCompanionOriginAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, InternalActionContext context, CancellationToken token, bool observation = false)

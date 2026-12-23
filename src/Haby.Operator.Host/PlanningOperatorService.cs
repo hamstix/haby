@@ -22,7 +22,7 @@ public sealed partial class ManifestOperatorService
             if (request.RevisionSelectorCase == CreatePlanRequest.RevisionSelectorOneofCase.InstalledApplicationId)
             {
                 if (request.Precondition != PlanningPrecondition.Unspecified || request.HasExpectedGeneration ||
-                    request.HasCorrectiveDeploymentId)
+                    request.Supersede)
                     return Result(PlanningStatus.InvalidRequest);
                 var application = Haby.Domain.ApplicationId.Create(request.InstalledApplicationId);
                 var installedEnvironment = await environments.FindAsync(key, token);
@@ -69,14 +69,15 @@ public sealed partial class ManifestOperatorService
                 finally { Array.Clear(bytes); }
             }
             if (request.ReconfigureExpectation is not null) return Result(PlanningStatus.InvalidRequest);
-            DeploymentPrecondition precondition;
-            if (request.Precondition == PlanningPrecondition.ExpectedAbsence && !request.HasExpectedGeneration)
+            DeploymentPrecondition? precondition;
+            if (request.Supersede && request.Precondition == PlanningPrecondition.Unspecified && !request.HasExpectedGeneration)
+                precondition = null;
+            else if (!request.Supersede && request.Precondition == PlanningPrecondition.ExpectedAbsence && !request.HasExpectedGeneration)
                 precondition = new DeploymentPrecondition.ExpectedAbsence();
-            else if (request.Precondition == PlanningPrecondition.ExpectedGeneration && request.HasExpectedGeneration && request.ExpectedGeneration > 0)
+            else if (!request.Supersede && request.Precondition == PlanningPrecondition.ExpectedGeneration && request.HasExpectedGeneration && request.ExpectedGeneration > 0)
                 precondition = new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(request.ExpectedGeneration));
             else return Result(PlanningStatus.InvalidRequest);
 
-            var correction = request.HasCorrectiveDeploymentId ? ApplicationDeploymentId.Parse(request.CorrectiveDeploymentId) : null;
             var environment = await environments.FindAsync(key, token);
             if (environment is null) return Result(PlanningStatus.EnvironmentNotFound);
             ManifestRevisionRef revision;
@@ -93,7 +94,7 @@ public sealed partial class ManifestOperatorService
             Haby.Application.WorkloadAcquisitionMode? workloadMode = null;
             if (request.Acquisitions is { } supplied)
             {
-                if (correction is not null ||
+                if (request.Supersede ||
                     supplied.Provisions.Count + supplied.References.Count > 256 ||
                     supplied.ReferenceGroups.Count + supplied.AdoptGroups.Count > 256 || supplied.ProtectedInputs.Count > 256 ||
                     !KnownAcquisitionFields(supplied)) return Result(PlanningStatus.InvalidRequest);
@@ -139,7 +140,7 @@ public sealed partial class ManifestOperatorService
                     if (prepared.FirstOrDefault(x => !directAcquisitionPreparation.Supports(x.Request)).Request is { } unsupported)
                         return Result(unsupported.Mode == ResourceAcquisitionMode.Adopt ? PlanningStatus.AdoptNotSupported : PlanningStatus.ReferenceNotSupported);
                     var importMembers = prepared.SelectMany(x => x.Request.SelectedResources!).ToHashSet();
-                    var importPlan = await deploymentAdmission.CreateDirectPreparedAcquisitionPlanAsync(environment, revision, precondition, acquisitions,
+                    var importPlan = await deploymentAdmission.CreateDirectPreparedAcquisitionPlanAsync(environment, revision, precondition!, acquisitions,
                         importMembers, PrepareAsync, groups, Actor, token, workloadMode);
                     return await PlanReplyAsync(importPlan, token);
                 }
@@ -166,7 +167,7 @@ public sealed partial class ManifestOperatorService
             if (workloadMode is not null && acquisitions is { Resources.Count: 0 } && groups.Count == 0)
                 acquisitions = null;
             var result = await deploymentAdmission.CreateDirectPlanAsync(environment, revision, precondition, acquisitions, groups,
-                correction, Actor, token, workloadMode);
+                request.Supersede, Actor, token, workloadMode);
             return await PlanReplyAsync(result, token);
         }
         catch (Exception error) when (error is ArgumentException or InvalidDataException)
@@ -185,14 +186,14 @@ public sealed partial class ManifestOperatorService
             EnvironmentId = request.EnvironmentId,
             Precondition = request.Precondition,
             Acquisitions = request.Acquisitions,
-            ReconfigureExpectation = request.ReconfigureExpectation
+            ReconfigureExpectation = request.ReconfigureExpectation,
+            Supersede = request.Supersede
         };
         if (request.Reference is not null) known.Reference = request.Reference;
         else if (request.Version is not null) known.Version = request.Version;
         else if (request.RevisionSelectorCase == CreatePlanRequest.RevisionSelectorOneofCase.InstalledApplicationId)
             known.InstalledApplicationId = request.InstalledApplicationId;
         if (request.HasExpectedGeneration) known.ExpectedGeneration = request.ExpectedGeneration;
-        if (request.HasCorrectiveDeploymentId) known.CorrectiveDeploymentId = request.CorrectiveDeploymentId;
         if (known.Equals(request)) return true;
         if (request.RevisionSelectorCase == CreatePlanRequest.RevisionSelectorOneofCase.InstalledApplicationId) return false;
         // Direct revision callers historically ignore unrelated unknown fields. Only the removed replacement tag is unsafe there.
@@ -202,7 +203,7 @@ public sealed partial class ManifestOperatorService
             using var wire = new CodedInputStream(bytes);
             for (var tag = wire.ReadTag(); tag != 0; tag = wire.ReadTag())
             {
-                if (WireFormat.GetTagFieldNumber(tag) == 9) return false;
+                if (WireFormat.GetTagFieldNumber(tag) is 6 or 9) return false;
                 wire.SkipLastField();
             }
             return true;
@@ -356,89 +357,29 @@ public sealed partial class ManifestOperatorService
             result.Precondition = PlanningPrecondition.ExpectedGeneration;
             result.ExpectedGeneration = generation.Generation.Value;
         }
-        if (value.Graph.Correction is { } inventory)
+        if (value.Graph.WorkloadUpdate is { } update && update.Document is { SupersededIncomplete: { } pending } transition)
         {
-            var captured = inventory.Document;
             var review = new CorrectivePlanReview
             {
-                DeploymentId = captured.Deployment.ToString(),
-                ExpectedIncompleteDesiredGeneration = captured.ExpectedDesired,
-                OriginalPlanId = captured.OriginalPlan.ToString(),
-                ResourcesReadyCheckpointId = captured.ResourcesReady.ToString(),
-                ResourcesReadyFingerprint = ResourcesReadyCheckpointCodec.Hash(captured.ResourceProof),
-                ConfirmedObjectCount = captured.Objects.Length,
-                PreparationCount = captured.Preparations.Length,
-                InventoryFingerprint = inventory.Fingerprint
+                DeploymentId = transition.Deployment.ToString(),
+                ExpectedIncompleteDesiredGeneration = transition.ReplacedDesiredGeneration!.Value,
+                OriginalPlanId = pending.Plan.ToString(),
+                ResourcesReadyCheckpointId = pending.Checkpoint.ToString(),
+                ResourcesReadyFingerprint = pending.CheckpointHash,
+                ConfirmedObjectCount = transition.RetainedObjects.Length,
+                PreparationCount = pending.Preparations.Length,
+                InventoryFingerprint = update.Fingerprint
             };
-            if (captured.LastApplied is { } applied) review.LastAppliedGeneration = applied;
-            foreach (var member in captured.Members)
-            {
-                var item = new CorrectiveMemberReview
-                {
-                    ComponentId = member.Component,
-                    WorkloadId = member.Workload,
-                    State = member.State switch
-                    {
-                        "ConfirmedOwned" => CorrectiveMemberState.ConfirmedOwned,
-                        "NeverConfirmedInitialCreate" => CorrectiveMemberState.NeverConfirmedInitialCreate,
-                        _ => throw new InvalidDataException("Unknown corrective member state.")
-                    },
-                    PreviousImage = member.Image.PreviousImage,
-                    TargetImage = member.Image.TargetImage
-                };
-                if (member.Image.Replicas is { } replicas)
-                {
-                    item.PreviousReplicas = replicas.Previous;
-                    item.TargetReplicas = replicas.Target;
-                }
-                if (member.Image.MinReadySeconds is { } minReady)
-                {
-                    item.PreviousMinReadySeconds = minReady.Previous;
-                    item.TargetMinReadySeconds = minReady.Target;
-                }
-                if (member.Image.RolloutSeconds is { } rollout)
-                {
-                    item.PreviousRolloutSeconds = rollout.Previous;
-                    item.TargetRolloutSeconds = rollout.Target;
-                }
-                if (member.Image.Document is { } delta)
-                {
-                    item.DocumentDelta = new CorrectiveDocumentDeltaReview
-                    {
-                        DocumentId = delta.Document,
-                        PropertyFingerprint = delta.PropertyFingerprint,
-                        PreviousFingerprint = delta.PreviousFingerprint,
-                        TargetFingerprint = delta.TargetFingerprint
-                    };
-                    if (delta.Profile is { } profile)
-                        item.DocumentDelta.Profile = new()
-                        {
-                            ProfileId = profile.ProfileId,
-                            PreviousRevision = profile.PreviousRevision,
-                            TargetRevision = profile.TargetRevision
-                        };
-                }
-                if (member.Image.Selection is { Removed: { } removed } selection)
-                {
-                    item.SelectionRemoval = new() { RemovedDocumentId = removed };
-                    item.SelectionRemoval.Before.AddRange(selection.Before);
-                    item.SelectionRemoval.After.AddRange(selection.After);
-                }
-                if (member.Image.Selection is { Added: { } added } addition)
-                {
-                    item.SelectionAddition = new() { AddedDocumentId = added };
-                    item.SelectionAddition.Before.AddRange(addition.Before);
-                    item.SelectionAddition.After.AddRange(addition.After);
-                }
-                if (member.ManagedIdentity is { } managed) item.ManagedIdentity = managed.ToString();
-                if (member.OriginGeneration is { } origin) item.OriginGeneration = origin;
-                if (member.Operation is { } operation) item.OperationId = operation;
-                if (member.Attempt is { } attempt) item.AttemptId = attempt.ToString();
-                if (member.Confirmation is { } confirmation) { item.ConfirmedObjectIdentity = confirmation.Identity; item.ConfirmedImage = confirmation.Image; }
-                item.Documents.AddRange(member.Documents); review.Members.Add(item);
-            }
-            review.InheritedPublications.AddRange(captured.Publications.Select(x => new CorrectivePublicationReview
-            { PermissionId = x.Permission.ToString(), BindingId = x.Binding.ToString(), RevisionId = x.Revision.ToString(), Revoked = x.Status == "Revoked" }));
+            if (transition.Applied is { } applied) review.LastAppliedGeneration = applied.Generation;
+            review.Members.AddRange(transition.Members.Select(member => ReviewCorrectiveMember(member.Component, member.Workload,
+                CorrectiveMemberState.ConfirmedOwned, member.ConfirmedExisting!.DesiredDelta!, member.PrepareDocuments, member.ManagedIdentity,
+                member.OriginGeneration, member.Operation, member.Attempt, member.ConfirmedExisting.Confirmation))
+                .Concat(pending.InitialMembers.Select(member => ReviewCorrectiveMember(member.Component, member.Workload,
+                    CorrectiveMemberState.NeverConfirmedInitialCreate, member.DesiredDelta, member.Documents, member.ManagedIdentity,
+                    member.AdmittedGeneration, member.Operation, null, null)))
+                .OrderBy(member => member.ComponentId, StringComparer.Ordinal).ThenBy(member => member.WorkloadId, StringComparer.Ordinal));
+            review.InheritedPublications.AddRange(transition.ObsoletePublications.Select(item => new CorrectivePublicationReview
+            { PermissionId = item.Permission.ToString(), BindingId = item.Binding.ToString(), RevisionId = item.Revision.ToString(), Revoked = false }));
             result.Correction = review;
         }
         result.WorkloadAdoption.AddRange(value.Graph.AdoptionProof.Select(x => new AcquisitionPayload { Format = x.Format, Json = x.Json }));
@@ -474,6 +415,70 @@ public sealed partial class ManifestOperatorService
                 result.WorkloadCompanions.Add(item);
             }
         return result;
+    }
+
+    private static CorrectiveMemberReview ReviewCorrectiveMember(string component, string workload, CorrectiveMemberState state,
+        CorrectiveImageDelta image, string[] documents, Guid? managedIdentity, long? originGeneration, string? operationId, Guid? attemptId, CorrectiveConfirmedObject? confirmedObject)
+    {
+        var item = new CorrectiveMemberReview
+        {
+            ComponentId = component,
+            WorkloadId = workload,
+            State = state,
+            PreviousImage = image.PreviousImage,
+            TargetImage = image.TargetImage
+        };
+        if (image.Replicas is { } replicas)
+        {
+            item.PreviousReplicas = replicas.Previous;
+            item.TargetReplicas = replicas.Target;
+        }
+        if (image.MinReadySeconds is { } minReady)
+        {
+            item.PreviousMinReadySeconds = minReady.Previous;
+            item.TargetMinReadySeconds = minReady.Target;
+        }
+        if (image.RolloutSeconds is { } rollout)
+        {
+            item.PreviousRolloutSeconds = rollout.Previous;
+            item.TargetRolloutSeconds = rollout.Target;
+        }
+        if (image.Document is { } delta)
+        {
+            item.DocumentDelta = new CorrectiveDocumentDeltaReview
+            {
+                DocumentId = delta.Document,
+                PropertyFingerprint = delta.PropertyFingerprint,
+                PreviousFingerprint = delta.PreviousFingerprint,
+                TargetFingerprint = delta.TargetFingerprint
+            };
+            if (delta.Profile is { } profile)
+                item.DocumentDelta.Profile = new()
+                {
+                    ProfileId = profile.ProfileId,
+                    PreviousRevision = profile.PreviousRevision,
+                    TargetRevision = profile.TargetRevision
+                };
+        }
+        if (image.Selection is { Removed: { } removed } selection)
+        {
+            item.SelectionRemoval = new() { RemovedDocumentId = removed };
+            item.SelectionRemoval.Before.AddRange(selection.Before);
+            item.SelectionRemoval.After.AddRange(selection.After);
+        }
+        if (image.Selection is { Added: { } added } addition)
+        {
+            item.SelectionAddition = new() { AddedDocumentId = added };
+            item.SelectionAddition.Before.AddRange(addition.Before);
+            item.SelectionAddition.After.AddRange(addition.After);
+        }
+        if (managedIdentity is { } managed) item.ManagedIdentity = managed.ToString();
+        if (originGeneration is { } origin) item.OriginGeneration = origin;
+        if (operationId is { } operation) item.OperationId = operation;
+        if (attemptId is { } attempt) item.AttemptId = attempt.ToString();
+        if (confirmedObject is { } confirmation) { item.ConfirmedObjectIdentity = confirmation.Identity; item.ConfirmedImage = confirmation.Image; }
+        item.Documents.AddRange(documents);
+        return item;
     }
 
     private static IEnumerable<PlannedOperationSummary> OperationSummaries(DurableOperationGraph graph) =>

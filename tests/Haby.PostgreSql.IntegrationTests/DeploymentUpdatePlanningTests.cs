@@ -55,7 +55,8 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Single(plan.Inputs.Configuration!.Profiles);
         Assert.Equal("deep", plan.Inputs.Configuration.Profiles[0].Reference.ProfileId.Value);
         Assert.Contains("registry.example/app:v2", Assert.Single(plan.Graph.WorkloadUpdate!.Document.Members).Delta.Json);
-        Assert.Equal(new[] { "deep-settings" }, Assert.Single(plan.Graph.WorkloadUpdate.Document.Members).PrepareDocuments);
+        Assert.Empty(Assert.Single(plan.Graph.WorkloadUpdate.Document.Members).PrepareDocuments);
+        Assert.True(Assert.Single(plan.Graph.WorkloadUpdate.Document.Members).RetainsDelivery);
         await using var restarted = InternalServices(scenario.Connection, scenario.Time);
         var loaded = (await restarted.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().FindPlanAsync(plan.Id, default))!;
         Assert.Equal(ConfigurationPlanningSnapshotCodec.Encode(plan.Inputs.Configuration), ConfigurationPlanningSnapshotCodec.Encode(loaded.Inputs.Configuration!));
@@ -63,12 +64,31 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(DurablePlanCurrentStatus.Current, await restarted.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CheckInternalPlanAsync(plan.Id, handlers, default));
         Assert.Equal(DurablePlanStatus.Planned, (await ProposeUpdate(services, scenario, reference, DeploymentAdmissionMode.Operator, "operator")).Status);
     }
-    private async Task<(InternalScenario Scenario, JsonNode Envelope)> AppliedUpdateBaseline(bool initial, bool configured, bool multiple = false)
+    private async Task<(InternalScenario Scenario, JsonNode Envelope)> AppliedUpdateBaseline(bool initial, bool configured, bool multiple = false, bool replacementDocuments = false, int documentCount = 2)
     {
         JsonNode? envelope = null;
         var scenario = await InternalScenarioAsync(initialOnly: initial, twoComponents: multiple, configureManifest: e =>
         {
-            if (configured) ConfiguredDocuments(e, secondDocument: true);
+            if (configured)
+            {
+                ConfiguredDocuments(e, secondDocument: documentCount > 1);
+                var api = e["manifest"]!["spec"]!["components"]!["api"]!;
+                for (var index = 2; index < documentCount; index++)
+                {
+                    var name = $"settings-{index}";
+                    var extra = api["documents"]!["settings"]!.DeepClone();
+                    extra["fileName"] = name + ".json";
+                    api["documents"]![name] = extra;
+                    api["workloads"]!["main"]!["properties"]!["configuration"]!["documents"]!.AsArray().Add(name);
+                }
+                if (replacementDocuments)
+                {
+                    var spec = e["manifest"]!["spec"]!;
+                    spec["parameters"] = JsonNode.Parse("""{"delivery-version":{"type":"string","default":"before"}}"""u8);
+                    foreach (var document in spec["components"]!["api"]!["documents"]!.AsObject())
+                        document.Value!["parameterProjections"] = JsonNode.Parse("""[{"parameterRef":"delivery-version","path":"/Replacement"}]"""u8);
+                }
+            }
             if (configured && multiple)
             {
                 var components = e["manifest"]!["spec"]!["components"]!;
@@ -92,6 +112,19 @@ public sealed partial class DurableDeploymentPlanningTests
             scenario.Commit.Generation, "applied-baseline", "operator", new(MaximumRounds: 1), null, default);
         Assert.True(ready.CurrentApplied, ready.Outcome + "/" + ready.CompletionReason + "/" + ready.Stop);
         return (scenario, envelope!);
+    }
+
+    private static async Task<ManifestRevisionRef> ChangeReplacementParameterAsync(ServiceProvider services, InternalScenario scenario)
+    {
+        var assignment = await services.GetRequiredService<IApplicationParameterAssignmentStore>().ChangeAsync(
+            scenario.Environment, scenario.Revision.ApplicationRecordId,
+            new ApplicationParameterMutation.Apply(new Dictionary<ApplicationParameterKey, ConfigurationValue>
+            {
+                [new(null, ManifestLocalId.Create("delivery-version"))] = new ConfigurationString("after")
+            }),
+            new AssignmentPrecondition.ExpectedAbsence(), new AssignmentAudit("tester", scenario.Time.GetUtcNow(), scenario.Revision), default);
+        Assert.Equal(ApplicationParameterStatus.Created, assignment.Status);
+        return scenario.Revision;
     }
 
     private static async Task<ManifestRevisionRef> ImportUpdate(ServiceProvider services, JsonNode envelope, string version = "update-v2")
@@ -146,8 +179,10 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(scenario.Commit.Generation.Value + 1, update.TargetGeneration);
         Assert.Equal(scenario.Commit.PlanId.ToString(), update.Plan.ToString());
         Assert.Equal(initial ? 0 : 1, plan.Graph.ReusedResources.Count);
-        Assert.Equal(configured ? 2 : 0, Assert.Single(update.Members).PrepareDocuments.Length);
-        Assert.Equal(configured ? 2 : 0, update.ObsoletePublications.Length);
+        Assert.Empty(Assert.Single(update.Members).PrepareDocuments);
+        Assert.Equal(configured, Assert.Single(update.Members).RetainsDelivery);
+        Assert.Empty(update.ObsoletePublications);
+        Assert.Equal(configured ? 2 : 0, update.RetainedPublications.Length);
         Assert.Equal(configured ? 2 : 0, update.RetainedObjects.Length);
         Assert.Equal(configured ? 1 : 0, update.RetainedBindings.Length);
         Assert.All(update.RetainedObjects, x => Assert.Equal(scenario.Commit.Generation.Value, x.OriginGeneration));
@@ -342,31 +377,30 @@ public sealed partial class DurableDeploymentPlanningTests
         var (scenario, envelope) = await AppliedUpdateBaseline(true, true);
         await using var services = InternalServices(scenario.Connection, scenario.Time);
         var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
-        // Privileged catalog edits exercise refusal of corrupt persisted evidence. Normal
-        // writers cannot mutate these immutable rows; arrange/act/assert use new contexts.
-        await using (var arrange = await contexts.CreateDbContextAsync())
+        if (fault == "binding-revoked")
+        {
+            await using var arrange = await contexts.CreateDbContextAsync();
+            await arrange.RuntimeIdentityBindings.ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Revoked")
+                .SetProperty(x => x.RevokedAt, DateTimeOffset.UtcNow).SetProperty(x => x.RevokedBy, "operator").SetProperty(x => x.ConcurrencyToken, Guid.NewGuid()));
+        }
+        else await CorruptImmutableAsync(scenario, async arrange =>
         {
             var outputs = arrange.OperationOutputs.Where(x => x.Contract == "haby.kubernetes.deployment-receipt/v4");
-            if (fault == "receipt") await outputs.ExecuteDeleteAsync();
-            else if (fault is "uid" or "owner" or "managed")
+            if (fault == "receipt") return await outputs.ExecuteDeleteAsync();
+            if (fault == "completion")
+                return await arrange.GenerationStageCheckpoints.Where(x => x.Stage == "RetirementCompleted")
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.EvidenceFingerprint, new string('0', 64)));
+            var receipt = DeploymentIntents.DecodeReceipt((await outputs.AsNoTracking().SingleAsync()).Payload);
+            var changed = fault switch
             {
-                var output = await outputs.AsNoTracking().SingleAsync();
-                var receipt = DeploymentIntents.DecodeReceipt(output.Payload);
-                var changed = fault switch
-                {
-                    "uid" => receipt with { Uid = "replaced-uid" },
-                    "owner" => receipt with { Owner = Guid.NewGuid() },
-                    _ => receipt with { ManagedWorkload = Guid.NewGuid() }
-                };
-                var payload = DeploymentIntents.Encode(changed);
-                await outputs.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, payload));
-            }
-            else if (fault == "completion")
-                await arrange.GenerationStageCheckpoints.Where(x => x.Stage == "RetirementCompleted").ExecuteUpdateAsync(s => s.SetProperty(x => x.EvidenceFingerprint, new string('0', 64)));
-            else
-                await arrange.RuntimeIdentityBindings.ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Revoked")
-                    .SetProperty(x => x.RevokedAt, DateTimeOffset.UtcNow).SetProperty(x => x.RevokedBy, "operator").SetProperty(x => x.ConcurrencyToken, Guid.NewGuid()));
-        }
+                "uid" => receipt with { Uid = "replaced-uid" },
+                "owner" => receipt with { Owner = Guid.NewGuid() },
+                "managed" => receipt with { ManagedWorkload = Guid.NewGuid() },
+                _ => throw new InvalidOperationException()
+            };
+            var payload = DeploymentIntents.Encode(changed);
+            return await outputs.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, payload));
+        });
         var reference = await ImportUpdate(services, envelope);
         var result = await ProposeUpdate(services, scenario, reference);
         Assert.Null(result.Plan); Assert.NotEqual(DurablePlanStatus.Planned, result.Status);

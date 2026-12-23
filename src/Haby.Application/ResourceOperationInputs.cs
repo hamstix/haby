@@ -81,9 +81,7 @@ public sealed class ResourceOperationProjection
         {
             var pin = inputs.Providers.Resource(id);
             var request = inputs.Acquisitions.Resource(id);
-            // Foreign dependencies do not confer access to their acquisition credential.
-            if (!SameProvider(provider, pin)) request = request with { Credential = null };
-            return new(resources[id], pin, request);
+            return ScopeMember(provider, new(resources[id], pin, request));
         }
     }
 
@@ -99,6 +97,10 @@ public sealed class ResourceOperationProjection
         }
         throw new InvalidDataException("A direct Resource dependency is unavailable.");
     }
+
+    // Foreign dependencies do not confer access to their acquisition credential.
+    internal static ResourceOperationMember ScopeMember(ExactProviderResolution owner, ResourceOperationMember member) =>
+        SameProvider(owner, member.Provider) ? member : member with { Acquisition = member.Acquisition with { Credential = null } };
 
     private static bool SameProvider(ExactProviderResolution left, ExactProviderResolution right) =>
         left.Environment == right.Environment && left.Alias == right.Alias &&

@@ -60,6 +60,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
             entity.Property(x => x.Version).HasColumnName("format_version");
             entity.Property(x => x.KeyCheck).HasColumnName("key_check");
         });
+        ConfigureAppliedMemberFacts(modelBuilder);
         ConfigureManagedObjectStates(modelBuilder);
         ConfigureGenerationObservations(modelBuilder);
         ConfigureRuntimeIdentities(modelBuilder);
@@ -348,7 +349,12 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
         });
         modelBuilder.Entity<DeploymentGenerationRow>(entity =>
         {
-            entity.ToTable("application_deployment_generations", table => table.HasCheckConstraint("CK_deployment_generations_first", "generation > 0 AND presence = 'Present'"));
+            entity.ToTable("application_deployment_generations", table =>
+            {
+                table.HasCheckConstraint("CK_deployment_generations_first", "generation > 0 AND presence = 'Present'");
+                table.HasCheckConstraint("CK_deployment_generations_current_state", "state_format = 1");
+            });
+            entity.Property(row => row.StateFormat).HasColumnName("state_format").HasDefaultValue(0);
             entity.Property(row => row.InternalEffects).HasColumnName("internal_effects").HasDefaultValue(false);
             entity.HasKey(row => new { row.DeploymentId, row.Generation });
             entity.Property(row => row.DeploymentId).HasColumnName("deployment_id");
@@ -557,7 +563,7 @@ public sealed partial class ManifestCatalogDbContext(DbContextOptions<ManifestCa
 
 internal class DeploymentPlanningProposal
 {
-    public string? CorrectiveIntentJson { get; set; }
+    public Haby.Application.CorrectivePlanningIntent? CorrectiveIntent { get; set; }
     public string? AcquisitionIntentJson { get; set; }
     public Guid Id { get; set; }
     public Guid EnvironmentRecordId { get; set; }
@@ -601,6 +607,7 @@ internal sealed class ApplicationDeploymentRow
 
 internal sealed class DeploymentGenerationRow
 {
+    public int StateFormat { get; set; } = 1;
     public bool InternalEffects { get; set; }
     public Guid DeploymentId { get; set; }
     public int SnapshotFormatVersion { get; set; }

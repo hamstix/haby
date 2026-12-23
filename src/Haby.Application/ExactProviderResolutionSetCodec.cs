@@ -16,11 +16,7 @@ public static class ExactProviderResolutionSetCodec
         set.Entries.Values.OrderBy(x => x.Input is ProviderInput.Resource ? 0 : 1)
             .ThenBy(x => x.Input is ProviderInput.Workload w ? w.Component.Value : "", StringComparer.Ordinal)
             .ThenBy(x => x.Input is ProviderInput.Resource r ? r.Id.Value : ((ProviderInput.Workload)x.Input).Id.Value, StringComparer.Ordinal)
-            .Select(x => new ProviderEntryDocument(x.Input is ProviderInput.Resource ? "resource" : "workload",
-                x.Input is ProviderInput.Workload w ? w.Component.Value : null,
-                x.Input is ProviderInput.Resource r ? r.Id.Value : ((ProviderInput.Workload)x.Input).Id.Value,
-                x.Environment.ToString(), x.Alias.Value, x.Instance.ToString(), x.Configuration.Value, x.Implementation.Value,
-                Adapter(x.Naming), Adapter(x.Placement))).ToArray()), ProviderSetJsonContext.Default.ProviderSetDocument);
+            .Select(EncodeEntry).ToArray()), ProviderSetJsonContext.Default.ProviderSetDocument);
         if (Encoding.UTF8.GetByteCount(json) > ConfigurationDocumentCodec.MaxBytes)
             throw new InvalidDataException("Exact Provider input set exceeds the storage limit.");
         return json;
@@ -41,17 +37,25 @@ public static class ExactProviderResolutionSetCodec
             using (var tree = JsonDocument.Parse(json)) RejectDuplicateMembers(tree.RootElement);
             var document = JsonSerializer.Deserialize(json, ProviderSetJsonContext.Default.ProviderSetDocument);
             if (document is null || document.Version != Version || document.Entries is null) throw new InvalidDataException();
-            return new(manifest, environment, document.Entries.Select(x => new ExactProviderResolution(x.Kind switch
-            {
-                "resource" when x.Component is null => new ProviderInput.Resource(ManifestLocalId.Create(x.Id)),
-                "workload" when x.Component is not null => new ProviderInput.Workload(ManifestLocalId.Create(x.Component), ManifestLocalId.Create(x.Id)),
-                _ => throw new InvalidDataException()
-            }, EnvironmentRecordId.Parse(x.Environment), ProviderAlias.Create(x.Alias), ProviderInstanceId.Parse(x.Instance),
-                ProviderConfigurationRevisionNumber.Create(x.Configuration), ProviderImplementationId.Create(x.Implementation), Read(x.Naming), Read(x.Placement))));
+            return new(manifest, environment, document.Entries.Select(DecodeEntry));
         }
         catch (Exception e) when (e is JsonException or ArgumentException or FormatException or NullReferenceException or InvalidOperationException)
         { throw new InvalidDataException("Exact Provider input set is unavailable."); }
     }
+
+    internal static ProviderEntryDocument EncodeEntry(ExactProviderResolution x) => new(x.Input is ProviderInput.Resource ? "resource" : "workload",
+            x.Input is ProviderInput.Workload w ? w.Component.Value : null,
+            x.Input is ProviderInput.Resource r ? r.Id.Value : ((ProviderInput.Workload)x.Input).Id.Value,
+            x.Environment.ToString(), x.Alias.Value, x.Instance.ToString(), x.Configuration.Value, x.Implementation.Value,
+            Adapter(x.Naming), Adapter(x.Placement));
+
+    internal static ExactProviderResolution DecodeEntry(ProviderEntryDocument x) => new(x.Kind switch
+    {
+        "resource" when x.Component is null => new ProviderInput.Resource(ManifestLocalId.Create(x.Id)),
+        "workload" when x.Component is not null => new ProviderInput.Workload(ManifestLocalId.Create(x.Component), ManifestLocalId.Create(x.Id)),
+        _ => throw new InvalidDataException()
+    }, EnvironmentRecordId.Parse(x.Environment), ProviderAlias.Create(x.Alias), ProviderInstanceId.Parse(x.Instance),
+            ProviderConfigurationRevisionNumber.Create(x.Configuration), ProviderImplementationId.Create(x.Implementation), Read(x.Naming), Read(x.Placement));
 
     private static ExactAdapterInput? Read(AdapterInputDocument? input)
     {

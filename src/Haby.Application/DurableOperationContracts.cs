@@ -101,9 +101,9 @@ public interface IDurableOperationJournal
         DurableActionAdmission admission, CancellationToken cancellationToken, OperationId? operation = null) =>
         ValueTask.FromResult(new ResourceReuseValidationResult(ResourceReuseValidationStatus.InputUnavailable));
 
-    /// <summary>Completes a supported Resource-only generation through its locked, persisted evidence boundary.</summary>
-    ValueTask<bool> TryCompleteGenerationAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,
-        DurableActionAdmission admission, CancellationToken cancellationToken) => new(false);
+    /// <summary>Completes the supported Resource stage and returns its verified persisted progress.</summary>
+    ValueTask<DurableGenerationProgress?> TryCompleteGenerationAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,
+        DurableActionAdmission admission, CancellationToken cancellationToken) => new((DurableGenerationProgress?)null);
 
     ValueTask<DurableGenerationProgress?> ProgressAsync(ApplicationDeploymentId deployment,
         DeploymentGeneration generation, CancellationToken cancellationToken);

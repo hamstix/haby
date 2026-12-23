@@ -127,6 +127,90 @@ namespace Haby.Persistence.PostgreSql.Migrations
                     b.ToTable("applications", (string)null);
                 });
 
+            modelBuilder.Entity("Haby.Persistence.PostgreSql.AppliedMemberFactRow", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("deployment_id");
+
+                    b.Property<long>("Generation")
+                        .HasColumnType("bigint")
+                        .HasColumnName("generation");
+
+                    b.Property<Guid>("ManagedWorkloadId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("managed_workload_id");
+
+                    b.Property<string>("Role")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("role");
+
+                    b.Property<Guid>("AttemptId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("attempt_id");
+
+                    b.Property<Guid?>("ConfirmationId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("confirmation_id");
+
+                    b.Property<long>("FactGeneration")
+                        .HasColumnType("bigint")
+                        .HasColumnName("fact_generation");
+
+                    b.Property<int>("ObjectFormat")
+                        .HasColumnType("integer")
+                        .HasColumnName("object_format");
+
+                    b.Property<string>("OperationId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("operation_id");
+
+                    b.Property<string>("OutputContract")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("output_contract");
+
+                    b.Property<string>("OutputKey")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("output_key");
+
+                    b.Property<bool>("Retired")
+                        .HasColumnType("boolean")
+                        .HasColumnName("retired");
+
+                    b.Property<string>("Stage")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("stage");
+
+                    b.HasKey("DeploymentId", "Generation", "ManagedWorkloadId", "Role");
+
+                    b.HasIndex("ConfirmationId");
+
+                    b.HasIndex("DeploymentId", "ManagedWorkloadId");
+
+                    b.HasIndex("DeploymentId", "Generation", "Stage");
+
+                    b.HasIndex("AttemptId", "DeploymentId", "FactGeneration", "OperationId");
+
+                    b.HasIndex("DeploymentId", "FactGeneration", "OperationId", "ManagedWorkloadId");
+
+                    b.HasIndex("DeploymentId", "FactGeneration", "OperationId", "OutputContract", "OutputKey")
+                        .HasDatabaseName("IX_applied_member_facts_deployment_id_fact_generation_operati~1");
+
+                    b.ToTable("applied_member_facts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_applied_member_fact_scope", "generation > 0 AND fact_generation > 0 AND fact_generation <= generation AND stage = 'RetirementCompleted' AND output_key = 'receipt' AND length(role) BETWEEN 1 AND 128 AND ((role = 'primary-action' AND object_format = 0 AND NOT retired) OR (role <> 'primary-action' AND object_format > 0))");
+                        });
+                });
+
             modelBuilder.Entity("Haby.Persistence.PostgreSql.ConfigurationAccessRow", b =>
                 {
                     b.Property<Guid>("Id")
@@ -455,6 +539,12 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasColumnType("integer")
                         .HasColumnName("snapshot_format_version");
 
+                    b.Property<int>("StateFormat")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0)
+                        .HasColumnName("state_format");
+
                     b.HasKey("DeploymentId", "Generation");
 
                     b.HasIndex("PlanId");
@@ -463,6 +553,8 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
                     b.ToTable("application_deployment_generations", null, t =>
                         {
+                            t.HasCheckConstraint("CK_deployment_generations_current_state", "state_format = 1");
+
                             t.HasCheckConstraint("CK_deployment_generations_first", "generation > 0 AND presence = 'Present'");
                         });
                 });
@@ -1322,6 +1414,10 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasColumnType("character varying(64)")
                         .HasColumnName("stage");
 
+                    b.Property<int?>("AppliedMemberCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("applied_member_count");
+
                     b.Property<DateTimeOffset>("ConfirmedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("confirmed_at");
@@ -1355,9 +1451,11 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
                     b.ToTable("generation_stage_checkpoints", null, t =>
                         {
+                            t.HasCheckConstraint("CK_generation_stage_applied_count", "(stage = 'RetirementCompleted' AND applied_member_count IS NOT NULL AND applied_member_count BETWEEN 1 AND 1536) OR (stage <> 'RetirementCompleted' AND applied_member_count IS NULL)");
+
                             t.HasCheckConstraint("CK_generation_stage_checkpoints_bounds", "length(input_fingerprint) = 67 AND octet_length(evidence_json) <= 2097152");
 
-                            t.HasCheckConstraint("CK_generation_stage_checkpoints_identity", "generation > 0 AND ((format_version = 2 AND stage = 'ResourcesReady') OR (format_version = 1 AND stage IN ('WorkloadsSubmitted', 'RolloutReady', 'ObjectTransitions', 'RetirementStarted', 'RetirementCompleted')))");
+                            t.HasCheckConstraint("CK_generation_stage_checkpoints_identity", "generation > 0 AND ((format_version = 2 AND stage = 'ResourcesReady') OR (format_version = 1 AND stage IN ('WorkloadsSubmitted', 'RolloutReady', 'ObjectTransitions', 'RetirementStarted')) OR (format_version = 2 AND stage = 'RetirementCompleted'))");
                         });
                 });
 
@@ -1500,6 +1598,11 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("environment_id");
 
+                    b.Property<string>("InitialAcquisitionJson")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("initial_acquisition_json");
+
                     b.Property<Guid>("ProviderId")
                         .HasColumnType("uuid")
                         .HasColumnName("provider_id");
@@ -1537,7 +1640,10 @@ namespace Haby.Persistence.PostgreSql.Migrations
                     b.HasIndex("DeploymentId", "Component", "Workload")
                         .IsUnique();
 
-                    b.ToTable("managed_workloads", (string)null);
+                    b.ToTable("managed_workloads", t =>
+                        {
+                            t.HasCheckConstraint("CK_managed_workload_acquisition", "octet_length(initial_acquisition_json) BETWEEN 4 AND 16384 AND jsonb_typeof(initial_acquisition_json::jsonb) IN ('null', 'object')");
+                        });
                 });
 
             modelBuilder.Entity("Haby.Persistence.PostgreSql.ManifestRevisionRow", b =>
@@ -2059,6 +2165,10 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasDefaultValue("Plaintext")
                         .HasColumnName("protection_format");
 
+                    b.Property<string>("PromotionJson")
+                        .HasColumnType("text")
+                        .HasColumnName("promotion_json");
+
                     b.Property<Guid>("Request")
                         .HasColumnType("uuid")
                         .HasColumnName("request_id");
@@ -2099,6 +2209,8 @@ namespace Haby.Persistence.PostgreSql.Migrations
                     b.ToTable("protected_application_credentials", null, t =>
                         {
                             t.HasCheckConstraint("CK_protected_application_credentials_material", "octet_length(material) BETWEEN 1 AND 131072");
+
+                            t.HasCheckConstraint("CK_protected_application_credentials_promotion", "promotion_json IS NULL OR (input_slot = 'imported-login-replacement' AND confirmed_receipt_id IS NULL AND octet_length(promotion_json) BETWEEN 1 AND 4096 AND jsonb_typeof(promotion_json::jsonb) = 'object' AND promotion_json::jsonb ->> 'Version' = '1' AND promotion_json::jsonb ->> 'Plan' = candidate_plan_id::text AND promotion_json::jsonb ->> 'Stage' = id::text AND promotion_json::jsonb ->> 'Environment' = environment_record_id::text AND promotion_json::jsonb ->> 'Application' = application_record_id::text AND promotion_json::jsonb ->> 'Resource' = resource_local_id AND promotion_json::jsonb ->> 'Secret' = secret_id::text AND promotion_json::jsonb ->> 'SecretVersion' = version_id::text) IS TRUE");
                         });
                 });
 
@@ -2590,6 +2702,11 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("id");
 
+                    b.Property<string>("AdmissionJson")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("admission_json");
+
                     b.Property<Guid>("Application")
                         .HasColumnType("uuid")
                         .HasColumnName("application_record_id");
@@ -2620,6 +2737,24 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasColumnType("character varying(63)")
                         .HasColumnName("resource_local_id");
 
+                    b.Property<Guid?>("RetirementCheckpoint")
+                        .HasColumnType("uuid")
+                        .HasColumnName("retirement_checkpoint_id");
+
+                    b.Property<string>("RetirementCheckpointHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("retirement_checkpoint_hash");
+
+                    b.Property<string>("RetirementEvidenceFingerprint")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("retirement_evidence_fingerprint");
+
+                    b.Property<long?>("RetirementGeneration")
+                        .HasColumnType("bigint")
+                        .HasColumnName("retirement_generation");
+
                     b.Property<long>("SourceGeneration")
                         .HasColumnType("bigint")
                         .HasColumnName("source_generation");
@@ -2628,6 +2763,8 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
                     b.HasIndex("Application");
 
+                    b.HasIndex("RetirementCheckpoint");
+
                     b.HasIndex("Deployment", "SourceGeneration");
 
                     b.HasIndex("Environment", "Application", "Resource", "SourceGeneration")
@@ -2635,7 +2772,11 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
                     b.ToTable("resource_management", null, t =>
                         {
+                            t.HasCheckConstraint("CK_resource_management_admission", "(octet_length(admission_json) BETWEEN 1 AND 2097152 AND jsonb_typeof(admission_json::jsonb) = 'object' AND admission_json::jsonb ->> 'Version' = '1' AND admission_json::jsonb ->> 'Management' = id::text AND admission_json::jsonb ->> 'Deployment' = deployment_id::text AND admission_json::jsonb ->> 'Generation' = source_generation::text AND admission_json::jsonb ->> 'Environment' = environment_record_id::text AND admission_json::jsonb ->> 'Application' = application_record_id::text AND admission_json::jsonb -> 'Member' -> 'Acquisition' ->> 'Resource' = resource_local_id AND admission_json::jsonb -> 'Member' -> 'Acquisition' ->> 'Mode' = CASE origin WHEN 'Provisioned' THEN '0' WHEN 'Referenced' THEN '2' WHEN 'Adopted' THEN '3' END) IS TRUE");
+
                             t.HasCheckConstraint("CK_resource_management_identity", "source_generation > 0 AND length(resource_local_id) > 0 AND ((origin = 'Provisioned' AND authority = 'Provisioned') OR (origin = 'Adopted' AND authority = 'Provisioned') OR (origin = 'Referenced' AND authority = 'ConsumptionOnly'))");
+
+                            t.HasCheckConstraint("CK_resource_management_retirement", "(retirement_generation IS NULL AND retirement_checkpoint_id IS NULL AND retirement_checkpoint_hash IS NULL AND retirement_evidence_fingerprint IS NULL) OR (origin = 'Referenced' AND authority = 'ConsumptionOnly' AND retirement_generation IS NOT NULL AND retirement_generation > source_generation AND retirement_checkpoint_id IS NOT NULL AND retirement_checkpoint_id <> '00000000-0000-0000-0000-000000000000' AND retirement_checkpoint_hash IS NOT NULL AND retirement_checkpoint_hash ~ '^[0-9A-F]{64}$' AND retirement_evidence_fingerprint IS NOT NULL AND retirement_evidence_fingerprint ~ '^[0-9A-F]{64}$')");
                         });
                 });
 
@@ -3397,6 +3538,47 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("Haby.Persistence.PostgreSql.AppliedMemberFactRow", b =>
+                {
+                    b.HasOne("Haby.Persistence.PostgreSql.DurableActionObservationRow", null)
+                        .WithMany()
+                        .HasForeignKey("ConfirmationId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Haby.Persistence.PostgreSql.ManagedWorkloadRow", null)
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "ManagedWorkloadId")
+                        .HasPrincipalKey("DeploymentId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Haby.Persistence.PostgreSql.GenerationStageCheckpointRow", null)
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "Generation", "Stage")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Haby.Persistence.PostgreSql.DurableOperationAttemptRow", null)
+                        .WithMany()
+                        .HasForeignKey("AttemptId", "DeploymentId", "FactGeneration", "OperationId")
+                        .HasPrincipalKey("AttemptId", "DeploymentId", "Generation", "OperationId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Haby.Persistence.PostgreSql.DurableActionIntentRow", null)
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "FactGeneration", "OperationId", "ManagedWorkloadId")
+                        .HasPrincipalKey("DeploymentId", "Generation", "OperationId", "ManagedIdentity")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Haby.Persistence.PostgreSql.OperationOutputRow", null)
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "FactGeneration", "OperationId", "OutputContract", "OutputKey")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("Haby.Persistence.PostgreSql.ConfigurationAccessRow", b =>
                 {
                     b.HasOne("Haby.Persistence.PostgreSql.ConfigurationDocumentRow", null)
@@ -3945,6 +4127,13 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasForeignKey("Environment")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+
+                    b.HasOne("Haby.Persistence.PostgreSql.GenerationStageCheckpointRow", null)
+                        .WithMany()
+                        .HasForeignKey("RetirementCheckpoint")
+                        .HasPrincipalKey("Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("FK_resource_management_retirement_checkpoint");
 
                     b.HasOne("Haby.Persistence.PostgreSql.DeploymentGenerationRow", null)
                         .WithMany()

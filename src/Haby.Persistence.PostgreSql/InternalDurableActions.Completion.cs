@@ -17,8 +17,7 @@ internal sealed partial class InternalDurableActions
         var selected = await (configurationPreparation ?? throw new InvalidDataException("Configuration authority required."))
             .SelectAsync(db, source, token);
         var targets = InitialRetirementAuthority.Targets(source.Inputs(), selected);
-        if (JsonSerializer.Serialize(new InitialRetirementDocument(1, inventory.Document.Shape, inventory.Document.PriorApplied,
-                inventory.Document.History, targets, [], []), InitialRetirementMetadata.Default.InitialRetirementDocument) !=
+        if (JsonSerializer.Serialize(inventory.Document with { Targets = targets, ObsoleteObjects = [], ObsoletePublications = [] }, InitialRetirementMetadata.Default.InitialRetirementDocument) !=
             JsonSerializer.Serialize(inventory.Document, InitialRetirementMetadata.Default.InitialRetirementDocument))
             return result with { CompletionReason = "inventory-conflict" };
         if (DurableOperationGraphCodec.Decode(source.GraphJson).Baseline is not null)
@@ -78,7 +77,7 @@ internal sealed partial class InternalDurableActions
             return result with { Applied = true, Retirement = existing.Id, AppliedGeneration = owner.AppliedGeneration, CompletionReason = "applied" };
         }
         await RequireReuseTransitionAsync(db, source.DeploymentId, source.Generation, token, verification);
-        if (owner.AppliedGeneration != inventory.Document.PriorApplied) return result with { CompletionReason = "generation-superseded" };
+        if (owner.AppliedGeneration != inventory.Document.ResourceOnly?.Generation) return result with { CompletionReason = "generation-superseded" };
         var resources = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.Stage == "ResourcesReady", token);
         var submitted = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == current.Checkpoint, token);
         var ready = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == result.SavedReady, token);
@@ -91,13 +90,15 @@ internal sealed partial class InternalDurableActions
             await InitialRetirementCompletion.SamplesHashAsync(db, fresh, token), publications);
         var json = JsonSerializer.Serialize(proof, InitialCompletionMetadata.Default.InitialCompletionProof);
         if (System.Text.Encoding.UTF8.GetByteCount(json) > 2097152) return result with { CompletionReason = "inventory-conflict" };
+        var appliedMemberCount = await AppliedMemberFacts.PublishAsync(db, source, owner.AppliedGeneration, current.Members.Select(member => member.Origin).ToArray(), token);
         db.GenerationStageCheckpoints.Add(new()
         {
             Id = id,
             DeploymentId = source.DeploymentId,
             Generation = source.Generation,
             Stage = InitialRetirementCompletion.Stage,
-            FormatVersion = 1,
+            FormatVersion = 2,
+            AppliedMemberCount = appliedMemberCount,
             InputFingerprint = source.Fingerprint,
             EvidenceJson = json,
             EvidenceFingerprint = ResourcesReadyCheckpointCodec.Hash(json),

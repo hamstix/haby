@@ -198,32 +198,66 @@ public sealed partial class ApplicationConfigurationTests
     public async Task Configuration_only_after_mixed_creation_and_retention_preserves_direct_sources_and_reintroduction(bool retained)
     {
         var scenario = await Prepare(full: true, render: true); await AccessReady(scenario); await AccessExecute(scenario);
-        await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+        var retainedReads = new DurableDeploymentPlanningTests.SupersededGenerationReads();
+        var reintroducedReads = new DurableDeploymentPlanningTests.SupersededGenerationReads();
+        await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"], services =>
+        {
+            if (retained) services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(retainedReads, reintroducedReads));
+        });
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var name = "configuration_retained_" + Guid.NewGuid().ToString("N"); var baseline = retained ? 3 : 2;
         await EstablishRetained(scenario, client, name, baseline);
         var identity = await ExternalIdentity(scenario); var oid = await DatabaseOid(name); var history = await ReuseHistory(scenario.Connection);
         var revision = await SelectConfigurationRevision(client, scenario, 2); revision.RevisionNumber = baseline;
-        var plan = await UpdatePlan(client, revision, baseline, added: !retained);
+        if (retained) await ArmAsync(retainedReads, baseline);
+        var plan = await UpdatePlan(client, revision, baseline, added: !retained, audit: retained ? retainedReads : null);
         Assert.Equal(retained ? 1 : 0, plan.RetainedResources.Count);
         if (retained) Assert.Equal(2, Assert.Single(plan.RetainedResources).SourceGeneration);
+        retainedReads.Phase = "Commit";
         var receipt = await client.CommitPlanAsync(new() { PlanId = plan.PlanId });
         Assert.Equal(baseline + 1, receipt.Commit.Generation);
+        retainedReads.Phase = "Execute";
         Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new()
         { DeploymentId = receipt.Commit.DeploymentId, Generation = baseline + 1 })).Status);
+        if (retained) await ArmAsync(retainedReads, baseline + 1);
+        retainedReads.Phase = "MaterializeApplicationConfiguration";
         var batch = await client.MaterializeApplicationConfigurationAsync(BatchRequest(scenario));
+        retainedReads.MinimumGeneration = 0;
         Assert.Equal(Haby.Operator.Contracts.ConfigurationApplicationStatus.Succeeded, batch.Status); Assert.Equal(2, batch.Items.Count);
         Assert.Equal(history, await ReuseHistory(scenario.Connection)); Assert.Equal(identity, await ExternalIdentity(scenario)); Assert.Equal(oid, await DatabaseOid(name));
         if (retained)
         {
-            var reintroduced = await UpdatePlan(client, await ImportUpdate(client, MixedEnvelope(scenario, 5, name)), 4, added: true);
+            var restoredRevision = await ImportUpdate(client, MixedEnvelope(scenario, 5, name));
+            await ArmAsync(reintroducedReads, 4);
+            var reintroduced = await UpdatePlan(client, restoredRevision, 4, added: true, audit: reintroducedReads);
             Assert.True(Assert.Single(reintroduced.ReusedResources, x => x.ResourceId == "extra").Reintroduced);
+            reintroducedReads.Phase = "Commit";
             Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = reintroduced.PlanId })).Status);
+            reintroducedReads.Phase = "Execute";
             Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = receipt.Commit.DeploymentId, Generation = 5 })).Status);
+            reintroducedReads.MinimumGeneration = 0;
             Assert.Equal(history, await ReuseHistory(scenario.Connection)); Assert.Equal(oid, await DatabaseOid(name));
+            Assert.True(retainedReads.CommandsFor("MaterializeApplicationConfiguration") > 0 && reintroducedReads.CommandsFor("Execute") > 0);
+            Console.WriteLine($"Retained Provision configuration audit: {retainedReads.Totals}; outside={retainedReads.Outside}; historical={retainedReads.Count}.");
+            Console.WriteLine($"Reintroduced Provision audit: {reintroducedReads.Totals}; outside={reintroducedReads.Outside}; historical={reintroducedReads.Count}.");
+            Assert.True(retainedReads.Count == 0 && reintroducedReads.Count == 0,
+                $"Historical retained Provision: {retainedReads.Summary}; reintroduced Provision: {reintroducedReads.Summary}.");
+            Assert.Equal(0, retainedReads.Outside + reintroducedReads.Outside);
         }
         await host.StopAsync();
+
+        async Task ArmAsync(DurableDeploymentPlanningTests.SupersededGenerationReads measured, long expected)
+        {
+            await using var catalog = Context(scenario.Connection);
+            var deployment = Guid.Parse(scenario.Commit.DeploymentId.ToString());
+            var plans = await catalog.DeploymentGenerations.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation < expected)
+                .Select(row => row.PlanId).ToArrayAsync();
+            var stages = await catalog.GenerationStageCheckpoints.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation < expected)
+                .Select(row => row.Id).ToArrayAsync();
+            measured.SupersededIds = plans.Concat(stages).ToHashSet();
+            measured.MinimumGeneration = expected;
+        }
     }
 
     [Fact]

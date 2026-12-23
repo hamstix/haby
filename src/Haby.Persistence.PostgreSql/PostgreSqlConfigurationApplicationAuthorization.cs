@@ -17,21 +17,20 @@ public sealed class PostgreSqlConfigurationApplicationAuthorization(IDbContextFa
         {
             await using var db = await contexts.CreateDbContextAsync(token);
             await using var snapshot = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
-            if (await SourceAsync(db, artifact, requireDocument: true, token) is null) return false;
+            if (!await AuthorizeDocumentAsync(db, artifact, token)) return false;
             var document = Guid.Parse(artifact.Revision.Metadata.Id.ToString());
             var saved = await db.ConfigurationSharedUses.AsNoTracking().Where(x => x.Document == document).Take(uses.Count + 1).ToArrayAsync(token);
             if (saved.Length != uses.Count || !await HasExactUsesAsync(db, artifact.Environment, uses.Select(use => use.Scope), token)) return false;
+            var remaining = saved.ToDictionary(row => row.ProjectionHash, StringComparer.Ordinal);
             foreach (var use in uses)
             {
                 token.ThrowIfCancellationRequested();
-                var association = await outputs.ConfirmSharedDeliveryAsync(db, artifact, use, token);
-                if (association is null) return false;
-                var expected = Row(artifact, use, association.Value);
-                var exact = saved.SingleOrDefault(x => x.ProjectionHash == expected.ProjectionHash);
-                if (exact is null || ManifestCatalogDbContext.ConfigurationSharedUseIdentity.From(exact) !=
-                    ManifestCatalogDbContext.ConfigurationSharedUseIdentity.From(expected)) return false;
+                if (!remaining.Remove(ResourcesReadyCheckpointCodec.Hash(use.Projection), out var exact) ||
+                    ManifestCatalogDbContext.ConfigurationSharedUseIdentity.From(exact) !=
+                    ManifestCatalogDbContext.ConfigurationSharedUseIdentity.From(Row(artifact, use, exact.Association)) ||
+                    !await outputs.ConfirmStoredSharedDeliveryAsync(db, artifact, use, exact, token)) return false;
             }
-            return uses.Count != 0;
+            return uses.Count != 0 && remaining.Count == 0;
         }
         catch (InvalidDataException) { return false; }
         catch (DbException) { throw new ConfigurationDeliveryStorageException(); }
@@ -81,6 +80,33 @@ public sealed class PostgreSqlConfigurationApplicationAuthorization(IDbContextFa
         Formatter = use.Pin.Formatter?.Value ?? throw new InvalidDataException(),
         Implementation = use.Pin.FormatterImplementation?.Value ?? throw new InvalidDataException()
     };
+
+    private static async Task<bool> AuthorizeDocumentAsync(ManifestCatalogDbContext db, ConfigurationDeliveryArtifact artifact,
+        CancellationToken token)
+    {
+        var revision = artifact.Revision;
+        var metadata = revision.Metadata;
+        var deployment = Guid.Parse(metadata.Target.Deployment.ToString());
+        var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(row => row.Id == deployment, token);
+        if (owner is null || owner.EnvironmentRecordId.ToString() != artifact.Environment.ToString() ||
+            owner.ApplicationRecordId.ToString() != metadata.Revision.ApplicationRecordId.ToString() ||
+            metadata.Target.Generation.Value > owner.DesiredGeneration) return false;
+        if (metadata.Target.Generation.Value == owner.AppliedGeneration || metadata.Target.Generation.Value == owner.DesiredGeneration)
+            return await SourceAsync(db, artifact, requireDocument: true, token) is not null;
+
+        // The protected document and complete captured per-use identities already
+        // established the original target at acceptance. No historical graph read
+        // can confer a current grant, identity or Resource association.
+        var payload = ConfigurationDocumentCodec.Encode(revision);
+        var frozen = ConfigurationPlanningSnapshotCodec.Decode(revision.FrozenInputs, metadata.Revision);
+        var id = Guid.Parse(metadata.Id.ToString());
+        return ConfigurationDocumentCodec.Fingerprint(payload) == metadata.Fingerprint &&
+            frozen.Manifest.ApplicationId == metadata.Application && frozen.Layouts.Any(layout => layout.Component == metadata.Target.Component &&
+                layout.Documents.Any(document => document.Definition.Id == metadata.Target.Document && document.Definition.FileName == metadata.FileName)) &&
+            await db.ConfigurationDocuments.AsNoTracking().AnyAsync(row => row.Id == id && row.DeploymentId == deployment &&
+                row.Generation == metadata.Target.Generation.Value && row.Component == metadata.Target.Component.Value &&
+                row.Document == metadata.Target.Document.Value && row.Fingerprint == metadata.Fingerprint && row.Payload == payload, token);
+    }
 
     private static async Task<DeploymentGenerationRow?> SourceAsync(ManifestCatalogDbContext db, ConfigurationDeliveryArtifact artifact,
         bool requireDocument, CancellationToken token)

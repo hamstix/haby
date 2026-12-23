@@ -65,15 +65,153 @@ public sealed partial class PostgreSqlPairImportTests
         }, configure: registrations => registrations.RemoveAll<IDurableResourceReuseVerifier>());
 
         GenerationRequest update = null!;
+        var history = new DurableDeploymentPlanningTests.SupersededGenerationReads { MeasureRows = true };
         await ThroughPublicWorkloadHost(prepared.Connection, fixture, async (client, services) =>
         {
             await SubmitWorkload(client, target);
-            Assert.True((await WaitWorkload(client, target, "initial-ready")).CurrentApplied);
+            var initialReady = await WaitWorkload(client, target, "initial-ready");
+            Assert.True(initialReady.CurrentApplied, initialReady.Outcome + "/" + initialReady.CompletionReason);
             Assert.Equal(1, fixture.CreateWrites());
-            update = await PreparePublicImageUpdate(client, prepared.Target, target);
+            await using (var read = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+            {
+                var receipt = await read.ResourceObservationReceipts.AsNoTracking().SingleAsync();
+                var immutableReceipt = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => read.ResourceObservationReceipts.Where(row => row.Id == receipt.Id)
+                    .ExecuteUpdateAsync(set => set.SetProperty(row => row.Fingerprint, row => row.Fingerprint)));
+                Assert.Equal("P0001", immutableReceipt.SqlState);
+                var version = await read.ProtectedApplicationCredentials.AsNoTracking().Where(row => row.ConfirmedReceipt == receipt.Id)
+                    .Select(row => row.Version).SingleAsync();
+                var immutableVersion = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => read.SecretVersions.Where(row => row.Id == version)
+                    .ExecuteUpdateAsync(set => set.SetProperty(row => row.ProtectionFormat, row => row.ProtectionFormat)));
+                Assert.Equal("P0001", immutableVersion.SqlState);
+                var immutablePayload = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => read.SecretPayloads.Where(row => row.SecretVersionId == version)
+                    .ExecuteUpdateAsync(set => set.SetProperty(row => row.Bytes, row => row.Bytes)));
+                Assert.Equal("P0001", immutablePayload.SqlState);
+                var oldPlan = await read.DeploymentGenerations.AsNoTracking().Where(row => row.Generation == prepared.Baseline.Generation)
+                    .Select(row => row.PlanId).SingleAsync();
+                var stages = await read.GenerationStageCheckpoints.AsNoTracking().Where(row => row.Generation == prepared.Baseline.Generation)
+                    .Select(row => row.Id).ToArrayAsync();
+                history.SupersededIds = stages.Append(oldPlan).ToHashSet();
+            }
+            var deployment = Guid.Parse(target.DeploymentId);
+            var groupFactory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            await using (var read = await groupFactory.CreateDbContextAsync())
+            await using (var snapshot = await read.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead))
+            {
+                var applied = await read.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment && row.Generation == target.Generation);
+                var exactGraph = DurableOperationGraphCodec.Decode(applied.GraphJson);
+                var inputs = applied.Inputs();
+                var currentMembers = await read.CurrentResourceManagement.AsNoTracking().Where(row => row.Deployment == deployment).OrderBy(row => row.Resource).ToArrayAsync();
+                Assert.Equal(2, currentMembers.Length);
+                var first = await DirectResourceAdmission.ReadAsync(read, currentMembers[0], default);
+                var second = await DirectResourceAdmission.ReadAsync(read, currentMembers[1], default);
+                var verified = await ResourceObservationReceiptIntegrity.ReadDirectGroupAsync(read, first, first.OwnNodes[0], default);
+                Assert.NotNull(verified);
+                Assert.True(verified.Matches(second));
+                Assert.False(verified.Matches(second with { Fact = second.Fact with { LogicalApplication = "wrong-logical-owner" } }));
+                Assert.False(verified.Matches(second with { Fact = second.Fact with { Management = first.Management.Id } }));
+                Assert.False(verified.Matches(second with { Fact = second.Fact with { ObservationGroup = second.Fact.ObservationGroup! with
+                { Operations = [.. second.Fact.ObservationGroup!.Operations, second.Fact.ObservationGroup.Operations[0]] } } }));
+                var reservations = (await read.ProviderResourceReservations.AsNoTracking().ToArrayAsync()).Select(row =>
+                    new ProviderResourceReservation(ProviderInstanceId.Parse(row.ProviderInstanceId.ToString()), inputs.Environment,
+                        inputs.Revision.ApplicationRecordId, ManifestLocalId.Create(row.ResourceLocalId), row.Namespace, row.Value)).ToArray();
+                async Task<bool> VerifyGroup(bool validateMaterial = false, Action<ResourceContinuity.DirectOutputFacts>? capture = null) => await ResourceContinuity.ValidateOrdinaryResourceOutputsAsync(read, deployment,
+                    exactGraph, services.GetServices<IExternalOperationOutputContract>().ToArray(), services.GetServices<IProviderConfigurationCodec>(),
+                    services.GetRequiredService<DurableActionAdmission>(), inputs, reservations, validateMaterial, default, captureFacts: capture);
+                ResourceContinuity.DirectOutputFacts? facts = null;
+                history.MeasureResourceGroupProof = true;
+                try { Assert.True(await VerifyGroup(capture: proof => facts = proof)); }
+                finally { history.MeasureResourceGroupProof = false; }
+                Assert.NotNull(facts);
+                Assert.Equal(applied.Fingerprint, facts.SourceFingerprint);
+                Assert.True(facts.Matches(read, deployment, exactGraph, inputs));
+                Assert.False(facts.Matches(read, Guid.NewGuid(), exactGraph, inputs));
+                Assert.False(facts.Matches(read, deployment, exactGraph, inputs with { Environment = EnvironmentRecordId.New() }));
+                await using (var different = await groupFactory.CreateDbContextAsync())
+                    Assert.False(facts.Matches(different, deployment, exactGraph, inputs));
+                var claim = await read.ResourceIdentityClaims.AsNoTracking().Where(row => row.Application == applied.ApplicationRecordId &&
+                    row.Environment == applied.EnvironmentRecordId).OrderBy(row => row.Resource).ThenBy(row => row.Namespace).FirstAsync();
+                // The exact fixture-owned catalog transaction is rolled back, including every
+                // fault. No external resource or permission is modified.
+                Assert.Equal(1, await read.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO resource_identity_claims(provider_instance_id, namespace, value, environment_record_id, application_record_id, resource_local_id, association_id, sharing_json)
+                    SELECT provider_instance_id, 'fixture-extra', value, environment_record_id, application_record_id, resource_local_id, association_id, sharing_json
+                    FROM resource_identity_claims
+                    WHERE provider_instance_id = {claim.Provider} AND namespace = {claim.Namespace} AND value = {claim.Value} AND association_id = {claim.Association}
+                    """));
+                var extraAccepted = await VerifyGroup();
+                Assert.Equal(1, await read.Database.ExecuteSqlInterpolatedAsync($"""
+                    DELETE FROM resource_identity_claims WHERE association_id = {claim.Association} AND namespace = 'fixture-extra'
+                    """));
+                Assert.Equal(1, await read.Database.ExecuteSqlInterpolatedAsync($"""
+                    DELETE FROM resource_identity_claims WHERE provider_instance_id = {claim.Provider} AND namespace = {claim.Namespace} AND value = {claim.Value} AND association_id = {claim.Association}
+                    """));
+                Assert.False(await VerifyGroup());
+                await snapshot.RollbackAsync();
+                Assert.False(facts.Matches(read, deployment, exactGraph, inputs));
+                Console.WriteLine($"Reference group proof queries: claims={history.GroupProofQueries("resource_identity_claims")}; receipts={history.GroupProofQueries("resource_import_receipts")}; credentials={history.GroupProofQueries("protected_application_credentials")}; extraAccepted={extraAccepted}.");
+                Assert.True(history.GroupProofQueries("resource_identity_claims") == 1 && history.GroupProofQueries("resource_import_receipts") == 1 &&
+                    history.GroupProofQueries("protected_application_credentials") == 1 && !extraAccepted, "One exact atomic group proof required, including its complete identity claim set.");
+            }
+            await using (var read = await groupFactory.CreateDbContextAsync())
+            await using (var snapshot = await read.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead))
+            {
+                var applied = await read.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment && row.Generation == target.Generation);
+                var inputs = applied.Inputs();
+                var graph = DurableOperationGraphCodec.Decode(applied.GraphJson);
+                history.ResetGroupProofQueries();
+                history.MeasureResourceGroupProof = true;
+                try
+                {
+                    Assert.True(await ResourceContinuity.ValidateOrdinaryResourceOutputsAsync(read, deployment, graph,
+                        services.GetServices<IExternalOperationOutputContract>().ToArray(), services.GetServices<IProviderConfigurationCodec>(),
+                        services.GetRequiredService<DurableActionAdmission>(), inputs, [], true, default));
+                }
+                finally { history.MeasureResourceGroupProof = false; }
+                Assert.True(history.GroupProofQueries("resource_identity_claims") == 1 && history.GroupProofQueries("resource_import_receipts") == 1 &&
+                    history.GroupProofQueries("protected_application_credentials") == 2,
+                    $"One group proof with fresh credential/payload check required: claims={history.GroupProofQueries("resource_identity_claims")}; receipts={history.GroupProofQueries("resource_import_receipts")}; credentials={history.GroupProofQueries("protected_application_credentials")}.");
+                Assert.True(history.GroupProofQueries("direct-terminal-operations") == 1,
+                    $"One exact terminal operation selection for the complete pair required: {history.GroupProofQueries("direct-terminal-operations")}.");
+                var membersRead = history.GroupProofQueries("group-terminal-member-query");
+                var managed = await read.CurrentResourceManagement.AsNoTracking().Where(row => row.Deployment == deployment).OrderBy(row => row.Resource).FirstAsync();
+                var admitted = await DirectResourceAdmission.ReadAsync(read, managed, default);
+                var receipt = await ResourceObservationReceiptIntegrity.ReadDirectAsync(read, admitted, admitted.OwnNodes[0], default);
+                Assert.NotNull(receipt);
+                history.ResetGroupProofQueries();
+                history.MeasureResourceGroupProof = true;
+                try { Assert.True(await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(read, receipt, default)); }
+                finally { history.MeasureResourceGroupProof = false; }
+                var activeSelections = history.GroupProofQueries("active-association-selection");
+                Assert.True(membersRead == 0 && activeSelections == 1,
+                    $"Complete terminal proof and one fresh active association set required: member rereads={membersRead}; active selections={activeSelections}.");
+            }
+            update = await PreparePublicImageUpdate(client, prepared.Target, target, history);
+            history.MinimumGeneration = 0;
+            await using (var read = await groupFactory.CreateDbContextAsync())
+            await using (var snapshot = await read.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead))
+            {
+                history.ResetGroupProofQueries();
+                history.MeasureResourceGroupProof = true;
+                try
+                {
+                    Assert.NotNull(await PostgreSqlReuseVerificationScopes.ReadAsync(read, deployment, update.Generation, null,
+                        services.GetRequiredService<DurableActionAdmission>(), services.GetServices<IExternalOperationOutputContract>().ToArray(),
+                        services.GetServices<IProviderConfigurationCodec>().ToArray(), default, validateMaterial: true, internalResourceStage: true));
+                }
+                finally { history.MeasureResourceGroupProof = false; }
+                Assert.True(history.GroupProofQueries("resource_identity_claims") == 1 && history.GroupProofQueries("resource_import_receipts") == 1,
+                    $"One group proof in nested reuse decision required: claims={history.GroupProofQueries("resource_identity_claims")}; receipts={history.GroupProofQueries("resource_import_receipts")}; credentials={history.GroupProofQueries("protected_application_credentials")}.");
+                Assert.True(history.GroupProofQueries("provider-selection") < 6,
+                    $"The same scoped provider proof should not be read for every nested consumer: selections={history.GroupProofQueries("provider-selection")}.");
+            }
+            history.MinimumGeneration = target.Generation;
+            history.Phase = "Execute";
             await RequireWorkloadResources(client, update);
+            history.Phase = "Submit";
             await SubmitWorkload(client, update);
+            history.Phase = "Wait";
             var completed = await WaitWorkload(client, update, "update-ready");
+            history.MinimumGeneration = 0;
             Assert.True(completed.CurrentApplied, completed.CompletionReason);
             Assert.Equal(update.Generation, completed.AppliedGeneration);
             await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
@@ -84,14 +222,25 @@ public sealed partial class PostgreSqlPairImportTests
             Assert.Equal(2, await verify.DurableOperationAttempts.CountAsync(x => x.Generation == prepared.Baseline.Generation));
             Assert.Empty(await verify.GeneratedCredentialSlots.AsNoTracking().ToArrayAsync());
             Assert.Equal(originalResource, await Snapshot(pair));
-        });
+        }, configure: registrations => registrations.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(history)));
 
         await OwnedPassword(pair, "out-of-band-after-completion");
+        var replay = new DurableDeploymentPlanningTests.SupersededGenerationReads();
         var databaseProbe = new UnexpectedHistoricalReuse(PostgreSqlExistingPairContracts.DatabaseFor(ResourceAcquisitionMode.Reference).Admission);
         var loginProbe = new UnexpectedHistoricalReuse(PostgreSqlExistingPairContracts.LoginFor(ResourceAcquisitionMode.Reference).Admission);
-        await ThroughPublicWorkloadHost(prepared.Connection, fixture, async (client, _) =>
+        await ThroughPublicWorkloadHost(prepared.Connection, fixture, async (client, services) =>
         {
+            await using (var read = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+            {
+                var plans = await read.DeploymentGenerations.AsNoTracking().Where(row => row.Generation < update.Generation).Select(row => row.PlanId).ToArrayAsync();
+                var stages = await read.GenerationStageCheckpoints.AsNoTracking().Where(row => row.Generation < update.Generation).Select(row => row.Id).ToArrayAsync();
+                replay.SupersededIds = plans.Concat(stages).ToHashSet();
+            }
+            await replay.WaitForInitialEmptyExpiryAsync();
+            replay.MinimumGeneration = update.Generation;
+            replay.Phase = "Wait";
             Assert.True((await WaitWorkload(client, update, "historical-new-observation")).CurrentApplied);
+            replay.MinimumGeneration = 0;
             Assert.Equal(0, databaseProbe.Calls + loginProbe.Calls);
             Assert.Equal(1, fixture.UpdateWrites());
         }, configure: registrations =>
@@ -99,7 +248,175 @@ public sealed partial class PostgreSqlPairImportTests
             registrations.RemoveAll<IDurableResourceReuseVerifier>();
             registrations.AddSingleton<IDurableResourceReuseVerifier>(databaseProbe);
             registrations.AddSingleton<IDurableResourceReuseVerifier>(loginProbe);
+            registrations.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(replay));
         });
+        Assert.True(history.CompleteRpcCoverage);
+        Console.WriteLine($"Reference image command audit: {history.Totals}; outside={history.Outside}; historical={history.Count}.");
+        Console.WriteLine($"Reference completed Wait command audit: {replay.Totals}; outside={replay.Outside}; historical={replay.Count}.");
+        Assert.True(history.Count == 0, $"Historical catalog commands: {history.Summary}.");
+        Assert.True(replay.Count == 0, $"Historical completed Wait commands: {replay.Summary}.");
+        Assert.Equal(0, history.Outside);
+        Assert.True(replay.Outside == 0, $"Outside replay commands: {replay.OutsideSummary}.");
+        Assert.True(DurableDeploymentPlanningTests.SupersededGenerationReads.IsImmutableResourceLock(
+            "SELECT r.id FROM resource_import_receipts r WHERE r.deployment_id = @p0 FOR SHARE"));
+        Assert.False(DurableDeploymentPlanningTests.SupersededGenerationReads.IsImmutableResourceLock(
+            "SELECT r.id FROM resource_import_receipts r WHERE r.deployment_id = @p0"));
+        Console.WriteLine($"Reference image immutable resource lock queries={history.ImmutableResourceLockQueries}.");
+        Assert.Equal(0, history.ImmutableResourceLockQueries);
+    }
+
+    [Fact]
+    public async Task Comparable_pair_image_updates_preserve_the_same_resource_and_workload_shape_in_all_modes()
+    {
+        var immutableLocks = 0;
+        foreach (var mode in new[] { ResourceAcquisitionMode.Provision, ResourceAcquisitionMode.Adopt, ResourceAcquisitionMode.Reference })
+        {
+            var pair = mode == ResourceAcquisitionMode.Provision ? null : await ExistingPair();
+            if (mode == ResourceAcquisitionMode.Adopt) await ArrangeManagedPairParity(pair!);
+            var prepared = await PreparePublicFirstWorkload(pair, acquisitionMode: mode);
+            var initial = Generation(prepared.Accepted);
+            var fixture = DurableDeploymentPlanningTests.ImportedWorkloadHandlers();
+            var history = new DurableDeploymentPlanningTests.SupersededGenerationReads { MeasureRows = true };
+            var observations = new PairObservationCounts(history);
+            GenerationRequest update = null!;
+            var deployment = Guid.Parse(initial.DeploymentId);
+            var baseline = prepared.Baseline.Generation;
+            void Compose(IServiceCollection registrations)
+            {
+                registrations.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(history));
+                registrations.AddSingleton<IPostgreSqlExistingPairFaultHooks>(observations);
+            }
+            await ThroughPublicWorkloadHost(prepared.Connection, fixture, async (client, services) =>
+            {
+                await history.WaitForInitialEmptyExpiryAsync();
+                await RequireWorkloadResources(client, initial);
+                await SubmitWorkload(client, initial);
+                Assert.True((await WaitWorkload(client, initial, "comparable-initial-ready")).CurrentApplied);
+                var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+                await using var catalog = await contexts.CreateDbContextAsync();
+                var associations = await catalog.CurrentResourceManagement.AsNoTracking().Where(row => row.Deployment == deployment).OrderBy(row => row.Resource).ToArrayAsync();
+                Assert.Equal(new[] { "app-login", "db" }, associations.Select(row => row.Resource));
+                Assert.All(associations, row => Assert.Equal(ResourceAcquisitionIntent.Origin(mode), row.Origin));
+                var attempts = await catalog.DurableOperationAttempts.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation == baseline)
+                    .OrderBy(row => row.OperationId).Select(row => row.AttemptId).ToArrayAsync();
+                var savedOutputs = await catalog.OperationOutputs.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation == baseline)
+                    .OrderBy(row => row.OperationId).ThenBy(row => row.Key).Select(row => new { row.OperationId, row.Contract, row.Key, row.Payload }).ToArrayAsync();
+                var connectionRow = Assert.Single(savedOutputs, row => row.Contract == PostgreSqlApplicationConnectionContract.Contract);
+                var connection = PostgreSqlApplicationConnectionContract.Decode(new(connectionRow.Contract, connectionRow.Key, connectionRow.Payload));
+                Assert.NotNull(connection);
+                var identity = await PairPhysicalIdentity(connection.DatabaseName, connection.UserName);
+                var permissions = await catalog.RuntimeConfigurationPermissions.AsNoTracking().Select(row => row.Id).ToArrayAsync();
+                Assert.Single(permissions);
+                var plans = await catalog.DeploymentGenerations.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation < initial.Generation).Select(row => row.PlanId).ToArrayAsync();
+                var stages = await catalog.GenerationStageCheckpoints.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation < initial.Generation).Select(row => row.Id).ToArrayAsync();
+                history.SupersededIds = plans.Concat(stages).ToHashSet();
+                update = await PreparePublicImageUpdate(client, prepared.Target, initial, history);
+                history.Phase = "Execute";
+                await RequireWorkloadResources(client, update);
+                history.Phase = "Submit";
+                await SubmitWorkload(client, update);
+                history.Phase = "Wait";
+                history.WaitFinalizationGeneration = update.Generation;
+                Assert.True((await WaitWorkload(client, update, "comparable-update-ready")).CurrentApplied);
+                history.WaitFinalizationGeneration = null;
+                Console.WriteLine($"Comparable pair mode={mode} finalization: {history.WaitFinalizationSummary}.");
+                Assert.Equal(1, history.WaitClosureTransactions);
+                Assert.Equal(4, history.SubmittedClosureSourceReads);
+                Assert.Equal(0, history.ObsoleteReads);
+                Assert.Equal(1, history.WaitFinalizationCount(UpdateCompletionStage.AppliedCas));
+                history.MinimumGeneration = 0;
+                await using var verify = await contexts.CreateDbContextAsync();
+                Assert.Equal(associations.Select(row => row.Id), await verify.CurrentResourceManagement.AsNoTracking().Where(row => row.Deployment == deployment).OrderBy(row => row.Resource).Select(row => row.Id).ToArrayAsync());
+                Assert.Equal(attempts, await verify.DurableOperationAttempts.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation == baseline).OrderBy(row => row.OperationId).Select(row => row.AttemptId).ToArrayAsync());
+                var currentOutputs = await verify.OperationOutputs.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation == baseline)
+                    .OrderBy(row => row.OperationId).ThenBy(row => row.Key).Select(row => new { row.OperationId, row.Contract, row.Key, row.Payload }).ToArrayAsync();
+                Assert.True(savedOutputs.SequenceEqual(currentOutputs));
+                Assert.Equal(permissions, await verify.RuntimeConfigurationPermissions.AsNoTracking().Select(row => row.Id).ToArrayAsync());
+                var applied = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment && row.Generation == update.Generation);
+                Assert.Empty(DurableOperationGraphCodec.Decode(applied.GraphJson).Nodes);
+                await using (var snapshot = await verify.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead))
+                {
+                    var current = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == deployment && row.Generation == update.Generation);
+                    Task Inspect() => DurableAggregateCompletion.RequireConfigurationEvidenceAsync(verify, current,
+                        services.GetServices<IExternalOperationOutputContract>(), services.GetServices<IProviderConfigurationCodec>(),
+                        services.GetRequiredService<DurableActionAdmission>(), default, completedRead: true);
+                    await Inspect();
+                    current.AcceptedAt = current.AcceptedAt.AddSeconds(1);
+                    await Assert.ThrowsAsync<InvalidDataException>(Inspect);
+                }
+                Assert.Equal(identity, await PairPhysicalIdentity(connection.DatabaseName, connection.UserName));
+                Assert.Equal(await WorkloadUid(verify, initial, fixture.Create.Contract.OutputContract), await WorkloadUid(verify, update, fixture.Update.Contract.OutputContract));
+                Assert.Equal(1, fixture.CreateWrites());
+                Assert.Equal(1, fixture.UpdateWrites());
+            }, configure: Compose, updateDiagnostic: history.ObserveCompletion);
+            history.ResetInitialExpiryObservation();
+            await ThroughPublicWorkloadHost(prepared.Connection, fixture, async (client, services) =>
+            {
+                await history.WaitForInitialEmptyExpiryAsync();
+                await using (var catalog = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+                {
+                    var plans = await catalog.DeploymentGenerations.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation < update.Generation).Select(row => row.PlanId).ToArrayAsync();
+                    var stages = await catalog.GenerationStageCheckpoints.AsNoTracking().Where(row => row.DeploymentId == deployment && row.Generation < update.Generation).Select(row => row.Id).ToArrayAsync();
+                    history.SupersededIds = plans.Concat(stages).ToHashSet();
+                }
+                history.Phase = "WaitReplay";
+                history.MinimumGeneration = update.Generation;
+                Assert.True((await WaitWorkload(client, update, "comparable-completed-replay")).CurrentApplied);
+                history.MinimumGeneration = 0;
+                Assert.Equal(1, fixture.UpdateWrites());
+            }, configure: Compose);
+            Assert.True(history.CompleteRpcCoverage);
+            Assert.True(history.CommandsFor("WaitReplay") > 0);
+            Console.WriteLine($"Comparable pair mode={mode} commands={history.Totals}; pairObservations={observations.Totals}; historical={history.Count}; outside={history.Outside}.");
+            Console.WriteLine($"Comparable pair mode={mode} rows={history.RowSummary}; immutableResourceLockQueries={history.ImmutableResourceLockQueries}.");
+            immutableLocks += history.ImmutableResourceLockQueries;
+            Assert.True(history.Count == 0, $"Historical pair commands for {mode}: {history.Summary}.");
+            Assert.True(history.Outside == 0, $"Outside pair commands for {mode}: {history.OutsideSummary}.");
+            Assert.Equal(0, observations.Count("WaitReplay"));
+            if (mode == ResourceAcquisitionMode.Provision)
+            {
+                Assert.Equal(0, observations.Total);
+                // The exact matched predecessor executes 588 catalog commands.
+                // Returning the already validated reuse results removes at least one read per association.
+                Assert.True(history.CommandsFor("Execute") <= 586,
+                    $"Ordinary Resource proof should not be reconstructed after validation: {history.CommandsFor("Execute")} commands.");
+            }
+            else
+            {
+                Assert.Equal(1, observations.Count("Execute"));
+                Assert.Equal(1, observations.Count("Submit"));
+                Assert.Equal(2, observations.Count("Wait")); // Readiness and the final Applied decision.
+            }
+        }
+        Assert.Equal(0, immutableLocks);
+    }
+
+    private async Task<(uint Database, uint Login)> PairPhysicalIdentity(string database, string login)
+    {
+        await using var connection = new Npgsql.NpgsqlConnection(Control());
+        await connection.OpenAsync();
+        await using var command = new Npgsql.NpgsqlCommand("SELECT d.oid, r.oid FROM pg_catalog.pg_database d CROSS JOIN pg_catalog.pg_roles r WHERE d.datname = $1 AND r.rolname = $2", connection);
+        command.Parameters.AddWithValue(database);
+        command.Parameters.AddWithValue(login);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return (reader.GetFieldValue<uint>(0), reader.GetFieldValue<uint>(1));
+    }
+
+    private sealed class PairObservationCounts(DurableDeploymentPlanningTests.SupersededGenerationReads history) : IPostgreSqlExistingPairFaultHooks
+    {
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> counts = new(StringComparer.Ordinal);
+        public int Count(string phase) => counts.GetValueOrDefault(phase);
+        public int Total => counts.Values.Sum();
+        public string Totals => string.Join(", ", counts.OrderBy(pair => pair.Key).Select(pair => $"{pair.Key}={pair.Value}"));
+        public ValueTask AfterVerificationAsync(CancellationToken token) => Observe(token);
+        public ValueTask AfterReuseVerificationAsync(CancellationToken token) => Observe(token);
+        private ValueTask Observe(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (history.MinimumGeneration > 1) counts.AddOrUpdate(history.Phase, 1, (_, value) => value + 1);
+            return ValueTask.CompletedTask;
+        }
     }
 
     [Fact]
@@ -224,7 +541,8 @@ public sealed partial class PostgreSqlPairImportTests
 
     private static async Task ThroughPublicWorkloadHost(string connection, DurableDeploymentPlanningTests.ImportedWorkloadFixture? fixture,
         Func<ManifestOperator.ManifestOperatorClient, IServiceProvider, Task> run,
-        Action<IServiceCollection>? configure = null, Action<InternalActionFault>? fault = null)
+        Action<IServiceCollection>? configure = null, Action<InternalActionFault>? fault = null,
+        Action<UpdateCompletionDiagnostic>? updateDiagnostic = null)
     {
         await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection,
             "--Haby:Tls:Enabled=false", "--Haby:Port=0"], registrations =>
@@ -234,7 +552,7 @@ public sealed partial class PostgreSqlPairImportTests
                 p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(),
                 p.GetRequiredService<DurableActionAdmission>(), p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
                 fault: fault, configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>(),
-                reuseVerifiers: p.GetServices<IDurableResourceReuseVerifier>()));
+                updateDiagnostic: updateDiagnostic, reuseVerifiers: p.GetServices<IDurableResourceReuseVerifier>()));
             configure?.Invoke(registrations);
         });
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
@@ -270,19 +588,20 @@ public sealed partial class PostgreSqlPairImportTests
         }, cancellationToken: token).ResponseAsync;
 
     private static async Task<GenerationRequest> PreparePublicImageUpdate(ManifestOperator.ManifestOperatorClient client,
-        JsonObject envelope, GenerationRequest source)
+        JsonObject envelope, GenerationRequest source, DurableDeploymentPlanningTests.SupersededGenerationReads? history = null)
     {
         envelope["applicationVersion"] = "stock-imported-workload-image-update";
         envelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
         var imported = await client.ImportAsync(new() { OriginalEnvelope = Google.Protobuf.ByteString.CopyFromUtf8(envelope.ToJsonString()) });
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+        if (history is not null) history.MinimumGeneration = source.Generation;
         var accepted = await CheckAndCommitWorkload(client, new()
         {
             EnvironmentId = "pilot",
             Reference = imported.Created.Revision.Reference,
             Precondition = PlanningPrecondition.ExpectedGeneration,
             ExpectedGeneration = source.Generation
-        });
+        }, history);
         Assert.Equal(source.DeploymentId, accepted.DeploymentId);
         Assert.Equal(source.Generation + 1, accepted.Generation);
         return Generation(accepted);
@@ -300,7 +619,7 @@ public sealed partial class PostgreSqlPairImportTests
         new() { DeploymentId = commit.DeploymentId, Generation = commit.Generation };
 
     private async Task<(string Connection, DurableCommitSummary Baseline, DurableCommitSummary Accepted, JsonObject Target)>
-        PreparePublicFirstWorkload(Pair pair, bool checkInheritedGroup = false)
+        PreparePublicFirstWorkload(Pair? pair, bool checkInheritedGroup = false, ResourceAcquisitionMode acquisitionMode = ResourceAcquisitionMode.Reference)
     {
         var (catalog, environment, seedRevision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
         await using var planning = new WorkloadPlanAbsenceFixture();
@@ -317,18 +636,30 @@ public sealed partial class PostgreSqlPairImportTests
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single());
         var client = OperatorTestCredentials.Client(channel);
-        var intake = DirectImportPlan(new RevisionReference
+        var reference = new RevisionReference
         {
             ApplicationRecordId = seedRevision.ApplicationRecordId.ToString(),
             RevisionNumber = seedRevision.RevisionNumber.Value
-        }, pair);
-        var imported = await CheckAndCommitWorkload(client, intake);
+        };
+        var intake = acquisitionMode == ResourceAcquisitionMode.Provision
+            ? new CreatePlanRequest { EnvironmentId = "pilot", Reference = reference, Precondition = PlanningPrecondition.ExpectedAbsence }
+            : DirectImportPlan(reference, pair ?? throw new InvalidOperationException("Existing pair required."));
+        if (acquisitionMode == ResourceAcquisitionMode.Adopt)
+        {
+            intake.Acquisitions.AdoptGroups.Add(intake.Acquisitions.ReferenceGroups.Single());
+            intake.Acquisitions.ReferenceGroups.Clear();
+        }
+        var imported = await CheckAndCommitWorkload(client, intake, planned: acquisitionMode == ResourceAcquisitionMode.Provision ? plan =>
+        {
+            TrackProvisionedPair(plan.Plan.Operations.Single(operation => operation.OperationId == "db-create").TargetName,
+                plan.Plan.Operations.Single(operation => operation.OperationId == "app-login-create").TargetName);
+        } : null);
         Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(Generation(imported))).Status);
         var contexts = host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         await using (var read = await contexts.CreateDbContextAsync())
         {
             Assert.Equal(imported.Generation, (await read.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
-            Assert.Single(await read.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
+            Assert.Equal(acquisitionMode == ResourceAcquisitionMode.Provision ? 0 : 1, await read.ResourceObservationReceipts.CountAsync());
         }
         var target = WorkloadDeclaration(application);
         target["applicationVersion"] = "stock-first-configured-after-applied-import";
@@ -336,7 +667,7 @@ public sealed partial class PostgreSqlPairImportTests
         Assert.Equal(ImportReply.OutcomeOneofCase.Created, revision.OutcomeCase);
         if (checkInheritedGroup)
         {
-            var replacement = DirectImportPlan(revision.Created.Revision.Reference, pair);
+            var replacement = DirectImportPlan(revision.Created.Revision.Reference, pair!);
             replacement.Precondition = PlanningPrecondition.ExpectedGeneration;
             replacement.ExpectedGeneration = imported.Generation;
             PlanningReply refused;
@@ -366,14 +697,19 @@ public sealed partial class PostgreSqlPairImportTests
         return (catalog, imported, accepted, target);
     }
 
-    private static async Task<DurableCommitSummary> CheckAndCommitWorkload(ManifestOperator.ManifestOperatorClient client, CreatePlanRequest request)
+    private static async Task<DurableCommitSummary> CheckAndCommitWorkload(ManifestOperator.ManifestOperatorClient client, CreatePlanRequest request,
+        DurableDeploymentPlanningTests.SupersededGenerationReads? history = null, Action<PlanningReply>? planned = null)
     {
+        if (history is not null) history.Phase = "Plan";
         PlanningReply plan;
         try { plan = await client.CreatePlanAsync(request); }
         finally { request.Acquisitions?.ProtectedInputs.Clear(); }
         Assert.Equal(PlanningStatus.Planned, plan.Status);
+        planned?.Invoke(plan);
         var key = new PlanRequest { PlanId = plan.Plan.PlanId };
+        if (history is not null) history.Phase = "Check";
         Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(key)).Status);
+        if (history is not null) history.Phase = "Commit";
         var result = await client.CommitPlanAsync(key);
         Assert.Equal(CommitStatus.Committed, result.Status);
         Assert.Equal(plan.Plan.PlanId, result.Commit.PlanId);

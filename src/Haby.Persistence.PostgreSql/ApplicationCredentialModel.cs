@@ -38,7 +38,10 @@ public sealed partial class ManifestCatalogDbContext
         model.Entity<ProtectedApplicationCredentialRow>(e =>
         {
             e.ToTable("protected_application_credentials", t =>
-                t.HasCheckConstraint("CK_protected_application_credentials_material", "octet_length(material) BETWEEN 1 AND 131072"));
+            {
+                t.HasCheckConstraint("CK_protected_application_credentials_material", "octet_length(material) BETWEEN 1 AND 131072");
+                t.HasCheckConstraint("CK_protected_application_credentials_promotion", "promotion_json IS NULL OR (input_slot = 'imported-login-replacement' AND confirmed_receipt_id IS NULL AND octet_length(promotion_json) BETWEEN 1 AND 4096 AND jsonb_typeof(promotion_json::jsonb) = 'object' AND promotion_json::jsonb ->> 'Version' = '1' AND promotion_json::jsonb ->> 'Plan' = candidate_plan_id::text AND promotion_json::jsonb ->> 'Stage' = id::text AND promotion_json::jsonb ->> 'Environment' = environment_record_id::text AND promotion_json::jsonb ->> 'Application' = application_record_id::text AND promotion_json::jsonb ->> 'Resource' = resource_local_id AND promotion_json::jsonb ->> 'Secret' = secret_id::text AND promotion_json::jsonb ->> 'SecretVersion' = version_id::text) IS TRUE");
+            });
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasColumnName("id");
             e.Property(x => x.Request).HasColumnName("request_id");
@@ -54,6 +57,7 @@ public sealed partial class ManifestCatalogDbContext
             e.Property(x => x.FormatVersion).HasColumnName("format_version").HasDefaultValue(1);
             e.Property(x => x.InputSlot).HasColumnName("input_slot").HasMaxLength(63);
             e.Property(x => x.ConfirmedReceipt).HasColumnName("confirmed_receipt_id");
+            e.Property(x => x.PromotionJson).HasColumnName("promotion_json");
             e.HasIndex(x => x.Request).IsUnique();
             e.HasIndex(x => x.Secret).IsUnique();
             e.HasIndex(x => x.Version).IsUnique();
@@ -88,6 +92,7 @@ internal sealed class ProtectedApplicationCredentialRow
     public int FormatVersion { get; set; } = 1;
     public string? InputSlot { get; set; }
     public Guid? ConfirmedReceipt { get; set; }
+    public string? PromotionJson { get; set; }
 }
 
 internal sealed class ResourceObservationReceiptRow

@@ -136,12 +136,13 @@ submitted identity, readiness, retirement and Applied generation in Wait.
 
 For an ordinary image-only update, register the complete new revision and use
 `plan create <application-record-id> <revision> --expected-generation <applied-generation>`.
-For explicit correction of a failed initial image deployment, register the
-complete corrected revision and use
-`plan create <application-record-id> <revision> --corrective-deployment <uuid> --expected-generation <incomplete-generation>`.
-Review the original Resource lineage and workload member classifications in
-the corrective Plan before checking or committing it. A refused update never
-selects corrective admission automatically. After an interrupted operation,
+To replace an incomplete deployment, register the corrected revision and use
+`plan create orders --version 1.0.3 --supersede` with the actual Application
+name and version. Review the original Resource checkpoint and Workload
+member evidence before committing the exact Plan. See the
+[stateless operator workflow](alpha-operator-local.md#review-and-run-an-application-by-name)
+for interactive approval and execution. A refused update never selects
+supersession automatically. After an interrupted operation,
 inspect the exact persisted generation and use the supported recovery action
 for its observed state.
 

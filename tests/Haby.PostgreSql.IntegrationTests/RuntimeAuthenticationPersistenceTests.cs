@@ -158,8 +158,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var publication = Publications(services, identity);
         var request = Assert.Single(await publication.PreparationRequestsAsync(scenario.Commit, "tester", default));
-        await using (var arrange = await factory.CreateDbContextAsync())
-            await arrange.ConfigurationDocuments.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "invalid-current-document"));
+        await CorruptPublicationFixtureAsync(scenario, arrange => arrange.ConfigurationDocuments.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "invalid-current-document")));
         var noDocuments = new NoAuthenticationDocuments();
         var isolated = new AuthenticationContextFactory(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(scenario.Connection)
             .AddInterceptors(noDocuments).Options);
@@ -243,12 +242,16 @@ public sealed partial class DurableDeploymentPlanningTests
             if (fault == "audience") await arrange.RuntimeIdentityBindings.ExecuteUpdateAsync(s => s.SetProperty(x => x.Audience, "foreign"));
             else if (fault == "authenticator") await arrange.RuntimeIdentityBindings.ExecuteUpdateAsync(s => s.SetProperty(x => x.Authenticator, "unsupported"));
             else if (fault == "validation") await arrange.RuntimeIdentityBindings.ExecuteUpdateAsync(s => s.SetProperty(x => x.ValidationPayload, "{}"));
-            else if (fault == "receipt") await arrange.OperationOutputs.Where(x => x.Key == "receipt").ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}"));
-            else if (fault == "attempt") await arrange.DurableOperationAttempts.Where(x => x.OperationId.StartsWith("effect-runtime-")).ExecuteUpdateAsync(s => s.SetProperty(x => x.Outcome, "Uncertain"));
-            else if (fault == "checkpoint") await arrange.GenerationStageCheckpoints.ExecuteUpdateAsync(s => s.SetProperty(x => x.EvidenceJson, "{}"));
             else if (fault == "input-pin") await arrange.InternalPlanInputs.ExecuteDeleteAsync();
-            else if (fault == "intent") await arrange.ActionIntents.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}"));
-            else await arrange.OwnedObjects.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}"));
+            else await CorruptImmutableAsync(scenario, db => fault switch
+            {
+                "receipt" => db.OperationOutputs.Where(x => x.Key == "receipt").ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}")),
+                "attempt" => db.DurableOperationAttempts.Where(x => x.OperationId.StartsWith("effect-runtime-")).ExecuteUpdateAsync(s => s.SetProperty(x => x.Outcome, "Uncertain")),
+                "checkpoint" => db.GenerationStageCheckpoints.ExecuteUpdateAsync(s => s.SetProperty(x => x.EvidenceJson, "{}")),
+                "intent" => db.ActionIntents.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}")),
+                "inventory" => db.OwnedObjects.ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, "{}")),
+                _ => throw new InvalidOperationException()
+            });
         }
         using var limits = new RuntimeAuthenticationAdmission(new(), TimeProvider.System);
         Assert.Equal(RuntimeAuthenticationOutcome.Unauthenticated,

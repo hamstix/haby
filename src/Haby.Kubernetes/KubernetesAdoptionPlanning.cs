@@ -335,7 +335,7 @@ internal static class KubernetesAdoptionPlanning
             service.Ports.OrderBy(port => port.Key, StringComparer.Ordinal).Select(port => new AdoptionPort(port.Key,
                 workload.Ports[port.Value.TargetPort].Protocol, port.Value.Number, null, port.Value.TargetPort)).ToArray());
 
-    private static AdoptionDeployment TargetDeployment(DeploymentProjection target, string account, string? selector) =>
+    internal static AdoptionDeployment TargetDeployment(DeploymentProjection target, string account, string? selector) =>
         new(target.Container, target.Image, account, target.Replicas, target.MinReadySeconds, target.ProgressDeadlineSeconds,
             target.Strategy, target.MaxSurge, target.MaxUnavailable, selector);
 

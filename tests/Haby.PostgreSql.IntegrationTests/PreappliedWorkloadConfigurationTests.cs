@@ -110,19 +110,12 @@ public sealed partial class DurableDeploymentPlanningTests
         await Assert.ThrowsAsync<InvalidDataException>(async () => await preparation.PrepareAsync(scenario.Commit with { ActorId = "foreign" }, "tester", default));
         var prepared = await preparation.PrepareAsync(scenario.Commit, "tester", default);
         Assert.Single(prepared.Prepared);
-        await using (var corrupt = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await corrupt.Database.ExecuteSqlRawAsync("UPDATE workload_configuration_recipients SET actor = 'foreign'");
+        await CorruptImmutableAsync(scenario, db => db.Database.ExecuteSqlRawAsync("UPDATE workload_configuration_recipients SET actor = 'foreign'"));
         Assert.Equal(StoreStatus.InputCorrupt, (await preparation.PrepareAsync(scenario.Commit, "tester", default)).Failure);
-        await using (var restore = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await restore.Database.ExecuteSqlRawAsync("UPDATE workload_configuration_recipients SET actor = 'tester', workload = 'undeclared'");
+        await CorruptImmutableAsync(scenario, db => db.Database.ExecuteSqlRawAsync("UPDATE workload_configuration_recipients SET actor = 'tester', workload = 'undeclared'"));
         await Assert.ThrowsAsync<InvalidDataException>(async () => await preparation.PrepareAsync(scenario.Commit, "tester", default));
-        await using (var restore = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await restore.Database.ExecuteSqlRawAsync("UPDATE workload_configuration_recipients SET workload = 'main'");
-        await using (var arrange = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-        {
-            // Deliberate privileged corruption, never a manufactured accepted generation/proof.
-            await arrange.Database.ExecuteSqlRawAsync("UPDATE generation_stage_checkpoints SET evidence_fingerprint = repeat('0', 64)");
-        }
+        await CorruptImmutableAsync(scenario, db => db.Database.ExecuteSqlRawAsync("UPDATE workload_configuration_recipients SET workload = 'main'"));
+        await CorruptImmutableAsync(scenario, db => db.Database.ExecuteSqlRawAsync("UPDATE generation_stage_checkpoints SET evidence_fingerprint = repeat('0', 64)"));
         await Assert.ThrowsAsync<InvalidDataException>(async () => await preparation.PrepareAsync(scenario.Commit, "tester", default));
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Single(await verify.ConfigurationDocuments.AsNoTracking().ToArrayAsync());

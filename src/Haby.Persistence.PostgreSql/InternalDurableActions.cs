@@ -65,8 +65,8 @@ internal sealed partial class InternalDurableActions(
                 await using var tx = await preflight.Database.BeginTransactionAsync(token);
                 await DurableAggregateCompletion.LockAsync(preflight, source.DeploymentId, token);
                 source = await InternalGenerationAuthority.RequireStageAsync(preflight, accepted, token);
-                if (!await DurableAggregateCompletion.TryAdvanceAsync(preflight, source.DeploymentId, source.Generation, token,
-                    resourceOutputs, resourceAdmission, typedCodecs, prepared, internalResourceStage: true, verification: reuse)) throw new InvalidDataException("Resource-stage proof refused.");
+                if (await DurableAggregateCompletion.TryAdvanceAsync(preflight, source.DeploymentId, source.Generation, token,
+                    resourceOutputs, resourceAdmission, typedCodecs, prepared, internalResourceStage: true, verification: reuse) is null) throw new InvalidDataException("Resource-stage proof refused.");
                 token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
             }
         }
@@ -107,7 +107,7 @@ internal sealed partial class InternalDurableActions(
         }
         var acceptedGraph = submission?.Graph ?? DurableOperationGraphCodec.Decode(generation.GraphJson);
         var targetActions = handlers.Where(h => h is IInternalReadinessHandler).Select(h => h.Contract.Action).ToArray();
-        if ((acceptedGraph.WorkloadUpdate is not null || acceptedGraph.Correction is not null) &&
+        if ((acceptedGraph.WorkloadUpdate is not null) &&
             await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation.Generation &&
                 x.SubjectKind == "Workload" && targetActions.Contains(x.ActionContract) && subject is ProviderInput.Workload && x.Component == ((ProviderInput.Workload)subject).Component.Value && x.LocalId == ((ProviderInput.Workload)subject).Id.Value, token))
             throw new InvalidDataException("An update action already owns this generation target.");
@@ -119,13 +119,12 @@ internal sealed partial class InternalDurableActions(
         await RequireCurrentRuntimeAsync(db, exact.Context, token);
         if (subject is ProviderInput.Workload workload)
         {
-            if (exact.Handler.RequiresPreparedConfiguration) await RequireConfigurationAsync(db, generation, token);
+            if (exact.Handler.RequiresPreparedConfiguration && exact.Configuration is null) await RequireConfigurationAsync(db, generation, token);
             // Never attach a superseded per-intent identity, even when initialization was bypassed.
-            await RefuseUnboundHistoryAsync(db, deployment, token);
             var stable = await ManagedAsync(db, generation, workload, exact.Context, exact.Handler, true, token);
             managed = stable.Id;
             var installation = await InstallationAsync(db, token);
-            exact = (exact.Context with { ManagedIdentity = managed, InstallationId = installation }, exact.Handler);
+            exact = (exact.Context with { ManagedIdentity = managed, InstallationId = installation }, exact.Handler, exact.Configuration);
         }
         if (exact.Context.CompanionUpdate is not null) await RequireCurrentCompanionOriginAsync(db, generation, exact.Context, token);
         var payload = exact.Handler.Prepare(exact.Context);
@@ -417,7 +416,11 @@ internal sealed partial class InternalDurableActions(
         }
         return saved;
     }
-    private static async ValueTask<InternalActionResult> TerminalAsync(ManifestCatalogDbContext db, Loaded loaded, CancellationToken token)
+    private static async ValueTask<InternalActionResult> TerminalAsync(ManifestCatalogDbContext db, Loaded loaded, CancellationToken token) =>
+        (await ReadTerminalAsync(db, loaded, token)).Result;
+
+    private static async ValueTask<(InternalActionResult Result, Guid? Confirmation)> ReadTerminalAsync(ManifestCatalogDbContext db,
+        Loaded loaded, CancellationToken token)
     {
         var output = await db.OperationOutputs.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == loaded.Intent.DeploymentId &&
             x.Generation == loaded.Intent.Generation && x.OperationId == loaded.Intent.OperationId, token);
@@ -432,7 +435,7 @@ internal sealed partial class InternalDurableActions(
             !loaded.Handler.ValidateReceipt(loaded.Context, loaded.Intent.Payload, output.Payload, observation is not null)) throw new InvalidDataException("Terminal action evidence unavailable.");
         await ValidateIdentityAsync(db, loaded, output.Payload, token);
         await ValidateObjectAsync(db, loaded, output.Payload, token);
-        return new(InternalActionOutcome.Confirmed, "confirmed", output.Payload);
+        return (new(InternalActionOutcome.Confirmed, "confirmed", output.Payload), observation?.Id);
     }
     internal async ValueTask<InternalActionView?> HistoryAsync(DurableOperationKey key, CancellationToken token)
     {

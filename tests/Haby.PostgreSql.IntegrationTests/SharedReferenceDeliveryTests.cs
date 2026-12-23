@@ -205,7 +205,7 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
     private sealed record Definition(ConfigurationObject? SuppliedDefaults = null) : ConfigurationRendererContract(RendererId, Type, Output.Contract, Output.Key, Action, FormatterId)
     {
         public override IReadOnlyList<string> SharedApplicationDeliverySlots(DurableActionExecutionKey producer, ConfigurationObject options) =>
-            SupportsProducer(producer) ? ["application"] : [];
+            SupportsProducer(producer) ? [PostgreSqlProviderConfigurationCodec.ApplicationCredentialSlot] : [];
         public override ConfigurationObject Defaults => SuppliedDefaults ?? Options("1", "5000", "10", "default");
         public override bool ValidateOptions(ConfigurationObject options, bool complete) => options.Members.All(x => x.Key switch
         {
@@ -437,7 +437,7 @@ public sealed partial class SharedReferenceDeliveryTests(PostgreSqlFixture fixtu
         foreach (var node in plan.Graph.Nodes)
             Assert.Equal(DurableExecutionOutcome.Succeeded, (await services.GetRequiredService<IDurableOperationExecutor>()
                 .ExecuteAsync(new(commit.DeploymentId, commit.Generation, node.Id), default)).Outcome);
-        Assert.True(await services.GetRequiredService<IDurableOperationJournal>().TryCompleteGenerationAsync(commit.DeploymentId, commit.Generation,
+        Assert.NotNull(await services.GetRequiredService<IDurableOperationJournal>().TryCompleteGenerationAsync(commit.DeploymentId, commit.Generation,
             services.GetRequiredService<DurableActionAdmission>(), default));
         return commit;
     }

@@ -2,7 +2,7 @@
 
 > P3.5 amendment ([ADR-071](0071-direct-plans-and-workload-adoption.md), accepted, implementation pending). Keep this bounded Workload correction after external changes. Section 13 governs unfinished generations without such changes.
 
-- Status: Accepted
+- Status: Amended by [ADR-083](0083-bounded-generation-verification.md) in P4 (#455).
 - Date: 2026-11-11
 - Scope: Sixth P3 Workload decision packet; design acceptance, not implementation
 - Extends: ADR-016/026/032/033/035/041/042/045/046/049/050/051
@@ -26,19 +26,24 @@ this ADR remains the bounded escape from an incomplete Workload rollout.
 
 ## Decision
 
+Under ADR-083, references below to corrective Plans and generations describe
+the case of superseding incomplete work in the ordinary planner. The admission
+conditions still apply. The earlier separate implementation route is retired
+by design. Implementation and qualification are tracked in #455.
+
 ### 1. External repair and desired change differ
 
 External repair with unchanged accepted inputs uses wait/resume of the SAME
 generation. A different image, manifest or exact Profile/configuration selection
 requires a new immutable corrective generation. Resume never edits accepted inputs.
 
-### 2. Ordinary updates retain fully-applied baseline
+### 2. Require explicit consent to supersede an incomplete rollout
 
-Normal ChangeSet/Plan/Commit still requires a fully applied current baseline.
-Corrective supersession is a separate explicit immutable intent with the exact
-expected incomplete desired generation. Never fall back to it automatically when
-an ordinary update fails. Concrete wire/CLI syntax must distinguish supersession
-from replacing an ApplicationId + ApplicationVersion or editing ManifestRevision.
+Use one Workload planner. Ordinary requests cannot silently supersede pending
+work. The operator supplies `--supersede` with the target Application version.
+The Host resolves and freezes the exact incomplete installation and generation
+during Plan. Commit rechecks that binding. Replacing pending intent never
+authorizes editing an immutable revision or bypassing acquisition rules.
 
 ### 3. Admission only after ResourcesReady and before retirement
 
@@ -96,7 +101,7 @@ management, names/reservations, slots/SecretRefs, credentials and confirmed outp
 No repeated CREATE, password generation, privilege replay, copied outputs, fake
 successful attempts or fabricated applied checkpoint for generation 2.
 
-Implement a separately checked path accepting confirmed ResourcesReady provenance.
+Check confirmed ResourcesReady provenance within the common planning path.
 Do not globally remove AppliedGeneration eligibility checks from ordinary operator
 materialization, delivery or unrelated reuse. Validate exact frozen inputs,
 owner/purpose, source and consumer authority under the corrective contract.
@@ -198,12 +203,7 @@ and never contacts Kubernetes or external resource systems directly.
 
 ## Implementation boundaries
 
-Define exact corrective intent/precondition/status/receipt contracts, evidence
-eligibility, executor handoff/locking and immutable accumulated inventory in dedicated
-implementation slices before enabling the exception. Keep shared persistence,
-action state and policy boundaries Provider-neutral; Kubernetes-specific observation
-and effect details remain adapter-owned. Use C#/EF transactions, generated JSON
-metadata, current-alpha codecs and all existing authentication/PostgreSQL/Native AOT
-gates. No stored workflow, broad compatibility scaffolding, silent reset/history
-backfill or universal recovery is introduced. Accepted design is not implemented
-support; ordinary P2 guards remain unchanged until a deliberate P3 slice adds it.
+Follow ADR-083 for the shared plan, receipt validation, executor handoff and
+current obligations. Preserve Provider-neutral storage, adapter-owned effects
+and all authentication, PostgreSQL and Native AOT checks. Retire the separate
+corrective intent and inventory format through the ADR-033 cutover.

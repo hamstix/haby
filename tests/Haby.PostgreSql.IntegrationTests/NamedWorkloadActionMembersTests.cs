@@ -81,10 +81,88 @@ public sealed partial class DurableDeploymentPlanningTests
     [Fact]
     public Task Public_image_update_after_named_membership_retirement_preserves_current_network() => CheckNamedNetworkAsync(update: true, imageAfterRetirement: true);
 
-    private async Task CheckNamedNetworkAsync(bool update, bool configured = false, bool revoke = false, bool imageAfterRetirement = false)
+    [Fact]
+    public Task Public_image_update_after_named_membership_retirement_refuses_surviving_Service_drift() => CheckNamedNetworkAsync(update: true, imageAfterRetirement: true, driftBeforeImage: true);
+
+    [Fact]
+    public Task Public_image_update_after_legacy_Service_adoption_preserves_current_network() => CheckNamedNetworkAsync(update: true, legacyNetwork: LegacyNetwork.Service);
+
+    [Fact]
+    public Task Public_image_update_after_legacy_Service_adoption_refuses_Service_drift() => CheckNamedNetworkAsync(update: true, legacyNetwork: LegacyNetwork.Service, driftBeforeImage: true);
+
+    [Fact]
+    public Task Public_configured_image_update_after_legacy_network_adoption_preserves_live_dependencies() =>
+        CheckNamedNetworkAsync(update: true, configured: true, legacyNetwork: LegacyNetwork.Complete);
+
+    [Fact]
+    public Task Public_correction_of_undispatched_UPDATE_after_Applied_adoption_preserves_exact_target() =>
+        CheckNamedNetworkAsync(update: true, legacyNetwork: LegacyNetwork.Service, correctUndispatched: true);
+
+    [Fact]
+    public Task Public_superseding_UPDATE_after_Applied_adoption_refuses_legacy_Service_drift() =>
+        CheckNamedNetworkAsync(update: true, legacyNetwork: LegacyNetwork.Service, driftBeforeImage: true, correctUndispatched: true);
+
+    [Fact]
+    public Task Public_superseding_plan_is_stale_after_old_ordinary_UPDATE_progresses() =>
+        CheckNamedNetworkAsync(update: true, legacyNetwork: LegacyNetwork.Service, correctUndispatched: true, progressBeforeSupersede: true);
+
+    private enum LegacyNetwork { None, Service, Complete }
+
+    [Fact]
+    public Task Public_superseding_UPDATE_to_confirmed_Adopted_image_has_no_physical_effect() =>
+        CheckNamedNetworkAsync(update: true, legacyNetwork: LegacyNetwork.Service, correctUndispatched: true, returnToApplied: true);
+
+    [Fact]
+    public Task Public_superseding_UPDATE_to_confirmed_configured_Adopted_image_retains_delivery() =>
+        CheckNamedNetworkAsync(update: true, configured: true, legacyNetwork: LegacyNetwork.Complete, correctUndispatched: true, returnToApplied: true);
+
+    [Fact]
+    public Task Public_superseding_UPDATE_to_changed_configured_Adopted_image_reuses_delivery() =>
+        CheckNamedNetworkAsync(update: true, configured: true, legacyNetwork: LegacyNetwork.Complete, correctUndispatched: true);
+
+    [Fact]
+    public Task Public_superseding_confirmed_UPDATE_uses_the_current_physical_member_in_one_transition() =>
+        CheckNamedNetworkAsync(update: true, legacyNetwork: LegacyNetwork.Service, correctUndispatched: true, confirmedBeforeSupersede: true);
+
+    [Fact]
+    public Task Public_superseding_named_UPDATE_preserves_unchanged_network_for_retention_and_image_change() =>
+        CheckNamedNetworkAsync(update: true, correctUndispatched: true, returnToApplied: true);
+
+    private static async Task VerifyRecoveredEvidenceAsync(ManifestCatalogDbContext verify)
     {
-        var network = new NamedNetworkFixture(configured);
-        var initialEffects = configured ? 6 : 5;
+        // Recovering two lost replies leaves mixed confirmed and ordinary
+        // actions. Reconstruct the original canonical order independently.
+        var completed = await verify.DeploymentGenerations.AsNoTracking().SingleAsync();
+        var proof = await InitialRetirementCompletion.RequireProofAsync(verify, completed, default);
+        var all = await verify.ActionIntents.AsNoTracking().OrderBy(row => row.OperationId).ToArrayAsync();
+        var operations = await verify.DurableOperations.AsNoTracking().ToDictionaryAsync(row => row.OperationId);
+        var attempts = await verify.DurableOperationAttempts.AsNoTracking().ToDictionaryAsync(row => row.AttemptId);
+        var confirmations = await verify.ActionObservations.AsNoTracking().Where(row => row.Confirmed).ToDictionaryAsync(row => row.OperationId);
+        var outputs = await verify.OperationOutputs.AsNoTracking().ToDictionaryAsync(row => row.OperationId);
+        var evidence = new CompletedCatalogEvidence(all.Select(row => new CompletedActionEvidence(row, operations[row.OperationId],
+            attempts[operations[row.OperationId].CurrentAttemptId!.Value], confirmations.GetValueOrDefault(row.OperationId),
+            outputs[row.OperationId], row.ActionMember.Length == 0 ? null : row.ActionMember)).ToArray(),
+            await verify.ManagedWorkloads.AsNoTracking().OrderBy(row => row.Id).ToArrayAsync(),
+            await verify.OwnedObjects.AsNoTracking().OrderBy(row => row.ManagedWorkloadId).ThenBy(row => row.Role).ToArrayAsync(), [], [], [], []);
+        Assert.Equal(proof.CatalogHash, ResourcesReadyCheckpointCodec.Hash(JsonSerializer.Serialize(evidence, InitialCompletionMetadata.Default.CompletedCatalogEvidence)));
+
+        var member = Assert.Single(proof.FreshReady.Members);
+        var samples = new CompletedSamplesEvidence([await verify.ObservationRecords.AsNoTracking().SingleAsync(row => row.Id == member.Observation)],
+            [await verify.ObservationAttempts.AsNoTracking().SingleAsync(row => row.Id == member.Attempt)]);
+        Assert.Equal(proof.FreshSamplesHash, ResourcesReadyCheckpointCodec.Hash(JsonSerializer.Serialize(samples, InitialCompletionMetadata.Default.CompletedSamplesEvidence)));
+        await Assert.ThrowsAsync<InvalidDataException>(() => InitialRetirementCompletion.RequireFreshSamplesAsync(verify, completed,
+            proof.FreshReady with { Members = [member with { Attempt = Guid.NewGuid() }] }, proof.Request, default));
+        await Assert.ThrowsAsync<InvalidDataException>(() => InitialRetirementCompletion.RequireFreshSamplesAsync(verify, completed,
+            proof.FreshReady, "another-request", default));
+    }
+
+    private async Task CheckNamedNetworkAsync(bool update, bool configured = false, bool revoke = false, bool imageAfterRetirement = false, bool driftBeforeImage = false, LegacyNetwork legacyNetwork = LegacyNetwork.None, bool correctUndispatched = false, bool progressBeforeSupersede = false, bool returnToApplied = false, bool confirmedBeforeSupersede = false)
+    {
+        var network = new NamedNetworkFixture(configured) { ExpectedImageUpdates = confirmedBeforeSupersede ? 2 : 1 };
+        var legacyService = legacyNetwork != LegacyNetwork.None;
+        var completeLegacy = legacyNetwork == LegacyNetwork.Complete;
+        if (legacyService) network.UseLegacyService(completeLegacy);
+        var initialEffects = legacyService ? (completeLegacy ? configured ? 5 : 4 : 2) : configured ? 6 : 5;
         await using var kubernetes = new WorkloadPlanAbsenceFixture(network.HandleAsync);
         await kubernetes.StartAsync();
         string? environmentKey = null;
@@ -102,6 +180,17 @@ public sealed partial class DurableDeploymentPlanningTests
                     "http-discovery":{"type":"Headless","ports":{"http":{"port":5005}}},"grpc-discovery":{"type":"Headless","ports":{"grpc":{"port":5006}}}}
                     """u8);
                 properties["ingresses"] = JsonNode.Parse("""{"external":{"routes":[{"hostLabel":"orders","path":"/","serviceRef":"primary","port":"http-local"}]}}"""u8);
+                if (legacyService)
+                {
+                    properties.AsObject().Remove("services");
+                    properties.AsObject().Remove("ingresses");
+                    properties["ports"] = JsonNode.Parse("""{"http":{"containerPort":5005}}"""u8);
+                    properties["overrides"] = JsonNode.Parse(completeLegacy
+                        ? """{"service":{"enabled":true},"headlessService":{"enabled":true}}"""
+                        : """{"service":{"enabled":true},"ingress":{"enabled":false}}""");
+                    if (completeLegacy)
+                        properties["routes"] = JsonNode.Parse("""[{"hostLabel":"orders","path":"/","port":"http"}]"""u8);
+                }
                 manifest = envelope.DeepClone();
             }, configurePlacement: placement => placement["ingress"] = JsonNode.Parse("""{"enabled":true,"domain":"example.test","className":"private"}"""u8),
             acceptGeneration: async (services, environment, revision) =>
@@ -137,15 +226,18 @@ public sealed partial class DurableDeploymentPlanningTests
                     DeploymentGeneration.Create(target.Generation), DateTimeOffset.Parse(accepted.Commit.CommittedAtUtc), accepted.Commit.TechnicalActorId);
             });
         var request = new GenerationRequest { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = scenario.Commit.Generation.Value, AdoptionManagerHandoff = true };
-        await using (var second = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]))
+        if (!legacyService || completeLegacy) await using (var second = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]))
         {
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(second);
             using var channel = GrpcChannel.ForAddress(second.Urls.Single());
             var reply = await OperatorTestCredentials.Client(channel).SubmitGenerationAsync(request);
             Assert.Equal("stopped", reply.Outcome);
-            Assert.Equal(2, network.Writes.Count);
+            Assert.Equal(completeLegacy && configured ? 3 : 2, network.Writes.Count);
+            Assert.All(network.Writes.Values, count => Assert.Equal(1, count));
         }
-        await using var restarted = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+        var audit = new SupersededGenerationReads { MeasureRows = true, MeasureInitialGeneration = true };
+        await using var restarted = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"],
+            registrations => registrations.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(audit)));
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
         using var recovery = GrpcChannel.ForAddress(restarted.Urls.Single());
         var resumed = OperatorTestCredentials.Client(recovery);
@@ -153,11 +245,619 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.True(submitted.Outcome == "submitted", submitted.Outcome + "/" + submitted.Reason + "/" + network.Writes.Values.Sum());
         Assert.Equal(initialEffects, network.Writes.Count);
         Assert.All(network.Writes.Values, count => Assert.Equal(1, count));
+        await using var verify = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        Guid? publication = null;
+        RuntimeIdentityBindingRow? binding = null;
+        RuntimeAccountReceipt? runtime = null;
+        if (configured)
+        {
+            var permission = await verify.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+            publication = permission.RevisionId;
+            binding = await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync();
+            runtime = RuntimeIdentityCodec.Receipt((await verify.OwnedObjects.AsNoTracking().SingleAsync(row => row.Role == RuntimeIdentityCodec.Role)).Payload);
+            if (completeLegacy)
+            {
+                Assert.Null((await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                await Deliver(recovery, 1);
+            }        }
         var wait = await resumed.WaitGenerationAsync(new() { DeploymentId = request.DeploymentId, Generation = request.Generation, RequestId = "named-network-ready" });
         Assert.True(wait.CurrentApplied, wait.Outcome + "/" + wait.CompletionReason);
         Assert.Equal("submitted", (await resumed.SubmitGenerationAsync(request)).Outcome);
         Assert.Equal(initialEffects, network.Writes.Count);
-        await using var verify = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        if (configured)
+        {
+            if (completeLegacy)
+            {
+                RuntimeTrust? trust = null;
+                try { trust = await restarted.Services.GetRequiredService<IRuntimeIdentityStore>().ReadAsync(binding!.Id, default); }
+                catch (Exception error) when (error is InvalidDataException or ArgumentException or JsonException or NullReferenceException)
+                {
+                    var leaf = new System.Diagnostics.StackTrace(error, true).GetFrames()
+                        .FirstOrDefault(frame => frame.GetMethod()?.DeclaringType?.Namespace == "Haby.Persistence.PostgreSql");
+                    Assert.Fail("Runtime trust metadata refused: " + error.GetType().Name + "/" + leaf?.GetMethod()?.DeclaringType?.Name + "/" + leaf?.GetFileLineNumber());
+                }
+                Assert.NotNull(trust);
+                Assert.Contains(restarted.Services.GetServices<IRuntimeAuthenticator>(), authenticator => authenticator.Validate(trust!));
+            }
+            await Deliver(recovery, completeLegacy ? 2 : 1);
+        }
+        if (legacyService || correctUndispatched)
+        {
+            Assert.Equal("installed-api-uid", network.DeploymentUid);
+            Assert.Equal("primary-original", legacyService ? network.LegacyServiceUid : network.PrimaryUid);
+            Assert.Equal("10.43.1.5", legacyService ? network.LegacyServiceAddress : network.PrimaryAddress);
+            if (completeLegacy) network.AssertLegacyDependencies(configured);
+            var originalNamedNetwork = legacyService ? null : network.NamedNetworkSnapshot();
+            var measureOrdinary = !correctUndispatched && !configured && !driftBeforeImage;
+            async Task<T> Measure<T>(SupersededGenerationReads probe, string phase, Func<Task<T>> call, bool measured = true)
+            {
+                if (!measured) return await call();
+                probe.MinimumGeneration = 1;
+                probe.Phase = phase;
+                try { return await call(); }
+                finally { probe.MinimumGeneration = 0; }
+            }
+            var priorPublication = publication;
+            var priorTemplate = JsonNode.Parse(network.DeploymentTemplate!)!;
+            await using var catalog = InternalServices(scenario.Connection, scenario.Time);
+            manifest!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
+            var legacyRevision = await ImportUpdate(catalog, manifest, "legacy-service-image");
+            var plan = await Measure(audit, "Plan", () => resumed.CreatePlanAsync(new()
+            {
+                EnvironmentId = environmentKey,
+                Reference = new() { ApplicationRecordId = legacyRevision.ApplicationRecordId.ToString(), RevisionNumber = legacyRevision.RevisionNumber.Value },
+                Precondition = PlanningPrecondition.ExpectedGeneration,
+                ExpectedGeneration = request.Generation
+            }).ResponseAsync, measureOrdinary);
+            Assert.Equal(PlanningStatus.Planned, plan.Status);
+            var committed = await Measure(audit, "Commit", () => resumed.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId }).ResponseAsync, measureOrdinary);
+            Assert.Equal(CommitStatus.Committed, committed.Status);
+            var target = new GenerationRequest { DeploymentId = request.DeploymentId, Generation = committed.Commit.Generation };
+            Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await Measure(audit, "Execute", () => resumed.ExecuteGenerationAsync(target).ResponseAsync, measureOrdinary)).Status);
+            var correctedImage = "registry.example/app:v2";
+            if (correctUndispatched)
+            {
+                var primary = await verify.AppliedMemberFacts.AsNoTracking().SingleAsync(row =>
+                    row.Generation == request.Generation && row.Role == AppliedMemberFacts.PrimaryRole);
+                var original = await verify.ActionIntents.AsNoTracking().SingleAsync(row =>
+                    row.Generation == primary.FactGeneration && row.OperationId == primary.OperationId);
+                Assert.Equal(InternalDeploymentAction.AdoptedDeploy, original.ActionContract);
+                Assert.Equal(request.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                Assert.False(await verify.ActionIntents.AsNoTracking().AnyAsync(row => row.Generation == target.Generation));
+                Assert.False(await verify.DurableOperationAttempts.AsNoTracking().AnyAsync(row => row.Generation == target.Generation));
+                Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                correctedImage = returnToApplied ? priorTemplate["spec"]!["containers"]![0]!["image"]!.GetValue<string>() : "registry.example/app:v3";
+                network.ExpectedUpdatedImage = correctedImage;
+                manifest["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = correctedImage;
+                var correctedRevision = await ImportUpdate(catalog, manifest, "1.0.3");
+                var version = new PlanRevisionVersion { ApplicationId = manifest["manifest"]!["metadata"]!["id"]!.GetValue<string>(), ApplicationVersion = "1.0.3" };
+                var oldTarget = target.Clone();
+                var oldCheckpoint = await verify.GenerationStageCheckpoints.AsNoTracking().SingleAsync(row => row.Generation == target.Generation && row.Stage == ResourcesReadyCheckpoint.Stage);
+                await using (var probe = await restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+                await using (var transaction = await probe.Database.BeginTransactionAsync())
+                {
+                    var owner = await probe.ApplicationDeployments.AsNoTracking().SingleAsync();
+                    await DurableAggregateCompletion.LockAsync(probe, owner.Id, default);
+                    var active = await probe.DeploymentExecutions.AsNoTracking().SingleAsync(row => row.Generation == target.Generation);
+                    Assert.Null(active.ReleasedAt);
+                    var source = await probe.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == owner.Id && row.Generation == target.Generation);
+                    _ = await InternalGenerationAuthority.RequireStageAsync(probe, source, default);
+                    await InternalGenerationAuthority.RequireCurrentStageRightsAsync(probe, source, default, DurableOperationGraphCodec.Decode(source.GraphJson));
+                    var exact = await DurableAggregateCompletion.ReadStoredCheckpointAsync(probe, source, default);
+                    Assert.NotNull(exact);
+                    Assert.Equal(oldCheckpoint.Id, exact.Value.Row.Id);
+                    Assert.Equal(oldCheckpoint.EvidenceFingerprint, exact.Value.Row.EvidenceFingerprint);
+                    var handoff = await UnusedWorkloadReplacement.CaptureHandoffAsync(probe, source, default);
+                    Assert.Equal(active.Id, handoff.Execution);
+                    Assert.Null(handoff.ReleasedAt);
+                    Assert.Null(handoff.Submitted);
+                    Assert.False(await probe.ActionIntents.AnyAsync(row => row.DeploymentId == owner.Id && row.Generation == target.Generation));
+                    Assert.False(await probe.DurableOperationAttempts.AnyAsync(row => row.DeploymentId == owner.Id && row.Generation == target.Generation));
+                    await transaction.RollbackAsync();
+                }
+                if (confirmedBeforeSupersede)
+                {
+                    network.ExpectedUpdatedImage = "registry.example/app:v2";
+                    Assert.Equal("submitted", (await resumed.SubmitGenerationAsync(oldTarget)).Outcome);
+                    Assert.Equal(initialEffects + 1, network.Writes.Values.Sum());
+                    Assert.Equal(request.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                    var action = await verify.ActionIntents.AsNoTracking().SingleAsync(row => row.Generation == oldTarget.Generation);
+                    Assert.Equal(InternalDeploymentAction.Update, action.ActionContract);
+                    var terminal = await verify.DurableOperations.AsNoTracking().SingleAsync(row => row.Generation == oldTarget.Generation && row.OperationId == action.OperationId);
+                    Assert.Equal("Succeeded", terminal.State);
+                    Assert.NotNull(terminal.CurrentAttemptId);
+                    Assert.Single(await verify.OperationOutputs.AsNoTracking().Where(row => row.Generation == oldTarget.Generation && row.OperationId == action.OperationId).ToArrayAsync());
+                    network.ExpectedUpdatedImage = correctedImage;
+                }
+                var ordinaryWithoutConsent = await resumed.CreatePlanAsync(new()
+                {
+                    EnvironmentId = environmentKey, Version = version,
+                    Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = target.Generation
+                });
+                Assert.NotEqual(PlanningStatus.Planned, ordinaryWithoutConsent.Status);
+                var supersedingPlan = await Measure(audit, "Plan", () => resumed.CreatePlanAsync(new()
+                {
+                    EnvironmentId = environmentKey, Version = version, Supersede = true
+                }).ResponseAsync);
+                Assert.Equal(PlanningStatus.Planned, supersedingPlan.Status);
+                Assert.Equal(correctedRevision.ApplicationRecordId.ToString(), supersedingPlan.Plan.Reference.ApplicationRecordId);
+                Assert.Equal(correctedRevision.RevisionNumber.Value, supersedingPlan.Plan.Reference.RevisionNumber);
+                Assert.Equal(target.Generation, supersedingPlan.Plan.ExpectedGeneration);
+                Assert.Equal(PlanningStatus.Current, (await Measure(audit, "Check", () => resumed.CheckPlanAsync(new() { PlanId = supersedingPlan.Plan.PlanId }).ResponseAsync)).Status);
+                Assert.Equal(initialEffects + (confirmedBeforeSupersede ? 1 : 0), network.Writes.Values.Sum());
+                if (confirmedBeforeSupersede)
+                {
+                    var saved = await verify.DurablePlans.AsNoTracking().SingleAsync(row => row.Id == Guid.Parse(supersedingPlan.Plan.PlanId));
+                    var graph = DurableOperationGraphCodec.Decode(saved.GraphJson);
+
+                    var confirmedMember = Assert.Single(graph.WorkloadUpdate!.Document.Members);
+                    var action = await verify.ActionIntents.AsNoTracking().SingleAsync(row => row.Generation == oldTarget.Generation);
+                    Assert.Equal(action.OperationId, confirmedMember.Operation);
+                    Assert.Equal(oldTarget.Generation, confirmedMember.OriginGeneration);
+                    Assert.NotNull(confirmedMember.ConfirmedExisting);
+                    Assert.NotNull(graph.WorkloadUpdate.Document.SupersededIncomplete?.Handoff?.Submitted);
+                    var obsoleteSubmittedGraph = JsonNode.Parse(saved.GraphJson)!;
+                    obsoleteSubmittedGraph["WorkloadUpdate"]!["SupersededSubmitted"] = new JsonObject();
+                    Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(obsoleteSubmittedGraph.ToJsonString()));
+                    var confirmedCommit = await Measure(audit, "Commit", () => resumed.CommitPlanAsync(new() { PlanId = supersedingPlan.Plan.PlanId }).ResponseAsync);
+                    Assert.Equal(CommitStatus.Committed, confirmedCommit.Status);
+                    target.Generation = confirmedCommit.Commit.Generation;
+                    Assert.Equal(oldTarget.Generation + 1, target.Generation);
+                    Assert.Equal(confirmedCommit.Commit, (await resumed.CommitPlanAsync(new() { PlanId = confirmedCommit.Commit.PlanId })).Commit);
+                    var confirmedSource = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == target.Generation);
+                    Assert.True(await UnusedWorkloadReplacement.IsAcceptedAsync(verify, confirmedSource, saved, default));
+                    var confirmedOriginalGraph = confirmedSource.GraphJson;
+                    var confirmedTransition = graph.WorkloadUpdate.Document;
+                    Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(confirmedTransition with
+                    {
+                        Members = [confirmedMember with { ConfirmedExisting = null }]
+                    }));
+                    Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(confirmedTransition with
+                    {
+                        Members = [confirmedMember with { ConfirmedExisting = confirmedMember.ConfirmedExisting! with { ReceiptHash = new string('a', 64) } }]
+                    }));
+                    confirmedSource.GraphJson = DurableOperationGraphCodec.Encode(graph.WithWorkloadUpdate(new(confirmedTransition with
+                    {
+                        Members = [confirmedMember with { Attempt = Guid.CreateVersion7() }]
+                    })));
+                    Assert.False(await UnusedWorkloadReplacement.IsAcceptedAsync(verify, confirmedSource, saved, default));
+                    confirmedSource.GraphJson = confirmedOriginalGraph;
+                    var progress = (await resumed.GetGenerationAsync(oldTarget)).Progress;
+                    Assert.Equal(target.Generation, progress.SupersededByGeneration);
+                    Assert.Equal(oldCheckpoint.Id.ToString(), progress.ResourcesReady.CheckpointId);
+                    Assert.DoesNotContain((await resumed.ExecuteGenerationAsync(oldTarget)).Status, new[] { GenerationExecutionStatus.ResourcesReady, GenerationExecutionStatus.Succeeded });
+                    Assert.False((await resumed.WaitGenerationAsync(new() { DeploymentId = oldTarget.DeploymentId, Generation = oldTarget.Generation, RequestId = "superseded-confirmed-wait" })).CurrentApplied);
+                    Assert.Equal(initialEffects + 1, network.Writes.Values.Sum());
+                    Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await Measure(audit, "Execute", () => resumed.ExecuteGenerationAsync(target).ResponseAsync)).Status);
+                    var confirmedSubmit = await Measure(audit, "Submit", () => resumed.SubmitGenerationAsync(target).ResponseAsync);
+                    Assert.True(confirmedSubmit.Outcome == "submitted", confirmedSubmit.Outcome + "/" + confirmedSubmit.Reason);
+                    Assert.Equal(initialEffects + 2, network.Writes.Values.Sum());
+                    var pending = await Measure(audit, "WaitPending", () => resumed.WaitGenerationAsync(new() { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "confirmed-update-pending" }).ResponseAsync);
+                    Assert.False(pending.CurrentApplied);
+                    Assert.Equal("old-recipients-present", pending.CompletionReason);
+                    network.RetireMostRecentImageRecipients();
+                    var oldestPending = await resumed.WaitGenerationAsync(new() { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "confirmed-oldest-pending" });
+                    Assert.False(oldestPending.CurrentApplied);
+                    Assert.Equal("old-recipients-present", oldestPending.CompletionReason);
+                    network.RetireOldImageRecipients();
+                    var applied = await Measure(audit, "Wait", () => resumed.WaitGenerationAsync(new() { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "confirmed-update-applied" }).ResponseAsync);
+                    Assert.True(applied.CurrentApplied, applied.Outcome + "/" + applied.CompletionReason);
+                    Assert.Equal("installed-api-uid", network.DeploymentUid);
+                    Assert.Equal("primary-original", network.LegacyServiceUid);
+                    Assert.Equal("10.43.1.5", network.LegacyServiceAddress);
+                    priorTemplate["spec"]!["containers"]![0]!["image"] = correctedImage;
+                    Assert.True(JsonNode.DeepEquals(priorTemplate, JsonNode.Parse(network.DeploymentTemplate!)));
+                    Assert.Equal("submitted", (await resumed.SubmitGenerationAsync(target)).Outcome);
+                    Assert.Equal(initialEffects + 2, network.Writes.Values.Sum());
+                    Console.WriteLine($"Confirmed supersession audit: {audit.Totals}; outside={audit.Outside}; shape indications={audit.Count}.");
+                    Console.WriteLine($"Confirmed supersession rows: {audit.RowSummary}.");
+                    return;
+                }
+                if (progressBeforeSupersede)
+                {
+                    network.ExpectedUpdatedImage = "registry.example/app:v2";
+                    var originalSubmission = await resumed.SubmitGenerationAsync(oldTarget);
+                    Assert.Equal("submitted", originalSubmission.Outcome);
+                    Assert.Equal(initialEffects + 1, network.Writes.Values.Sum());
+                    Assert.Equal(CommitStatus.PlanStale, (await resumed.CommitPlanAsync(new() { PlanId = supersedingPlan.Plan.PlanId })).Status);
+                    var currentOwner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
+                    Assert.Equal(oldTarget.Generation, currentOwner.DesiredGeneration);
+                    Assert.Equal(request.Generation, currentOwner.AppliedGeneration);
+                    Assert.False(await verify.DeploymentGenerations.AnyAsync(row => row.Generation > oldTarget.Generation));
+                    Assert.Equal(initialEffects + 1, network.Writes.Values.Sum());
+                    return;
+                }
+                var peerAudit = new SupersededGenerationReads { MeasureRows = true, MeasureInitialGeneration = true };
+                await using var peer = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"],
+                    registrations => registrations.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(peerAudit)));
+                await OperatorTestCredentials.StartWithIssuedOperatorAsync(peer);
+                using var peerChannel = GrpcChannel.ForAddress(peer.Urls.Single());
+                var peerClient = OperatorTestCredentials.Client(peerChannel);
+                var competing = await peerClient.CreatePlanAsync(new() { EnvironmentId = environmentKey, Version = version, Supersede = true });
+                Assert.Equal(PlanningStatus.Planned, competing.Status);
+                Assert.NotEqual(supersedingPlan.Plan.PlanId, competing.Plan.PlanId);
+                if (returnToApplied && configured)
+                {
+                    foreach (var forgeOrigin in new[] { false, true })
+                    {
+                        var fault = new ForgeIncompleteSupersessionMember(forgeRetainedPublication: true, forgePublicationOrigin: forgeOrigin);
+                        await using var faulty = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"],
+                            registrations => registrations.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(fault)));
+                        await OperatorTestCredentials.StartWithIssuedOperatorAsync(faulty);
+                        var committer = (PostgreSqlDurableDesiredStateCommitter)faulty.Services.GetRequiredService<IDurableDesiredStateCommitter>();
+                        var rejected = await Assert.ThrowsAsync<Npgsql.PostgresException>(async () => await committer.CommitDirectPlanAsync(
+                            DeploymentPlanId.Parse(supersedingPlan.Plan.PlanId), "operator", default, faulty.Services.GetServices<IInternalActionHandler>().ToArray()));
+                        Assert.Equal("P0001", rejected.SqlState);
+                        Assert.Equal("Incomplete supersession prior Applied handoff evidence differs", rejected.MessageText);
+                        Assert.True(fault.Triggered);
+                        Assert.Equal(oldTarget.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
+                        Assert.False(await verify.DeploymentGenerations.AnyAsync(row => row.Generation > oldTarget.Generation));
+                        Assert.Null((await verify.DeploymentExecutions.AsNoTracking().SingleAsync(row => row.Generation == oldTarget.Generation)).ReleasedAt);
+                        Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                    }
+                }
+                CommitReply[] outcomes;
+                if (returnToApplied && !configured && legacyService)
+                {
+                    network.SetDeploymentUid("retained-observation-foreign-uid");
+                    try
+                    {
+                        Assert.Equal(PlanningStatus.PlanStale, (await resumed.CheckPlanAsync(new() { PlanId = supersedingPlan.Plan.PlanId })).Status);
+                        Assert.Equal(CommitStatus.PlanStale, (await resumed.CommitPlanAsync(new() { PlanId = supersedingPlan.Plan.PlanId })).Status);
+                        Assert.Equal(oldTarget.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
+                        Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                    }
+                    finally { network.SetDeploymentUid("installed-api-uid"); }
+                    var pause = network.PauseNextDeploymentRead();
+                    var pendingCommit = Measure(audit, "Commit", () => resumed.CommitPlanAsync(new() { PlanId = supersedingPlan.Plan.PlanId }).ResponseAsync);
+                    CommitReply winner;
+                    try
+                    {
+                        await pause.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                        winner = await Measure(peerAudit, "Commit", () => peerClient.CommitPlanAsync(new() { PlanId = competing.Plan.PlanId }).ResponseAsync);
+                        Assert.Equal(CommitStatus.Committed, winner.Status);
+                    }
+                    finally
+                    {
+                        pause.Release.TrySetResult();
+                        await pendingCommit;
+                    }
+                    outcomes = [await pendingCommit, winner];
+                    Assert.Equal(CommitStatus.PlanStale, outcomes[0].Status);
+                }
+                else
+                {
+                    outcomes = await Task.WhenAll(Measure(audit, "Commit", () => resumed.CommitPlanAsync(new() { PlanId = supersedingPlan.Plan.PlanId }).ResponseAsync),
+                        Measure(peerAudit, "Commit", () => peerClient.CommitPlanAsync(new() { PlanId = competing.Plan.PlanId }).ResponseAsync));
+                }
+                var supersedingCommit = Assert.Single(outcomes, outcome => outcome.Status == CommitStatus.Committed);
+                Assert.Equal(CommitStatus.PlanStale, Assert.Single(outcomes, outcome => outcome != supersedingCommit).Status);
+                Assert.Equal(oldTarget.DeploymentId, supersedingCommit.Commit.DeploymentId);
+                target.Generation = supersedingCommit.Commit.Generation;
+                Assert.Equal(oldTarget.Generation + 1, target.Generation);
+                Assert.Equal(supersedingCommit.Commit, (await peerClient.CommitPlanAsync(new() { PlanId = supersedingCommit.Commit.PlanId })).Commit);
+                var oldExecute = await resumed.ExecuteGenerationAsync(oldTarget);
+                Assert.DoesNotContain(oldExecute.Status, new[] { GenerationExecutionStatus.ResourcesReady, GenerationExecutionStatus.Succeeded });
+                Assert.NotEqual("submitted", (await resumed.SubmitGenerationAsync(oldTarget)).Outcome);
+                var oldAudit = await verify.GenerationStageCheckpoints.AsNoTracking().SingleAsync(row => row.Id == oldCheckpoint.Id);
+                Assert.Equal(oldCheckpoint.EvidenceFingerprint, oldAudit.EvidenceFingerprint);
+                Assert.Equal(oldCheckpoint.EvidenceJson, oldAudit.EvidenceJson);
+                var correctedSource = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == target.Generation);
+                var correctedGraph = DurableOperationGraphCodec.Decode(correctedSource.GraphJson);
+
+                var transition = correctedGraph.WorkloadUpdate!.Document;
+                Assert.Equal(oldTarget.Generation, transition.ReplacedDesiredGeneration);
+                Assert.NotNull(transition.SupersededIncomplete?.Handoff);
+                var obsoleteReadyGraph = JsonNode.Parse(correctedSource.GraphJson)!;
+                obsoleteReadyGraph["WorkloadUpdate"]!["SupersededReady"] = new JsonObject();
+                Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(obsoleteReadyGraph.ToJsonString()));
+                var member = Assert.Single(transition.Members);
+                Assert.NotNull(member.ConfirmedExisting);
+                Assert.Equal(primary.FactGeneration, member.OriginGeneration ?? transition.BaselineGeneration);
+                Assert.Equal(primary.OperationId, member.Operation);
+                Assert.Equal(primary.AttemptId, member.Attempt);
+                var released = await verify.DeploymentExecutions.AsNoTracking().SingleAsync(row => row.Generation == oldTarget.Generation);
+                Assert.Equal(correctedSource.AcceptedAt, released.ReleasedAt);
+                var savedPlan = await verify.DurablePlans.AsNoTracking().SingleAsync(row => row.Id == correctedSource.PlanId);
+                Assert.True(await UnusedWorkloadReplacement.IsAcceptedAsync(verify, correctedSource, savedPlan, default));
+                var originalGraph = correctedSource.GraphJson;
+                correctedSource.GraphJson = DurableOperationGraphCodec.Encode(correctedGraph.WithWorkloadUpdate(new(transition with
+                {
+                    SupersededIncomplete = transition.SupersededIncomplete! with { Checkpoint = Guid.CreateVersion7() }
+                })));
+                Assert.False(await UnusedWorkloadReplacement.IsAcceptedAsync(verify, correctedSource, savedPlan, default));
+                correctedSource.GraphJson = originalGraph;
+                var oldProgress = (await peerClient.GetGenerationAsync(oldTarget)).Progress;
+                Assert.Equal(target.Generation, oldProgress.SupersededByGeneration);
+                Assert.Equal(oldCheckpoint.Id.ToString(), oldProgress.ResourcesReady.CheckpointId);
+                Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await Measure(peerAudit, "Execute", () => peerClient.ExecuteGenerationAsync(target).ResponseAsync)).Status);
+                var winnerAudit = supersedingCommit.Commit.PlanId == supersedingPlan.Plan.PlanId ? audit : peerAudit;
+                var loserAudit = ReferenceEquals(winnerAudit, audit) ? peerAudit : audit;
+                Console.WriteLine($"Ready supersession primary admission: Plan={audit.CommandsFor("Plan")}, Check={audit.CommandsFor("Check")}, Commit={winnerAudit.CommandsFor("Commit")}, StaleCommit={loserAudit.CommandsFor("Commit")}, Execute={peerAudit.CommandsFor("Execute")}; outside={audit.Outside + peerAudit.Outside}.");
+                Console.WriteLine($"Ready supersession peer rows: {peerAudit.RowSummary}; historical shape indications={peerAudit.Count}.");
+                Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                if (configured && !returnToApplied)
+                {
+                    Assert.False(member.RetainsDeployment);
+                    Assert.True(member.RetainsDelivery);
+                }
+                if (returnToApplied)
+                {
+                    Assert.True(member.RetainsDeployment);
+                    if (!configured)
+                    {
+                        var port = legacyService ? 0 : network.PrimaryPort;
+                        if (legacyService) network.SetDeploymentImage("registry.example/app:retained-drift");
+                        else network.ChangePrimaryPort(port + 1);
+                        try
+                        {
+                            Assert.NotEqual("submitted", (await resumed.SubmitGenerationAsync(target)).Outcome);
+                            Assert.False(await verify.ActionIntents.AsNoTracking().AnyAsync(row => row.Generation == target.Generation));
+                            Assert.Equal(request.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                            Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                        }
+                        finally
+                        {
+                            if (legacyService) network.SetDeploymentImage(correctedImage);
+                            else network.ChangePrimaryPort(port);
+                        }
+                    }
+                    Assert.Equal("submitted", (await Measure(audit, "Submit", () => resumed.SubmitGenerationAsync(target).ResponseAsync)).Outcome);
+                    Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                    if (!configured)
+                    {
+                        var port = legacyService ? 0 : network.PrimaryPort;
+                        if (legacyService) network.SetDeploymentImage("registry.example/app:retained-drift");
+                        else network.ChangePrimaryPort(port + 1);
+                        try
+                        {
+                            var drifted = await resumed.WaitGenerationAsync(new() { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "legacy-retained-drift" });
+                            Assert.False(drifted.CurrentApplied);
+                            Assert.Equal(request.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                            Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                        }
+                        finally
+                        {
+                            if (legacyService) network.SetDeploymentImage(correctedImage);
+                            else network.ChangePrimaryPort(port);
+                        }
+                    }
+                    var applied = await Measure(audit, "Wait", () => resumed.WaitGenerationAsync(new() { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "legacy-return-to-applied" }).ResponseAsync);
+                    Assert.True(applied.CurrentApplied, applied.Outcome + "/" + applied.CompletionReason);
+                    Console.WriteLine($"Ready retained primary: Submit={audit.CommandsFor("Submit")}, Wait={audit.CommandsFor("Wait")}; outside={audit.Outside + peerAudit.Outside}.");
+                    Console.WriteLine($"Ready retained rows: {audit.RowSummary}.");
+                    Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                    Assert.Equal("installed-api-uid", network.DeploymentUid);
+                    Assert.Equal("primary-original", legacyService ? network.LegacyServiceUid : network.PrimaryUid);
+                    Assert.Equal("10.43.1.5", legacyService ? network.LegacyServiceAddress : network.PrimaryAddress);
+                    if (!legacyService) Assert.Equal(originalNamedNetwork, network.NamedNetworkSnapshot());
+                    Assert.True(JsonNode.DeepEquals(priorTemplate, JsonNode.Parse(network.DeploymentTemplate!)));
+                    Assert.False(await verify.ActionIntents.AsNoTracking().AnyAsync(row => row.Generation == target.Generation));
+                    Assert.Equal("submitted", (await peerClient.SubmitGenerationAsync(target)).Outcome);
+                    var replay = await peerClient.WaitGenerationAsync(new() { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "legacy-return-to-applied" });
+                    Assert.True(replay.Replayed);
+                    Assert.True(replay.OriginalRequestReady);
+                    Assert.True(replay.OriginalRequestApplied);
+                    Assert.False(replay.CurrentReady);
+                    Assert.False(replay.CurrentApplied);
+                    Assert.Equal(applied.SubmittedId, replay.SubmittedId);
+                    Assert.Equal(applied.SavedReadyId, replay.SavedReadyId);
+                    Assert.Equal(applied.RetirementId, replay.RetirementId);
+                    Assert.Equal(applied.AppliedGeneration, replay.AppliedGeneration);
+                    Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                    if (configured)
+                    {
+                        Assert.Equal(binding!.Id, (await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync()).Id);
+                        var permission = await verify.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+                        Assert.Equal("Published", permission.Status);
+                        Assert.Equal(publication, permission.RevisionId);
+                        Assert.Single(await verify.ConfigurationDocuments.AsNoTracking().ToArrayAsync());
+                        Assert.Single(await verify.WorkloadConfigurationRecipients.AsNoTracking().ToArrayAsync());
+                        Assert.Single(await verify.RuntimePublicationReceipts.AsNoTracking().ToArrayAsync());
+                        await Deliver(recovery, 3);
+                        var originalPublication = InternalRuntimePublication.ReadReceipt(await verify.RuntimePublicationReceipts.AsNoTracking().SingleAsync());
+                        // Reuse the completed retained installation for a distinct current-owner
+                        // revocation race. Neither next accepted Resource stage has Workload effects.
+                        manifest["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v4";
+                        var nextRevision = await ImportUpdate(catalog, manifest, "1.0.4");
+                        var next = await resumed.CreatePlanAsync(new()
+                        {
+                            EnvironmentId = environmentKey,
+                            Reference = new() { ApplicationRecordId = nextRevision.ApplicationRecordId.ToString(), RevisionNumber = nextRevision.RevisionNumber.Value },
+                            Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = target.Generation
+                        });
+                        Assert.Equal(PlanningStatus.Planned, next.Status);
+                        var nextCommit = await resumed.CommitPlanAsync(new() { PlanId = next.Plan.PlanId });
+                        Assert.Equal(CommitStatus.Committed, nextCommit.Status);
+                        var pendingTarget = new GenerationRequest { DeploymentId = target.DeploymentId, Generation = nextCommit.Commit.Generation };
+                        Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await resumed.ExecuteGenerationAsync(pendingTarget)).Status);
+                        manifest["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = correctedImage;
+                        var proposedRevision = await ImportUpdate(catalog, manifest, "1.0.5");
+                        var proposed = await resumed.CreatePlanAsync(new()
+                        {
+                            EnvironmentId = environmentKey,
+                            Reference = new() { ApplicationRecordId = proposedRevision.ApplicationRecordId.ToString(), RevisionNumber = proposedRevision.RevisionNumber.Value },
+                            Supersede = true
+                        });
+                        Assert.Equal(PlanningStatus.Planned, proposed.Status);
+                        var revokePause = network.PauseNextDeploymentRead();
+                        var checking = peerClient.CheckPlanAsync(new() { PlanId = proposed.Plan.PlanId }).ResponseAsync;
+                        try
+                        {
+                            await revokePause.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                            var revoked = await restarted.Services.GetRequiredService<InternalRuntimePublication>().ApplyAsync(originalPublication.Request with
+                            {
+                                Key = "revoke-retained-no-effect-document", Operation = RuntimePublicationOperation.RevokePermission,
+                                ExpectedToken = permission.ConcurrencyToken, Origin = null
+                            }, default);
+                            Assert.Equal("Revoked", revoked.CurrentPermission!.Status);
+                        }
+                        finally
+                        {
+                            revokePause.Release.TrySetResult();
+                            await checking;
+                        }
+                        Assert.Equal(PlanningStatus.PlanStale, (await checking).Status);
+                        Assert.Equal(CommitStatus.PlanStale, (await resumed.CommitPlanAsync(new() { PlanId = proposed.Plan.PlanId })).Status);
+                        var currentOwner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
+                        Assert.Equal(pendingTarget.Generation, currentOwner.DesiredGeneration);
+                        Assert.Equal(target.Generation, currentOwner.AppliedGeneration);
+                        Assert.False(await verify.DeploymentGenerations.AnyAsync(row => row.Generation > pendingTarget.Generation));
+                        Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                        await Deliver(recovery, 3, denied: true);
+                    }
+                    if (!legacyService)
+                    {
+                        // The same installed named network now exercises a genuine image
+                        // update from a previously retained Applied member, without re-adoption.
+                        manifest["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
+                        var secondDesired = await ImportUpdate(catalog, manifest, "1.0.4");
+                        var secondPlan = await resumed.CreatePlanAsync(new()
+                        {
+                            EnvironmentId = environmentKey,
+                            Reference = new() { ApplicationRecordId = secondDesired.ApplicationRecordId.ToString(), RevisionNumber = secondDesired.RevisionNumber.Value },
+                            Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = target.Generation
+                        });
+                        Assert.Equal(PlanningStatus.Planned, secondPlan.Status);
+                        var secondCommit = await resumed.CommitPlanAsync(new() { PlanId = secondPlan.Plan.PlanId });
+                        Assert.Equal(CommitStatus.Committed, secondCommit.Status);
+                        var secondPending = new GenerationRequest { DeploymentId = target.DeploymentId, Generation = secondCommit.Commit.Generation };
+                        Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await resumed.ExecuteGenerationAsync(secondPending)).Status);
+                        Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                        const string changedImage = "registry.example/app:v3";
+                        manifest["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = changedImage;
+                        var finalRevision = await ImportUpdate(catalog, manifest, "1.0.5");
+                        var changedAudit = new SupersededGenerationReads { MeasureRows = true, MeasureInitialGeneration = true };
+                        await using var changedHost = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"],
+                            registrations => registrations.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(changedAudit)));
+                        await OperatorTestCredentials.StartWithIssuedOperatorAsync(changedHost);
+                        using var changedChannel = GrpcChannel.ForAddress(changedHost.Urls.Single());
+                        var changedClient = OperatorTestCredentials.Client(changedChannel);
+                        var finalPlan = await Measure(changedAudit, "Plan", () => changedClient.CreatePlanAsync(new()
+                        {
+                            EnvironmentId = environmentKey,
+                            Reference = new() { ApplicationRecordId = finalRevision.ApplicationRecordId.ToString(), RevisionNumber = finalRevision.RevisionNumber.Value },
+                            Supersede = true
+                        }).ResponseAsync);
+                        Assert.Equal(PlanningStatus.Planned, finalPlan.Status);
+                        Assert.Equal(PlanningStatus.Current, (await Measure(changedAudit, "Check", () => changedClient.CheckPlanAsync(new() { PlanId = finalPlan.Plan.PlanId }).ResponseAsync)).Status);
+                        var finalCommit = await Measure(changedAudit, "Commit", () => changedClient.CommitPlanAsync(new() { PlanId = finalPlan.Plan.PlanId }).ResponseAsync);
+                        Assert.Equal(CommitStatus.Committed, finalCommit.Status);
+                        var finalTarget = new GenerationRequest { DeploymentId = target.DeploymentId, Generation = finalCommit.Commit.Generation };
+                        var finalSource = await verify.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == finalTarget.Generation);
+                        var finalGraph = DurableOperationGraphCodec.Decode(finalSource.GraphJson);
+                        Assert.NotNull(finalGraph.IncompleteSupersession?.Handoff);
+                        Assert.False(Assert.Single(finalGraph.WorkloadUpdate!.Document.Members).RetainsDeployment);
+                        Assert.NotEqual("submitted", (await resumed.SubmitGenerationAsync(secondPending)).Outcome);
+                        Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await Measure(changedAudit, "Execute", () => changedClient.ExecuteGenerationAsync(finalTarget).ResponseAsync)).Status);
+                        network.ExpectedUpdatedImage = changedImage;
+                        var finalSubmission = await Measure(changedAudit, "Submit", () => changedClient.SubmitGenerationAsync(finalTarget).ResponseAsync);
+                        Assert.True(finalSubmission.Outcome == "submitted", finalSubmission.Reason);
+                        Assert.Equal(initialEffects + 1, network.Writes.Values.Sum());
+                        var finalPending = await Measure(changedAudit, "WaitPending", () => changedClient.WaitGenerationAsync(new() { DeploymentId = finalTarget.DeploymentId,
+                            Generation = finalTarget.Generation, RequestId = "named-changed-old-pods" }).ResponseAsync);
+                        Assert.False(finalPending.CurrentApplied);
+                        Assert.Equal("old-recipients-present", finalPending.CompletionReason);
+                        network.RetireOldImageRecipients();
+                        var originalPort = network.PrimaryPort;
+                        network.ChangePrimaryPort(originalPort + 1);
+                        try
+                        {
+                            var drifted = await resumed.WaitGenerationAsync(new() { DeploymentId = finalTarget.DeploymentId,
+                                Generation = finalTarget.Generation, RequestId = "named-changed-service-drift" });
+                            Assert.False(drifted.CurrentApplied);
+                            Assert.Equal(target.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                            Assert.Equal(initialEffects + 1, network.Writes.Values.Sum());
+                        }
+                        finally { network.ChangePrimaryPort(originalPort); }
+                        var finalWait = new GenerationWaitRequest { DeploymentId = finalTarget.DeploymentId, Generation = finalTarget.Generation, RequestId = "named-changed-applied" };
+                        var finalApplied = await Measure(changedAudit, "Wait", () => changedClient.WaitGenerationAsync(finalWait).ResponseAsync);
+                        Assert.True(finalApplied.CurrentApplied, finalApplied.CompletionReason);
+                        Assert.Equal("installed-api-uid", network.DeploymentUid);
+                        Assert.Equal(originalNamedNetwork, network.NamedNetworkSnapshot());
+                        priorTemplate["spec"]!["containers"]![0]!["image"] = changedImage;
+                        Assert.True(JsonNode.DeepEquals(priorTemplate, JsonNode.Parse(network.DeploymentTemplate!)));
+                        Assert.Equal("submitted", (await peerClient.SubmitGenerationAsync(finalTarget)).Outcome);
+                        var finalReplay = await peerClient.WaitGenerationAsync(finalWait);
+                        Assert.True(finalReplay.Replayed && finalReplay.OriginalRequestApplied);
+                        Assert.Equal(finalApplied.RetirementId, finalReplay.RetirementId);
+                        Assert.Equal(initialEffects + 1, network.Writes.Values.Sum());
+                        Console.WriteLine($"Named unchanged network handoff audit: {changedAudit.Totals}; outside={changedAudit.Outside}; shape indications={changedAudit.Count}.");
+                        Console.WriteLine($"Named unchanged network handoff rows: {changedAudit.RowSummary}.");
+                    }
+                    return;
+                }
+            }
+            if (driftBeforeImage)
+            {
+                network.ChangeLegacyPort(5007);
+                var refused = await resumed.SubmitGenerationAsync(target);
+                Assert.Equal("stopped", refused.Outcome);
+                Assert.Equal(initialEffects, network.Writes.Values.Sum());
+                Assert.Equal(request.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                Assert.Equal("installed-api-uid", network.DeploymentUid);
+                Assert.Equal("primary-original", network.LegacyServiceUid);
+                Assert.Equal("10.43.1.5", network.LegacyServiceAddress);
+                return;
+            }
+            var imageSubmitted = await Measure(audit, "Submit", () => resumed.SubmitGenerationAsync(target).ResponseAsync, measureOrdinary || correctUndispatched);
+            Assert.True(imageSubmitted.Outcome == "submitted", imageSubmitted.Outcome + "/" + imageSubmitted.Reason);
+            Assert.Equal(initialEffects + 1, network.Writes.Values.Sum());
+            var retiring = await Measure(audit, "WaitPending", () => resumed.WaitGenerationAsync(new() { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "legacy-image-retirement" }).ResponseAsync, measureOrdinary || correctUndispatched);
+            Assert.False(retiring.CurrentApplied);
+            Assert.Equal("old-recipients-present", retiring.CompletionReason);
+            if (configured)
+            {
+                Assert.Equal(request.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                await Deliver(recovery, 3, token: "fixture-retained-old-token", pod: "pod-old");
+                await Deliver(recovery, 4, token: "fixture-retained-new-token", pod: "pod-new");
+            }
+            network.RetireOldImageRecipients();
+            var legacyApplied = await Measure(audit, "Wait", () => resumed.WaitGenerationAsync(new() { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = "legacy-image-applied" }).ResponseAsync, measureOrdinary || correctUndispatched);
+            if (measureOrdinary || correctUndispatched)
+            {
+                Console.WriteLine($"Legacy image command audit superseding={correctUndispatched}: {audit.Totals}; outside={audit.Outside}; historical shape indications={audit.Count}.");
+                Console.WriteLine($"Legacy image row audit superseding={correctUndispatched}: {audit.RowSummary}.");
+            }
+            Assert.True(legacyApplied.CurrentApplied, legacyApplied.Outcome + "/" + legacyApplied.CompletionReason);
+            if (completeLegacy) network.AssertLegacyDependencies(configured);
+            if (configured)
+            {
+                var currentBinding = await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync();
+                Assert.Equal(binding!.Id, currentBinding.Id);
+                var permission = await verify.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+                Assert.Equal("Published", permission.Status);
+                Assert.Equal(priorPublication, permission.RevisionId);
+                Assert.Single(await verify.ConfigurationDocuments.AsNoTracking().ToArrayAsync());
+                Assert.Single(await verify.WorkloadConfigurationRecipients.AsNoTracking().ToArrayAsync());
+                Assert.Single(await verify.RuntimePublicationReceipts.AsNoTracking().ToArrayAsync());
+                await Deliver(recovery, 5, token: "fixture-retained-new-token", pod: "pod-new");
+                Assert.Equal("submitted", (await resumed.SubmitGenerationAsync(target)).Outcome);
+                Assert.Equal(initialEffects + 1, network.Writes.Values.Sum());
+
+                var original = InternalRuntimePublication.ReadReceipt(await verify.RuntimePublicationReceipts.AsNoTracking().SingleAsync());
+                var revoked = await restarted.Services.GetRequiredService<InternalRuntimePublication>().ApplyAsync(original.Request with
+                {
+                    Key = "revoke-retained-image-document",
+                    Operation = RuntimePublicationOperation.RevokePermission,
+                    ExpectedToken = permission.ConcurrencyToken,
+                    Origin = null
+                }, default);
+                Assert.Equal("Revoked", revoked.CurrentPermission!.Status);
+                await Deliver(recovery, 5, denied: true, token: "fixture-retained-new-token", pod: "pod-new");
+            }
+            Assert.Equal("installed-api-uid", network.DeploymentUid);
+            Assert.Equal("primary-original", network.LegacyServiceUid);
+            Assert.Equal("10.43.1.5", network.LegacyServiceAddress);
+            priorTemplate["spec"]!["containers"]![0]!["image"] = correctedImage;
+            Assert.True(JsonNode.DeepEquals(priorTemplate, JsonNode.Parse(network.DeploymentTemplate!)));
+            if (!configured)
+            {
+                Assert.Equal("submitted", (await resumed.SubmitGenerationAsync(target)).Outcome);
+                Assert.Equal(initialEffects + 1, network.Writes.Values.Sum());
+            }
+            return;
+        }
         var intents = await verify.ActionIntents.AsNoTracking().Where(item => item.ActionContract == "haby.kubernetes.adopt-service/v1").OrderBy(item => item.ActionMember).ToArrayAsync();
         Assert.Equal(new[] { "service:grpc-discovery", "service:http-discovery", "service:primary" }, intents.Select(item => item.ActionMember));
         Assert.Equal(3, intents.Select(item => item.Marker).Distinct().Count());
@@ -171,18 +871,11 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         Assert.Equal("10.43.1.5", network.PrimaryAddress);
         Assert.Equal("primary-original", network.PrimaryUid);
-        Guid? publication = null;
-        RuntimeIdentityBindingRow? binding = null;
-        RuntimeAccountReceipt? runtime = null;
-        if (configured)
+        if (!update)
         {
-            var permission = await verify.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
-            publication = permission.RevisionId;
-            binding = await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync();
-            runtime = RuntimeIdentityCodec.Receipt((await verify.OwnedObjects.AsNoTracking().SingleAsync(row => row.Role == RuntimeIdentityCodec.Role)).Payload);
-            await Deliver(recovery, 1);
+            await VerifyRecoveredEvidenceAsync(verify);
+            return;
         }
-        if (!update) return;
         var properties = manifest!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
         if (imageAfterRetirement)
         {
@@ -233,6 +926,16 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await imageClient.ExecuteGenerationAsync(imageGeneration)).Status);
             var unchanged = JsonNode.Parse(network.DeploymentTemplate!)!;
             unchanged["spec"]!["containers"]![0]!["image"] = "registry.example/app:v2";
+            if (driftBeforeImage)
+            {
+                network.ChangePrimaryPort(82);
+                var driftedDependency = await imageClient.SubmitGenerationAsync(imageGeneration);
+                Assert.Equal("stopped", driftedDependency.Outcome);
+                Assert.Equal(initialEffects + 2, network.Writes.Values.Sum());
+                Assert.Equal(generation.Generation, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                Assert.Equal("installed-api-uid", network.DeploymentUid);
+                return; // A dispatched marker needs ordinary observation/recovery; do not retry an uncertain effect.
+            }
             var imageSubmitted = await imageClient.SubmitGenerationAsync(imageGeneration);
             Assert.True(imageSubmitted.Outcome == "submitted", imageSubmitted.Outcome + "/" + imageSubmitted.Reason);
             Assert.Equal(initialEffects + 3, network.Writes.Values.Sum());
@@ -251,6 +954,31 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal("primary-original", network.PrimaryUid);
             Assert.Equal("submitted", (await imageClient.SubmitGenerationAsync(imageGeneration)).Outcome);
             Assert.Equal(initialEffects + 3, network.Writes.Values.Sum());
+            var history = new SupersededGenerationReads();
+            await using var exact = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>()
+                .UseNpgsql(scenario.Connection).AddInterceptors(history).Options);
+            await using var snapshot = await exact.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            var source = await exact.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
+                row.DeploymentId == Guid.Parse(imageGeneration.DeploymentId) && row.Generation == imageGeneration.Generation);
+            var roster = await AppliedMemberFacts.ReadRosterAsync(exact, source, default);
+            var owned = await exact.OwnedObjects.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId).ToArrayAsync();
+            var original = owned.Select(row => new WorkloadUpdateObject(row.ManagedWorkloadId, row.Role, row.Contract, row.Format,
+                row.Payload, row.Generation, row.OperationId)).ToArray();
+            history.MeasureResourceGroupProof = true;
+            WorkloadUpdateObject[] companions;
+            try { companions = await PostgreSqlDurableDeploymentPlanner.CurrentCompanionObjectsAsync(exact, source, roster, original, default); }
+            finally { history.MeasureResourceGroupProof = false; }
+            var companionFacts = roster.Facts.Where(fact => fact.Role.StartsWith("adopted-", StringComparison.Ordinal)).ToArray();
+            Assert.NotEmpty(companionFacts);
+            Assert.Equal(companionFacts.Length, companions.Count(item => item.Role.StartsWith("adopted-", StringComparison.Ordinal)));
+            Assert.All(companionFacts, fact => Assert.Contains(companions, item => item.ManagedIdentity == fact.ManagedWorkloadId &&
+                item.Role == fact.Role && item.OriginGeneration == fact.FactGeneration && item.OriginOperation == fact.OperationId && item.Retired == fact.Retired));
+            Console.WriteLine($"Current companion duplicate roster queries={history.GroupProofQueries("applied_member_facts")}.");
+            Assert.Equal(0, history.GroupProofQueries("applied_member_facts"));
+            var prior = await exact.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
+                row.DeploymentId == source.DeploymentId && row.Generation == source.Generation - 1);
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                PostgreSqlDurableDeploymentPlanner.CurrentCompanionObjectsAsync(exact, prior, roster, original, default));
             return;
         }
         properties["services"]!["primary"]!["ports"]!["http-local"]!["port"] = 81;
@@ -612,13 +1340,14 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(template, network.DeploymentTemplate);
         }
 
-        async Task Deliver(GrpcChannel channel, int expectedReviews, bool denied = false)
+        async Task Deliver(GrpcChannel channel, int expectedReviews, bool denied = false,
+            string token = WorkloadPlanAbsenceFixture.ProjectedToken, string pod = "fixture-worker-pod")
         {
             Assert.NotNull(runtime); Assert.NotNull(binding); Assert.NotNull(publication);
-            kubernetes.ExpectTokenReview(binding.Audience, runtime.Intent.Namespace, runtime.Intent.Name, runtime.Uid);
+            kubernetes.ExpectTokenReview(binding.Audience, runtime.Intent.Namespace, runtime.Intent.Name, runtime.Uid, token, pod);
             var delivery = new ConfigurationDelivery.ConfigurationDeliveryClient(channel);
             var target = new DeliverRuntimeConfigurationRequest { BindingId = binding.Id.ToString("D"), RevisionId = publication.Value.ToString("D") };
-            var headers = new Metadata { { "authorization", "Bearer " + WorkloadPlanAbsenceFixture.ProjectedToken } };
+            var headers = new Metadata { { "authorization", "Bearer " + token } };
             if (denied)
             {
                 Assert.Equal(StatusCode.PermissionDenied, (await Assert.ThrowsAsync<RpcException>(async () => await delivery.DeliverRuntimeAsync(target, headers))).StatusCode);
@@ -662,11 +1391,59 @@ public sealed partial class DurableDeploymentPlanningTests
             this.configured = configured;
             if (configured) objects.Add(Accounts + "/installed-api-runtime", null);
         }
+        internal void UseLegacyService(bool complete)
+        {
+            objects.Clear();
+            objects.Add(Apps + "/installed-api", null);
+            objects.Add(Core + "/installed-api", JsonNode.Parse("""
+                {"apiVersion":"v1","kind":"Service","metadata":{"name":"installed-api","namespace":"test","uid":"primary-original","resourceVersion":"1"},
+                 "spec":{"clusterIP":"10.43.1.5","clusterIPs":["10.43.1.5"],"selector":{"app":"installed"},"ports":[{"name":"http","port":5005,"targetPort":"http","protocol":"TCP"}]}}
+                """u8)!.AsObject());
+            if (!complete) return;
+            objects.Add(Core + "/installed-api-headless", JsonNode.Parse("""
+                {"apiVersion":"v1","kind":"Service","metadata":{"name":"installed-api-headless","namespace":"test","uid":"headless-original","resourceVersion":"1"},
+                 "spec":{"clusterIP":"None","clusterIPs":["None"],"selector":{"app":"installed"},"ports":[{"name":"http","port":5005,"targetPort":"http","protocol":"TCP"}]}}
+                """u8)!.AsObject());
+            objects.Add(Ingresses + "/installed-api", JsonNode.Parse("""
+                {"apiVersion":"networking.k8s.io/v1","kind":"Ingress","metadata":{"name":"installed-api","namespace":"test","uid":"legacy-ingress-original","resourceVersion":"1"},
+                 "spec":{"ingressClassName":"private","rules":[{"host":"orders.example.test","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"installed-api","port":{"name":"http"}}}}]}}]}}
+                """u8)!.AsObject());
+            if (configured) objects.Add(Accounts + "/installed-api-runtime", null);
+        }
+        internal void AssertLegacyDependencies(bool withAccount)
+        {
+            var headless = objects[Core + "/installed-api-headless"]!;
+            Assert.Equal("headless-original", (string?)headless["metadata"]!["uid"]);
+            Assert.Equal("None", (string?)headless["spec"]!["clusterIP"]);
+            var ingress = objects[Ingresses + "/installed-api"]!;
+            Assert.Equal("legacy-ingress-original", (string?)ingress["metadata"]!["uid"]);
+            Assert.Equal("installed-api", (string?)ingress["spec"]!["rules"]![0]!["http"]!["paths"]![0]!["backend"]!["service"]!["name"]);
+            if (withAccount)
+                Assert.Equal("installed-api-runtime-uid", (string?)objects[Accounts + "/installed-api-runtime"]!["metadata"]!["uid"]);
+        }
+        internal void ChangeLegacyPort(int port) => objects[Core + "/installed-api"]!["spec"]!["ports"]![0]!["port"] = port;
+        internal string? LegacyServiceUid => (string?)objects[Core + "/installed-api"]?["metadata"]?["uid"];
+        internal string? LegacyServiceAddress => (string?)objects[Core + "/installed-api"]?["spec"]?["clusterIP"];
         private JsonNode? previousImageTemplate;
+        private JsonNode? olderImageTemplate;
+        internal int ExpectedImageUpdates { get; init; } = 1;
         private bool keepOldImageRecipients;
         internal string? DeploymentUid => (string?)objects[Apps + "/installed-api"]?["metadata"]?["uid"];
+        internal void SetDeploymentUid(string uid) => objects[Apps + "/installed-api"]!["metadata"]!["uid"] = uid;
+        internal void SetDeploymentImage(string image) => objects[Apps + "/installed-api"]!["spec"]!["template"]!["spec"]!["containers"]![0]!["image"] = image;
+        internal sealed record ReadPause(TaskCompletionSource Entered, TaskCompletionSource Release);
+        private ReadPause? deploymentReadPause;
+        internal ReadPause PauseNextDeploymentRead()
+        {
+            var pause = new ReadPause(new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously));
+            Assert.Null(Interlocked.CompareExchange(ref deploymentReadPause, pause, null));
+            return pause;
+        }
+        private bool keepMostRecentImageRecipients = true;
+        internal void RetireMostRecentImageRecipients() => keepMostRecentImageRecipients = false;
         internal void RetireOldImageRecipients() => keepOldImageRecipients = false;
         internal int AttemptedPatches { get; private set; }
+        internal string ExpectedUpdatedImage { get; set; } = "registry.example/app:v2";
         internal Dictionary<string, int> Writes { get; } = new(StringComparer.Ordinal);
         internal string? PrimaryAddress => (string?)objects[Core + "/installed-api-primary"]?["spec"]?["clusterIP"];
         internal void ChangePrimaryPort(int number) => objects[Core + "/installed-api-primary"]!["spec"]!["ports"]![0]!["port"] = number;
@@ -684,6 +1461,9 @@ public sealed partial class DurableDeploymentPlanningTests
         internal int PrimaryPort => (int)objects[Core + "/installed-api-primary"]!["spec"]!["ports"]![0]!["port"]!;
         internal string? DeploymentTemplate => objects[Apps + "/installed-api"]?["spec"]?["template"]?.ToJsonString();
         internal string? PrimaryUid => (string?)objects[Core + "/installed-api-primary"]?["metadata"]?["uid"];
+        internal string[] NamedNetworkSnapshot() => objects.Where(item => item.Key.StartsWith(Core + "/", StringComparison.Ordinal) ||
+            item.Key.StartsWith(Ingresses + "/", StringComparison.Ordinal)).OrderBy(item => item.Key, StringComparer.Ordinal)
+            .Select(item => item.Key + "=" + item.Value?.ToJsonString()).ToArray();
         private JsonObject ReplicaSet(string version, JsonNode template) => new()
         {
             ["metadata"] = new JsonObject
@@ -741,12 +1521,17 @@ public sealed partial class DurableDeploymentPlanningTests
                     var currentTemplate = objects[Apps + "/installed-api"]!["spec"]!["template"]!;
                     if (path.EndsWith("replicasets", StringComparison.Ordinal))
                     {
+                        if (olderImageTemplate is not null) items.Add(ReplicaSet("oldest", olderImageTemplate));
                         items.Add(ReplicaSet("old", previousImageTemplate));
                         items.Add(ReplicaSet("new", currentTemplate));
                     }
                     else
                     {
-                        if (keepOldImageRecipients) items.Add(Pod("old", previousImageTemplate, true));
+                        if (keepOldImageRecipients)
+                        {
+                            if (olderImageTemplate is not null) items.Add(Pod("oldest", olderImageTemplate, true));
+                            if (keepMostRecentImageRecipients) items.Add(Pod("old", previousImageTemplate, true));
+                        }
                         items.Add(Pod("new", currentTemplate, false));
                     }
                 }
@@ -755,6 +1540,11 @@ public sealed partial class DurableDeploymentPlanningTests
             }
             if (HttpMethods.IsGet(context.Request.Method) && objects.TryGetValue(path, out var current))
             {
+                if (path == Apps + "/installed-api" && Interlocked.Exchange(ref deploymentReadPause, null) is { } pause)
+                {
+                    pause.Entered.TrySetResult();
+                    await pause.Release.Task.WaitAsync(context.RequestAborted);
+                }
                 context.Response.StatusCode = current is null ? 404 : 200;
                 await context.Response.WriteAsync(current?.ToJsonString() ?? """{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}""");
                 return true;
@@ -788,12 +1578,15 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal("/metadata/resourceVersion", (string?)patch[1]!["path"]);
                 Assert.Equal((string?)deployment["metadata"]!["resourceVersion"], (string?)patch[1]!["value"]);
                 Assert.Equal("/spec/template/spec/containers/0/name", (string?)patch[2]!["path"]);
-                Assert.Equal("/spec/template/spec/containers/0/image", (string?)patch[3]!["path"]);
-                Assert.Equal("registry.example/app:v2", (string?)patch[3]!["value"]);
+                if (previousImageTemplate is not null) olderImageTemplate = previousImageTemplate;
                 previousImageTemplate = deployment["spec"]!["template"]!.DeepClone();
                 keepOldImageRecipients = true;
-                deployment["spec"]!["template"]!["spec"]!["containers"]![0]!["image"] = patch[3]!["value"]!.DeepClone();
-                foreach (var operation in patch.Skip(4))
+                var container = deployment["spec"]!["template"]!["spec"]!["containers"]![0]!;
+                var imageIndex = 3;
+                Assert.Equal("/spec/template/spec/containers/0/image", (string?)patch[imageIndex]!["path"]);
+                Assert.Equal(ExpectedUpdatedImage, (string?)patch[imageIndex]!["value"]);
+                container["image"] = patch[imageIndex]!["value"]!.DeepClone();
+                foreach (var operation in patch.Skip(imageIndex + 1))
                 {
                     var pathParts = ((string)operation!["path"]!).Split('/');
                     if (pathParts[1] == "spec")
@@ -811,14 +1604,15 @@ public sealed partial class DurableDeploymentPlanningTests
                     Assert.Contains(annotation, new[] { DeploymentIntents.OperationKey, DeploymentIntents.GenerationKey });
                     deployment["metadata"]!["annotations"]![annotation] = operation["value"]!.DeepClone();
                 }
-                deployment["metadata"]!["resourceVersion"] = "2";
-                deployment["metadata"]!["generation"] = 2;
-                deployment["status"]!["observedGeneration"] = 2;
-                Assert.Equal(1, Writes[path]); Writes[path]++;
+                Assert.InRange(Writes[path], 1, ExpectedImageUpdates);
+                Writes[path]++;
+                deployment["metadata"]!["resourceVersion"] = Writes[path].ToString(System.Globalization.CultureInfo.InvariantCulture);
+                deployment["metadata"]!["generation"] = Writes[path];
+                deployment["status"]!["observedGeneration"] = Writes[path];
                 await context.Response.WriteAsync(deployment.ToJsonString());
                 return true;
             }
-            if (HttpMethods.IsPatch(context.Request.Method) && path == Ingresses + "/installed-api-existing" && objects[path] is { } adoptedIngress)
+            if (HttpMethods.IsPatch(context.Request.Method) && path is (Ingresses + "/installed-api-existing" or Ingresses + "/installed-api") && objects[path] is { } adoptedIngress)
             {
                 using var input = new StreamReader(context.Request.Body);
                 var patch = JsonNode.Parse(await input.ReadToEndAsync())!.AsArray();

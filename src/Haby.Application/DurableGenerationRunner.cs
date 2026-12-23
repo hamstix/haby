@@ -74,8 +74,8 @@ public sealed class DurableGenerationRunner(ExactDurableOperationExecutor execut
                 if (reuse.Status != ResourceReuseValidationStatus.Confirmed)
                     return new(progress, StopOutcome: reuse.FailureOutcome) { ReuseStatus = reuse.Status };
                 var complete = await journal.TryCompleteGenerationAsync(deployment, generation, admission, cancellationToken);
-                return new(await ProgressAsync(deployment, generation, CancellationToken.None),
-                    StopOutcome: complete ? null : DurableExecutionOutcome.InputUnavailable);
+                return complete is not null ? new(complete) : new(await ProgressAsync(deployment, generation, CancellationToken.None),
+                    StopOutcome: DurableExecutionOutcome.InputUnavailable);
             }
             // Existing uncertainty/failure stops the pass even if independent pending work is ready.
             var stop = progress.Nodes.FirstOrDefault(n => n.Operation.State is DurableOperationState.Dispatching

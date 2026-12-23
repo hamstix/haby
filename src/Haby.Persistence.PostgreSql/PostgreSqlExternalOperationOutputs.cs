@@ -147,6 +147,31 @@ public sealed partial class PostgreSqlExternalOperationOutputs(IDbContextFactory
             var resolved = await ResourceContinuity.ResolveAsync(context, producer, owner.ResourceLocalId, cancellationToken);
             if (resolved is null) return null;
             producer = resolved;
+            var deployment = Guid.Parse(producer.DeploymentId.ToString());
+            var current = await context.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(row => row.Id == deployment, cancellationToken);
+            if (current is null || current.EnvironmentRecordId.ToString() != owner.EnvironmentRecordId.ToString() ||
+                current.ApplicationRecordId.ToString() != owner.ApplicationRecordId.ToString()) return null;
+            if (current.AppliedGeneration > producer.Generation.Value && current.DesiredGeneration != producer.Generation.Value)
+            {
+                var state = await DirectResourceAdmission.ReadAppliedStateAsync(context, current, cancellationToken);
+                if (state is null) return null;
+                var managed = await context.CurrentResourceManagement.AsNoTracking().SingleOrDefaultAsync(row => row.Deployment == deployment &&
+                    row.Environment == current.EnvironmentRecordId && row.Application == current.ApplicationRecordId && row.Resource == owner.ResourceLocalId.Value &&
+                    row.SourceGeneration == producer.Generation.Value, cancellationToken);
+                if (managed is null) return null;
+                var expected = state.Proof.Resources.SingleOrDefault(item => item.ManagementId == managed.Id && item.Resource == managed.Resource && !item.Retained);
+                if (expected is null) return null;
+                var admitted = await DirectResourceAdmission.ReadAsync(context, managed, cancellationToken);
+                var node = admitted.OwnNodes.SingleOrDefault(item => item.Id == producer.OperationId);
+                if (node is null || node.Action != action || admitted.Inputs.Owned.Declaration.Type != action.Admission.ResourceContract) return null;
+                var terminal = await admitted.ReadTerminalAsync(context, expected, cancellationToken);
+                var saved = terminal?.Outputs.SingleOrDefault(row => row.OperationId == node.Id.Value && row.Contract == contract && row.Key == key);
+                if (saved is null) return null;
+                var confirmedOutput = new ExternalOperationOutput(saved.Contract, saved.Key, saved.Payload);
+                var confirmedAttempt = expected.Operations.Single(item => item.OperationId == node.Id.Value).AttemptId;
+                return await ConfirmAcceptedOutputAsync(context, producer, confirmedAttempt, confirmedOutput, admitted.Operation(node), terminal!.Observation, null,
+                    cancellationToken, associationResource: owner.ResourceLocalId) ? confirmedOutput : null;
+            }
             var accepted = await AcceptedAsync(context, producer, cancellationToken);
             if (accepted is null || accepted.Inputs.Environment != owner.EnvironmentRecordId ||
                 accepted.Inputs.Revision.ApplicationRecordId != owner.ApplicationRecordId || accepted.Node.ResourceId != owner.ResourceLocalId ||
@@ -186,20 +211,29 @@ public sealed partial class PostgreSqlExternalOperationOutputs(IDbContextFactory
         ExternalOperationOutput output, CancellationToken token, bool validateAccepted = true, ManifestLocalId? associationResource = null,
         bool dependentOperation = false)
     {
-        var accepted = await AcceptedAsync(context, key, token);
-        var contract = accepted is null ? null : contracts.SingleOrDefault(c => c.Producer == accepted.Node.Action);
-        if (accepted is null || contract is null || accepted.Node.RequiredOutput != contract.Identity ||
+        var snapshot = await AcceptedAsync(context, key, token);
+        if (snapshot is null) return false;
+        var receipt = snapshot.Node.Action.Admission.Mode == ResourceAcquisitionMode.Provision ? null :
+            await ResourceObservationReceiptIntegrity.ReadAsync(context, key, token);
+        return await ConfirmAcceptedOutputAsync(context, key, attempt, output, snapshot.Project(context.ResourceProjection), receipt,
+            snapshot.Graph, token, validateAccepted, associationResource, dependentOperation);
+    }
+
+    private async Task<bool> ConfirmAcceptedOutputAsync(ManifestCatalogDbContext context, DurableOperationKey key, Guid attempt,
+        ExternalOperationOutput output, AcceptedOperation accepted, ResourceObservationReceipt? receipt, DurableOperationGraph? originalGraph,
+        CancellationToken token, bool validateAccepted = false, ManifestLocalId? associationResource = null, bool dependentOperation = false)
+    {
+        var contract = contracts.SingleOrDefault(c => c.Producer == accepted.Node.Action);
+        if (contract is null || accepted.Node.RequiredOutput != contract.Identity ||
             contract.Identity != new ExternalOperationOutputIdentity(output.Contract, output.Key) || !contract.Validate(accepted.Node, output) ||
-            (validateAccepted && !await contract.ValidateAcceptedAsync(key, accepted.Project(context.ResourceProjection), output, token))) return false;
+            (validateAccepted && !await contract.ValidateAcceptedAsync(key, accepted, output, token))) return false;
         if (accepted.Node.Action.Admission.Mode == ResourceAcquisitionMode.Reference &&
-            !await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(context, key, token, associationResource)) return false;
+            (receipt is null || !await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(context, receipt, token, associationResource))) return false;
         var row = await OutputAsync(context, key, output.Contract, output.Key, token);
         if (row is null || row.Payload != output.Payload) return false;
-        if (accepted.Node.Action.Admission.Mode != ResourceAcquisitionMode.Provision)
-        {
-            var receipt = await ResourceObservationReceiptIntegrity.ReadAsync(context, key, token);
-            if (receipt is null || !ReferenceSharingAuthorizationCodec.Supports(accepted.Node, contract) || contract is not IResourceObservationOutputContract observation || !observation.ValidateObservationEvidence(accepted.Project(context.ResourceProjection), receipt.Evidence)) return false;
-        }
+        if (accepted.Node.Action.Admission.Mode != ResourceAcquisitionMode.Provision &&
+            (receipt is null || !ReferenceSharingAuthorizationCodec.Supports(accepted.Node, contract) || contract is not IResourceObservationOutputContract observation ||
+                !observation.ValidateObservationEvidence(accepted, receipt.Evidence))) return false;
         var confirmed = await context.DurableOperations.AnyAsync(r => r.DeploymentId == row.DeploymentId && r.Generation == row.Generation &&
             r.OperationId == row.OperationId && r.State == nameof(DurableOperationState.Succeeded) && r.CurrentAttemptId == attempt &&
             context.DurableOperationAttempts.Any(a => a.AttemptId == attempt && a.DeploymentId == r.DeploymentId &&
@@ -210,7 +244,7 @@ public sealed partial class PostgreSqlExternalOperationOutputs(IDbContextFactory
         var uncertain = await context.DurableOperationAttempts.AsNoTracking().SingleOrDefaultAsync(a => a.AttemptId == attempt &&
             a.Outcome == nameof(DurableAttemptOutcome.Uncertain), token);
         if (operation is null || uncertain is null) return false;
-        var decision = await ProvisionRecoveryEvidence.ReadAcceptedAsync(context, operation, uncertain, accepted.Graph, accepted.Node, [row], token);
+        var decision = await ProvisionRecoveryEvidence.ReadAcceptedAsync(context, operation, uncertain, originalGraph, accepted.Node, [row], token);
         // An operator's acceptance can satisfy a planned dependency without authorizing document delivery.
         return decision is not null && (dependentOperation || decision.Reason == nameof(ProvisionRecoveryBasis.ProviderConfirmed));
     }

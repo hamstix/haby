@@ -24,7 +24,7 @@ provides no automatic or dedicated historical-state rollback. Do not introduce a
 rollback command, rollback Plan type, implicit restore of historical snapshots or
 failure-triggered return to an old image/configuration.
 
-Keep Import -> ChangeSet -> Plan -> Commit -> Execute and exact preconditions,
+Use ordinary Plan, Commit and execution with exact preconditions,
 freshness, ownership and effect policies. Audit/observation changes and retry are
 not new desired generations. Correcting accepted content never overwrites an
 existing ApplicationId + ApplicationVersion or changes an immutable Plan.
@@ -37,9 +37,13 @@ existing ApplicationId + ApplicationVersion or changes an immutable Plan.
 - An external prerequisite error with unchanged desired inputs, such as invalid
   credentials in a referenced registry Secret, is repaired externally and followed
   by wait/resume of the same generation under ADR-051.
+- A Provider configuration error is repaired at the Provider. If an accepted
+  input changes, plan and validate the new binding through the supported path.
+  Do not replace a frozen Provider revision inside an existing generation.
+- After transport loss, repeat execution for the same accepted target. Inspect
+  recorded progress first and reconcile uncertain outcomes before any write.
 
-All new desired inputs pass normal supported planning/execution or the explicit
-bounded corrective intent under ADR-052. A prior failure is not permission for
+All new desired inputs use the common Plan under ADR-083. A prior failure cannot permit
 silent replan, relaxed validation, data reversal or replay of uncertain effects.
 
 ### 3. History supports audit and provenance, not inverse execution
@@ -75,17 +79,12 @@ acceptance of new intent; it does not restore the whole historical infrastructur
 Under ADR-052 preserve Resources already confirmed by the failed generation even
 when the historical application shape being used as a reference lacked them.
 
-### 6. Keep the bounded incomplete-rollout escape
+### 6. Replace an incomplete target through ordinary planning
 
-ADR-052 remains necessary: ordinary updates require a fully applied baseline,
-while a bad accepted image may never reach readiness. Its explicit corrective
-generation is permitted only after confirmed ResourcesReady, without uncertain
-writes, before retirement and with safe executor handoff and unchanged admitted
-Resource/Workload identity sets. Preserve direct original evidence and all inventory.
-
-No rollback feature is needed to support this path. Resume cannot change an image;
-corrective Commit cannot invent prior completion or authorize blind effect replay.
-No new exception to those prerequisites is introduced by this ADR.
+Use [ADR-083](0083-bounded-generation-verification.md) with the safeguards
+of ADR-052. A superseding Plan records a changed target and retains confirmed
+effects and outstanding obligations. Repeating execution of an unchanged
+target cannot edit the inputs, invent completion or authorize blind replay.
 
 ## Consequences and required documentation
 
