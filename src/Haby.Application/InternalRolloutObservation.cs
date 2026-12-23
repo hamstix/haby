@@ -55,7 +55,8 @@ internal static class RolloutJson
         var result = JsonSerializer.Deserialize(json, RolloutMetadata.Default.RolloutResult)
             ?? throw new InvalidDataException("Observation result unavailable.");
         if (result.CompletionReason is not ("not-ready" or "applied" or "inventory-conflict" or "prerequisite-incomplete" or
-                "old-recipients-present" or "recipient-evidence-incomplete" or "generation-superseded" or "current-authority-unavailable" or "unsupported-inventory" or "commit-unconfirmed") ||
+                "old-recipients-present" or "recipient-evidence-incomplete" or "reference-retirement-blocked" or
+                "generation-superseded" or "current-authority-unavailable" or "unsupported-inventory" or "commit-unconfirmed") ||
             result.Retirement == Guid.Empty || result.AppliedGeneration is <= 0 ||
             result.Applied && (!result.Ready || result.Retirement is null || result.AppliedGeneration is null || result.CompletionReason != "applied") ||
             !result.Applied && result.CompletionReason == "applied" || !Enum.IsDefined(result.Stop) || result.Members is not { Length: <= 512 } ||

@@ -46,6 +46,16 @@ public sealed class RolloutObservationContractTests
             {
                 Assert.Throws<InvalidDataException>(() => RolloutJson.Decode(RolloutJson.Encode(value with { Applied = true, CompletionReason = "applied" })));
                 Assert.Throws<InvalidDataException>(() => RolloutJson.Decode(RolloutJson.Encode(value with { CompletionReason = "future-success" })));
+                foreach (var reason in new[] { "old-recipients-present", "recipient-evidence-incomplete", "reference-retirement-blocked" })
+                {
+                    var blocked = new RolloutResult(true, Guid.NewGuid(), Guid.NewGuid(), RolloutStop.Complete,
+                        [new("Workload/api/main", Guid.NewGuid(), DateTimeOffset.UnixEpoch, RolloutBudget.Active, new(RolloutOutcome.Ready, "ready"))],
+                        AppliedGeneration: 1, CompletionReason: reason);
+                    var saved = RolloutJson.Encode(blocked);
+                    var replay = RolloutJson.Decode(saved, affectedWorkloads: 1) with { Replayed = true };
+                    Assert.Equal(RolloutJson.Encode(blocked with { Replayed = true }), RolloutJson.Encode(replay));
+                    Assert.Throws<InvalidDataException>(() => RolloutJson.Decode(RolloutJson.Encode(blocked with { Applied = true, Retirement = Guid.NewGuid() })));
+                }
                 var retained = value with { Members = [], RetainedWorkloads = 2 };
                 Assert.Throws<InvalidDataException>(() => RolloutJson.Decode(RolloutJson.Encode(retained)));
                 Assert.Empty(RolloutJson.Decode(RolloutJson.Encode(retained), retainedWorkloads: 2, affectedWorkloads: 0).Members);
