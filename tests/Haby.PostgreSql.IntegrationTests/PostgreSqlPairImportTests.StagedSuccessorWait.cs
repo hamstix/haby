@@ -206,8 +206,8 @@ public sealed partial class PostgreSqlPairImportTests
         progress.DesiredGeneration == generation.Generation && progress.AppliedGeneration == generation.Generation - 1 &&
         progress.Members is [
         {
-            Component: "worker", Workload: "main", Documents: "prepared", Identity: "confirmed",
-            Publication: "published", Submission: "confirmed", RuntimeAuthority: "available", HasOperationId: true
+            Component: "worker", Workload: "main", Documents: "notApplicable", Identity: "notApplicable",
+            Publication: "notApplicable", Submission: "confirmed", RuntimeAuthority: "notApplicable", HasOperationId: true
         } member] &&
         member.OperationId.Length != 0;
 

@@ -14,6 +14,16 @@ internal static class StagedSuccessorWaitControls
 
     internal static async Task Run()
     {
+        await Check("staged retained submission can reach Wait", "ready");
+        await Check("prepared state cannot stand for retained delivery", "ready", expectedCalls: 0, rejected: true,
+            changeMember: m => { m.Documents = "prepared"; m.Identity = "confirmed"; m.Publication = "published"; m.RuntimeAuthority = "available"; });
+        foreach (Action<WorkloadSubmissionMember> change in new Action<WorkloadSubmissionMember>[]
+        {
+            m => m.Documents = "prepared", m => m.Identity = "confirmed", m => m.Publication = "published",
+            m => m.RuntimeAuthority = "available", m => m.Submission = "uncertain", m => m.OperationId = "",
+            m => m.Component = "foreign", m => m.Workload = "foreign"
+        })
+            await Check("mixed or incomplete retained evidence refused", "ready", expectedCalls: 0, rejected: true, changeMember: change);
         await Check("staged pending continues on exact submitted checkpoint", "pending", expectedCalls: 2);
         await Check("staged two observed pending replies never make a third call", "pending", expectedCalls: 2,
             repeatIncomplete: true, expectedDecision: SuccessorWaitDecision.ReplyRejected);
@@ -115,7 +125,8 @@ internal static class StagedSuccessorWaitControls
             double stagedEntryRemaining = 100000, int expectedFirstMilliseconds = 55000, int stagedFirstElapsed = 0,
             int stagedProbeElapsed = 0, int? expectedReadsOverride = null, bool stagedSetupOverrun = false,
             bool stagedRepeatSetupOverrun = false, bool stagedLateReady = false, bool stagedRepeatReadyReserve = false,
-            (bool Inspect, int Milliseconds)? expectedBudget = null, bool repeatRefused = false, bool requireClearedInspect = false)
+            (bool Inspect, int Milliseconds)? expectedBudget = null, bool repeatRefused = false, bool requireClearedInspect = false,
+            Action<WorkloadSubmissionMember>? changeMember = null)
         {
             var generation = new GenerationRequest { DeploymentId = "test-deployment", Generation = 2 };
             var submitted = new WorkloadSubmissionProgress
@@ -134,13 +145,14 @@ internal static class StagedSuccessorWaitControls
             {
                 Component = "worker",
                 Workload = "main",
-                Documents = "prepared",
-                Identity = "confirmed",
-                Publication = "published",
+                Documents = "notApplicable",
+                Identity = "notApplicable",
+                Publication = "notApplicable",
                 Submission = "confirmed",
-                RuntimeAuthority = "available",
+                RuntimeAuthority = "notApplicable",
                 OperationId = "test-operation"
             });
+            changeMember?.Invoke(submitted.Members[0]);
             var saved = new CommitReply
             {
                 Status = CommitStatus.Found,
