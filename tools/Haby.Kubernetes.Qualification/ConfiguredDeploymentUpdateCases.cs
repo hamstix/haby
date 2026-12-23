@@ -22,6 +22,13 @@ using UpdateState = ConfiguredDeploymentUpdateDiagnostics.State;
 internal static class ConfiguredDeploymentUpdateCases
 {
     private sealed class LostUpdateResponse : IOException;
+
+    internal static Haby.Operator.Contracts.GenerationWaitRequest ImageWait(Haby.Operator.Contracts.GenerationRequest request) =>
+        new()
+        {
+            DeploymentId = request.DeploymentId, Generation = request.Generation, RequestId = "configured-retain-image"
+        };
+
     internal static async Task Run(Kubernetes admin, ServiceProvider services, DurablePlanCommit baseline, JsonNode envelope,
         string image, IInternalActionHandler identity, IInternalActionHandler create, InternalWorkloadConfiguration configuration,
         ConcurrentQueue<Guid> requests, CancellationToken token, ConfiguredLifecycle lifetime,
@@ -115,24 +122,25 @@ internal static class ConfiguredDeploymentUpdateCases
             Check(true, "U01-public-image-update-plan-and-current-check");
             failure = "Q243 configured update-image-commit failed";
             baseline = await CommitAsync(imagePlan);
-            failure = "Q243 configured update-image-retention failed";
+            failure = "Q243 configured update-image-execute failed";
             var request = new Haby.Operator.Contracts.GenerationRequest { DeploymentId = baseline.DeploymentId.ToString(), Generation = baseline.Generation.Value };
             requests.Clear();
-            if (!await ConfiguredDeploymentCases.HasAdmittedResourcesAsync(client, request, token) ||
-                (await client.SubmitGenerationAsync(request, cancellationToken: token)).Outcome != "submitted")
-                throw new InvalidOperationException("Image-only advance refused.");
-            var wait = new Haby.Operator.Contracts.GenerationWaitRequest
-            {
-                DeploymentId = request.DeploymentId, Generation = request.Generation, RequestId = "configured-retain-image",
-                Settings = new() { MaximumCalls = 128, MaximumRounds = 128, PollMilliseconds = 250, RequestMilliseconds = 60000 }
-            };
+            if (!await ConfiguredDeploymentCases.HasAdmittedResourcesAsync(client, request, token))
+                throw new InvalidOperationException("Image-only execution refused.");
+            failure = "Q243 configured update-image-submit failed";
+            if ((await client.SubmitGenerationAsync(request, cancellationToken: token)).Outcome != "submitted")
+                throw new InvalidOperationException("Image-only submission refused.");
+            failure = "Q243 configured update-image-wait failed";
+            var wait = ImageWait(request);
             var ready = await client.WaitGenerationAsync(wait, cancellationToken: token);
             if (!ready.CurrentReady || !ready.CurrentApplied || !ready.RetirementCompleted || !ready.HasAppliedGeneration ||
                 ready.AppliedGeneration != request.Generation)
                 throw new InvalidOperationException("Image-only retention did not reach Applied.");
+            failure = "Q243 configured update-image-replay failed";
             var replay = await client.WaitGenerationAsync(wait, cancellationToken: token);
             if (!replay.Replayed || !replay.OriginalRequestApplied || replay.CurrentApplied)
                 throw new InvalidOperationException("Image-only Wait replay differs.");
+            failure = "Q243 configured update-image-retention failed";
             await using (var read = await contexts.CreateDbContextAsync(token))
             {
                 var action = await read.ActionIntents.AsNoTracking().SingleAsync(x => x.DeploymentId == deploymentId &&

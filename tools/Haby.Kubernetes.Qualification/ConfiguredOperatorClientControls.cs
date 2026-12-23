@@ -23,6 +23,12 @@ internal static class ConfiguredOperatorClientControls
     }
     internal static async Task Run()
     {
+        var image = new GenerationRequest { DeploymentId = Guid.NewGuid().ToString("D"), Generation = 2 };
+        var wait = ConfiguredDeploymentUpdateCases.ImageWait(image);
+        if (wait.DeploymentId != image.DeploymentId || wait.Generation != image.Generation ||
+            wait.RequestId != "configured-retain-image" || wait.Settings is not null)
+            throw new InvalidOperationException("Image Wait must use the exact target and Host limits.");
+
         var endpoint = ConfiguredDeploymentCases.LocalOperatorEndpoint("https://0.0.0.0:43219/");
         if (endpoint.AbsoluteUri != "https://127.0.0.1:43219/")
             throw new InvalidOperationException("Local operator destination control failed.");
