@@ -115,6 +115,13 @@ installed system-wide by these tests. The third-party Kubernetes SDK remains a
 managed server-side dependency; Haby-owned payloads and CLI diagnostics use
 generated metadata and must retain Native AOT validation.
 
+The default solution suite keeps the TLS policy, handshake and deterministic
+CRL structure checks. The two platform-dependent local CRL cases run in
+nightly and full release or installation qualification. PR, merge and
+development builds omit just those two cases, including when a development
+build is selected for publication. The explicit TLS filter below includes
+both platform cases. See [ADR-060](../adr/0060-explicit-kubernetes-provider-tls-policy.md).
+
 Focused commands (PowerShell):
 
 ```powershell

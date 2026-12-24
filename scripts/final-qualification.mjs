@@ -148,14 +148,15 @@ export function assertJobs(jobs, purpose = 'release') {
 }
 
 export function artifactNames(identity, attempt, purpose = 'release') {
-  requireThat(['merge', 'release'].includes(purpose), 'Unknown artifact purpose.');
+  requireThat(['merge', 'release', 'development'].includes(purpose), 'Unknown artifact purpose.');
   requireThat(Number.isSafeInteger(attempt) && attempt > 0, 'Invalid run attempt.');
   const ref = identity.merge;
   return {
     fast: `fast-inventory-${ref}-${attempt}`,
     windows: `native-inventory-win-x64-${ref}-${attempt}`,
     linux: `native-inventory-linux-x64-${ref}-${attempt}`,
-    ...(purpose === 'release' ? { postgresql: `postgresql-timing-${ref}-${attempt}`,
+    ...(purpose === 'release' ? { crl: `platform-crl-${ref}-${attempt}` } : {}),
+    ...(purpose !== 'merge' ? { postgresql: `postgresql-timing-${ref}-${attempt}`,
       composition: `operator-composition-sample-${ref}-${attempt}` } : {}),
     provider: 'kubernetes-qualification',
     configured: `kubernetes-configured-deployment-${ref}`,
@@ -217,6 +218,22 @@ function cleanup(text, identity, marker, gate = 'kubernetes-provider-access', me
 
 // Read only the compact, existing per-gate reports and the candidate's existing
 // coverage plan. Never import, execute or print candidate artifacts.
+export function validatePlatformCrl(identity, plan, artifacts, attempt) {
+  const name = artifactNames(identity, attempt).crl;
+  const content = artifacts.get(name);
+  requireThat(content, 'Required platform CRL evidence is missing.', { code: 'missing-artifact', gate: 'platform-crl', member: name });
+  content.qualificationGate = 'platform-crl';
+  const method = 'Haby.Kubernetes.Tests.TlsRevocationTests.Local_CRL_proves_online_result_and_offline_never_fetches_or_falls_back';
+  const rows = plan.entries.filter(row => row.gate === 'platform-crl' || row.method === method);
+  const expected = ['False', 'True'].map(value => createHash('sha256').update(method + '\n' + method + '(revoked: ' + value + ')').digest('hex'));
+  requireThat(rows.length === 2 && expected.every(hash => rows.some(row => row.method === method && row.case === hash &&
+    row.gate === 'platform-crl' && row.suite === 'platform-crl')), 'Invalid platform CRL inventory.');
+  const result = gate(content, '', identity, 'platform-crl', rows);
+  requireThat(result.dirty === false && result.suite === 'platform-crl', 'Invalid platform CRL gate.');
+  counts(content, '', 2);
+  return { gate: 'platform-crl', cases: 2, status: 'complete' };
+}
+
 export function validateEvidence(identity, plan, artifacts, attempt, selection = null, purpose = 'release', runId = null) {
   requireThat(Array.isArray(plan.entries) && plan.entries.length > 0, 'Coverage plan is missing.', { code: 'coverage-plan-incomplete', gate: 'control', member: 'suite-gate-map.json' });
   const names = artifactNames(identity, attempt, purpose);
@@ -242,7 +259,8 @@ export function validateEvidence(identity, plan, artifacts, attempt, selection =
     }
     summary.push({ gate: name, cases: rows.length, status: 'complete' });
   }
-  if (purpose === 'release') summary.push(...validatePostgreSqlEvidence(identity, plan, artifacts, attempt, selection));
+  if (purpose !== 'merge') summary.push(...validatePostgreSqlEvidence(identity, plan, artifacts, attempt, selection));
+  if (purpose === 'release') summary.push(validatePlatformCrl(identity, plan, artifacts, attempt));
   for (const [key, name, markers] of [
     ['kernel', 'kubernetes-deployment-kernel', ['PASS kernel-cleanup-ownership', 'PASS kernel-namespace-absence-after-UID-delete']],
     ['durable', 'kubernetes-durable-actions', ['PASS durable-owned-catalog-cleanup']],

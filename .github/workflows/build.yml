@@ -121,6 +121,32 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Verify platform CRL retrieval and cache behavior
+        id: crl
+        if: steps.routing.outputs.full == 'true' && (inputs.purpose == 'nightly' || (inputs.purpose == 'release' && github.workflow_ref != format('{0}/.github/workflows/development-build.yml@refs/heads/main', github.repository)))
+        run: node ./scripts/test-execution-control.mjs dotnet test ./tests/Haby.Kubernetes.Tests/Haby.Kubernetes.Tests.csproj --no-build --artifacts-path ./.artifacts --filter FullyQualifiedName=Haby.Kubernetes.Tests.TlsRevocationTests.Local_CRL_proves_online_result_and_offline_never_fetches_or_falls_back --logger trx --results-directory ./.artifacts/crl/private
+
+      - name: Verify platform CRL inventory
+        if: always() && steps.routing.outputs.full == 'true' && (steps.crl.outcome == 'success' || steps.crl.outcome == 'failure')
+        shell: pwsh
+        run: |
+          $trx = @(Get-ChildItem ./.artifacts/crl/private -Filter *.trx -File).FullName
+          ./scripts/export-test-gate.ps1 -TrxPath $trx -OutputDirectory ./.artifacts/crl/safe -Gate platform-crl -Suite platform-crl
+
+      - name: Publish allowlisted platform CRL evidence
+        if: always() && steps.routing.outputs.full == 'true' && (steps.crl.outcome == 'success' || steps.crl.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-crl-${{ inputs.candidate }}-${{ github.run_attempt }}
+          path: |
+            .artifacts/crl/safe/gate.json
+            .artifacts/crl/safe/cases.json
+            .artifacts/crl/safe/counts.json
+            .artifacts/crl/safe/failure-evidence.json
+            .artifacts/crl/safe/results.trx
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Verify default PostgreSQL child peer-control wiring
         if: steps.routing.outputs.full == 'true'
         shell: pwsh
