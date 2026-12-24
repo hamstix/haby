@@ -101,6 +101,34 @@ output. Preserve all current mandatory gates and distinguish actual local TLS
 execution from static inspection and hosted evidence. Implementation includes
 an operator guide with platform limits and the fresh-catalog boundary.
 
+## Test routing amendment for #456 (2026-12-24)
+
+Keep these checks in fast validation on every change:
+
+1. Verify policy selection, defaults, persistence, exact chain settings,
+   diagnostics and refusal to fall back to a weaker policy.
+2. Exercise real TLS trust, server name and validity failures. Keep the
+   deterministic CRL structure and validity check here too.
+
+Route the two platform-dependent local CRL cases as follows:
+
+3. Require both the valid and revoked scenarios in nightly qualification.
+   Exercise live retrieval, unavailable evidence, offline cache behavior,
+   explicit NoCheck and the absence of implicit fallback.
+4. Require the same cases for full release and installation qualification.
+   Missing or incomplete results fail those runs.
+5. Exclude only these two cases from fast PR and merge checks and the
+   [development build](0084-development-builds.md), including a selected
+   development pre-release. Distinguish the caller explicitly where it
+   shares release infrastructure. Preserve full PostgreSQL coverage for
+   development builds and every other required gate.
+6. Keep production trust, revocation defaults, timeouts and refusal behavior
+   unchanged. A platform failure must never enable a weaker connection.
+
+The local HTTP endpoint can finish serving a CRL while the client reports
+unknown revocation status. Test the platform interaction separately so
+that its timing does not obscure failures in unrelated fast checks.
+
 ## Sequencing and limits
 
 The 2026-11-19 functional release supersedes the earlier requirement to finish

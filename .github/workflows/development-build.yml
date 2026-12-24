@@ -83,8 +83,8 @@ jobs:
               { ...context.repo, run_id: context.runId, attempt_number: attempt, per_page: 100 });
             assertJobs(jobs);
             const plan = JSON.parse(require('fs').readFileSync('tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json'));
-            const gates = validateEvidence(identity, plan, readArtifacts('evidence', artifactNames(identity, attempt)),
-              attempt, null, 'release', context.runId);
+            const gates = validateEvidence(identity, plan, readArtifacts('evidence', artifactNames(identity, attempt, 'development')),
+              attempt, null, 'development', context.runId);
             await core.summary.addCodeBlock(JSON.stringify(gates), 'json').write();
 
   binaries:

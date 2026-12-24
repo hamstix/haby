@@ -1,5 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><IsPackable>false</IsPackable></PropertyGroup>
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <!-- Explicit nightly and Final filters select the platform checks separately. -->
+    <VSTestTestCaseFilter Condition="'$(VSTestTestCaseFilter)' == ''">FullyQualifiedName!=Haby.Kubernetes.Tests.TlsRevocationTests.Local_CRL_proves_online_result_and_offline_never_fetches_or_falls_back</VSTestTestCaseFilter>
+  </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <Compile Include="../InternalKubernetesFixturePreflight.cs" Link="InternalKubernetesFixturePreflight.cs" />

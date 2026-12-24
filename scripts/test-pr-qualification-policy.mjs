@@ -60,6 +60,55 @@ test('PR purpose condition covers code/shared/migration/unknown changes and reje
   assert.equal(route('push','','','true'),false);
   assert(build.includes("throw Error('Unknown execution purpose.')"));
 });
+test('platform CRL keeps exactly two real rows outside default fast execution', () => {
+  const method = 'Haby.Kubernetes.Tests.TlsRevocationTests.Local_CRL_proves_online_result_and_offline_never_fetches_or_falls_back';
+  const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
+  const plan = JSON.parse(read('tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json'));
+  const rows = plan.entries.filter(row => row.method === method || row.gate === 'platform-crl');
+  assert.equal(rows.length, 2);
+  assert(rows.every(row => row.method === method && row.gate === 'platform-crl' && row.suite === 'platform-crl'));
+  assert(read('tests/Haby.Kubernetes.Tests/Haby.Kubernetes.Tests.csproj').includes('FullyQualifiedName!=' + method));
+  const build = read('.github/workflows/build.yml');
+  assert(build.includes('--filter FullyQualifiedName=' + method + ' '));
+  const condition = build.match(/id: crl\s+if: ([^\r\n]+)/)[1];
+  const development = 'example/project/.github/workflows/development-build.yml@refs/heads/main';
+  const route = (purpose, ref, full = 'true') => {
+    const values = { 'inputs.purpose': purpose, 'github.workflow_ref': ref, 'steps.routing.outputs.full': full };
+    const expression = condition.replace("format('{0}/.github/workflows/development-build.yml@refs/heads/main', github.repository)", JSON.stringify(development))
+      .replace(/inputs\.purpose|github\.workflow_ref|steps\.routing\.outputs\.full/g, key => JSON.stringify(values[key]));
+    return Function('return (' + expression + ')')();
+  };
+  assert.equal(route('release', development), false);
+  assert.equal(route('release', development.replace('main','topic')), true);
+  assert.equal(route('release', development.replace('development-build','final-qualification')), true);
+  assert.equal(route('nightly', 'nightly-postgresql'), true);
+  for (const purpose of ['merge','block','']) assert.equal(route(purpose, 'build'), false);
+  assert.equal(route('release', 'final-qualification', 'false'), false);
+  assert(read('.github/workflows/development-build.yml').includes("attempt, null, 'development', context.runId"));
+});
+
+test('development keeps PostgreSQL while full Final rejects missing or invalid platform checks', () => {
+  const f = qualificationFixture({merge:'c'.repeat(40)});
+  assert(!('crl' in artifactNames(f.identity,1,'merge')));
+  assert(!('crl' in artifactNames(f.identity,1,'development')));
+  const reduced = new Map(f.artifacts);
+  reduced.delete(f.names.crl);
+  assert.equal(validateEvidence(f.identity,f.plan,reduced,1,null,'development').length,8);
+  assert.throws(() => validateEvidence(f.identity,f.plan,reduced,1));
+  reduced.delete(f.names.postgresql);
+  assert.throws(() => validateEvidence(f.identity,f.plan,reduced,1,null,'development'));
+  const rows = JSON.parse(f.artifacts.get(f.names.crl).get('cases.json'));
+  for (const bad of [[rows[0]], [rows[1],rows[1]], [rows[0],{...rows[1],outcome:'Skipped'}]]) {
+    f.put('crl','cases.json',bad);
+    assert.throws(() => validateEvidence(f.identity,f.plan,f.artifacts,1));
+  }
+  f.put('crl','cases.json',rows);
+  f.plan.entries.find(row => row.gate === 'platform-crl').case = '0'.repeat(64);
+  rows[0].case = '0'.repeat(64);
+  f.put('crl','cases.json',rows);
+  assert.throws(() => validateEvidence(f.identity,f.plan,f.artifacts,1));
+});
+
 test('large block declares four issues once and retains exact full report; no one-issue dispatch scope', () => {
  const workflow=readFileSync(new URL('../.github/workflows/block-postgresql.yml',import.meta.url),'utf8');
  const blocks=JSON.parse(readFileSync(new URL('../docs/development/postgresql-blocks.json',import.meta.url),'utf8'));

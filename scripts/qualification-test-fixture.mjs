@@ -19,6 +19,15 @@ export function qualificationFixture(identity) {
     put(key, prefix + 'results.trx', '<sanitized/>');
   };
   report('fast', 'validate', '', 'fast');
+  const crl = ['95446d1fb05dab21f52237674b3e51c0340ab02368b53d195c7e810479ae30af',
+    'c6588140eb741807562fb7ba1b13255ec6977affbba3a9e4fdf63c134de0c65e'].map(hash => ({
+    method: 'Haby.Kubernetes.Tests.TlsRevocationTests.Local_CRL_proves_online_result_and_offline_never_fetches_or_falls_back', case: hash, suite: 'platform-crl', gate: 'platform-crl' }));
+  plan.entries.push(...crl);
+  put('crl', 'gate.json', {source:identity.merge, status:'complete', gate:'platform-crl', suite:'platform-crl', cases:2, dirty:false});
+  put('crl', 'cases.json', crl.map(row => ({...row, outcome:'Passed'})));
+  put('crl', 'counts.json', {total:2, passed:2, failed:0, skipped:0});
+  put('crl', 'failure-evidence.json', {failedCases:0});
+  put('crl', 'results.trx', '<sanitized/>');
   report('windows', 'Native AOT (win-x64)', 'safe/', 'published-native');
   report('linux', 'Native AOT (linux-x64)', 'safe/', 'published-native');
   for (const [key, rid] of [['windows', 'win-x64'], ['linux', 'linux-x64']]) put(key, 'compiler.json', { source: identity.merge, rid, packs: [{}, {}], cliCompositionCompiler: { compiler: 'Microsoft.DotNet.ILCompiler/10.0.14', runtimeCompiler: `runtime.${rid}.Microsoft.DotNet.ILCompiler/10.0.14` } });

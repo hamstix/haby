@@ -1,5 +1,6 @@
 import {qualificationFixture} from './qualification-test-fixture.mjs';
 import test from 'node:test';
+import { nightly } from './nightly-postgresql.mjs';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
@@ -58,7 +59,7 @@ function fixture() { return qualificationFixture(classifiedIdentity(validateRequ
 
 test('complete separate gate outcomes reduce to compact coverage/cleanup summary', () => {
   const f = fixture();
-  assert.equal(validateEvidence(f.identity, f.plan, f.artifacts, 1).length, 8);
+  assert.equal(validateEvidence(f.identity, f.plan, f.artifacts, 1).length, 9);
 });
 test('PostgreSQL positive fixture uses the actual producer archive root', () => {
   const workflow = readFileSync(new URL('../.github/workflows/build.yml', import.meta.url), 'utf8');
@@ -71,7 +72,7 @@ test('PostgreSQL positive fixture uses the actual producer archive root', () => 
   const actualMembers = paths.map(path => path.slice(ancestor.length));
   const f = fixture();
   for (const path of f.artifacts.get(f.names.postgresql).keys()) assert.ok(actualMembers.includes(path), path);
-  assert.equal(validateEvidence(f.identity, f.plan, f.artifacts, 1).length, 8);
+  assert.equal(validateEvidence(f.identity, f.plan, f.artifacts, 1).length, 9);
 });
 test('each artifact and required member is independently mandatory', () => {
   const good = fixture();
@@ -355,6 +356,40 @@ function gitCandidate(edit) {
     rmSync(root, { recursive: true });
   } };
 }
+test('nightly requires both platform CRL cases in addition to full PostgreSQL evidence', () => {
+  const candidate = gitCandidate(root => {
+    const directory = join(root, 'tests/Haby.PostgreSql.IntegrationTests');
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, 'suite-gate-map.json'), JSON.stringify(fixture().plan));
+  });
+  try {
+    const f = qualificationFixture(candidate.identity);
+    const report = () => nightly(candidate.root, candidate.root, candidate.identity.merge, 123, 1, 'success');
+    for (const key of ['postgresql', 'composition', 'crl']) {
+      if (key === 'crl') {
+        assert.equal(report().outcome, 'failure');
+        const prior = process.env.HABY_FULL_PURPOSE;
+        try {
+          process.env.HABY_FULL_PURPOSE = 'block';
+          assert.equal(report().outcome, 'verified');
+        } finally {
+          if (prior === undefined) delete process.env.HABY_FULL_PURPOSE;
+          else process.env.HABY_FULL_PURPOSE = prior;
+        }
+      }
+      for (const [path, bytes] of f.artifacts.get(f.names[key])) {
+        const file = join(candidate.root, f.names[key], path);
+        mkdirSync(join(file, '..'), { recursive: true });
+        writeFileSync(file, bytes);
+      }
+    }
+    assert.equal(report().outcome, 'verified');
+    const rows = JSON.parse(f.artifacts.get(f.names.crl).get('cases.json'));
+    writeFileSync(join(candidate.root, f.names.crl, 'cases.json'), JSON.stringify(rows.slice(1)));
+    assert.equal(report().outcome, 'failure');
+  } finally { candidate.cleanup(); }
+});
+
 test('trusted immutable Git classification supports docs and conservatively retains full routes', () => {
   for (const [name, edit, expected] of [
     ['docs', root => writeFileSync(join(root, 'docs', 'guide.md'), '[Base](../README.md)\n'), 'docs-only'],
