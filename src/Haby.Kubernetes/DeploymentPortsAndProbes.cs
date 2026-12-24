@@ -70,7 +70,7 @@ internal static class DeploymentPortsAndProbes
         return ports;
     }
 
-    internal static void Matches(JsonNode main, DeploymentProjection p)
+    internal static void Matches(JsonNode main, DeploymentProjection p, bool unmanagedAdoption = false)
     {
         var observed = Ports(main);
         foreach (var (name, port) in p.Ports)
@@ -93,6 +93,11 @@ internal static class DeploymentPortsAndProbes
                 if (!http.ContainsKey("scheme")) http["scheme"] = "HTTP";
                 if (!http.ContainsKey("path")) http["path"] = "/";
             }
+            // The main container's unique named ports were checked above. Compare a copy only before takeover.
+            if (unmanagedAdoption && actual[probe.Path is null ? "tcpSocket" : "httpGet"] is JsonObject action &&
+                action["port"] is JsonValue value && value.TryGetValue<int>(out var number) &&
+                p.Ports.TryGetValue(probe.Port, out var port) && port.Protocol == "TCP" && port.Number == number)
+                action["port"] = probe.Port;
             Need(JsonNode.DeepEquals(actual, ProbeJson(probe)), "probe-drift");
         }
     }

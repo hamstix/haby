@@ -412,7 +412,7 @@ public sealed class KernelTests
         var result = await Kernel(i, api).ExecuteAsync(i);
         Assert.Equal(KernelOutcome.Conflict, result.Outcome); Assert.Equal(1, result.WriteDispatches); Assert.Equal(new[] { "GET", "PATCH" }, api.Methods);
     }
-    private static HttpResponseMessage PositiveTestRejection() => Reply(422, JsonNode.Parse("""
+    internal static HttpResponseMessage PositiveTestRejection() => Reply(422, JsonNode.Parse("""
         {"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Invalid","code":422,
          "details":{"causes":[{"field":"patch","reason":"FieldValueInvalid","message":"Invalid value: patch: testing value /metadata/resourceVersion failed: test failed"}]}}
         """u8)!.AsObject());

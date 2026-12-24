@@ -65,7 +65,15 @@ internal static class KubernetesAdoptionPlanning
         var name = target.Objects.Single(x => x.Kind == "Deployment").Name;
         try
         {
-            var deployment = await ReadOptionalAsync(() => client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: token));
+            JsonObject? preimage = null;
+            var deployment = await ReadOptionalAsync(async () =>
+            {
+                if (target.Probes is { Startup: null, Liveness: null, Readiness: null })
+                    return await client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: token);
+                var observed = await DeploymentObjects.ReadAdoptionAsync(client, name, scope, target.Declaration.ContainerName, token);
+                preimage = observed.Preimage;
+                return observed.Deployment;
+            });
             var named = target.Declaration.Services is not null;
             var services = new Dictionary<string, V1Service?>(StringComparer.Ordinal);
             var ingresses = new Dictionary<string, V1Ingress?>(StringComparer.Ordinal);
@@ -108,7 +116,7 @@ internal static class KubernetesAdoptionPlanning
             if (named && deployment is null && services.Values.FirstOrDefault(item => item is not null)?.Spec.Selector is { } vacant)
                 await NamedServiceExclusivity.RequireVacantAsync(client, scope, name, [vacant.ToImmutableSortedDictionary(StringComparer.Ordinal)], token);
             var proof = Project(target, member, deployment, service, ingress,
-                serviceAccount is not null, headless, services, ingresses, exclusive);
+                serviceAccount is not null, headless, services, ingresses, exclusive, preimage);
             return new(member, new(Format, JsonSerializer.Serialize(proof, AdoptionProofJson.Default.KubernetesAdoptionProof)));
         }
         catch (HttpOperationException) { throw new InvalidDataException("Required Workload observation unavailable."); }
@@ -126,7 +134,13 @@ internal static class KubernetesAdoptionPlanning
     internal static KubernetesAdoptionProof Project(EffectiveWorkload workload, WorkloadAdoptionMember request,
         V1Deployment? deployment, V1Service? service, V1Ingress? ingress, bool accountExists, V1Service? headless,
         IReadOnlyDictionary<string, V1Service?>? namedServices = null, IReadOnlyDictionary<string, V1Ingress?>? namedIngresses = null,
-        IReadOnlyDictionary<string, ImmutableSortedDictionary<string, string>>? exclusiveSelectors = null)
+        IReadOnlyDictionary<string, ImmutableSortedDictionary<string, string>>? exclusiveSelectors = null) =>
+        Project(workload, request, deployment, service, ingress, accountExists, headless, namedServices, namedIngresses, exclusiveSelectors, null);
+
+    private static KubernetesAdoptionProof Project(EffectiveWorkload workload, WorkloadAdoptionMember request,
+        V1Deployment? deployment, V1Service? service, V1Ingress? ingress, bool accountExists, V1Service? headless,
+        IReadOnlyDictionary<string, V1Service?>? namedServices, IReadOnlyDictionary<string, V1Ingress?>? namedIngresses,
+        IReadOnlyDictionary<string, ImmutableSortedDictionary<string, string>>? exclusiveSelectors, JsonObject? preimage)
     {
         ValidateRequest(workload, request);
         if (accountExists) throw new InvalidDataException("Runtime ServiceAccount name occupied.");
@@ -170,7 +184,7 @@ internal static class KubernetesAdoptionPlanning
         AdoptionDeployment? previous = null;
         if (deployment is not null)
         {
-            var body = DeploymentObjects.Read(deployment);
+            var body = preimage ?? DeploymentObjects.Read(deployment);
             var spec = body["spec"]?.AsObject() ?? throw new InvalidDataException("Deployment shape unavailable.");
             var pod = spec["template"]?["spec"]?.AsObject() ?? throw new InvalidDataException("Pod projection unavailable.");
             var containers = pod["containers"]?.AsArray() ?? throw new InvalidDataException("Containers unavailable.");
@@ -183,7 +197,7 @@ internal static class KubernetesAdoptionPlanning
             var account = pod["serviceAccountName"]?.GetValue<string>() ?? "default";
             KubernetesContract.Dns(account);
             previous = ReadDeployment(spec, workload.Declaration.ContainerName, oldImage, account, hash!);
-            DeploymentObjects.Matches(body, projected with
+            var baseline = projected with
             {
                 Image = previous.Image,
                 Replicas = previous.Replicas,
@@ -192,7 +206,9 @@ internal static class KubernetesAdoptionPlanning
                 Strategy = previous.Strategy,
                 MaxSurge = previous.MaxSurge,
                 MaxUnavailable = previous.MaxUnavailable
-            });
+            };
+            if (preimage is null) DeploymentObjects.Matches(body, baseline);
+            else DeploymentObjects.MatchesUnmanagedAdoption(body, baseline);
         }
 
         var next = TargetDeployment(projected, documents.Length != 0 ? name + "-runtime" : previous?.Account ?? "default", hash);
