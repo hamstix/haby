@@ -136,7 +136,7 @@ internal sealed partial class InternalDurableActions
         return (context, handler);
     }
 
-    private enum OriginPurpose { CompleteConfiguration, AuthenticationIdentity, HistoricalRead }
+    internal enum OriginPurpose { CompleteConfiguration, AuthenticationIdentity, HistoricalRead }
     private Task<Loaded> LoadAsync(ManifestCatalogDbContext db, DurableOperationKey key, CancellationToken token,
         AdoptedPredecessors? predecessors = null) =>
         LoadProofAsync(db, key, OriginPurpose.CompleteConfiguration, token, predecessors);
@@ -241,7 +241,7 @@ internal sealed partial class InternalDurableActions
         }
         if (verifiedStage?.Matches(db, generation, completedRead) != true)
         {
-            var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, generation.DeploymentId, key.Generation.Value, resourceOutputs, typedCodecs, token, resourceAdmission, internalResourceStage: true, completedRead: completedRead, referenceHistory: referenceHistory, joinFrozen: joinFrozen);
+            var metadata = await DurableAggregateCompletion.InspectMetadataAsync(db, generation.DeploymentId, key.Generation.Value, resourceOutputs, typedCodecs, token, resourceAdmission, internalResourceStage: true, completedRead: completedRead, referenceHistory: referenceHistory, joinFrozen: joinFrozen, origin: purpose);
             var credentialsValid = metadata is not null && (purpose == OriginPurpose.AuthenticationIdentity
                 ? await DurableAggregateCompletion.CheckAuthenticationOriginCredentialMetadataAsync(db, metadata, token)
                 : await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, token));

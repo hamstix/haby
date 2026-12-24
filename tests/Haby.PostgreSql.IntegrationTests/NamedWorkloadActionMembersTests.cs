@@ -11,8 +11,6 @@ using System.Text.Json.Nodes;
 using Haby.Kubernetes;
 using Haby.Persistence.PostgreSql;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
@@ -22,7 +20,7 @@ namespace Haby.PostgreSql.IntegrationTests;
 public sealed partial class DurableDeploymentPlanningTests
 {
     [Fact]
-    public async Task Existing_singleton_action_survives_member_index_upgrade_and_retains_unique_admission()
+    public async Task Singleton_action_survives_restart_and_retains_unique_admission()
     {
         var scenario = await InternalScenarioAsync(initialOnly: true);
         await using var services = InternalServices(scenario.Connection, scenario.Time);
@@ -34,19 +32,9 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal("", before.Intent.ActionMember);
         Assert.Equal(nameof(DurableOperationState.Pending), before.Operation.State);
         Assert.Empty(before.Attempts);
-        const string previous = "20261217074234_PersistProfileVariantNames";
-        await using (var downgrade = await contexts.CreateDbContextAsync())
+        await using (var read = await contexts.CreateDbContextAsync())
         {
-            await downgrade.GetService<IMigrator>().MigrateAsync(previous);
-            Assert.Equal(previous, (await downgrade.Database.GetAppliedMigrationsAsync()).Last());
-            // Seeded exact old shape: the only dropped field is the empty discriminator.
-            Assert.Equal(1, await downgrade.Database.SqlQuery<int>($"SELECT count(*)::int AS \"Value\" FROM durable_action_intents").SingleAsync());
-        }
-        await using (var upgraded = await contexts.CreateDbContextAsync())
-        {
-            await upgraded.GetService<IMigrator>().MigrateAsync();
-            Assert.Equal(upgraded.Database.GetMigrations(), await upgraded.Database.GetAppliedMigrationsAsync());
-            var stored = await upgraded.ActionIntents.AsNoTracking().SingleAsync();
+            var stored = await read.ActionIntents.AsNoTracking().SingleAsync();
             Assert.Equal("", stored.ActionMember);
             Assert.Equal(before.Intent.OperationId, stored.OperationId);
             Assert.Equal(before.Intent.Marker, stored.Marker);

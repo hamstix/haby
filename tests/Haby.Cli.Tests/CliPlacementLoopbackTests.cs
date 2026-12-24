@@ -91,7 +91,7 @@ public sealed partial class CliLoopbackTests
                         }
                     }
             }
-            foreach (var name in new[] { "bad-kind", "bad-version", "bad-name", "duplicate", "bad-contract" })
+            foreach (var name in new[] { "bad-kind", "bad-version", "bad-name", "bad-revision", "rounded", "duplicate", "bad-contract" })
             {
                 var arguments = new[] { "placement", "revision", "get", name, "1", "--provider-alias", "cluster", "--config", config, "-o", "json" };
                 using var stdout = new StringWriter(); using var stderr = new StringWriter();
@@ -177,7 +177,12 @@ public sealed partial class CliLoopbackTests
             if (request.Revision != 1) return Task.FromResult(new PlacementReply { Status = PlacementStatus.NotFound });
             var second = request.Name != "standard-runtime";
             var reply = Reply(PlacementStatus.Found, second);
-            if (request.Name is "standard-runtime" or "example-runtime") return Task.FromResult(reply);
+            if (request.Name == "standard-runtime") return Task.FromResult(reply);
+            if (request.Name == "example-runtime")
+            {
+                reply.DeclarationJson = ByteString.CopyFromUtf8(PlacementSamples.Second.Replace("\"revision\":1", "\"revision\":1.0e0"));
+                return Task.FromResult(reply);
+            }
             reply.Reference.Name = request.Name;
             var payload = PlacementSamples.Second.Replace("example-runtime", request.Name, StringComparison.Ordinal);
             switch (request.Name)
@@ -185,6 +190,8 @@ public sealed partial class CliLoopbackTests
                 case "bad-kind": reply.Contract.Kind = "OtherPlacement"; break;
                 case "bad-version": reply.Contract.ApiVersion = "haby.dev/v1alpha3"; break;
                 case "bad-name": payload = PlacementSamples.Second; break;
+                case "bad-revision": payload = payload.Replace("\"revision\":1", "\"revision\":2e0"); break;
+                case "rounded": payload = payload.Replace("\"revision\":1", "\"revision\":1.00000000000000000000000000000000001"); break;
                 case "duplicate": payload = payload.Replace("\"region\":", "\"region\":\"duplicate\",\"region\":", StringComparison.Ordinal); break;
                 case "bad-contract": reply.Contract.FormatVersion = 0; break;
             }

@@ -10,6 +10,29 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class PostgreSqlPairImportTests
 {
+    private static async Task<ProviderResourceReservation[]> AssertReferenceClaims(ManifestCatalogDbContext db, Setup setup, Pair pair)
+    {
+        Assert.Empty(await db.ProviderResourceReservations.AsNoTracking().ToArrayAsync());
+        var claims = await db.ResourceIdentityClaims.AsNoTracking().ToArrayAsync();
+        Assert.Equal(4, claims.Length);
+        var deployment = Guid.Parse(setup.Commit.DeploymentId.ToString());
+        var associations = await db.ResourceManagement.AsNoTracking().Where(x => x.Deployment == deployment).ToArrayAsync();
+        Assert.Equal(2, associations.Length);
+        foreach (var claim in claims)
+        {
+            var member = Assert.Single(associations, x => x.Id == claim.Association);
+            Assert.Equal((member.Environment, member.Application, member.Resource), (claim.Environment, claim.Application, claim.Resource));
+            Assert.Equal(Guid.Parse(setup.Owner.EnvironmentRecordId.ToString()), claim.Environment);
+            Assert.Equal(Guid.Parse(setup.Owner.ApplicationRecordId.ToString()), claim.Application);
+        }
+        var actual = claims.Select(x => new ProviderResourceReservation(Haby.Domain.ProviderInstanceId.Parse(x.Provider.ToString()),
+            setup.Owner.EnvironmentRecordId, setup.Owner.ApplicationRecordId, Haby.Domain.ManifestLocalId.Create(x.Resource), x.Namespace, x.Value)).ToArray();
+        var expected = PostgreSqlExistingPairOutputContract.Reservations(
+            PostgreSqlPairPlanningTests.Projection.Select(setup.Plan.Inputs, setup.Owner.ResourceLocalId), pair.Input);
+        Assert.True(expected.ToHashSet().SetEquals(actual));
+        return actual;
+    }
+
     [Fact]
     public async Task Existing_public_schema_cannot_shadow_import_verification_builtins()
     {
@@ -44,6 +67,7 @@ public sealed partial class PostgreSqlPairImportTests
         var first = await Prepare(pair, PostgreSqlTransportMode.Disable);
         var second = await Prepare(pair, PostgreSqlTransportMode.Disable, existingCatalog: first.Connection);
         Assert.Equal(first.Plan.Inputs.Providers.RequireUniformResourceProvider().Instance, second.Plan.Inputs.Providers.RequireUniformResourceProvider().Instance);
+        Setup winner;
         await using (var services = Services(first.Connection, new BothVerified()))
         {
             var runner = services.GetRequiredService<DurableGenerationRunner>();
@@ -53,6 +77,7 @@ public sealed partial class PostgreSqlPairImportTests
             var loser = Assert.Single(results, x => x.StopOutcome == DurableExecutionOutcome.Failed);
             Assert.All(loser.Progress!.Nodes, x => Assert.Equal(DurableOperationReason.Conflict, x.Operation.Reason));
             var losingSetup = loser.Progress.DeploymentId == first.Commit.DeploymentId ? first : second;
+            winner = losingSetup == first ? second : first;
             await AssertNoUsableCredential(losingSetup);
         }
         await using (var verify = Services(first.Connection))
@@ -60,7 +85,7 @@ public sealed partial class PostgreSqlPairImportTests
         {
             Assert.Single(await db.ResourceObservationReceipts.AsNoTracking().ToArrayAsync());
             Assert.Equal(2, await db.OperationOutputs.CountAsync());
-            Assert.Equal(4, await db.ProviderResourceReservations.CountAsync());
+            await AssertReferenceClaims(db, winner, pair);
             Assert.Equal(1, await db.ProtectedApplicationCredentials.CountAsync(x => x.ConfirmedReceipt != null));
             Assert.Equal(1, await db.ProtectedApplicationCredentials.CountAsync(x => x.ConfirmedReceipt == null));
         }

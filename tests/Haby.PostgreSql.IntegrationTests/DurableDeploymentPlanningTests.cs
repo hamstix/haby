@@ -204,7 +204,9 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
     public async Task Standalone_schema_retirement_refuses_old_history_without_partial_DDL()
     {
         var setup = await PrepareCommitAsync();
-        await using var services = Services(setup.Connection, setup.Time);
+        await using var sourceServices = Services(setup.Connection, setup.Time);
+        await using var source = await sourceServices.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        await using var services = Services(await NewDatabaseAsync(), setup.Time);
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var change = Guid.CreateVersion7();
         var environment = Guid.Parse(setup.Environment.ToString());
@@ -213,7 +215,7 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
         long originalOid;
         await using (var arrange = await factory.CreateDbContextAsync())
         {
-            await arrange.GetService<IMigrator>().MigrateAsync("20261213195004_NamePlanCommitStorage");
+            await HistoricalCatalog.SeedAsync(source, arrange, "20261213195004_NamePlanCommitStorage");
             oldMigrations = (await arrange.Database.GetAppliedMigrationsAsync()).ToArray();
             originalOid = await arrange.Database.SqlQueryRaw<long>(
                 """SELECT 'deployment_change_sets'::regclass::oid::bigint AS "Value" """).SingleAsync();
@@ -238,31 +240,33 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
                 to_regclass('operator_resource_import_requests') IS NOT NULL AND
                 to_regclass('resource_import_supersessions') IS NOT NULL AS "Value"
             """).SingleAsync());
-        Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
+        Assert.False(await verify.DeploymentGenerations.AsNoTracking().AnyAsync());
     }
 
     [Fact]
     public async Task Acquisition_cutover_refuses_previous_format_before_mutating_the_catalog()
     {
         var setup = await PrepareCommitAsync();
-        await using var services = Services(setup.Connection, setup.Time);
-        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-        var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using var current = Services(setup.Connection, setup.Time);
+        var planner = current.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        var sourceFactory = current.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(setup.Environment, setup.Revision,
             new DeploymentPrecondition.ExpectedAbsence(), "previous-format", [], default)).Plan);
         DurablePlanRow captured;
-        await using (var read = await factory.CreateDbContextAsync())
+        await using (var read = await sourceFactory.CreateDbContextAsync())
             captured = await read.DurablePlans.AsNoTracking().SingleAsync();
         setup.Time.Advance(TimeSpan.FromHours(24));
         Assert.Equal(1, await planner.CollectExpiredDirectPlansAsync(default));
 
+        await using var services = Services(await NewDatabaseAsync(), setup.Time);
+        var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         string[] previousMigrations;
         long originalOid;
+        await using (var source = await sourceFactory.CreateDbContextAsync())
         await using (var arrange = await factory.CreateDbContextAsync())
         {
-            Assert.Empty(await arrange.DurablePlans.AsNoTracking().ToArrayAsync());
-            var migrations = arrange.Database.GetMigrations().ToArray();
-            await arrange.GetService<IMigrator>().MigrateAsync(migrations[^2]);
+            Assert.Empty(await source.DurablePlans.AsNoTracking().ToArrayAsync());
+            await HistoricalCatalog.SeedAsync(source, arrange, "20261218135004_ScopeDurableActionMembers");
             previousMigrations = (await arrange.Database.GetAppliedMigrationsAsync()).ToArray();
             originalOid = await arrange.Database.SqlQueryRaw<long>(
                 """SELECT 'deployment_plans'::regclass::oid::bigint AS "Value" """).SingleAsync();
@@ -299,7 +303,7 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
         Assert.Equal(captured.ConfigurationJson, unchanged.ConfigurationJson);
         Assert.Equal(captured.ProviderInputsJson, unchanged.ProviderInputsJson);
         Assert.Equal(captured.Fingerprint, unchanged.Fingerprint);
-        Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
+        Assert.False(await verify.DeploymentGenerations.AsNoTracking().AnyAsync());
     }
 
     [Fact]
@@ -344,14 +348,16 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
         await using (var database = new NpgsqlConnection(setup.Connection))
         {
             await database.OpenAsync();
-            await new NpgsqlCommand("SET session_replication_role = replica", database).ExecuteNonQueryAsync();
-            await new NpgsqlCommand("UPDATE manifest_revisions SET snapshot = replace(snapshot, 'sample_db', 'invalid-name')", database)
-                .ExecuteNonQueryAsync();
+            await using var mutation = await database.BeginTransactionAsync();
+            await new NpgsqlCommand("SET LOCAL session_replication_role = replica", database).ExecuteNonQueryAsync();
+            Assert.Equal(1, await new NpgsqlCommand("UPDATE manifest_revisions SET snapshot = replace(snapshot, 'sample_db', 'invalid-name')", database)
+                .ExecuteNonQueryAsync());
+            await mutation.CommitAsync();
         }
         Assert.Equal(DurablePlanStatus.UnsupportedShape,
             (await Propose()).Status);
         Assert.Equal(DurablePlanCurrentStatus.PlanInputUnavailable, await planner.CheckPlanAsync(plan.Id, default));
-        Assert.IsType<DurableCommitResult.UnsupportedShape>(await Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>())
+        Assert.IsType<DurableCommitResult.PlanInputUnavailable>(await Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>())
             .CommitDirectPlanAsync(plan.Id, "tester", default));
         await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>()
             .CreateDbContextAsync();

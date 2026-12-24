@@ -47,11 +47,17 @@ public sealed partial class DurableDeploymentPlanningTests
             await using var catalog = await factory.CreateDbContextAsync();
             var connection = catalog.Database.GetConnectionString()!;
             await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection,
-                "--Haby:Tls:Enabled=false", "--Haby:Port=0"], registrations => registrations.AddSingleton<InternalDurableActions>(p => new(
+                "--Haby:Tls:Enabled=false", "--Haby:Port=0"], registrations =>
+            {
+                registrations.AddSingleton<IOperatorDeploymentAdmission>(sp => new PostgreSqlOperatorDeploymentAdmission(
+                    sp.GetRequiredService<PostgreSqlDurableDeploymentPlanner>(), (PostgreSqlDurableDesiredStateCommitter)sp.GetRequiredService<IDurableDesiredStateCommitter>(),
+                    sp.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), handlers));
+                registrations.AddSingleton<InternalDurableActions>(p => new(
                     p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), handlers,
                     p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(),
                     p.GetRequiredService<DurableActionAdmission>(), p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
-                    configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>())));
+                    configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>()));
+            });
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
             using var channel = GrpcChannel.ForAddress(host.Urls.Single());
             var client = OperatorTestCredentials.Client(channel);

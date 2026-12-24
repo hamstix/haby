@@ -57,21 +57,52 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
     [Fact]
     public async Task Frozen_action_input_does_not_follow_a_changed_manifest()
     {
+        var original = await PrepareExecutionAsync("haby_frozen");
+        var replacement = "replacement_" + Guid.NewGuid().ToString("N");
+        await using (var imported = Services(original.Connection, original.Time))
+        {
+            var next = Encoding.UTF8.GetString(ManifestFor(replacement)).Replace("\"v1\"", "\"v2\"", StringComparison.Ordinal);
+            var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
+                imported.GetRequiredService<IManifestImportStore>(), Catalog, original.Time).ExecuteAsync(Encoding.UTF8.GetBytes(next), "tester"));
+            Assert.Equal(2, revision.ManifestRevisionRef.RevisionNumber.Value);
+        }
+        await using (var execute = Services(original.Connection, original.Time))
+            Assert.Equal(DurableExecutionOutcome.Succeeded, (await ExecuteAsync(execute, original.Key, default)).Outcome);
+        Assert.True(await DatabaseOid(original) > 0);
+        Assert.Equal(0L, await ScalarLongAsync(original.Connection, "SELECT count(*) FROM pg_database WHERE datname = @name",
+            command => command.Parameters.AddWithValue("name", replacement)));
+        Assert.Equal(1L, await ScalarLongAsync(original.Connection,
+            "SELECT count(*) FROM durable_create_operation_attempts WHERE dispatched_at IS NOT NULL"));
+
+        // A damaged original snapshot cannot publish an output, even though the frozen CREATE was confirmed.
         var prepared = await PrepareExecutionAsync("haby_invalid_input");
-        // Deliberately corrupt the test-owned immutable snapshot after admission to exercise execution validation.
         await using (var connection = await OpenAsync(prepared.Connection))
         await using (var command = new NpgsqlCommand("UPDATE manifest_revisions SET snapshot = replace(snapshot, @name, 'Bad-Db')", connection))
         {
             command.Parameters.AddWithValue("name", prepared.Database);
             Assert.Equal(1, await command.ExecuteNonQueryAsync());
         }
-        await using (var services = Services(prepared.Connection, prepared.Time))
-        {
-            var result = await ExecuteAsync(services, prepared.Key, default);
-            Assert.Equal(DurableExecutionOutcome.Succeeded, result.Outcome);
-        }
-        Assert.Equal(1L, await ScalarLongAsync(prepared.Connection,
-            "SELECT count(*) FROM durable_create_operation_attempts WHERE dispatched_at IS NOT NULL"));
+        var confirmations = 0;
+        var hooks = new FaultHooks { BeforeSuccess = _ => { confirmations++; return ValueTask.CompletedTask; } };
+        await using (var services = Services(prepared.Connection, prepared.Time, hooks: hooks))
+            Assert.Equal(DurableExecutionOutcome.DispatchUncertain, (await ExecuteAsync(services, prepared.Key, default)).Outcome);
+        Assert.Equal(1, confirmations);
+        var oid = await DatabaseOid(prepared);
+        Assert.True(oid > 0);
+        Assert.Equal("Dispatching", await ScalarAsync(prepared.Connection, "SELECT state FROM durable_create_operations"));
+        Assert.Equal(0L, await ScalarLongAsync(prepared.Connection, "SELECT count(*) FROM operation_outputs"));
+        Assert.Null(await ScalarAsync(prepared.Connection, "SELECT applied_generation FROM application_deployments"));
+        await AlterRoleAsync(prepared.User, "NOLOGIN");
+        await using (var restart = Services(prepared.Connection, prepared.Time, hooks: hooks))
+            Assert.Equal(DurableExecutionOutcome.NeedsAttention, (await ExecuteAsync(restart, prepared.Key, default)).Outcome);
+        Assert.Equal(1, confirmations);
+        Assert.Equal(oid, await DatabaseOid(prepared));
+        Assert.Equal(["Uncertain"], await ScalarsAsync(prepared.Connection, "SELECT outcome FROM durable_create_operation_attempts"));
+        Assert.Equal(0L, await ScalarLongAsync(prepared.Connection, "SELECT count(*) FROM operation_outputs"));
+        Assert.Null(await ScalarAsync(prepared.Connection, "SELECT applied_generation FROM application_deployments"));
+
+        static Task<long> DatabaseOid(Prepared item) => ScalarLongAsync(item.Connection,
+            "SELECT oid::bigint FROM pg_database WHERE datname = @name", command => command.Parameters.AddWithValue("name", item.Database));
     }
 
     [Fact]
@@ -181,21 +212,16 @@ public sealed class DurableExecutionTests(PostgreSqlFixture fixture) : IClassFix
             Assert.Equal(ProvisionRecoveryStatus.Recorded, (await recovery.DecideAsync(await AssignmentAsync(recovery, prepared, attemptId), default)).Status);
         }
 
-        // The pilot currently admits only generation 1. Relax that pilot-only CHECK in this
-        // disposable catalog to exercise ADR-016's later-generation pointer semantics.
+        // Exercise the later-generation pointer with a current-format row and all CHECKs intact.
         await ExecuteSqlAsync(prepared.Connection, """
-            ALTER TABLE application_deployments
-                DROP CONSTRAINT "CK_application_deployments_desired_generation";
-            ALTER TABLE application_deployment_generations
-                DROP CONSTRAINT "CK_deployment_generations_first";
             INSERT INTO application_deployment_generations
                 (deployment_id, generation, presence, plan_id,
                  application_record_id, revision_number, environment_record_id,
-                 environment_key, snapshot_format_version, provider_inputs_json, fingerprint, graph_json, configuration_json,
+                 environment_key, snapshot_format_version, state_format, provider_inputs_json, fingerprint, graph_json, configuration_json,
                  accepted_at, actor_id)
             SELECT deployment_id, 2, presence, plan_id,
                    application_record_id, revision_number, environment_record_id,
-                   environment_key, snapshot_format_version, provider_inputs_json, fingerprint, graph_json, configuration_json,
+                   environment_key, snapshot_format_version, state_format, provider_inputs_json, fingerprint, graph_json, configuration_json,
                    now(), actor_id
             FROM application_deployment_generations WHERE generation = 1;
             UPDATE application_deployments

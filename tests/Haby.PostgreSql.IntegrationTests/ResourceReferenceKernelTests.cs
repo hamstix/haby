@@ -54,6 +54,11 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         }
         catch (JsonException) { return null; }
     }
+    private static ResourceTypeDefinition Definition(Boundary boundary) => boundary.SecondMemberDependsOnImport
+        ? new(Type, """{"type":"object","properties":{"parentRef":{"type":"string"}},"additionalProperties":false}""",
+            Dependency: new("parentRef", Type))
+        : new(Type, """{"type":"object","additionalProperties":false}""");
+
     private static ServiceProvider Services(string connection, Boundary boundary, bool referenceExecutor = true, bool referenceEvidence = true, IInterceptor? interceptor = null, bool observationCapability = true, bool referenceIdentityCapability = true, bool sharingCapability = true, string sharingContract = "test.reference-sharing/v1", bool sharingAvailable = true, TimeProvider? clock = null)
     {
         var services = new ServiceCollection().AddSingleton<TimeProvider>(clock ?? new Clock()).AddSingleton(ConfigurationRenderingCatalog.Empty)
@@ -63,6 +68,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
             .AddPostgreSqlResourceObservationAcceptance().AddPostgreSqlProviderResourceReservations()
             .AddSingleton<DurableOperationSerialization>().AddSingleton<ExactDurableOperationExecutor>()
             .AddSingleton<IDurableOperationExecutor>(p => p.GetRequiredService<ExactDurableOperationExecutor>()).AddSingleton<DurableGenerationRunner>();
+        if (boundary.SecondMemberDependsOnImport) services.AddSingleton(Definition(boundary));
         if (interceptor is not null) services.AddDbContextFactory<ManifestCatalogDbContext>(o => o.AddInterceptors(interceptor));
         const ResourceAcquisitionMode mode = ResourceAcquisitionMode.Reference;
         {
@@ -122,9 +128,10 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         }
         var resources = mixed ? "\"imported\":{\"type\":\"test.capability/v1\",\"providerRef\":\"sample.primary\",\"properties\":{}}," : "";
         if (secondReference) resources += "\"shared-peer\":{\"type\":\"test.capability/v1\",\"providerRef\":\"sample.primary\",\"properties\":{}},";
-        var bytes = Encoding.UTF8.GetBytes("{\"applicationVersion\":\"v1\",\"manifest\":{\"apiVersion\":\"haby.dev/v1alpha1\",\"kind\":\"Application\",\"metadata\":{\"id\":\"" + application + "\"},\"spec\":{\"resources\":{" + resources + "\"referenced\":{\"type\":\"test.capability/v1\",\"providerRef\":\"sample.primary\",\"properties\":{}}}" + (components is null ? "" : ",\"components\":" + components) + "}}}");
+        var properties = boundary.SecondMemberDependsOnImport ? """{"parentRef":"imported"}""" : "{}";
+        var bytes = Encoding.UTF8.GetBytes("{\"applicationVersion\":\"v1\",\"manifest\":{\"apiVersion\":\"haby.dev/v1alpha1\",\"kind\":\"Application\",\"metadata\":{\"id\":\"" + application + "\"},\"spec\":{\"resources\":{" + resources + "\"referenced\":{\"type\":\"test.capability/v1\",\"providerRef\":\"sample.primary\",\"properties\":" + properties + "}}" + (components is null ? "" : ",\"components\":" + components) + "}}}");
         var revision = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(services.GetRequiredService<IManifestImportStore>(),
-            new([new(Type, "{\"type\":\"object\",\"additionalProperties\":false}")], [], [], []), TimeProvider.System).ExecuteAsync(bytes, "tester")).ManifestRevisionRef;
+            new([Definition(boundary)], [], [], []), TimeProvider.System).ExecuteAsync(bytes, "tester")).ManifestRevisionRef;
         var requests = new List<ResourceAcquisitionRequest> { new(Referenced, ResourceAcquisitionMode.Reference, Payload(identity, sharingClass)) { SharingRequest = sharingClass is null ? null : SharingRequest(sharingClass) } };
         if (secondReference) requests.Add(new(ManifestLocalId.Create("shared-peer"), ResourceAcquisitionMode.Reference, Payload(identity, sharingClass)) { SharingRequest = sharingClass is null ? null : SharingRequest(sharingClass) });
         if (mixed) requests.Add(new(Imported, ResourceAcquisitionMode.Reference, Payload("imported-service")));
@@ -166,7 +173,7 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
             members.Add(new(key, attempt!.Value, new(Output.Contract, Output.Key, node.Input.Json)));
         }
         var payload = item.Plan.Inputs.Acquisitions.Resource(resource).Input!;
-        return new(members, [], [Identity(item, resource, Decode(payload)!.Identity)], Observation(new AcceptedOperationSnapshot(item.Plan.Inputs, item.Plan.Graph, item.Plan.Graph.Nodes.First(x => x.ResourceId == resource), item.Plan.Inputs.Configuration!.Manifest.Spec).Project(ResourceOperationProjection.Empty)));
+        return new(members, [], [Identity(item, resource, Decode(payload)!.Identity)], Observation(new AcceptedOperationSnapshot(item.Plan.Inputs, item.Plan.Graph, item.Plan.Graph.Nodes.First(x => x.ResourceId == resource), item.Plan.Inputs.Configuration!.Manifest.Spec).Project(services.GetRequiredService<ResourceOperationProjection>())));
     }
     private static async Task<ExternalOperationOutput?> ReadAsync(ServiceProvider services, Prepared item, string operation = "referenced-first", ManagedResourceKey? owner = null) =>
         await services.GetRequiredService<IConfigurationOutputEvidence>().ReadAsync(Operation(item, operation), owner ?? new(item.Environment,
@@ -269,6 +276,8 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         var connection = await CreateDatabaseAsync("reference_prerequisite_");
         var boundary = new Boundary { SecondMemberDependsOnImport = true };
         var item = await PrepareAsync(connection, boundary);
+        Assert.Empty(item.Plan.Graph.Nodes.Single(node => node.Id.Value == "referenced-first").Dependencies);
+        Assert.Equal("imported-verify", Assert.Single(item.Plan.Graph.Nodes.Single(node => node.Id.Value == "referenced-second").Dependencies).Value);
         await using var act = Services(connection, boundary);
         var request = await StageAsync(act, item, Referenced);
         var service = act.GetRequiredService<IResourceObservationAcceptance>();
@@ -317,7 +326,8 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
             receipt = (await restart.GetRequiredService<IResourceObservationAcceptance>().FindAsync(Operation(item, "referenced-first"), default))!.Id;
             await using var db = await restart.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
             Assert.Equal(2, await db.DurableOperationAttempts.CountAsync());
-            await db.Database.ExecuteSqlRawAsync("DELETE FROM resource_management_heads");
+            await DurableDeploymentPlanningTests.CorruptImmutableAsync(connection, item.Commit, damage =>
+                damage.ResourceManagementHeads.Where(row => row.Resource == Referenced.Value).ExecuteDeleteAsync());
         }
         await using (var historical = Services(connection, boundary))
         {
@@ -484,10 +494,12 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         var boundary = new Boundary();
         var proposal = await ProposeAsync(connection, boundary, mixed: false, preparedSingle: true);
         var plan = proposal.Plan;
-        await using var services = Services(connection, boundary, clock: new Clock(plan.ExpiresAt.AddSeconds(1)));
-        var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        await using var current = Services(connection, boundary, clock: new Clock(plan.ExpiresAt.AddSeconds(1)));
+        var planner = current.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         Assert.Equal(1, await planner.CollectExpiredDirectPlansAsync(default));
 
+        await using var source = await current.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        await using var services = Services(await CreateDatabaseAsync("reference_legacy_"), boundary);
         // Use the unaccepted proposal only as the source of the frozen fixture payloads.
         // A current Direct Plan cannot be downgraded into a historical ChangeSet.
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -510,8 +522,8 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         long planTable;
         await using (var arrange = await factory.CreateDbContextAsync())
         {
-            Assert.Empty(await arrange.DurablePlans.AsNoTracking().ToArrayAsync());
-            await arrange.GetService<IMigrator>().MigrateAsync(targetMigration);
+            Assert.Empty(await source.DurablePlans.AsNoTracking().ToArrayAsync());
+            await HistoricalCatalog.SeedAsync(source, arrange, targetMigration);
             migrations = (await arrange.Database.GetAppliedMigrationsAsync()).ToArray();
             Assert.Equal(targetMigration, migrations[^1]);
             planTable = await arrange.Database.SqlQueryRaw<long>(
@@ -557,8 +569,13 @@ public sealed partial class ResourceReferenceKernelTests(CatalogServerFixture fi
         if (mode == ResourceAcquisitionMode.Reference)
         {
             Assert.Equal(0, await catalog.ResourceObservationReceipts.CountAsync());
-            Assert.False(await catalog.Database.SqlQueryRaw<bool>("""
+            var observationKernel = targetMigration == "20261123070805_ResourceObservationKernel";
+            Assert.Equal(observationKernel, await catalog.Database.SqlQueryRaw<bool>("""
                 SELECT to_regclass('public.resource_identity_claims') IS NOT NULL AS "Value"
+                """).SingleAsync());
+            Assert.False(await catalog.Database.SqlQueryRaw<bool>("""
+                SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+                    AND table_name = 'resource_identity_claims' AND column_name = 'sharing_json') AS "Value"
                 """).SingleAsync());
         }
         Assert.Equal(graph, await catalog.Database.SqlQuery<string>($"""

@@ -93,7 +93,7 @@ public sealed partial class ExactActionAdmissionTests
                 Assert.Equal(mode == "cancel", stopped.Canceled);
             }
         }
-        if (mode == "retry") await RequireExactProgressRosterAsync(scenario.Connection, id, gen);
+        if (mode == "retry") await RequireExactProgressRosterAsync(scenario.Connection, scenario.Commit);
         Assert.Equal(mode == "uncertain" ? 2 : 1, boundary.Calls);
         Assert.DoesNotContain(boundary.Effects, e => e.StartsWith("30-independent", StringComparison.Ordinal));
         await AssertGraphCatalog(scenario.Connection, 1, null, mode is "uncertain" or "crash" ? 2 : 1);
@@ -148,9 +148,10 @@ public sealed partial class ExactActionAdmissionTests
         await AssertGraphCatalog(scenario.Connection, 3, 1, 3);
     }
 
-    private static async Task RequireExactProgressRosterAsync(string connection,
-        ApplicationDeploymentId deployment, DeploymentGeneration generation)
+    private static async Task RequireExactProgressRosterAsync(string connection, DurablePlanCommit commit)
     {
+        var deployment = commit.DeploymentId;
+        var generation = commit.Generation;
         await using var composition = Services(connection, new QueueBoundary(), installed: false, codec: false);
         var runner = composition.GetRequiredService<DurableGenerationRunner>();
         var contexts = composition.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -177,23 +178,25 @@ public sealed partial class ExactActionAdmissionTests
             }
         }
 
-        // Break and restore original Resource provenance in this owned fixture.
-        await GraphSql(connection, """
-            ALTER TABLE resource_management DISABLE TRIGGER USER;
-            UPDATE resource_management SET origin = 'Referenced', authority = 'ConsumptionOnly';
-            ALTER TABLE resource_management ENABLE TRIGGER USER;
-            """);
+        // Break the binding between the admitted management mode and the original operation.
+        await using var original = await contexts.CreateDbContextAsync();
+        var management = await original.ResourceManagement.AsNoTracking().SingleAsync();
+        var fact = ResourceAdmissionFactCodec.Decode(management.AdmissionJson).Fact;
+        var damaged = fact with { Member = fact.Member with { Acquisition = fact.Member.Acquisition with { Mode = (int)ResourceAcquisitionMode.Reference } } };
+        Task SetManagement(ResourceOrigin origin, ResourceLifecycleAuthority authority, string json) =>
+            DurableDeploymentPlanningTests.CorruptImmutableAsync(connection, commit, db =>
+                db.ResourceManagement.Where(item => item.Id == management.Id).ExecuteUpdateAsync(set => set
+                    .SetProperty(item => item.Origin, origin).SetProperty(item => item.Authority, authority)
+                    .SetProperty(item => item.AdmissionJson, json)));
+        await SetManagement(ResourceOrigin.Referenced, ResourceLifecycleAuthority.ConsumptionOnly,
+            System.Text.Json.JsonSerializer.Serialize(damaged, ResourceAdmissionJsonContext.Default.ResourceAdmissionFact));
         try
         {
             await Assert.ThrowsAsync<InvalidDataException>(() => runner.ProgressAsync(deployment, generation, default).AsTask());
         }
         finally
         {
-            await GraphSql(connection, """
-                ALTER TABLE resource_management DISABLE TRIGGER USER;
-                UPDATE resource_management SET origin = 'Provisioned', authority = 'Provisioned';
-                ALTER TABLE resource_management ENABLE TRIGGER USER;
-                """);
+            await SetManagement(management.Origin, management.Authority, management.AdmissionJson);
         }
 
         // The current attempt must belong to this operation and generation.

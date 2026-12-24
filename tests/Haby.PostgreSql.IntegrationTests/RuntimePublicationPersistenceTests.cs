@@ -400,7 +400,21 @@ public sealed partial class DurableDeploymentPlanningTests
             await Copy("application_deployments", projection: " || jsonb_build_object('concurrency_token', 1)");
             await Copy("application_deployment_generations", projection: ownedByHistorical);
             await Copy("change_set_commits", "deployment_plan_commits", ownedByHistorical);
-            foreach (var table in new[] { "generation_stage_checkpoints", "managed_workloads", "durable_create_operations",
+            var checkpoint = await source.GenerationStageCheckpoints.AsNoTracking().SingleAsync();
+            var ready = ResourcesReadyCheckpointCodec.Decode(checkpoint.EvidenceJson);
+            Assert.Empty(ready.Resources);
+            var prior = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                Version = 1, Stage = ResourcesReadyCheckpoint.Stage, ready.Id, Deployment = ready.DeploymentId,
+                ready.Generation, ready.InputFingerprint, ready.ConfirmedAt, Resources = Array.Empty<object>()
+            });
+            await historical.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO generation_stage_checkpoints (deployment_id, generation, stage, confirmed_at, evidence_fingerprint,
+                    evidence_json, format_version, id, input_fingerprint)
+                VALUES ({ready.DeploymentId}, {ready.Generation}, 'ResourcesReady', {ready.ConfirmedAt},
+                    {ResourcesReadyCheckpointCodec.Hash(prior)}, {prior}, 1, {ready.Id}, {ready.InputFingerprint})
+                """);
+            foreach (var table in new[] { "managed_workloads", "durable_create_operations",
                 "durable_create_operation_attempts", "durable_action_intents", "operation_outputs", "owned_objects", "runtime_identity_bindings" })
                 await Copy(table);
             await transaction.CommitAsync();

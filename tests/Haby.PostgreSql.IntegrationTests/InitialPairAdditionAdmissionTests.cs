@@ -12,7 +12,7 @@ public sealed partial class OperatorHostIntegrationTests
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
-    public async Task Initial_pair_with_independent_databases_is_refused_by_Host_without_acceptance_or_external_effects(int extraCount)
+    public async Task Initial_pair_with_independent_databases_plans_exact_actions_without_acceptance_or_external_effects(int extraCount)
     {
         await using var scenario = await ExecutionScenarioAsync();
         var envelope = PostgreSqlPairPlanningTests.Example();
@@ -36,11 +36,27 @@ public sealed partial class OperatorHostIntegrationTests
         };
 
         var planned = await client.CreatePlanAsync(proposal);
-        Assert.Equal(PlanningStatus.PlanInputUnavailable, planned.Status); Assert.Null(planned.Plan);
+        Assert.Equal(PlanningStatus.Planned, planned.Status);
+        Assert.Equal(5 + extraCount, planned.Plan.Operations.Count);
+        Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = planned.Plan.PlanId })).Status);
 
         await using (var verify = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(scenario.Connection).Options))
         {
-            Assert.Empty(await verify.DurablePlans.AsNoTracking().ToArrayAsync());
+            var persisted = Assert.Single(await verify.DurablePlans.AsNoTracking().ToArrayAsync());
+            Assert.Equal(Guid.Parse(planned.Plan.PlanId), persisted.Id);
+            var nodes = Haby.Application.DurableOperationGraphCodec.Decode(persisted.GraphJson).Nodes;
+            Assert.Equal(5 + extraCount, nodes.Count);
+            for (var i = 0; i < extraCount; i++)
+            {
+                var resource = "extra-" + i;
+                var node = Assert.Single(nodes, x => x.ResourceId.Value == resource);
+                var operation = Assert.Single(planned.Plan.Operations, x => x.ResourceId == resource);
+                Assert.Equal(node.Id.Value, operation.OperationId);
+                Assert.Equal(Haby.PostgreSql.PostgreSqlDatabaseCreateAction.RegistrationKey, node.Action);
+                Assert.Empty(node.Dependencies);
+                Assert.Empty(operation.Dependencies);
+            }
+            Assert.Empty(await verify.DeploymentPlanCommits.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.ApplicationDeployments.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
             Assert.Empty(await verify.DurableOperations.AsNoTracking().ToArrayAsync());

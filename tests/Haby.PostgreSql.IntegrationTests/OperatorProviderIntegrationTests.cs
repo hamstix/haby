@@ -134,6 +134,7 @@ public sealed partial class OperatorHostIntegrationTests
         // Missing support is not a startup or metadata failure, and cannot substitute an adapter.
         await using (var host = OperatorHostApplication.Build(args, services =>
         {
+            services.RemoveAll<IDurableActionHandler>().RemoveAll<IDurableActionAdmissionHandler>().RemoveAll<IExternalOperationOutputContract>();
             services.RemoveAll<IProviderDeclarationAdapter>();
             services.RemoveAll<IProviderConfigurationCodec>();
             services.RemoveAll<IProviderPreflightHandler>();

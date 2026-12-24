@@ -218,7 +218,10 @@ public sealed partial class ApplicationGenerationTests
                 ExpectedGeneration = 1
             };
             var result = await client.CreatePlanAsync(proposal);
-            Assert.Contains(result.Status, new[] { PlanningStatus.ConfigurationRefused, PlanningStatus.UnsupportedShape }); Assert.Null(result.Plan);
+            if (fault == "external")
+                Assert.Equal(PlanningStatus.PlanInputUnavailable, result.Status); // The named export has no accepted producer.
+            else Assert.Contains(result.Status, new[] { PlanningStatus.ConfigurationRefused, PlanningStatus.UnsupportedShape });
+            Assert.Null(result.Plan);
         }
         Assert.Equal(history, await ReuseHistory(scenario.Connection));
         await using var verify = Context(scenario.Connection);

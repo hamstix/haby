@@ -336,7 +336,7 @@ public sealed partial class ResourceReferenceKernelTests
                 { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation });
                 Assert.True(ready.Status == GenerationExecutionStatus.ResourcesReady, $"{acquisition} Execute {ready.Status}");
                 await ApplyWorkloadAsync(accepted.Commit);
-                await VerifyDeliveryAsync(accepted.Commit, 1);
+                var originalPublication = await VerifyDeliveryAsync(accepted.Commit, 1, null);
 
                 var initial = await ReadLocalAttemptsAsync(accepted.Commit);
                 Assert.NotEmpty(initial);
@@ -371,7 +371,7 @@ public sealed partial class ResourceReferenceKernelTests
                 { DeploymentId = updated.Commit.DeploymentId, Generation = updated.Commit.Generation });
                 Assert.True(updateExecution.Status == GenerationExecutionStatus.ResourcesReady, $"{acquisition} Update Execute {updateExecution.Status}");
                 await ApplyWorkloadAsync(updated.Commit);
-                await VerifyDeliveryAsync(updated.Commit, 2);
+                await VerifyDeliveryAsync(updated.Commit, 2, originalPublication);
                 Assert.Equal(initial, await ReadLocalAttemptsAsync(accepted.Commit));
                 Assert.Equal(1, workload!.CreateWrites());
                 Assert.Equal(1, workload.UpdateWrites());
@@ -405,7 +405,7 @@ public sealed partial class ResourceReferenceKernelTests
                         .OrderBy(x => x.AttemptId).Select(x => x.AttemptId).ToArrayAsync();
                 }
 
-                async Task VerifyDeliveryAsync(DurableCommitSummary commit, int reviews)
+                async Task<CompletionPublication> VerifyDeliveryAsync(DurableCommitSummary commit, int reviews, CompletionPublication? previous)
                 {
                     await using var verify = await factory.CreateDbContextAsync();
                     var deploymentId = Guid.Parse(commit.DeploymentId);
@@ -419,7 +419,19 @@ public sealed partial class ResourceReferenceKernelTests
                     Assert.True(submission.WorkloadStage.HasAppliedGeneration);
                     Assert.Equal(commit.Generation, submission.WorkloadStage.AppliedGeneration);
                     var proof = await InitialRetirementCompletion.RequireProofAsync(verify, generation, default);
-                    var publication = Assert.Single(proof.Publications);
+                    CompletionPublication publication;
+                    if (previous is not null && !refreshExport)
+                    {
+                        Assert.Empty(proof.Publications);
+                        var update = DurableOperationGraphCodec.Decode(generation.GraphJson).WorkloadUpdate!.Document;
+                        Assert.True(Assert.Single(update.Members).RetainsDelivery);
+                        Assert.Empty(update.ObsoletePublications);
+                        var retained = Assert.Single(update.RetainedPublications);
+                        Assert.Equal(previous, new CompletionPublication(retained.Permission, retained.Binding, retained.Revision,
+                            retained.PermissionToken, retained.BindingToken, retained.Request, retained.Receipt, retained.ReceiptHash));
+                        publication = previous;
+                    }
+                    else publication = Assert.Single(proof.Publications);
                     var binding = await verify.RuntimeIdentityBindings.AsNoTracking().SingleAsync(x => x.Id == publication.Binding);
                     var accountRow = await verify.OwnedObjects.AsNoTracking().SingleAsync(x =>
                         x.ManagedWorkloadId == binding.ManagedWorkloadId && x.Role == RuntimeIdentityCodec.Role);
@@ -461,6 +473,7 @@ public sealed partial class ResourceReferenceKernelTests
                         Assert.True((string?)await query.ExecuteScalarAsync() == localDatabase, "Local credentials must authenticate to the owned database.");
                     }
                     finally { own.Password = null; exported.Password = null; }
+                    return publication;
                 }
             }
             var plan = await client.CreatePlanAsync(Proposal(consumer));

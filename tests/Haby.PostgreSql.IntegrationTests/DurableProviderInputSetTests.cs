@@ -20,14 +20,13 @@ public sealed partial class DurableDeploymentPlanningTests
     {
         var setup = await PrepareCommitAsync();
         var historicalChange = Guid.CreateVersion7();
-        await using (var arrange = Services(setup.Connection, setup.Time))
-        {
-            await using var db = await arrange.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
-            // Only empty durable history crosses Down. Populate the actual previous schema
-            // afterward to prove both startup and direct migration guard the format boundary.
-            await db.GetService<IMigrator>().MigrateAsync("20261111200023_AddPlacementSelections");
-        }
-        await using (var arrange = new NpgsqlConnection(setup.Connection))
+        var historical = await NewDatabaseAsync();
+        await using (var sourceServices = Services(setup.Connection, setup.Time))
+        await using (var source = await sourceServices.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+        await using (var arrange = Services(historical, setup.Time))
+        await using (var db = await arrange.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+            await HistoricalCatalog.SeedAsync(source, db, "20261111200023_AddPlacementSelections");
+        await using (var arrange = new NpgsqlConnection(historical))
         {
             await arrange.OpenAsync();
             await using var insert = new NpgsqlCommand("""
@@ -50,7 +49,7 @@ public sealed partial class DurableDeploymentPlanningTests
             insert.Parameters.AddWithValue("fingerprint", "v3:" + new string('A', 64));
             await insert.ExecuteNonQueryAsync();
         }
-        await using (var act = Services(setup.Connection, setup.Time))
+        await using (var act = Services(historical, setup.Time))
         {
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() => act.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
             Assert.Contains("fresh catalog", error.Message);
@@ -58,7 +57,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var direct = await Assert.ThrowsAsync<PostgresException>(() => db.GetService<IMigrator>().MigrateAsync());
             Assert.Equal(PostgresErrorCodes.RaiseException, direct.SqlState);
         }
-        await using var verify = new NpgsqlConnection(setup.Connection);
+        await using var verify = new NpgsqlConnection(historical);
         await verify.OpenAsync();
         Assert.Equal(28L, await new NpgsqlCommand("SELECT count(*) FROM \"__EFMigrationsHistory\"", verify).ExecuteScalarAsync());
         Assert.Equal(1L, await new NpgsqlCommand("SELECT count(*) FROM deployment_plans", verify).ExecuteScalarAsync());
@@ -197,7 +196,7 @@ public sealed partial class DurableDeploymentPlanningTests
         resources["other"] = resources["db"]!.DeepClone();
         resources["other"]!["providerRef"] = "postgresql.secondary";
         resources["other"]!["properties"]!["name"] = "other_db";
-        DurablePlan saved;
+        DurablePlan saved, admitted;
         ProviderAliasBinding secondary;
         await using (var arrange = Services(setup.Connection, setup.Time))
         {
@@ -212,8 +211,8 @@ public sealed partial class DurableDeploymentPlanningTests
                 arrange.GetRequiredService<IManifestImportStore>(), Catalog, setup.Time).ExecuteAsync(Encoding.UTF8.GetBytes(envelope.ToJsonString()), "tester"));
             var revision = (await arrange.GetRequiredService<IManifestRevisionQuery>().FindAsync(imported.ManifestRevisionRef))!;
             var planner = arrange.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
-            Assert.Equal(DurablePlanStatus.UnsupportedShape, (await planner.CreateDirectPlanAsync(setup.Environment, revision.Reference,
-                new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Status);
+            admitted = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(setup.Environment, revision.Reference,
+                new DeploymentPrecondition.ExpectedAbsence(), "tester", [], default, mode: DeploymentAdmissionMode.ResourceOnly)).Plan);
             var entries = revision.Declaration.Spec.Resources.Select(r =>
             {
                 var binding = r.Key.Value == "db" ? setup.First : secondary;
@@ -257,6 +256,10 @@ public sealed partial class DurableDeploymentPlanningTests
         await using (var act = Services(setup.Connection, setup.Time))
         {
             var planner = act.GetRequiredService<IDurableDeploymentPlanner>();
+            var actual = Assert.IsType<DurablePlan>(await planner.FindPlanAsync(admitted.Id, default));
+            Assert.Equal(admitted.Inputs, actual.Inputs);
+            Assert.Equal(DurablePlanCurrentStatus.Current, await planner.CheckPlanAsync(admitted.Id, default));
+            Assert.Equal(2, actual.Graph.Nodes.Count);
             var read = await planner.FindPlanAsync(saved.Id, default);
             Assert.NotNull(read);
             Assert.Equal(saved.Inputs, read.Inputs);
@@ -272,7 +275,7 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         await using var verifyServices = Services(setup.Connection, setup.Time);
         await using var verify = await verifyServices.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
-        Assert.Single(await verify.DurablePlans.AsNoTracking().ToArrayAsync());
+        Assert.Equal(new[] { admitted.Id.ToString(), saved.Id.ToString() }.Order(), (await verify.DurablePlans.AsNoTracking().Select(row => row.Id).ToArrayAsync()).Select(id => id.ToString()).Order());
         Assert.Empty(await verify.DeploymentGenerations.AsNoTracking().ToArrayAsync());
         Assert.Empty(await verify.DurableOperations.AsNoTracking().ToArrayAsync());
         Assert.Empty(await verify.ResourceManagement.AsNoTracking().ToArrayAsync());

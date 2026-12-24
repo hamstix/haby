@@ -186,9 +186,19 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
             Assert.False(await journal.TryRecordSuccessAsync(key, attempt, DateTimeOffset.UtcNow, default));
             operation = (await journal.FindAsync(key, default))!;
         }
-        await using (var corruption = Services(connection, boundary))
-        await using (var db = await corruption.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await db.Database.ExecuteSqlRawAsync("UPDATE resource_management SET origin = 'Provisioned', authority = 'Provisioned'");
+        await using (var read = Services(connection, boundary))
+        {
+            await using var catalog = await read.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+            var row = await catalog.ResourceManagement.AsNoTracking().SingleAsync(x => x.Resource == "existing");
+            var fact = ResourceAdmissionFactCodec.Decode(row.AdmissionJson).Fact;
+            var damaged = fact with { Member = fact.Member with { Acquisition = fact.Member.Acquisition with { Mode = (int)ResourceAcquisitionMode.Provision } } };
+            var json = JsonSerializer.Serialize(damaged, ResourceAdmissionJsonContext.Default.ResourceAdmissionFact);
+            await DurableDeploymentPlanningTests.CorruptImmutableAsync(connection, committed, db =>
+                db.ResourceManagement.Where(item => item.Id == row.Id).ExecuteUpdateAsync(set => set
+                    .SetProperty(item => item.Origin, ResourceOrigin.Provisioned)
+                    .SetProperty(item => item.Authority, ResourceLifecycleAuthority.Provisioned)
+                    .SetProperty(item => item.AdmissionJson, json)));
+        }
         await using (var restart = Services(connection, boundary))
         {
             var outcome = await restart.GetRequiredService<IResourceObservationAcceptance>().CompleteAsync(new(
@@ -215,11 +225,10 @@ public sealed partial class ResourceImportAuthorityTests(CatalogServerFixture fi
             var (committed, revision, environment) = await PrepareImportAsync(connection, boundary);
             await using (var execute = Services(connection, boundary))
                 Assert.Null((await execute.GetRequiredService<DurableGenerationRunner>().RunAsync(committed.DeploymentId, committed.Generation, default)).StopOutcome);
-            await using (var corruption = Services(connection, boundary))
-            await using (var db = await corruption.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-                await db.Database.ExecuteSqlRawAsync(missingOutput
-                    ? "DELETE FROM operation_outputs"
-                    : "UPDATE durable_create_operation_attempts SET dispatched_at = NULL");
+            await DurableDeploymentPlanningTests.CorruptImmutableAsync(connection, committed, db =>
+                db.Database.ExecuteSqlRawAsync(missingOutput
+                    ? "DELETE FROM operation_outputs WHERE operation_id = 'verify-existing'"
+                    : "UPDATE durable_create_operation_attempts SET dispatched_at = NULL WHERE operation_id = 'verify-existing'"));
             await using (var restart = Services(connection, boundary))
             {
                 var next = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await Import(restart, "v2")).ManifestRevisionRef;

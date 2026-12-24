@@ -33,7 +33,13 @@ public sealed partial class DurableDeploymentPlanningTests
         var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var publication = Publications(services, identity);
         var request = Assert.Single(await publication.PreparationRequestsAsync(scenario.Commit, "tester", default));
-        var original = (await new PostgreSqlRuntimeIdentityStore(factory, IdentityActions(services, identity)).ReadAsync(prepared.Binding!.Value, default))!;
+        var valid = new NoAuthenticationDocuments();
+        var checkedFactory = new AuthenticationContextFactory(new DbContextOptionsBuilder<ManifestCatalogDbContext>()
+            .UseNpgsql(scenario.Connection).AddInterceptors(valid).Options);
+        var original = (await new PostgreSqlRuntimeIdentityStore(checkedFactory, IdentityActions(services, identity)).ReadAsync(prepared.Binding!.Value, default))!;
+        Assert.True(valid.Commands > 0);
+        Assert.Equal(0, valid.DocumentQueries);
+        Assert.Equal(0, valid.ApplicationPayloadQueries);
         Assert.True(baseline.OwnsCatalog(scenario.Connection), "Corruption requires this case's owned catalog.");
         await using (var connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(scenario.Connection) { Pooling = false }.ConnectionString))
         {
@@ -64,12 +70,11 @@ public sealed partial class DurableDeploymentPlanningTests
         IDbContextFactory<ManifestCatalogDbContext> oldFactory = new AuthenticationContextFactory(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(scenario.Connection).AddInterceptors(oldOracle).Options);
         await using (var counterfactual = await oldFactory.CreateDbContextAsync())
         {
-            var metadata = await DurableAggregateCompletion.InspectMetadataAsync(counterfactual,
+            // Direct continuity now checks payload metadata during inspection itself.
+            await Assert.ThrowsAsync<AuthenticationMaterialQueryException>(() => DurableAggregateCompletion.InspectMetadataAsync(counterfactual,
                 Guid.Parse(scenario.Commit.DeploymentId.ToString()), scenario.Commit.Generation.Value,
                 services.GetServices<IExternalOperationOutputContract>(), services.GetServices<IProviderConfigurationCodec>(), default,
-                services.GetRequiredService<DurableActionAdmission>(), internalResourceStage: true);
-            Assert.NotNull(metadata); Assert.NotEmpty(metadata.Credentials);
-            await Assert.ThrowsAsync<AuthenticationMaterialQueryException>(() => DurableAggregateCompletion.CheckCredentialMetadataAsync(counterfactual, metadata, default));
+                services.GetRequiredService<DurableActionAdmission>(), internalResourceStage: true));
             Assert.Equal(1, oldOracle.ApplicationPayloadQueries);
         }
 

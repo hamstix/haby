@@ -15,6 +15,22 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class ApplicationGenerationTests
 {
+    // Keep the duplicate columns consistent with the admission envelope so readers see the intended broken link.
+    private static async Task DamageManagementAsync(Scenario scenario, string resource, Func<ResourceAdmissionFact, ResourceAdmissionFact> damage)
+    {
+        await using var read = Context(scenario.Connection);
+        var deployment = Guid.Parse(scenario.Commit.DeploymentId.ToString());
+        var row = await read.ResourceManagement.AsNoTracking().SingleAsync(x => x.Deployment == deployment && x.Resource == resource);
+        var fact = damage(ResourceAdmissionFactCodec.Decode(row.AdmissionJson).Fact);
+        var json = System.Text.Json.JsonSerializer.Serialize(fact, ResourceAdmissionJsonContext.Default.ResourceAdmissionFact);
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(scenario.Connection, scenario.Commit, db =>
+            db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE resource_management SET id = {fact.Management}, source_generation = {fact.Generation},
+                    environment_record_id = {fact.Environment}, resource_local_id = {fact.Member.Acquisition.Resource},
+                    admission_json = {json} WHERE id = {row.Id}
+                """));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -26,9 +42,9 @@ public sealed partial class ApplicationGenerationTests
         await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host); using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var revision = await ImportUpdate(client, mixed ? MixedEnvelope(scenario, 2, "mixed_stale_" + Guid.NewGuid().ToString("N")) : UpdateEnvelope(scenario, 2)); var plan = await UpdatePlan(client, revision, 1, created: mixed ? 1 : 0);
-        await Sql(scenario.Connection, "SET session_replication_role = replica; " + (continuityChange
-            ? "UPDATE resource_management SET id = '00000000-0000-0000-0000-000000000158' WHERE resource_local_id = 'app-login'"
-            : "DELETE FROM operation_outputs WHERE operation_id = 'app-login-access'"));
+        if (continuityChange)
+            await DamageManagementAsync(scenario, "app-login", fact => fact with { Management = Guid.Parse("00000000-0000-0000-0000-000000000158"u8) });
+        else await Sql(scenario.Connection, "SET session_replication_role = replica; DELETE FROM operation_outputs WHERE operation_id = 'app-login-access'");
         var history = await ReuseHistory(scenario.Connection);
         var result = await client.CommitPlanAsync(new() { PlanId = plan.PlanId });
         // Both mutations invalidate the saved checkpoint before the later stale-plan comparison.
@@ -165,10 +181,13 @@ public sealed partial class ApplicationGenerationTests
         var revision = await ImportUpdate(client, UpdateEnvelope(scenario, 2));
         DurablePlanSummary? plan = afterCommit ? await UpdatePlan(client, revision, 1) : null;
         if (plan is not null) Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
-        await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
+        if (fault == "foreign-management")
+            await DamageManagementAsync(scenario, "app-login", fact => fact with { Environment = Guid.Parse("00000000-0000-0000-0000-000000000001"u8) });
+        else if (fault == "missing-source")
+            await DamageManagementAsync(scenario, "app-login", fact => fact with { Generation = 999 });
+        else await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
         {
             "missing-management" => "DELETE FROM resource_management WHERE resource_local_id = 'app-login'",
-            "foreign-management" => "UPDATE resource_management SET environment_record_id = '00000000-0000-0000-0000-000000000001' WHERE resource_local_id = 'app-login'",
             "missing-output" or "missing-registration-and-output" => "DELETE FROM operation_outputs WHERE operation_id = 'app-login-access'",
             "corrupt-output" => "UPDATE operation_outputs SET payload = '{}' WHERE operation_id = 'app-login-access'",
             "missing-attempt" => "DELETE FROM durable_create_operation_attempts WHERE operation_id = 'app-login-access'",
@@ -176,7 +195,6 @@ public sealed partial class ApplicationGenerationTests
             "foreign-secret" => "UPDATE secrets SET application_record_id = '00000000-0000-0000-0000-000000000001' WHERE resource_local_id = 'app-login'",
             "wrong-contract" => "UPDATE operation_outputs SET output_contract = 'sample.wrong-output/v1' WHERE operation_id = 'app-login-access'",
             "missing-slot" => "DELETE FROM generated_credential_slots",
-            "missing-source" => "UPDATE resource_management SET source_generation = 999 WHERE resource_local_id = 'app-login'",
             "corrupt-material" => "UPDATE secret_payloads SET bytes = decode(repeat('00', 43), 'hex') WHERE secret_version_id IN (SELECT version_id FROM generated_credential_slots)",
             _ => "DELETE FROM secret_payloads WHERE secret_version_id IN (SELECT version_id FROM generated_credential_slots)"
         }));

@@ -122,13 +122,9 @@ public sealed partial class SharedReferenceDeliveryTests
                 .RevokeAsync(Scope(scenario, SharedCredentialUse.SystemAccess), "system-revoker", default));
         foreach (var application in new[] { first, peer })
             foreach (var component in application.Grants.Keys) await Delivery(application, component, true);
-        await using (var services = Services(scenario.Connection, scenario.Boundary))
-        await using (var db = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-        {
-            var owner = Guid.Parse(first.Grants["api"].Grant.Document.Revision.ApplicationRecordId.ToString());
-            // Trusted test-only maintenance simulates an inactive association without adding a removal API.
-            Assert.Equal(1, await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM resource_management_heads WHERE application_record_id = {owner} AND resource_local_id = {"left"}"));
-        }
+        var owner = Guid.Parse(first.Grants["api"].Grant.Document.Revision.ApplicationRecordId.ToString());
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(scenario.Connection, first.Commit, db =>
+            db.ResourceManagementHeads.Where(row => row.Application == owner && row.Resource == "left").ExecuteDeleteAsync());
         await Delivery(first, "api", false);
         await Delivery(first, "worker", true);
         await Delivery(peer, "api", true);

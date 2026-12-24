@@ -64,7 +64,9 @@ public sealed partial class ApplicationGenerationTests
         var history = await ReuseHistory(scenario.Connection); var oid = await DatabaseOid(name);
         await using var restarted = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"], services =>
         {
-            foreach (var registration in services.Where(s => s.ServiceType == typeof(IDurableActionAdmissionHandler)).ToArray()) services.Remove(registration);
+            foreach (var registration in services.Where(s => s.ServiceType == typeof(IDurableActionAdmissionHandler) &&
+                (s.ImplementationType == typeof(PostgreSqlDatabaseCreateAdmission) || s.ImplementationInstance is PostgreSqlPairResourceAdmission)).ToArray())
+                services.Remove(registration);
             var database = new PostgreSqlDatabaseCreateAdmission(); var login = new PostgreSqlPairResourceAdmission(PostgreSqlApplicationLoginContract.Id);
             services.AddSingleton<IDurableActionAdmissionHandler>(missing == "database-retention" ? new WithoutRetentionPolicy(database) : database);
             services.AddSingleton<IDurableActionAdmissionHandler>(missing == "login-retention" ? new WithoutRetentionPolicy(login) : login);
@@ -125,6 +127,7 @@ public sealed partial class ApplicationGenerationTests
             probe = probe with { Accepted = await RefusalAcceptedState(scenario.Connection) };
         }
         var history = await ReuseHistory(scenario.Connection); var identity = await ExternalIdentity(scenario); var oid = await DatabaseOid(name);
+        if (fault == "provider") await BindOtherProvider(scenario, host.Services);
         if (fault == "provider-revision")
         {
             var inputs = scenario.Plan.Inputs; var providers = host.Services.GetRequiredService<IProviderConfigurationStore>();
@@ -236,10 +239,11 @@ public sealed partial class ApplicationGenerationTests
             var plan = await RetentionPlan(scenario, client, name, 3, 2, true, false);
             Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         }
-        await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
+        if (fault == "source")
+            await DamageManagementAsync(scenario, "login-b", fact => fact with { Generation = 1 });
+        else await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
         {
             "role-reservation" => "DELETE FROM provider_resource_reservations WHERE resource_local_id = 'login-b'",
-            "source" => "UPDATE resource_management SET source_generation = 1 WHERE resource_local_id = 'login-b'",
             "slot" => "DELETE FROM generated_credential_slots WHERE resource_local_id = 'login-b'",
             "purpose" => "UPDATE secrets SET owner = 'Environment', purpose = 'ProviderAdministrator', application_record_id = NULL, resource_local_id = NULL WHERE id IN (SELECT secret_id FROM generated_credential_slots WHERE resource_local_id = 'login-b')",
             "material" => "DELETE FROM secret_payloads WHERE secret_version_id IN (SELECT version_id FROM generated_credential_slots WHERE resource_local_id = 'login-b')",

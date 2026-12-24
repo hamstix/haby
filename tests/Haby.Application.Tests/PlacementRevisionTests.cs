@@ -56,6 +56,13 @@ public sealed class PlacementRevisionTests
         Assert.Equal(int.MaxValue, accepted.Revision);
         Assert.Contains("\"revision\":2147483647", accepted.Payload);
         Assert.Equal(int.MaxValue, KubernetesPlacementCodec.ToTyped(accepted).Reference.Revision);
+        var registry = new PlacementCodecs([codec]);
+        Assert.Equal(accepted, registry.Decode(Encoding.UTF8.GetBytes(source)));
+        foreach (var invalid in new[] { "0", "-1", "1.5", "2147483648", "1e90", "1.00000000000000000000000000000000001", "\"1\"" })
+        {
+            var bytes = Encoding.UTF8.GetBytes(PlacementSamples.Minimal.Replace("\"revision\":1", "\"revision\":" + invalid));
+            Assert.Equal("contract.json", Assert.Throws<PlacementDeclarationException>(() => registry.Decode(bytes)).Code);
+        }
     }
 
     [Theory]

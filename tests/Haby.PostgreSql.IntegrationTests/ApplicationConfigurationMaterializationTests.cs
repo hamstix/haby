@@ -225,11 +225,8 @@ public sealed partial class ApplicationConfigurationTests(HostPostgreSqlFixture 
         var replacement = decoded with { Metadata = decoded.Metadata with { Actor = new string('\uFFFF', length) } };
         var payload = ConfigurationDocumentCodec.Encode(replacement); var fingerprint = ConfigurationDocumentCodec.Fingerprint(payload);
         // Controlled fixture corruption with a consistent codec hash, not a production mutation API.
-        await using (var arrange = Context(scenario.Connection))
-        {
-            await arrange.Database.ExecuteSqlRawAsync("SET session_replication_role = replica");
-            await arrange.Database.ExecuteSqlInterpolatedAsync($"UPDATE configuration_document_revisions SET payload = {payload}, fingerprint = {fingerprint} WHERE id = {row.Id}");
-        }
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(scenario.Connection, scenario.Commit, db =>
+            db.Database.ExecuteSqlInterpolatedAsync($"UPDATE configuration_document_revisions SET payload = {payload}, fingerprint = {fingerprint} WHERE id = {row.Id}"));
         var reply = await client.MaterializeApplicationConfigurationAsync(BatchRequest(scenario, true));
         Assert.Equal(allowed ? BatchStatus.Succeeded : BatchStatus.InputCorrupt, reply.Status);
         await using var verify = Context(scenario.Connection);

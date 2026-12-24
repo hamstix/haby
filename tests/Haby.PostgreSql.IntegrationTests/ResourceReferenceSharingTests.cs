@@ -298,12 +298,9 @@ public sealed partial class ResourceReferenceKernelTests
             peerReceipt = (await receipts.FindAsync(Operation(peer, "referenced-first"), default))!.Id;
             Assert.Null(await ReadAsync(act, peer, owner: new(first.Environment, first.Plan.Inputs.Revision.ApplicationRecordId, Referenced)));
         }
-        await using (var services = Services(connection, boundary))
-        await using (var db = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-        {
-            var application = Guid.Parse(first.Plan.Inputs.Revision.ApplicationRecordId.ToString());
-            await db.ResourceManagementHeads.Where(x => x.Application == application).ExecuteDeleteAsync();
-        }
+        var application = Guid.Parse(first.Plan.Inputs.Revision.ApplicationRecordId.ToString());
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(connection, first.Commit, db =>
+            db.ResourceManagementHeads.Where(x => x.Application == application).ExecuteDeleteAsync());
         await using (var restart = Services(connection, boundary))
         {
             Assert.Null(await ReadAsync(restart, first)); Assert.NotNull(await ReadAsync(restart, peer));

@@ -148,9 +148,26 @@ public sealed partial class OperatorHostIntegrationTests
         }
         await using (var downgrade = ProfileContext(connection))
         {
+            await Assert.ThrowsAsync<NotSupportedException>(() => downgrade.Database.MigrateAsync(predecessor));
+            Assert.Equal(5, await downgrade.ProfileRevisions.CountAsync());
+        }
+        // Exercise the named-variant guard at its own boundary, before the later forward-only cutover.
+        await using (var downgrade = ProfileContext(await NewDatabaseAsync()))
+        {
+            const string variants = "20261217074234_PersistProfileVariantNames";
+            await downgrade.Database.MigrateAsync(variants);
+            var named = Haby.Manifest.ProfilePayloadParser.ParseProfile(Bytes(Definition("layout", 3, "debug"))).Declaration!;
+            await downgrade.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO configuration_profile_revisions
+                    (profile_id, revision, variant, model_version, snapshot_format_version, snapshot, actor_id, imported_at)
+                VALUES ('layout', 3, 'debug', {ProfileSnapshotCodec.ModelVersion}, {ProfileSnapshotCodec.FormatVersion},
+                    {ProfileSnapshotCodec.Encode(named)}, 'operator', {DateTimeOffset.UnixEpoch})
+                """);
             var refusal = await Assert.ThrowsAsync<PostgresException>(() => downgrade.Database.MigrateAsync(predecessor));
             Assert.Equal(PostgresErrorCodes.RaiseException, refusal.SqlState);
-            Assert.Equal(5, await downgrade.ProfileRevisions.CountAsync());
+            Assert.Equal("Named Profile revisions prevent this catalog downgrade.", refusal.MessageText);
+            Assert.Equal(variants, (await downgrade.Database.GetAppliedMigrationsAsync()).Last());
+            Assert.Equal("debug", await downgrade.ProfileRevisions.Select(row => row.Variant).SingleAsync());
         }
         await using (var host = await ProfileHost(args, logs))
         {

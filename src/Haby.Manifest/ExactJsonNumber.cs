@@ -16,33 +16,7 @@ public readonly struct ExactJsonNumber : IEquatable<ExactJsonNumber>
     private ExactJsonNumber(string rawText)
     {
         RawText = rawText;
-        var unsigned = rawText.AsSpan();
-        var negative = false;
-        if (unsigned[0] == '-')
-        {
-            negative = true;
-            unsigned = unsigned[1..];
-        }
-
-        var e = unsigned.IndexOfAny('e', 'E');
-        var significand = e < 0 ? unsigned : unsigned[..e];
-        var exponent = e < 0 ? BigInteger.Zero : BigInteger.Parse(unsigned[(e + 1)..], System.Globalization.CultureInfo.InvariantCulture);
-        var dot = significand.IndexOf('.');
-        if (dot >= 0)
-            exponent -= significand.Length - dot - 1;
-
-        var digits = significand.ToString().Replace(".", "", StringComparison.Ordinal).TrimStart('0');
-        if (digits.Length == 0)
-        {
-            _coefficient = "0";
-            _exponent = BigInteger.Zero;
-            return;
-        }
-
-        var significantLength = digits.TrimEnd('0').Length;
-        exponent += digits.Length - significantLength;
-        _coefficient = (negative ? "-" : "") + digits[..significantLength];
-        _exponent = exponent;
+        (_coefficient, _exponent) = JsonNumberParts.Normalize(rawText);
     }
 
     public string RawText { get; }
