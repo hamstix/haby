@@ -10,12 +10,13 @@ using Xunit;
 
 namespace Haby.PostgreSql.IntegrationTests;
 
-public sealed class RuntimeDeliveryHostTests
+[Collection("Catalog database group")]
+public sealed class RuntimeDeliveryHostTests(CatalogServerFixture fixture) : CatalogTestCase(fixture)
 {
     [Fact]
     public async Task Developer_pull_requires_its_own_credentials_before_looking_up_any_configuration()
     {
-        await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=Host=localhost",
+        await using var host = await OperatorHostApplication.BuildMigratedAsync(["--Haby:PostgreSql:ConnectionString=" + await CreateDatabaseAsync("startup_"),
             "--Haby:Port=0", "--Haby:Tls:Enabled=false"]);
         await host.StartAsync();
         try
@@ -33,8 +34,8 @@ public sealed class RuntimeDeliveryHostTests
     public async Task Runtime_admission_exhaustion_has_one_closed_temporary_reason_on_the_generated_wire()
     {
         var waiting = new WaitingRuntimeTrust();
-        await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=Host=localhost", "--Haby:Port=0", "--Haby:Tls:Enabled=false",
-            "--Haby:RuntimeDelivery:RequestTimeoutSeconds=30", "--Haby:RuntimeDelivery:MaxConcurrentRequests=1"], services => services.AddSingleton<IRuntimeIdentityStore>(waiting));
+        await using var host = await OperatorHostApplication.BuildComposedMigratedAsync(["--Haby:PostgreSql:ConnectionString=" + await CreateDatabaseAsync("startup_"), "--Haby:Port=0", "--Haby:Tls:Enabled=false",
+            "--Haby:RuntimeDelivery:RequestTimeoutSeconds=30", "--Haby:RuntimeDelivery:MaxConcurrentRequests=1"], (services, _) => services.AddSingleton<IRuntimeIdentityStore>(waiting));
         await host.StartAsync();
         try
         {
@@ -181,7 +182,7 @@ public sealed class RuntimeDeliveryHostTests
     public async Task Runtime_invalid_revision_is_Unauthenticated_before_identity_artifact_or_material_access(string shape)
     {
         var access = new InvalidRevisionAccess();
-        await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=Host=localhost", "--Haby:Port=0", "--Haby:Tls:Enabled=false"], services =>
+        await using var host = await OperatorHostApplication.BuildComposedMigratedAsync(["--Haby:PostgreSql:ConnectionString=" + await CreateDatabaseAsync("startup_"), "--Haby:Port=0", "--Haby:Tls:Enabled=false"], (services, _) =>
         {
             services.AddSingleton<IRuntimeIdentityStore>(access);
             services.AddSingleton<IRuntimeConfigurationStore>(access);
@@ -211,8 +212,8 @@ public sealed class RuntimeDeliveryHostTests
     public async Task Runtime_request_cap_and_caller_deadline_cancel_the_same_authentication_lifetime(string mode)
     {
         var waiting = new WaitingRuntimeTrust();
-        await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=Host=localhost", "--Haby:Port=0", "--Haby:Tls:Enabled=false",
-            "--Haby:RuntimeDelivery:RequestTimeoutSeconds=1", "--Haby:RuntimeDelivery:MaxConcurrentRequests=1"], services => services.AddSingleton<IRuntimeIdentityStore>(waiting));
+        await using var host = await OperatorHostApplication.BuildComposedMigratedAsync(["--Haby:PostgreSql:ConnectionString=" + await CreateDatabaseAsync("startup_"), "--Haby:Port=0", "--Haby:Tls:Enabled=false",
+            "--Haby:RuntimeDelivery:RequestTimeoutSeconds=1", "--Haby:RuntimeDelivery:MaxConcurrentRequests=1"], (services, _) => services.AddSingleton<IRuntimeIdentityStore>(waiting));
         Assert.Same(waiting, host.Services.GetRequiredService<IRuntimeIdentityStore>());
         Assert.NotNull(host.Services.GetRequiredService<RuntimeAuthentication>());
         Assert.NotNull(host.Services.GetRequiredService<DeliverRuntimeConfiguration>());

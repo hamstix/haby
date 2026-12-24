@@ -12,7 +12,8 @@ using Xunit;
 
 namespace Haby.PostgreSql.IntegrationTests;
 
-public sealed class OperatorHostConfigurationTests
+[Collection("Catalog database group")]
+public sealed class OperatorHostConfigurationTests(CatalogServerFixture fixture) : CatalogTestCase(fixture)
 {
     [Fact]
     public async Task Runtime_authentication_is_one_internal_host_composition_with_validated_nondefaults()
@@ -68,8 +69,8 @@ public sealed class OperatorHostConfigurationTests
         await File.WriteAllBytesAsync(path, certificate.Export(X509ContentType.Pfx, "test-only"));
         try
         {
-            await using var app = OperatorHostApplication.Build(
-                ["--Haby:PostgreSql:ConnectionString=Host=localhost", "--Haby:Port=0",
+            await using var app = await OperatorHostApplication.BuildMigratedAsync(
+                ["--Haby:PostgreSql:ConnectionString=" + await CreateDatabaseAsync("startup_"), "--Haby:Port=0",
                     "--Haby:Tls:CertificatePath=" + path, "--Haby:Tls:CertificatePassword=test-only",
                     "--urls=http://0.0.0.0:7443"]);
             await app.StartAsync();
@@ -87,8 +88,8 @@ public sealed class OperatorHostConfigurationTests
         Grpc.Core.StatusCode? observed = null;
         await HostFailureDiagnostics.RunAsync(async defer =>
         {
-            var app = OperatorHostApplication.Build(
-                ["--Haby:PostgreSql:ConnectionString=Host=localhost", "--Haby:Port=0", "--Haby:Tls:Enabled=false"]);
+            var app = await OperatorHostApplication.BuildMigratedAsync(
+                ["--Haby:PostgreSql:ConnectionString=" + await CreateDatabaseAsync("startup_"), "--Haby:Port=0", "--Haby:Tls:Enabled=false"]);
             defer(app.DisposeAsync);
             phase = HostFailurePhase.Start;
             await app.StartAsync();

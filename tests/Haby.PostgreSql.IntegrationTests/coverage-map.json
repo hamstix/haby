@@ -474,11 +474,11 @@
       "responsibilities": [
         "Operator/E2E"
       ],
-      "isolation": "none",
+      "isolation": "case-database-group-server",
       "baselineCases": 0,
       "gate": "postgresql-integration",
       "requirements": {
-        "caseOwnedCatalog": false,
+        "caseOwnedCatalog": true,
         "globalRoleSensitive": false,
         "serverSettings": false,
         "globalClientLogging": false,
@@ -520,11 +520,11 @@
       "responsibilities": [
         "Operator/E2E"
       ],
-      "isolation": "none",
+      "isolation": "case-database-group-server",
       "baselineCases": 5,
       "gate": "postgresql-integration",
       "requirements": {
-        "caseOwnedCatalog": false,
+        "caseOwnedCatalog": true,
         "globalRoleSensitive": false,
         "serverSettings": false,
         "globalClientLogging": false,
