@@ -100,7 +100,7 @@ then verify Scale against the same history and width controls.
 | --- | --- | --- |
 | 1 | [#455](https://github.com/hamstix/haby/issues/455) Bounded generation verification | Verify current state and direct dependencies without replaying completed history. Measure per-RPC cost across equivalent updates before resuming #425. |
 | 2 | [#425](https://github.com/hamstix/haby/issues/425) Stop, Start, Restart and Scale | Save live desired replicas once. Update at zero, allow external migrations and explicitly resume the updated version with the same stop reference. |
-| 3 | [#456](https://github.com/hamstix/haby/issues/456) First development build | Immediately after #455 and #425, verify and distribute matching Host, CLI tools, schema, notes and checksums as GitHub Actions artifacts. |
+| 3 | [#456](https://github.com/hamstix/haby/issues/456) First development build | Verify Linux and Windows x64 server and tool archives, then publish selected development builds as GitHub pre-releases and Linux AMD64 images on GHCR. |
 | 4 | [#457](https://github.com/hamstix/haby/issues/457) Orders quickstart | Install the downloaded build, provision a PostgreSQL database and login, verify a real write and read, then update the image and confirm data survives. |
 | 5 | [#458](https://github.com/hamstix/haby/issues/458) Workload labels and selectors | Declare the same labels and selectors for fresh and adopted Workloads. Prove exclusive selection and preserve Service routing. |
 | 6 | [#459](https://github.com/hamstix/haby/issues/459) Explicit Deployment replacement on Adopt | Verify effective Placement and every live Pod input before deletion. Preserve Services and mounted data across a confirmed same-name replacement. |
@@ -136,14 +136,17 @@ Configuration-only integrations need no artificial provisioning effect.
 
 ## Development builds and future releases
 
-[ADR-084](docs/adr/0084-development-builds.md) authorizes development
-artifacts only. No public alpha is scheduled. The catalog and contracts
-can change between builds under [ADR-033](docs/adr/0033-development-compatibility-and-catalog-resets.md).
-The first build does not depend on Orders. Subsequent builds include the
-example once available. The website links to the verified source revision.
+[ADR-084](docs/adr/0084-development-builds.md) covers explicitly selected
+development builds. Publish four archives, a build manifest and checksums
+through GitHub Releases as pre-releases. Distribute the matching Linux
+image through GHCR. The website hosts installation instructions and one
+current Application schema. The first build can precede both the website
+and Orders. Include Orders once available and link to its verified revision.
 
-Revisit a GitHub prerelease separately after #457, #422, #424, #426 and
-#427, with exact release and installation qualification.
+The catalog and contracts can change between builds under
+[ADR-033](docs/adr/0033-development-compatibility-and-catalog-resets.md).
+No public alpha is scheduled. Revisit it separately after #457, #422, #424,
+#426 and #427, with exact release and installation qualification.
 
 ## Release requirements and deferred work
 

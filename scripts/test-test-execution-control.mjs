@@ -8,6 +8,23 @@ import { peerFailure,reconcile,execute } from './test-execution-control.mjs';
 const repository='example/project', candidate='a'.repeat(40);
 const failed={id:7,run_attempt:1,repository:{full_name:repository},path:'.github/workflows/build.yml',
  event:'pull_request',display_title:`Haby tests ${candidate} merge`,jobs:[{id:9,name:'Native AOT (linux-x64)',status:'completed',conclusion:'failure'}]};
+test('development release tracks only the exact main dispatch, including its mandatory peers',async()=>{
+ const {snapshot}=await import('./test-execution-control.mjs');
+ const time='2026-12-24T00:00:00Z';
+ const own={...failed,path:'.github/workflows/development-build.yml',display_title:'Haby tests '+candidate+' release',
+   run_started_at:time,updated_at:time,event:'workflow_dispatch',head_branch:'main',head_sha:candidate};
+ const workflow=readFileSync(new URL('../.github/workflows/development-build.yml',import.meta.url),'utf8');
+ assert.ok(workflow.includes('run-name: Haby tests ${{ github.sha }} release'));
+ const check=run=>snapshot(repository,'test',candidate,run.id,async url=>Response.json(
+   url.endsWith('/jobs?per_page=100')?{jobs:run.jobs}:url.includes('created=')?{workflow_runs:[run]}:run));
+ assert.equal(peerFailure(repository,candidate,await check(own)).jobId,9);
+ for(const change of [{head_branch:'other'},{head_sha:'b'.repeat(40)},{event:'pull_request'},
+   {path:'.github/workflows/not-development-build.yml'},{display_title:'Haby tests '+candidate+' merge'}]){
+   const wrong={...own,...change};
+   await assert.rejects(check(wrong));
+   assert.equal(peerFailure(repository,candidate,[wrong]),null);
+ }
+});
 test('terminal same-repository/candidate mandatory failure or timeout only',()=>{
  for(const conclusion of ['failure','timed_out']) assert(peerFailure(repository,candidate,[{...failed,jobs:[{...failed.jobs[0],conclusion}]}]));
  for(const delta of [{repository:{full_name:'else/project'}},{display_title:`Haby tests ${'b'.repeat(40)} merge`},

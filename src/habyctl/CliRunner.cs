@@ -1,5 +1,6 @@
 using Haby.Cli.Commands.Manifest;
 using System.CommandLine;
+using System.Reflection;
 
 namespace Haby.Cli;
 
@@ -83,7 +84,14 @@ internal sealed partial class CliApplication(
     {
         Initialize();
         ValidateTree(_root!);
-        if (VersionOnly(args)) { output.WriteLine(typeof(CliApplication).Assembly.GetName().Version); return Success; }
+        if (VersionOnly(args))
+        {
+            var assembly = typeof(CliApplication).Assembly;
+            var stamp = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            output.WriteLine(stamp?.StartsWith("0.0.0-dev.", StringComparison.Ordinal) == true
+                ? stamp : assembly.GetName().Version?.ToString());
+            return Success;
+        }
         _parsed = _root!.Parse(args);
         if (_parsed.Errors.Count > 0)
         { error.WriteLine("Invalid command syntax."); WriteHelp(_parsed.CommandResult.Command, error); return UsageError; }
