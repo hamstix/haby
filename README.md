@@ -1,4 +1,4 @@
-# Haby
+# <img src="docs/assets/haby-mark.svg" width="48" height="48" alt="" align="absmiddle"> Haby
 
 ## What is Haby?
 
