@@ -53,7 +53,7 @@ public sealed partial class DeploymentKernel
             if (verifyAdoption is null) await RequireRuntimeAccount(client, intent, budget.Token);
             while (true)
             {
-                var current = await Read(client, intent, budget.Token);
+                var current = await Read(client, intent, budget.Token, intent.AdoptsObject);
                 if (intent.ExpectedUid is null)
                 {
                     if (current is not null) return new(KernelOutcome.Conflict, "occupied-name", writes);
@@ -71,7 +71,7 @@ public sealed partial class DeploymentKernel
                 if (intent.AdoptsObject) DeploymentObjects.Unmanaged(current, intent);
                 else DeploymentObjects.Ownership(current, intent);
                 Need(DeploymentObjects.String(current, "metadata", "uid") == intent.ExpectedUid, "uid-conflict");
-                DeploymentObjects.Matches(current, intent.LastConfirmed!);
+                DeploymentObjects.MatchesPreimage(current, intent);
                 if (verifyAdoption is not null) await verifyAdoption(client, budget.Token);
                 if (intent.StopReference is not null && !await NoAutoscaler(client, intent, limits, budget.Token))
                     return new(KernelOutcome.Conflict, "maintenance-autoscaler", writes);
@@ -162,9 +162,16 @@ public sealed partial class DeploymentKernel
         catch (HttpOperationException error) when (error.Response?.StatusCode == HttpStatusCode.NotFound)
         { throw new WorkloadContractException("runtime-account-missing"); }
     }
-    private static async Task<System.Text.Json.Nodes.JsonObject?> Read(k8s.Kubernetes client, DeploymentIntent i, CancellationToken token)
+    private static async Task<System.Text.Json.Nodes.JsonObject?> Read(k8s.Kubernetes client, DeploymentIntent i, CancellationToken token,
+        bool unmanagedAdoption = false)
     {
-        try { using var response = await client.AppsV1.ReadNamespacedDeploymentWithHttpMessagesAsync(i.Name, i.Namespace, cancellationToken: token); return DeploymentObjects.Read(response.Body); }
+        try
+        {
+            if (unmanagedAdoption && i.LastConfirmed!.Probes is not { Startup: null, Liveness: null, Readiness: null })
+                return (await DeploymentObjects.ReadAdoptionAsync(client, i.Name, i.Namespace, i.LastConfirmed.Container, token)).Preimage;
+            using var response = await client.AppsV1.ReadNamespacedDeploymentWithHttpMessagesAsync(i.Name, i.Namespace, cancellationToken: token);
+            return DeploymentObjects.Read(response.Body);
+        }
         catch (HttpOperationException error) when (error.Response?.StatusCode == HttpStatusCode.NotFound) { return null; }
     }
     private static PatchRejectionShape ClassifyOtherPatchRejection(string? content)

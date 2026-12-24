@@ -11,6 +11,31 @@ namespace Haby.Kubernetes;
 internal static class DeploymentObjects
 {
     internal static JsonObject Read(V1Deployment deployment) => JsonNode.Parse(KubernetesJson.Serialize(deployment))!.AsObject();
+    // The SDK's IntOrString serializes "8080" as 8080. Keep wire types for the adopted
+    // main container's probes and ports, without changing SDK handling of other fields.
+    internal static async Task<(V1Deployment Deployment, JsonObject Preimage)> ReadAdoptionAsync(k8s.Kubernetes client,
+        string name, string scope, string container, CancellationToken token)
+    {
+        using var response = await client.CustomObjects.GetNamespacedCustomObjectWithHttpMessagesAsync<System.Text.Json.JsonElement>(
+            "apps", "v1", scope, "deployments", name, cancellationToken: token);
+        var json = response.Body.GetRawText();
+        var deployment = KubernetesJson.Deserialize<V1Deployment>(json);
+        var body = Read(deployment);
+        var wire = JsonNode.Parse(json, documentOptions: new() { AllowDuplicateProperties = false });
+        var raw = At(wire!, "spec", "template", "spec", "containers") as JsonArray;
+        var containers = At(body, "spec", "template", "spec", "containers") as JsonArray;
+        Need(raw is not null && containers is not null && raw.Count == containers.Count, "container-identity");
+        for (var index = 0; index < containers.Count; index++)
+        {
+            var current = String(containers[index]!, "name");
+            Need(raw[index] is JsonObject && String(raw[index]!, "name") == current, "container-identity");
+            if (current != container) continue;
+            foreach (var field in new[] { "ports", "startupProbe", "livenessProbe", "readinessProbe" })
+                if (raw[index]![field] is { } value) containers[index]![field] = value.DeepClone();
+        }
+        return (deployment, body);
+    }
+
     internal static string Pointer(string value) => value.Replace("~", "~0", StringComparison.Ordinal).Replace("/", "~1", StringComparison.Ordinal);
     private static JsonObject Labels(DeploymentIntent i) => new() { [OwnerKey] = i.Owner.ToString("N"), [ManagedKey] = i.ManagedWorkload.ToString("N") };
     private static JsonObject Markers(DeploymentIntent i) => new() { [OperationKey] = i.Operation.ToString("N"), [GenerationKey] = i.TargetGeneration.ToString(CultureInfo.InvariantCulture) };
@@ -104,7 +129,13 @@ internal static class DeploymentObjects
         Need(KubernetesAdoptionPlanning.SelectorHash(labels) == selector && labels.All(pair => template?[pair.Key]?.GetValue<string>() == pair.Value) &&
             Reserved.All(key => template?[key] is null), "selector-drift");
     }
-    internal static void Matches(JsonObject obj, DeploymentProjection p)
+    internal static void Matches(JsonObject obj, DeploymentProjection p) => Matches(obj, p, unmanagedAdoption: false);
+
+    internal static void MatchesUnmanagedAdoption(JsonObject obj, DeploymentProjection p) => Matches(obj, p, unmanagedAdoption: true);
+
+    internal static void MatchesPreimage(JsonObject obj, DeploymentIntent intent) => Matches(obj, intent.LastConfirmed!, intent.AdoptsObject);
+
+    private static void Matches(JsonObject obj, DeploymentProjection p, bool unmanagedAdoption)
     {
         Need(At(obj, "spec", "template", "spec", "containers") is JsonArray, "container-identity");
         var containers = (JsonArray)At(obj, "spec", "template", "spec", "containers")!;
@@ -112,7 +143,7 @@ internal static class DeploymentObjects
         var found = containers.Where(c => String(c!, "name") == p.Container).ToArray();
         Need(found.Length == 1 && String(found[0]!, "image") == p.Image, "container-drift");
         DeploymentResources.Matches(found[0]!, p.Resources);
-        DeploymentPortsAndProbes.Matches(found[0]!, p);
+        DeploymentPortsAndProbes.Matches(found[0]!, p, unmanagedAdoption);
         if (p.PodInputs is { } inputs) DeploymentPodInputs.Matches(At(obj, "spec", "template", "spec")!, found[0]!, inputs);
         Need(Number(At(obj, "spec", "replicas"), 1) == p.Replicas && Number(At(obj, "spec", "minReadySeconds"), 0) == p.MinReadySeconds &&
             Number(At(obj, "spec", "progressDeadlineSeconds"), 600) == p.ProgressDeadlineSeconds, "scalar-drift");
@@ -181,7 +212,7 @@ internal static class DeploymentObjects
     internal static JsonArray Patch(JsonObject obj, DeploymentIntent i)
     {
         var old = i.LastConfirmed!; var target = i.Target;
-        Matches(obj, old);
+        MatchesPreimage(obj, i);
         var patch = new JsonArray();
         void Add(string op, string path, JsonNode? value = null)
         {

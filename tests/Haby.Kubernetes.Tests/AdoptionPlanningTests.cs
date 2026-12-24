@@ -369,11 +369,99 @@ public sealed class AdoptionPlanningTests
         Assert.Equal(new[] { "GET" }, occupiedApi.Methods);
     }
 
-    [Fact]
-    public async Task Initial_adoption_applies_image_and_ownership_in_one_patch_and_recovers_read_only()
+    private static EffectiveWorkload ProbeTarget()
     {
-        var workload = Target(true);
-        var original = Deployment();
+        var properties = JsonNode.Parse(PortsAndProbesTests.Properties)!;
+        properties["ports"]!.AsObject().Remove("dns");
+        properties["nameOverride"] = "installed-api";
+        return PreparationTests.Resolve(properties.ToJsonString(), """{"namespace":"test"}""") with { ImageReference = "registry.example/app:v2" };
+    }
+
+    private static JsonNode MainContainer(JsonObject body) => body["spec"]!["template"]!["spec"]!["containers"]![0]!;
+
+    private static JsonObject NumericDeployment()
+    {
+        var body = DeploymentObjects.Read(Deployment());
+        var main = MainContainer(body);
+        main["startupProbe"] = JsonNode.Parse("""{"httpGet":{"path":"/health","port":8080}}"""u8);
+        main["livenessProbe"] = JsonNode.Parse("""{"tcpSocket":{"port":8080},"periodSeconds":10}"""u8);
+        main["readinessProbe"] = JsonNode.Parse("""{"httpGet":{"port":8080,"scheme":"HTTPS","path":"/ready"},"successThreshold":2,"failureThreshold":5}"""u8);
+        return body;
+    }
+
+    private sealed class ResponseStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
+    }
+
+    [Fact]
+    public async Task Adoption_resolves_only_the_expected_main_container_TCP_probe_port()
+    {
+        var workload = ProbeTarget();
+        var body = NumericDeployment();
+        var status = 200;
+        var api = new KernelTests.FakeApi((request, _) =>
+        {
+            Assert.Equal("/apis/apps/v1/namespaces/test/deployments/installed-api", request.RequestUri!.PathAndQuery);
+            if (status != 200) return KernelTests.Reply(status);
+            var stream = new ResponseStream(System.Text.Encoding.UTF8.GetBytes(body.ToJsonString()));
+            var content = new StreamContent(stream);
+            content.Headers.ContentType = new("application/json");
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = content };
+        });
+        using var client = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api);
+        Task<ObservedWorkloadAcquisition> Plan() =>
+            KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, workload, WorkloadAcquisitionMode.AdoptOrCreate, default);
+
+        var observed = await Plan();
+        Assert.Equal("original-deployment", Assert.Single(KubernetesAdoptionObjects.Decode(observed.Proof).Objects).Uid);
+        Assert.Equal(new[] { "GET" }, api.Methods);
+        MainContainer(body)["startupProbe"]!["httpGet"]!["port"] = "web";
+        Assert.Equal(observed.Proof, (await Plan()).Proof);
+
+        Task Reject(Action<JsonNode> change)
+        {
+            body = NumericDeployment();
+            change(MainContainer(body));
+            return Assert.ThrowsAsync<WorkloadContractException>(Plan);
+        }
+        await Reject(c => c["startupProbe"]!["httpGet"]!["port"] = "8080");
+        await Reject(c => c["startupProbe"]!["httpGet"]!["port"] = "other");
+        await Reject(c => c["startupProbe"]!["httpGet"]!["port"] = 8081);
+        await Reject(c => c["ports"]![0]!["protocol"] = "UDP");
+        await Reject(c => c["ports"]![0]!["containerPort"] = 8081);
+        await Reject(c => c["ports"]!.AsArray().Add(c["ports"]![0]!.DeepClone()));
+        await Reject(c => c["ports"]![0]!["name"] = "other");
+        await Reject(c => c["startupProbe"]!["httpGet"]!["path"] = "/wrong");
+        await Reject(c => c["readinessProbe"]!["httpGet"]!["scheme"] = "HTTP");
+        await Reject(c => c["livenessProbe"]!["periodSeconds"] = 11);
+        await Reject(c => c["livenessProbe"]!["tcpSocket"]!["host"] = "other");
+        await Reject(c => c["livenessProbe"] = c["startupProbe"]!.DeepClone());
+        await Reject(c => c["startupProbe"]!["unexpected"] = true);
+        await Reject(c =>
+        {
+            body["spec"]!["template"]!["spec"]!["containers"]![1]!["ports"] = c["ports"]!.DeepClone();
+            c.AsObject().Remove("ports");
+        });
+        var before = api.Methods.Count;
+        status = 403;
+        await Assert.ThrowsAsync<InvalidDataException>(Plan);
+        status = 404;
+        Assert.Equal(AdoptionObjectAction.Create, Assert.Single((await Plan()).Member.Objects).Action);
+        Assert.Equal(before + 2, api.Methods.Count);
+        Assert.All(api.Methods, method => Assert.Equal("GET", method));
+    }
+
+    [Fact]
+    public Task Initial_adoption_applies_image_and_ownership_in_one_patch_and_recovers_read_only() =>
+        VerifyTakeoverAsync(Target(true), Deployment());
+
+    [Fact]
+    public Task Numeric_adoption_writes_named_probes_once_and_rechecks_after_conflict() =>
+        VerifyTakeoverAsync(ProbeTarget(), KubernetesJson.Deserialize<V1Deployment>(NumericDeployment().ToJsonString()));
+
+    private static async Task VerifyTakeoverAsync(EffectiveWorkload workload, V1Deployment original)
+    {
         var projection = DeploymentIntents.ProjectionFor(workload);
         var selector = KubernetesAdoptionPlanning.SelectorHash(original.Spec.Selector.MatchLabels);
         var before = projection with { Image = "registry.example/app:v1", AdoptedSelector = selector, AdoptedAccount = "default" };
@@ -401,11 +489,19 @@ public sealed class AdoptionPlanningTests
             [DeploymentIntents.OperationKey] = intent.Operation.ToString("N")
         };
         accepted.Spec.Template.Spec.Containers[0].Image = target.Image;
+        var response = DeploymentObjects.Read(accepted);
+        var numeric = target.Probes.Startup is not null;
+        if (numeric)
+        {
+            MainContainer(response)["startupProbe"] = DeploymentPortsAndProbes.ProbeJson(target.Probes.Startup!);
+            MainContainer(response)["livenessProbe"] = DeploymentPortsAndProbes.ProbeJson(target.Probes.Liveness!);
+            MainContainer(response)["readinessProbe"] = DeploymentPortsAndProbes.ProbeJson(target.Probes.Readiness!);
+        }
         var dispatched = false;
         var api = new KernelTests.FakeApi((request, _) =>
         {
             if (request.Method == HttpMethod.Get)
-                return KernelTests.Reply(200, DeploymentObjects.Read(dispatched ? accepted : original));
+                return KernelTests.Reply(200, dispatched ? response : DeploymentObjects.Read(original));
             dispatched = true;
             return KernelTests.Reply(500);
         });
@@ -424,7 +520,7 @@ public sealed class AdoptionPlanningTests
         Assert.DoesNotContain(patch, item => (string?)item!["path"] == "/spec/template/spec/serviceAccountName");
 
         var reloaded = DeploymentIntents.Decode(DeploymentIntents.Encode(intent));
-        var recoveryApi = new KernelTests.FakeApi((_, _) => KernelTests.Reply(200, DeploymentObjects.Read(accepted)));
+        var recoveryApi = new KernelTests.FakeApi((_, _) => KernelTests.Reply(200, response));
         var restarted = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
             new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, recoveryApi))));
         var observed = await restarted.ObserveAsync(reloaded);
@@ -434,6 +530,44 @@ public sealed class AdoptionPlanningTests
         Assert.Equal(0, observed.WriteDispatches);
         Assert.Equal(new[] { "GET", "PATCH" }, api.Methods);
         Assert.Equal(new[] { "GET" }, recoveryApi.Methods);
+
+        if (!numeric) return;
+        foreach (var (slot, action) in new[] { ("startupProbe", "httpGet"), ("livenessProbe", "tcpSocket"), ("readinessProbe", "httpGet") })
+        {
+            var operation = Assert.Single(patch, item => (string?)item!["path"] == "/spec/template/spec/containers/0/" + slot);
+            Assert.Equal("web", (string?)operation!["value"]![action]!["port"]);
+        }
+        var raw = NumericDeployment();
+        var originalBytes = raw.ToJsonString();
+        DeploymentObjects.Patch(raw, intent);
+        Assert.Equal(originalBytes, raw.ToJsonString());
+        foreach (var literal in new[] { "8080.0", "8.08e3", "\"8080\"" })
+        {
+            var nonInteger = NumericDeployment();
+            MainContainer(nonInteger)["startupProbe"]!["httpGet"]!["port"] = JsonNode.Parse(literal);
+            Assert.Throws<WorkloadContractException>(() => DeploymentObjects.Patch(nonInteger, intent));
+        }
+        var changed = NumericDeployment();
+        changed["metadata"]!["resourceVersion"] = "2";
+        MainContainer(changed)["startupProbe"]!["httpGet"]!["port"] = "8080";
+        var reads = 0;
+        var conflict = new KernelTests.FakeApi((request, _) => request.Method != HttpMethod.Get
+            ? KernelTests.PositiveTestRejection() : KernelTests.Reply(200, ++reads == 1 ? raw : changed));
+        var retry = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
+            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, conflict))));
+        Assert.Equal(KernelOutcome.Conflict, (await retry.ExecuteAsync(intent)).Outcome);
+        Assert.Equal(new[] { "GET", "PATCH", "GET" }, conflict.Methods);
+
+        MainContainer(response)["livenessProbe"]!["tcpSocket"]!["port"] = 8080;
+        Assert.Throws<WorkloadContractException>(() => DeploymentObjects.Receipt(response, intent, ConfirmationSource.Response));
+        var update = intent with { AdoptsObject = false, TargetGeneration = 2, LastConfirmed = target };
+        Assert.Throws<WorkloadContractException>(() => DeploymentObjects.Patch(response, update));
+        Assert.Equal(RolloutOutcome.Conflict, DeploymentReadiness.Evaluate(response, intent, observed.Receipt).Outcome);
+        var drift = new KernelTests.FakeApi((_, _) => KernelTests.Reply(200, response));
+        var reader = new DeploymentKernel(intent.Binding, _ => ValueTask.FromResult(new KernelClient(
+            new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, drift))));
+        Assert.Equal(KernelOutcome.NotConfirmed, (await reader.ObserveAsync(intent)).Outcome);
+        Assert.Equal(new[] { "GET" }, drift.Methods);
     }
 
     private static void AssertDeliveryPatch()
