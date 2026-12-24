@@ -1,0 +1,254 @@
+name: Development build
+run-name: Haby tests ${{ github.sha }} release
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Exact current main commit (40 lowercase hex digits)
+        required: true
+        type: string
+      publish:
+        description: Publish a GitHub pre-release and GHCR version and dev tags after verification
+        required: true
+        type: boolean
+        default: false
+      first_package:
+        description: I independently confirmed ghcr.io/hamstix/haby does not exist
+        type: boolean
+        default: false
+
+concurrency:
+  group: haby-development-distribution
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+env:
+  VERSION: 0.0.0-dev.${{ github.run_number }}.${{ github.run_attempt }}
+  SELECTED: ${{ inputs.source }}
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require an explicit selection of current main
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            if (owner !== 'hamstix' || repo !== 'haby' || context.ref !== 'refs/heads/main' ||
+                context.eventName !== 'workflow_dispatch' || context.sha !== process.env.SELECTED ||
+                (await github.rest.git.getRef({ owner, repo, ref: 'heads/main' })).data.object.sha !== context.sha ||
+                !['maintain','admin'].includes((await github.rest.repos.getCollaboratorPermissionLevel(
+                  { owner, repo, username: context.actor })).data.role_name))
+              throw Error('Current main and maintainer selection required');
+
+  build:
+    needs: select
+    uses: ./.github/workflows/build.yml
+    with:
+      candidate: ${{ github.sha }}
+      purpose: release
+  api:
+    needs: select
+    uses: ./.github/workflows/kubernetes-qualification.yml
+    with:
+      candidate: ${{ github.sha }}
+  workloads:
+    needs: select
+    uses: ./.github/workflows/kubernetes-deployment-kernel.yml
+    with:
+      candidate: ${{ github.sha }}
+
+  qualify:
+    needs: [build, api, workloads]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: evidence
+          pattern: '{fast-inventory-*,native-inventory-*,postgresql-timing-*,operator-composition-sample-*,kubernetes-*}'
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { assertJobs, validateEvidence, artifactNames, readArtifacts } = await import(
+              process.env.GITHUB_WORKSPACE + '/scripts/final-qualification.mjs');
+            const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
+            const identity = { merge: context.sha };
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt,
+              { ...context.repo, run_id: context.runId, attempt_number: attempt, per_page: 100 });
+            assertJobs(jobs);
+            const plan = JSON.parse(require('fs').readFileSync('tests/Haby.PostgreSql.IntegrationTests/suite-gate-map.json'));
+            const gates = validateEvidence(identity, plan, readArtifacts('evidence', artifactNames(identity, attempt)),
+              attempt, null, 'release', context.runId);
+            await core.summary.addCodeBlock(JSON.stringify(gates), 'json').write();
+
+  binaries:
+    needs: select
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: linux-x64 }
+          - { os: windows-2025, target: win-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - if: runner.os == 'Linux'
+        run: bash scripts/ensure-native-aot-prerequisites.sh
+      - shell: pwsh
+        run: ./scripts/publish-development-binaries.ps1 -Source $env:GITHUB_SHA -Version $env:VERSION -Target ${{ matrix.target }} -Output output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: development-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: output/archives/
+          if-no-files-found: error
+
+  bundle:
+    needs: binaries
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+      checksums: ${{ steps.seal.outputs.checksums }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node --test scripts/development-build.test.mjs scripts/development-publication.test.mjs
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: development-*-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          merge-multiple: true
+          path: assets
+      - uses: docker/setup-buildx-action@v3
+      - id: image
+        run: bash scripts/development-image.sh build
+      - id: seal
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          node scripts/development-build.mjs seal assets
+          echo "checksums=$(sha256sum assets/checksums.sha256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: assets/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: image.tar
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verifier-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            scripts/development-build.mjs
+            scripts/verify-development-host.mjs
+            scripts/development-image.sh
+          if-no-files-found: error
+
+  verify:
+    needs: bundle
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: linux-x64 }
+          - { os: windows-2025, target: win-x64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      IMAGE_DIGEST: ${{ needs.bundle.outputs.digest }}
+      CHECKSUMS: ${{ needs.bundle.outputs.checksums }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: assets
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verifier-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verifier
+      - name: Check downloaded bytes and start the extracted server
+        shell: pwsh
+        run: |
+          if ((Get-FileHash assets/checksums.sha256).Hash -ne $env:CHECKSUMS) { throw 'Checksum list changed' }
+          node verifier/development-build.mjs verify assets
+          if ($LASTEXITCODE) { throw 'Invalid manifest' }
+          node verifier/development-build.mjs extract assets ${{ matrix.target }} .
+          if ($LASTEXITCODE) { throw 'Invalid archive' }
+          $bin = if ($IsWindows) { $env:PGBIN } else { pg_config --bindir }
+          if (!$bin) { throw 'PostgreSQL binaries missing' }
+          node verifier/verify-development-host.mjs $env:VERSION $bin
+      - if: runner.os == 'Linux'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: image-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: runner.os == 'Linux'
+        run: bash verifier/development-image.sh verify
+
+  publish:
+    needs: [qualify, bundle, verify]
+    if: inputs.publish && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE_DIGEST: ${{ needs.bundle.outputs.digest }}
+      CHECKSUMS: ${{ needs.bundle.outputs.checksums }}
+      PUBLISH: ${{ inputs.publish }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: assets
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: image-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Require exact current selection and unused release identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skopeo --version
+          node scripts/development-publication.mjs
+          node scripts/development-build.mjs verify assets
+          echo "$CHECKSUMS  assets/checksums.sha256" | sha256sum -c -
+          test "sha256:$(skopeo inspect --raw oci-archive:image.tar | sha256sum | cut -d' ' -f1)" = "$IMAGE_DIGEST"
+          git ls-remote --tags origin "refs/tags/v$VERSION" > tag.txt
+          test ! -s tag.txt
+      - name: Require an unused version or confirmed first package
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        env:
+          FIRST_PACKAGE: ${{ inputs.first_package }}
+        with:
+          script: |
+            const params = { org:'hamstix', package_type:'container', package_name:'haby' };
+            let found = true;
+            try { await github.request('GET /orgs/{org}/packages/{package_type}/{package_name}', params); }
+            catch (e) {
+              if (e.status !== 404 || process.env.FIRST_PACKAGE !== 'true') throw e;
+              found = false;
+            }
+            if (found && process.env.FIRST_PACKAGE === 'true') throw Error('Package already exists');
+            const versions = found ? await github.paginate('GET /orgs/{org}/packages/{package_type}/{package_name}/versions',
+              { ...params, per_page: 100 }) : [];
+            const { checkTags } = await import(process.env.GITHUB_WORKSPACE + '/scripts/development-publication.mjs');
+            if (found && !versions.length) throw Error('Package history unavailable');
+            checkTags(versions.map(v => v.metadata.container.tags), process.env.VERSION);
+      - name: Publish verified pre-release, promote dev last
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-development.sh

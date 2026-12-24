@@ -8,12 +8,18 @@ const mandatory = new Set(['validate','Native AOT (win-x64)','Native AOT (linux-
   'owned-infrastructure','qualification','configured-deployment','configured-history','configured-update',
   'configured-staged','configured-direct','configured-previous','configured-document','durable-actions','deployment-kernel']);
 const title = /^Haby tests ([0-9a-f]{40}) (merge|release|block|nightly|infrastructure)$/;
+function knownWorkflow(run, candidate) {
+  if (run.path === '.github/workflows/development-build.yml')
+    return run.event === 'workflow_dispatch' && run.head_branch === 'main' && run.head_sha === candidate &&
+      run.display_title === 'Haby tests ' + candidate + ' release';
+  return workflows.has((run.path ?? '').split('/').pop());
+}
 export function peerFailure(repository, candidate, runs) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^[0-9a-f]{40}$/.test(candidate)) throw new Error('Invalid coordination identity.');
   for (const run of runs) {
     const match = title.exec(run.display_title ?? '');
     if (run.repository?.full_name !== repository || !match || match[1] !== candidate || match[2] === 'nightly' ||
-      !workflows.has((run.path ?? '').split('/').pop()) || !['pull_request','workflow_dispatch'].includes(run.event) ||
+      !knownWorkflow(run, candidate) || !['pull_request','workflow_dispatch'].includes(run.event) ||
       !Number.isSafeInteger(run.id) || !Number.isSafeInteger(run.run_attempt)) continue;
     for (const job of run.jobs ?? []) {
       const name = job.name?.replace(/^(build|api|workloads|regression) \/ /,'');
@@ -72,7 +78,7 @@ export async function snapshot(repository, token, candidate, runId, fetcher = fe
   const own = await get('own-run',`actions/runs/${runId}`);
   const ownTitle = title.exec(own.display_title ?? '');
   if (own.repository?.full_name !== repository || !ownTitle || ownTitle[1] !== candidate ||
-    ownTitle[2] === 'nightly' || !workflows.has((own.path ?? '').split('/').pop())) throw peerSnapshotError('own-run-identity');
+    ownTitle[2] === 'nightly' || !knownWorkflow(own, candidate)) throw peerSnapshotError('own-run-identity');
   const earliest = new Date(new Date(own.run_started_at).getTime()-165*60000).toISOString();
   const data = await get('run-inventory','actions/runs?per_page=100&created='+encodeURIComponent('>='+earliest));
   if (data.total_count > 100) throw peerSnapshotError('run-inventory-limit');
@@ -80,7 +86,7 @@ export async function snapshot(repository, token, candidate, runId, fetcher = fe
     const match = title.exec(run.display_title ?? '');
     return match && match[1] === candidate && match[2] !== 'nightly' &&
       new Date(run.updated_at) >= new Date(own.run_started_at) &&
-      workflows.has((run.path ?? '').split('/').pop());
+      knownWorkflow(run, candidate);
   });
   const runs = [];
   for (const run of recent) {

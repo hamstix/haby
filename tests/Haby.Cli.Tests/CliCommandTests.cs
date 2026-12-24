@@ -533,7 +533,7 @@ public sealed class CliCommandTests
         Assert.Equal(0, await Create(factory, output, error, null).RunAsync(
             ["--version", "--config", "missing.yaml", "-o", "json"]));
         Assert.Equal(0, factory.Created);
-        Assert.False(output.ToString().TrimStart().StartsWith('{'));
+        Assert.Equal(typeof(CliApplication).Assembly.GetName().Version!.ToString(), output.ToString().Trim());
         Assert.Equal("", error.ToString());
     }
 
