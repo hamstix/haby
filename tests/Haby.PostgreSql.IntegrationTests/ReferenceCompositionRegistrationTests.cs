@@ -2,6 +2,7 @@ using Haby.Application;
 using Haby.Domain;
 using Haby.Manifest;
 using Haby.Operator.Host;
+using Haby.PostgreSql;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -40,6 +41,9 @@ public sealed partial class OperatorHostCompositionTests
             Assert.Same(probe, registry.Find(probe.Key));
             Assert.Same(probe, registry.Find(probe.Key.Admission));
             Assert.True(app.Services.GetRequiredService<ManifestContractCatalog>().TryGet(PostgreSqlDatabaseContract.Id, out _));
+            var stock = PostgreSqlExistingPairContracts.DatabaseFor(ResourceAcquisitionMode.Reference);
+            Assert.Equal(stock, registry.Find(stock.Admission)?.Key);
+            Assert.IsType<PostgreSqlExistingPairAction>(registry.Find(stock));
             Assert.False(owned.Disposed);
             await RequireNotListeningAsync(port);
         }
@@ -49,11 +53,16 @@ public sealed partial class OperatorHostCompositionTests
     private static void ReferenceRegistrations(IServiceCollection services, AsyncResource owned, string missing)
     {
         services.AddSingleton(_ => owned);
+        services.AddSingleton<FakeEvidence>();
+        services.AddSingleton<IProviderPreflightHandler, CredentialFakePreflight>();
+        services.AddSingleton<CredentialSampleCodec>();
+        services.AddSingleton<IProviderConfigurationCodec>(p => p.GetRequiredService<CredentialSampleCodec>());
+        services.AddSingleton<IProviderDeclarationAdapter, CredentialSampleAdapter>();
         services.AddSingleton(p =>
         {
             p.GetRequiredService<AsyncResource>();
             var provider = p.GetServices<IProviderDeclarationAdapter>().Single(x =>
-                x.Key.ImplementationId == PostgreSqlDatabaseCheckpointCapability.ImplementationId).Key;
+                x is CredentialSampleAdapter).Key;
             return new RegistrationProbe(new(new(PostgreSqlDatabaseContract.Id, provider) { Mode = ResourceAcquisitionMode.Reference },
                 OperationContractId.Create("test.reference-registration/v1")));
         });

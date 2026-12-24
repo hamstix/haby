@@ -159,9 +159,13 @@ public sealed partial class SharedReferenceDeliveryTests
         foreach (var request in requests) Assert.Equal(RuntimePublicationOutcome.Published, (await publication.ApplyAsync(request, default)).Receipt.Outcome);
         using var admission = new RuntimeAuthenticationAdmission(new(), TimeProvider.System);
         var authenticator = new ExactRuntimeIdentity();
-        var runtime = new DeliverRuntimeConfiguration(new(new PostgreSqlRuntimeIdentityStore(contexts, actions), [authenticator], admission, TimeProvider.System),
-            new PostgreSqlRuntimeConfigurationStore(contexts), new(services.GetRequiredService<ISecretStore>(), services.GetRequiredService<ConfigurationRenderingCatalog>(),
-                services.GetServices<IConfigurationResolutionBinding>(), services.GetRequiredService<IConfigurationApplicationAuthorization>()));
+        var identitiesStore = new PostgreSqlRuntimeIdentityStore(contexts, actions);
+        var authentication = new RuntimeAuthentication(identitiesStore, [authenticator], admission, TimeProvider.System);
+        var documents = new PostgreSqlRuntimeConfigurationStore(contexts);
+        var materializer = new ConfigurationDeliveryMaterializer(services.GetRequiredService<ISecretStore>(),
+            services.GetRequiredService<ConfigurationRenderingCatalog>(), services.GetServices<IConfigurationResolutionBinding>(),
+            services.GetRequiredService<IConfigurationApplicationAuthorization>());
+        var runtime = new DeliverRuntimeConfiguration(authentication, documents, materializer);
         foreach (var request in requests)
         {
             scenario.Boundary.ResetMaterial();
@@ -173,22 +177,49 @@ public sealed partial class SharedReferenceDeliveryTests
         }
         await using var host = await DeliveryHost(scenario, actions, ordinary: true);
         await RpcDelivery(host, scenario, baselineDocuments, requests, allowed: true, ordinary: true);
-        await using (var maintenance = await contexts.CreateDbContextAsync())
+        var owner = Guid.Parse(imported.ManifestRevisionRef.ApplicationRecordId.ToString());
+        var inFlight = new Dictionary<Guid, RuntimeAuthenticatedContext>();
+        foreach (var request in requests)
         {
-            var owner = Guid.Parse(imported.ManifestRevisionRef.ApplicationRecordId.ToString());
-            // Trusted test-only maintenance; no new removal API or direct caller authority.
-            Assert.Equal(1, await maintenance.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM resource_management_heads WHERE application_record_id = {owner} AND resource_local_id = {"left"}"));
+            var result = await authentication.AuthenticateAsync(request.Binding, Encoding.UTF8.GetBytes(request.Binding.ToString("N")), default);
+            Assert.Equal(RuntimeAuthenticationOutcome.Authenticated, result.Outcome);
+            inFlight.Add(request.Binding, Assert.IsType<RuntimeAuthenticatedContext>(result.Context));
         }
+        ResourceManagementHeadRow left;
+        await using (var read = await contexts.CreateDbContextAsync())
+            left = await read.ResourceManagementHeads.AsNoTracking().SingleAsync(x => x.Application == owner && x.Resource == "left");
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(scenario.Connection, commit, db =>
+            db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM resource_management_heads WHERE application_record_id = {owner} AND resource_local_id = {"left"}"));
         foreach (var request in requests.OrderBy(x => x.Origin!.Component == "worker" ? 0 : 1))
         {
             scenario.Boundary.ResetMaterial();
-            using var own = await runtime.ExecuteAsync(request.Binding, ConfigurationDocumentRevisionId.Parse(request.Revision!.Value.ToString()),
-                Encoding.UTF8.GetBytes(request.Binding.ToString("N")), default);
+            // A new identity lookup requires the complete Resource-only Applied proof.
+            var revision = ConfigurationDocumentRevisionId.Parse(request.Revision!.Value.ToString());
+            await Assert.ThrowsAsync<InvalidDataException>(() => identitiesStore.ReadAsync(request.Binding, default).AsTask());
+            using var own = await runtime.ExecuteAsync(request.Binding, revision, Encoding.UTF8.GetBytes(request.Binding.ToString("N")), default);
+            Assert.Equal(RuntimeDeliveryOutcome.Unauthenticated, own.Outcome);
+            Assert.Equal(0, scenario.Boundary.MaterialReads);
+            Assert.Equal(0, scenario.Boundary.PayloadQueries);
+
+            // A request authenticated before the damage still needs its own active association.
+            var authority = await documents.AuthorizeAsync(inFlight[request.Binding], revision, default);
+            Assert.NotNull(authority);
+            var artifact = await documents.ReadAsync(authority, default);
+            Assert.NotNull(artifact);
+            using var result = await materializer.ExecuteAsync(artifact, default);
             var active = request.Origin!.Component == "worker";
-            Assert.Equal(active ? RuntimeDeliveryOutcome.Delivered : RuntimeDeliveryOutcome.PermissionDenied, own.Outcome);
+            Assert.Equal(active ? ConfigurationDeliveryStatus.Delivered : ConfigurationDeliveryStatus.Denied, result.Status);
             Assert.Equal(active ? 1 : 0, scenario.Boundary.MaterialReads);
             Assert.Equal(active ? 2 : 0, scenario.Boundary.PayloadQueries);
         }
+        await using (var restore = await contexts.CreateDbContextAsync())
+        {
+            Assert.Equal(1, await restore.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO resource_management_heads (environment_record_id, application_record_id, resource_local_id, management_id)
+                VALUES ({left.Environment}, {left.Application}, {left.Resource}, {left.Management})
+                """));
+        }
+        await RpcDelivery(host, scenario, baselineDocuments, requests, allowed: true, ordinary: true);
         Assert.Equal(SharedCredentialRevocationOutcome.Revoked, await services.GetRequiredService<ISharedCredentialAdministration>()
             .RevokeAsync(Scope(scenario, SharedCredentialUse.ApplicationDelivery), "revoker", default));
         await RpcDelivery(host, scenario, baselineDocuments, requests, allowed: false);

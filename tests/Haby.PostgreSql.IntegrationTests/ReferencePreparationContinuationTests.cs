@@ -141,7 +141,7 @@ public sealed partial class HostFailureDiagnosticsTests
             x => x with { Applied = 2 },
             x => x with { Superseded = true },
             x => x with { Fingerprint = "v6:" + new string('1', 64) },
-            x => x with { FormatVersion = 2 },
+            x => x with { FormatVersion = 1 },
             x => x with { Ready = new(Guid.NewGuid(), x.Deployment, x.Generation, x.Fingerprint, x.Ready.ConfirmedAt, x.Ready.Resources) },
             x => x with { Ready = new(x.Ready.Id, x.Deployment, 1, x.Fingerprint, x.Ready.ConfirmedAt, x.Ready.Resources) },
             x => x with { Reused = x.Reused.Select((r, i) => i == 0 ? r with { SourceGeneration = 2 } : r).ToArray() },
@@ -239,7 +239,7 @@ public sealed partial class HostFailureDiagnosticsTests
             Enumerable.Range(0, i == 0 ? 2 : 1).Select(n => new ResourceOperationResult(r.Resource.Value + "-" + n, Guid.Parse(n == 0 ? "66666666-6666-6666-6666-666666666666" : "77777777-7777-7777-7777-777777777777"), 1, null, [])))).ToArray();
         var ready = new ResourcesReadyCheckpoint(Guid.Parse("33333333-3333-3333-3333-333333333333"u8), deployment, accepted.Generation,
             fingerprint, DateTimeOffset.UnixEpoch, originals);
-        return new(deployment, accepted.Generation, accepted.Generation, 1, false, fingerprint, 1, ready, reused, [], ["left", "right"], originals);
+        return new(deployment, accepted.Generation, accepted.Generation, 1, false, fingerprint, ResourcesReadyCheckpoint.FormatVersion, ready, reused, [], ["left", "right"], originals);
     }
 
 }

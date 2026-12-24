@@ -319,18 +319,15 @@ public sealed partial class OperatorHostIntegrationTests
         var client = OperatorTestCredentials.Client(channel);
         Assert.Equal(OperationStatus.DispatchUncertain, (await client.ExecuteOperationAsync(key)).Status);
         var assignment = RecoveryAssignment(await client.InspectProvisionRecoveryAsync(key));
-        // Like the retained-history test, relax only the pilot generation CHECKs in this disposable
-        // catalog to model a later accepted generation. The recovery transaction must still reject it.
+        // Exercise the later-generation pointer with a current-format row and all CHECKs intact.
         await ExecutionSql(scenario.Connection, """
-            ALTER TABLE application_deployments DROP CONSTRAINT "CK_application_deployments_desired_generation";
-            ALTER TABLE application_deployment_generations DROP CONSTRAINT "CK_deployment_generations_first";
             INSERT INTO application_deployment_generations
                 (deployment_id, generation, presence, plan_id,
                  application_record_id, revision_number, environment_record_id,
-                 environment_key, snapshot_format_version, provider_inputs_json, fingerprint, graph_json, configuration_json, accepted_at, actor_id)
+                 environment_key, snapshot_format_version, state_format, provider_inputs_json, fingerprint, graph_json, configuration_json, accepted_at, actor_id)
             SELECT deployment_id, 2, presence, plan_id,
                    application_record_id, revision_number, environment_record_id,
-                   environment_key, snapshot_format_version, provider_inputs_json, fingerprint, graph_json, configuration_json, now(), actor_id
+                   environment_key, snapshot_format_version, state_format, provider_inputs_json, fingerprint, graph_json, configuration_json, now(), actor_id
             FROM application_deployment_generations WHERE generation = 1;
             UPDATE application_deployments SET desired_generation = 2, concurrency_token = concurrency_token + 1;
             """);

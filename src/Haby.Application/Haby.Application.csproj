@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <Compile Include="../Haby.Manifest/JsonNumberParts.cs" Link="JsonNumberParts.cs" />
     <ProjectReference Include="..\Haby.Domain\Haby.Domain.csproj" />
     <ProjectReference Include="..\Haby.Manifest\Haby.Manifest.csproj" />
   </ItemGroup>

@@ -195,6 +195,7 @@ public sealed partial class DurableDeploymentPlanningTests
         long intentTable = 0;
         var payload = "";
         var evidence = "";
+        var historicalConnection = await NewDatabaseAsync();
         var scenario = await InternalScenarioAsync(initialOnly: true, acceptGeneration: async (services, environment, revision) =>
         {
             var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
@@ -242,10 +243,11 @@ public sealed partial class DurableDeploymentPlanningTests
             var clock = Assert.IsType<AdjustableTimeProvider>(services.GetRequiredService<TimeProvider>());
             clock.Advance(TimeSpan.FromHours(25));
             Assert.Equal(1, await planner.CollectExpiredDirectPlansAsync(default));
-            var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
-            await using var catalog = await contexts.CreateDbContextAsync();
-            Assert.Empty(await catalog.DurablePlans.AsNoTracking().ToArrayAsync());
-            await catalog.GetService<IMigrator>().MigrateAsync(targetMigration);
+            await using var source = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+            Assert.Empty(await source.DurablePlans.AsNoTracking().ToArrayAsync());
+            await using var historical = InternalServices(historicalConnection, clock);
+            await using var catalog = await historical.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+            await HistoricalCatalog.SeedAsync(source, catalog, targetMigration);
             migrations = (await catalog.Database.GetAppliedMigrationsAsync()).ToArray();
             Assert.Equal(targetMigration, migrations[^1]);
             intentTable = await catalog.Database.SqlQueryRaw<long>(
@@ -294,7 +296,7 @@ public sealed partial class DurableDeploymentPlanningTests
             return new(plan.Id, deployment, DeploymentGeneration.Create(1), at, plan.ActorId);
         });
 
-        await using var current = InternalServices(scenario.Connection, scenario.Time);
+        await using var current = InternalServices(historicalConnection, scenario.Time);
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             current.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
         Assert.Equal("Superseded Workload identity requires an explicitly initialized fresh catalog; external resources remain unchanged.", failure.Message);
@@ -374,7 +376,8 @@ public sealed partial class DurableDeploymentPlanningTests
     public async Task Prior_configuration_format_requires_fresh_catalog_without_rewriting_applied_generation()
     {
         var prepared = await PrepareCommitAsync(); await using var services = InternalServices(prepared.Connection, prepared.Time);
-        var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using var oldServices = InternalServices(await NewDatabaseAsync(), prepared.Time);
+        var contexts = oldServices.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var envelope = System.Text.Json.Nodes.JsonNode.Parse(Envelope)!;
         var name = "haby211_" + Guid.NewGuid().ToString("N");
         envelope["manifest"]!["metadata"]!["id"] = "upgrade-" + Guid.NewGuid().ToString("N")[..12];
@@ -407,7 +410,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var output = Haby.PostgreSql.PostgreSqlDatabaseOutputContract.Encode(new(name, originalIdentity.Database, originalIdentity.Schema));
 
         // The current direct proposal supplies canonical payloads only. Remove it through
-        // normal expiry before downgrading an empty history. Seed only in the historical schema.
+        // normal expiry and seed only in an independent historical catalog.
         prepared.Time.Advance(TimeSpan.FromHours(25));
         Assert.Equal(1, await planner.CollectExpiredDirectPlansAsync(default));
         var change = Guid.CreateVersion7();
@@ -423,7 +426,8 @@ public sealed partial class DurableDeploymentPlanningTests
         var completedAt = acceptedAt.AddSeconds(1);
         await using (var historical = await contexts.CreateDbContextAsync())
         {
-            await historical.GetService<IMigrator>().MigrateAsync("20261116130234_InitialRetirementCompletion");
+            await using var source = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+            await HistoricalCatalog.SeedAsync(source, historical, "20261116130234_InitialRetirementCompletion");
             await using var transaction = await historical.Database.BeginTransactionAsync();
             await historical.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO deployment_change_sets (id, environment_record_id, application_record_id, revision_number, expected_absence, created_at, actor_id)
@@ -453,7 +457,7 @@ public sealed partial class DurableDeploymentPlanningTests
             await transaction.CommitAsync();
         }
         var before = await ReadMigrationHistory(contexts);
-        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => services.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => oldServices.GetRequiredService<ManifestCatalogMigrationInitializer>().MigrateAsync());
         Assert.Equal("Superseded Resource provenance requires an explicitly initialized fresh catalog; external resources remain unchanged.", refusal.Message);
         await using var verify = await contexts.CreateDbContextAsync();
         Assert.Equal(before, (await verify.Database.GetAppliedMigrationsAsync()).ToArray());

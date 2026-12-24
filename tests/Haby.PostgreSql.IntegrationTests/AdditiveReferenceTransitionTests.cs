@@ -76,8 +76,8 @@ public sealed partial class ResourceReferenceKernelTests
         Assert.Equal(ResourceLifecycleAuthority.ConsumptionOnly, retained.Authority);
         Assert.Equal(1, retained.SourceGeneration);
         var checksBeforeAuthorityDrift = boundary.ReuseChecks;
-        await using (var mutation = await restart.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            await mutation.Database.ExecuteSqlRawAsync("DELETE FROM resource_management_heads");
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(connection, commit, db =>
+            db.ResourceManagementHeads.Where(row => row.Resource == "added").ExecuteDeleteAsync());
         Assert.Equal(ResourceObservationAcceptanceStatus.Existing, (await restart.GetRequiredService<IResourceObservationAcceptance>()
             .CompleteAsync(exactReplay, DateTimeOffset.UtcNow, default)).Status);
         Assert.Equal(checksBeforeAuthorityDrift, boundary.ReuseChecks);
@@ -133,7 +133,14 @@ public sealed partial class ResourceReferenceKernelTests
             requestedAcquisitions: new(requests), mode: DeploymentAdmissionMode.ResourceOnly);
         if (fault is "existing-input" or "missing-capability")
         {
-            Assert.Equal(fault == "existing-input" ? DurablePlanStatus.UnsupportedShape : DurablePlanStatus.ReferenceNotSupported, result.Status);
+            // Losing evidence also invalidates the previously accepted producer, before the new Reference is described.
+            if (fault == "missing-capability")
+            {
+                Assert.NotNull(baseline.Plan.Inputs.Acquisitions.Resource(Referenced).GroupId);
+                Assert.DoesNotContain(services.GetServices<IExternalOperationOutputContract>(),
+                    contract => contract.Producer == Key(ResourceAcquisitionMode.Reference));
+            }
+            Assert.Equal(fault == "existing-input" ? DurablePlanStatus.UnsupportedShape : DurablePlanStatus.ProviderRevisionUnavailable, result.Status);
             Assert.Null(result.Plan);
             await using var catalog = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
             Assert.Equal(Guid.Parse(baseline.Commit.PlanId.ToString()), (await catalog.DurablePlans.AsNoTracking().SingleAsync()).Id);

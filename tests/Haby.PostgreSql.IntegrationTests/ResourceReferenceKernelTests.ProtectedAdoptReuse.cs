@@ -75,8 +75,11 @@ public sealed partial class ResourceReferenceKernelTests
         Assert.NotNull(old); Assert.NotNull(old.ConfirmedReceipt);
         var request = new GenerationRequest { DeploymentId = successor.DeploymentId, Generation = successor.Generation };
         // Missing historical confirmation is never treated as a merely pending current stage.
-        Assert.Equal(1, await catalog.ProtectedApplicationCredentials.Where(row => row.Id == existing.Id)
-            .ExecuteUpdateAsync(set => set.SetProperty(row => row.ConfirmedReceipt, (Guid?)null)));
+        var commit = new DurablePlanCommit(DeploymentPlanId.Parse(source.PlanId.ToString()), ApplicationDeploymentId.Parse(successor.DeploymentId),
+            DeploymentGeneration.Create(source.Generation), source.AcceptedAt, source.ActorId);
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(connection, commit, db =>
+            db.ProtectedApplicationCredentials.Where(row => row.Id == existing.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.ConfirmedReceipt, (Guid?)null)));
         var refused = await client.ExecuteGenerationAsync(request);
         Assert.NotEqual(GenerationExecutionStatus.Succeeded, refused.Status);
         await AssertNoNewEffects();
@@ -91,13 +94,15 @@ public sealed partial class ResourceReferenceKernelTests
         Assert.Equal(stage.InputSlot, slot);
         Assert.NotNull(prepared);
         var missingSlot = ResourceObservationInputsCodec.Encode(prepared)!;
-        Assert.Equal(1, await catalog.DirectPlanImportGroups.Where(row => row.Plan == group.Plan && row.Group == group.Group)
-            .ExecuteUpdateAsync(set => set.SetProperty(row => row.Input, missingSlot)));
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(connection, commit, db =>
+            db.DirectPlanImportGroups.Where(row => row.Plan == group.Plan && row.Group == group.Group)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.Input, missingSlot)));
         refused = await client.ExecuteGenerationAsync(request);
         Assert.NotEqual(GenerationExecutionStatus.Succeeded, refused.Status);
         await AssertNoNewEffects();
-        Assert.Equal(1, await catalog.DirectPlanImportGroups.Where(row => row.Plan == group.Plan && row.Group == group.Group)
-            .ExecuteUpdateAsync(set => set.SetProperty(row => row.Input, group.Input)));
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(connection, commit, db =>
+            db.DirectPlanImportGroups.Where(row => row.Plan == group.Plan && row.Group == group.Group)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.Input, group.Input)));
         // A syntactically valid but unrelated slot must be rejected even in Plaintext,
         // before any read-only observation or external handler can be entered.
         Assert.Equal("Plaintext", await catalog.ProtectedApplicationCredentials.AsNoTracking().Where(row => row.Id == second.Id).Select(row => row.ProtectionFormat).SingleAsync());
@@ -113,8 +118,9 @@ public sealed partial class ResourceReferenceKernelTests
         refused = await client.ExecuteGenerationAsync(request);
         Assert.NotEqual(GenerationExecutionStatus.Succeeded, refused.Status);
         await AssertNoNewEffects();
-        Assert.Equal(1, await catalog.ProtectedApplicationCredentials.Where(row => row.Id == second.Id)
-            .ExecuteUpdateAsync(set => set.SetProperty(row => row.InputSlot, stage.InputSlot)));
+        await DurableDeploymentPlanningTests.CorruptImmutableAsync(connection, commit, db =>
+            db.ProtectedApplicationCredentials.Where(row => row.Id == second.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.InputSlot, stage.InputSlot)));
 
         var owner = await catalog.ProtectedCredentialOwners.AsNoTracking().SingleAsync(row => row.Stage == second.Id);
         Assert.Equal(1, await catalog.ProtectedCredentialOwners.Where(row => row.Stage == second.Id).ExecuteDeleteAsync());

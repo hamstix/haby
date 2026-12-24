@@ -131,11 +131,12 @@ public sealed partial class ApplicationGenerationTests
         else
         {
             Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
-            await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
+            if (fault == "source")
+                await DamageManagementAsync(scenario, "login-b", fact => fact with { Generation = 1 });
+            else await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
             {
                 "key" => "UPDATE operation_outputs SET output_key = 'wrong' WHERE operation_id = 'login-b-access'",
                 "attempt" => "UPDATE durable_create_operation_attempts SET outcome = 'Uncertain' WHERE operation_id = 'login-b-create'",
-                "source" => "UPDATE resource_management SET source_generation = 1 WHERE resource_local_id = 'login-b'",
                 _ => "UPDATE operation_outputs SET payload = jsonb_set(payload::jsonb, '{password}', (SELECT payload::jsonb->'password' FROM operation_outputs WHERE operation_id = 'app-login-access'))::text WHERE operation_id = 'login-b-access'"
             }));
             var revision = await ImportUpdate(client, IndependentEnvelope(scenario, 3, database));

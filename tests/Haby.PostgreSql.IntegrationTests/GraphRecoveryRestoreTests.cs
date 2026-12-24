@@ -63,7 +63,9 @@ public sealed partial class OperatorHostIntegrationTests
     {
         var host = OperatorHostApplication.Build(Arguments(connection ?? scenario.Connection, scenario.CertificatePath), services =>
         {
-            services.RemoveAll<IDurableActionAdmissionHandler>().AddSingleton<IDurableActionAdmissionHandler, DatabaseAndSiblingPlanner>();
+            services.Remove(services.Single(s => s.ServiceType == typeof(IDurableActionAdmissionHandler) &&
+                s.ImplementationType == typeof(PostgreSqlDatabaseCreateAdmission)));
+            services.AddSingleton<IDurableActionAdmissionHandler, DatabaseAndSiblingPlanner>();
             services.AddSingleton(boundary).AddSingleton<IDurableActionHandler, SiblingAction>();
             if (crash) services.AddSingleton<IDurableCreateDispatchFaultHooks>(new ExecutionHooks
             { BeforeSuccess = _ => throw new IOException("Test-only lost confirmation.") });

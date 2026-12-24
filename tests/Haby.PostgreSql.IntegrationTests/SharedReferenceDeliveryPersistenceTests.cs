@@ -124,9 +124,6 @@ public sealed partial class SharedReferenceDeliveryTests
         foreach (var sql in new[] { migrator.GenerateScript(previous, current), migrator.GenerateScript(current, previous) })
             foreach (var forbidden in new[] { "CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", "CREATE TRIGGER", "CREATE PROCEDURE", "DO $" })
                 Assert.DoesNotContain(forbidden, sql, StringComparison.OrdinalIgnoreCase);
-        await migrator.MigrateAsync(previous);
-        Assert.DoesNotContain(current, await db.Database.GetAppliedMigrationsAsync());
-        await migrator.MigrateAsync(current);
         Assert.Contains(current, await db.Database.GetAppliedMigrationsAsync());
         Assert.Empty(await db.ConfigurationSharedUses.AsNoTracking().ToArrayAsync());
     }

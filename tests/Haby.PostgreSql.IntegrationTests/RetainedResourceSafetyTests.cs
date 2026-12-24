@@ -4,6 +4,7 @@ using Haby.Application;
 using Haby.Domain;
 using Haby.Operator.Contracts;
 using Haby.Operator.Host;
+using Haby.Persistence.PostgreSql;
 using Haby.PostgreSql;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -24,6 +25,19 @@ public abstract partial class ApplicationLoginScenario
         public bool ValidateGraph(ResourceOperationInputs inputs, PreparedProviderConfiguration configuration, IReadOnlyList<DurableOperationNode> nodes) => ((IDurableResourcePlanComposer)inner).ValidateGraph(inputs, configuration, nodes);
         public bool CanReuse(ResourceOperationInputs accepted, ResourceOperationInputs target, PreparedProviderConfiguration configuration) => ((IDurableResourceReusePolicy)inner).CanReuse(accepted, target, configuration);
     }
+    private protected static async Task BindOtherProvider(Scenario scenario, IServiceProvider services)
+    {
+        var inputs = scenario.Plan.Inputs;
+        var provider = inputs.Providers.RequireUniformResourceProvider();
+        var store = services.GetRequiredService<IProviderConfigurationStore>();
+        var original = await store.FindRevisionAsync<PostgreSqlProviderConfiguration>(inputs.Environment, provider.Instance, provider.Configuration, default);
+        Assert.NotNull(original);
+        var other = await store.CreateInstanceAsync(inputs.Environment, original.Configuration, default);
+        await store.AddRevisionAsync(inputs.Environment, other, provider.Configuration, original.Configuration, default);
+        Assert.Equal(ProviderAliasChangeOutcome.Changed, (await services.GetRequiredService<IProviderAliasStore>().ChangeAsync(
+            inputs.Environment, ProviderAlias.Create("other.provider"), null, new(other, provider.Configuration), "tester", default)).Outcome);
+    }
+
     private protected async Task EstablishRetained(Scenario scenario, ManifestOperator.ManifestOperatorClient client, string name, int through = 3, bool pair = false)
     {
         for (var generation = 2; generation <= through; generation++)
@@ -88,6 +102,7 @@ public sealed partial class ApplicationGenerationTests
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var name = "retain_refuse_" + Guid.NewGuid().ToString("N");
         await EstablishRetained(scenario, client, name);
+        if (mutation == "provider") await BindOtherProvider(scenario, host.Services);
         if (mutation == "provider-revision")
         {
             var inputs = scenario.Plan.Inputs; var providers = host.Services.GetRequiredService<IProviderConfigurationStore>();
@@ -102,7 +117,7 @@ public sealed partial class ApplicationGenerationTests
             case "name": spec["resources"]!["extra"]!["properties"]!["name"] = name + "_new"; break;
             case "type": spec["resources"]!["extra"] = spec["resources"]!["app-login"]!.DeepClone(); break;
             case "properties": spec["resources"]!["extra"]!["properties"]!["unknown"] = true; break;
-            case "provider": spec["resources"]!["extra"]!["providerRef"] = "another.provider"; break;
+            case "provider": spec["resources"]!["extra"]!["providerRef"] = "other.provider"; break;
             case "delete": spec["resources"]!["extra"]!["lifecycle"] = JsonNode.Parse("""{"deletionPolicy":"delete"}"""u8); break;
             case "different-key": spec["resources"]!["other"] = spec["resources"]!["extra"]!.DeepClone(); spec["resources"]!.AsObject().Remove("extra"); break;
             case "pair-removal": spec["resources"]!.AsObject().Remove("app-login"); spec["components"]!.AsObject().Clear(); break;
@@ -122,7 +137,20 @@ public sealed partial class ApplicationGenerationTests
             Assert.NotNull(revision);
             var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 3 };
             var plan = await client.CreatePlanAsync(proposal);
-            Assert.Null(plan.Plan); Assert.Equal(PlanningStatus.UnsupportedShape, plan.Status);
+            if (mutation == "all-removal")
+            {
+                Assert.Equal(PlanningStatus.Planned, plan.Status);
+                Assert.Empty(plan.Plan.Operations);
+                Assert.Empty(plan.Plan.ReusedResources);
+                Assert.Equal(new[] { "app-login", "db", "extra" }, plan.Plan.RetainedResources.Select(x => x.ResourceId).Order(StringComparer.Ordinal));
+                Assert.All(plan.Plan.RetainedResources, x => Assert.Equal(x.ResourceId == "extra" ? 2 : 1, x.SourceGeneration));
+                Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
+            }
+            else
+            {
+                Assert.Null(plan.Plan);
+                Assert.Equal(PlanningStatus.UnsupportedShape, plan.Status);
+            }
         }
         Assert.Equal(history, await ReuseHistory(scenario.Connection)); Assert.Equal(oid, await DatabaseOid(name));
         await using var verify = Context(scenario.Connection);
@@ -153,17 +181,37 @@ public sealed partial class ApplicationGenerationTests
         var name = "retain_evidence_" + Guid.NewGuid().ToString("N");
         await EstablishRetained(scenario, client, name);
         var revision = await ImportUpdate(client, MixedEnvelope(scenario, 4, name));
+        var plan = await UpdatePlan(client, revision, 3, added: true);
         if (accepted)
         {
-            var plan = await UpdatePlan(client, revision, 3, added: true);
             Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         }
-        await Sql(scenario.Connection, "SET session_replication_role = replica; " + (damage switch
+        var proposal = new CreatePlanRequest { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 3 };
+        var planner = host.Services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+        ValueTask<DurablePlanResult> Direct() => planner.CreateDirectPlanAsync(scenario.Plan.Inputs.Environment,
+            ManifestRevisionRef.Create(scenario.Plan.Inputs.Revision.ApplicationRecordId, ManifestRevisionNumber.Create(revision.RevisionNumber)),
+            new DeploymentPrecondition.ExpectedGeneration(DeploymentGeneration.Create(3)), "tester", [], default);
+        async Task<Guid[]> PlanIds()
+        {
+            await using var db = Context(scenario.Connection);
+            return await db.DurablePlans.OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync();
+        }
+        if (!accepted)
+        {
+            Assert.Equal(DurablePlanStatus.Planned, (await Direct()).Status);
+            var malformed = proposal.Clone();
+            malformed.Acquisitions = new() { Provisions = { "missing" } };
+            Assert.Equal(PlanningStatus.InvalidRequest, (await client.CreatePlanAsync(malformed)).Status);
+        }
+        var plans = await PlanIds();
+        if (damage == "missing-source")
+            await DamageManagementAsync(scenario, "extra", fact => fact with { Generation = 999 });
+        else if (damage == "foreign-management")
+            await DamageManagementAsync(scenario, "extra", fact => fact with { Member = fact.Member with { Acquisition = fact.Member.Acquisition with { Resource = "foreign" } } });
+        else await Sql(scenario.Connection, "SET session_replication_role = replica; " + (damage switch
         {
             "reservation" => "DELETE FROM provider_resource_reservations",
-            "missing-source" => "UPDATE resource_management SET source_generation = 999 WHERE resource_local_id = 'extra'",
             "missing-management" => "DELETE FROM resource_management WHERE resource_local_id = 'extra'",
-            "foreign-management" => "UPDATE resource_management SET resource_local_id = 'foreign' WHERE resource_local_id = 'extra'",
             "missing-output" => "DELETE FROM operation_outputs WHERE generation = 2",
             _ => "UPDATE operation_outputs SET payload = '{}' WHERE generation = 2"
         }));
@@ -175,8 +223,13 @@ public sealed partial class ApplicationGenerationTests
         }
         else
         {
-            var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 3 };
-            Assert.Equal(PlanningStatus.PlanInputUnavailable, (await client.CreatePlanAsync(proposal)).Status);
+            var reply = await client.CreatePlanAsync(proposal);
+            var direct = await Direct();
+            Assert.Equal(PlanningStatus.PlanInputUnavailable, reply.Status);
+            Assert.Null(reply.Plan);
+            Assert.Equal(DurablePlanStatus.PlanInputUnavailable, direct.Status);
+            Assert.Null(direct.Plan);
+            Assert.Equal(plans, await PlanIds());
         }
         Assert.Equal(history, await ReuseHistory(scenario.Connection)); Assert.Equal(oid, await DatabaseOid(name));
         await host.StopAsync();

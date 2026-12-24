@@ -1153,9 +1153,10 @@ public sealed partial class DurableDeploymentPlanningTests
                 }
                 else if (Regex.IsMatch(command.CommandText, @"\bFROM\s+provider_instances\b"))
                 {
-                    var caller = new StackTrace(false).GetFrames().Select(frame => frame.GetMethod()?.DeclaringType)
-                        .FirstOrDefault(type => type?.Namespace == "Haby.Persistence.PostgreSql");
-                    if (caller?.DeclaringType == typeof(PostgreSqlDurableDeploymentPlanner) && caller.Name.StartsWith("<SelectInternalDocumentsAsync>", StringComparison.Ordinal))
+                    var caller = new StackTrace(false).GetFrames().Select(frame => frame.GetMethod())
+                        .FirstOrDefault(method => method?.DeclaringType?.Namespace == "Haby.Persistence.PostgreSql" &&
+                            method.DeclaringType != typeof(ResourceProviderDispatch));
+                    if (IsCaller(caller, typeof(PostgreSqlDurableDeploymentPlanner), "SelectInternalDocumentsAsync"))
                         resourceGroupProofCommands.TryAdd(eventData.CommandId, "document-selection-provider-instance");
                 }
             }

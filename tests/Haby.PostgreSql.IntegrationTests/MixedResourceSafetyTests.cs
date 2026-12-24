@@ -77,11 +77,13 @@ public sealed partial class ApplicationGenerationTests
         Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
         Assert.Equal(GenerationExecutionStatus.Succeeded, (await client.ExecuteGenerationAsync(new() { DeploymentId = scenario.Commit.DeploymentId.ToString(), Generation = 2 })).Status);
         var oid = await DatabaseOid(name); Assert.NotNull(oid);
-        await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
+        if (fault == "source")
+            await DamageManagementAsync(scenario, "extra", fact => fact with { Generation = 1 });
+        else await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
         {
             "missing" => "DELETE FROM operation_outputs WHERE generation = 2",
             "contract" => "UPDATE operation_outputs SET output_contract = 'sample.invalid/v1' WHERE generation = 2",
-            _ => "UPDATE resource_management SET source_generation = 1 WHERE resource_local_id = 'extra'"
+            _ => throw new ArgumentOutOfRangeException(nameof(fault))
         }));
         var revision = await ImportUpdate(client, MixedEnvelope(scenario, 3, name));
         var proposal = new CreatePlanRequest() { EnvironmentId = "pilot", Reference = revision, Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = 2 };
@@ -161,9 +163,10 @@ public sealed partial class ApplicationGenerationTests
         using var channel = GrpcChannel.ForAddress(host.Urls.Single()); var client = OperatorTestCredentials.Client(channel);
         var plan = await UpdatePlan(client, await ImportUpdate(client, MixedEnvelope(scenario, 2, name)), 1, created: 1);
         Assert.Equal(CommitStatus.Committed, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Status);
-        await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
+        if (fault == "management")
+            await DamageManagementAsync(scenario, "app-login", fact => fact with { Environment = Guid.Parse("00000000-0000-0000-0000-000000000001"u8) });
+        else await Sql(scenario.Connection, "SET session_replication_role = replica; " + (fault switch
         {
-            "management" => "UPDATE resource_management SET environment_record_id = '00000000-0000-0000-0000-000000000001' WHERE resource_local_id = 'app-login'",
             "output" => "DELETE FROM operation_outputs WHERE operation_id = 'app-login-access'",
             "contract" => "UPDATE operation_outputs SET output_contract = 'sample.invalid/v1' WHERE operation_id = 'app-login-access'",
             _ => "UPDATE durable_create_operation_attempts SET outcome = 'Uncertain' WHERE operation_id = 'db-create'"
@@ -219,7 +222,8 @@ public sealed partial class ApplicationGenerationTests
             BeforeSuccess = async _ =>
             {
                 if (uncertain) throw new IOException("Injected lost acknowledgment.");
-                await Sql(scenario.Connection, "UPDATE durable_create_operation_attempts SET outcome = 'Uncertain' WHERE operation_id = 'db-create' AND generation = 1");
+                await DurableDeploymentPlanningTests.CorruptImmutableAsync(scenario.Connection, scenario.Commit, db =>
+                    db.Database.ExecuteSqlRawAsync("UPDATE durable_create_operation_attempts SET outcome = 'Uncertain' WHERE operation_id = 'db-create' AND generation = 1"));
             }
         };
         await using (var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"],
@@ -254,7 +258,8 @@ public sealed partial class ApplicationGenerationTests
             Assert.Equal(1, (await saved.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
         }
         // Remove only the test-injected metadata fault. This is not a product repair path.
-        if (!uncertain) await Sql(scenario.Connection, "UPDATE durable_create_operation_attempts SET outcome = 'Succeeded' WHERE operation_id = 'db-create' AND generation = 1");
+        if (!uncertain) await DurableDeploymentPlanningTests.CorruptImmutableAsync(scenario.Connection, scenario.Commit, db =>
+            db.Database.ExecuteSqlRawAsync("UPDATE durable_create_operation_attempts SET outcome = 'Succeeded' WHERE operation_id = 'db-create' AND generation = 1"));
         await using var restart = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(restart);
         using var nextChannel = GrpcChannel.ForAddress(restart.Urls.Single()); var next = OperatorTestCredentials.Client(nextChannel);

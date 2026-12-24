@@ -221,7 +221,7 @@ public sealed partial class ApplicationGenerationTests
                 AssertAppliedExecution(request, executed, nativeExecute); Assert.Equal(0, executed.Progress.Total);
                 Assert.Equal(generation, executed.Progress.AppliedGeneration); Assert.Equal(2, executed.Progress.ReusedResources);
                 Assert.NotNull(executed.Progress.ResourcesReady);
-                Assert.Equal(1, executed.Progress.ResourcesReady.FormatVersion);
+                Assert.Equal(ResourcesReadyCheckpoint.FormatVersion, executed.Progress.ResourcesReady.FormatVersion);
                 Assert.Equal(2, executed.Progress.ResourcesReady.ActiveResources);
                 Assert.Equal(5, executed.Progress.ResourcesReady.OriginalResults);
                 var replay = await client.ExecuteGenerationAsync(request);

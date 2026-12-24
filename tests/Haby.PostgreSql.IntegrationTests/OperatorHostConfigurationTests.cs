@@ -36,14 +36,14 @@ public sealed class OperatorHostConfigurationTests(CatalogServerFixture fixture)
             .GetField("handlers", fields)!.GetValue(origins));
         Assert.Equal(new[]
         {
-            "haby.kubernetes.adopt-ingress/v1", "haby.kubernetes.adopt-service/v1",
+            "haby.kubernetes.adopt-headless/v1", "haby.kubernetes.adopt-ingress/v1", "haby.kubernetes.adopt-service/v1",
             "haby.kubernetes.runtime-identity-create/v1"
         }, handlers.Select(handler => handler.Contract.Action).Order(StringComparer.Ordinal));
 
-        foreach (var role in new[] { "service", "ingress" })
+        foreach (var role in new[] { "service", "ingress", "headless" })
             Assert.Equal("haby.kubernetes.adopt-" + role + "/v1", WorkloadAdoptionAction.Require(handlers, role).Contract.Action);
         Assert.Equal("haby.kubernetes.runtime-identity-create/v1", WorkloadAdoptionAction.Require(handlers, "service-account").Contract.Action);
-        foreach (var role in new[] { "deployment", "target", "headless" })
+        foreach (var role in new[] { "deployment", "target" })
             Assert.Throws<InvalidDataException>(() => WorkloadAdoptionAction.Require(handlers, role));
     }
 

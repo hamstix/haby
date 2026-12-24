@@ -429,6 +429,8 @@ public sealed partial class PostgreSqlPairImportTests
         finally { connection.Password = null; }
         clock.Now = DateTimeOffset.UtcNow;
         Assert.Equal(CommitStatus.Expired, (await client.CommitPlanAsync(new() { PlanId = competing.Plan.PlanId })).Status);
+        // Expiry refusal and physical collection are distinct. Run the normal collector before asserting storage cleanup.
+        await host.Services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>().CollectExpiredDirectPlansAsync(default);
         var noChange = await client.CreatePlanAsync(new() { EnvironmentId = "pilot", InstalledApplicationId = application });
         Assert.Equal(PlanningStatus.Planned, noChange.Status);
         var replay = await client.CommitPlanAsync(new() { PlanId = noChange.Plan.PlanId });

@@ -187,7 +187,7 @@ public sealed partial class PostgreSqlPairImportTests
                         """u8);
                     if (scenario == "missing-capability")
                     {
-                        envelope["manifest"]!["spec"]!["resources"]!["service"]!["type"] = "sample.import/v1";
+                        envelope["manifest"]!["spec"]!["resources"]!["service"]!["providerRef"] = "postgresql.primary";
                         Assert.True(envelope["manifest"]!["spec"]!["components"]!["worker"]!["bindings"]!.AsObject().Remove("service"));
                     }
                     if (stagedWorkload)
@@ -573,8 +573,14 @@ public sealed partial class PostgreSqlPairImportTests
                             retainedReceipts = await ReadReceiptsAsync(proofStore);
                             var stale = "v1:" + new string('0', 64);
                             Assert.NotEqual(checkpoint.InputFingerprint, stale);
-                            var row = proofStore.GenerationStageCheckpoints.Where(x => x.Id == checkpoint.Id);
-                            Assert.Equal(1, await row.ExecuteUpdateAsync(u => u.SetProperty(x => x.InputFingerprint, stale)));
+                            var accepted = await proofStore.DeploymentGenerations.AsNoTracking().SingleAsync();
+                            var commit = new DurablePlanCommit(DeploymentPlanId.Parse(committed.PlanId),
+                                ApplicationDeploymentId.Parse(committed.DeploymentId), DeploymentGeneration.Create(committed.Generation),
+                                accepted.AcceptedAt, accepted.ActorId);
+                            Task SetFingerprint(string value) => DurableDeploymentPlanningTests.CorruptImmutableAsync(catalog, commit, db =>
+                                db.GenerationStageCheckpoints.Where(x => x.Id == checkpoint.Id)
+                                    .ExecuteUpdateAsync(u => u.SetProperty(x => x.InputFingerprint, value)));
+                            await SetFingerprint(stale);
                             try
                             {
                                 var refusedProof = await client.SubmitGenerationAsync(generation);
@@ -586,7 +592,7 @@ public sealed partial class PostgreSqlPairImportTests
                             }
                             finally
                             {
-                                Assert.Equal(1, await row.ExecuteUpdateAsync(u => u.SetProperty(x => x.InputFingerprint, checkpoint.InputFingerprint)));
+                                await SetFingerprint(checkpoint.InputFingerprint);
                             }
                             Assert.Equal(completed.Progress.ResourcesReady.CheckpointId,
                                 (await client.ExecuteGenerationAsync(generation)).Progress.ResourcesReady.CheckpointId);

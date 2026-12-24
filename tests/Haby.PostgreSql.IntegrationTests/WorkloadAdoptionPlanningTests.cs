@@ -106,7 +106,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var mixed = Assert.Single(plans, row => DurableOperationGraphCodec.Decode(row.GraphJson).Acquisitions.Resources.Count == 3);
             var acquisitions = DurableOperationGraphCodec.Decode(mixed.GraphJson).Acquisitions;
             Assert.NotNull(acquisitions.WorkloadAdoption);
-            var imported = acquisitions.Resources.Where(item => item.Mode == ResourceAcquisitionMode.Reference).ToArray();
+            var imported = acquisitions.Resources.Where(item => item.Mode == ResourceAcquisitionMode.Adopt).ToArray();
             Assert.Equal(new[] { "app-login", "db" }, imported.Select(item => item.Resource.Value).Order(StringComparer.Ordinal));
             Assert.NotNull(Assert.Single(imported, item => item.Resource.Value == "app-login").Credential);
 
@@ -209,7 +209,14 @@ public sealed partial class DurableDeploymentPlanningTests
             await using (var observed = new NpgsqlConnection(target.ConnectionString))
             {
                 await observed.OpenAsync();
-                await ExecuteMixedFixtureSqlAsync(observed, "ALTER SCHEMA public OWNER TO postgres; GRANT USAGE, CREATE ON SCHEMA public TO PUBLIC");
+                await ExecuteMixedFixtureSqlAsync(observed, $"""
+                    ALTER SCHEMA public OWNER TO pg_database_owner;
+                    REVOKE ALL PRIVILEGES ON SCHEMA public FROM PUBLIC;
+                    REVOKE ALL PRIVILEGES ON DATABASE "{database}" FROM PUBLIC;
+                    ALTER ROLE "{login}" IN DATABASE "{database}" SET search_path TO public;
+                    ALTER DEFAULT PRIVILEGES FOR ROLE "{login}" REVOKE EXECUTE ON ROUTINES FROM PUBLIC;
+                    ALTER DEFAULT PRIVILEGES FOR ROLE "{login}" REVOKE USAGE ON TYPES FROM PUBLIC;
+                    """);
             }
             await test(database, login, material, control);
         }
@@ -315,9 +322,11 @@ public sealed partial class DurableDeploymentPlanningTests
         }
     }
 
-    private static async Task VerifyLegacyWorkloadCutoverAsync(IDbContextFactory<ManifestCatalogDbContext> contexts, Guid plan)
+    private async Task VerifyLegacyWorkloadCutoverAsync(IDbContextFactory<ManifestCatalogDbContext> contexts, Guid plan)
     {
-        await using var catalog = await contexts.CreateDbContextAsync();
+        await using var source = await contexts.CreateDbContextAsync();
+        await using var catalog = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>()
+            .UseNpgsql(await NewDatabaseAsync()).Options);
         const string predecessor = "20261214064833_RetireStandalonePlanningLinks";
         const string cutover = "20261214122000_RequireDirectWorkloadAcquisition";
         var migrations = catalog.Database.GetMigrations().ToArray();
@@ -326,7 +335,13 @@ public sealed partial class DurableDeploymentPlanningTests
         var beforeCutover = migrations[..cutoverIndex];
         Assert.Equal(predecessor, beforeCutover[^1]);
         var migrator = catalog.GetService<IMigrator>();
-        await migrator.MigrateAsync(predecessor);
+        await HistoricalCatalog.SeedAsync(source, catalog, predecessor);
+        var original = await source.Database.SqlQuery<string>($"""
+            SELECT to_jsonb(p)::text AS "Value" FROM deployment_plans p WHERE id = {plan}
+            """).SingleAsync();
+        Assert.Equal(1, await catalog.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO deployment_plans SELECT * FROM jsonb_populate_record(NULL::deployment_plans, {original}::jsonb)
+            """));
         Assert.Equal(beforeCutover, await catalog.Database.GetAppliedMigrationsAsync());
         var current = await catalog.DurablePlans.AsNoTracking().Where(row => row.Id == plan).Select(row => row.GraphJson).SingleAsync();
         var graph = JsonNode.Parse(current)!.AsObject();
@@ -380,7 +395,7 @@ public sealed partial class DurableDeploymentPlanningTests
         request.Acquisitions.References.AddRange([
             new() { Resource = "service", Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } },
             new() { Resource = "monitor", Input = new() { Format = "sample.reference-input/v1", Json = """{"Identity":"sample-service"}""" } }]);
-        Assert.Equal(effects is null ? PlanningStatus.UnsupportedShape : PlanningStatus.PlanInputUnavailable,
+        Assert.Equal(effects is null ? PlanningStatus.ReferenceNotSupported : PlanningStatus.PlanInputUnavailable,
             (await client.CreatePlanAsync(request)).Status);
         request.Acquisitions.Workloads = new() { Mode = Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate };
         var unregistered = request.Clone();
@@ -551,6 +566,7 @@ public sealed partial class DurableDeploymentPlanningTests
         var confirmationViews = new List<(bool After, bool TargetOutput)>();
         var resourceCatalog = contender.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         var reservations = contender.Services.GetRequiredService<IProviderResourceReservations>();
+        ProviderResourceReservation[] afterCutoff = [];
         providerInputs.AfterTargetResponse = async action =>
         {
             if (concurrentTerminal)
@@ -563,22 +579,21 @@ public sealed partial class DurableDeploymentPlanningTests
             var source = await read.DeploymentGenerations.AsNoTracking().SingleAsync(value => value.DeploymentId == id &&
                 value.Generation == action.Generation.Value);
             var input = source.Inputs();
-            ProviderResourceReservation Reservation(string label) => new(ProviderInstanceId.Parse(provider.ToString()),
-                input.Environment, input.Revision.ApplicationRecordId, ManifestLocalId.Create(label), "confirmation-fixture", label);
-            var before = Reservation("before-cutoff");
-            var after = Reservation("after-cutoff");
-            Assert.True(await reservations.TryReserveAsync(before, default));
+            var before = SnapshotReservations(input, "before-cutoff");
+            var after = SnapshotReservations(input, "after-cutoff");
+            foreach (var reservation in before.Values) Assert.True(await reservations.TryReserveAsync(reservation, default));
             if (restartAfterStaleResponse is not null)
             {
                 await RetireDispatchedTestAttemptAsync(resourceCatalog, action);
                 return;
             }
-            providerInputs.ConfirmationView = (outputs, values) =>
+            afterCutoff = after.Values.ToArray();
+            providerInputs.ConfirmationView = (node, outputs, values) =>
             {
-                Assert.Contains(before, values);
-                confirmationViews.Add((values.Contains(after), outputs.Any(value => value.Producer == action.OperationId)));
+                Assert.Contains(before[node.ResourceId], values);
+                confirmationViews.Add((values.Contains(after[node.ResourceId]), outputs.Any(value => value.Producer == action.OperationId)));
                 if (confirmationViews.Count != 1) return;
-                Assert.True(Task.Run(async () => await reservations.TryReserveAsync(after, default)).GetAwaiter().GetResult());
+                Task.Run(() => RequireReservationLocksAsync(resourceCatalog, after.Values, default)).GetAwaiter().GetResult();
             };
         };
 
@@ -644,6 +659,8 @@ public sealed partial class DurableDeploymentPlanningTests
         else
         {
             Assert.NotEmpty(confirmationViews);
+            Assert.Equal(2, afterCutoff.Length);
+            foreach (var reservation in afterCutoff) Assert.True(await reservations.TryReserveAsync(reservation, default));
             Assert.All(confirmationViews, view => Assert.False(view.TargetOutput));
             Assert.All(confirmationViews, view => Assert.False(view.After)); // One coherent pre-persistence check.
             Assert.Equal(new[] { "execute:service", "observe:service", "execute:service-account", "execute:target" }, effects);
@@ -760,14 +777,26 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         foreach (var missing in new[] { false, true })
         {
-            await using var transaction = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
             var receipt = catalog.OperationOutputs.Where(row => row.DeploymentId == id && row.Generation == generation.Value &&
                 row.OperationId == predecessor.OperationId && row.Key == "receipt");
-            Assert.Equal(1, missing ? await receipt.ExecuteDeleteAsync() :
-                await receipt.ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Payload, "wrong-adoption-receipt")));
+            Task<int> Damage() => missing ? receipt.ExecuteDeleteAsync() :
+                receipt.ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Payload, "wrong-adoption-receipt"));
+            await RequireImmutableAsync(catalog, Damage);
+            await using var transaction = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            await catalog.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+            Assert.Equal(1, await Damage());
+            await catalog.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = origin");
             await Assert.ThrowsAsync<InvalidDataException>(() => actions.ReadSubmissionAsync(catalog, source, preparation, default));
             await transaction.RollbackAsync();
         }
+    }
+
+    private static async Task RequireImmutableAsync(ManifestCatalogDbContext catalog, Func<Task<int>> damage)
+    {
+        Assert.Matches("^haby_plan_[a-f0-9]{32}$", catalog.Database.GetDbConnection().Database);
+        await using var probe = await catalog.Database.BeginTransactionAsync();
+        Assert.Equal(PostgresErrorCodes.RaiseException, (await Assert.ThrowsAsync<PostgresException>(damage)).SqlState);
+        await probe.RollbackAsync();
     }
 
     private sealed class AdoptionDispatchGate
@@ -1205,10 +1234,13 @@ public sealed partial class DurableDeploymentPlanningTests
         }
 
         await using var drift = await contexts.CreateDbContextAsync();
+        Task<int> Damage() => drift.ResourceObservationReceipts.Where(row => row.Id == old.Id)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Fingerprint, "wrong-fingerprint"));
+        await RequireImmutableAsync(drift, Damage);
         await using var transaction = await drift.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
-        // Deliberate inconsistent persisted receipt inside an owned, rollback-only control.
-        Assert.Equal(1, await drift.ResourceObservationReceipts.Where(row => row.Id == old.Id)
-            .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Fingerprint, "wrong-fingerprint")));
+        await drift.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+        Assert.Equal(1, await Damage());
+        await drift.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = origin");
         Assert.Null(await ResourceObservationReceiptIntegrity.ReadAsync(drift, key, default, knownSource: source));
         Assert.False(await ResourceObservationReceiptIntegrity.HasActiveAssociationAsync(drift, key, default, knownSource: source));
         Assert.Null(await InspectAsync(drift));
@@ -1242,6 +1274,25 @@ public sealed partial class DurableDeploymentPlanningTests
         };
     }
 
+    // The staged Reference gate and reservation writers serialize on the same Provider row.
+    private static async Task RequireReservationLocksAsync(IDbContextFactory<ManifestCatalogDbContext> contexts,
+        IEnumerable<ProviderResourceReservation> reservations, CancellationToken token)
+    {
+        foreach (var reservation in reservations)
+        {
+            await using var db = await contexts.CreateDbContextAsync(token);
+            var id = Guid.Parse(reservation.ProviderInstanceId.ToString());
+            var blocked = await Assert.ThrowsAsync<PostgresException>(() =>
+                db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM provider_instances WHERE id = {id} FOR UPDATE NOWAIT", token));
+            Assert.Equal(PostgresErrorCodes.LockNotAvailable, blocked.SqlState);
+        }
+    }
+
+    private static Dictionary<ManifestLocalId, ProviderResourceReservation> SnapshotReservations(DurablePlanningInputs inputs, string label) =>
+        new[] { ManifestLocalId.Create("service"), ManifestLocalId.Create("monitor") }.ToDictionary(id => id,
+            id => new ProviderResourceReservation(inputs.Providers.Resource(id).Instance, inputs.Environment,
+                inputs.Revision.ApplicationRecordId, id, "snapshot-" + label, id.Value + "-" + label));
+
     private static async Task CheckProviderInputSnapshotAsync(IServiceProvider services, Guid peer, Guid provider,
         ProviderInputSnapshotProbe probe)
     {
@@ -1270,15 +1321,15 @@ public sealed partial class DurableDeploymentPlanningTests
 
         var existing = Enumerable.Range(0, 65).Select(index => Reservation("existing-" + index) with
         { ResourceLocalId = ManifestLocalId.Create("unrelated-" + index) }).ToArray();
-        var documentReservation = Reservation("document-writer") with { ResourceLocalId = ManifestLocalId.Create("document-writer") };
-        var concurrent = documentReservation;
+        var before = SnapshotReservations(source.Inputs(), "initial");
+        var concurrent = SnapshotReservations(source.Inputs(), "concurrent");
         {
             await using var arrange = await contexts.CreateDbContextAsync(token);
             var foreignApplication = await arrange.ApplicationDeployments.AsNoTracking().Where(row => row.Id == peer)
                 .Select(row => row.ApplicationRecordId).SingleAsync(token);
             Assert.NotEqual(source.ApplicationRecordId, foreignApplication);
             var foreign = Reservation("foreign") with { ApplicationRecordId = ApplicationRecordId.Parse(foreignApplication.ToString()) };
-            arrange.ProviderResourceReservations.AddRange(existing.Append(foreign).Select(value => new ProviderResourceReservationRow
+            arrange.ProviderResourceReservations.AddRange(existing.Append(foreign).Concat(before.Values).Select(value => new ProviderResourceReservationRow
             {
                 ProviderInstanceId = Guid.Parse(value.ProviderInstanceId.ToString()),
                 EnvironmentRecordId = Guid.Parse(value.EnvironmentRecordId.ToString()),
@@ -1299,24 +1350,34 @@ public sealed partial class DurableDeploymentPlanningTests
         try
         {
             await probe.First.WaitAsync(token);
-            Assert.True(await reservations.TryReserveAsync(concurrent, token));
-            Assert.True(await reservations.ContainsAsync(concurrent, token));
+            await RequireReservationLocksAsync(contexts, concurrent.Values, token);
+            var unrelated = Reservation("document-writer") with { ResourceLocalId = ManifestLocalId.Create("document-writer") };
+            Assert.True(await reservations.TryReserveAsync(unrelated, token));
+            Assert.True(await reservations.ContainsAsync(unrelated, token));
         }
         finally { probe.WriterCommitted(); }
         await first;
+        foreach (var reservation in concurrent.Values)
+        {
+            Assert.True(await reservations.TryReserveAsync(reservation, token));
+            Assert.True(await reservations.ContainsAsync(reservation, token));
+        }
         var firstLoadCallbacks = probe.Views.Count;
         await ReadStepAsync();
 
         Assert.Equal(firstLoadCallbacks * 2, probe.Views.Count);
         Assert.Equal(2, firstLoadCallbacks);
-        var oldCallbacks = firstLoadCallbacks;
-        Assert.Equal(Enumerable.Repeat(false, oldCallbacks).Concat(Enumerable.Repeat(true, probe.Views.Count - oldCallbacks)),
-            probe.Views.Select(view => view.Reservations.Contains(concurrent)));
-        Assert.All(probe.Views, view =>
+        foreach (var wave in probe.Views.Chunk(firstLoadCallbacks))
+            Assert.True(before.Keys.ToHashSet().SetEquals(wave.Select(view => view.Node.ResourceId)));
+        for (var index = 0; index < probe.Views.Count; index++)
         {
-            Assert.True(expectedOutputs.ToHashSet().SetEquals(view.Outputs));
-            Assert.True(existing.ToHashSet().SetEquals(view.Reservations.Where(value => value != concurrent)));
-        });
+            var view = probe.Views[index];
+            var resource = view.Node.ResourceId;
+            Assert.Equal(Assert.Single(expectedOutputs, output => output.Producer == view.Node.Id), Assert.Single(view.Outputs));
+            var expected = new HashSet<ProviderResourceReservation> { before[resource] };
+            if (index >= firstLoadCallbacks) expected.Add(concurrent[resource]);
+            Assert.True(expected.SetEquals(view.Reservations));
+        }
 
         async Task ReadStepAsync()
         {
@@ -1334,8 +1395,8 @@ public sealed partial class DurableDeploymentPlanningTests
         internal Task First => first.Task;
         internal Func<DurableOperationKey, Task>? CheckTarget { get; set; }
         internal Func<DurableOperationKey, Task>? AfterTargetResponse { get; set; }
-        internal Action<IReadOnlyList<ConfirmedOperationOutput>, IReadOnlyCollection<ProviderResourceReservation>>? ConfirmationView { get; set; }
-        internal List<(ConfirmedOperationOutput[] Outputs, ProviderResourceReservation[] Reservations)> Views { get; } = [];
+        internal Action<DurableOperationNode, IReadOnlyList<ConfirmedOperationOutput>, IReadOnlyCollection<ProviderResourceReservation>>? ConfirmationView { get; set; }
+        internal List<(DurableOperationNode Node, ConfirmedOperationOutput[] Outputs, ProviderResourceReservation[] Reservations)> Views { get; } = [];
         internal IDisposable Arm(CancellationToken token)
         {
             Views.Clear();
@@ -1347,11 +1408,11 @@ public sealed partial class DurableDeploymentPlanningTests
 
         internal void WriterCommitted() => writer.TrySetResult();
 
-        internal void Record(IReadOnlyList<ConfirmedOperationOutput> outputs, IReadOnlyCollection<ProviderResourceReservation> reservations)
+        internal void Record(DurableOperationNode node, IReadOnlyList<ConfirmedOperationOutput> outputs, IReadOnlyCollection<ProviderResourceReservation> reservations)
         {
-            ConfirmationView?.Invoke(outputs, reservations);
+            ConfirmationView?.Invoke(node, outputs, reservations);
             if (active is not { } token) return;
-            Views.Add((outputs.ToArray(), reservations.ToArray()));
+            Views.Add((node, outputs.ToArray(), reservations.ToArray()));
             if (Views.Count != 1) return;
             first.TrySetResult();
             writer.Task.WaitAsync(token).GetAwaiter().GetResult();
@@ -1382,7 +1443,7 @@ public sealed partial class DurableDeploymentPlanningTests
         public bool ValidateReuse(DurableOperationKey key, AcceptedOperation accepted, ExternalOperationOutput output,
             IReadOnlyList<ConfirmedOperationOutput> sources, PreparedProviderConfiguration configuration, IReadOnlyCollection<ProviderResourceReservation> reservations)
         {
-            probe.Record(sources, reservations);
+            probe.Record(accepted.Node, sources, reservations);
             return original.ValidateReuse(key, accepted, output, sources, configuration, reservations);
         }
     }

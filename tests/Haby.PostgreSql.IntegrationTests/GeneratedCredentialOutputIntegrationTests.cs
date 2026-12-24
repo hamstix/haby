@@ -389,15 +389,13 @@ public sealed partial class ExactActionAdmissionTests
             (await services.GetRequiredService<IDurableOperationExecutor>().ExecuteAsync(producer, default)).Outcome);
         var accepted = await outputs.ConsumeAsync(ConsumerKey(scenario.Commit), PasswordSelector, default);
         Assert.NotNull(accepted);
-        // Generation-2 admission is deliberately unavailable. Relax only this fixture's CHECK
-        // and clone accepted identities to test the output storage key, as in existing journal tests.
+        // Clone the current-format identities to isolate the output storage key.
         await GraphSql(scenario.Connection, """
-            ALTER TABLE application_deployment_generations DROP CONSTRAINT "CK_deployment_generations_first";
             INSERT INTO application_deployment_generations
                 (deployment_id, generation, presence, plan_id, application_record_id, revision_number,
-                 environment_record_id, environment_key, snapshot_format_version, provider_inputs_json, fingerprint, graph_json, configuration_json, accepted_at, actor_id)
+                 environment_record_id, environment_key, snapshot_format_version, state_format, provider_inputs_json, fingerprint, graph_json, configuration_json, accepted_at, actor_id)
             SELECT deployment_id, 2, presence, plan_id, application_record_id, revision_number,
-                 environment_record_id, environment_key, snapshot_format_version, provider_inputs_json, fingerprint, graph_json, configuration_json, accepted_at, actor_id
+                 environment_record_id, environment_key, snapshot_format_version, state_format, provider_inputs_json, fingerprint, graph_json, configuration_json, accepted_at, actor_id
             FROM application_deployment_generations WHERE generation = 1;
             """);
         var later = ConsumerKey(scenario.Commit) with { Generation = DeploymentGeneration.Create(2) };

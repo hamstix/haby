@@ -309,7 +309,14 @@ public sealed class PostgreSqlPairPersistenceTests(PostgreSqlFixture fixture) : 
         await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=Host=localhost", "--Haby:Port=0", "--Haby:Tls:Enabled=false"]);
         var catalog = host.Services.GetRequiredService<ManifestContractCatalog>();
         Assert.IsType<ValidateApplicationManifestResult.Valid>(ValidateApplicationManifest.Execute(PostgreSqlPairPlanningTests.Bytes(PostgreSqlPairPlanningTests.Example()), catalog));
-        Assert.Equal(4, host.Services.GetServices<IDurableActionAdmissionHandler>().Count());
-        Assert.Equal(7, host.Services.GetServices<IDurableActionHandler>().Count());
+        Assert.Equal(6, host.Services.GetServices<IDurableActionAdmissionHandler>().Count());
+        Assert.Equal(9, host.Services.GetServices<IDurableActionHandler>().Count());
+        var registry = host.Services.GetRequiredService<DurableActionRegistry>();
+        foreach (var mode in new[] { ResourceAcquisitionMode.Reference, ResourceAcquisitionMode.Adopt })
+            foreach (var key in new[] { PostgreSqlExistingPairContracts.DatabaseFor(mode), PostgreSqlExistingPairContracts.LoginFor(mode) })
+            {
+                Assert.Equal(key, registry.Find(key.Admission)?.Key);
+                Assert.IsType<PostgreSqlExistingPairAction>(registry.Find(key));
+            }
     }
 }

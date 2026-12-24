@@ -108,7 +108,8 @@ public sealed partial class ApplicationGenerationTests
         if (mode == "missing-validator") contracts = contracts.Except([database]).ToArray();
         if (mode == "mismatched-validator") contracts = contracts.Except([database]).Append(new MismatchedDatabaseResult()).ToArray();
         if (mode == "ambiguous-validator") contracts = contracts.Append(database).ToArray();
-        var journal = new PostgreSqlDurableOperationJournal(factory, contracts, services.GetServices<IProviderConfigurationCodec>());
+        var journal = new PostgreSqlDurableOperationJournal(services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
+            contracts, services.GetServices<IProviderConfigurationCodec>());
         var runner = new DurableGenerationRunner(services.GetRequiredService<ExactDurableOperationExecutor>(), journal,
             services.GetRequiredService<DurableOperationSerialization>(), services.GetRequiredService<DurableActionAdmission>());
         var result = await runner.RunAsync(scenario.Commit.DeploymentId, scenario.Commit.Generation, default);

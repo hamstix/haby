@@ -243,7 +243,8 @@ internal static class ResourceContinuity
         bool validateMaterial, CancellationToken token, List<DurableAggregateCompletion.PreparedCredential>? credentials = null,
         List<ResourceReadyResult>? results = null, List<FrozenResourceConnection>? capturedConnections = null, GroupProofs? groupProofs = null,
         IReadOnlyDictionary<ManifestLocalId, ReferencedCredentialReplacementProof>? replacements = null,
-        Action<DirectOutputFacts>? captureFacts = null, DirectOutputFacts? prior = null)
+        Action<DirectOutputFacts>? captureFacts = null, DirectOutputFacts? prior = null,
+        InternalDurableActions.OriginPurpose? origin = null)
     {
         var connections = new List<FrozenResourceConnection>();
         replacements ??= target.Configuration!.Connections.Where(item => item.Replacement is not null)
@@ -365,7 +366,9 @@ internal static class ResourceContinuity
                         var input = GeneratedCredentialInputCodec.Decode(node.Input);
                         var credential = GeneratedCredentialOutputCodec.Decode(output.Contract, output.Payload);
                         if (outputs.Length != 1 || input is null || credential is null || output.Key != GeneratedCredentialContracts.Password) return false;
-                        var slot = await PostgreSqlGeneratedCredentialSlots.ReadAsync(db, new(input.Owner, input.SlotId), input.GenerationProfile, token, validateMaterial);
+                        var slot = !validateMaterial && origin == InternalDurableActions.OriginPurpose.AuthenticationIdentity
+                            ? await PostgreSqlGeneratedCredentialSlots.ReadAuthenticationOriginMetadataAsync(db, new(input.Owner, input.SlotId), input.GenerationProfile, token)
+                            : await PostgreSqlGeneratedCredentialSlots.ReadAsync(db, new(input.Owner, input.SlotId), input.GenerationProfile, token, validateMaterial);
                         if (slot?.Outcome != GeneratedCredentialOutcome.Existing || slot.Reference != credential.Reference) return false;
                         credentials?.Add(new(admitted.Fact.Generation, node.Id.Value, ResourcesReadyCheckpointCodec.Hash(output.Payload), input, credential));
                         continue;

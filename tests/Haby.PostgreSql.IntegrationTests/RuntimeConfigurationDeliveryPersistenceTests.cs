@@ -261,7 +261,7 @@ public sealed partial class DurableDeploymentPlanningTests
 
     internal static async Task CorruptImmutableAsync(string catalog, DurablePlanCommit commit, Func<ManifestCatalogDbContext, Task<int>> mutate)
     {
-        Assert.Matches("^(haby_plan|graph)_[a-f0-9]{32}$", new NpgsqlConnectionStringBuilder(catalog).Database!);
+        Assert.Matches("^(haby_plan|graph|login_catalog|reference_shared_active|import_corruption|import_evidence|haby_reference_delivery|additive_reference|reference_restart|additive_public|protected_adopt_reuse)_[a-f0-9]{32}$", new NpgsqlConnectionStringBuilder(catalog).Database!);
         await using var verify = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
         var deployment = Guid.Parse(commit.DeploymentId.ToString());
         var plan = Guid.Parse(commit.PlanId.ToString());
@@ -269,6 +269,8 @@ public sealed partial class DurableDeploymentPlanningTests
             row.Generation == commit.Generation.Value && row.PlanId == plan));
         await using (var probe = await verify.Database.BeginTransactionAsync())
         {
+            // Force deferred retirement checks inside the rollback-only probe too.
+            await verify.Database.ExecuteSqlRawAsync("SET CONSTRAINTS ALL IMMEDIATE");
             var refusal = await Assert.ThrowsAsync<PostgresException>(() => mutate(verify));
             Assert.Equal(PostgresErrorCodes.RaiseException, refusal.SqlState);
             await probe.RollbackAsync();

@@ -24,7 +24,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
     private static readonly TimeSpan Lifetime = TimeSpan.FromHours(24);
     private readonly IProviderConfigurationCodec[] _codecs = codecs.ToArray();
 
-    private async Task<DeploymentPlanningProposal> ReadProposalAsync(ManifestCatalogDbContext context, EnvironmentRecordId environment,
+    private async Task<DeploymentPlanningProposal?> ReadProposalAsync(ManifestCatalogDbContext context, EnvironmentRecordId environment,
         ManifestRevisionRef revision, DeploymentPrecondition precondition, string actor, CancellationToken token,
         ResourceAcquisitionIntent? acquisitions, CorrectivePlanningIntent? correction)
     {
@@ -48,26 +48,32 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                     .Where(x => accepted.Declaration.Spec.Resources.ContainsKey(x.Resource)).ToArray();
                 if (reintroduced.Length > 0)
                 {
-                    if (owner is null || owner.AppliedGeneration != previous.Generation ||
-                        await DirectResourceAdmission.ReadAppliedStateAsync(context, owner, token) is not { } state || state.Source.Generation != previous.Generation || state.Source.Fingerprint != previous.Fingerprint)
-                        throw new InvalidDataException("Retained Resource acquisition is unavailable.");
-                    var ids = reintroduced.Select(item => item.ManagementId).ToArray();
-                    var current = await context.CurrentResourceManagement.AsNoTracking().Where(row => ids.Contains(row.Id)).ToArrayAsync(token);
-                    if (current.Length != ids.Length) throw new InvalidDataException("Retained Resource acquisition is unavailable.");
-                    foreach (var resource in reintroduced)
+                    // These inputs come entirely from the accepted catalog. A damaged proof is
+                    // unavailable regardless of whether the caller supplied acquisition groups.
+                    try
                     {
-                        var management = current.Single(row => row.Id == resource.ManagementId);
-                        var admitted = await DirectResourceAdmission.ReadAsync(context, management, token);
-                        var expectedResource = state.Proof.Resources.SingleOrDefault(item => item.ManagementId == management.Id && item.Resource == resource.Resource.Value);
-                        if (management.Deployment != previous.DeploymentId || management.Environment != previous.EnvironmentRecordId ||
-                            management.Application != previous.ApplicationRecordId || management.Resource != resource.Resource.Value ||
-                            management.SourceGeneration != resource.SourceGeneration || management.Authority != ResourceLifecycleAuthority.Provisioned ||
-                            admitted.Inputs.Owned.Acquisition is not { Mode: ResourceAcquisitionMode.Provision or ResourceAcquisitionMode.Adopt } acquisition ||
-                            expectedResource is not { Retained: true, Reintroduced: false } ||
-                            (await admitted.ReadTerminalAsync(context, expectedResource, token))?.EvidenceFingerprint != resource.EvidenceFingerprint)
-                            throw new InvalidDataException("Retained Resource acquisition is unavailable.");
-                        retained.Add(acquisition);
+                        if (owner is null || owner.AppliedGeneration != previous.Generation ||
+                            await DirectResourceAdmission.ReadAppliedStateAsync(context, owner, token) is not { } state || state.Source.Generation != previous.Generation || state.Source.Fingerprint != previous.Fingerprint)
+                            return null;
+                        var ids = reintroduced.Select(item => item.ManagementId).ToArray();
+                        var current = await context.CurrentResourceManagement.AsNoTracking().Where(row => ids.Contains(row.Id)).ToArrayAsync(token);
+                        if (current.Length != ids.Length) return null;
+                        foreach (var resource in reintroduced)
+                        {
+                            var management = current.Single(row => row.Id == resource.ManagementId);
+                            var admitted = await DirectResourceAdmission.ReadAsync(context, management, token);
+                            var expectedResource = state.Proof.Resources.SingleOrDefault(item => item.ManagementId == management.Id && item.Resource == resource.Resource.Value);
+                            if (management.Deployment != previous.DeploymentId || management.Environment != previous.EnvironmentRecordId ||
+                                management.Application != previous.ApplicationRecordId || management.Resource != resource.Resource.Value ||
+                                management.SourceGeneration != resource.SourceGeneration || management.Authority != ResourceLifecycleAuthority.Provisioned ||
+                                admitted.Inputs.Owned.Acquisition is not { Mode: ResourceAcquisitionMode.Provision or ResourceAcquisitionMode.Adopt } acquisition ||
+                                expectedResource is not { Retained: true, Reintroduced: false } ||
+                                (await admitted.ReadTerminalAsync(context, expectedResource, token))?.EvidenceFingerprint != resource.EvidenceFingerprint)
+                                return null;
+                            retained.Add(acquisition);
+                        }
                     }
+                    catch (InvalidDataException) { return null; }
                 }
                 if (acquisitions is null)
                     acquisitions = new(retained.Concat(accepted.Declaration.Spec.Resources.Keys.Where(x => !retained.Any(r => r.Resource == x))
@@ -226,7 +232,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         IDbContextTransaction? resumed = null;
         try
         {
-            DeploymentPlanningProposal proposal;
+            DeploymentPlanningProposal? proposal;
             try
             {
                 if (preparedImports is { Count: > 0 })
@@ -283,6 +289,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
             {
                 return new(DurablePlanStatus.InvalidInput);
             }
+            if (proposal is null) return new(DurablePlanStatus.PlanInputUnavailable);
             var result = await CapturePlanAsync(db, proposal, actor, mode, handlers, workloadMode, ObserveOutsideTransactionAsync,
                 VerifyRefreshOutsideTransactionAsync, ObserveCompanionsOutsideTransactionAsync, ObserveRetainedOutsideTransactionAsync, token, importConfiguration, replacement is null ? null : (replacement, replacementReference!), expectation);
             if (result.Status != DurablePlanStatus.Planned) return result;

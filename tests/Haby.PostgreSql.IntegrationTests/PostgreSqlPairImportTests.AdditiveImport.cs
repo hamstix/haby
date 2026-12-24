@@ -395,6 +395,8 @@ public sealed partial class PostgreSqlPairImportTests
                         .Where(x => x.Resource == "audit").Select(x => x.Stage).SingleAsync();
                     Assert.Equal(PlanningStatus.Current, (await child.AtDiagnosticStageAsync(CompositionDiagnosticStage.AdditiveCheckPlan,
                         async () => await client.CheckPlanAsync(replacementKey))).Status);
+                    var originalHead = archiveHeads.Single(x => x.Resource == "archive");
+                    Assert.Null(await ResourceContinuity.AcceptedReplacementReuseAsync(afterRetry, incomplete, originalHead, default));
                     var corrected = await client.CommitPlanAsync(replacementKey);
                     Assert.Equal(CommitStatus.Committed, corrected.Status);
                     Assert.Equal(source.DeploymentId, corrected.Commit.DeploymentId);
@@ -402,6 +404,7 @@ public sealed partial class PostgreSqlPairImportTests
                     Assert.Equal(retainedApplied, await afterRetry.ApplicationDeployments.AsNoTracking().Select(x => x.AppliedGeneration).SingleAsync());
                     Assert.Equal(GenerationExecutionStatus.NotFound, (await client.ExecuteGenerationAsync(new()
                     { DeploymentId = source.DeploymentId, Generation = source.Generation })).Status);
+                    await VerifyReplacementProofAsync(afterRetry, incomplete, originalHead, corrected.Commit.Generation);
                     var completed = await client.ExecuteGenerationAsync(new() { DeploymentId = corrected.Commit.DeploymentId, Generation = corrected.Commit.Generation });
                     if (completed.Status != GenerationExecutionStatus.Succeeded)
                     {
@@ -488,5 +491,67 @@ public sealed partial class PostgreSqlPairImportTests
             Assert.True(await PasswordUnchanged(passwordGuard, pair), "Transition changed existing password verifier.");
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    private static async Task VerifyReplacementProofAsync(ManifestCatalogDbContext db, DeploymentGenerationRow original,
+        ResourceManagementRow archive, long generation)
+    {
+        var current = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x =>
+            x.DeploymentId == original.DeploymentId && x.Generation == generation);
+        var target = DurableOperationGraphCodec.Decode(current.GraphJson);
+        var prior = DurableOperationGraphCodec.Decode(original.GraphJson);
+        var requests = original.Inputs();
+        var reused = target.ReusedResources.Where(x => x.SourceGeneration == original.Generation).ToArray();
+        Assert.Equal(2, reused.Length);
+        Assert.Equal(Assert.Single(reused, x => x.ManagementId == archive.Id),
+            await ResourceContinuity.AcceptedReplacementReuseAsync(db, original, archive, default));
+        var foreign = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x =>
+            x.DeploymentId == original.DeploymentId && x.Generation == original.Generation);
+        foreign.Fingerprint = current.Fingerprint;
+        Assert.Null(await ResourceContinuity.AcceptedReplacementReuseAsync(db, foreign, archive, default));
+
+        Assert.Null(DurableAggregateCompletion.SelectConfirmedImport(original, requests, prior, [reused[0]]));
+        Assert.Null(DurableAggregateCompletion.SelectConfirmedImport(original, requests, prior,
+            [reused[0], reused[1] with { Resource = Haby.Domain.ManifestLocalId.Create("audit-proof") }]));
+        var selected = DurableAggregateCompletion.SelectConfirmedImport(original, requests, prior, reused);
+        Assert.NotNull(selected);
+        Assert.Equal("audit", selected.ReplacedReference!.Resource.Value);
+        var now = new DurableAggregateCompletion.ReadinessSource(current, current.Inputs(), target, target.Nodes);
+        var pending = now.Inputs.Acquisitions.Resource(Haby.Domain.ManifestLocalId.Create("audit")).Credential!.Id;
+        var metadata = new DurableAggregateCompletion.ReadinessMetadata(original.DeploymentId, generation, current.Fingerprint,
+            [selected, now], new Dictionary<string, Guid>(), [], DurableAggregateCompletion.EvidencePurpose.Aggregate, false, null);
+        var owners = await AcquisitionAdmissionAuthority.ReadCurrentObservationOwnersAsync(db, current, now.Inputs, default);
+        Assert.NotNull(owners);
+        Assert.Equal(pending, Assert.Single(owners).Stage);
+        await using (var damage = await db.Database.BeginTransactionAsync())
+        {
+            Assert.Equal(1, await db.ProtectedApplicationCredentials.Where(x => x.Id == pending && x.CandidatePlan == current.PlanId)
+                .ExecuteUpdateAsync(set => set.SetProperty(x => x.InputSlot, "other-password")));
+            Assert.Null(await AcquisitionAdmissionAuthority.ReadCurrentObservationOwnersAsync(db, current, now.Inputs, default));
+            await damage.RollbackAsync();
+        }
+        var stages = owners.Select(owner => owner.Stage).ToHashSet();
+        Assert.False(await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata,
+            new HashSet<Guid> { selected.ReplacedReference.Credential!.Id }, default));
+        Assert.True(await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, stages, default));
+        Assert.False(await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata with
+        { Sources = [selected with { ReplacedReference = null }, now] }, stages, default));
+
+        // Lose only the confirmed sibling's credential inside this rollback-only fixture transaction.
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var stage = requests.Acquisitions.Resource(Haby.Domain.ManifestLocalId.Create("archive")).Credential!.Id;
+        Assert.Matches("^additive_public_[a-f0-9]{32}$", db.Database.GetDbConnection().Database);
+        await tx.CreateSavepointAsync("before_damage");
+        var refusal = await Assert.ThrowsAsync<PostgresException>(() => db.ProtectedApplicationCredentials.Where(x => x.Id == stage)
+            .ExecuteUpdateAsync(set => set.SetProperty(x => x.ConfirmedReceipt, (Guid?)null)));
+        Assert.Equal(PostgresErrorCodes.RaiseException, refusal.SqlState);
+        await tx.RollbackToSavepointAsync("before_damage");
+        await db.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+        Assert.Equal(1, await db.ProtectedApplicationCredentials.Where(x => x.Id == stage)
+            .ExecuteUpdateAsync(set => set.SetProperty(x => x.ConfirmedReceipt, (Guid?)null)));
+        await db.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = origin");
+        Assert.False(await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, stages, default));
+        await tx.RollbackAsync();
+        Assert.True(await DurableAggregateCompletion.CheckCredentialMetadataAsync(db, metadata, stages, default));
     }
 }

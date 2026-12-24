@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Haby.Manifest;
 
 namespace Haby.Placement;
 
@@ -19,8 +20,13 @@ internal sealed record PlacementEnvelope(string ApiVersion, string Kind, string 
             var kind = root.GetProperty("kind"u8).GetString();
             var apiVersion = root.GetProperty("apiVersion"u8).GetString();
             var name = metadata.GetProperty("name"u8).GetString();
-            var revision = metadata.GetProperty("revision"u8).GetInt32();
-            if (!Label(kind, 63) || !Label(apiVersion, 128) || !LocalName(name) || revision <= 0 ||
+            var number = metadata.GetProperty("revision"u8);
+            if (number.ValueKind != JsonValueKind.Number || !number.TryGetDecimal(out var value) ||
+                value is < 1 or > int.MaxValue || decimal.Truncate(value) != value) throw Invalid();
+            var revision = (int)value;
+            if (JsonNumberParts.Normalize(number.GetRawText()) !=
+                JsonNumberParts.Normalize(revision.ToString(System.Globalization.CultureInfo.InvariantCulture))) throw Invalid();
+            if (!Label(kind, 63) || !Label(apiVersion, 128) || !LocalName(name) ||
                 root.GetProperty("spec"u8).ValueKind != JsonValueKind.Object)
                 throw Invalid();
             return new(apiVersion!, kind!, name!, revision);

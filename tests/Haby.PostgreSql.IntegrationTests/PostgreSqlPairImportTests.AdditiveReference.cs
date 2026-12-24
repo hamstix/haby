@@ -159,15 +159,14 @@ public sealed partial class PostgreSqlPairImportTests
     [InlineData(true)]
     public async Task Accepted_import_replay_refuses_modified_credential_owner_scope(bool application)
     {
-        var setup = await AcceptedPair(await ExistingPair());
+        var pair = await ExistingPair();
+        var setup = await AcceptedPair(pair);
         await using var services = Services(setup.Connection);
         var acceptance = services.GetRequiredService<IResourceObservationAcceptance>();
         var receipt = (await acceptance.FindAsync(setup.Key, default))!;
         ProviderResourceReservation[] reservations;
         await using (var read = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
-            reservations = (await read.ProviderResourceReservations.AsNoTracking().ToArrayAsync()).Select(x => new ProviderResourceReservation(
-                Haby.Domain.ProviderInstanceId.Parse(x.ProviderInstanceId.ToString()), setup.Owner.EnvironmentRecordId, setup.Owner.ApplicationRecordId,
-                Haby.Domain.ManifestLocalId.Create(x.ResourceLocalId), x.Namespace, x.Value)).ToArray();
+            reservations = await AssertReferenceClaims(read, setup, pair);
         var owner = application ? setup.Owner with { ApplicationRecordId = Haby.Domain.ApplicationRecordId.New() }
             : setup.Owner with { EnvironmentRecordId = Haby.Domain.EnvironmentRecordId.New() };
         var request = new ResourceObservationAcceptance(receipt.Operations, [new(setup.Owner, setup.Staged)], reservations, receipt.Evidence);

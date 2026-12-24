@@ -29,11 +29,13 @@ public sealed partial class ResourceReferenceKernelTests
         }
         foreach (var (intent, status) in new (ResourceAcquisitionIntent, DurablePlanStatus)[]
         {
-            (new([]), DurablePlanStatus.InvalidInput),
+            // Omitted members default to Provision. This Provider offers only Reference.
+            (new([]), DurablePlanStatus.ProviderCapabilityMismatch),
             (new(item.Plan.Inputs.Acquisitions.Resources.Select(x => x with
             { Input = new("test.capability-input/v1", new string('\u20ac', 65536)), SharingRequest = new("test.sharing/v1", new string('\u0001', 65536)) })), DurablePlanStatus.InvalidInput),
-            (new([new(Referenced, ResourceAcquisitionMode.Reference, Payload("service"))]), DurablePlanStatus.UnsupportedShape),
-            (new([new(Referenced, ResourceAcquisitionMode.Reference, new("unknown/v1", "{}"))]), DurablePlanStatus.InvalidInput),
+            (new([new(Referenced, ResourceAcquisitionMode.Reference, Payload("service"))]), DurablePlanStatus.ProviderCapabilityMismatch),
+            (new(item.Plan.Inputs.Acquisitions.Resources.Select(x => x.Resource == Referenced
+                ? x with { Input = new("unknown/v1", "{}") } : x)), DurablePlanStatus.UnsupportedShape),
             (new([new(ManifestLocalId.Create("foreign"), ResourceAcquisitionMode.Reference, Payload("service"))]), DurablePlanStatus.InvalidInput)
         })
         {

@@ -20,7 +20,8 @@ internal static partial class DurableAggregateCompletion
         string? Contract, string? Key, string? Fingerprint);
     internal sealed record PreparedCredential(long Generation, string Operation, string Fingerprint,
         GeneratedCredentialInput Input, GeneratedCredentialOutput Output);
-    internal sealed record ReadinessSource(DeploymentGenerationRow Row, DurablePlanningInputs Inputs, DurableOperationGraph Graph, IReadOnlyList<DurableOperationNode> Nodes);
+    internal sealed record ReadinessSource(DeploymentGenerationRow Row, DurablePlanningInputs Inputs, DurableOperationGraph Graph, IReadOnlyList<DurableOperationNode> Nodes,
+        ResourceAcquisitionRequest? ReplacedReference = null);
     // An invocation-local proof of the continuity check, not a durable authorization.
     internal sealed record SnapshotContinuity(ManifestCatalogDbContext Catalog, Guid Transaction, Guid Deployment,
         long Generation, string Fingerprint, string GraphJson)
@@ -42,8 +43,9 @@ internal static partial class DurableAggregateCompletion
     internal static Task<ReadinessMetadata?> InspectMetadataAsync(ManifestCatalogDbContext db, Guid deployment,
         long generation, IEnumerable<IExternalOperationOutputContract> registrations,
         IEnumerable<IProviderConfigurationCodec> codecs, CancellationToken token,
-        DurableActionAdmission? admission = null, PendingResult? pending = null, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, bool captureContinuity = false, GroupProofs? groupProofs = null, Action<ResourceContinuity.DirectOutputFacts>? captureDirectFacts = null) =>
-        InspectMetadataCoreAsync(db, deployment, generation, registrations, codecs, token, admission, pending, internalResourceStage ? EvidencePurpose.InternalResourceStage : EvidencePurpose.Aggregate, completedRead, referenceHistory, joinFrozen, snapshotProviderInputs, captureContinuity, groupProofs, captureDirectFacts);
+        DurableActionAdmission? admission = null, PendingResult? pending = null, bool internalResourceStage = false, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, bool captureContinuity = false, GroupProofs? groupProofs = null, Action<ResourceContinuity.DirectOutputFacts>? captureDirectFacts = null,
+        InternalDurableActions.OriginPurpose? origin = null) =>
+        InspectMetadataCoreAsync(db, deployment, generation, registrations, codecs, token, admission, pending, internalResourceStage ? EvidencePurpose.InternalResourceStage : EvidencePurpose.Aggregate, completedRead, referenceHistory, joinFrozen, snapshotProviderInputs, captureContinuity, groupProofs, captureDirectFacts, origin: origin);
 
     internal static Task<ReadinessMetadata?> InspectSubmitMetadataAsync(ManifestCatalogDbContext db, VerifiedEmptyStage empty,
         IEnumerable<IExternalOperationOutputContract> registrations, IEnumerable<IProviderConfigurationCodec> codecs,
@@ -190,7 +192,8 @@ internal static partial class DurableAggregateCompletion
         long generation, IEnumerable<IExternalOperationOutputContract> registrations,
         IEnumerable<IProviderConfigurationCodec> codecs, CancellationToken token,
         DurableActionAdmission? admission, PendingResult? pending, EvidencePurpose purpose, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false, bool snapshotProviderInputs = false, bool captureContinuity = false, GroupProofs? groupProofs = null, Action<ResourceContinuity.DirectOutputFacts>? captureDirectFacts = null,
-        VerifiedEmptyStage? submitEmpty = null, DeploymentGenerationRow? configurationRoot = null)
+        VerifiedEmptyStage? submitEmpty = null, DeploymentGenerationRow? configurationRoot = null,
+        InternalDurableActions.OriginPurpose? origin = null)
     {
         try
         {
@@ -262,7 +265,8 @@ internal static partial class DurableAggregateCompletion
                         targetInputs.Revision.ApplicationRecordId, ManifestLocalId.Create(row.ResourceLocalId), row.Namespace, row.Value)).ToArray();
                 var results = new List<ResourceReadyResult>();
                 var direct = await ResourceContinuity.ValidateOrdinaryResourceOutputsAsync(db, deployment, target, registrations.ToArray(),
-                    codecs, admission, targetInputs, reservations, false, token, directCredentials, results, groupProofs: groupProofs, captureFacts: captureDirectFacts);
+                    codecs, admission, targetInputs, reservations, false, token, directCredentials, results, groupProofs: groupProofs, captureFacts: captureDirectFacts,
+                    origin: purpose == EvidencePurpose.InternalResourceStage && completedRead ? origin : null);
                 if (!direct) return null;
                 directResults = results;
             }
@@ -329,15 +333,13 @@ internal static partial class DurableAggregateCompletion
                     }
                 }
                 var selected = closure is null ? graph.Nodes : graph.Nodes.Where(x => closure.Contains(x.Id)).ToArray();
+                ReadinessSource? confirmed = null;
                 if (confirmedImportSource)
                 {
-                    // Current continuity has already proved these members and their original receipt.
-                    var resources = sourceReuses.Select(x => x.Resource).ToHashSet();
-                    selected = graph.Nodes.Where(x => resources.Contains(x.ResourceId)).ToArray();
-                    var ids = selected.Select(x => x.Id).ToHashSet();
-                    var groups = graph.ObservationGroups.Where(x => x.Operations.Any(ids.Contains)).ToArray();
-                    if (ids.Count == 0 || !groups.SelectMany(x => x.Operations).ToHashSet().SetEquals(ids) ||
-                        groups.Any(x => x.Mode != ResourceAcquisitionMode.Reference)) return null;
+                    // Current continuity has proved these members and their accepted replacement.
+                    confirmed = SelectConfirmedImport(row, inputs, graph, sourceReuses);
+                    if (confirmed is null) return null;
+                    selected = confirmed.Nodes;
                 }
                 if (closure is null && number != generation && !confirmedImportSource)
                 {
@@ -366,7 +368,7 @@ internal static partial class DurableAggregateCompletion
                         : matches.Length != 0 || node.RequiredOutput is not null) return null;
                 }
                 if (admission is not null && !verifiedSubmit && !await ValidateSourceGraphAsync(db, row, inputs, graph, typedCodecs, admission, token, completedRead, referenceHistory, joinFrozen)) return null;
-                sources.Add(new(row, inputs, graph, selected));
+                sources.Add(confirmed ?? new(row, inputs, graph, selected));
             }
             var evidence = await ReadCurrentEvidenceAsync(db, deployment, generation, sources, contracts, typedCodecs, token,
                 pending, purpose, closure is not null, referenceHistory, snapshotProviderInputs);
@@ -595,6 +597,30 @@ internal static partial class DurableAggregateCompletion
         }
         return await ResourceProviderDispatch.ValidateCreationAsync(db, inputs, graph, codecs, admission, token, joinFrozen);
     }
+    internal static ReadinessSource? SelectConfirmedImport(DeploymentGenerationRow row, DurablePlanningInputs inputs,
+        DurableOperationGraph graph, ResourceReuse[] reused)
+    {
+        var resources = reused.Select(x => x.Resource).ToHashSet();
+        var selected = graph.Nodes.Where(node => resources.Contains(node.ResourceId)).ToArray();
+        var ids = selected.Select(node => node.Id).ToHashSet();
+        var groups = graph.ObservationGroups.Where(group => group.Operations.Any(ids.Contains)).ToArray();
+        if (graph.ObservationGroups.Count != 2 || ids.Count == 0 || !resources.SetEquals(selected.Select(node => node.ResourceId)) ||
+            !groups.SelectMany(group => group.Operations).ToHashSet().SetEquals(ids) ||
+            groups.Any(group => group.Mode != ResourceAcquisitionMode.Reference)) return null;
+        if (groups.Length == 2) return new(row, inputs, graph, selected);
+
+        // Only the other whole, independent Reference group was replaced.
+        // Reused credentials without local nodes are still required.
+        var other = graph.ObservationGroups.Single(group => group.Id != groups[0].Id);
+        if (other.Mode != ResourceAcquisitionMode.Reference || graph.Nodes.Any(node =>
+            node.Dependencies.Any(id => ids.Contains(id) != ids.Contains(node.Id)) ||
+            node.OutputReferences.Any(output => ids.Contains(output.ProducerOperationId) != ids.Contains(node.Id)))) return null;
+        var replaced = graph.Nodes.Where(node => other.Operations.Contains(node.Id)).Select(node => node.ResourceId).ToHashSet();
+        var request = inputs.Acquisitions.Resources.SingleOrDefault(item =>
+            item.Mode == ResourceAcquisitionMode.Reference && item.Credential is not null && replaced.Contains(item.Resource));
+        return new(row, inputs, graph, selected, request);
+    }
+
     internal static Task<bool> CheckCredentialMetadataAsync(ManifestCatalogDbContext db, ReadinessMetadata metadata, CancellationToken token) =>
         CheckCredentialMetadataAsync(db, metadata, null, token);
 
@@ -611,6 +637,7 @@ internal static partial class DurableAggregateCompletion
             foreach (var source in metadata.Sources)
                 foreach (var request in source.Inputs.Acquisitions.Resources.Where(x => x.Credential is not null))
                 {
+                    if (source.Row.Generation < metadata.Generation && ReferenceEquals(request, source.ReplacedReference)) continue;
                     if (source.Row.Generation == metadata.Generation && pendingCurrentStages?.Contains(request.Credential!.Id) == true) continue;
                     var owner = new ManagedResourceKey(source.Inputs.Environment, source.Inputs.Revision.ApplicationRecordId, request.Resource);
                     var group = groupProofs?.Values.SingleOrDefault(proof => proof.CoversCredentialOwner(owner));
