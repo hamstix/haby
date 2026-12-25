@@ -9,6 +9,15 @@ internal enum HostFailurePhase
     Catalog, LocalIssuance, AdministrativeRead, StaticDeliveryRead, RouteDiscovery, ReflectionCall, ReflectionComplete, DescriptorAssertion
 }
 
+internal enum DeploymentCase { Preview, Admission, StaleConfirmation, ConcurrentTerminal, Superseding }
+internal enum DeploymentStep
+{
+    Setup, MixedPlan, ReferencePreview, ExecutableHost, ExecutablePlan, Contender, ExecuteRace, AdmissionProof, Checkpoint,
+    ExternalAdmission, Receipt, Submission, Restart, Completion, Successor, Cutover,
+    AppliedBaseline, OrdinaryPlan, Commit, Advance, PriorMembers, CorrectionPlan, ExactMembers,
+    CatalogQueries, BaselineQueries, SelectedQueries, Cleanup
+}
+
 // Structured test instrumentation, not parsing or copying exception messages/stacks.
 internal static class HostFailureDiagnostics
 {
@@ -41,6 +50,59 @@ internal static class HostFailureDiagnostics
     }
 
     private static readonly object Gate = new();
+    internal static void RecordDeployment(DeploymentCase scenario, DeploymentStep step, Exception error, int observed = -1)
+    {
+        var directory = Environment.GetEnvironmentVariable("HABY_TEST_TIMING_DIRECTORY");
+        if (directory is null) return;
+        try
+        {
+            lock (Gate)
+            {
+                Directory.CreateDirectory(directory);
+                File.AppendAllText(Path.Combine(directory, "host-diagnostics.csv"),
+                    DeploymentLine(scenario, step, error, observed) + Environment.NewLine);
+            }
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("Deployment diagnostic unavailable; primary failure preserved.");
+        }
+    }
+
+    internal static string DeploymentLine(DeploymentCase scenario, DeploymentStep step, Exception error, int observed = -1)
+    {
+        var method = scenario == DeploymentCase.Superseding
+            ? nameof(DurableDeploymentPlanningTests.Superseding_undispatched_multi_workload_uses_one_exact_applied_terminal_selection)
+            : nameof(DurableDeploymentPlanningTests.Public_adoption_plans_freeze_target_and_refuse_commit_or_drift);
+        var category = error switch
+        {
+            RpcException rpc when Enum.IsDefined(rpc.StatusCode) => "rpc-" + rpc.StatusCode,
+            RpcException => "rpc-other",
+            Npgsql.PostgresException pg => pg.SqlState switch
+            {
+                "40001" => "sql-serialization",
+                "40P01" => "sql-deadlock",
+                "23505" => "sql-unique",
+                "23514" => "sql-check",
+                _ => "sql-other"
+            },
+            Xunit.Sdk.XunitException => "assertion",
+            TimeoutException => "timeout",
+            OperationCanceledException => "cancelled",
+            _ => "unknown"
+        };
+        var expected = step switch
+        {
+            DeploymentStep.CatalogQueries or DeploymentStep.BaselineQueries => 2,
+            DeploymentStep.SelectedQueries => 1,
+            _ => -1
+        };
+        var variant = Enum.GetName(scenario) ?? "unknown";
+        var phase = Enum.GetName(step) ?? "unknown";
+        var count = expected > 0 && observed is >= 0 and <= 999 ? observed : -1;
+        return FormattableString.Invariant($"Haby.PostgreSql.IntegrationTests.DurableDeploymentPlanningTests.{method},{variant},{phase},{category},{expected},{count}");
+    }
+
     internal static void RecordSubmission(SubmissionFailureDiagnostics diagnostic, HostFailurePhase phase, Exception error)
     {
         var directory = Environment.GetEnvironmentVariable("HABY_TEST_TIMING_DIRECTORY");

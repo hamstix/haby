@@ -32,10 +32,25 @@ public sealed partial class DurableDeploymentPlanningTests
         await CheckPublicAdoptionAsync(verifyAdmission: false, concurrentTerminal: true);
     }
 
+    private DeploymentStep adoptionStep;
+
     private async Task CheckPublicAdoptionAsync(bool verifyAdmission, bool staleConfirmation = false, bool concurrentTerminal = false)
     {
         JsonNode? envelope = null;
-        await Assert.ThrowsAsync<AdoptionPreviewFinished>(() => InternalScenarioAsync(initialOnly: true, configureManifest: value => envelope = value.DeepClone(), acceptGeneration: async (services, environment, revision) =>
+        adoptionStep = DeploymentStep.Setup;
+        await Assert.ThrowsAsync<AdoptionPreviewFinished>(async () =>
+        {
+            try { await RunScenarioAsync(); }
+            catch (Exception error) when (error is not AdoptionPreviewFinished)
+            {
+                var scenario = verifyAdmission ? DeploymentCase.Admission : staleConfirmation ? DeploymentCase.StaleConfirmation :
+                    concurrentTerminal ? DeploymentCase.ConcurrentTerminal : DeploymentCase.Preview;
+                HostFailureDiagnostics.RecordDeployment(scenario, adoptionStep, error);
+                throw;
+            }
+        });
+
+        Task RunScenarioAsync() => InternalScenarioAsync(initialOnly: true, configureManifest: value => envelope = value.DeepClone(), acceptGeneration: async (services, environment, revision) =>
         {
             var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
             string connection;
@@ -94,10 +109,12 @@ public sealed partial class DurableDeploymentPlanningTests
 
             fixture.ExpectedResources = 3;
             fixture.Uid = "original";
+            adoptionStep = DeploymentStep.MixedPlan;
             await WithMixedDatabasePairAsync(connection, (database, login, material, _) =>
                 CheckMixedPreviewAsync(client, envelope!, connection, database, login, material));
 
             fixture.ExpectedResources = 2;
+            adoptionStep = DeploymentStep.ReferencePreview;
             await CheckReferencePreviewAsync(client, envelope!, provider);
 
             await using var verify = await contexts.CreateDbContextAsync();
@@ -152,6 +169,7 @@ public sealed partial class DurableDeploymentPlanningTests
                         registrations.AddSingleton<IInternalActionHandler>(new AdoptionJournalEffect(role, effects, dispatch));
                     registrations.AddSingleton<IInternalActionHandler>(new AdoptionJournalTarget(effects, providerInputs));
                 });
+            adoptionStep = DeploymentStep.ExecutableHost;
             await using var executable = CreateExecutable();
             await using var restarted = CreateExecutable();
             await using var contender = CreateExecutable();
@@ -163,6 +181,7 @@ public sealed partial class DurableDeploymentPlanningTests
             GrpcChannel? recoveryChannel = null;
             try
             {
+                adoptionStep = DeploymentStep.ExecutablePlan;
                 await CheckReferencePreviewAsync(OperatorTestCredentials.Client(executableChannel), envelope!, provider, effects, async () =>
                 {
                     await executable.StopAsync();
@@ -186,10 +205,11 @@ public sealed partial class DurableDeploymentPlanningTests
                 await contender.StopAsync();
                 await unsupported.StopAsync();
                 await host.StopAsync();
+                adoptionStep = DeploymentStep.Cutover;
                 await VerifyLegacyWorkloadCutoverAsync(contexts, Guid.Parse(key.PlanId));
             }
             throw new AdoptionPreviewFinished();
-        }));
+        });
     }
 
     private static async Task WithMixedDatabasePairAsync(string connection,
@@ -372,7 +392,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(retired, await catalog.DurablePlans.AsNoTracking().Where(row => row.Id == old).Select(row => row.GraphJson).SingleAsync());
     }
 
-    private static async Task CheckReferencePreviewAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope, Guid provider, List<string>? effects = null, Func<Task<ManifestOperator.ManifestOperatorClient>>? restart = null,
+    private async Task CheckReferencePreviewAsync(ManifestOperator.ManifestOperatorClient client, JsonNode envelope, Guid provider, List<string>? effects = null, Func<Task<ManifestOperator.ManifestOperatorClient>>? restart = null,
         AdoptionPreviewReader? executableFixture = null, Microsoft.AspNetCore.Builder.WebApplication? contender = null,
         GrpcChannel? originChannel = null, AdoptionDispatchGate? dispatch = null,
         Microsoft.AspNetCore.Builder.WebApplication? unsupported = null, ProviderInputSnapshotProbe? providerInputs = null, AdmissionSnapshotPause? admissionPause = null, IServiceProvider? origin = null, AdoptionAdmissionTraversalCounter? traversal = null,
@@ -452,6 +472,7 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         Assert.Null(await unsupported.Services.GetRequiredService<IDeploymentExecutionAdmission>().FindAsync(
             ApplicationDeploymentId.Parse(generation.DeploymentId), DeploymentGeneration.Create(generation.Generation), default));
+        adoptionStep = DeploymentStep.Contender;
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(contender!);
         using var contenderChannel = GrpcChannel.ForAddress(contender!.Urls.Single());
         var competingClient = OperatorTestCredentials.Client(contenderChannel);
@@ -459,8 +480,10 @@ public sealed partial class DurableDeploymentPlanningTests
         var secondGrant = await client.CreateOperatorAccessAsync(new() { DisplayName = "execution contender two" });
         var first = OperatorTestCredentials.Client(originChannel!, firstGrant.Credential);
         var second = OperatorTestCredentials.Client(contenderChannel, secondGrant.Credential);
+        adoptionStep = DeploymentStep.ExecuteRace;
         var admitted = await Task.WhenAll(first.ExecuteGenerationAsync(generation).ResponseAsync,
             second.ExecuteGenerationAsync(generation).ResponseAsync);
+        adoptionStep = DeploymentStep.AdmissionProof;
         var original = Assert.Single(admitted, reply => reply.Status != GenerationExecutionStatus.AlreadyAdmitted);
         var duplicate = Assert.Single(admitted, reply => reply.Status == GenerationExecutionStatus.AlreadyAdmitted);
         Assert.True(Guid.TryParse(original.ExecutionId, out var executionId));
@@ -472,6 +495,7 @@ public sealed partial class DurableDeploymentPlanningTests
         }
         else
             Assert.True(original.Status is GenerationExecutionStatus.ResourcesReady or GenerationExecutionStatus.InputUnavailable);
+        adoptionStep = DeploymentStep.Checkpoint;
         var checkpoint = await client.ExecuteGenerationAsync(generation);
         Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, checkpoint.Status);
         Assert.Equal(original.ExecutionId, checkpoint.ExecutionId);
@@ -484,9 +508,11 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(new DeploymentExecutionContinuation(Guid.Parse(checkpoint.ExecutionId), true), held);
         if (admissionPause is not null)
         {
+            adoptionStep = DeploymentStep.ExternalAdmission;
             await CheckExternalAdmissionAsync(origin!, contender.Services, admissionPause, dispatch!, effects, deploymentId, generationId, held!.Id);
             return;
         }
+        adoptionStep = DeploymentStep.Receipt;
         await CheckReceiptGraphHintAsync(contender.Services, deploymentId, generationId, traversal);
         var conflicting = await competingClient.ExecuteGenerationAsync(new()
         { DeploymentId = generation.DeploymentId, Generation = generation.Generation + 1 });
@@ -533,6 +559,7 @@ public sealed partial class DurableDeploymentPlanningTests
         generation.AdoptionManagerHandoff = true;
         var initiating = admitted[0] == original ? first : second;
         var initiatingGrant = admitted[0] == original ? firstGrant : secondGrant;
+        adoptionStep = DeploymentStep.Submission;
         using var active = initiating.SubmitGenerationAsync(generation);
         try
         {
@@ -551,6 +578,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(new[] { "execute:service" }, effects);
         using (var scope = new DeploymentExecutionScope(deploymentId, generationId, held!.Id))
             await CheckProviderInputSnapshotAsync(contender.Services, Guid.Parse(peer.DeploymentId), provider, providerInputs!);
+        adoptionStep = DeploymentStep.Restart;
         client = await restart!();
         await CheckDirectAdoptionReceiptRefusalsAsync(client, contender.Services, generation, deploymentId, generationId, traversal!, effects);
         var deploymentChecks = 0;
@@ -673,6 +701,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(restartAfterStaleResponse is null ? 4 : 5, effects.Count);
         await CheckMissingOrMismatchedAdoptionReceiptAsync(contender.Services, deploymentId, generationId);
 
+        adoptionStep = DeploymentStep.Completion;
         var ready = await client.WaitGenerationAsync(new()
         {
             DeploymentId = generation.DeploymentId, Generation = generation.Generation, RequestId = "adoption-ready",
@@ -682,6 +711,7 @@ public sealed partial class DurableDeploymentPlanningTests
             "Adoption completion: " + ready.Outcome + "/" + ready.CompletionReason);
 
         if (restartAfterStaleResponse is not null) return;
+        adoptionStep = DeploymentStep.Successor;
         var successor = envelope.DeepClone();
         successor["applicationVersion"] = "adoption-reference-successor";
         successor["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =

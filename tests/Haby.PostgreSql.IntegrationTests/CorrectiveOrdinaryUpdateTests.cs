@@ -28,6 +28,18 @@ public sealed partial class DurableDeploymentPlanningTests
     [Fact]
     public async Task Superseding_undispatched_multi_workload_uses_one_exact_applied_terminal_selection()
     {
+        var step = DeploymentStep.AppliedBaseline;
+        var observed = -1;
+        try { await CheckSupersedingAsync(value => (step, observed) = (value, -1), value => observed = value); }
+        catch (Exception error)
+        {
+            HostFailureDiagnostics.RecordDeployment(DeploymentCase.Superseding, step, error, observed);
+            throw;
+        }
+    }
+
+    private async Task CheckSupersedingAsync(Action<DeploymentStep> at, Action<int> count)
+    {
         var (scenario, envelope) = await AppliedUpdateBaseline(initial: false, configured: true, multiple: true);
         var history = new SupersededGenerationReads { MeasureRows = true };
         await using var services = Services(scenario.Connection, scenario.Time, commandInterceptor: history, internalActions: true);
@@ -37,23 +49,29 @@ public sealed partial class DurableDeploymentPlanningTests
         var handlers = services.GetServices<IInternalActionHandler>().ToArray();
         foreach (var component in envelope["manifest"]!["spec"]!["components"]!.AsObject())
             component.Value!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:ordinary-before-handoff";
+        at(DeploymentStep.OrdinaryPlan);
         var next = await ImportUpdate(services, envelope, "multi-workload-ordinary-before-handoff");
         var plan = await ProposeUpdate(services, scenario, next, DeploymentAdmissionMode.Operator, "operator");
         Assert.Equal(DurablePlanStatus.Planned, plan.Status);
+        at(DeploymentStep.Commit);
         var accepted = Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Plan!.Id, "operator", default, handlers)).Commit;
+        at(DeploymentStep.Advance);
         await AdvanceWorkloadFixtureResourcesAsync(services, accepted);
         await using var view = await contexts.CreateDbContextAsync();
+        at(DeploymentStep.PriorMembers);
         var prior = await view.AppliedMemberFacts.AsNoTracking().Where(row => row.Generation == scenario.Commit.Generation.Value && row.Role == AppliedMemberFacts.PrimaryRole).ToArrayAsync();
         Assert.Equal(2, prior.Length);
         Assert.False(await view.ActionIntents.AnyAsync(row => row.Generation == accepted.Generation.Value));
         foreach (var component in envelope["manifest"]!["spec"]!["components"]!.AsObject())
             component.Value!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:corrected-handoff";
+        at(DeploymentStep.CorrectionPlan);
         var corrected = await ImportUpdate(services, envelope, "multi-workload-corrected-handoff");
         history.MeasureResourceGroupProof = true;
         DurablePlanResult proposed;
         try { proposed = await planner.CreateDirectPlanAsync(scenario.Environment, corrected, null, "operator", handlers, default, supersede: true); }
         finally { history.MeasureResourceGroupProof = false; }
         Assert.Equal(DurablePlanStatus.Planned, proposed.Status);
+        at(DeploymentStep.ExactMembers);
         var transition = Assert.IsType<WorkloadUpdateInventory>(proposed.Plan!.Graph.WorkloadUpdate).Document;
         Assert.NotNull(transition.SupersededIncomplete);
         Assert.Equal(2, transition.Members.Length);
@@ -68,9 +86,19 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(accepted.Generation.Value, (await view.ApplicationDeployments.AsNoTracking().SingleAsync()).DesiredGeneration);
         // Stage admission and Resource metadata each revalidate completion and the Applied roster.
         // The current planning decision uses one batch for both members.
-        Assert.Equal(2, history.GroupProofQueries("catalog-workload-terminal"));
-        Assert.Equal(2, history.GroupProofQueries("baseline-workload-terminal"));
-        Assert.Equal(1, history.GroupProofQueries("selected-workload-terminal"));
+        at(DeploymentStep.CatalogQueries);
+        var catalog = history.GroupProofQueries("catalog-workload-terminal");
+        count(catalog);
+        Assert.Equal(2, catalog);
+        at(DeploymentStep.BaselineQueries);
+        var baseline = history.GroupProofQueries("baseline-workload-terminal");
+        count(baseline);
+        Assert.Equal(2, baseline);
+        at(DeploymentStep.SelectedQueries);
+        var selected = history.GroupProofQueries("selected-workload-terminal");
+        count(selected);
+        Assert.Equal(1, selected);
+        at(DeploymentStep.Cleanup);
     }
 
     private async Task CompleteCorrectionOfOrdinaryUpdate(bool undispatched, bool successive = false, bool submittedIntermediate = false)
