@@ -319,13 +319,53 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         await using var transaction = DeploymentExecutionScope.Current is null
             ? await context.Database.BeginTransactionAsync(cancellationToken)
             : await context.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
-        if (!await DurableOperationTransitions.MarkerAsync(context, key, attemptId, at, cancellationToken, verification))
+        bool marked;
+        try
+        {
+            marked = await DurableOperationTransitions.MarkerAsync(context, key, attemptId, at, cancellationToken, verification,
+                referenceObservation: local.AttemptId == attemptId && local.Node.Action.Admission.Mode == ResourceAcquisitionMode.Reference);
+        }
+        catch (DurableOperationTransitions.ReferenceMarkerConflict conflict)
+        {
+            // A concurrent observer can replace Preparing after our snapshot. Never retry dispatch.
+            await transaction.RollbackAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            await using var fresh = await contexts.CreateDbContextAsync(cancellationToken);
+            await using var snapshot = await fresh.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
+            var current = await ReadAsync(fresh, key, cancellationToken);
+            if (current?.AttemptId is { } replacement && replacement != attemptId)
+            {
+                var attempts = await fresh.DurableOperationAttempts.AsNoTracking().Where(row =>
+                    row.DeploymentId == deployment && row.Generation == generation && row.OperationId == resourceId &&
+                    (row.AttemptId == attemptId || row.AttemptId == replacement)).ToArrayAsync(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (ProvesReplacement(local, current, attempts)) return new DurableMarkerResult.Rejected(current);
+            }
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(conflict.InnerException!);
+            throw;
+        }
+        if (!marked)
         {
             await transaction.RollbackAsync(cancellationToken);
             return new DurableMarkerResult.Rejected(await ReadAsync(context, key, cancellationToken) ?? throw new InvalidDataException("Operation disappeared."));
         }
         await transaction.CommitAsync(CancellationToken.None);
         return new DurableMarkerResult.Committed();
+    }
+
+    internal static bool ProvesReplacement(DurableOperation original, DurableOperation current, DurableOperationAttemptRow[] attempts)
+    {
+        if (original.State != DurableOperationState.Preparing || original.AttemptId is not { } prior || prior == Guid.Empty ||
+            original.AttemptNumber <= 0 || original.DispatchedAt is not null || original.Key != current.Key ||
+            original.Node.Action.Admission.Mode != ResourceAcquisitionMode.Reference ||
+            current.Node.Action.Admission.Mode != ResourceAcquisitionMode.Reference ||
+            current.AttemptId is not { } next || next == Guid.Empty || next == prior ||
+            current.AttemptNumber <= original.AttemptNumber || attempts.Length != 2) return false;
+        var (deployment, generation, operation) = Identity(original.Key);
+        return attempts.All(row => row.DeploymentId == deployment && row.Generation == generation && row.OperationId == operation) &&
+            attempts.Any(row => row.AttemptId == prior && row.AttemptNumber == original.AttemptNumber &&
+                row.Outcome == nameof(DurableAttemptOutcome.AbandonedBeforeDispatch) && row.FinishedAt is not null && row.DispatchedAt is null) &&
+            attempts.Any(row => row.AttemptId == next && row.AttemptNumber == current.AttemptNumber);
     }
 
     public async ValueTask<bool> TryCloseAttemptBeforeDispatchAsync(DurableOperationKey key, Guid attemptId,
