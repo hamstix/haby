@@ -275,6 +275,19 @@ public sealed partial class HostFailureDiagnosticsTests
         Assert.Equal("status-assertion,unavailable", line);
         const string secret = "PROTECTED,\r\nBearer secret /private/path";
         var assertion = new Xunit.Sdk.XunitException(secret);
+        Assert.EndsWith(",Admission,ExecuteRace,rpc-Internal,-1,-1",
+            HostFailureDiagnostics.DeploymentLine(DeploymentCase.Admission, DeploymentStep.ExecuteRace,
+                new RpcException(new Status(StatusCode.Internal, secret))));
+        Assert.EndsWith(",Superseding,SelectedQueries,assertion,1,2",
+            HostFailureDiagnostics.DeploymentLine(DeploymentCase.Superseding, DeploymentStep.SelectedQueries, assertion, 2));
+        Assert.EndsWith(",Superseding,BaselineQueries,sql-serialization,2,0",
+            HostFailureDiagnostics.DeploymentLine(DeploymentCase.Superseding, DeploymentStep.BaselineQueries,
+                new Npgsql.PostgresException(secret, secret, secret, "40001"), 0));
+        Assert.EndsWith(",Preview,Setup,unknown,-1,-1",
+            HostFailureDiagnostics.DeploymentLine(DeploymentCase.Preview, DeploymentStep.Setup, new HostileSubmissionFailure()));
+        Assert.EndsWith(",unknown,unknown,rpc-other,-1,-1",
+            HostFailureDiagnostics.DeploymentLine((DeploymentCase)999, (DeploymentStep)999,
+                new RpcException(new Status((StatusCode)999, secret)), 1234));
         assertion.Data[secret] = secret;
         foreach (var checkpoint in Enum.GetValues<WorkloadAdmissionCheckpoint>())
         {
