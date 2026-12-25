@@ -92,23 +92,37 @@ internal static class DurableOperationTransitions
         if (updatePermit) await PostgreSqlReuseVerificationScopes.UpdatedAsync(db, key, token, begun: true, verification: verification);
         return row;
     }
-    internal static async Task<bool> MarkerAsync(ManifestCatalogDbContext db, DurableOperationKey key, Guid attempt, DateTimeOffset at, CancellationToken token, ResourceReuseValidationResult? verification = null)
+    internal sealed class ReferenceMarkerConflict(Exception cause) : Exception("Reference marker update conflicted.", cause);
+
+    internal static async Task<bool> MarkerAsync(ManifestCatalogDbContext db, DurableOperationKey key, Guid attempt, DateTimeOffset at,
+        CancellationToken token, ResourceReuseValidationResult? verification = null, bool referenceObservation = false)
     {
         if (!await AcquisitionAdmissionAuthority.BeforeExecutionAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, key.OperationId, token)) return false;
         if (!await PostgreSqlReuseVerificationScopes.BeforeAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value,
             key.OperationId, PostgreSqlReuseVerificationScopes.Transition.Marker, token, attempt, verification)) return false;
         if (!await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, Guid.Parse(key.DeploymentId.ToString()), key.Generation.Value, token)) return false;
-        if (!await WriteMarkerAsync(db, key, attempt, at, token)) return false;
+        if (!await WriteMarkerAsync(db, key, attempt, at, token, referenceObservation)) return false;
         await PostgreSqlReuseVerificationScopes.UpdatedAsync(db, key, token, verification: verification);
         return true;
     }
 
     private static async Task<bool> WriteMarkerAsync(ManifestCatalogDbContext db, DurableOperationKey key, Guid attempt,
-        DateTimeOffset at, CancellationToken token)
+        DateTimeOffset at, CancellationToken token, bool referenceObservation = false)
     {
-        var changed = await Operation(db, key).Where(x => x.State == nameof(DurableOperationState.Preparing) && x.CurrentAttemptId == attempt)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, nameof(DurableOperationState.Dispatching))
-                .SetProperty(x => x.DispatchedAt, at).SetProperty(x => x.UpdatedAt, at), token);
+        int changed;
+        try
+        {
+            changed = await Operation(db, key).Where(x => x.State == nameof(DurableOperationState.Preparing) && x.CurrentAttemptId == attempt)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, nameof(DurableOperationState.Dispatching))
+                    .SetProperty(x => x.DispatchedAt, at).SetProperty(x => x.UpdatedAt, at), token);
+        }
+        catch (Exception error) when (referenceObservation &&
+            db.Database.CurrentTransaction?.GetDbTransaction().IsolationLevel == System.Data.IsolationLevel.RepeatableRead &&
+            error is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.SerializationFailure } or
+                InvalidOperationException { InnerException: Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.SerializationFailure } })
+        {
+            throw new ReferenceMarkerConflict(error);
+        }
         if (changed != 1) return false;
         if (await db.DurableOperationAttempts.Where(x => x.AttemptId == attempt && x.FinishedAt == null)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.DispatchedAt, at), token) != 1) throw new InvalidDataException("Dispatch attempt mismatch.");

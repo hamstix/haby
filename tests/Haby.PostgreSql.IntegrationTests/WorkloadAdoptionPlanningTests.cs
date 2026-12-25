@@ -34,6 +34,74 @@ public sealed partial class DurableDeploymentPlanningTests
 
     private DeploymentStep adoptionStep;
 
+    // Pause the owner after its repeatable-read snapshot and before the acquisition lock.
+    // The competing Host then replaces the preparing attempt under the normal locks.
+    private sealed class ReferenceMarkerRace : DbCommandInterceptor
+    {
+        private readonly TaskCompletionSource snapshot = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource replaced = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private DbTransaction? marker;
+        internal volatile bool Armed;
+        internal bool Conflicted { get; private set; }
+
+        internal void Release()
+        {
+            Armed = false;
+            snapshot.TrySetCanceled();
+            replaced.TrySetCanceled();
+        }
+
+        private async Task WaitAsync(Task signal, CancellationToken token)
+        {
+            try { await signal.WaitAsync(TimeSpan.FromSeconds(15), token); }
+            catch { Release(); throw; }
+        }
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData data,
+            InterceptionResult<int> result, CancellationToken token = default)
+        {
+            if (Armed && command.Transaction?.IsolationLevel == System.Data.IsolationLevel.RepeatableRead &&
+                command.CommandText.StartsWith("SELECT pg_advisory_xact_lock", StringComparison.Ordinal) &&
+                command.Parameters.Cast<DbParameter>().Any(p => p.Value is string v && v.StartsWith("haby-import:", StringComparison.Ordinal)) &&
+                snapshot.TrySetResult())
+            {
+                marker = command.Transaction;
+                await WaitAsync(replaced.Task, token);
+            }
+            return result;
+        }
+
+        public override Task CommandFailedAsync(DbCommand command, CommandErrorEventData data, CancellationToken token = default)
+        {
+            if (marker is not null && command.Transaction == marker && IsOperationUpdate(command) &&
+                data.Exception is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure })
+                Conflicted = true;
+            return Task.CompletedTask;
+        }
+
+        private static bool IsOperationUpdate(DbCommand command) =>
+            command.CommandText.StartsWith("UPDATE durable_create_operations", StringComparison.Ordinal);
+
+        internal sealed class Contender(ReferenceMarkerRace race) : DbCommandInterceptor
+        {
+            public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+                CommandEventData data, InterceptionResult<DbDataReader> result, CancellationToken token = default)
+            {
+                if (race.Armed) await race.WaitAsync(race.snapshot.Task, token);
+                return result;
+            }
+
+            public override ValueTask<int> NonQueryExecutedAsync(DbCommand command, CommandExecutedEventData data,
+                int result, CancellationToken token = default)
+            {
+                if (race.Armed && result == 1 && command.Transaction?.IsolationLevel == System.Data.IsolationLevel.ReadCommitted &&
+                    IsOperationUpdate(command) && command.CommandText.Contains("attempt_number", StringComparison.Ordinal))
+                    race.replaced.TrySetResult();
+                return ValueTask.FromResult(result);
+            }
+        }
+    }
+
     private async Task CheckPublicAdoptionAsync(bool verifyAdmission, bool staleConfirmation = false, bool concurrentTerminal = false)
     {
         JsonNode? envelope = null;
@@ -146,7 +214,7 @@ public sealed partial class DurableDeploymentPlanningTests
             var providerInputs = new ProviderInputSnapshotProbe();
             var admissionPause = verifyAdmission ? new AdmissionSnapshotPause() : null;
             var traversal = new AdoptionAdmissionTraversalCounter();
-            Microsoft.AspNetCore.Builder.WebApplication CreateExecutable(bool withReference = true) =>
+            Microsoft.AspNetCore.Builder.WebApplication CreateExecutable(bool withReference = true, IInterceptor? barrier = null) =>
                 OperatorHostApplication.BuildComposed(["--Haby:PostgreSql:ConnectionString=" + connection,
                     "--Haby:Port=0", "--Haby:Tls:Enabled=false"], (registrations, _) =>
                 {
@@ -162,6 +230,7 @@ public sealed partial class DurableDeploymentPlanningTests
                     {
                         if (admissionPause is not null) options.AddInterceptors(admissionPause);
                         else options.AddInterceptors(traversal);
+                        if (barrier is not null) options.AddInterceptors(barrier);
                     });
                     registrations.RemoveAll<IInternalActionHandler>();
                     registrations.AddSingleton<IInternalActionHandler>(fixture);
@@ -170,9 +239,10 @@ public sealed partial class DurableDeploymentPlanningTests
                     registrations.AddSingleton<IInternalActionHandler>(new AdoptionJournalTarget(effects, providerInputs));
                 });
             adoptionStep = DeploymentStep.ExecutableHost;
-            await using var executable = CreateExecutable();
+            var race = !verifyAdmission && !staleConfirmation && !concurrentTerminal ? new ReferenceMarkerRace() : null;
+            await using var executable = CreateExecutable(barrier: race);
             await using var restarted = CreateExecutable();
-            await using var contender = CreateExecutable();
+            await using var contender = CreateExecutable(barrier: race is null ? null : new ReferenceMarkerRace.Contender(race));
             await using var recovery = staleConfirmation ? CreateExecutable() : null;
             await using var unsupported = CreateExecutable(withReference: false);
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(executable);
@@ -195,7 +265,7 @@ public sealed partial class DurableDeploymentPlanningTests
                         await OperatorTestCredentials.StartWithIssuedOperatorAsync(recovery);
                         recoveryChannel = GrpcChannel.ForAddress(recovery.Urls.Single());
                         return OperatorTestCredentials.Client(recoveryChannel);
-                    }, concurrentTerminal);
+                    }, concurrentTerminal, race);
             }
             finally { resumedChannel?.Dispose(); recoveryChannel?.Dispose(); }
             if (!verifyAdmission) traversal.RequireOneTargetTraversal();
@@ -396,7 +466,8 @@ public sealed partial class DurableDeploymentPlanningTests
         AdoptionPreviewReader? executableFixture = null, Microsoft.AspNetCore.Builder.WebApplication? contender = null,
         GrpcChannel? originChannel = null, AdoptionDispatchGate? dispatch = null,
         Microsoft.AspNetCore.Builder.WebApplication? unsupported = null, ProviderInputSnapshotProbe? providerInputs = null, AdmissionSnapshotPause? admissionPause = null, IServiceProvider? origin = null, AdoptionAdmissionTraversalCounter? traversal = null,
-        Func<Task<ManifestOperator.ManifestOperatorClient>>? restartAfterStaleResponse = null, bool concurrentTerminal = false)
+        Func<Task<ManifestOperator.ManifestOperatorClient>>? restartAfterStaleResponse = null, bool concurrentTerminal = false,
+        ReferenceMarkerRace? race = null)
     {
         envelope["applicationVersion"] = effects is null ? "adoption-reference-only" : "adoption-reference-executable";
         envelope["manifest"]!["spec"]!["resources"] = JsonNode.Parse("""
@@ -481,13 +552,24 @@ public sealed partial class DurableDeploymentPlanningTests
         var first = OperatorTestCredentials.Client(originChannel!, firstGrant.Credential);
         var second = OperatorTestCredentials.Client(contenderChannel, secondGrant.Credential);
         adoptionStep = DeploymentStep.ExecuteRace;
-        var admitted = await Task.WhenAll(first.ExecuteGenerationAsync(generation).ResponseAsync,
-            second.ExecuteGenerationAsync(generation).ResponseAsync);
+        GenerationExecutionReply[] admitted;
+        if (race is not null) race.Armed = true;
+        try
+        {
+            admitted = await Task.WhenAll(first.ExecuteGenerationAsync(generation).ResponseAsync,
+                second.ExecuteGenerationAsync(generation).ResponseAsync);
+        }
+        finally { race?.Release(); }
         adoptionStep = DeploymentStep.AdmissionProof;
         var original = Assert.Single(admitted, reply => reply.Status != GenerationExecutionStatus.AlreadyAdmitted);
         var duplicate = Assert.Single(admitted, reply => reply.Status == GenerationExecutionStatus.AlreadyAdmitted);
         Assert.True(Guid.TryParse(original.ExecutionId, out var executionId));
         Assert.Equal(original.ExecutionId, duplicate.ExecutionId);
+        if (race is not null)
+        {
+            Assert.True(race.Conflicted);
+            Assert.Equal(GenerationExecutionStatus.DispatchUncertain, original.Status);
+        }
         if (original.Status == GenerationExecutionStatus.DispatchUncertain)
         {
             await CheckConcurrentPreMarkerReplacementAsync(contender.Services, generation, executionId, original, duplicate);
@@ -1213,6 +1295,33 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal("AbandonedBeforeDispatch", displaced.Outcome);
                 Assert.Null(displaced.DispatchedAt);
                 Assert.NotNull(displaced.FinishedAt);
+                var key = new DurableOperationKey(ApplicationDeploymentId.Parse(generation.DeploymentId),
+                    DeploymentGeneration.Create(generation.Generation), group.Operations[0]);
+                var current = await services.GetRequiredService<IDurableOperationJournal>().FindAsync(key, default);
+                Assert.NotNull(current);
+                var preparing = current with
+                {
+                    State = DurableOperationState.Preparing, AttemptId = displaced.AttemptId, AttemptNumber = displaced.AttemptNumber,
+                    DispatchedAt = null, FinalizedAt = null
+                };
+                Assert.True(PostgreSqlDurableOperationJournal.ProvesReplacement(preparing, current, history));
+                Assert.False(PostgreSqlDurableOperationJournal.ProvesReplacement(preparing, preparing, history));
+                Assert.False(PostgreSqlDurableOperationJournal.ProvesReplacement(preparing, current, [history[1]]));
+                Assert.False(PostgreSqlDurableOperationJournal.ProvesReplacement(preparing, current, [displaced]));
+                Assert.False(PostgreSqlDurableOperationJournal.ProvesReplacement(preparing, current with { AttemptNumber = 3 }, history));
+                var finished = displaced.FinishedAt;
+                displaced.FinishedAt = null;
+                Assert.False(PostgreSqlDurableOperationJournal.ProvesReplacement(preparing, current, history));
+                displaced.FinishedAt = finished;
+                displaced.DispatchedAt = finished;
+                Assert.False(PostgreSqlDurableOperationJournal.ProvesReplacement(preparing, current, history));
+                displaced.DispatchedAt = null;
+                displaced.Outcome = "CanceledBeforeDispatch";
+                Assert.False(PostgreSqlDurableOperationJournal.ProvesReplacement(preparing, current, history));
+                displaced.Outcome = "AbandonedBeforeDispatch";
+                displaced.Generation++;
+                Assert.False(PostgreSqlDurableOperationJournal.ProvesReplacement(preparing, current, history));
+                displaced.Generation--;
             }
             else
                 Assert.Single(history);
