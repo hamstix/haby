@@ -18,7 +18,7 @@ public sealed partial class DurableDeploymentPlanningTests
     [Fact]
     public async Task Public_desired_lookup_distinguishes_authorized_absence_and_exact_desired_installation()
     {
-        var setup = await PrepareCommitAsync();
+        var setup = await PrepareCommitAsync(isolateTarget: true);
         await using var catalogServices = Services(setup.Connection, setup.Time);
         var other = await catalogServices.GetRequiredService<ISecretStore>().CreateEnvironmentAsync(EnvironmentId.Create("other"), default);
         var probe = new DesiredLookupProbe();

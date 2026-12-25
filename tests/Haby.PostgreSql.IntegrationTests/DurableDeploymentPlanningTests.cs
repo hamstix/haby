@@ -76,7 +76,7 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
     [Fact]
     public async Task Direct_plan_commit_replays_its_receipt_and_keeps_no_op_generation_authority()
     {
-        var setup = await PrepareCommitAsync();
+        var setup = await PrepareCommitAsync(isolateTarget: true);
         await using var services = Services(setup.Connection, setup.Time);
         var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
         var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
@@ -831,7 +831,7 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
 
     private async Task<(string Connection, AdjustableTimeProvider Time, EnvironmentRecordId Environment,
         ManifestRevisionRef Revision, ProviderAliasBinding First, ProviderAliasBinding Second,
-        string Password)> PrepareCommitAsync()
+        string Password)> PrepareCommitAsync(bool isolateTarget = false)
     {
         var connection = await NewDatabaseAsync();
         var time = new AdjustableTimeProvider();
@@ -864,8 +864,11 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
         Assert.Equal(ProviderAliasChangeOutcome.Changed,
             (await services.GetRequiredService<IProviderAliasStore>().ChangeAsync(environment,
                 ProviderAlias.Create("postgresql.primary"), null, first, "tester", default)).Outcome);
+        var envelope = isolateTarget
+            ? Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(Envelope).Replace("sample_db", $"haby_exec_{Guid.NewGuid():N}", StringComparison.Ordinal))
+            : Envelope;
         var imported = Assert.IsType<ImportApplicationManifestResult.Succeeded>(await new ImportApplicationManifest(
-            services.GetRequiredService<IManifestImportStore>(), Catalog, time).ExecuteAsync(Envelope, "tester"));
+            services.GetRequiredService<IManifestImportStore>(), Catalog, time).ExecuteAsync(envelope, "tester"));
         return (connection, time, environment, imported.ManifestRevisionRef, first, second, password);
     }
 
