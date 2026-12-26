@@ -1,7 +1,7 @@
 name: Disposable Orders rehearsal
 on:
   push:
-    branches: [codex/ci-457-orders-rehearsal]
+    branches: [codex/ci-457-orders-import]
 permissions:
   contents: read
 jobs:

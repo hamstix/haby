@@ -65,7 +65,7 @@ for image in v1 v2; do
   if docker image inspect "orders.local/orders:$image"; then exit 1; fi
   git archive HEAD Directory.Build.props Directory.Packages.props global.json \
     src/Haby.Configuration.{Client,Contracts} examples/orders |
-    docker build -f examples/orders/Dockerfile --target "$image" -t "orders.local/orders:$image" -
+    docker build --platform linux/amd64 --provenance=false --sbom=false -f examples/orders/Dockerfile --target "$image" -t "orders.local/orders:$image" -
   touch "$work/$image.built"
 done
 phase postgres
@@ -91,9 +91,38 @@ tls=/var/lib/rancher/k3s/server/tls
 docker exec "$cluster" cat "$tls/server-ca.crt" > "$PRIVATE/cluster-ca.crt"
 docker exec "$cluster" cat "$tls/client-admin.crt" > "$PRIVATE/client.crt"
 docker exec "$cluster" cat "$tls/client-admin.key" > "$PRIVATE/client.key"
-phase import-images
-docker save orders.local/orders:v1 orders.local/orders:v2 | docker exec -i "$cluster" k3s ctr images import -
-for image in v1 v2; do docker exec "$cluster" k3s crictl inspecti "orders.local/orders:$image"; done
+run_image_step() {
+  local code
+  "$@" || { code=$?; echo "Image step $current exit $code" >&3; return "$code"; }
+}
+for image in v1 v2; do
+  ref="orders.local/orders:$image"
+  archive="$work/$image.tar"
+  remote="/var/lib/rancher/k3s/$image.tar"
+  phase "save-$image"
+  run_image_step docker save -o "$archive" "$ref"
+  phase "archive-$image"
+  config=$(tar -xOf "$archive" manifest.json | jq -er --arg ref "$ref" '
+    select(length==1 and .[0].RepoTags==[$ref]) | .[0].Config')
+  [[ "$config" =~ ^blobs/sha256/([a-f0-9]{64})$ || "$config" =~ ^([a-f0-9]{64})\.json$ ]]
+  expected="sha256:${BASH_REMATCH[1]}"
+  tar -xOf "$archive" "$config" > "$work/$image.config"
+  [[ "$expected" == "sha256:$(sha256sum "$work/$image.config" | cut -d' ' -f1)" ]]
+  jq -e --arg v "$image" '.os=="linux" and .architecture=="amd64" and
+    .config.Entrypoint==["dotnet","Orders.dll",$v]' "$work/$image.config"
+  phase "copy-$image"
+  run_image_step docker cp "$archive" "$cluster:$remote"
+  phase "import-$image"
+  run_image_step docker exec "$cluster" k3s ctr -n k8s.io images import "$remote"
+  phase "namespace-$image"
+  run_image_step docker exec "$cluster" k3s ctr -n k8s.io images list -q > "$work/$image.names"
+  grep -Fxq "$ref" "$work/$image.names"
+  phase "cri-$image"
+  run_image_step docker exec "$cluster" k3s crictl images -o json > "$work/$image.cri"
+  jq -e --arg ref "$ref" --arg id "$expected" '
+    [.images[] | select(any(.repoTags[]?; .==$ref))] | length==1 and .[0].id==$id' "$work/$image.cri"
+  echo "Verified $image namespace and CRI tag with config $expected" >&3
+done
 phase delivery-tls
 LISTEN_IP=$(docker inspect -f '{{.NetworkSettings.Networks.bridge.Gateway}}' "$cluster")
 python3 - "$PG_HOST" "$LISTEN_IP" <<'PY'
