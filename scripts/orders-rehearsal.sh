@@ -95,6 +95,14 @@ run_image_step() {
   local code
   "$@" || { code=$?; echo "Image step $current exit $code" >&3; return "$code"; }
 }
+phase ctr-version
+run_image_step timeout 20 docker exec "$cluster" /bin/ctr -n k8s.io version > "$work/ctr.version"
+grep -Fxq 'Client:' "$work/ctr.version"
+grep -Fxq 'Server:' "$work/ctr.version"
+phase cri-ready
+run_image_step timeout 20 docker exec "$cluster" /bin/crictl images -o json > "$work/cri.ready"
+jq -e '.images | type=="array"' "$work/cri.ready"
+echo 'Verified containerd client and server and CRI image service' >&3
 for image in v1 v2; do
   ref="orders.local/orders:$image"
   archive="$work/$image.tar"
@@ -113,12 +121,12 @@ for image in v1 v2; do
   phase "copy-$image"
   run_image_step docker cp "$archive" "$cluster:$remote"
   phase "import-$image"
-  run_image_step docker exec "$cluster" k3s ctr -n k8s.io images import "$remote"
+  run_image_step docker exec "$cluster" /bin/ctr -n k8s.io images import --local --platform linux/amd64 "$remote"
   phase "namespace-$image"
-  run_image_step docker exec "$cluster" k3s ctr -n k8s.io images list -q > "$work/$image.names"
+  run_image_step docker exec "$cluster" /bin/ctr -n k8s.io images list -q > "$work/$image.names"
   grep -Fxq "$ref" "$work/$image.names"
   phase "cri-$image"
-  run_image_step docker exec "$cluster" k3s crictl images -o json > "$work/$image.cri"
+  run_image_step docker exec "$cluster" /bin/crictl images -o json > "$work/$image.cri"
   jq -e --arg ref "$ref" --arg id "$expected" '
     [.images[] | select(any(.repoTags[]?; .==$ref))] | length==1 and .[0].id==$id' "$work/$image.cri"
   echo "Verified $image namespace and CRI tag with config $expected" >&3
