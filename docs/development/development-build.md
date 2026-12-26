@@ -20,6 +20,14 @@ target programs receive an isolated search path and runtime root. Linux
 also requires Buildx, Docker and Skopeo. The image uses the same server bytes
 as the Linux archive. Qualification records stay in Actions.
 
+The bundle job creates `haby-orders-source.tar.gz` from the 27 approved Git
+blobs at the selected commit. It compares all extracted files to those blobs,
+then restores locked dependencies and publishes the sample in a fresh
+directory outside the checkout. This builds only Orders and its runtime
+dependencies. The manifest's `sample.source` must match `source`. Both download
+jobs verify the source archive checksum alongside the four binary archives.
+The earlier `v0.0.0-dev.7.1` release has six assets and remains unchanged.
+
 Check the seven application and infrastructure gate groups plus PostgreSQL,
 both download jobs, cleanup and the exact asset manifest. Review the
 [development notes](../../scripts/development-release-notes.md) before each new
@@ -35,7 +43,7 @@ change visibility or grant access.
 
 Publication is limited to the first attempt of the selected run. The publisher
 checks the current main SHA, release identity, archive hashes and image digest,
-uploads a draft, verifies its six assets, publishes the versioned image, marks
+uploads a draft, verifies its seven assets, publishes the versioned image, marks
 the release as a pre-release and verifies the tag commit before moving
 `:dev`. It never uses `:latest`.
 
