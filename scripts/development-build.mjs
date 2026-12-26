@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
@@ -12,6 +13,80 @@ const files = targets.flatMap(target => Object.keys(products).map(product => ({ 
 export const archiveNames = files.map(file => file.name);
 const manifest = 'build-manifest.json', sums = 'checksums.sha256';
 
+const sample = 'haby-orders-source.tar.gz';
+const orderFiles = [
+  'Directory.Build.props',
+  'Directory.Packages.props',
+  'LICENSE',
+  'examples/orders/Dockerfile',
+  'examples/orders/NuGet.Config',
+  'examples/orders/OrderStore.cs',
+  'examples/orders/Orders.csproj',
+  'examples/orders/Program.cs',
+  'examples/orders/README.md',
+  'examples/orders/application.json',
+  'examples/orders/packages.lock.json',
+  'global.json',
+  'src/Haby.Configuration.Client/AssemblyInfo.cs',
+  'src/Haby.Configuration.Client/ExactConfigurationClient.cs',
+  'src/Haby.Configuration.Client/Haby.Configuration.Client.csproj',
+  'src/Haby.Configuration.Client/ProjectedCredentialFile.cs',
+  'src/Haby.Configuration.Client/RuntimeBootstrapChannel.cs',
+  'src/Haby.Configuration.Client/RuntimeStartupClient.cs',
+  'src/Haby.Configuration.Client/RuntimeStartupDocuments.cs',
+  'src/Haby.Configuration.Client/RuntimeStartupOptions.cs',
+  'src/Haby.Configuration.Client/packages.lock.json',
+  'src/Haby.Configuration.Contracts/DeliverConfigurationReply.Diagnostics.cs',
+  'src/Haby.Configuration.Contracts/Haby.Configuration.Contracts.csproj',
+  'src/Haby.Configuration.Contracts/RuntimeBootstrap.cs',
+  'src/Haby.Configuration.Contracts/RuntimeDeliveryReasons.cs',
+  'src/Haby.Configuration.Contracts/configuration_delivery.proto',
+  'src/Haby.Configuration.Contracts/packages.lock.json',
+];
+
+function gitBlob(source, name) {
+  return execFileSync('git', ['cat-file', 'blob', source + ':' + name]);
+}
+
+export function verifyOrders(archive, source, extracted) {
+  const list = flags => execFileSync('tar', [flags, archive], { encoding: 'utf8' }).replace(/\r?\n$/, '').split(/\r?\n/);
+  assert.deepEqual(list('-tzf').sort(), orderFiles);
+  const modes = list('-tvzf');
+  assert.ok(modes.length === orderFiles.length && modes.every(entry => entry.startsWith('-')));
+  mkdirSync(extracted);
+  execFileSync('tar', ['-xzf', archive, '-C', extracted]);
+  for (const name of orderFiles) {
+    const file = join(extracted, name);
+    const stat = lstatSync(file);
+    assert.ok(stat.isFile() && stat.nlink === 1);
+    assert.deepEqual(readFileSync(file), gitBlob(source, name));
+  }
+}
+
+function packageOrders(dir, source, extracted) {
+  assert.ok(extracted, 'Fresh extraction directory required');
+  const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trimEnd();
+  assert.equal(git('rev-parse', 'HEAD'), source, 'Expected the selected commit');
+  const tracked = git('ls-tree', '-r', source, '--', ...orderFiles).split(/\r?\n/);
+  assert.deepEqual(tracked.map(line => {
+    assert.match(line, /^100644 blob [a-f0-9]{40}\t/);
+    return line.split('\t')[1];
+  }), orderFiles);
+  const stage = mkdtempSync(join(tmpdir(), 'orders-'));
+  const archive = resolve(dir, sample);
+  try {
+    for (const name of orderFiles) {
+      const file = join(stage, name);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, gitBlob(source, name));
+    }
+    execFileSync('tar', ['-czf', archive, ...orderFiles], { cwd: stage });
+  } finally {
+    rmSync(stage, { recursive: true });
+  }
+  verifyOrders(archive, source, extracted);
+}
+
 export function buildIdentity(source, run, number, attempt) {
   assert.match(source, /^[0-9a-f]{40}$/);
   for (const id of [run, number, attempt]) assert.match(id, /^[1-9][0-9]*$/);
@@ -19,10 +94,9 @@ export function buildIdentity(source, run, number, attempt) {
 }
 
 function contents(dir, identity, digest) {
-  assert.match(digest, /^sha256:[0-9a-f]{64}$/);
   const image = { repository: 'ghcr.io/hamstix/haby', platform: 'linux/amd64', tag: identity.version, digest };
-  const json = JSON.stringify({ ...identity, files, image }, null, 2) + '\n';
-  const checksums = [...archiveNames, manifest].map(name => {
+  const json = JSON.stringify({ ...identity, files, sample: { name: sample, source: identity.source }, image }, null, 2) + '\n';
+  const checksums = [...archiveNames, sample, manifest].map(name => {
     const bytes = name === manifest ? Buffer.from(json) : readFileSync(join(dir, name));
     assert.ok(bytes.length > 0);
     return createHash('sha256').update(bytes).digest('hex') + '  ' + name + '\n';
@@ -35,15 +109,18 @@ function exactDirectory(dir, names) {
   for (const name of names) assert.ok(lstatSync(join(dir, name)).isFile());
 }
 
-export function seal(dir, identity, digest) {
+export function seal(dir, identity, digest, extracted) {
+  assert.match(digest, /^sha256:[0-9a-f]{64}$/);
   exactDirectory(dir, archiveNames);
+  packageOrders(dir, identity.source, extracted);
   const { json, checksums } = contents(dir, identity, digest);
   writeFileSync(join(dir, manifest), json);
   writeFileSync(join(dir, sums), checksums);
 }
 
 export function verify(dir, identity, digest) {
-  exactDirectory(dir, [...archiveNames, manifest, sums]);
+  assert.match(digest, /^sha256:[0-9a-f]{64}$/);
+  exactDirectory(dir, [...archiveNames, sample, manifest, sums]);
   const { json, checksums } = contents(dir, identity, digest);
   assert.equal(readFileSync(join(dir, manifest), 'utf8'), json);
   assert.equal(readFileSync(join(dir, sums), 'utf8'), checksums);
@@ -80,6 +157,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     assert.ok(mode === 'seal' || mode === 'verify');
     const { GITHUB_SHA, GITHUB_RUN_ID, GITHUB_RUN_NUMBER, GITHUB_RUN_ATTEMPT, IMAGE_DIGEST } = process.env;
     const id = buildIdentity(GITHUB_SHA, GITHUB_RUN_ID, GITHUB_RUN_NUMBER, GITHUB_RUN_ATTEMPT);
-    (mode === 'seal' ? seal : verify)(dir, id, IMAGE_DIGEST);
+    if (mode === 'seal') seal(dir, id, IMAGE_DIGEST, target);
+    else verify(dir, id, IMAGE_DIGEST);
   }
 }

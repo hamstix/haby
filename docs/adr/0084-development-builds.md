@@ -25,8 +25,20 @@ Public alpha, stable releases and package feed publication remain separate.
 | `haby-server-win-x64.zip` | Self-contained single-file `haby-server.exe` |
 | `haby-tools-linux-x64.tar.gz` | Native AOT `habyctl` and `habydev` |
 | `haby-tools-win-x64.zip` | Native AOT `habyctl.exe` and `habydev.exe` |
+| `haby-orders-source.tar.gz` | Orders source and build inputs from the selected commit, starting with #457 |
 | `build-manifest.json` | Version, full source SHA, run and attempt, filenames, platforms and image identity |
-| `checksums.sha256` | Checksums for the four archives and build manifest |
+| `checksums.sha256` | Checksums for the binary archives, Orders source archive and build manifest |
+
+The first release, `v0.0.0-dev.7.1`, retains its six assets. Starting with
+[#457](https://github.com/hamstix/haby/issues/457), each development bundle
+includes the separate Orders source archive as its seventh asset. Record it
+in the build manifest and use the same full source SHA as the binaries.
+Include only the 27 reviewed files from that commit. These are the root
+license and build inputs, the Orders walkthrough, Application manifest and
+service sources, and the runtime Client and Contracts projects with their
+lock files. Verify the exact paths and bytes against Git and build the
+extracted sample with locked dependencies in a clean directory without
+`.git`. This check compiles only the sample and its dependencies.
 
 Keep the single-instance Host and stock PostgreSQL support. PostgreSQL runs
 separately. Use the same Linux Host build for the container. Publish
@@ -65,7 +77,7 @@ with links for further reading. The website owns installation, getting
 started, certificate generation and trust, Host settings, environment
 variables, Docker Compose and developer tool instructions. Document manual
 certificate setup. Defer `haby-server init`. Do not include a README,
-sample configuration or schema in the archives.
+sample configuration or schema in the four binary archives.
 
 The [repository schema](../../schemas/application-manifest.v1alpha1.json)
 remains canonical. The site publishes one current copy from verified source

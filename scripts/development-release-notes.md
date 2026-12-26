@@ -1,9 +1,22 @@
-## First development build
+## Orders quickstart
 
-Use matching tools and the single-instance server from this build. PostgreSQL runs separately. The tools support planning and operating installations and pulling Applied configuration for local development. This build includes explicit supersession and installed Workload maintenance.
+This build adds a separate `haby-orders-source.tar.gz` to the downloads.
+The earlier `v0.0.0-dev.7.1` release has no Orders archive.
+Use the walkthrough at `examples/orders/README.md` inside that archive.
+It builds the Orders service and its runtime dependencies. Use this same
+release's prebuilt Host and tools. PostgreSQL and Kubernetes run separately.
+Verify all files against `checksums.sha256` and check `sample.source` against
+the full source SHA in `build-manifest.json`.
 
 ## Compatibility and limits
 
-This is the initial CLI, RPC, manifest, Provider adapter and catalog baseline for development downloads. These contracts can change together. Use a fresh disposable catalog. Do not point this build at older data or assume that removing a catalog removes external resources. Keep existing data, installation keys and backups for the matching build.
+The sample adds no CLI, RPC, manifest, Provider or catalog changes. Use a
+fresh disposable catalog for the walkthrough. Keep existing data, installation
+keys and backups with their matching build. Removing a catalog does not
+remove external resources.
 
-These binaries target Linux AMD64 and Windows x64. There is no production support, stable compatibility promise or automatic upgrade path. The Orders example follows separately. Check the build manifest and SHA-256 checksums before use.
+The binaries target Linux AMD64 and Windows x64. The Orders walkthrough
+targets disposable Linux AMD64 environments. Its recorded Kubernetes
+rehearsal used `0.0.0-dev.7.1`. Source packaging checks do not repeat that
+rehearsal. This development build carries no production support, stable
+compatibility promise or automatic upgrade path.
