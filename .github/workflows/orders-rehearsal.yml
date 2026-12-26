@@ -1,7 +1,7 @@
-name: Disposable Orders rehearsal
+name: Orders image import diagnostic
 on:
   push:
-    branches: [codex/ci-457-orders-import]
+    branches: [codex/ci-457-orders-import-diagnostic]
 permissions:
   contents: read
 jobs:
@@ -19,6 +19,6 @@ jobs:
           persist-credentials: false
           ref: 497f0731edef202050463cfa41008e17feec9a98
           path: sample
-      - name: Rehearse the pinned Orders sample
+      - name: Check pinned Orders image import
         working-directory: sample
         run: timeout -k 90s 24m bash ../control/scripts/orders-rehearsal.sh
