@@ -524,7 +524,11 @@ enum WorkloadAcquisitionMode {
   WORKLOAD_ACQUISITION_MODE_CREATE = 1;
   WORKLOAD_ACQUISITION_MODE_ADOPT_OR_CREATE = 2;
 }
-message PlanWorkloads { WorkloadAcquisitionMode mode = 1; }
+message ReplacementCandidate { string component = 1; string workload = 2; }
+message PlanWorkloads {
+  WorkloadAcquisitionMode mode = 1;
+  repeated ReplacementCandidate replace_deployments = 2;
+}
 message PlanReference {
   string resource = 1;
   AcquisitionPayload input = 2;
@@ -544,7 +548,11 @@ message PlanAcquisitionCredential { string slot = 1; string input_name = 2; }
 message PlanProtectedInput { string name = 1; bytes material = 2; }
 
 message AcquisitionPayload { string format = 1; string json = 2; }
-message PlanRequest { string plan_id = 1; }
+message PlanRequest {
+  string plan_id = 1;
+  // Commit only. Accepts the exact reviewed set, downtime and management handoffs.
+  optional string replacement_approval = 2;
+}
 message PlannedOperationSummary {
   optional string target_name = 5;
   string operation_id = 1;
@@ -593,6 +601,7 @@ message DurablePlanSummary {
   repeated ReusedResourceSummary retiring_references = 30;
   // Exact companion transitions, including external deletion with Retire.
   repeated WorkloadCompanionReview workload_companions = 31;
+  optional string replacement_approval = 32;
 }
 message WorkloadCompanionReview {
   string component = 1;
@@ -650,6 +659,14 @@ enum PlanningReason {
   PLANNING_REASON_UNSPECIFIED = 0;
   PLANNING_REASON_IMMUTABLE_SELECTOR_MISMATCH = 1;
 }
+// Closed, value-free comparison against the selected Workload's Pod inputs.
+message ReplacementInputDifference {
+  string component = 1;
+  string workload = 2;
+  string container = 3;
+  string field = 4;
+  string category = 5;
+}
 message PlanningReply {
   PlanningStatus status = 1;
   reserved 2; // Obsolete ChangeSet reply.
@@ -657,6 +674,7 @@ message PlanningReply {
   repeated string configuration_error_codes = 4;
   AcquisitionModeRefusal acquisition_mode_refusal = 5;
   optional PlanningReason reason = 6;
+  ReplacementInputDifference replacement_input = 7;
 }
 
 // No caller-supplied actor or implicit Plan selection.

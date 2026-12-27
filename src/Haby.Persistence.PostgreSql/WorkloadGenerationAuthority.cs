@@ -32,6 +32,9 @@ internal static class WorkloadGenerationAuthority
         var selection = await configuration.SelectAsync(db, source, token);
         await actions.RequireSubmissionSupportAsync(db, source, selection, deploymentAction, identityAction, token);
         var subjects = selection.Keys.OrderBy(x => x.Component.Value, StringComparer.Ordinal).ThenBy(x => x.Id.Value, StringComparer.Ordinal).ToArray();
+        if (transition && graph.Acquisitions.WorkloadDependencies is not null) return new(null, [], "unsupported-shape");
+        if (!transition && graph.Acquisitions.WorkloadAdoption is { } initial &&
+            !initial.CoversInitialSubjects(subjects, graph.AdoptionProof.Count)) return new(null, [], "unsupported-shape");
         // All distinct item cardinalities are known before the first NEW write.
         if (subjects.Length > 512 || subjects.Length == 0 &&
             graph.WorkloadUpdate?.Document.Members.All(x => x.RetainsDeployment) != true ||

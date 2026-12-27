@@ -124,8 +124,8 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 owner.DeploymentAction, owner.Identity.ActionContract, deployment, generation, token);
             if (inspection.Reason is not null) return new(inspection.Reason);
             adoption = inspection.Adoption;
-            if ((adoption is not null || inspection.CompanionHandoff) && !handoff) return new("adoption-manager-handoff-required");
-            if (adoption is null && !inspection.CompanionHandoff && handoff) return new("unsupported-shape");
+            if (WorkloadAdoptionIntent.HandoffRefusal(adoption, inspection.CompanionHandoff, handoff) is { } refusal)
+                return new(refusal);
             accepted = inspection.Accepted!; subjects = inspection.Subjects; companionSubjects = inspection.CompanionSubjects ?? [];
             return new();
         }
@@ -192,6 +192,17 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         private bool initialProgressPending;
         private bool deploymentPrepared;
 
+        public async ValueTask<WorkloadSubmissionStep> ValidateReplacementsAsync(WorkloadSubmissionStage stage, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (adoption is not { RequiresReplacement: true }) return new();
+            var failure = await CaptureInvocationAsync(token);
+            if (failure is not null) return new(failure, RequiresInspection: true);
+            var progress = await owner.Actions.ReplacementProgressAsync(submission!, stage == WorkloadSubmissionStage.Deployment, token);
+            return await owner.Configuration.CheckReplacementAsync(submission!.Source, progress, token)
+                ? new() : new("replacement-proof-unavailable", RequiresInspection: true);
+        }
+
         public async ValueTask<WorkloadSubmissionStep> PrepareAsync(WorkloadSubmissionStage stage, CancellationToken token)
         {
             switch (stage)
@@ -238,6 +249,19 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                         foreach (var subject in subjects)
                         {
                             token.ThrowIfCancellationRequested();
+                            if (adoption is { RequiresReplacement: true } && WorkloadAdoptionAction.Replaces(adoption.RequireMember(subject).Member))
+                            {
+                                string remove;
+                                await using (var db = await owner.Contexts.CreateDbContextAsync(token))
+                                {
+                                    var source = await submission!.RequireSourceAsync(db, token);
+                                    remove = (await owner.Actions.AdoptionSubmissionActionAsync(db, source, subject,
+                                        WorkloadAdoptionAction.Delete, token, submission.Inputs)).Contract.Action;
+                                }
+                                var deleted = await owner.Actions.SubmitActionAsync(submission!, subject, remove,
+                                    WorkloadAdoptionAction.Request(subject, WorkloadAdoptionAction.Delete), actor, token);
+                                if (deleted.Outcome != InternalActionOutcome.Confirmed) return new(deleted.Code, Subject(subject), true);
+                            }
                             string request;
                             string action;
                             timing?.BeginDeploymentSubject();

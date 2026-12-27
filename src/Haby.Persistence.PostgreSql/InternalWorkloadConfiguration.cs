@@ -17,6 +17,10 @@ internal sealed class InternalWorkloadConfiguration(IDbContextFactory<ManifestCa
     IEnumerable<IProviderConfigurationCodec> codecs, DurableActionAdmission admission, DurableOperationSerialization serialization,
     IEnumerable<IDurableResourceReuseVerifier>? reuseVerifiers = null)
 {
+    internal Task<bool> CheckReplacementAsync(DeploymentGenerationRow source,
+        IReadOnlyDictionary<ProviderInput.Workload, ReplacementProgress> progress, CancellationToken token) =>
+        planner.CheckReplacementAsync(source, handlers, token, progress);
+
     internal ValueTask<WorkloadConfigurationPreparation> PrepareAsync(DurablePlanCommit accepted, string actor, CancellationToken token) =>
         serialization.RunDeploymentAsync(accepted.DeploymentId, () => PrepareCoreAsync(accepted, actor, token), token);
 

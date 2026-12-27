@@ -44,7 +44,7 @@ public sealed partial class CliLoopbackTests
                         instance: local
                         environmentId: pilot
                     """);
-                if (scenario is "multiple" or "unselected" or "declined" or "foreign" or "invalid-reason" or "lost-commit" or "found")
+                if (scenario is "replace" or "replace-unbound" or "replace-generic" or "multiple" or "unselected" or "declined" or "foreign" or "invalid-reason" or "lost-commit" or "found")
                 {
                     using var output = new StringWriter();
                     using var error = new StringWriter();
@@ -53,6 +53,7 @@ public sealed partial class CliLoopbackTests
                         "multiple" => TargetRegistry.Selected + "\nyes\n",
                         "unselected" => "yes\n",
                         "declined" => "no\n",
+                        "replace" => "accept replacement\n",
                         _ => "yes\n"
                     });
                     var cli = new CliApplication(new FixedEndpoint("http://localhost:1"), new GrpcRegistryClientFactory(),
@@ -95,6 +96,11 @@ public sealed partial class CliLoopbackTests
         Assert.Equal(["resolve", "inspect", "wait"], registry.Calls);
         Assert.Equal(0, (await Run("applied", "execute", "orders")).Exit);
         Assert.Equal(["resolve", "inspect"], registry.Calls);
+        var interrupted = await Run("interrupted", "execute", "orders");
+        Assert.NotEqual(0, interrupted.Exit);
+        Assert.Contains("replacement-vacancy-unconfirmed", interrupted.Text);
+        Assert.Contains("Inspect", interrupted.Text);
+        Assert.Equal(["resolve", "inspect", "submit"], registry.Calls);
         Assert.Equal(0, (await Run("partial", "execute", "orders")).Exit);
         Assert.Equal(["resolve", "inspect", "submit", "wait"], registry.Calls);
         Assert.NotEqual(0, (await Run("unknown", "execute", "orders")).Exit);
@@ -126,6 +132,36 @@ public sealed partial class CliLoopbackTests
         Assert.DoesNotContain("transport-detail", lost.Text);
         Assert.Equal(0, (await Run("exact", "plan", "commit", TargetRegistry.Selected)).Exit);
         Assert.Equal(["commit"], registry.Calls);
+        var unbound = await Run("replace-unbound", "plan", "commit", "orders");
+        Assert.NotEqual(0, unbound.Exit);
+        Assert.Equal(["resolve", "check"], registry.Calls);
+        Assert.DoesNotContain("old-deployment", unbound.Text);
+        var generic = await Run("replace-generic", "plan", "commit", "orders");
+        Assert.Equal(1, generic.Exit);
+        Assert.Contains("downtime", generic.Text);
+        Assert.Contains("old-deployment", generic.Text);
+        Assert.DoesNotContain("separate authorized Submit", generic.Text);
+        Assert.Contains("execute orders", generic.Text);
+        Assert.Equal(["resolve", "check"], registry.Calls);
+        Assert.Equal(0, (await Run("replace", "plan", "commit", "orders")).Exit);
+        Assert.Equal(["resolve", "check", "commit"], registry.Calls);
+        Assert.NotEqual(0, (await Run("replace", "plan", "commit", "orders", "--accept-replacement")).Exit);
+        Assert.Empty(registry.Calls);
+        Assert.NotEqual(0, (await Run("exact", "plan", "commit", TargetRegistry.Selected, "--accept-replacement")).Exit);
+        Assert.Equal(["check"], registry.Calls);
+        Assert.NotEqual(0, (await Run("replace-invalid", "plan", "commit", TargetRegistry.Selected, "--accept-replacement")).Exit);
+        Assert.Equal(["check"], registry.Calls);
+        foreach (var scenario in new[] { "replace-no-target", "replace-no-warning", "replace-swapped", "replace-leak", "replace-no-proof",
+            "replace-no-volumes", "replace-no-deps", "replace-no-selection", "replace-extra", "replace-bad-dep", "replace-mount",
+            "replace-missing-uid", "replace-bad-selector", "replace-missing-route" })
+        {
+            var refused = await Run(scenario, "plan", "commit", TargetRegistry.Selected, "--accept-replacement");
+            Assert.NotEqual(0, refused.Exit);
+            Assert.Equal(["check"], registry.Calls);
+            Assert.DoesNotContain("private-value", refused.Text);
+        }
+        Assert.Equal(0, (await Run("replace-exact", "plan", "commit", TargetRegistry.Selected, "--accept-replacement")).Exit);
+        Assert.Equal(["check", "commit"], registry.Calls);
         var unattended = await Run("review", "plan", "commit", "orders");
         Assert.Equal(2, unattended.Exit);
         Assert.Contains("exact Plan ID", unattended.Text);
@@ -177,11 +213,83 @@ public sealed partial class CliLoopbackTests
             return Task.FromResult(new PlanningReply { Status = PlanningStatus.Planned, Plan = proposed });
         }
 
+        private const string Format = "haby.kubernetes.adoption-plan/v2";
+        private static string Preview => $$$"""
+            {"Version":2,"Component":"worker","Workload":"api","Namespace":"orders","Placement":"pilot","PlacementRevision":1,
+             "Provider":{"Environment":"{{{Scope}}}","Provider":"{{{Rival}}}","Configuration":1,"Implementation":"kubernetes"},
+             "Objects":[{"Role":"deployment","Kind":"Deployment","Group":"apps","Name":"orders","Action":4,"Uid":"old-deployment"}],
+             "Baseline":{"Container":"app","Image":"example/orders:v1","Account":"default","Replicas":1,"MinReadySeconds":0,
+               "DeadlineSeconds":600,"Strategy":"RollingUpdate","MaxSurge":"25%","MaxUnavailable":"25%","Selector":"old"},
+             "Target":{"Container":"app","Image":"example/orders:v2","Account":"default","Replicas":1,"MinReadySeconds":0,
+               "DeadlineSeconds":600,"Strategy":"RollingUpdate","MaxSurge":"25%","MaxUnavailable":"25%","Selector":"new"},
+             "Service":null,"Headless":null,"IngressClass":null,"TlsSecret":null,"Documents":[],"Changes":[],"Routes":[],
+             "PodTemplateRollout":true,"HeadlessSelectsExistingPods":false,
+             "SelectorLabels":{"app":"orders"},"Selection":{"Labels":{"app":"orders"},"Selector":{"app":"orders"}},
+             "Replacement":{"Target":{"Endpoint":"https://cluster.example/","Assignment":"application"},"NamespaceUid":"namespace-id",
+               "ResourceVersion":"42","Alias":"primary","OldSelector":{"app":"orders","tier":"api"},"OldLabels":{},"OldPodLabels":{"app":"orders","tier":"api"},
+               "Environment":[],"Volumes":{},"Mounts":[],"Dependencies":[],"NodeSelector":{},"PullSecrets":[],"Resources":null,
+               "Probes":{"Startup":null,"Liveness":null,"Readiness":null},
+               "Overrides":{"Replicas":null,"Strategy":null,"MinReadySeconds":null,"RolloutSeconds":null,
+                 "Resources":null,"Service":null,"HeadlessService":null,"Ingress":null},
+               "Limitations":["downtime","new-deployment-uid","services-may-have-no-endpoints","secret-objects-and-keys-unverified",
+               "occupied-name-prevents-create-preview","admission-scheduling-image-pull-volume-attachment-and-readiness-not-guaranteed"]} }
+            """;
+        private static string Hash(string value) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(value)));
+        private static string ApprovalFor(string preview) =>
+            Hash($"haby-replacement-downtime-and-handoffs/v1\n{Plan}\nv6:{new string('A', 64)}\n{Hash(Format)}:{Hash(preview)}");
+        private static string Approval => ApprovalFor(Preview);
+
         public override Task<PlanningReply> CheckPlan(PlanRequest request, ServerCallContext context)
         {
             Calls.Add("check");
             Assert.Equal(Plan, request.PlanId);
             var plan = Proposal;
+            if (Scenario.StartsWith("replace", StringComparison.Ordinal))
+            {
+                plan.Precondition = PlanningPrecondition.ExpectedAbsence;
+                plan.ClearExpectedGeneration();
+                plan.Fingerprint = "v6:" + new string('A', 64);
+                var disclosure = Scenario switch
+                {
+                    "replace-no-target" => "{}",
+                    "replace-missing-uid" => Preview.Replace("\"Dependencies\":[]",
+                        "\"Dependencies\":[{\"Kind\":\"persistentVolumeClaim\",\"Name\":\"data\",\"Uid\":null,\"Version\":\"7\"}]", StringComparison.Ordinal),
+                    "replace-bad-selector" => Preview.Replace("\"SelectorLabels\":{\"app\":\"orders\"}", "\"SelectorLabels\":{\"app\":\"different\"}", StringComparison.Ordinal),
+                    "replace-missing-route" => Preview.Replace("\"Objects\":[",
+                        "\"Objects\":[{\"Role\":\"service\",\"Kind\":\"Service\",\"Group\":\"\",\"Name\":\"orders\",\"Action\":1,\"Uid\":\"service-id\"},", StringComparison.Ordinal),
+                    "replace-no-volumes" => Preview.Replace("\"Volumes\":{},", "", StringComparison.Ordinal),
+                    "replace-no-deps" => Preview.Replace("\"Dependencies\":[],", "", StringComparison.Ordinal),
+                    "replace-no-selection" => Preview.Replace("\"Selection\":", "\"Other\":", StringComparison.Ordinal),
+                    "replace-extra" => Preview.Replace("\"Image\":", "\"Raw\":\"private-value\",\"Image\":", StringComparison.Ordinal),
+                    "replace-bad-dep" => Preview.Replace("\"Dependencies\":[]", "\"Dependencies\":[{}]", StringComparison.Ordinal),
+                    "replace-mount" => Preview.Replace("\"Mounts\":[]", "\"Mounts\":false", StringComparison.Ordinal),
+                    "replace-no-warning" => Preview.Replace("downtime", "absent", StringComparison.Ordinal),
+                    "replace-swapped" => Preview.Replace("old-deployment", "foreign", StringComparison.Ordinal),
+                    "replace-leak" => Preview.Replace("\"Environment\":[]", "\"Environment\":[{\"Value\":\"private-value\"}]", StringComparison.Ordinal),
+                    _ => Preview
+                };
+                plan.ProviderInputs.Add(new FrozenProviderInput
+                {
+                    Kind = "workload",
+                    ComponentId = "worker",
+                    WorkloadId = "api",
+                    EnvironmentRecordId = Scope,
+                    ProviderAlias = "primary",
+                    ProviderInstanceId = Rival,
+                    ConfigurationRevision = 1,
+                    ImplementationId = "kubernetes"
+                });
+                plan.ReplacementApproval = Scenario switch
+                {
+                    "replace-invalid" => new string('1', 64),
+                    "replace-swapped" => Approval,
+                    _ => ApprovalFor(disclosure)
+                };
+                if (Scenario == "replace-unbound") plan.ClearReplacementApproval();
+                plan.RequiresSeparateWorkloadAdvance = true;
+                if (Scenario != "replace-no-proof") plan.WorkloadAdoption.Add(new AcquisitionPayload { Format = Format, Json = disclosure });
+            }
             if (Scenario == "foreign") plan.EnvironmentRecordId = Rival;
             if (Scenario == "invalid-reason") return Task.FromResult(new PlanningReply
             {
@@ -194,6 +302,8 @@ public sealed partial class CliLoopbackTests
         public override async Task<CommitReply> CommitPlan(PlanRequest request, ServerCallContext context)
         {
             var reply = await base.CommitPlan(request, context);
+            if (Scenario.StartsWith("replace", StringComparison.Ordinal)) Assert.Equal(Approval, request.ReplacementApproval);
+            else Assert.False(request.HasReplacementApproval);
             if (Scenario == "lost-commit") throw new RpcException(new Status(StatusCode.Unavailable, "transport-detail"));
             if (Scenario == "found") reply.Status = CommitStatus.Found;
             reply.DesiredGeneration = new()
@@ -206,6 +316,7 @@ public sealed partial class CliLoopbackTests
                 DeploymentId = Deployment,
                 Reference = Proposal.Reference
             };
+            if (Scenario.StartsWith("replace", StringComparison.Ordinal)) reply.Commit.Generation = reply.DesiredGeneration.Generation = 1;
             return reply;
         }
 
@@ -245,6 +356,11 @@ public sealed partial class CliLoopbackTests
                     Fingerprint = plan.Fingerprint
                 };
                 if (Scenario is "multiple" or "unselected") { var peer = choice.Clone(); peer.PlanId = Rival; old.Plans.Add(peer); }
+                if (Scenario.StartsWith("replace", StringComparison.Ordinal))
+                {
+                    old.Desired = null;
+                    choice.Fingerprint = "v6:" + new string('A', 64);
+                }
                 old.Plans.Add(choice);
                 return Task.FromResult(old);
             }

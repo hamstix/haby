@@ -104,6 +104,68 @@ reason `immutableSelectorMismatch` with `planInputUnavailable` for Adopt or
 Other failures, including incomplete discovery, do not imply a selector
 mismatch. Neither operation recreates the Deployment.
 
+## Explicit replacement during initial adoption (#459)
+
+Prefer omitting the selector when adopting an existing Deployment. If its
+immutable selector must change, use the [replacement procedure](../adr/0085-workload-selectors-and-adoption-replacement.md)
+only during initial adoption. For example, an installed Deployment selects
+`app=orders,tier=backend`. Both Services select `app=orders`. Declare
+`"selector":{"app":"orders"}` in the Workload. If a Service still requires
+`tier=backend`, retain that pair in `labels` or stop. The old and proposed
+Pod templates must satisfy the routes, including port targets. A peer can
+conflict even at zero replicas.
+
+List each Deployment to replace by its exact component and Workload in
+`migration.json`. Use the same Plan for the remaining ordinary acquisitions.
+
+```json
+{"workloads":{"mode":"adopt-or-create","replaceDeployments":[{"component":"api","workload":"main"}]}}
+```
+
+```text
+habyctl plan create orders --version 1.0.3 --expected-absence --acquisitions migration.json
+habyctl plan get <plan-id>
+habyctl plan check <plan-id>
+habyctl plan commit orders
+habyctl execute orders
+```
+
+Expected absence applies to Haby's deployment record. The selected Kubernetes
+Deployment must exist. Review all members of the Plan (up to 32 Workloads),
+including ordinary creation, object UIDs and management handoffs. Check the
+authenticated endpoint, Provider revision, Environment, namespace UID, selected
+Placement, assignment and overrides. Compare selectors, labels, images, replica
+counts, rollout settings, Service ports, runtime access and Pod inputs.
+An unverified Secret reference means Haby compared the reference without
+reading the Secret. Verify availability separately. Preserve required files,
+mount paths, subpaths, modes and bound PVCs. Correct missing declarations
+or wrong assignments before making a new Plan.
+
+The interactive prompt requires `accept replacement`. For unattended approval
+use `habyctl plan commit <plan-id> --accept-replacement` after reviewing the
+exact Plan. Both paths approve the listed management handoffs and downtime.
+A changed Plan requires new approval. Commit records the decision. Execution
+uses the current caller's rights and rechecks the cohort before external
+changes and after dependency work. Allow namespace and dependency reads,
+inventory including autoscalers, identity and access reviews, and the planned
+writes including Deployment delete and create. Service and storage deletion
+are outside this procedure.
+
+Replacement is sequential and can interrupt traffic. Each deletion requires
+the reviewed UID and resourceVersion. Haby waits for the old Deployment and
+its descendants to disappear before creating a new UID at the same name.
+Services retain their UIDs and addresses but can temporarily have no ready
+endpoints. Admission, scheduling, image pulls, storage attachment and readiness
+can still fail. There is no automatic rollback.
+
+After interruption, inspect `habyctl deployment generation get <deployment-id> <generation>`
+and compare the operation evidence with live identities and ownership. Never
+repeat an uncertain deletion or remove a conflicting occupant. Resolve the
+blocking condition and run `habyctl execute orders` from any authorized client
+against the same accepted target. Confirmed work is retained. If the evidence
+cannot establish a safe continuation, stop. Check readiness, Applied, mounted
+data and traffic through both Services before declaring the migration complete.
+
 ## Named network objects (#423)
 
 The presence of either named map selects the named roster. The other map defaults

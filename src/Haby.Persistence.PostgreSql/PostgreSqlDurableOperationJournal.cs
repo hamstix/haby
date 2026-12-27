@@ -17,6 +17,8 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
     IEnumerable<IDurableResourceReuseVerifier>? reuseVerifiers = null, Func<DurableActionAdmission>? admissionFactory = null)
     : IDurableOperationJournal
 {
+    internal Func<DeploymentGenerationRow, CancellationToken, Task<bool>>? CheckReplacement { get; init; }
+
     public ValueTask<ResourceReuseValidationResult> ValidateReuseAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,
         DurableActionAdmission admission, CancellationToken cancellationToken, OperationId? operation = null) =>
         ValidateReuseCoreAsync(deployment, generation, admission, cancellationToken, operation, false);
@@ -281,9 +283,16 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         DateTimeOffset at, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(key);
-        var current = await FindAsync(key, cancellationToken);
+        DurableOperation? current;
+        DeploymentGenerationRow? replacement;
+        await using (var read = await contexts.CreateDbContextAsync(cancellationToken))
+            (current, replacement) = await ReadCandidateAsync(read, key, cancellationToken);
         if (current is null) return new DurableBeginAttemptResult.NotFound();
         if (current.State is not (DurableOperationState.Pending or DurableOperationState.Preparing)) return new DurableBeginAttemptResult.Terminal(current);
+        // Run, Resume and direct Resource commands all acquire their attempt here.
+        // Never require an old live UID to read terminal history or observe an uncertain dispatch.
+        if (replacement is not null && (CheckReplacement is null || !await CheckReplacement(replacement, cancellationToken)))
+            return new DurableBeginAttemptResult.InputUnavailable(current);
         using var verification = await PostgreSqlReuseVerificationScopes.VerifyAsync(contexts, outputContracts, codecs ?? [], reuseVerifiers ?? [],
             admissionFactory, key.DeploymentId, key.Generation, cancellationToken, key.OperationId);
         if (verification.Status != ResourceReuseValidationStatus.Confirmed)
@@ -493,7 +502,11 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
     }
 
     private static async ValueTask<DurableOperation?> ReadAsync(ManifestCatalogDbContext context,
-        DurableOperationKey key, CancellationToken cancellationToken)
+        DurableOperationKey key, CancellationToken cancellationToken) =>
+        (await ReadCandidateAsync(context, key, cancellationToken)).Operation;
+
+    private static async ValueTask<(DurableOperation? Operation, DeploymentGenerationRow? Replacement)> ReadCandidateAsync(
+        ManifestCatalogDbContext context, DurableOperationKey key, CancellationToken cancellationToken)
     {
         var (deployment, generation, resourceId) = Identity(key);
         var joined = await (from operation in context.DurableOperations.AsNoTracking()
@@ -503,15 +516,16 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
                             where operation.DeploymentId == deployment && operation.Generation == generation &&
                                   operation.OperationId == resourceId
                             select new { operation, gen }).SingleOrDefaultAsync(cancellationToken);
-        if (joined is null) return null;
+        if (joined is null) return default;
         var graph = DurableOperationGraphCodec.Decode(joined.gen.GraphJson);
         var inputs = joined.gen.Inputs();
-        if (joined.gen.InternalEffects && (!InternalResourceStage.HasResourceOperations(inputs, graph) || graph.Nodes.All(n => n.Id != key.OperationId))) return null;
+        if (joined.gen.InternalEffects && (!InternalResourceStage.HasResourceOperations(inputs, graph) || graph.Nodes.All(n => n.Id != key.OperationId))) return default;
         var node = graph.Nodes.Single(n => n.Id == key.OperationId);
         // Historical metadata retains its original provenance; active execution is fenced separately.
         var management = await context.ResourceManagement.AsNoTracking().SingleOrDefaultAsync(x => x.Deployment == deployment &&
             x.Resource == node.ResourceId.Value && x.SourceGeneration == generation, cancellationToken);
-        return ToOperation(key, joined.gen, inputs, node, joined.operation, management);
+        return (ToOperation(key, joined.gen, inputs, node, joined.operation, management),
+            graph.Acquisitions.WorkloadAdoption is { RequiresReplacement: true } ? joined.gen : null);
     }
 
     private static DurableOperation ToOperation(DurableOperationKey key, DeploymentGenerationRow source, DurablePlanningInputs inputs,
@@ -617,7 +631,13 @@ public static class DurableOperationJournalServiceCollectionExtensions
     {
         // Explicit typed deferred dependency: handlers depend on this journal during registry construction.
         services.TryAddSingleton<Func<DurableActionAdmission>>(p => () => p.GetRequiredService<DurableActionAdmission>());
-        services.TryAddSingleton<PostgreSqlDurableOperationJournal>();
+        services.TryAddSingleton(p => new PostgreSqlDurableOperationJournal(
+            p.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(), p.GetServices<IExternalOperationOutputContract>(),
+            p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IDurableResourceReuseVerifier>(), p.GetRequiredService<Func<DurableActionAdmission>>())
+        {
+            CheckReplacement = (source, token) => p.GetRequiredService<PostgreSqlDurableDeploymentPlanner>()
+                .CheckReplacementAsync(source, p.GetServices<IInternalActionHandler>().ToArray(), token)
+        });
         services.TryAddSingleton<PostgreSqlExternalOperationOutputs>();
         services.TryAddSingleton<IExternalOperationOutputs, PostgreSqlExternalOperationOutputs>();
         services.TryAddSingleton<IConfigurationOutputEvidence, PostgreSqlExternalOperationOutputs>();

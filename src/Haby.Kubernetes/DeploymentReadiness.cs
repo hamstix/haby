@@ -160,7 +160,7 @@ internal static class DeploymentReadiness
 public sealed partial class DeploymentKernel
 {
     internal async Task<RolloutObservation> ReadinessAsync(DeploymentIntent intent, DeploymentReceipt receipt, CancellationToken token,
-        IReadinessReadAdmission? admission = null, Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption = null)
+        IReadinessReadAdmission? admission = null, Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption = null, bool replacement = false)
     {
         try
         {
@@ -186,6 +186,7 @@ public sealed partial class DeploymentKernel
             async ValueTask<RolloutObservation> Observe(CancellationToken ct)
             {
                 var current = await Read(lease.Client, intent, ct);
+                if (replacement && current is not null) DeploymentPodInputs.RequireRecreatedTemplate(current, intent.Target);
                 return current is null ? new(RolloutOutcome.Conflict, "object-absent") : DeploymentReadiness.Evaluate(current, intent, receipt);
             }
         }

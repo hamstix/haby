@@ -124,13 +124,48 @@ test('document proof cannot also appear on History in the six-member contract', 
   assert.throws(() => verifyConfiguredContours(members, documentPlan, source, runId, attempt), /history/);
 });
 
+const replacementReceipts = [
+  'Q459 fresh startup settings mounts and both routes verified',
+  'Q459 replacement committed exact scoped approval',
+  'Q459 interrupted after deletion and resumed without duplicate writes',
+  'Q459 replacement startup settings mounts and both routes verified',
+  'Q459 Deployment changed Services and storage retained',
+  'Q459 namespaces claims and volumes absent',
+  'Q459 owned catalog cleanup verified',
+];
+
 function directTargetFixture() {
   const members = fixture(true);
   members.delete('contours/previous.txt');
+  const stagedKey = 'contours/staged.txt';
+  members.set(stagedKey, Buffer.from(members.get(stagedKey).toString().replace('Harness: PASS',
+    [...replacementReceipts, 'Harness: PASS'].join('\n'))));
   const key = 'contours/direct.txt';
   members.set(key, Buffer.from(members.get(key).toString().replace(directProof, directTargetProof)));
   return members;
 }
+
+test('staged replacement requires every ordered proof once, before success and only on staged', () => {
+  for (const line of replacementReceipts) {
+    for (const change of ['', `${line}\n${line}`, 'Q459 unknown']) {
+      const members = directTargetFixture();
+      const key = 'contours/staged.txt';
+      members.set(key, Buffer.from(members.get(key).toString().replace(line, change)));
+      assert.throws(() => verifyConfiguredContours(members, directTargetPlan, source, runId, attempt), /staged/);
+    }
+  }
+  for (const [mode, before, after] of [
+    ['staged', replacementReceipts.join('\n'), [...replacementReceipts].reverse().join('\n')],
+    ['staged', [staged[2], ...replacementReceipts].join('\n'), [...replacementReceipts, staged[2]].join('\n')],
+    ['staged', 'Harness: PASS', 'Harness: PASS\nQ459 unknown'],
+    ['history', 'Harness: PASS', replacementReceipts[0] + '\nHarness: PASS']
+  ]) {
+    const members = directTargetFixture();
+    const key = `contours/${mode}.txt`;
+    members.set(key, Buffer.from(members.get(key).toString().replace(before, after)));
+    assert.throws(() => verifyConfiguredContours(members, directTargetPlan, source, runId, attempt), /Invalid configured contour/);
+  }
+});
 
 test('direct target routing retains the exact 40 history and update cases and Document', () => {
   const required = ['history', 'update', 'staged', 'direct', 'document'];

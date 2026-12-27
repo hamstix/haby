@@ -138,7 +138,7 @@ internal static class ConfiguredReportingControls
             foreach (var condition in new[] { "U09Ready", "U09NotApplied", "U09OldRecipients", "U09HeldUid", "U09Terminating", "U11Ready", "U11Applied", "U11Generation" })
                 Console.WriteLine(ConfiguredRetirementDiagnostics.Condition(condition, true));
             Console.WriteLine(ConfiguredRetirementDiagnostics.Finalizer(null));
-            Console.WriteLine(ConfiguredRetirementDiagnostics.Finalizer(true));
+            Console.WriteLine(ConfiguredRetirementDiagnostics.Finalizer(true) + " ReleasePatch AfterVersionRejection Returned");
             Console.WriteLine(ConfiguredRetirementDiagnostics.Finalizer(null));
             Console.WriteLine(ConfiguredRetirementDiagnostics.Finalizer(false));
             Console.WriteLine("Q243 configured rpc OK");

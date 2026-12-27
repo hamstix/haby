@@ -17,7 +17,8 @@ namespace Haby.Kubernetes;
 internal sealed record AdoptionObjectProof(string Role, string Group, string Kind, string Name, string? Uid, AdoptionObjectAction Action);
 internal sealed record AdoptionPort(string Name, string Protocol, int Port, int? NodePort, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Target = null);
 internal sealed record AdoptionRoute(string Host, string Path, string PathType, string Port, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Service = null);
-internal sealed record AdoptionService(string Type, string[] Addresses, string[] Families, string? FamilyPolicy, AdoptionPort[] Ports);
+internal sealed record AdoptionService(string Type, string[] Addresses, string[] Families, string? FamilyPolicy, AdoptionPort[] Ports,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ImmutableSortedDictionary<string, string>? ReplacementSelector = null);
 internal sealed record NamedServiceProof(string Role, AdoptionService Service,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ImmutableSortedDictionary<string, string>? ExclusiveSelector = null);
 internal sealed record NamedIngressProof(string Role, AdoptionRoute[] Routes);
@@ -30,13 +31,14 @@ internal sealed record KubernetesAdoptionProof(int Version, string Component, st
     string? IngressClass, string? TlsSecret, string[] Documents, string[] Changes, bool PodTemplateRollout, bool HeadlessSelectsExistingPods,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NamedServiceProof[]? NamedServices = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NamedIngressProof[]? NamedIngresses = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkloadSelection? Selection = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkloadSelection? Selection = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ReplacementEvidence? Replacement = null);
 
 [JsonSourceGenerationOptions(UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow)]
 [JsonSerializable(typeof(KubernetesAdoptionProof))]
 internal partial class AdoptionProofJson : JsonSerializerContext;
 
-/// <summary>Reads exact named objects only. No raw object, status, resourceVersion or credential enters the Plan.</summary>
+/// <summary>Read-only planning. Only replacement pins the Deployment resourceVersion. Never persist raw objects.</summary>
 internal static class KubernetesAdoptionPlanning
 {
     internal const string Format = "haby.kubernetes.adoption-plan/v2";
@@ -60,7 +62,7 @@ internal static class KubernetesAdoptionPlanning
     }
 
     internal static async Task<ObservedWorkloadAcquisition> ObserveAcquisitionAsync(k8s.Kubernetes client, EffectiveWorkload target,
-        WorkloadAcquisitionMode mode, CancellationToken token)
+        WorkloadAcquisitionMode mode, CancellationToken token, ReplacementTarget? replacement = null)
     {
         var scope = target.Placement.Declaration.Namespace;
         var name = target.Objects.Single(x => x.Kind == "Deployment").Name;
@@ -69,9 +71,9 @@ internal static class KubernetesAdoptionPlanning
             JsonObject? preimage = null;
             var deployment = await ReadOptionalAsync(async () =>
             {
-                if (target.Probes is { Startup: null, Liveness: null, Readiness: null })
+                if (replacement is null && target.Probes is { Startup: null, Liveness: null, Readiness: null })
                     return await client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: token);
-                var observed = await DeploymentObjects.ReadAdoptionAsync(client, name, scope, target.Declaration.ContainerName, token);
+                var observed = await DeploymentObjects.ReadAdoptionAsync(client, name, scope, target.Declaration.ContainerName, token, fullPreimage: replacement is not null);
                 preimage = observed.Preimage;
                 return observed.Deployment;
             });
@@ -107,21 +109,61 @@ internal static class KubernetesAdoptionPlanning
                     _ when ingresses.TryGetValue(role, out var namedIngress) => namedIngress?.Metadata,
                     _ => throw new InvalidDataException("Unsupported Workload acquisition target.")
                 };
-                return new AdoptionObjectIntent(role, SelectAction(mode, item, current, null));
+                var action = SelectAction(mode, item, current, null);
+                if (replacement is not null && role == "deployment")
+                    action = action == AdoptionObjectAction.Adopt ? AdoptionObjectAction.Replace :
+                        throw new InvalidDataException("Replacement requires the existing Deployment.");
+                return new AdoptionObjectIntent(role, action);
             }).ToArray();
             var member = new WorkloadAdoptionMember(target.Input.Component.Value, target.Input.Id.Value,
                 Guid.Parse(target.Provider.Instance.ToString()), target.Provider.Configuration.Value, scope, objects);
-            var exclusive = named ? ExclusiveSelectors(deployment, services) : new Dictionary<string, ImmutableSortedDictionary<string, string>>(StringComparer.Ordinal);
+            var exclusive = named ? ExclusiveSelectors(deployment, services, replacement is null ? null : target.Declaration.Selection?.Selector) : new Dictionary<string, ImmutableSortedDictionary<string, string>>(StringComparer.Ordinal);
+            // Singleton Services can already select the proposed subset. Diagnose this
+            // mismatch without relaxing the in-place adoption proof or granting replacement.
+            if (replacement is null && !named && deployment is not null && service is not null && headless is not null &&
+                target.Declaration.Selection?.Selector is { } requested &&
+                Selector(deployment, null, null) is { } current && !current.SequenceEqual(requested) &&
+                requested.All(pair => current.TryGetValue(pair.Key, out var value) && value == pair.Value))
+            {
+                var routes = new[] { service, headless };
+                if (routes.All(item => item.Spec.Selector is { } selector && selector.Count == requested.Count &&
+                    requested.All(pair => selector.TryGetValue(pair.Key, out var value) && value == pair.Value)))
+                {
+                    if (serviceAccount is not null || ingress is { Metadata: null } ||
+                        routes.Any(item => string.IsNullOrEmpty(item.Metadata?.ResourceVersion)))
+                        throw new InvalidDataException("Adoption identity unavailable.");
+                    try
+                    {
+                        _ = ReadBaseline(target, deployment, preimage, SelectorHash(current), DeploymentIntents.ProjectionFor(target));
+                    }
+                    catch (WorkloadContractException) { throw new InvalidDataException("Deployment projection unavailable."); }
+                    var ordinary = ReadService(service, target);
+                    _ = ReadService(headless, target, headless: true);
+                    if (ingress is not null) _ = ReadIngress(ingress, target, name, ordinary);
+                    var pinned = routes.Select(item => new SelectionService(item.Metadata.Name, item.Metadata.Uid,
+                        item.Metadata.ResourceVersion, requested)).ToArray();
+                    await NamedServiceExclusivity.RequireAsync(client, deployment, [current, requested], token, services: pinned);
+                    throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.ImmutableSelectorMismatch);
+                }
+            }
             var proof = Project(target, member, deployment, service, ingress,
                 serviceAccount is not null, headless, services, ingresses, exclusive, preimage);
             var known = services.Values.Append(service).Append(headless).OfType<V1Service>().Select(item =>
                 new SelectionService(item.Metadata.Name, item.Metadata.Uid, item.Metadata.ResourceVersion,
                     item.Spec.Selector.ToImmutableSortedDictionary(StringComparer.Ordinal))).ToArray();
+            if (replacement is not null)
+            {
+                var evidence = await ReplacementPreflight.CheckAsync(client, replacement, target, deployment!, proof, token);
+                proof = proof with { Replacement = evidence };
+                await NamedServiceExclusivity.RequireAsync(client, deployment!, [evidence.OldSelector], token, services: known);
+            }
             var snapshot = await NamedServiceExclusivity.RequireTargetAsync(client, proof, deployment, known, null, token);
             var json = JsonSerializer.Serialize(proof, AdoptionProofJson.Default.KubernetesAdoptionProof);
             if (json.Length > 32768) throw new InvalidDataException("Workload acquisition proof exceeds its limit.");
             return new(member, new(Format, json), snapshot);
         }
+        catch (WorkloadContractException error) when (replacement is not null)
+        { throw new InvalidDataException("Replacement input refused.", error); }
         catch (HttpOperationException) { throw new InvalidDataException("Required Workload observation unavailable."); }
         catch (HttpRequestException) { throw new InvalidDataException("Workload Provider observation unavailable."); }
         catch (Exception error) when (error is JsonException or InvalidOperationException or NullReferenceException or FormatException)
@@ -145,7 +187,8 @@ internal static class KubernetesAdoptionPlanning
         IReadOnlyDictionary<string, V1Service?>? namedServices, IReadOnlyDictionary<string, V1Ingress?>? namedIngresses,
         IReadOnlyDictionary<string, ImmutableSortedDictionary<string, string>>? exclusiveSelectors, JsonObject? preimage)
     {
-        ValidateRequest(workload, request);
+        var replacing = request.Objects.Any(item => item.Action == AdoptionObjectAction.Replace);
+        ValidateRequest(workload, request, replacement: replacing);
         if (accountExists) throw new InvalidDataException("Runtime ServiceAccount name occupied.");
         var environment = workload.Provider.Environment.ToString();
         var binding = new KubernetesBinding(environment, workload.Provider.Instance.ToString(), workload.Provider.Configuration.Value, workload.Provider.Implementation.Value);
@@ -169,14 +212,30 @@ internal static class KubernetesAdoptionPlanning
             if ((current is null) != (action == AdoptionObjectAction.Create))
                 throw new InvalidDataException("Planned object presence differs.");
             return current is null ? new(role, item.Group, item.Kind, item.Name, null, action) :
-                Identity(current, ns, item.Name, role, item.Group, item.Kind);
+                Identity(current, ns, item.Name, role, item.Group, item.Kind) with { Action = action };
         }).OrderBy(x => x.Role, StringComparer.Ordinal).ToArray();
 
         var named = workload.Declaration.Services is not null;
-        var labels = Selector(deployment, named ? (deployment is null ? namedServices!.Values.FirstOrDefault(value => value is not null) : null) : service, headless);
+        var old = replacing ? Selector(deployment, null, null) : null;
+        var labels = replacing ? workload.Declaration.Selection?.Selector :
+            Selector(deployment, named ? (deployment is null ? namedServices!.Values.FirstOrDefault(value => value is not null) : null) : service, headless);
+        if (replacing)
+        {
+            if (old is null || labels is null || labels.SequenceEqual(old) || string.IsNullOrEmpty(deployment!.Metadata.ResourceVersion))
+                throw new InvalidDataException("Replacement requires an existing Deployment and a different explicit selector.");
+            foreach (var route in named ? namedServices!.Values.AsEnumerable() : new[] { service, headless })
+            {
+                if (route is null) continue;
+                if (route.Spec.Selector is not { Count: > 0 } selector || string.IsNullOrEmpty(route.Metadata.ResourceVersion) ||
+                    selector.Any(pair => !deployment.Spec.Template.Metadata.Labels.TryGetValue(pair.Key, out var actual) ||
+                        actual != pair.Value || !workload.Declaration.Selection!.Labels.TryGetValue(pair.Key, out var nextValue) ||
+                        nextValue != pair.Value))
+                    throw new InvalidDataException("Service must route to both the old and new template.");
+            }
+        }
         if (named)
         {
-            var required = ExclusiveSelectors(deployment, namedServices!);
+            var required = ExclusiveSelectors(deployment, namedServices!, replacing ? labels : null);
             if (required.Count != (exclusiveSelectors?.Count ?? 0) || required.Any(pair =>
                 !exclusiveSelectors!.TryGetValue(pair.Key, out var saved) || !pair.Value.SequenceEqual(saved)))
                 throw new InvalidDataException("Service selector exclusivity unavailable.");
@@ -192,38 +251,13 @@ internal static class KubernetesAdoptionPlanning
         var hash = labels is null ? null : SelectorHash(labels);
         var projected = DeploymentIntents.ProjectionFor(workload);
         var documents = workload.Declaration.Documents.Select(x => x.Value).Order(StringComparer.Ordinal).ToArray();
-        AdoptionDeployment? previous = null;
-        if (deployment is not null)
-        {
-            var body = preimage ?? DeploymentObjects.Read(deployment);
-            var spec = body["spec"]?.AsObject() ?? throw new InvalidDataException("Deployment shape unavailable.");
-            var pod = spec["template"]?["spec"]?.AsObject() ?? throw new InvalidDataException("Pod projection unavailable.");
-            var containers = pod["containers"]?.AsArray() ?? throw new InvalidDataException("Containers unavailable.");
-            var matches = containers.Where(x => x?["name"]?.GetValue<string>() == workload.Declaration.ContainerName).ToArray();
-            if (matches is not [var main] || main is null || containers.Count > 64)
-                throw new InvalidDataException("Container identity conflict.");
-            ValidateBootstrap(documents.Length != 0, pod, containers, main);
-            var oldImage = main["image"]?.GetValue<string>() ?? throw new InvalidDataException("Observed image unavailable.");
-            KubernetesContract.ImageReference(oldImage);
-            var account = pod["serviceAccountName"]?.GetValue<string>() ?? "default";
-            KubernetesContract.Dns(account);
-            previous = ReadDeployment(spec, workload.Declaration.ContainerName, oldImage, account, hash!);
-            var baseline = projected with
-            {
-                Image = previous.Image,
-                Replicas = previous.Replicas,
-                MinReadySeconds = previous.MinReadySeconds,
-                ProgressDeadlineSeconds = previous.DeadlineSeconds,
-                Strategy = previous.Strategy,
-                MaxSurge = previous.MaxSurge,
-                MaxUnavailable = previous.MaxUnavailable
-            };
-            DeploymentObjects.MatchesUnmanagedAdoption(body, baseline, wireProbes: preimage is not null);
-        }
+        if (replacing) DeploymentPodInputs.RequireReplacementTemplate(preimage ?? DeploymentObjects.Read(deployment!), projected);
+        var previous = deployment is null ? null : ReadBaseline(workload, deployment, preimage,
+            old is null ? hash! : SelectorHash(old), projected);
 
         var next = TargetDeployment(projected, documents.Length != 0 ? name + "-runtime" : previous?.Account ?? "default", hash);
-        var serviceProof = !named && workload.Settings.Service == true ? service is null ? ServiceTarget(workload, headless: false) : ReadService(service, workload) : null;
-        var headlessProof = !named && workload.Settings.HeadlessService == true ? headless is null ? ServiceTarget(workload, headless: true) : ReadService(headless, workload, headless: true) : null;
+        var serviceProof = !named && workload.Settings.Service == true ? service is null ? ServiceTarget(workload, headless: false) : ReadService(service, workload, replacement: replacing) : null;
+        var headlessProof = !named && workload.Settings.HeadlessService == true ? headless is null ? ServiceTarget(workload, headless: true) : ReadService(headless, workload, headless: true, replacement: replacing) : null;
         var routes = named || !workload.Settings.Ingress!.Enabled ? [] : ingress is null ? Routes(workload) :
             ReadIngress(ingress, workload, name, serviceProof ?? throw new InvalidDataException("Ingress requires Service evidence."));
         var namedServiceProof = named ? workload.Services.Select(item =>
@@ -238,7 +272,7 @@ internal static class KubernetesAdoptionPlanning
             var observed = namedIngresses![role];
             return new NamedIngressProof(role, observed is null ? Routes(workload, item) : ReadNamedIngress(observed, workload, item, namedServiceProof!));
         }).ToArray() : null;
-        var changes = new List<string> { previous is null ? "create" : "ownership" };
+        var changes = new List<string> { replacing ? "replace" : previous is null ? "create" : "ownership" };
         if (previous is not null)
         {
             if (previous.Image != next.Image) changes.Add("image");
@@ -276,6 +310,15 @@ internal static class KubernetesAdoptionPlanning
     {
         if (workload.Declaration.Services is null)
         {
+            foreach (var target in proof.Objects.Where(item => item.Kind == "Service"))
+            {
+                var saved = target.Role == "headless" ? proof.Headless : proof.Service;
+                if (saved is null || (saved.ReplacementSelector is not null) != (proof.Replacement is not null && target.Action == AdoptionObjectAction.Adopt) ||
+                    saved.ReplacementSelector is { } selector && (selector.Count is 0 or > 64 ||
+                    selector.Any(pair => proof.Selection?.Labels.GetValueOrDefault(pair.Key) != pair.Value ||
+                        proof.Replacement!.OldPodLabels.GetValueOrDefault(pair.Key) != pair.Value)))
+                    throw new InvalidDataException("Replacement Service selector differs.");
+            }
             if (proof.NamedServices is not null || proof.NamedIngresses is not null) throw new InvalidDataException("Unexpected named network proof.");
             return;
         }
@@ -330,9 +373,9 @@ internal static class KubernetesAdoptionPlanning
     };
 
     private static Dictionary<string, ImmutableSortedDictionary<string, string>> ExclusiveSelectors(V1Deployment? deployment,
-        IReadOnlyDictionary<string, V1Service?> services)
+        IReadOnlyDictionary<string, V1Service?> services, IDictionary<string, string>? replacement = null)
     {
-        var baseline = deployment?.Spec.Selector.MatchLabels ?? services.Values.FirstOrDefault(item => item is not null)?.Spec.Selector;
+        var baseline = replacement ?? deployment?.Spec.Selector.MatchLabels ?? services.Values.FirstOrDefault(item => item is not null)?.Spec.Selector;
         var result = new Dictionary<string, ImmutableSortedDictionary<string, string>>(StringComparer.Ordinal);
         foreach (var (role, service) in services)
         {
@@ -377,6 +420,36 @@ internal static class KubernetesAdoptionPlanning
             service.Ports.OrderBy(port => port.Key, StringComparer.Ordinal).Select(port => new AdoptionPort(port.Key,
                 workload.Ports[port.Value.TargetPort].Protocol, port.Value.Number, null, port.Value.TargetPort)).ToArray());
 
+    internal static AdoptionDeployment ReadBaseline(EffectiveWorkload workload, V1Deployment deployment, JsonObject? preimage,
+        string hash, DeploymentProjection projected)
+    {
+        var body = preimage ?? DeploymentObjects.Read(deployment);
+        var spec = body["spec"]?.AsObject() ?? throw new InvalidDataException("Deployment shape unavailable.");
+        var pod = spec["template"]?["spec"]?.AsObject() ?? throw new InvalidDataException("Pod projection unavailable.");
+        var containers = pod["containers"]?.AsArray() ?? throw new InvalidDataException("Containers unavailable.");
+        var matches = containers.Where(x => x?["name"]?.GetValue<string>() == workload.Declaration.ContainerName).ToArray();
+        if (matches is not [var main] || main is null || containers.Count > 64)
+            throw new InvalidDataException("Container identity conflict.");
+        ValidateBootstrap(workload.Declaration.Documents.Length != 0, pod, containers, main);
+        var oldImage = main["image"]?.GetValue<string>() ?? throw new InvalidDataException("Observed image unavailable.");
+        KubernetesContract.ImageReference(oldImage);
+        var account = pod["serviceAccountName"]?.GetValue<string>() ?? "default";
+        KubernetesContract.Dns(account);
+        var previous = ReadDeployment(spec, workload.Declaration.ContainerName, oldImage, account, hash);
+        var baseline = projected with
+        {
+            Image = previous.Image,
+            Replicas = previous.Replicas,
+            MinReadySeconds = previous.MinReadySeconds,
+            ProgressDeadlineSeconds = previous.DeadlineSeconds,
+            Strategy = previous.Strategy,
+            MaxSurge = previous.MaxSurge,
+            MaxUnavailable = previous.MaxUnavailable
+        };
+        DeploymentObjects.MatchesUnmanagedAdoption(body, baseline, wireProbes: preimage is not null);
+        return previous;
+    }
+
     internal static AdoptionDeployment TargetDeployment(DeploymentProjection target, string account, string? selector) =>
         new(target.Container, target.Image, account, target.Replicas, target.MinReadySeconds, target.ProgressDeadlineSeconds,
             target.Strategy, target.MaxSurge, target.MaxUnavailable, selector);
@@ -400,7 +473,7 @@ internal static class KubernetesAdoptionPlanning
         (path == "/var/run/haby/runtime" || path.StartsWith("/var/run/haby/runtime/", StringComparison.Ordinal) ||
         "/var/run/haby/runtime".StartsWith(path + "/", StringComparison.Ordinal));
 
-    internal static void ValidateRequest(EffectiveWorkload workload, WorkloadAdoptionMember request, bool retainedNamedMembership = false)
+    internal static void ValidateRequest(EffectiveWorkload workload, WorkloadAdoptionMember request, bool retainedNamedMembership = false, bool replacement = false)
     {
         if (request.Component != workload.Input.Component.Value || request.Workload != workload.Input.Id.Value ||
             request.Provider.ToString() != workload.Provider.Instance.ToString() || request.Configuration != workload.Provider.Configuration.Value ||
@@ -414,7 +487,8 @@ internal static class KubernetesAdoptionPlanning
             roles.All(role => role is "deployment" or "service-account" || WorkloadAdoptionAction.Member(role).Length != 0 && WorkloadAdoptionAction.Kind(role) is "service" or "ingress");
         if (roles.Distinct(StringComparer.Ordinal).Count() != request.Objects.Length || !(namedTransition ? expected.Where(role => WorkloadAdoptionAction.Member(role).Length == 0).ToHashSet(StringComparer.Ordinal)
                 .SetEquals(roles.Where(role => WorkloadAdoptionAction.Member(role).Length == 0)) : expected.SetEquals(roles)) ||
-            request.Objects.Any(item => item.Action is not (AdoptionObjectAction.Create or AdoptionObjectAction.Adopt) ||
+            request.Objects.Any(item => item.Action is not (AdoptionObjectAction.Create or AdoptionObjectAction.Adopt) &&
+                !(replacement && item.Role == "deployment" && item.Action == AdoptionObjectAction.Replace) ||
                 item.Role == "service-account" && item.Action != AdoptionObjectAction.Create))
             throw new InvalidDataException("Acquisition inventory does not match the effective declaration.");
     }
@@ -468,7 +542,8 @@ internal static class KubernetesAdoptionPlanning
     private static string TryGetValueAsStringOrNumber(this JsonNode value) =>
         value is JsonValue scalar && scalar.TryGetValue<string>(out var text) ? text : value.ToJsonString();
 
-    internal static AdoptionService ReadService(V1Service service, EffectiveWorkload workload, bool headless = false, EffectiveService? named = null)
+    internal static AdoptionService ReadService(V1Service service, EffectiveWorkload workload, bool headless = false, EffectiveService? named = null,
+        bool replacement = false)
     {
         var body = JsonNode.Parse(KubernetesJson.Serialize(service))!;
         var spec = body["spec"] ?? throw new InvalidDataException("Service shape unavailable.");
@@ -501,11 +576,11 @@ internal static class KubernetesAdoptionPlanning
                 target != expectedTarget && target != expected.Number.ToString(System.Globalization.CultureInfo.InvariantCulture) ||
                 port is < 1 or > 65535 || node is < 1 or > 65535)
                 throw new InvalidDataException("Service port target differs.");
-            return new AdoptionPort(key, protocol, port, node, named is null ? null : target);
+            return new AdoptionPort(key, protocol, port, node, named is null && !replacement ? null : target);
         }).OrderBy(x => x.Name, StringComparer.Ordinal).ToArray();
         if (!ports.Select(x => x.Name).SequenceEqual((named?.Ports.Keys ?? workload.Ports.Keys).Order(StringComparer.Ordinal)))
             throw new InvalidDataException("Service port inventory differs.");
-        return new(type, addresses, families, policy, ports);
+        return new(type, addresses, families, policy, ports, replacement ? Selector(null, service, null) : null);
     }
 
     internal static AdoptionRoute[] ReadIngress(V1Ingress? ingress, EffectiveWorkload workload, string serviceName, AdoptionService service, EffectiveIngress? named = null, NamedServiceProof[]? namedServices = null)

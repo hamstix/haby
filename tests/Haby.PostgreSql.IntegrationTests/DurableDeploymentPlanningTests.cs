@@ -882,7 +882,8 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
     }
 
     private static ServiceProvider Services(string connection, TimeProvider clock, bool registerCodec = true,
-        bool supportsCapability = true, SaveChangesInterceptor? saveInterceptor = null, IInterceptor? commandInterceptor = null, ConfigurationRenderingCatalog? rendering = null, bool internalActions = false, InternalKubernetesFixtureProbe? kubernetesProbe = null)
+        bool supportsCapability = true, SaveChangesInterceptor? saveInterceptor = null, IInterceptor? commandInterceptor = null, ConfigurationRenderingCatalog? rendering = null, bool internalActions = false, InternalKubernetesFixtureProbe? kubernetesProbe = null,
+        IInternalActionHandler[]? workloadHandlers = null)
     {
         var services = new ServiceCollection()
             .AddSingleton(rendering ?? Haby.Tests.ConfigurationRenderingSamples.Catalog("postgresql.database/v1alpha1", producerAction: Haby.PostgreSql.PostgreSqlDatabaseCreateAction.RegistrationKey))
@@ -895,6 +896,11 @@ public sealed partial class DurableDeploymentPlanningTests(PostgreSqlFixture fix
             .AddSingleton<IInternalActionHandler, Haby.Kubernetes.InternalDeploymentAction>()
             .AddSingleton<Haby.Kubernetes.KubernetesProviderConfigurationCodec>()
             .AddSingleton<IProviderConfigurationCodec>(p => p.GetRequiredService<Haby.Kubernetes.KubernetesProviderConfigurationCodec>());
+        if (workloadHandlers is not null)
+        {
+            services.RemoveAll<IInternalActionHandler>();
+            foreach (var handler in workloadHandlers) services.AddSingleton(handler);
+        }
         if (saveInterceptor is not null)
             services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(saveInterceptor));
         if (commandInterceptor is not null)

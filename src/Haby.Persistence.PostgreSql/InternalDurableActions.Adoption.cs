@@ -57,7 +57,8 @@ internal sealed partial class InternalDurableActions
             (handler.EstablishesIdentity ? handler.AdoptionIdentityRole : null);
         if (role is null || context.ActionMember.Length != 0 && (!WorkloadAdoptionAction.ValidRole(role) ||
             WorkloadAdoptionAction.Member(role) != role || WorkloadAdoptionAction.Kind(role) != handler.AdoptionEffectRole) ||
-            role != "target" && (!WorkloadAdoptionAction.IsDependency(role) || !member.Objects.Any(x => x.Role == role)))
+            role == WorkloadAdoptionAction.Delete && !WorkloadAdoptionAction.Replaces(member) ||
+            role is not ("target" or WorkloadAdoptionAction.Delete) && (!WorkloadAdoptionAction.IsDependency(role) || !member.Objects.Any(x => x.Role == role)))
             throw new InvalidDataException("Action is outside the frozen adoption inventory.");
         context = context with { Adoption = graph.AdoptionProof[index] };
         if (member.Objects.Any(x => x.Role == role && x.Action == AdoptionObjectAction.Adopt))
@@ -110,7 +111,7 @@ internal sealed partial class InternalDurableActions
                 }
             }
         }
-        if (role == "target")
+        if (role is "target" or WorkloadAdoptionAction.Delete)
             foreach (var dependency in member.Objects.Where(x => x.Action == AdoptionObjectAction.Create && WorkloadAdoptionAction.IsDependency(x.Role)))
             {
                 var subject = (ProviderInput.Workload)context.Subject;
@@ -121,6 +122,20 @@ internal sealed partial class InternalDurableActions
                     token, historical, handoff, terminalCheckpoint: historical && handoff is not null ? adoptionCheckpoint : null);
                 receipts.Add(dependency.Role, original.Receipt);
             }
+        if (role == "target" && WorkloadAdoptionAction.Replaces(member))
+        {
+            var (removal, receipt) = await RequireAdoptionReceiptAsync(db, source,
+                (ProviderInput.Workload)context.Subject, WorkloadAdoptionAction.Delete, token, historical);
+            if (historical)
+            {
+                if (removal.Handler.AdoptionEffectRole != WorkloadAdoptionAction.Delete || removal.Context.Subject != context.Subject ||
+                    removal.Context.ManagedIdentity != context.ManagedIdentity || removal.Context.Key.DeploymentId != context.Key.DeploymentId ||
+                    removal.Context.Key.Generation != context.Key.Generation || string.IsNullOrWhiteSpace(receipt))
+                    throw new InvalidDataException("Replacement deletion proof unavailable.");
+                context = context with { ReplacementDeleteOperation = removal.Context.Key.OperationId };
+            }
+            receipts.Add(WorkloadAdoptionAction.Delete, receipt);
+        }
         return context with { AdoptionReceipts = receipts };
     }
 

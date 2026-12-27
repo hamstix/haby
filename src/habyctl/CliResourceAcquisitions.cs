@@ -12,7 +12,8 @@ internal partial class CliAcquisitionInputJsonContext : JsonSerializerContext;
 internal sealed record CliAcquisitionPayload(string Format, JsonElement Input);
 internal sealed record CliDirectAcquisitionInput(string[]? Provisions = null, CliDirectReference[]? References = null,
     CliDirectAcquisitionGroup[]? ReferenceGroups = null, CliDirectAcquisitionGroup[]? AdoptGroups = null, CliWorkloadInput? Workloads = null);
-internal sealed record CliWorkloadInput(string Mode);
+internal sealed record CliWorkloadInput(string Mode, CliReplacementCandidate[]? ReplaceDeployments = null);
+internal sealed record CliReplacementCandidate(string Component, string Workload);
 internal sealed record CliDirectReference(string Resource, CliAcquisitionPayload Input, CliAcquisitionPayload? SharingRequest = null);
 internal sealed record CliDirectAcquisitionGroup(string[] Resources, CliAcquisitionPayload Input, CliDirectCredential? Credential = null,
     bool Credentialless = false);
@@ -42,6 +43,15 @@ internal static class CliResourceAcquisitions
                         _ => throw Invalid()
                     }
                 };
+            if (value.Workloads?.ReplaceDeployments is { } candidates)
+            {
+                if (result.Workloads.Mode != WorkloadAcquisitionMode.AdoptOrCreate || candidates.Length is < 1 or > 32 ||
+                    candidates.Any(item => item is null || !ValidName(item.Component) || !ValidName(item.Workload)) ||
+                    candidates.Distinct().Count() != candidates.Length)
+                    throw Invalid();
+                result.Workloads.ReplaceDeployments.AddRange(candidates.Select(item =>
+                    new ReplacementCandidate { Component = item.Component, Workload = item.Workload }));
+            }
             var resources = new HashSet<string>(StringComparer.Ordinal);
             var inputNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (var provision in value.Provisions ?? [])

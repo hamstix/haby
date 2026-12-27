@@ -36,7 +36,7 @@ internal static class ConfiguredDeploymentCases
             (!progress.HasAppliedGeneration || progress.AppliedGeneration < request.Generation);
     }
 
-    internal static async Task Run(Kubernetes admin, Uri api, string directory, ConfiguredLifecycle lifetime, PostgreSqlFixture? fixture = null, bool focusedUpdate = false, bool historyOnly = false, bool documentOnly = false)
+    internal static async Task Run(Kubernetes admin, Uri api, string directory, ConfiguredLifecycle lifetime, PostgreSqlFixture? fixture = null, bool focusedUpdate = false, bool historyOnly = false, bool documentOnly = false, bool replacementOnly = false)
     {
         var token = lifetime.Functional.Token;
         var hostAddress = IPAddress.Parse((await File.ReadAllTextAsync(Path.Combine(directory, "pod-host-address"), token)).Trim());
@@ -71,10 +71,6 @@ internal static class ConfiguredDeploymentCases
             var deploymentWrites = 0; var loseConfirmation = false; var loseIdentityConfirmation = false;
             var expectedDeploymentWrites = 1;
             System.Text.Json.Nodes.JsonNode configuredEnvelope = null!;
-            Console.WriteLine("Q243 configured namespace-create start");
-            var ownedNamespace = await admin.CoreV1.CreateNamespaceAsync(new() { Metadata = new() { Name = ns, Labels = new Dictionary<string, string> { ["haby.dev/qualification"] = ns } } }, cancellationToken: token);
-            if (ownedNamespace.Metadata.Uid is not { Length: > 0 }) throw new InvalidDataException("Configured namespace UID missing.");
-            Console.WriteLine("Q243 configured namespace-created completed");
             async Task<KubernetesProviderConfiguration> Configuration(ISecretStore store, EnvironmentRecordId environment)
             {
                 async Task<SecretRef> Save(string file)
@@ -97,6 +93,17 @@ internal static class ConfiguredDeploymentCases
                     (scope, exact, cancellation) => KubernetesClientFactory.CreateFixture(new(new(scope.ToString(), binding.InstanceId.ToString(), binding.RevisionNumber.Value,
                         KubernetesProviderConfigurationCodec.Implementation), exact.Endpoint, exact.ServerCaPem, exact.BearerToken, exact.ClientCertificate, exact.ClientPrivateKey), store, [], cancellation))
                     .CheckTypedAsync(new(environment, binding.InstanceId, binding.RevisionNumber), configuration, ct);
+            if (replacementOnly)
+            {
+                await new ReplacementAcceptance(admin, directory, image, lifetime, postgres, delivery, certificatePath, port)
+                    .RunAsync(Configuration, Preflight, ConfigurationJson(delivery));
+                lifetime.Functional.Complete();
+                return;
+            }
+            Console.WriteLine("Q243 configured namespace-create start");
+            var ownedNamespace = await admin.CoreV1.CreateNamespaceAsync(new() { Metadata = new() { Name = ns, Labels = new Dictionary<string, string> { ["haby.dev/qualification"] = ns } } }, cancellationToken: token);
+            if (ownedNamespace.Metadata.Uid is not { Length: > 0 }) throw new InvalidDataException("Configured namespace UID missing.");
+            Console.WriteLine("Q243 configured namespace-created completed");
             Console.WriteLine("Q243 configured accepted-plan start");
             var scenario = await new DurableDeploymentPlanningTests(postgres).InternalScenarioAsync(Configuration, ns, actualKubernetesProbe: Preflight, initialOnly: true,
                 configureManifest: envelope =>

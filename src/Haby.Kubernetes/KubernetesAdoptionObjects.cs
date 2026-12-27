@@ -15,8 +15,8 @@ internal static class KubernetesAdoptionObjects
         var named = proof.NamedServices is null ? null : workload.Services.Single(item => "service:" + item.Key == target.Role);
         var headless = named?.Headless ?? target.Role == "headless";
         var saved = (proof.NamedServices?.Single(item => item.Role == target.Role).Service ?? (headless ? proof.Headless : proof.Service)) ?? throw new InvalidDataException("Service evidence unavailable.");
-        var observed = KubernetesAdoptionPlanning.ReadService(service, workload, headless, named);
-        IReadOnlyDictionary<string, string> selector = proof.NamedServices?.Single(item => item.Role == target.Role).ExclusiveSelector ??
+        var observed = KubernetesAdoptionPlanning.ReadService(service, workload, headless, named, saved.ReplacementSelector is not null);
+        IReadOnlyDictionary<string, string> selector = proof.NamedServices?.Single(item => item.Role == target.Role).ExclusiveSelector ?? saved.ReplacementSelector ??
             (IReadOnlyDictionary<string, string>)InternalAdoptionTakeoverAction.Selector(proof, ownership);
         if (service.Spec.Selector is not { } actual || actual.Count != selector.Count ||
             selector.Any(pair => !actual.TryGetValue(pair.Key, out var value) || pair.Value != value) ||
@@ -29,7 +29,9 @@ internal static class KubernetesAdoptionObjects
     internal static bool SameNetwork(AdoptionService left, AdoptionService right) =>
         left.Type == right.Type && left.FamilyPolicy == right.FamilyPolicy &&
         left.Addresses.SequenceEqual(right.Addresses) && left.Families.SequenceEqual(right.Families) &&
-        left.Ports.SequenceEqual(right.Ports);
+        left.Ports.SequenceEqual(right.Ports) &&
+        (left.ReplacementSelector is null ? right.ReplacementSelector is null : right.ReplacementSelector is { } other &&
+            left.ReplacementSelector.Count == other.Count && left.ReplacementSelector.All(pair => other.GetValueOrDefault(pair.Key) == pair.Value));
 
     internal static void IngressBaseline(V1Ingress ingress, EffectiveWorkload workload, KubernetesAdoptionProof proof, AdoptionObjectProof? target = null)
     {
@@ -45,15 +47,25 @@ internal static class KubernetesAdoptionObjects
             throw new InvalidDataException("Ingress adoption baseline changed.");
     }
 
-    internal static async Task ConfirmDependenciesAsync(k8s.Kubernetes client, InternalActionContext context, CancellationToken token, IReadinessReadAdmission? admission = null, bool runtimeAccountOnly = false)
+    internal static async Task<IWorkloadSelectionSnapshot?> ConfirmDependenciesAsync(k8s.Kubernetes client, InternalActionContext context,
+        CancellationToken token, IReadinessReadAdmission? admission = null, bool runtimeAccountOnly = false, bool requireVacancy = false,
+        bool partial = false)
     {
         var proof = InternalAdoptionTakeoverAction.Proof(context);
         var scope = proof.Namespace;
         var workload = InternalDeploymentAction.Resolve(context);
-        if (!runtimeAccountOnly) await RequireExclusivityAsync(client, proof, token, new(Guid.Parse(context.Key.DeploymentId.ToString()), context.ManagedIdentity, context.Key.Generation.Value, context.Marker), admission, context.AdoptionReceipts);
         var receipts = context.AdoptionReceipts ?? throw new InvalidDataException("Adoption dependency proof unavailable.");
+        var ownership = new AdoptionOwnership(Guid.Parse(context.Key.DeploymentId.ToString()), context.ManagedIdentity, context.Key.Generation.Value, context.Marker);
+        var snapshot = runtimeAccountOnly ? null : await RequireExclusivityAsync(client, proof, token, ownership, admission,
+            receipts, requireVacancy: requireVacancy, requireSnapshot: partial);
         foreach (var target in proof.Objects.Where(item => !runtimeAccountOnly || item.Role == "service-account"))
         {
+            if (target.Role != "deployment" && !receipts.ContainsKey(target.Role))
+            {
+                if (!partial) throw new InvalidDataException("Missing companion receipt.");
+                await RequirePendingDependencyAsync(client, workload, proof, target, ownership, token);
+                continue;
+            }
             switch (WorkloadAdoptionAction.Kind(target.Role))
             {
                 case "deployment":
@@ -85,7 +97,40 @@ internal static class KubernetesAdoptionObjects
             }
         }
 
+        return snapshot;
         Task<T> Read<T>(Func<CancellationToken, Task<T>> read) where T : class => ReadDependencyAsync(read, admission, token);
+    }
+
+    private static async Task RequirePendingDependencyAsync(k8s.Kubernetes client, EffectiveWorkload workload, KubernetesAdoptionProof proof,
+        AdoptionObjectProof target, AdoptionOwnership ownership, CancellationToken token)
+    {
+        try
+        {
+            V1ObjectMeta metadata;
+            switch (WorkloadAdoptionAction.Kind(target.Role))
+            {
+                case "service" or "headless":
+                    var service = await client.CoreV1.ReadNamespacedServiceAsync(target.Name, proof.Namespace, cancellationToken: token);
+                    metadata = service.Metadata;
+                    _ = ServiceBaseline(service, workload, proof, target, ownership);
+                    break;
+                case "ingress":
+                    var ingress = await client.NetworkingV1.ReadNamespacedIngressAsync(target.Name, proof.Namespace, cancellationToken: token);
+                    metadata = ingress.Metadata;
+                    IngressBaseline(ingress, workload, proof, target);
+                    break;
+                case "service-account":
+                    metadata = (await client.CoreV1.ReadNamespacedServiceAccountAsync(target.Name, proof.Namespace, cancellationToken: token)).Metadata;
+                    break;
+                default: throw new InvalidDataException("Unsupported dependency.");
+            }
+            if (target.Action != AdoptionObjectAction.Adopt ||
+                KubernetesAdoptionPlanning.Identity(metadata, proof.Namespace, target.Name, target.Role, target.Group, target.Kind) != target)
+                throw new InvalidDataException("Pending dependency changed.");
+        }
+        catch (k8s.Autorest.HttpOperationException error) when (target.Action == AdoptionObjectAction.Create &&
+            error.Response?.StatusCode == System.Net.HttpStatusCode.NotFound)
+        { }
     }
 
     internal static async Task ConfirmCurrentDependenciesAsync(k8s.Kubernetes client, InternalActionContext context, InternalActionContext original,
@@ -191,7 +236,8 @@ internal static class KubernetesAdoptionObjects
                 if (saved.Network is null || !SameNetwork(saved.Network, network))
                     throw new InvalidDataException("Current legacy Service network changed.");
                 known.Add(new(target.Name, saved.Uid, actual.Metadata.ResourceVersion,
-                    InternalAdoptionTakeoverAction.Selector(saved.Intent.Baseline, saved.Intent.Ownership), saved.Intent.Ownership));
+                    (IReadOnlyDictionary<string, string>?)network.ReplacementSelector ??
+                        InternalAdoptionTakeoverAction.Selector(saved.Intent.Baseline, saved.Intent.Ownership), saved.Intent.Ownership));
             }
             else
             {
@@ -251,22 +297,28 @@ internal static class KubernetesAdoptionObjects
         return value ?? throw new InvalidDataException("Adoption dependency unavailable.");
     }
 
-    internal static async Task RequireExclusivityAsync(k8s.Kubernetes client, KubernetesAdoptionProof proof, CancellationToken token,
+    internal static async Task<IWorkloadSelectionSnapshot?> RequireExclusivityAsync(k8s.Kubernetes client, KubernetesAdoptionProof proof, CancellationToken token,
         AdoptionOwnership? createdDeployment = null, IReadinessReadAdmission? admission = null,
-        IReadOnlyDictionary<string, string>? receipts = null, AdoptionTakeoverIntent? effect = null, V1ObjectMeta? current = null)
+        IReadOnlyDictionary<string, string>? receipts = null, AdoptionTakeoverIntent? effect = null, V1ObjectMeta? current = null,
+        bool requireVacancy = false, bool requireSnapshot = false)
     {
-        if (proof.Selection is null && proof.SelectorLabels is null) return;
+        if (proof.Selection is null && proof.SelectorLabels is null && !requireSnapshot) return null;
+        var replacing = proof.Replacement;
+        var removed = replacing is not null && (requireVacancy || receipts?.ContainsKey(WorkloadAdoptionAction.Delete) == true);
         var target = proof.Objects.Single(item => item.Role == "deployment");
         var ownership = effect?.Ownership ?? createdDeployment;
         V1Deployment? deployment = null;
         try { deployment = await ReadDependencyAsync(ct => client.AppsV1.ReadNamespacedDeploymentAsync(target.Name, proof.Namespace, cancellationToken: ct), admission, token); }
-        catch (k8s.Autorest.HttpOperationException error) when (target.Uid is null && error.Response?.StatusCode == System.Net.HttpStatusCode.NotFound) { }
+        catch (k8s.Autorest.HttpOperationException error) when ((target.Uid is null || removed) && error.Response?.StatusCode == System.Net.HttpStatusCode.NotFound) { }
         if (deployment is not null)
         {
-            if (target.Uid is null ? createdDeployment is null || !KubernetesAdoptionOwnership.Confirmed(deployment.Metadata,
+            if (requireVacancy || removed && deployment.Metadata.Uid == target.Uid ||
+                replacing is not null && !removed && deployment.Metadata.ResourceVersion != replacing.ResourceVersion)
+                throw new InvalidDataException("Replacement target changed.");
+            if (target.Uid is null || removed ? createdDeployment is null || !KubernetesAdoptionOwnership.Confirmed(deployment.Metadata,
                 proof.Namespace, target.Name, deployment.Metadata.Uid, createdDeployment) : deployment.Metadata.Uid != target.Uid)
                 throw new InvalidDataException("Deployment selector identity changed.");
-            var expected = proof.SelectorLabels ?? proof.Selection?.Selector;
+            var expected = replacing is not null && !removed ? replacing.OldSelector : proof.SelectorLabels ?? proof.Selection?.Selector;
             if (deployment.Metadata.NamespaceProperty != proof.Namespace || deployment.Spec.Selector.MatchExpressions is { Count: > 0 } ||
                 deployment.Spec.Selector.MatchLabels is not { } labels ||
                 !(expected is not null ? expected.OrderBy(x => x.Key, StringComparer.Ordinal).SequenceEqual(labels.OrderBy(x => x.Key, StringComparer.Ordinal)) :
@@ -305,12 +357,14 @@ internal static class KubernetesAdoptionObjects
             }
             if (uid is null) continue;
             IReadOnlyDictionary<string, string>? selector = proof.NamedServices?.Single(item => item.Role == service.Role).ExclusiveSelector ??
-                proof.Selection?.Selector ?? proof.SelectorLabels;
+                (service.Role == "headless" ? proof.Headless : proof.Service)?.ReplacementSelector ?? proof.Selection?.Selector ?? proof.SelectorLabels;
             selector ??= ownership is not null ? InternalAdoptionTakeoverAction.Selector(proof, ownership) :
                 throw new InvalidDataException("Service selector unavailable.");
             known.Add(new(service.Name, uid, version, selector, verified));
         }
-        await NamedServiceExclusivity.RequireTargetAsync(client, proof, deployment, known, ownership, token, admission);
+        if (replacing is not null && !removed)
+            await NamedServiceExclusivity.RequireAsync(client, deployment!, [replacing.OldSelector], token, admission, known);
+        return await NamedServiceExclusivity.RequireTargetAsync(client, proof, deployment, known, ownership, token, admission);
     }
 
     internal static AdoptionTakeoverReceipt RequireTakeover(V1ObjectMeta metadata, AdoptionObjectProof target, string scope, string receipt)

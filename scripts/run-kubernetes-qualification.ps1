@@ -77,6 +77,28 @@ function Read-SubmitTimingFields([string]$line) {
     if($validTiming){return $timingFields}
 }
 
+function Assert-ReplacementEvidence($result) {
+    $expected=@(
+        'Q459 fresh startup settings mounts and both routes verified'
+        'Q459 replacement committed exact scoped approval'
+        'Q459 interrupted after deletion and resumed without duplicate writes'
+        'Q459 replacement startup settings mounts and both routes verified'
+        'Q459 Deployment changed Services and storage retained'
+        'Q459 namespaces claims and volumes absent'
+        'Q459 owned catalog cleanup verified'
+    )
+    if($result.Output -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($result.Output) -gt 1048576){
+        throw 'Replacement evidence unavailable.'
+    }
+    $lines=@($result.Output -split "\r?\n" | Where-Object { $_ -clike 'Q459*' })
+    if($result.ExitCode -isnot [int] -or $result.ExitCode -ne 0 -or ($lines -join "`n") -cne ($expected -join "`n")){
+        $phase=@($lines -cmatch '^Q459 failure (Fresh|Replacement) (Setup|Seed|Baseline|Plan|Commit|Execute|Recover|Delete|Resume|Submit|Replay|Journal|Startup|Wait|Delivery|Mounts|Headless|ClusterIP|Cleanup) (Cancelled|Rpc|Api|Transport|Proof|Other)$')
+        if($phase.Count -eq 1){$record.Add($phase[0])}
+        throw 'Replacement qualification incomplete.'
+    }
+    foreach($line in $expected){$record.Add($line)}
+}
+
 function Assert-StagedEvidence($staged) {
     if($staged.Output -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($staged.Output) -gt 1048576){
         throw 'Staged configured acquisition evidence unavailable or oversized.'
@@ -415,15 +437,43 @@ try {
             $observed=[Collections.Generic.HashSet[string]]::new([string[]]($result.Output -split '\r?\n'),[StringComparer]::Ordinal)
             $boundaries=[ordered]@{
                 'PASS F bearer authenticated identity'='bearer'
+                'PASS F invalid bearer: HTTP 401'='invalid-bearer'
+                'PASS provider-P01-exact-bearer-identity'='provider-P01'
+                'PASS provider-P02-bearer-access-only-fixture-TLS'='provider-P02'
+                'PASS provider-P03-exact-mtls-identity'='provider-P03'
+                'PASS provider-P04-mtls-access-only-fixture-TLS'='provider-P04'
+                'PASS provider-P05-invalid-bearer'='provider-P05'
+                'PASS provider-P06-untrusted-server'='provider-P06'
+                'PASS provider-P07-mismatched-client-key'='provider-P07'
+                'PASS provider-P08-unavailable-endpoint'='provider-P08'
+                'PASS provider-P09-caller-cancellation'='provider-P09'
+                'PASS provider-P10-production-revocation-fails-closed'='provider-P10'
+                'API completed adoption-target'='adoption-target'
+                'API completed adoption-deployment'='adoption-deployment'
+                'API completed adoption-service'='adoption-service'
+                'API completed adoption-ingress'='adoption-ingress'
+                'API completed adoption-observation'='adoption-observation'
+                'API completed adoption-replay'='adoption-replay'
                 'PASS adoption real API defaulting, exact identities and read-only replay'='adoption-defaulting'
                 'PASS adoption metadata-only takeover, lost response observation, dependencies and same-UID target'='takeover'
                 'PASS named network exact selector proof and competing scaled-zero refusal'='named-selector'
                 'PASS named network mixed acquisition and exact assigned IP headless identity and route'='named-acquired'
                 'PASS named network conditional update and adopted Service retirement retain Deployment template'='named-updated'
                 'PASS D bound identity'='bound-identity'
+                'PASS cleanup ownership'='cleanup-owner'
+                'PASS namespace absence observed after UID DELETE'='namespace-absent'
             }
             foreach($key in $boundaries.Keys){
                 if($observed.Contains($key)){$record.Add('Diagnostic rehearsal: '+$boundaries[$key])}
+                if($key.StartsWith('PASS provider-') -and $observed.Contains('FAIL '+$key.Substring(5))){
+                    $record.Add('Diagnostic rehearsal: '+$boundaries[$key]+'-refused')
+                }
+            }
+            $categories=@('transport','cancelled','invalid-data','invalid-operation','other','http other',
+                'http 400','http 401','http 403','http 404','http 409','http 410','http 422','http 429','http 500','http 502','http 503','http 504')
+            $failure=@($categories | Where-Object {$observed.Contains('API failure '+$_)})
+            if($failure.Count -eq 1){
+                $record.Add('Diagnostic API failure: '+$failure[0])
             }
         }
         $reason='nonzero';throw 'Harness failed.'
@@ -476,6 +526,12 @@ try {
             $record.Add('Stage: migration-direct-failed')
             throw
         }
+    }
+    if($StagedAcquisition){
+        $reason='staged-replacement'
+        $replacement=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--',
+            'https://127.0.0.1:16443',$private,'--staged-replacement') 240
+        Assert-ReplacementEvidence $replacement
     }
     $record.Add('Harness: PASS')
 } catch {

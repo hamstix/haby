@@ -15,7 +15,7 @@ public interface IOperatorDeploymentAdmission
         DeploymentPrecondition? precondition, ResourceAcquisitionIntent? acquisitions,
         IReadOnlyList<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)> groups,
         bool supersede, string actor, CancellationToken token,
-        WorkloadAcquisitionMode? workloadMode = null);
+        WorkloadAcquisitionMode? workloadMode = null, IReadOnlyList<ProviderInput.Workload>? replacements = null);
     internal ValueTask<DurablePlanResult> CreateInstalledPlanAsync(EnvironmentRecordId environment, ApplicationId application,
         string actor, CancellationToken token, InstalledCredentialSelection? replacement = null, ReconfigurePlanExpectation? expectation = null) =>
         ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.UnsupportedShape));
@@ -23,9 +23,10 @@ public interface IOperatorDeploymentAdmission
         DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions, IReadOnlySet<ManifestLocalId> importMembers,
         Func<ManifestRevision, CancellationToken, ValueTask<DurablePlanStatus>> prepare,
         IReadOnlyList<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)> groups,
-        string actor, CancellationToken token, WorkloadAcquisitionMode? workloadMode) =>
+        string actor, CancellationToken token, WorkloadAcquisitionMode? workloadMode,
+        IReadOnlyList<ProviderInput.Workload>? replacements) =>
         ValueTask.FromResult(new DurablePlanResult(DurablePlanStatus.UnsupportedShape));
-    ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token);
+    ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token, string? replacementApproval = null);
     ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId plan, CancellationToken token);
     ValueTask<OperatorGenerationStage?> ReadStageAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation, CancellationToken token);
 }

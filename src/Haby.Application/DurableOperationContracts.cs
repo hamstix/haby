@@ -76,6 +76,7 @@ public abstract record DurableBeginAttemptResult
         : DurableBeginAttemptResult;
     public sealed record NotFound : DurableBeginAttemptResult;
     public sealed record Terminal(DurableOperation Operation) : DurableBeginAttemptResult;
+    public sealed record InputUnavailable(DurableOperation Operation) : DurableBeginAttemptResult;
 }
 
 /// <summary>

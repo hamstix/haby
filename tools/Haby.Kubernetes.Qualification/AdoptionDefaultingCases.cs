@@ -14,6 +14,7 @@ internal static class AdoptionDefaultingCases
     {
         const string name = "adoption-preview";
         var (target, inputs, placement) = Target(scope);
+        Console.WriteLine("API completed adoption-target");
         // Arrange in the existing run-owned namespace. No Pods are needed to
         // exercise server-side defaulting, allocation and immutable identities.
         var deployment = KubernetesJson.Deserialize<V1Deployment>("""
@@ -33,10 +34,15 @@ internal static class AdoptionDefaultingCases
              ]}}]}}
             """);
         var originalDeployment = await client.AppsV1.CreateNamespacedDeploymentAsync(deployment, scope, cancellationToken: token);
+        Console.WriteLine("API completed adoption-deployment");
         var originalService = await client.CoreV1.CreateNamespacedServiceAsync(service, scope, cancellationToken: token);
+        Console.WriteLine("API completed adoption-service");
         var originalIngress = await client.NetworkingV1.CreateNamespacedIngressAsync(ingress, scope, cancellationToken: token);
+        Console.WriteLine("API completed adoption-ingress");
         var observed = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, target, WorkloadAcquisitionMode.AdoptOrCreate, token);
+        Console.WriteLine("API completed adoption-observation");
         var replay = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, target, WorkloadAcquisitionMode.AdoptOrCreate, token);
+        Console.WriteLine("API completed adoption-replay");
         var proof = System.Text.Json.JsonSerializer.Deserialize(observed.Proof.Json, AdoptionProofJson.Default.KubernetesAdoptionProof);
         if (proof is null || replay.Proof != observed.Proof || !replay.Member.Objects.SequenceEqual(observed.Member.Objects) ||
             proof.Objects.Single(x => x.Role == "deployment").Uid != originalDeployment.Metadata.Uid ||
@@ -123,26 +129,33 @@ internal static class AdoptionDefaultingCases
         }
     }
 
-    private static async Task AppOnlyAsync(Kubernetes client, Uri endpoint, string directory, string scope, bool adopt, CancellationToken token)
+    private static async Task AppOnlyAsync(Kubernetes client, Uri endpoint, string directory, string scope, bool adopt, CancellationToken token, bool replace = false)
     {
-        var name = adopt ? "selected-adopt" : "selected-create";
+        var name = replace ? "selected-replace" : adopt ? "selected-adopt" : "selected-create";
         var properties = JsonNode.Parse("""
             {"nameOverride":"selection-name","selector":{"app":"selection-name"},"labels":{"team":"orders"},
              "image":{"reference":"registry.k8s.io/pause:3.10"},"ports":{"web":{"containerPort":8080}},
              "services":{"primary":{"type":"ClusterIP","ports":{"web":{"port":80}}},
                          "discovery":{"type":"Headless","ports":{"web":{"port":8080}}}}}
             """.Replace("selection-name", name, StringComparison.Ordinal))!.AsObject();
+        if (replace) properties["labels"]!["external"] = "keep";
         var (workload, inputs, placement) = Target(scope, properties);
         V1Deployment? original = null;
         var existing = new Dictionary<string, V1Service>(StringComparer.Ordinal);
         if (adopt)
         {
-            original = await client.AppsV1.CreateNamespacedDeploymentAsync(KubernetesJson.Deserialize<V1Deployment>("""
+            var source = KubernetesJson.Deserialize<V1Deployment>("""
                 {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"selection-name","labels":{"external":"keep"}},
                  "spec":{"replicas":0,"selector":{"matchLabels":{"app":"selection-name"}},
                  "template":{"metadata":{"labels":{"app":"selection-name","external":"keep"}},
                  "spec":{"containers":[{"name":"app","image":"registry.k8s.io/pause:3.10","ports":[{"name":"web","containerPort":8080}]}]}}}}
-                """.Replace("selection-name", name, StringComparison.Ordinal)), scope, cancellationToken: token);
+                """.Replace("selection-name", name, StringComparison.Ordinal));
+            if (replace)
+            {
+                source.Spec.Selector.MatchLabels["tier"] = "backend";
+                source.Spec.Template.Metadata.Labels["tier"] = "backend";
+            }
+            original = await client.AppsV1.CreateNamespacedDeploymentAsync(source, scope, cancellationToken: token);
             foreach (var service in workload.Services)
                 existing.Add(service.Name, await client.CoreV1.CreateNamespacedServiceAsync(new V1Service
                 {
@@ -168,8 +181,10 @@ internal static class AdoptionDefaultingCases
             }
         }
         var observed = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, workload,
-            adopt ? WorkloadAcquisitionMode.AdoptOrCreate : WorkloadAcquisitionMode.Create, token);
-        if (observed.Member.Objects.Any(item => item.Action != (adopt ? AdoptionObjectAction.Adopt : AdoptionObjectAction.Create)))
+            adopt ? WorkloadAcquisitionMode.AdoptOrCreate : WorkloadAcquisitionMode.Create, token,
+            replace ? new(endpoint.AbsoluteUri, "environment") : null);
+        if (observed.Member.Objects.Any(item => item.Action != (replace && item.Role == "deployment" ? AdoptionObjectAction.Replace :
+            adopt ? AdoptionObjectAction.Adopt : AdoptionObjectAction.Create)))
             throw new InvalidDataException("Selection acquisition mode differs.");
         var selected = inputs with { Acquisitions = new([], new([observed.Member])) };
         var connection = new KubernetesProviderConfigurationCodec().Encode(new(endpoint, null, new(SecretId.New(), SecretVersionId.New()), null, null));
@@ -180,10 +195,18 @@ internal static class AdoptionDefaultingCases
         ValueTask<KernelClient> Fresh(CancellationToken _) => ValueTask.FromResult(new KernelClient(ClientFactory.Create(endpoint, directory)));
         foreach (var service in observed.Member.Objects.Where(item => item.Role.StartsWith("service:", StringComparison.Ordinal)))
             await Confirm(service.Role, new InternalAdoptionTakeoverAction(null!, "service", Fresh));
+        if (replace)
+        {
+            await Confirm(WorkloadAdoptionAction.Delete, new InternalReplacementDelete(null!, Fresh));
+            if ((await client.AppsV1.ListNamespacedDeploymentAsync(scope, cancellationToken: token)).Items.Any(item =>
+                item.Metadata.Name == name || item.Metadata.Uid == original!.Metadata.Uid))
+                throw new InvalidDataException("Replacement vacancy not observed.");
+        }
         await Confirm("target", new InternalDeploymentAction(null!, value => new(value.Binding, Fresh), adoption: true));
         var live = await client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: token);
         if (!AppOnly(live.Spec.Selector.MatchLabels) || live.Spec.Selector.MatchExpressions is { Count: > 0 } ||
-            original is not null && live.Metadata.Uid != original.Metadata.Uid)
+            original is not null && (live.Metadata.Uid != original.Metadata.Uid) != replace ||
+            DeploymentIntents.DecodeReceipt(receipts["target"]).Uid != live.Metadata.Uid)
             throw new InvalidDataException("Deployment selector or identity differs.");
         foreach (var labels in new[] { live.Metadata.Labels, live.Spec.Template.Metadata.Labels })
             if (labels["app"] != name || labels["team"] != "orders" || labels.ContainsKey("tier") ||
@@ -222,6 +245,7 @@ internal static class AdoptionDefaultingCases
     {
         await AppOnlyAsync(client, endpoint, directory, scope, false, token);
         await AppOnlyAsync(client, endpoint, directory, scope, true, token);
+        await AppOnlyAsync(client, endpoint, directory, scope, true, token, replace: true);
         const string prefix = "named-preview";
         var properties = JsonNode.Parse("""
             {"nameOverride":"named-preview","image":{"reference":"registry.k8s.io/pause:3.10"},
@@ -374,7 +398,8 @@ internal static class AdoptionDefaultingCases
         }
     }
 
-    private static (EffectiveWorkload Workload, DurablePlanningInputs Inputs, PlacementDeclaration Placement) Target(string scope, JsonObject? named = null, DurablePlanningInputs? previous = null)
+    internal static (EffectiveWorkload Workload, DurablePlanningInputs Inputs, PlacementDeclaration Placement) Target(
+        string scope, JsonObject? named = null, DurablePlanningInputs? previous = null, Action<JsonNode>? configure = null)
     {
         var envelope = JsonNode.Parse("""
             {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"fixture"},
@@ -384,6 +409,7 @@ internal static class AdoptionDefaultingCases
              }}}}}}}}
             """u8)!;
         if (named is not null) envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"] = named.DeepClone();
+        configure?.Invoke(envelope);
         var candidate = ManifestCandidatePipeline.Prepare(Encoding.UTF8.GetBytes(envelope.ToJsonString()), new([], [KubernetesContract.Definition], [], []));
         var declaration = (candidate as ManifestCandidateResult.Valid)?.Candidate.Declaration ?? throw new InvalidDataException("Adoption fixture declaration invalid.");
         var environment = previous?.Environment ?? EnvironmentRecordId.New();
@@ -398,7 +424,11 @@ internal static class AdoptionDefaultingCases
             ["apiVersion"] = "haby.dev/v1alpha1",
             ["kind"] = "KubernetesPlacement",
             ["metadata"] = new JsonObject { ["name"] = "standard", ["revision"] = 1 },
-            ["spec"] = new JsonObject
+            ["spec"] = configure is not null ? new JsonObject
+            {
+                ["namespace"] = scope,
+                ["runtimeConfiguration"] = JsonNode.Parse("""{"endpoint":"https://configuration.example/","tls":{"mode":"system"}}"""u8)
+            } : new JsonObject
             {
                 ["namespace"] = scope,
                 ["service"] = new JsonObject { ["enabled"] = named is null },

@@ -83,12 +83,15 @@ internal static class DeploymentMaintenance
             (effect.Kind == WorkloadMaintenanceKind.Restart ? effect.Request.ToString("N") : effect.Before.RestartMarker);
     }
 
-    internal static bool HasNoAutoscaler(V2HorizontalPodAutoscalerList list, DeploymentIntent origin, int limit)
+    internal static bool HasNoAutoscaler(V2HorizontalPodAutoscalerList list, DeploymentIntent origin, int limit) =>
+        HasNoAutoscaler(list, origin.Namespace, origin.Name, limit);
+
+    internal static bool HasNoAutoscaler(V2HorizontalPodAutoscalerList list, string scope, string name, int limit)
     {
         if (list.Metadata is not { ResourceVersion.Length: > 0 } || !string.IsNullOrEmpty(list.Metadata.ContinueProperty) ||
             list.Metadata.RemainingItemCount is not (null or 0) || list.Items is null || list.Items.Count > limit) return false;
-        return list.Items.All(item => item.Metadata?.NamespaceProperty == origin.Namespace && item.Spec?.ScaleTargetRef is { Name.Length: > 0, Kind.Length: > 0 } target &&
-            (target.Name != origin.Name || target.Kind != "Deployment"));
+        return list.Items.All(item => item.Metadata?.NamespaceProperty == scope && item.Spec?.ScaleTargetRef is { Name.Length: > 0, Kind.Length: > 0 } target &&
+            (target.Name != name || target.Kind != "Deployment"));
     }
 
     internal static bool IsQuiescent(JsonObject current, WorkloadMaintenanceSnapshot observation)

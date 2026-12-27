@@ -36,6 +36,10 @@ $records = @(
  'Q243 configured retirement Condition U11Applied false',
  'Q243 configured retirement Primary Condition',
  'Q243 configured retirement OwnedFinalizer false',
+ 'Q243 configured retirement OwnedFinalizer true ReleasePatch First RejectedVersion',
+ 'Q243 configured retirement OwnedFinalizer true ReleasePatch First HTTP409',
+ 'Q243 configured retirement OwnedFinalizer true ReleasePatch AfterVersionRejection HTTP422',
+ 'Q243 configured retirement OwnedFinalizer true ReleasePatch AfterVersionRejection Returned',
  'Q243 configured retirement NamespaceCleanup Canceled')
 $result = Read-QualificationWorkloadEvidence configured ($records -join "`n") ''
 if ($result.Status -cne 'valid' -or -not $result.HasFailure) { throw 'Closed retirement records were not retained.' }
@@ -49,6 +53,8 @@ foreach ($bad in @('Q243 configured retirement Closure protected protected',
  'Q243 configured retirement DrainRemaining protected',
  'Q243 configured retirement Recipients 16385 1 0 None None',
  'Q243 configured retirement WaitReturned true false false protected Complete',
+ 'Q243 configured retirement OwnedFinalizer true ReleasePatch First protected',
+ 'Q243 configured retirement OwnedFinalizer true ReleasePatch protected Returned',
  'Q243 configured retirement Condition U11Applied protected')) {
  $invalid = Read-QualificationWorkloadEvidence configured ((@('Q243 configured entry start',$bad)) -join "`n") ''
  if ($invalid.Status -ceq 'valid') { throw 'Unallowlisted retirement value escaped.' }

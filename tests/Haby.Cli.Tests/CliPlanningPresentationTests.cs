@@ -29,6 +29,22 @@ public sealed class CliPlanningPresentationTests
             unknown.Status = PlanningStatus.UnsupportedShape;
             Assert.Throws<InvalidDataException>(() => PlanningPresentation.Exit("plan create", unknown));
         }
+        var difference = new PlanningReply
+        {
+            Status = PlanningStatus.PlanInputUnavailable,
+            ReplacementInput = new() { Component = "api", Workload = "main", Container = "app", Field = "env", Category = "changed" }
+        };
+        using var refusal = new StringWriter();
+        Assert.Equal(1, new CliTextPresenter(refusal).PrintPlanning("plan create", difference));
+        Assert.Contains("api/main", refusal.ToString());
+        Assert.Contains("app.env", refusal.ToString());
+        Assert.Contains("changed", refusal.ToString());
+        using var response = new StringWriter();
+        Assert.Equal(1, new CliJsonPresenter(response).PrintPlanning("plan create", difference));
+        Assert.Contains("replacementInput", response.ToString());
+        Assert.Throws<InvalidDataException>(() => PlanningPresentation.Exit("plan check", difference));
+        difference.ReplacementInput.Field = "unexpected";
+        Assert.Throws<InvalidDataException>(() => PlanningPresentation.Exit("plan create", difference));
         using var generic = new StringWriter();
         new CliJsonPresenter(generic).PrintPlanning("plan create", new() { Status = PlanningStatus.UnsupportedShape });
         Assert.DoesNotContain("\"reason\"", generic.ToString());

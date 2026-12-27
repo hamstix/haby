@@ -1599,7 +1599,8 @@ public sealed partial class DurableDeploymentPlanningTests
         public string Prepare(InternalActionContext context)
         {
             Assert.Equal("fixture.adoption/v1", context.Adoption?.Format);
-            if (role == "target") Assert.Equal(2, context.AdoptionReceipts?.Count);
+            if (role == "target") Assert.Equal(WorkloadAdoptionAction.Replaces(context.Inputs.Acquisitions.WorkloadAdoption!.RequireMember(context.Subject).Member) ? 3 : 2,
+                context.AdoptionReceipts?.Count);
             if (RequiresInstallationIdentity)
             {
                 Assert.NotEqual(Guid.Empty, context.InstallationId);
@@ -1613,6 +1614,11 @@ public sealed partial class DurableDeploymentPlanningTests
         public virtual async ValueTask<InternalActionResult> ExecuteAsync(InternalActionContext context, string payload, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
+            if (context.Inputs.Acquisitions.WorkloadAdoption?.RequiresReplacement == true)
+            {
+                effects.Add(((ProviderInput.Workload)context.Subject).Component.Value + ":" + role);
+                return new(InternalActionOutcome.Confirmed, "fixture-confirmed", "confirmed:" + payload);
+            }
             effects.Add("execute:" + role);
             if (role == "service" && dispatch is not null)
             {
@@ -1664,9 +1670,236 @@ public sealed partial class DurableDeploymentPlanningTests
 
     private sealed class AdoptionPreviewFinished : Exception;
 
-    private sealed class AdoptionPreviewReader : IInternalActionHandler, IInternalWorkloadAdoptionPlanner
+    [Fact]
+    public async Task Replacement_rechecks_fifth_member_before_resource_attempt_and_preserves_terminal_history()
     {
+        var preview = new AdoptionPreviewReader { ExpectedResources = 1 };
+        var effects = new List<string>();
+        IInternalActionHandler[] handlers = [preview, new AdoptionJournalEffect("service", effects),
+            new AdoptionJournalEffect("service-account", effects), new AdoptionJournalEffect("replacement-delete", effects),
+            new AdoptionJournalTarget(effects)];
+        var candidates = new[] { "api", "b", "c", "d", "e" }.Select(name =>
+            new ProviderInput.Workload(ManifestLocalId.Create(name), ManifestLocalId.Create("main"))).ToArray();
+        var scenario = await ReplacementScenarioAsync(candidates, handlers, true);
+        await CheckResourceBarrierAsync(scenario, preview, handlers, candidates, effects);
+    }
+
+    private async Task<InternalScenario> ReplacementScenarioAsync(ProviderInput.Workload[] candidates, IInternalActionHandler[] handlers, bool resources)
+    {
+        return await InternalScenarioAsync(combinedInitial: resources, initialOnly: !resources, configureManifest: envelope =>
+        {
+            var components = envelope["manifest"]!["spec"]!["components"]!;
+            foreach (var member in candidates.Skip(1))
+                components[member.Component.Value] = components["api"]!.DeepClone();
+            if (!resources)
+            {
+                components["f"] = components["api"]!.DeepClone();
+                components["g"] = components["api"]!.DeepClone();
+            }
+        }, acceptGeneration: async (services, environment, revision) =>
+        {
+            var planner = services.GetRequiredService<PostgreSqlDurableDeploymentPlanner>();
+            var plan = Assert.IsType<DurablePlan>((await planner.CreateDirectPlanAsync(environment, revision,
+                new DeploymentPrecondition.ExpectedAbsence(), "planner", handlers, default,
+                workloadMode: Haby.Application.WorkloadAcquisitionMode.AdoptOrCreate, replacements: candidates)).Plan);
+            var committer = Assert.IsType<PostgreSqlDurableDesiredStateCommitter>(services.GetRequiredService<IDurableDesiredStateCommitter>());
+            foreach (var invalid in new[] { null, new string('0', 64) })
+                Assert.IsType<DurableCommitResult.UnsupportedShape>(await committer.CommitDirectPlanAsync(plan.Id,
+                    "operator", default, handlers, replacementApproval: invalid));
+            var approval = plan.Graph.ReplacementApproval(plan.Id, plan.Fingerprint);
+            return Assert.IsType<DurableCommitResult.Committed>(await committer.CommitDirectPlanAsync(plan.Id,
+                "operator", default, handlers, replacementApproval: approval)).Commit;
+        });
+    }
+
+    private static async Task CheckResourceBarrierAsync(InternalScenario scenario, AdoptionPreviewReader preview,
+        IInternalActionHandler[] handlers, ProviderInput.Workload[] candidates, List<string> effects)
+    {
+        await using var restarted = Services(scenario.Connection, scenario.Time, internalActions: true, workloadHandlers: handlers);
+        var journal = restarted.GetRequiredService<IDurableOperationJournal>();
+        var deployment = scenario.Commit.DeploymentId;
+        var generation = scenario.Commit.Generation;
+        var before = (await journal.ProgressAsync(deployment, generation, default))!;
+        var key = before.Nodes.First(x => x.BlockingDependencies.Count == 0).Operation.Key;
+        preview.Observed.Clear();
+        preview.Drift = "e";
+        Assert.IsType<DurableBeginAttemptResult.InputUnavailable>(await journal.TryBeginAttemptAsync(key, scenario.Time.GetUtcNow(), default));
+        Assert.Equal(candidates.Select(c => c.Component.Value), preview.Observed);
+        preview.Observed.Clear();
+        var stopped = await restarted.GetRequiredService<DurableGenerationRunner>().RunAsync(deployment, generation, default);
+        Assert.Equal(DurableExecutionOutcome.InputUnavailable, stopped.StopOutcome);
+        Assert.Equal(candidates.Select(c => c.Component.Value), preview.Observed);
+        var contexts = restarted.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using (var verify = await contexts.CreateDbContextAsync())
+        {
+            Assert.False(await verify.DurableOperationAttempts.AnyAsync());
+            Assert.False(await verify.ActionIntents.AnyAsync());
+            Assert.All(await verify.DurableOperations.AsNoTracking().ToArrayAsync(), operation => Assert.Equal(0, operation.AttemptNumber));
+        }
+        Assert.Empty(effects);
+        preview.Drift = null;
+        preview.Observed.Clear();
+        var started = Assert.IsType<DurableBeginAttemptResult.Started>(await journal.TryBeginAttemptAsync(key, scenario.Time.GetUtcNow(), default));
+        Assert.Equal(candidates.Select(c => c.Component.Value), preview.Observed);
+        Assert.IsType<DurableMarkerResult.Committed>(await journal.TryCommitDispatchMarkerAsync(key, started.AttemptId, scenario.Time.GetUtcNow(), default));
+        preview.Observed.Clear();
+        preview.RejectObservation = true;
+        var pending = Assert.IsType<DurableBeginAttemptResult.Terminal>(await journal.TryBeginAttemptAsync(key, scenario.Time.GetUtcNow(), default));
+        Assert.Equal(DurableOperationState.Dispatching, pending.Operation.State);
+        Assert.Equal(started.AttemptId, pending.Operation.AttemptId);
+        Assert.Empty(preview.Observed);
+        Assert.Empty(effects);
+    }
+
+    [Fact]
+    public async Task Replacement_reconciles_third_terminal_delete_on_resume_without_repeating_the_first_two()
+    {
+        var preview = new AdoptionPreviewReader { MixedReplacement = true };
+        var effects = new List<string>();
+        IInternalActionHandler[] handlers = [preview, new AdoptionJournalEffect("service", effects),
+            new AdoptionJournalEffect("service-account", effects), new AdoptionJournalEffect("replacement-delete", effects),
+            new AdoptionJournalTarget(effects)];
+        var candidates = new[] { "api", "b", "c", "d", "e" }.Select(name =>
+            new ProviderInput.Workload(ManifestLocalId.Create(name), ManifestLocalId.Create("main"))).ToArray();
+        var scenario = await ReplacementScenarioAsync(candidates, handlers, false);
+        var deployment = scenario.Commit.DeploymentId;
+        var generation = scenario.Commit.Generation;
+        await using (var setup = Services(scenario.Connection, scenario.Time, internalActions: true, workloadHandlers: handlers))
+        {
+            var claim = await setup.GetRequiredService<IDeploymentExecutionAdmission>().AdmitAsync(deployment, generation, "first", default);
+            Assert.Equal(DeploymentExecutionAdmissionStatus.Admitted, claim.Status);
+            using var scope = new DeploymentExecutionScope(deployment, generation, claim.ExecutionId!.Value);
+            var ready = await setup.GetRequiredService<DurableGenerationRunner>().RunAsync(deployment, generation, default);
+            Assert.NotNull(ready.Progress!.ResourcesReady);
+        }
+        async Task<WorkloadSubmissionResult> SubmitAsync(string actor, bool interrupt = false, bool generic = false)
+        {
+            await using var services = Services(scenario.Connection, scenario.Time, internalActions: true, workloadHandlers: handlers);
+            var claim = await services.GetRequiredService<IDeploymentExecutionAdmission>().AdmitAsync(deployment, generation, actor, default);
+            Assert.Equal(DeploymentExecutionAdmissionStatus.Existing, claim.Status);
+            using var scope = new DeploymentExecutionScope(deployment, generation, claim.ExecutionId!.Value);
+            var contexts = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            var serialization = services.GetRequiredService<DurableOperationSerialization>();
+            var configuration = ConfigurationPreparation(services).Preparation;
+            var actions = new InternalDurableActions(contexts, handlers, services.GetServices<IProviderConfigurationCodec>(),
+                services.GetServices<IExternalOperationOutputContract>(), services.GetRequiredService<DurableActionAdmission>(), serialization,
+                scenario.Time, stage =>
+                {
+                    if (interrupt && stage == InternalActionFault.AfterCompletionCommit && effects.LastOrDefault() == "c:replacement-delete")
+                        throw new IOException("Simulated interruption after confirmed removal.");
+                }, configuration);
+            var publication = new InternalRuntimePublication(contexts, configuration, actions, scenario.Time);
+            var submit = new PostgreSqlWorkloadSubmission(contexts, configuration, actions, new(contexts, configuration, actions,
+                new IdentityFixture().Contract.Action), new(publication), serialization, new(), InternalDeploymentAction.Create);
+            return generic ? await submit.SubmitWithHandoffAsync(deployment, generation, actor, default)
+                : await submit.SubmitAsync(deployment, generation, actor, default);
+        }
+
+        Assert.Equal("unsupportedShape", (await SubmitAsync("first", generic: true)).Outcome);
+        preview.Drift = "e";
+        var unsafeFifth = await SubmitAsync("first");
+        Assert.Equal("Documents", unsafeFifth.Stage);
+        Assert.Equal("replacement-proof-unavailable", unsafeFifth.Reason);
+        Assert.Empty(effects);
+        preview.Drift = null;
+        preview.DependencyDrift = "e";
+        var changed = await SubmitAsync("first");
+        Assert.Equal("Deployment", changed.Stage);
+        Assert.Equal("replacement-proof-unavailable", changed.Reason);
+        string[] dependencies = [.. candidates.Select(x => x.Component.Value + ":service"), "f:service",
+            .. candidates.Select(x => x.Component.Value + ":service-account"), "f:service-account", "g:service", "g:service-account"];
+        Assert.Equal(dependencies, effects);
+        preview.DependencyDrift = null;
+        var stopped = await SubmitAsync("first", interrupt: true);
+        Assert.True(stopped.Reason == "storage-unavailable", stopped.Stage + "/" + stopped.Reason);
+        string[] prefix = [.. dependencies, "api:replacement-delete", "api:target", "b:replacement-delete", "b:target", "c:replacement-delete"];
+        Assert.Equal(prefix, effects);
+        var resumed = await SubmitAsync("second");
+        Assert.True(resumed.Outcome == "submitted", resumed.Stage + "/" + resumed.Reason);
+        Assert.Equal([.. prefix, "c:target", "d:replacement-delete", "d:target", "e:replacement-delete", "e:target", "f:target", "g:target"], effects);
+        Assert.Equal("submitted", (await SubmitAsync("third")).Outcome);
+        await using (var restarted = Services(scenario.Connection, scenario.Time, internalActions: true, workloadHandlers: handlers))
+        {
+            var contexts = restarted.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            var configuration = ConfigurationPreparation(restarted).Preparation;
+            var actions = new InternalDurableActions(contexts, handlers, restarted.GetServices<IProviderConfigurationCodec>(),
+                restarted.GetServices<IExternalOperationOutputContract>(), restarted.GetRequiredService<DurableActionAdmission>(),
+                restarted.GetRequiredService<DurableOperationSerialization>(), scenario.Time, null, configuration);
+            var observer = new PostgreSqlOperatorRolloutObservation(contexts, configuration, actions, new(), scenario.Time,
+                InternalDeploymentAction.Create, new IdentityFixture().Contract.Action);
+            var ready = await observer.WaitAsync(deployment, generation, "replacement-ready", "third", null, null, default);
+            Assert.True(ready.CurrentReady && ready.CurrentApplied && ready.AppliedGeneration == 1 && ready.Retirement is not null,
+                $"{ready.Outcome}/{ready.CurrentReady}/{ready.CurrentApplied}/{ready.CompletionReason}");
+            var replay = await observer.WaitAsync(deployment, generation, "replacement-ready", "third", null, null, default);
+            Assert.True(replay.Replayed && replay.OriginalRequestApplied && !replay.CurrentApplied);
+            Assert.Equal(ready.Retirement, replay.Retirement);
+        }
+        Assert.Equal(26, effects.Count);
+        await using var verify = InternalServices(scenario.Connection, scenario.Time);
+        await using var db = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        Assert.Equal(26, await db.ActionIntents.CountAsync());
+        Assert.Equal(26, await db.DurableOperationAttempts.CountAsync());
+        var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync();
+        var completion = await InitialRetirementCompletion.RequireProofAsync(db, source, default);
+        Assert.Equal(1, (await db.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+        var removals = await db.ActionIntents.AsNoTracking().Where(row => row.ActionContract == "fixture.adopt-replacement-delete/v1")
+            .OrderBy(row => row.Component).ToArrayAsync();
+        Assert.Equal(new[] { "api", "b", "c", "d", "e" }, removals.Select(item => item.Component));
+        var peer = await db.OperationOutputs.AsNoTracking().SingleAsync(row => row.OperationId == removals[1].OperationId && row.Key == "receipt");
+        foreach (var missing in new[] { false, true })
+        {
+            var receipt = db.OperationOutputs.Where(row => row.OperationId == removals[0].OperationId && row.Key == "receipt");
+            Assert.NotEqual(peer.Payload, (await receipt.AsNoTracking().SingleAsync()).Payload);
+            Task<int> Damage() => missing ? receipt.ExecuteDeleteAsync() :
+                receipt.ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Payload, peer.Payload));
+            await RequireImmutableAsync(db, Damage);
+            await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            await db.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+            Assert.Equal(1, await Damage());
+            await db.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = origin");
+            await Assert.ThrowsAsync<InvalidDataException>(() => InitialRetirementCompletion.RequireProofAsync(db, source, default));
+            await transaction.RollbackAsync();
+        }
+        // An unplanned deletion for the Adopt peer cannot be added to the sealed action inventory.
+        await using (var fault = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+        {
+            Assert.Matches("^haby_plan_[a-f0-9]{32}$", fault.Database.GetDbConnection().Database);
+            var extra = removals[0];
+            extra.Component = "f";
+            extra.OperationId = extra.RequestId = "unexpected-removal";
+            extra.Marker = Guid.NewGuid();
+            await using var transaction = await fault.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            await fault.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+            fault.ActionIntents.Add(extra);
+            Assert.Equal(1, await fault.SaveChangesAsync());
+            await fault.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = origin");
+            await Assert.ThrowsAsync<InvalidDataException>(() => InitialRetirementCompletion.RequireProofAsync(fault, source, default));
+            await transaction.RollbackAsync();
+        }
+        Assert.Equal(completion.Id, (await InitialRetirementCompletion.RequireProofAsync(db, source, default)).Id);
+        Assert.All(await db.DurableOperations.AsNoTracking().ToArrayAsync(), operation =>
+        {
+            Assert.Equal(1, operation.AttemptNumber);
+            Assert.Equal("Succeeded", operation.State);
+        });
+    }
+
+    private sealed class AdoptionPreviewReader : IInternalActionHandler, IInternalWorkloadAdoptionPlanner, IReplacementObserver
+    {
+        public ValueTask<ObservedWorkloadAcquisition> ObserveProgressAsync(ReplacementProgress progress, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var member = progress.Context.Inputs.Acquisitions.WorkloadAdoption!.RequireMember(progress.Context.Subject).Member;
+            if (progress.Receipts.ContainsKey("target"))
+                Assert.Equal(WorkloadAdoptionAction.Replaces(member), progress.Receipts.ContainsKey("replacement-delete"));
+            return ValueTask.FromResult(new ObservedWorkloadAcquisition(member, DependencyDrift == member.Component
+                ? new("fixture.adoption/v1", "{}") : progress.Context.Adoption!));
+        }
         internal int ExpectedResources { get; set; }
+        internal List<string> Observed { get; } = [];
+        internal string? Drift { get; set; }
+        internal string? DependencyDrift { get; set; }
+        internal bool MixedReplacement { get; init; }
         internal bool IncludePeerDependency { get; init; }
         internal string Uid { get; set; } = "original";
         internal bool RejectObservation { get; set; }
@@ -1686,16 +1919,18 @@ public sealed partial class DurableDeploymentPlanningTests
                 throw new InvalidDataException("Required creation name occupied.");
             var action = creating ? AdoptionObjectAction.Create : AdoptionObjectAction.Adopt;
             var subject = Assert.IsType<ProviderInput.Workload>(context.Subject);
+            if (MixedReplacement && subject.Component.Value == "g") action = AdoptionObjectAction.Create;
             var member = new WorkloadAdoptionMember(subject.Component.Value, subject.Id.Value,
                 Guid.Parse(context.Provider.Instance.ToString()), context.Provider.Configuration.Value, "test",
-                [new("deployment", action), new("service", action), new("service-account", AdoptionObjectAction.Create),
+                [new("deployment", context.ReplacementCandidate ? AdoptionObjectAction.Replace : action), new("service", action), new("service-account", AdoptionObjectAction.Create),
                  .. (IncludePeerDependency && !creating ? new[] { new AdoptionObjectIntent("ingress", action) } : [])]);
             token.ThrowIfCancellationRequested();
             if (RejectObservation) throw new InvalidDataException("Kubernetes observation reached during Commit.");
             if (!creating) Assert.Equal(ExpectedResources, context.Inputs.Providers.Declaration.Spec.Resources.Count);
             if (RequireReleasedCatalog is { } requireReleased) await requireReleased(token);
+            if (context.ReplacementCandidate) Observed.Add(subject.Component.Value);
             return new(member, new("fixture.adoption/v1",
-                new JsonObject { ["uid"] = Uid }.ToJsonString()));
+                new JsonObject { ["uid"] = Drift == subject.Component.Value ? "changed" : Uid }.ToJsonString()));
         }
         public string Prepare(InternalActionContext context) => throw new InvalidOperationException("Runtime path reached.");
         public bool Validate(InternalActionContext context, string payload) => throw new InvalidOperationException("Runtime path reached.");

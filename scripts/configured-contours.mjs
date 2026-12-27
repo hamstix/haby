@@ -29,6 +29,16 @@ const member = mode => `contours/${mode}.txt`;
 const check = (condition, name) => { if (!condition) throw new Error(`Invalid configured contour: ${name}.`); };
 const count = (lines, expected) => lines.filter(line => line === expected).length;
 
+const replacementReceipts = [
+  'Q459 fresh startup settings mounts and both routes verified',
+  'Q459 replacement committed exact scoped approval',
+  'Q459 interrupted after deletion and resumed without duplicate writes',
+  'Q459 replacement startup settings mounts and both routes verified',
+  'Q459 Deployment changed Services and storage retained',
+  'Q459 namespaces claims and volumes absent',
+  'Q459 owned catalog cleanup verified',
+];
+
 export function verifyConfiguredContours(files, plan, source, runId, attempt) {
   check(/^[0-9a-f]{40}$/.test(source) && Number.isSafeInteger(runId) && runId > 0 &&
     Number.isSafeInteger(attempt) && attempt > 0, 'identity');
@@ -54,6 +64,10 @@ export function verifyConfiguredContours(files, plan, source, runId, attempt) {
       count(lines, 'Run-owned private directory removed.') === 1 &&
       lines.filter(line => /^Run-owned container and [0-9]+ anonymous volumes absent\.$/.test(line)).length === 1 &&
       !lines.some(line => /^(?:FAIL |Harness: FAIL|Failure:|.*cleanup: FAIL|.*stop: FAIL|Evidence write: FAIL)/.test(line)), mode);
+    const expectedReplacement = directTarget && mode === 'staged' ? replacementReceipts : [];
+    check(lines.filter(line => line.startsWith('Q459')).join('\n') === expectedReplacement.join('\n') &&
+      expectedReplacement.every(line => lines.indexOf('Staged harness exit code: 0') < lines.indexOf(line) &&
+        lines.indexOf(line) < lines.indexOf('Harness: PASS')), mode);
     runIds.add(run[0]);
     evidenceIds.add(evidence[0]);
     receipts.push({ mode, run: run[0].slice(8), evidence: evidence[0].slice(13), sha256: hash(bytes) });

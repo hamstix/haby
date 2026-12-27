@@ -69,6 +69,8 @@ public sealed class PostgreSqlDurableOperationExecutor(IDurableOperationJournal 
                     operation = started.Operation;
                     break;
                 }
+            case DurableBeginAttemptResult.InputUnavailable refused:
+                return new(DurableExecutionOutcome.InputUnavailable, refused.Operation);
             case DurableBeginAttemptResult.Terminal terminal:
                 {
                     if (terminal.Operation.State == DurableOperationState.Dispatching)

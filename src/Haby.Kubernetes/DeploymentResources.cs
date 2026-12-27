@@ -74,6 +74,18 @@ internal static class DeploymentResources
             }
     }
 
+    internal static void RequireReplacement(JsonNode main, ResourceRequirements? target)
+    {
+        if (Observed(main) is not { } resources) return;
+        foreach (var (group, value) in resources)
+        {
+            Need(Groups.Contains(group) && value is JsonObject, "replacement.resources");
+            foreach (var (dimension, _) in value.AsObject())
+                Need(Dimensions.Contains(dimension) && (Input(target, group, dimension) is not null ||
+                    group == "requests" && Input(target, "limits", dimension) is not null), "replacement.resources");
+        }
+    }
+
     internal static void Removed(JsonNode main, ResourceRequirements? previous, ResourceRequirements? target)
     {
         var observed = Observed(main);

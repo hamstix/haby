@@ -113,6 +113,23 @@ internal static class Cases
                 Console.WriteLine($"E watch elapsed milliseconds={timer.ElapsedMilliseconds}");
             }
         }
+        catch (Exception failure)
+        {
+            // Capture the primary category before cleanup, which can fail independently.
+            var category = failure switch
+            {
+                HttpOperationException http when http.Response is { } response =>
+                    (int)response.StatusCode is 400 or 401 or 403 or 404 or 409 or 410 or 422 or 429 or 500 or 502 or 503 or 504
+                        ? $"http {(int)response.StatusCode}" : "http other",
+                HttpRequestException => "transport",
+                OperationCanceledException => "cancelled",
+                InvalidDataException => "invalid-data",
+                InvalidOperationException => "invalid-operation",
+                _ => "other"
+            };
+            Console.WriteLine($"API failure {category}");
+            throw;
+        }
         finally
         {
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(30));

@@ -28,6 +28,8 @@ if (args is ["--configured-reporting-controls"])
 
 if (args is ["--configured-operator-controls"])
 {
+    ReplacementAcceptance.VerifyShape();
+    await ConfiguredReleaseControls.Run();
     await ConfiguredOperatorClientControls.Run();
     await DirectMigrationContinuationControls.Run();
     await DirectMigrationObservationControls.Run();
@@ -41,7 +43,7 @@ if (args is ["--configured-setup-controls"])
     return 0;
 }
 
-if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] is not ("--probe-stock-tls" or "--deployment-kernel" or "--durable-actions" or "--configured-deployment" or "--configured-history" or "--configured-document" or "--configured-update-diagnostic" or "--staged-acquisition" or "--mixed-adoption-direct")))
+if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] is not ("--probe-stock-tls" or "--deployment-kernel" or "--durable-actions" or "--configured-deployment" or "--configured-history" or "--configured-document" or "--configured-update-diagnostic" or "--staged-acquisition" or "--mixed-adoption-direct" or "--staged-replacement")))
 {
     Console.Error.WriteLine("Usage: qualification <explicit-https-endpoint> <private-credential-directory>");
     return 2;
@@ -51,6 +53,16 @@ try
     var endpoint = new Uri(args[0]);
     if (endpoint.Scheme != "https") return 2;
     var directory = Path.GetFullPath(args[1]);
+    if (args.Length == 3 && args[2] == "--staged-replacement")
+    {
+        using var lifetime = new ConfiguredLifecycle();
+        await ReplacementAcceptance.RequireNodeAsync(args[0], directory, lifetime.Functional.Token);
+        using var bootstrap = ClientFactory.Create(endpoint, directory);
+        await ConfiguredDeploymentCases.Run(bootstrap, endpoint, directory, lifetime, replacementOnly: true);
+        lifetime.Complete();
+        Console.WriteLine("Q459 owned catalog cleanup verified");
+        return 0;
+    }
     if (args.Length == 3 && args[2] is "--staged-acquisition" or "--mixed-adoption-direct")
     {
         // The composition fixture launches the published managed entry point through dotnet.

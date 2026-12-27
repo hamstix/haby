@@ -82,6 +82,28 @@ broader selector excludes other workloads. If a Service still requires
 removing it. Show the resulting Pod labels and expected downtime before
 consent. Neither a mismatch nor a new revision authorizes deletion.
 
+### Approve the exact set once (#459)
+
+Use one Plan for an Application, within the existing limit of 32 Workloads.
+In `plan create`, select replacement candidates explicitly by component and
+Workload in `--acquisitions`. Show the actual action for each member, including
+ordinary creation and in-place adoption. Freeze the exact replacement subset
+and every management handoff by subject, role and live UID. Never infer
+consent for a sibling from a generation-wide flag.
+
+After displaying the full report, `habyctl plan commit orders` requires one
+explicit confirmation of the listed replacements, downtime and handoffs.
+For unattended migration use `habyctl plan commit <plan-id> --accept-replacement`.
+The flag requires the exact Plan ID and replaces only the prompt. The CLI
+binds approval to the reviewed Plan fingerprint without manual copying.
+Every Commit path must verify the binding under lock before acceptance.
+A changed target needs a fresh Plan and approval.
+
+Run or resume with `habyctl execute orders` from any machine. Use the accepted
+Plan and Commit as the consent record. Recheck the executing actor's rights
+and exact scope. No local receipt, second handoff prompt or extra Submit
+command is required for this Plan.
+
 ### Make the effective target inspectable before deletion
 
 Use the existing read-only planning path and one target builder for comparison
@@ -89,7 +111,7 @@ and execution. Show the operator a redacted report before requesting consent.
 
 | Check | Required evidence |
 | --- | --- |
-| Where | Environment, Provider alias and instance, verified cluster and namespace identity, selected Placement name, assignment source, revision and effective overrides, object names and live UIDs |
+| Where | Environment, Provider alias and instance, authenticated endpoint and namespace UID, selected Placement name, assignment source, revision and effective overrides, object names and live UIDs |
 | What changes | Old and proposed selectors and labels, image, replicas, rollout settings, Service ports and targets, expected downtime, new Deployment UID and unchanged assets |
 | Pod inputs | For every container and init container, compare names, literal or reference sources, keys, ordering where significant, optionality, volumes, mount paths, subpaths, modes, read-only flags, PVC identities and data dependencies |
 | Runtime | ServiceAccount, bootstrap and token mounts, pull credentials, scheduling, resources, probes, security settings, sidecars and admission changes |
@@ -99,6 +121,19 @@ Resolve Placement using [ADR-047](0047-kubernetes-workload-declarations-and-plac
 Show how defaults and overrides produced each relevant difference. Keep
 Workload-owned inputs in the Workload. Fix the responsible declaration or
 assignment and create a fresh Plan when a mismatch is found.
+
+Identify the target by the authenticated TLS endpoint, pinned Provider
+revision, active namespace UID and Deployment UID and resourceVersion.
+Reuse existing checks. No access to `kube-system` is required. Show the
+Placement assignment source for review. A change of source alone does not
+invalidate an otherwise identical effective target and valid existing pins.
+
+Compare Secret references exactly, including name, key, optionality and
+mounts. Refuse missing or changed references and known missing mandatory
+dependencies. Do not fetch Kubernetes Secret contents or require Secret
+read access. Warn when the object or key is unverified. An unchanged
+reference suffices for this check alone. It does not prove availability.
+Keep PVC identity, input preservation and readiness checks mandatory.
 
 Compare the live and proposed templates **in both directions**, normalizing
 only known server defaults and accounting for explicitly owned runtime fields.
@@ -126,15 +161,27 @@ Ordinary UPDATE and default Adopt still refuse incompatible selector changes.
 This is a narrow exception to in-place adoption under
 [ADR-071](0071-direct-plans-and-workload-adoption.md). Do not add a force flag.
 
+Before any external change, validate the entire Plan, including proposed
+templates, selectors and routes across members. After dependency changes,
+recheck all pending replacements before the first deletion. Accept changes
+to dependencies only when explained by exact confirmed operations and
+fresh routing evidence. Recheck each target immediately before deletion.
+
+Use the existing submission order and operation journal. No operator-defined
+ordering or new scheduler is required. The batch is not atomic. Record delete
+and create separately for each member, with intent before each effect and
+confirmation from observed evidence. On interruption stop advancing, reconcile
+the interrupted member first, preserve confirmed results and validate remaining
+work before continuing. Never require a replaced member's old UID to be live.
+
 1. Bind consent to the exact Plan, target, source UID and resourceVersion,
    proposed selector and disclosed interruption. Verify get/list, create,
    delete and other required permissions using the executing identity.
    Do not grant Service or storage deletion for this operation.
-2. Persist intent in the existing operation journal. Immediately before
-   deletion recheck Placement, authority, dependency identities, live inputs,
-   routing and exclusivity. Refuse drift. Ensure the old Deployment cannot
-   garbage-collect preserved objects. Delete only that Deployment with UID
-   and resourceVersion preconditions.
+2. Immediately before deletion recheck Placement, authority, dependency
+   identities, live inputs, routing and exclusivity. Refuse drift. Ensure
+   the old Deployment cannot garbage-collect preserved objects. Delete only
+   that Deployment with UID and resourceVersion preconditions.
 3. Wait for the old UID, its ReplicaSets and Pods to disappear. Recheck
    vacancy and dependencies. Create under the same name and namespace using
    the verified target. A concurrent foreign occupant is a conflict.
@@ -149,6 +196,12 @@ This is a narrow exception to in-place adoption under
    recovery step. Never claim Applied while the replacement is unresolved.
 
 ## Verification
+
+Exercise five replacements in one Plan. An unsafe fifth target must block
+all initial writes. Interrupt the third replacement and resume from another
+client. Verify no repeat of the first two, no premature fourth or fifth
+action and no handoff outside the approved set. Cover interactive and
+unattended approval, stale approval and unchanged unverified Secret references.
 
 Compare fresh creation and replacement on disposable Kubernetes. Verify
 equivalent selectors, effective labels, delivered settings, real mounted data

@@ -39,7 +39,7 @@ public sealed partial class DeploymentKernel
         ExecuteAsync(intent, null, cancellationToken);
 
     internal async Task<KernelResult> ExecuteAsync(DeploymentIntent intent,
-        Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption, CancellationToken cancellationToken)
+        Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption, CancellationToken cancellationToken, bool replacement = false)
     {
         var writes = 0; var dispatchInFlight = false; var validatingLiveObject = false; var validIntent = false;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken); budget.CancelAfter(TimeSpan.FromSeconds(10));
@@ -69,6 +69,7 @@ public sealed partial class DeploymentKernel
                     budget.Token.ThrowIfCancellationRequested(); dispatchInFlight = true; writes++;
                     using var response = await client.AppsV1.CreateNamespacedDeploymentWithHttpMessagesAsync(body, intent.Namespace, cancellationToken: budget.Token);
                     var observed = DeploymentObjects.Read(response.Body);
+                    if (replacement) DeploymentPodInputs.RequireRecreatedTemplate(observed, intent.Target);
                     // Successful response with unexpected content is still an uncertain effect, never a refusal.
                     var receipt = DeploymentObjects.Receipt(observed, intent, ConfirmationSource.Response);
                     return new(KernelOutcome.Confirmed, "response-confirmed", writes, receipt);
@@ -134,7 +135,7 @@ public sealed partial class DeploymentKernel
         ObserveAsync(intent, null, cancellationToken);
 
     internal async Task<KernelResult> ObserveAsync(DeploymentIntent intent,
-        Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption, CancellationToken cancellationToken)
+        Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption, CancellationToken cancellationToken, bool replacement = false)
     {
         var validIntent = false; var receivedObject = false;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken); budget.CancelAfter(TimeSpan.FromSeconds(10));
@@ -153,6 +154,7 @@ public sealed partial class DeploymentKernel
             else await verifyAdoption(lease.Client, budget.Token);
             DeploymentObjects.Ownership(current, intent);
             Need(intent.ExpectedUid is null || DeploymentObjects.String(current, "metadata", "uid") == intent.ExpectedUid, "uid-conflict");
+            if (replacement) DeploymentPodInputs.RequireRecreatedTemplate(current, intent.Target);
             return new(KernelOutcome.Confirmed, "observation-confirmed", 0, DeploymentObjects.Receipt(current, intent, ConfirmationSource.Observation));
         }
         catch (WorkloadContractException)
