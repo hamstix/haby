@@ -70,6 +70,12 @@ internal sealed partial class CliCommandContext
                 error.WriteLine("Secret input requires 1..65,536 bytes; redirected input requires --stdin.");
                 return Report("blocked", "invalid-protected-input", CliApplication.UsageError, suppressOutput: true);
             }
+            if (proposed.HasReason)
+            {
+                try { _ = PlanningPresentation.Exit("plan create", proposed); }
+                catch (InvalidDataException) { return Report("blocked", "invalid-reply", CliApplication.TransportError); }
+                return Report("blocked", PlanningPresentation.SelectorReason);
+            }
             if (proposed.Status != PlanningStatus.Planned)
                 return Report(proposed.Status == PlanningStatus.DeploymentPending ? "pending" : batch && proposed.Status == PlanningStatus.PlanStale ? "stale" : "blocked", PlanningPresentation.Outcome(proposed.Status));
             var plan = proposed.Plan;
@@ -280,6 +286,7 @@ internal sealed partial class CliTextPresenter
     internal void PrintReconfigure(CliReconfigureResult result)
     {
         _output.WriteLine($"{result.Application} in {result.Environment} {result.Status} ({result.Reason})");
+        if (result.Reason == PlanningPresentation.SelectorReason) _output.WriteLine(PlanningPresentation.UpdateAdvice);
         if (result.AffectedWorkloads.Length > 0) _output.WriteLine(string.Join(", ", result.AffectedWorkloads));
         if (result.DeploymentId is not null) _output.WriteLine($"Deployment {result.DeploymentId}, generation {result.Generation}");
         else if (result.PlanId is not null) _output.WriteLine($"Plan {result.PlanId}");

@@ -178,12 +178,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 ReferenceReintroductions = referenceReintroductions?.Select(x => x.Resource).ToArray(),
                 MaintenanceTarget = maintenance.GetValueOrDefault(stable.Id)
             }, inputs, version, intent.Payload, output.Payload, named && fact.FactGeneration != source.Generation ? previous : null);
-            if (named)
+            var labelsChanged = adapter.ChangesLabels(oldContext, inputs, version);
+            if (named || labelsChanged)
                 currentCompanions ??= await CurrentCompanionObjectsAsync(db, source, roster, originalObjects, token);
             var frozenCompanions = graph.WorkloadUpdate?.Document.Members.Single(item => item.ManagedIdentity == stable.Id).CompanionUpdates;
             var companions = adapter.CaptureCompanionUpdates(oldContext, previous, appliedVersion, inputs, version, output.Payload, currentCompanions ?? originalObjects, frozenCompanions);
-            if (observe is not null && companions is { Length: > 0 }) observe.Add(new(adapter, oldContext, companions));
-            var retained = maintenance.GetValueOrDefault(stable.Id)?.StopReference is null && (selective || companions is not null) && beforeConfiguration.SameDocuments(afterConfiguration, subject.Component, selected[subject], _rendering, OriginalOutput);
+            if (observe is not null && companions is { Length: > 0 })
+                observe.Add(new(adapter, oldContext with { CompanionScope = new(LiveCompanions(currentCompanions!, stable.Id), companions) }, companions));
+            var retained = !labelsChanged && maintenance.GetValueOrDefault(stable.Id)?.StopReference is null && (selective || companions is not null) && beforeConfiguration.SameDocuments(afterConfiguration, subject.Component, selected[subject], _rendering, OriginalOutput);
             if (maintenance.GetValueOrDefault(stable.Id) is { StopReference: null, EffectiveReplicas: 0 } && !equivalent && !retained)
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             if (companions is not null && !retained) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
@@ -203,7 +205,21 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 {
                     await RequireRetainedDeliveryInputsAsync(db, binding, publications, afterConfiguration, token);
                     retainDelivery = true;
+                    if (labelsChanged) oldContext = oldContext with { Runtime = runtime };
                 }
+            }
+            if (labelsChanged && observe is not null)
+            {
+                if (companions is not null) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+                var projected = named
+                    ? oldContext with { ConfirmedFact = oldContext.ConfirmedFact! with { CurrentCompanions = LiveCompanions(currentCompanions!, stable.Id) } }
+                    : oldContext with
+                    {
+                        AdoptionReceipts = currentCompanions!.Where(item => item.ManagedIdentity == stable.Id &&
+                        !item.Retired && item.Role.StartsWith("adopted-", StringComparison.Ordinal))
+                        .ToDictionary(item => item.Role[8..], item => item.Payload, StringComparer.Ordinal)
+                    };
+                observe.Add(new(adapter, projected, []));
             }
             members.Add(new(stable.Component, stable.Workload, stable.Id, stable.TargetContract, stable.TargetFormat,
                 stable.TargetPayload, intent.OperationId, action.Attempt.AttemptId, observation?.Id, delta,

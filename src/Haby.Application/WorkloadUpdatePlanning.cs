@@ -13,6 +13,7 @@ internal interface IInternalWorkloadUpdatePlanner
         applied is null ? CaptureUpdate(previous, target, targetVersion, intent, receipt) : throw new InvalidDataException("Retained companion baseline unavailable.");
     bool CanRetainDelivery(InternalActionContext previous, DurablePlanningInputs target, string targetVersion,
         string receipt, InternalPreparedRuntime runtime) => false;
+    bool ChangesLabels(InternalActionContext deployment, DurablePlanningInputs target, string targetVersion) => false;
     bool UsesCompanionTransitions(InternalActionContext deployment) => false;
     WorkloadCompanionUpdate[]? CaptureCompanionUpdates(InternalActionContext deployment, DurablePlanningInputs previous,
         string previousVersion, DurablePlanningInputs target, string targetVersion, string deploymentReceipt,
@@ -22,7 +23,7 @@ internal interface IInternalWorkloadUpdatePlanner
         throw new InvalidDataException("Companion observation unavailable.");
 }
 
-internal enum WorkloadUpdateRefusal { BaselineUnavailable, InputChanged, EvidenceUnavailable, UnsupportedWorkload }
+internal enum WorkloadUpdateRefusal { BaselineUnavailable, InputChanged, EvidenceUnavailable, UnsupportedWorkload, ImmutableSelectorMismatch }
 internal sealed class WorkloadUpdateRefusedException(WorkloadUpdateRefusal reason) : Exception("Workload update planning refused.")
 {
     internal WorkloadUpdateRefusal Reason { get; } = reason;

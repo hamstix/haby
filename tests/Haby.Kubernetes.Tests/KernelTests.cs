@@ -121,7 +121,7 @@ public sealed class KernelTests
         };
         var live = Object(original);
         live["spec"]!["selector"] = new JsonObject { ["matchLabels"] = new JsonObject { ["app"] = "installed" } };
-        live["spec"]!["template"]!["metadata"]!["labels"] = new JsonObject { ["app"] = "installed" };
+        live["spec"]!["template"]!["metadata"]!["labels"]!["app"] = "installed";
         live["status"] = new JsonObject
         {
             ["observedGeneration"] = 1,

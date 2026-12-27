@@ -50,7 +50,7 @@ internal static class KubernetesAdoptionObjects
         var proof = InternalAdoptionTakeoverAction.Proof(context);
         var scope = proof.Namespace;
         var workload = InternalDeploymentAction.Resolve(context);
-        if (!runtimeAccountOnly) await RequireExclusivityAsync(client, proof, token, new(Guid.Parse(context.Key.DeploymentId.ToString()), context.ManagedIdentity, context.Key.Generation.Value, context.Marker), admission);
+        if (!runtimeAccountOnly) await RequireExclusivityAsync(client, proof, token, new(Guid.Parse(context.Key.DeploymentId.ToString()), context.ManagedIdentity, context.Key.Generation.Value, context.Marker), admission, context.AdoptionReceipts);
         var receipts = context.AdoptionReceipts ?? throw new InvalidDataException("Adoption dependency proof unavailable.");
         foreach (var target in proof.Objects.Where(item => !runtimeAccountOnly || item.Role == "service-account"))
         {
@@ -115,14 +115,7 @@ internal static class KubernetesAdoptionObjects
         }).ToArray();
         var services = receipts.Where(item => WorkloadAdoptionAction.Kind(item.Intent.Role) == "service").Select(item => new NamedServiceProof(item.Intent.Role,
             item.Network ?? throw new InvalidDataException("Current Service network unavailable."), item.Intent.Baseline.NamedServices!.Single(value => value.Role == item.Intent.Role).ExclusiveSelector)).ToArray();
-        var selectors = services.Where(item => item.ExclusiveSelector is not null).Select(item => (IReadOnlyDictionary<string, string>)item.ExclusiveSelector!).ToArray();
-        if (selectors.Length != 0)
-        {
-            var deployment = await ReadDependencyAsync(ct => client.AppsV1.ReadNamespacedDeploymentAsync(deploymentReceipt.Name, scope, cancellationToken: ct), admission, token);
-            if (deployment.Metadata.Uid != deploymentReceipt.Uid) throw new InvalidDataException("Current Deployment identity changed.");
-            DeploymentObjects.Ownership(DeploymentObjects.Read(deployment), DeploymentIntents.Decode(update?.Intent ?? confirmed!.Intent));
-            await NamedServiceExclusivity.RequireAsync(client, deployment, selectors, token, admission);
-        }
+        var known = new List<SelectionService>();
         foreach (var receipt in receipts)
         {
             var target = receipt.Intent.Baseline.Objects.Single(item => item.Role == receipt.Intent.Role);
@@ -136,6 +129,7 @@ internal static class KubernetesAdoptionObjects
                     !SameNetwork(saved.Service, KubernetesAdoptionPlanning.ReadService(actual, workload, declaration.Headless, declaration)) ||
                     actual.Spec.Selector is not { } labels || labels.Count != selector.Count || selector.Any(pair => !labels.TryGetValue(pair.Key, out var value) || value != pair.Value))
                     throw new InvalidDataException("Current Service state changed.");
+                known.Add(new(target.Name, receipt.Uid, actual.Metadata.ResourceVersion, selector, receipt.Intent.Ownership));
             }
             else if (target.Kind == "Ingress")
             {
@@ -147,6 +141,7 @@ internal static class KubernetesAdoptionObjects
             }
             else throw new InvalidDataException("Unknown current named companion.");
         }
+        await ConfirmSelectionAsync(client, context, deploymentReceipt, known, token, admission);
         if (original.ConfirmedFact is null)
         {
             await ConfirmDependenciesAsync(client, original, token, admission, runtimeAccountOnly: true);
@@ -171,6 +166,7 @@ internal static class KubernetesAdoptionObjects
         if (workload.Declaration.Services is not null || !targets.Keys.ToHashSet().SetEquals(receipts.Keys) ||
             !targets.Keys.ToHashSet().SetEquals(selected.Keys) || selection.Scope != scope)
             throw new InvalidDataException("Current legacy dependency roster differs.");
+        var known = new List<SelectionService>();
         foreach (var (role, payload) in receipts)
         {
             var saved = JsonSerializer.Deserialize(payload, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt);
@@ -194,6 +190,8 @@ internal static class KubernetesAdoptionObjects
                 var network = ServiceBaseline(actual, workload, saved.Intent.Baseline, target, saved.Intent.Ownership);
                 if (saved.Network is null || !SameNetwork(saved.Network, network))
                     throw new InvalidDataException("Current legacy Service network changed.");
+                known.Add(new(target.Name, saved.Uid, actual.Metadata.ResourceVersion,
+                    InternalAdoptionTakeoverAction.Selector(saved.Intent.Baseline, saved.Intent.Ownership), saved.Intent.Ownership));
             }
             else
             {
@@ -202,7 +200,24 @@ internal static class KubernetesAdoptionObjects
                 IngressBaseline(actual, workload, saved.Intent.Baseline, target);
             }
         }
+        await ConfirmSelectionAsync(client, context, deploymentReceipt, known, token, admission);
         await ConfirmCurrentRuntimeAccountAsync(client, context, workload, deploymentReceipt, token, admission);
+    }
+
+    private static async Task ConfirmSelectionAsync(k8s.Kubernetes client, InternalActionContext context, DeploymentReceipt receipt,
+        List<SelectionService> known, CancellationToken token, IReadinessReadAdmission? admission)
+    {
+        var target = DeploymentIntents.ProjectionFor(InternalDeploymentAction.Resolve(context));
+        if (target.Selection is null && receipt.Projection.Selection is null && receipt.Projection.AdoptedSelector is null &&
+            known.All(service => service.Selector.Count == 2 &&
+                service.Selector.GetValueOrDefault(DeploymentIntents.ManagedKey) == receipt.ManagedWorkload.ToString("N") &&
+                service.Selector.GetValueOrDefault(DeploymentIntents.OwnerKey) == receipt.Owner.ToString("N"))) return;
+        var deployment = await ReadDependencyAsync(ct => client.AppsV1.ReadNamespacedDeploymentAsync(receipt.Name, receipt.Namespace, cancellationToken: ct), admission, token);
+        if (deployment.Metadata.Uid != receipt.Uid) throw new InvalidDataException("Current Deployment identity changed.");
+        DeploymentObjects.Ownership(DeploymentObjects.Read(deployment), DeploymentIntents.Decode(context.Update?.Intent ?? context.ConfirmedFact!.Intent));
+        var primary = deployment.Spec.Selector.MatchLabels.ToDictionary(StringComparer.Ordinal);
+        await NamedServiceExclusivity.RequireAsync(client, deployment, [primary, .. known.Select(item => item.Selector)], token, admission, known,
+            DeploymentObjects.EffectiveLabels(deployment, receipt.Projection, target, beforeWrite: context.Update is null));
     }
 
     private static async Task ConfirmCurrentRuntimeAccountAsync(k8s.Kubernetes client, InternalActionContext context,
@@ -237,27 +252,65 @@ internal static class KubernetesAdoptionObjects
     }
 
     internal static async Task RequireExclusivityAsync(k8s.Kubernetes client, KubernetesAdoptionProof proof, CancellationToken token,
-        AdoptionOwnership? createdDeployment = null, IReadinessReadAdmission? admission = null)
+        AdoptionOwnership? createdDeployment = null, IReadinessReadAdmission? admission = null,
+        IReadOnlyDictionary<string, string>? receipts = null, AdoptionTakeoverIntent? effect = null, V1ObjectMeta? current = null)
     {
-        var selectors = proof.NamedServices?.Where(item => item.ExclusiveSelector is not null)
-            .Select(item => (IReadOnlyDictionary<string, string>)item.ExclusiveSelector!).ToArray() ?? [];
+        if (proof.Selection is null && proof.SelectorLabels is null) return;
         var target = proof.Objects.Single(item => item.Role == "deployment");
-        var vacant = target.Uid is null && proof.NamedServices is not null && proof.SelectorLabels is not null;
-        if (vacant) selectors = [proof.SelectorLabels!];
-        if (selectors.Length == 0) return;
-        V1Deployment deployment;
+        var ownership = effect?.Ownership ?? createdDeployment;
+        V1Deployment? deployment = null;
         try { deployment = await ReadDependencyAsync(ct => client.AppsV1.ReadNamespacedDeploymentAsync(target.Name, proof.Namespace, cancellationToken: ct), admission, token); }
-        catch (k8s.Autorest.HttpOperationException error) when (vacant && error.Response?.StatusCode == System.Net.HttpStatusCode.NotFound)
+        catch (k8s.Autorest.HttpOperationException error) when (target.Uid is null && error.Response?.StatusCode == System.Net.HttpStatusCode.NotFound) { }
+        if (deployment is not null)
         {
-            await NamedServiceExclusivity.RequireVacantAsync(client, proof.Namespace, target.Name, selectors, token, admission);
-            return;
+            if (target.Uid is null ? createdDeployment is null || !KubernetesAdoptionOwnership.Confirmed(deployment.Metadata,
+                proof.Namespace, target.Name, deployment.Metadata.Uid, createdDeployment) : deployment.Metadata.Uid != target.Uid)
+                throw new InvalidDataException("Deployment selector identity changed.");
+            var expected = proof.SelectorLabels ?? proof.Selection?.Selector;
+            if (deployment.Metadata.NamespaceProperty != proof.Namespace || deployment.Spec.Selector.MatchExpressions is { Count: > 0 } ||
+                deployment.Spec.Selector.MatchLabels is not { } labels ||
+                !(expected is not null ? expected.OrderBy(x => x.Key, StringComparer.Ordinal).SequenceEqual(labels.OrderBy(x => x.Key, StringComparer.Ordinal)) :
+                    ownership is not null && InternalAdoptionTakeoverAction.Selector(proof, ownership).OrderBy(x => x.Key, StringComparer.Ordinal)
+                        .SequenceEqual(labels.OrderBy(x => x.Key, StringComparer.Ordinal))))
+                throw new InvalidDataException("Deployment selector identity changed.");
         }
-        if (vacant ? createdDeployment is null || !KubernetesAdoptionOwnership.Confirmed(deployment.Metadata, proof.Namespace, target.Name, deployment.Metadata.Uid, createdDeployment) : deployment.Metadata.Uid != target.Uid)
-            throw new InvalidDataException("Deployment selector identity changed.");
-        if (deployment.Metadata.NamespaceProperty != proof.Namespace || deployment.Spec.Selector.MatchLabels is not { } labels ||
-            proof.SelectorLabels is null || !labels.OrderBy(x => x.Key, StringComparer.Ordinal).SequenceEqual(proof.SelectorLabels))
-            throw new InvalidDataException("Deployment selector identity changed.");
-        await NamedServiceExclusivity.RequireAsync(client, deployment, selectors, token, admission);
+
+        var known = new List<SelectionService>();
+        foreach (var service in proof.Objects.Where(item => item.Kind == "Service"))
+        {
+            var uid = service.Uid;
+            AdoptionOwnership? verified = null;
+            string? version = null;
+            if (effect?.Role == service.Role && current is not null)
+            {
+                version = current.ResourceVersion;
+                if (uid is null)
+                {
+                    uid = current.Uid;
+                    verified = effect.Ownership;
+                }
+            }
+            else if (receipts is not null && receipts.TryGetValue(service.Role, out var payload))
+            {
+                var saved = JsonSerializer.Deserialize(payload, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt);
+                if (ownership is null || saved is null || saved.Retired || saved.Intent.Role != service.Role ||
+                    saved.Intent.Baseline.Namespace != proof.Namespace || saved.Intent.Baseline.Provider != proof.Provider ||
+                    saved.Intent.Baseline.Component != proof.Component || saved.Intent.Baseline.Workload != proof.Workload ||
+                    saved.Intent.Baseline.Objects.Single(item => item.Role == service.Role) != service ||
+                    saved.Intent.Ownership.Owner != ownership.Owner || saved.Intent.Ownership.Managed != ownership.Managed ||
+                    saved.Intent.Ownership.Generation != ownership.Generation || uid is not null && saved.Uid != uid)
+                    throw new InvalidDataException("Service selection receipt differs.");
+                uid = saved.Uid;
+                verified = saved.Intent.Ownership;
+            }
+            if (uid is null) continue;
+            IReadOnlyDictionary<string, string>? selector = proof.NamedServices?.Single(item => item.Role == service.Role).ExclusiveSelector ??
+                proof.Selection?.Selector ?? proof.SelectorLabels;
+            selector ??= ownership is not null ? InternalAdoptionTakeoverAction.Selector(proof, ownership) :
+                throw new InvalidDataException("Service selector unavailable.");
+            known.Add(new(service.Name, uid, version, selector, verified));
+        }
+        await NamedServiceExclusivity.RequireTargetAsync(client, proof, deployment, known, ownership, token, admission);
     }
 
     internal static AdoptionTakeoverReceipt RequireTakeover(V1ObjectMeta metadata, AdoptionObjectProof target, string scope, string receipt)

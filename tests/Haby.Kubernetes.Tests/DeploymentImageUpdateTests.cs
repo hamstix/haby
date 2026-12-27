@@ -14,6 +14,31 @@ namespace Haby.Kubernetes.Tests;
 public sealed class DeploymentImageUpdateTests
 {
     [Fact]
+    public void Ordinary_label_update_is_admitted_but_an_explicit_different_selector_has_a_specific_refusal()
+    {
+        var original = InternalDeploymentPlacementTests.Contexts(false)[0];
+        var created = DeploymentIntents.Prepare(InternalDeploymentAction.Resolve(original), Guid.Parse(original.Key.DeploymentId.ToString()),
+            original.ManagedIdentity, original.Key.Generation.Value, original.Marker);
+        var receipt = Receipt(created);
+        DurablePlanningInputs Change(string field) => Target(original, root => Properties(root)[field] =
+            new JsonObject { ["kind"] = "object", ["members"] = new JsonObject { ["team"] = Value("orders") } });
+        DeploymentImageUpdateDocument Capture(string field) => DeploymentImageUpdate.Capture(original, Change(field), "v2",
+            DeploymentIntents.Encode(created), DeploymentIntents.Encode(receipt));
+        Assert.Equal(WorkloadUpdateRefusal.ImmutableSelectorMismatch, Assert.Throws<WorkloadUpdateRefusedException>(() => Capture("selector")).Reason);
+        Assert.Throws<InvalidDataException>(() => DeploymentImageUpdate.Capture(original, Change("selector"), "v2",
+            DeploymentIntents.Encode(created), DeploymentIntents.Encode(receipt with { Operation = Guid.NewGuid() })));
+        var mixed = Target(original, root =>
+        {
+            Properties(root)["labels"] = new JsonObject { ["kind"] = "object", ["members"] = new JsonObject { ["team"] = Value("orders") } };
+            Properties(root)["image"]!["members"]!["reference"] = Value("registry.example/app:v2");
+        });
+        Assert.Equal(WorkloadUpdateRefusal.InputChanged, Assert.Throws<WorkloadUpdateRefusedException>(() =>
+            DeploymentImageUpdate.Capture(original, mixed, "v2", DeploymentIntents.Encode(created), DeploymentIntents.Encode(receipt))).Reason);
+        Assert.Equal(receipt.Uid, Capture("labels").Uid);
+        Assert.False(WorkloadUpdateInputs.Same(original.Inputs, Change("labels"), correctiveSettings: true));
+    }
+
+    [Fact]
     public void Confirmed_UPDATE_can_be_the_original_producer_only_with_its_exact_prior_receipt()
     {
         var original = InternalDeploymentPlacementTests.Contexts(false)[0];

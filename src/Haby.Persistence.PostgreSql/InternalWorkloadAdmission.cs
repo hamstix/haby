@@ -213,6 +213,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             {
                 var observation = prepared[index];
                 result[index] = await observation.Planner.ObserveAcquisitionAsync(observation.Context, mode, budget.Token);
+                for (var peer = 0; peer < index; peer++)
+                {
+                    budget.Token.ThrowIfCancellationRequested();
+                    result[index].RequireDisjoint(result[peer]);
+                }
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)

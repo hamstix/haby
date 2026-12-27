@@ -49,7 +49,11 @@ public sealed partial class DeploymentKernel
             Validate(intent); Need(intent.Binding == _binding, "provider-binding"); budget.Token.ThrowIfCancellationRequested();
             validIntent = true;
             var limits = new RecipientObservationOptions();
-            using var lease = intent.StopReference is null ? await _connect(budget.Token) : await _connectRecipients(limits, budget.Token); var client = lease.Client;
+            using var lease = intent.StopReference is not null ? await _connectRecipients(limits, budget.Token) :
+                (intent.Target.Selection is not null || intent.LastConfirmed?.Selection is not null) && verifyAdoption is null
+                    ? await _connectRecipients(new RecipientObservationOptions(MaximumResponseBytes: NamedServiceExclusivity.MaximumResponseBytes), budget.Token)
+                    : await _connect(budget.Token);
+            var client = lease.Client;
             if (verifyAdoption is null) await RequireRuntimeAccount(client, intent, budget.Token);
             while (true)
             {
@@ -59,6 +63,9 @@ public sealed partial class DeploymentKernel
                     if (current is not null) return new(KernelOutcome.Conflict, "occupied-name", writes);
                     if (verifyAdoption is not null) await verifyAdoption(client, budget.Token);
                     var body = DeploymentObjects.Create(intent);
+                    if (verifyAdoption is null && intent.Target.Selection is not null)
+                        await NamedServiceExclusivity.RequireVacantAsync(client, intent.Namespace, intent.Name,
+                            [body.Spec.Selector.MatchLabels.ToDictionary(StringComparer.Ordinal)], budget.Token, effective: body.Spec.Template.Metadata.Labels);
                     budget.Token.ThrowIfCancellationRequested(); dispatchInFlight = true; writes++;
                     using var response = await client.AppsV1.CreateNamespacedDeploymentWithHttpMessagesAsync(body, intent.Namespace, cancellationToken: budget.Token);
                     var observed = DeploymentObjects.Read(response.Body);
@@ -73,6 +80,15 @@ public sealed partial class DeploymentKernel
                 Need(DeploymentObjects.String(current, "metadata", "uid") == intent.ExpectedUid, "uid-conflict");
                 DeploymentObjects.MatchesPreimage(current, intent);
                 if (verifyAdoption is not null) await verifyAdoption(client, budget.Token);
+                if (verifyAdoption is null && (intent.Target.Selection is not null || intent.LastConfirmed?.Selection is not null))
+                {
+                    var existing = KubernetesJson.Deserialize<V1Deployment>(current.ToJsonString());
+                    var effective = DeploymentObjects.EffectiveLabels(existing, intent.LastConfirmed!, intent.Target, beforeWrite: !intent.AdoptsObject);
+                    if (intent.AdoptsObject)
+                        foreach (var pair in DeploymentObjects.Create(intent).Spec.Template.Metadata.Labels) effective[pair.Key] = pair.Value;
+                    await NamedServiceExclusivity.RequireAsync(client, existing,
+                        [existing.Spec.Selector.MatchLabels.ToDictionary(StringComparer.Ordinal)], budget.Token, effective: effective);
+                }
                 if (intent.StopReference is not null && !await NoAutoscaler(client, intent, limits, budget.Token))
                     return new(KernelOutcome.Conflict, "maintenance-autoscaler", writes);
                 var patch = DeploymentObjects.Patch(current, intent);

@@ -139,9 +139,17 @@ public static class KubernetesWorkloadPlanner
                 foreach (var service in services) Add("", "Service", service.Name);
                 foreach (var ingress in ingresses) Add("networking.k8s.io", "Ingress", ingress.Name);
                 if (!declaration.Documents.IsEmpty) Add("", "ServiceAccount", baseName + "-runtime");
+                // Different provider registrations do not prove that the clusters differ.
+                if (declaration.Selection is { } current)
+                    foreach (var other in results)
+                        if (other.Placement.Declaration.Namespace == selected.Namespace && other.Declaration.Selection is { } peer)
+                            Require(!Selects(current, peer) && !Selects(peer, current), "selector.overlap");
                 results.Add(new(input, exact, placement, declaration, image, settings, objects.ToImmutable(), ports, probes, services.ToImmutable(), ingresses.ToImmutable()));
             }
         return results.ToImmutable();
+
+        static bool Selects(WorkloadSelection owner, WorkloadSelection peer) =>
+            owner.Selector?.All(pair => peer.Labels.TryGetValue(pair.Key, out var value) && value == pair.Value) == true;
     }
     private static string Compose(WorkloadImage.Composed image, KubernetesPlacement placement, ApplicationVersion version)
     {

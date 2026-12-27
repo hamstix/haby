@@ -20,6 +20,10 @@ internal static partial class WorkloadUpdateInputs
             Semantic(Snapshot(target), correctiveSettings);
     }
 
+    internal static bool SameApartFromLabels(DurablePlanningInputs previous, DurablePlanningInputs target) =>
+        SameProviders(previous, target) && previous.Acquisitions.Resources.SequenceEqual(target.Acquisitions.Resources) &&
+        Semantic(Snapshot(previous), false, labelsOnly: true) == Semantic(Snapshot(target), false, labelsOnly: true);
+
     internal static bool SameApartFromNamedNetwork(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         if (!SameProviders(previous, target) || !previous.Acquisitions.Resources.SequenceEqual(target.Acquisitions.Resources)) return false;
@@ -359,7 +363,7 @@ internal static partial class WorkloadUpdateInputs
 
     private static InvalidDataException InvalidDocumentDelta() => new("Unsupported corrective delta refused.");
 
-    private static string Semantic(JsonObject root, bool correctiveSettings)
+    private static string Semantic(JsonObject root, bool correctiveSettings, bool labelsOnly = false)
     {
         var manifest = root["manifest"]!;
         foreach (var component in manifest["spec"]!["components"]!.AsObject())
@@ -367,7 +371,7 @@ internal static partial class WorkloadUpdateInputs
                 foreach (var workload in workloads)
                 {
                     var properties = workload.Value!["properties"]!["members"]!.AsObject();
-                    properties.Remove("image");
+                    properties.Remove(labelsOnly ? "labels" : "image");
                     if (correctiveSettings && properties["overrides"]?["members"] is JsonObject overrides)
                     {
                         overrides.Remove("replicas");

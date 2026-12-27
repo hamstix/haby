@@ -75,7 +75,7 @@ internal sealed partial class CliCommandContext
                 if (selected is null) return CliApplication.Rejected;
             }
             var review = await client.CheckPlanAsync(new() { PlanId = selected.PlanId }, ct);
-            if (review.Status != PlanningStatus.Current)
+            if (PlanningPresentation.Exit("plan check", review) != CliApplication.Success || review.Status != PlanningStatus.Current)
             {
                 error.WriteLine($"Plan cannot be approved ({PlanningPresentation.Outcome(review.Status)}).");
                 return CliApplication.Rejected;

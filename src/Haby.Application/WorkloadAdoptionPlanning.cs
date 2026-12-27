@@ -59,6 +59,19 @@ internal static class WorkloadAdoptionAction
 {
     internal static bool IsDependency(string role) => role != "deployment";
     internal static string Kind(string role) => role.Split(':', 2)[0];
+    internal static IEnumerable<AdoptionObjectIntent> CreatedDependencies(WorkloadAdoptionMember member, string role)
+    {
+        if (role == "target")
+            return member.Objects.Where(item => item.Action == AdoptionObjectAction.Create && IsDependency(item.Role));
+        if (Kind(role) is not ("service" or "headless" or "ingress")) return [];
+        if (member.Objects.SingleOrDefault(item => item.Role == role)?.Action != AdoptionObjectAction.Create)
+            throw new InvalidDataException("Creation dependency scope differs.");
+        // Submit consumes the frozen roster in order. Only earlier Service effects have
+        // terminal evidence at this point, even when later Services select the same Pods.
+        return member.Objects.TakeWhile(item => item.Role != role)
+            .Where(item => item.Action == AdoptionObjectAction.Create && Kind(item.Role) is "service" or "headless");
+    }
+
     internal static string Member(string role) => role.Contains(':') ? role : "";
     internal static bool ValidRole(string role)
     {
@@ -79,7 +92,23 @@ internal static class WorkloadAdoptionAction
     }
 }
 
-internal sealed record ObservedWorkloadAcquisition(WorkloadAdoptionMember Member, DurableActionPayload Proof);
+// Live selection evidence is scoped to one observation pass. Only Member and Proof enter the Plan.
+internal interface IWorkloadSelectionSnapshot
+{
+    void RequireDisjoint(IWorkloadSelectionSnapshot peer);
+}
+
+internal sealed record ObservedWorkloadAcquisition(WorkloadAdoptionMember Member, DurableActionPayload Proof,
+    IWorkloadSelectionSnapshot? Selection = null)
+{
+    internal void RequireDisjoint(ObservedWorkloadAcquisition peer)
+    {
+        if (Member.Scope != peer.Member.Scope || Selection is null && peer.Selection is null) return;
+        if (Selection is null || peer.Selection is null) throw new InvalidDataException("Incomplete selection evidence.");
+        Selection.RequireDisjoint(peer.Selection);
+        peer.Selection.RequireDisjoint(Selection);
+    }
+}
 
 internal interface IInternalWorkloadAdoptionPlanner
 {

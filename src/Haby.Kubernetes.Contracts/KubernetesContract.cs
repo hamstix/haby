@@ -92,9 +92,23 @@ public static class KubernetesContract
         var documents = root.TryGetProperty("configuration"u8, out var config)
             ? config.GetProperty("documents"u8).EnumerateArray().Select(d => ManifestLocalId.Create(d.GetString()!)).ToImmutableArray() : [];
         var nameOverride = Text(root, "nameOverride"); if (nameOverride is not null) Dns(nameOverride);
+        ImmutableSortedDictionary<string, string> Labels(string field) =>
+            Map(root, field, item => item.GetString()!).ToImmutableSortedDictionary(StringComparer.Ordinal);
+        var selector = root.TryGetProperty("selector"u8, out _) ? Labels("selector") : null;
+        WorkloadSelection? selection = null;
+        if (selector is not null || root.TryGetProperty("labels"u8, out _))
+        {
+            var labels = Labels("labels");
+            if (selector is not null)
+            {
+                Require(selector.All(pair => !labels.TryGetValue(pair.Key, out var value) || value == pair.Value), "selector.labels");
+                labels = labels.SetItems(selector);
+            }
+            selection = new WorkloadSelection(labels, selector);
+        }
         return new(parsedImage, Label(Text(root, "containerName") ?? "app"), nameOverride, ports, env, probes, volumes, mounts,
             routes, documents, settings,
-            root.TryGetProperty("ports"u8, out _), root.TryGetProperty("probes"u8, out _), services, ingresses);
+            root.TryGetProperty("ports"u8, out _), root.TryGetProperty("probes"u8, out _), services, ingresses, selection);
     }
 
     public static KubernetesPlacement DecodePlacement(ReadOnlyMemory<byte> bytes)

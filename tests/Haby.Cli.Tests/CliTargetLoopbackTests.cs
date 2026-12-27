@@ -44,7 +44,7 @@ public sealed partial class CliLoopbackTests
                         instance: local
                         environmentId: pilot
                     """);
-                if (scenario is "multiple" or "unselected" or "declined" or "foreign" or "lost-commit" or "found")
+                if (scenario is "multiple" or "unselected" or "declined" or "foreign" or "invalid-reason" or "lost-commit" or "found")
                 {
                     using var output = new StringWriter();
                     using var error = new StringWriter();
@@ -108,6 +108,8 @@ public sealed partial class CliLoopbackTests
         Assert.Equal(["resolve", "check"], registry.Calls);
         Assert.NotEqual(0, (await Run("unselected", "plan", "commit", "orders")).Exit);
         Assert.Equal(["resolve"], registry.Calls);
+        Assert.Equal(CliApplication.UsageError, (await Run("invalid-reason", "plan", "commit", "orders")).Exit);
+        Assert.Equal(["resolve", "check"], registry.Calls);
         Assert.NotEqual(0, (await Run("foreign", "plan", "commit", "orders")).Exit);
         Assert.Equal(["resolve", "check"], registry.Calls);
         Assert.Equal(3, (await Run("found", "plan", "commit", "orders")).Exit);
@@ -181,6 +183,11 @@ public sealed partial class CliLoopbackTests
             Assert.Equal(Plan, request.PlanId);
             var plan = Proposal;
             if (Scenario == "foreign") plan.EnvironmentRecordId = Rival;
+            if (Scenario == "invalid-reason") return Task.FromResult(new PlanningReply
+            {
+                Status = PlanningStatus.PlanStale,
+                Reason = PlanningReason.ImmutableSelectorMismatch
+            });
             return Task.FromResult(new PlanningReply { Status = PlanningStatus.Current, Plan = plan });
         }
 

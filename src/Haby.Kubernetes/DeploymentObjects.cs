@@ -38,6 +38,27 @@ internal static class DeploymentObjects
 
     internal static string Pointer(string value) => value.Replace("~", "~0", StringComparison.Ordinal).Replace("/", "~1", StringComparison.Ordinal);
     private static JsonObject Labels(DeploymentIntent i) => new() { [OwnerKey] = i.Owner.ToString("N"), [ManagedKey] = i.ManagedWorkload.ToString("N") };
+    private static JsonObject Selector(DeploymentIntent i) => (i.Target.Selection?.Selector ?? i.CreateSelector) is { } labels
+        ? new(labels.Select(pair => KeyValuePair.Create<string, JsonNode?>(pair.Key, JsonValue.Create(pair.Value))))
+        : Labels(i);
+    private static JsonObject MetadataLabels(DeploymentIntent i)
+    {
+        var labels = Labels(i);
+        if (i.Target.Selection is { } selection)
+            foreach (var (key, value) in selection.Labels) labels[key] = value;
+        return labels;
+    }
+    private static JsonObject TemplateLabels(DeploymentIntent i)
+    {
+        var labels = MetadataLabels(i);
+        if (i.CreateSelector is { } inherited)
+            foreach (var (key, value) in inherited)
+            {
+                Need(labels[key] is null || labels[key]!.GetValue<string>() == value, "selector-conflict");
+                labels[key] = value;
+            }
+        return labels;
+    }
     private static JsonObject Markers(DeploymentIntent i) => new() { [OperationKey] = i.Operation.ToString("N"), [GenerationKey] = i.TargetGeneration.ToString(CultureInfo.InvariantCulture) };
     private static JsonObject Strategy(DeploymentProjection p) => p.Strategy == "Recreate" ? new() { ["type"] = "Recreate" } :
         new() { ["type"] = "RollingUpdate", ["rollingUpdate"] = new JsonObject { ["maxSurge"] = Bound(p.MaxSurge!), ["maxUnavailable"] = Bound(p.MaxUnavailable!) } };
@@ -47,24 +68,21 @@ internal static class DeploymentObjects
         var p = i.Target;
         var nodes = new JsonObject(); foreach (var (k, v) in p.NodeSelector) nodes[k] = v;
         var pulls = new JsonArray(); foreach (var name in p.ImagePullSecrets) pulls.Add(new JsonObject { ["name"] = name });
-        JsonObject Selector() => i.CreateSelector is { } labels
-            ? new(labels.Select(pair => KeyValuePair.Create<string, JsonNode?>(pair.Key, JsonValue.Create(pair.Value))))
-            : Labels(i);
         var body = new JsonObject
         {
             ["apiVersion"] = "apps/v1",
             ["kind"] = "Deployment",
-            ["metadata"] = new JsonObject { ["namespace"] = i.Namespace, ["name"] = i.Name, ["labels"] = Labels(i), ["annotations"] = Markers(i) },
+            ["metadata"] = new JsonObject { ["namespace"] = i.Namespace, ["name"] = i.Name, ["labels"] = MetadataLabels(i), ["annotations"] = Markers(i) },
             ["spec"] = new JsonObject
             {
                 ["replicas"] = p.Replicas,
                 ["minReadySeconds"] = p.MinReadySeconds,
                 ["progressDeadlineSeconds"] = p.ProgressDeadlineSeconds,
                 ["strategy"] = Strategy(p),
-                ["selector"] = new JsonObject { ["matchLabels"] = Selector() },
+                ["selector"] = new JsonObject { ["matchLabels"] = Selector(i) },
                 ["template"] = new JsonObject
                 {
-                    ["metadata"] = new JsonObject { ["labels"] = Selector() },
+                    ["metadata"] = new JsonObject { ["labels"] = TemplateLabels(i) },
                     ["spec"] = new JsonObject { ["containers"] = new JsonArray(new JsonObject { ["name"] = p.Container, ["image"] = p.Image }), ["nodeSelector"] = nodes, ["imagePullSecrets"] = pulls },
                 },
             },
@@ -94,16 +112,14 @@ internal static class DeploymentObjects
     internal static void Ownership(JsonObject obj, DeploymentIntent i)
     {
         Need(String(obj, "metadata", "namespace") == i.Namespace && String(obj, "metadata", "name") == i.Name, "object-identity");
-        var labelPaths = i.Target.AdoptedSelector is null
-            ? new[] { new[] { "metadata", "labels" }, new[] { "spec", "template", "metadata", "labels" } }
-            : new[] { new[] { "metadata", "labels" } };
+        string[][] labelPaths = [["metadata", "labels"], ["spec", "template", "metadata", "labels"]];
         foreach (var path in labelPaths)
         {
             Need(At(obj, path) is JsonObject labels && String(labels, OwnerKey) == i.Owner.ToString("N") && String(labels, ManagedKey) == i.ManagedWorkload.ToString("N"), "ownership");
             Need(At(obj, path)?[OperationKey] is null && At(obj, path)?[GenerationKey] is null, "reserved-location");
         }
         if (i.Target.AdoptedSelector is { } selector) RequireAdoptedSelector(obj, selector);
-        else Need(JsonNode.DeepEquals(At(obj, "spec", "selector"), new JsonObject { ["matchLabels"] = Labels(i) }), "selector-drift");
+        else Need(JsonNode.DeepEquals(At(obj, "spec", "selector"), new JsonObject { ["matchLabels"] = Selector(i) }), "selector-drift");
         Need(At(obj, "metadata", "annotations", OwnerKey) is null && At(obj, "metadata", "annotations", ManagedKey) is null &&
             Reserved.All(key => At(obj, "spec", "template", "metadata", "annotations", key) is null), "reserved-location");
         Text(String(obj, "metadata", "uid")!, 128); Text(String(obj, "metadata", "resourceVersion")!, 128);
@@ -112,7 +128,8 @@ internal static class DeploymentObjects
     {
         Need(String(obj, "metadata", "namespace") == i.Namespace && String(obj, "metadata", "name") == i.Name, "object-identity");
         Need(Reserved.All(key => At(obj, "metadata", "labels", key) is null && At(obj, "metadata", "annotations", key) is null &&
-            At(obj, "spec", "template", "metadata", "annotations", key) is null), "reserved-location");
+            At(obj, "spec", "template", "metadata", "annotations", key) is null &&
+            At(obj, "spec", "template", "metadata", "labels", key) is null), "reserved-location");
         RequireAdoptedSelector(obj, i.Target.AdoptedSelector!);
         Text(String(obj, "metadata", "resourceVersion")!, 128);
     }
@@ -127,23 +144,37 @@ internal static class DeploymentObjects
             .ToDictionary(x => x.Key, x => x.Value!.GetValue<string>(), StringComparer.Ordinal);
         var template = At(obj, "spec", "template", "metadata", "labels");
         Need(KubernetesAdoptionPlanning.SelectorHash(labels) == selector && labels.All(pair => template?[pair.Key]?.GetValue<string>() == pair.Value) &&
-            Reserved.All(key => template?[key] is null), "selector-drift");
+            !labels.Keys.Any(Reserved.Contains), "selector-drift");
     }
-    internal static void Matches(JsonObject obj, DeploymentProjection p) => Matches(obj, p, unmanagedAdoption: false);
+    internal static void Matches(JsonObject obj, DeploymentProjection p) => Matches(obj, p, unmanagedAdoption: false, wireProbes: false);
 
-    internal static void MatchesUnmanagedAdoption(JsonObject obj, DeploymentProjection p) => Matches(obj, p, unmanagedAdoption: true);
+    internal static void MatchesUnmanagedAdoption(JsonObject obj, DeploymentProjection p, bool wireProbes) =>
+        Matches(obj, p, unmanagedAdoption: true, wireProbes);
 
-    internal static void MatchesPreimage(JsonObject obj, DeploymentIntent intent) => Matches(obj, intent.LastConfirmed!, intent.AdoptsObject);
+    internal static void MatchesPreimage(JsonObject obj, DeploymentIntent intent) => Matches(obj, intent.LastConfirmed!, intent.AdoptsObject, intent.AdoptsObject);
 
-    private static void Matches(JsonObject obj, DeploymentProjection p, bool unmanagedAdoption)
+    private static void RequireLabels(JsonObject obj, DeploymentProjection p, bool unmanagedAdoption)
     {
+        if (p.Selection is { } selection)
+            foreach (var (key, value) in selection.Labels)
+            {
+                var metadata = String(obj, "metadata", "labels", key);
+                var template = String(obj, "spec", "template", "metadata", "labels", key);
+                Need((metadata == value || unmanagedAdoption && metadata is null) &&
+                    (template == value || unmanagedAdoption && template is null), "labels-drift");
+            }
+    }
+
+    private static void Matches(JsonObject obj, DeploymentProjection p, bool unmanagedAdoption, bool wireProbes)
+    {
+        RequireLabels(obj, p, unmanagedAdoption);
         Need(At(obj, "spec", "template", "spec", "containers") is JsonArray, "container-identity");
         var containers = (JsonArray)At(obj, "spec", "template", "spec", "containers")!;
         Need(containers.All(c => c is JsonObject && !string.IsNullOrEmpty(String(c!, "name"))) && containers.Select(c => String(c!, "name")).Distinct(StringComparer.Ordinal).Count() == containers.Count, "container-identity");
         var found = containers.Where(c => String(c!, "name") == p.Container).ToArray();
         Need(found.Length == 1 && String(found[0]!, "image") == p.Image, "container-drift");
         DeploymentResources.Matches(found[0]!, p.Resources);
-        DeploymentPortsAndProbes.Matches(found[0]!, p, unmanagedAdoption);
+        DeploymentPortsAndProbes.Matches(found[0]!, p, wireProbes);
         if (p.PodInputs is { } inputs) DeploymentPodInputs.Matches(At(obj, "spec", "template", "spec")!, found[0]!, inputs);
         Need(Number(At(obj, "spec", "replicas"), 1) == p.Replicas && Number(At(obj, "spec", "minReadySeconds"), 0) == p.MinReadySeconds &&
             Number(At(obj, "spec", "progressDeadlineSeconds"), 600) == p.ProgressDeadlineSeconds, "scalar-drift");
@@ -208,6 +239,42 @@ internal static class DeploymentObjects
     internal static bool CollidesWithRuntimeMount(string? path) => path is not null &&
         (path == "/" || path == "/var/run/haby/runtime" || path.StartsWith("/var/run/haby/runtime/", StringComparison.Ordinal) ||
          "/var/run/haby/runtime".StartsWith(path.TrimEnd('/') + "/", StringComparison.Ordinal));
+
+    internal static Dictionary<string, string> EffectiveLabels(V1Deployment deployment, DeploymentProjection previous, DeploymentProjection target,
+        bool beforeWrite = true)
+    {
+        var obj = Read(deployment);
+        if (beforeWrite) RequireLabels(obj, previous, false);
+        _ = LabelEdits(obj, previous, target, template: false).Count();
+        var labels = deployment.Spec.Template.Metadata.Labels.ToDictionary(StringComparer.Ordinal);
+        foreach (var (key, value) in LabelEdits(obj, previous, target, template: true))
+            if (value is null) labels.Remove(key);
+            else labels[key] = value;
+        return labels;
+    }
+
+    private static IEnumerable<(string Key, string? Value)> LabelEdits(JsonObject obj, DeploymentProjection previous,
+        DeploymentProjection target, bool template)
+    {
+        var labels = template ? At(obj, "spec", "template", "metadata", "labels") : At(obj, "metadata", "labels");
+        var selector = At(obj, "spec", "selector", "matchLabels");
+        if (previous.Selection is { } before)
+            foreach (var key in before.Labels.Keys)
+                if (target.Selection?.Labels.ContainsKey(key) != true && (!template || selector?[key] is null))
+                    yield return (key, null);
+        if (target.Selection is not { } after) yield break;
+        foreach (var (key, value) in after.Labels)
+        {
+            if (previous.Selection?.Labels.GetValueOrDefault(key) == value) continue;
+            Need(selector?[key] is null || selector[key]!.GetValue<string>() == value, "selector-conflict");
+            if (previous.Selection?.Labels.ContainsKey(key) != true && labels?[key] is { } existing)
+            {
+                Need(existing.GetValue<string>() == value, "labels-drift");
+                continue;
+            }
+            yield return (key, value);
+        }
+    }
 
     internal static JsonArray Patch(JsonObject obj, DeploymentIntent i)
     {
@@ -294,7 +361,22 @@ internal static class DeploymentObjects
         foreach (var n in remove) Add("remove", $"/spec/template/spec/imagePullSecrets/{n}");
         if (At(obj, "spec", "template", "spec", "imagePullSecrets") is null && target.ImagePullSecrets.Length > 0) Add("add", "/spec/template/spec/imagePullSecrets", new JsonArray());
         foreach (var key in target.ImagePullSecrets.Except(old.ImagePullSecrets, StringComparer.Ordinal)) Add("add", "/spec/template/spec/imagePullSecrets/-", new JsonObject { ["name"] = key });
-        if (i.AdoptsObject) WriteMetadata("labels", Labels(i));
+        if (i.AdoptsObject)
+        {
+            WriteMetadata("labels", MetadataLabels(i));
+            foreach (var (key, value) in MetadataLabels(i))
+                Add("add", "/spec/template/metadata/labels/" + Pointer(key), value!.DeepClone());
+        }
+        else
+        {
+            foreach (var template in new[] { false, true })
+            {
+                var prefix = template ? "/spec/template/metadata/labels/" : "/metadata/labels/";
+                foreach (var (key, value) in LabelEdits(obj, old, target, template))
+                    Add(value is null ? "remove" : old.Selection?.Labels.ContainsKey(key) == true ? "replace" : "add",
+                        prefix + Pointer(key), JsonValue.Create(value));
+            }
+        }
         WriteMetadata("annotations", Markers(i));
 
         void WriteMetadata(string name, JsonObject values)
@@ -321,6 +403,10 @@ internal static class DeploymentObjects
         // Target membership alone cannot prove a requested removal. Only previously owned
         // entries participate; unrelated injected keys/names remain outside Haby ownership.
         var main = At(obj, "spec", "template", "spec", "containers")!.AsArray().Single(c => String(c!, "name") == intent.Target.Container)!;
+        if (previous.Selection is { } before)
+            foreach (var key in before.Labels.Keys.Where(key => intent.Target.Selection?.Labels.ContainsKey(key) != true))
+                Need(At(obj, "metadata", "labels", key) is null && (At(obj, "spec", "selector", "matchLabels", key) is not null ||
+                    At(obj, "spec", "template", "metadata", "labels", key) is null), "removed-label-present");
         DeploymentResources.Removed(main, previous.Resources, intent.Target.Resources);
         DeploymentPortsAndProbes.Removed(main, previous, intent.Target);
         var nodes = At(obj, "spec", "template", "spec", "nodeSelector")?.AsObject();
