@@ -13,10 +13,14 @@ internal sealed record InternalActionContext(DurableOperationKey Key, DurablePla
     internal ConfirmedWorkloadFact? ConfirmedFact { get; init; }
     internal string ActionMember { get; init; } = "";
     internal WorkloadCompanionUpdate? CompanionUpdate { get; init; }
+    internal WorkloadCompanionScope? CompanionScope { get; init; }
     internal IReadOnlyList<string>? ReferenceRemovals { get; init; }
     internal IReadOnlyList<string>? ReferenceReintroductions { get; init; }
     internal WorkloadMaintenanceBaseline? MaintenanceTarget { get; init; }
 }
+// Transient inventory for one subject. Never serialize it into an intent or a receipt.
+internal sealed record WorkloadCompanionScope(WorkloadUpdateObject[] Current, WorkloadCompanionUpdate[] Pending);
+
 // Constructed from an exact, protected Applied or submitted member fact, after terminal evidence validation.
 internal sealed record ConfirmedWorkloadFact(DurableOperationKey Operation, Guid ManagedIdentity, Guid Marker, string Intent, string Receipt)
 {

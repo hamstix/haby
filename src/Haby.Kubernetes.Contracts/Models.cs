@@ -45,7 +45,8 @@ public sealed record KubernetesWorkload(WorkloadImage Image, string ContainerNam
     ImmutableDictionary<string, ContainerPort> Ports, ImmutableDictionary<string, EnvironmentValue> Environment,
     Probes Probes, ImmutableDictionary<string, ExistingVolume> Volumes, ImmutableArray<VolumeMount> Mounts,
     ImmutableArray<Route> Routes, ImmutableArray<ManifestLocalId> Documents, OperationalSettings Overrides, bool HasPorts = true, bool HasProbes = true,
-    ImmutableDictionary<string, NamedService>? Services = null, ImmutableDictionary<string, NamedIngress>? Ingresses = null);
+    ImmutableDictionary<string, NamedService>? Services = null, ImmutableDictionary<string, NamedIngress>? Ingresses = null,
+    WorkloadSelection? Selection = null);
 public sealed record PlacementReference(ManifestLocalId Name, int Revision);
 public sealed class KubernetesPlacement
 {

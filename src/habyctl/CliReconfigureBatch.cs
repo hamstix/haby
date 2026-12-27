@@ -183,6 +183,7 @@ internal sealed partial class CliTextPresenter
         foreach (var app in result.Applications)
         {
             _output.WriteLine($"{app.Application} in {result.Environment} {app.Action}: {app.Status} ({app.Reason})");
+            if (app.Reason == PlanningPresentation.SelectorReason) _output.WriteLine(PlanningPresentation.UpdateAdvice);
             if (app.AffectedWorkloads.Length != 0) _output.WriteLine(string.Join(", ", app.AffectedWorkloads));
         }
         _output.WriteLine($"{result.Applied} applied, {result.Unchanged} unchanged, {result.Outstanding} outstanding");

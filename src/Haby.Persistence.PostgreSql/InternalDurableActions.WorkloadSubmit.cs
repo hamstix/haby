@@ -50,6 +50,7 @@ internal sealed partial class InternalDurableActions
                 dispatched = new(prepared.Intent, prepared.Operation, prepared.Context!, prepared.Handler!);
                 await db.SaveChangesAsync(token);
             }
+            dispatched = await WithServiceScopeAsync(db, dispatched, token, source);
             var attempt = await DurableOperationTransitions.AdmitSubmitActionAsync(db, key, submission, Now(), actor, typedCodecs, token)
                 ?? throw new InvalidDataException("Workload Submit dispatch admission refused.");
             dispatched = dispatched with { Operation = attempt };
@@ -87,6 +88,7 @@ internal sealed partial class InternalDurableActions
             if (state.State is not (nameof(DurableOperationState.Dispatching) or nameof(DurableOperationState.NeedsAttention)))
                 return new(InternalActionOutcome.NotConfirmed, "not-dispatched");
             if (!loaded.Handler.ObservationRecovery) return new(InternalActionOutcome.NotConfirmed, "manual-recovery-required");
+            loaded = await WithServiceScopeAsync(db, loaded, token, source);
         }
         var result = await loaded.Handler.ObserveAsync(loaded.Context, loaded.Intent.Payload, token);
         if (loaded.Operation.State == nameof(DurableOperationState.Dispatching) && result.Outcome != InternalActionOutcome.Confirmed)
@@ -130,15 +132,14 @@ internal sealed partial class InternalDurableActions
                 if (owner == subject) receipts.Add(dependency.Role, receipt);
             }
         }
-        if (role == "target")
+        var selected = roster.RequireMember(subject).Member;
+        // Rehydrate each sibling with the already verified Adopt tier only. Never
+        // recursively traverse earlier Create siblings while validating a receipt.
+        var adopted = new Dictionary<string, string>(receipts, StringComparer.Ordinal);
+        foreach (var dependency in WorkloadAdoptionAction.CreatedDependencies(selected, role))
         {
-            var (member, _) = roster.RequireMember(subject);
-            var adopted = new Dictionary<string, string>(receipts, StringComparer.Ordinal);
-            foreach (var dependency in member.Objects.Where(item => item.Action == AdoptionObjectAction.Create && WorkloadAdoptionAction.IsDependency(item.Role)))
-            {
-                var receipt = await ReadSubmitDependencyAsync(db, source, submission, subject, dependency.Role, adopted, token, dependencySource);
-                receipts.Add(dependency.Role, receipt);
-            }
+            var receipt = await ReadSubmitDependencyAsync(db, source, submission, subject, dependency.Role, adopted, token, dependencySource);
+            receipts.Add(dependency.Role, receipt);
         }
         return receipts;
     }

@@ -146,7 +146,7 @@ internal static class NamedNetworkChanges
             deploymentConfirmation.Namespace, confirmedIntent.Placement, confirmedIntent.PlacementRevision,
             [new("deployment", "apps", "Deployment", deploymentConfirmation.Name, deploymentConfirmation.Uid, AdoptionObjectAction.Update), exact],
             confirmed, confirmed, null, null, selector, [], selected.Settings.Ingress!.ClassName, selected.Settings.Ingress.TlsSecret,
-            selected.Declaration.Documents.Select(item => item.Value).Order(StringComparer.Ordinal).ToArray(), [], false, false, services, routes);
+            selected.Declaration.Documents.Select(item => item.Value).Order(StringComparer.Ordinal).ToArray(), [], false, false, services, routes, projection.Selection);
         var priorOrigin = prior is null ? null : new NamedCompanionOrigin(prior.Uid, prior.Intent.Ownership, prior.Network,
             prior.Intent.Baseline.NamedServices?.SingleOrDefault(item => item.Role == change.Member)?.ExclusiveSelector,
             prior.Intent.Baseline.NamedIngresses?.SingleOrDefault(item => item.Role == change.Member)?.Routes);
@@ -202,7 +202,7 @@ internal static class NamedNetworkChanges
         var selector = observed.Proof.SelectorLabels;
         if ((selector is null) != (draft.Deployment.Projection.AdoptedSelector is null) ||
             selector is not null && KubernetesAdoptionPlanning.SelectorHash(selector) != draft.Deployment.Projection.AdoptedSelector ||
-            draft.Proof.SelectorLabels is { } expectedSelector && (selector is null || !expectedSelector.SequenceEqual(selector)))
+            draft.Proof.SelectorLabels is { } expectedSelector && (selector is null || !expectedSelector.WithComparers(StringComparer.Ordinal).SequenceEqual(selector.WithComparers(StringComparer.Ordinal))))
             throw new InvalidDataException("Observed Deployment selector differs.");
         var normalized = observed with
         {
@@ -219,10 +219,72 @@ internal static class NamedNetworkChanges
         return frozen;
     }
 
+    internal static async Task RequireServicesAsync(k8s.Kubernetes client, k8s.Models.V1Deployment deployment, DeploymentReceipt receipt,
+        WorkloadCompanionScope? scope, CancellationToken token, AdoptionTakeoverIntent? observed = null, string? observedUid = null)
+    {
+        if (scope is null) throw new InvalidDataException("Current Service inventory missing.");
+        var known = new Dictionary<string, SelectionService>(StringComparer.Ordinal);
+        var primary = deployment.Spec.Selector.MatchLabels.ToDictionary(StringComparer.Ordinal);
+        var generated = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [DeploymentIntents.OwnerKey] = receipt.Owner.ToString("N"),
+            [DeploymentIntents.ManagedKey] = receipt.ManagedWorkload.ToString("N")
+        };
+        var expected = receipt.Projection.Selection?.Selector ?? (IReadOnlyDictionary<string, string>)generated;
+        if (deployment.Spec.Selector.MatchExpressions is { Count: > 0 } ||
+            generated.Any(pair => !deployment.Spec.Template.Metadata.Labels.TryGetValue(pair.Key, out var value) || value != pair.Value) ||
+            (receipt.Projection.AdoptedSelector is { } hash ? KubernetesAdoptionPlanning.SelectorHash(primary) != hash :
+                expected.Count != primary.Count || expected.Any(pair => primary.GetValueOrDefault(pair.Key) != pair.Value)))
+            throw new InvalidDataException("Retained Deployment selector changed.");
+        foreach (var item in scope.Current.Where(item => item.Role.StartsWith("adopted-service:", StringComparison.Ordinal)))
+        {
+            var saved = JsonSerializer.Deserialize(item.Payload, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt)
+                ?? throw new InvalidDataException("Current Service receipt missing.");
+            var intent = saved.Intent;
+            var target = intent.Baseline.Objects.Single(member => member.Role == intent.Role);
+            if (saved.Retired || item.Retired || item.Role != "adopted-" + intent.Role || target.Kind != "Service" ||
+                item.ManagedIdentity != receipt.ManagedWorkload || intent.Ownership.Managed != item.ManagedIdentity ||
+                intent.Ownership.Owner != receipt.Owner || intent.Ownership.Generation != item.OriginGeneration ||
+                intent.Baseline.Provider != receipt.Binding || intent.Baseline.Namespace != receipt.Namespace ||
+                intent.Baseline.Objects.Single(member => member.Role == "deployment").Name != receipt.Name ||
+                target.Uid is not null && target.Uid != saved.Uid)
+                throw new InvalidDataException("Current Service identity differs.");
+            known.Add(intent.Role, new(target.Name, saved.Uid, null, Selector(intent.Baseline, intent.Role), intent.Ownership));
+        }
+        foreach (var update in scope.Pending.Where(item => item.RequiresHandoff && WorkloadAdoptionAction.Kind(item.Member) == "service"))
+        {
+            var delta = JsonSerializer.Deserialize(update.Delta.Json, NamedNetworkUpdateJson.Default.NamedNetworkLifecycle);
+            if (delta is not { Action: NamedNetworkAction.Create, Target.Action: AdoptionObjectAction.Adopt } ||
+                delta.Target.Role != update.Member || delta.Target.Name != update.TargetName || delta.Target.Uid is not { } uid || uid != update.TargetIdentity ||
+                delta.Deployment.Uid != receipt.Uid || delta.Deployment.Binding != receipt.Binding || delta.Deployment.ManagedWorkload != receipt.ManagedWorkload)
+                throw new InvalidDataException("Incoming Service identity differs.");
+            known.Add(update.Member, new(update.TargetName, uid, null, Selector(delta.Proof, update.Member), PendingAdopt: true));
+        }
+        if (observed is not null && WorkloadAdoptionAction.Kind(observed.Role) == "service")
+        {
+            var target = observed.Baseline.Objects.Single(member => member.Role == observed.Role);
+            if (observed.Lifecycle?.Action == NamedNetworkAction.Retire) known.Remove(observed.Role);
+            else if (observedUid is null || known.TryGetValue(observed.Role, out var previous) && previous.Uid != observedUid)
+                throw new InvalidDataException("Observed Service identity differs.");
+            else known[observed.Role] = new(target.Name, observedUid, null, Selector(observed.Baseline, observed.Role), observed.Ownership);
+        }
+        await NamedServiceExclusivity.RequireAsync(client, deployment, [primary, .. known.Values.Select(item => item.Selector)],
+            token, services: known.Values.ToArray());
+
+        IReadOnlyDictionary<string, string> Selector(KubernetesAdoptionProof proof, string role)
+        {
+            if (proof.NamedServices!.Single(item => item.Role == role).ExclusiveSelector is not { } distinct) return primary;
+            if (distinct.Keys.Any(DeploymentIntents.Reserved.Contains)) throw new InvalidDataException("Reserved Service selector.");
+            return distinct;
+        }
+    }
+
     internal static async Task<WorkloadCompanionUpdate[]> ObserveAsync(k8s.Kubernetes client, EffectiveWorkload workload,
-        WorkloadCompanionUpdate[] updates, WorkloadAcquisitionMode mode, CancellationToken token)
+        WorkloadCompanionUpdate[] updates, WorkloadAcquisitionMode mode, WorkloadUpdateObject[] current, CancellationToken token)
     {
         var result = new List<WorkloadCompanionUpdate>(updates.Length);
+        k8s.Models.V1Deployment? observed = null;
+        DeploymentReceipt? saved = null;
         var scope = workload.Placement.Declaration.Namespace;
         foreach (var update in updates)
         {
@@ -233,13 +295,15 @@ internal static class NamedNetworkChanges
             if (!KubernetesAdoptionOwnership.Confirmed(deployment.Metadata, scope, receipt.Name, receipt.Uid,
                 new(receipt.Owner, receipt.ManagedWorkload, receipt.TargetGeneration, receipt.Operation))) throw new InvalidDataException("Retained Deployment identity changed.");
             DeploymentObjects.Matches(DeploymentObjects.Read(deployment), receipt.Projection);
+            observed = deployment;
+            saved = receipt;
             if (scalar is not null)
             {
                 var live = await client.CoreV1.ReadNamespacedServiceAsync(scalar.Name, scope, cancellationToken: token);
                 var network = KubernetesAdoptionPlanning.ReadService(live, workload, scalar.OldDeclaration.Headless, scalar.OldDeclaration);
                 if (!KubernetesAdoptionOwnership.Confirmed(live.Metadata, scope, scalar.Name, scalar.Uid, scalar.PreviousOwnership) ||
                     !KubernetesAdoptionObjects.SameNetwork(network, scalar.Previous)) throw new InvalidDataException("Previous Service changed.");
-                await CheckSelector(live, deployment, scalar.ExclusiveSelector);
+                CheckSelector(live, deployment, scalar.ExclusiveSelector);
                 result.Add(update);
                 continue;
             }
@@ -252,7 +316,7 @@ internal static class NamedNetworkChanges
                 var labels = deployment.Spec.Selector.MatchLabels?.ToImmutableSortedDictionary(StringComparer.Ordinal)
                     ?? throw new InvalidDataException("Observed Deployment selector unavailable.");
                 if (labels.IsEmpty || KubernetesAdoptionPlanning.SelectorHash(labels) != selectorHash ||
-                    proof.SelectorLabels is { } expectedLabels && !expectedLabels.SequenceEqual(labels))
+                    proof.SelectorLabels is { } expectedLabels && !expectedLabels.WithComparers(StringComparer.Ordinal).SequenceEqual(labels))
                     throw new InvalidDataException("Observed Deployment selector differs.");
                 proof = proof with { SelectorLabels = labels };
             }
@@ -264,7 +328,7 @@ internal static class NamedNetworkChanges
                     if (mode != WorkloadAcquisitionMode.AdoptOrCreate) throw new InvalidDataException("Explicit companion adoption required.");
                     target = KubernetesAdoptionPlanning.Identity(live.Metadata, scope, target.Name, target.Role, target.Group, target.Kind);
                     var network = KubernetesAdoptionPlanning.ReadService(live, workload, delta.Service!.Headless, delta.Service);
-                    var selector = await CheckSelector(live, deployment, null, allowDifferent: true);
+                    var selector = CheckSelector(live, deployment, null, allowDifferent: true);
                     proof = proof with { NamedServices = proof.NamedServices!.Select(item => item.Role == target.Role ? new NamedServiceProof(target.Role, network, selector) : item).ToArray() };
                 }
                 else if (!acquisition)
@@ -272,7 +336,7 @@ internal static class NamedNetworkChanges
                     if (live is null || delta.Prior is null || !KubernetesAdoptionOwnership.Confirmed(live.Metadata, scope, target.Name, target.Uid!, delta.Prior.Ownership) ||
                         !KubernetesAdoptionObjects.SameNetwork(KubernetesAdoptionPlanning.ReadService(live, workload, delta.Service!.Headless, delta.Service), delta.Prior.Network!))
                         throw new InvalidDataException("Previous Service changed.");
-                    await CheckSelector(live, deployment, delta.Prior.ExclusiveSelector);
+                    CheckSelector(live, deployment, delta.Prior.ExclusiveSelector);
                 }
             }
             else if (target.Kind == "Ingress")
@@ -300,18 +364,19 @@ internal static class NamedNetworkChanges
                 RequiresHandoff = acquisition && target.Action == AdoptionObjectAction.Adopt
             });
         }
+        if (observed is not null) await RequireServicesAsync(client, observed, saved!, new(current, result.ToArray()), token);
         return result.ToArray();
 
-        async Task<System.Collections.Immutable.ImmutableSortedDictionary<string, string>?> CheckSelector(k8s.Models.V1Service service, k8s.Models.V1Deployment deployment,
+        static ImmutableSortedDictionary<string, string>? CheckSelector(k8s.Models.V1Service service, k8s.Models.V1Deployment deployment,
             System.Collections.Immutable.ImmutableSortedDictionary<string, string>? expected, bool allowDifferent = false)
         {
             var selector = service.Spec.Selector?.ToImmutableSortedDictionary(StringComparer.Ordinal) ?? throw new InvalidDataException("Service selector missing.");
             if (selector.IsEmpty || selector.Keys.Any(DeploymentIntents.Reserved.Contains) && expected is not null) throw new InvalidDataException("Service selector refused.");
             var baseline = deployment.Spec.Selector.MatchLabels.ToImmutableSortedDictionary(StringComparer.Ordinal);
-            if (expected is not null && !expected.SequenceEqual(selector) || expected is null && !allowDifferent && !baseline.SequenceEqual(selector))
+            if (expected is not null && !expected.WithComparers(StringComparer.Ordinal).SequenceEqual(selector) || expected is null && !allowDifferent && !baseline.SequenceEqual(selector))
                 throw new InvalidDataException("Service selector changed.");
             if (selector.SequenceEqual(baseline)) return null;
-            await NamedServiceExclusivity.RequireAsync(client, deployment, [selector], token);
+            if (selector.Keys.Any(DeploymentIntents.Reserved.Contains)) throw new InvalidDataException("Reserved Service selector.");
             return selector;
         }
         static async Task<T?> Optional<T>(Func<Task<T>> read) where T : class

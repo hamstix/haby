@@ -44,9 +44,30 @@ public sealed class InternalDeploymentPlacementTests
         Assert.Throws<InvalidDataException>(() => handler.Prepare(context));
     }
 
-    internal static InternalActionContext[] Contexts(bool distinct, bool collision = false, bool configured = false)
+    [Fact]
+    public void Same_plan_checks_selection_in_both_directions_even_when_only_one_peer_sets_a_selector()
+    {
+        var handler = new InternalDeploymentAction(new NoSecrets());
+        foreach (var reverse in new[] { false, true })
+        {
+            foreach (var context in Contexts(false, selectorOnWorker: reverse))
+                Assert.Equal("selector.overlap", Assert.Throws<WorkloadContractException>(() => handler.Prepare(context)).Code);
+            foreach (var context in Contexts(true, selectorOnWorker: reverse).Concat(Contexts(false, selectorOnWorker: reverse, peerLabel: "other")))
+                Assert.True(handler.Validate(context, handler.Prepare(context)));
+        }
+    }
+
+    internal static InternalActionContext[] Contexts(bool distinct, bool collision = false, bool configured = false,
+        bool? selectorOnWorker = null, string peerLabel = "orders")
     {
         var envelope = JsonNode.Parse("""{"applicationVersion":"v1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"orders"},"spec":{"components":{"api":{"workloads":{"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/app:v1"}}}}},"worker":{"workloads":{"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/worker:v1"}}}}}}}}}"""u8)!;
+        if (selectorOnWorker is { } reverse)
+        {
+            var components = envelope["manifest"]!["spec"]!["components"]!;
+            JsonNode Properties(string name) => components[name]!["workloads"]!["main"]!["properties"]!;
+            Properties(reverse ? "worker" : "api")["selector"] = new JsonObject { ["team"] = "orders" };
+            Properties(reverse ? "api" : "worker")["labels"] = new JsonObject { ["team"] = peerLabel };
+        }
         if (distinct) envelope["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["placementRef"] = "worker";
         if (collision) foreach (var component in new[] { "api", "worker" })
             envelope["manifest"]!["spec"]!["components"]![component]!["workloads"]!["main"]!["properties"]!["nameOverride"] = "shared";

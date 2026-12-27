@@ -21,19 +21,24 @@ for the installation. Detect those errors while the original still runs.
 ### Separate selection from ownership
 
 Use one typed Kubernetes Workload declaration for fresh Provision and Adopt.
-Support explicit user labels and a bounded nonempty equality selector.
-Apply the common user labels to Deployment metadata and the Pod template.
-Require every selector pair on the template. Use the same effective selector
-for new companion Services by default. Preserve independently named Services,
-their ports and compatible distinct selectors. No label name is hardcoded.
-Reject reserved or conflicting labels. Omission retains safe generated
-defaults on fresh installs and compatible immutable selectors on adoption.
+The optional `properties.selector` and `properties.labels` are equality maps.
+Each supplied map must be nonempty, with unique, nonempty keys and nonempty
+values. Apply the union to Deployment metadata and the Pod template. Count
+identical pairs once, reject conflicting values and allow at most 64 distinct
+user pairs in the union. Additional labels never widen the selector.
 
-For example, declare `app=orders` for the Deployment and Pods and select it
-from both Services. The final template and selectors omit `tier`. Reserve
-`haby.dev/owner` and `haby.dev/managed-workload` for Haby metadata on managed
-objects and the canonical template. An explicit selector need not include
-either. Retain the safe generated pair by default. A label never authorizes
+For example, `"selector": {"app": "orders"}` supplies the label on both
+objects even when `labels` is omitted. New companion Services use the same
+effective selector by default. Preserve independently named Services, their
+ports, routes and compatible distinct selectors. No label name is hardcoded.
+With labels alone or both maps omitted, retain the generated selector on
+fresh installs and the compatible immutable selector on adoption.
+
+Reserve exactly `haby.dev/owner`, `haby.dev/managed-workload`,
+`haby.dev/write-operation` and `haby.dev/target-generation` in both maps.
+Preserve system-managed metadata. The first two keys identify managed
+objects and the canonical Pod template and form the generated selector.
+An explicit selector need not include them. A label never authorizes
 takeover or configuration delivery. Verify exact ownership, UID and controller
 chains under [ADR-049](0049-kubernetes-object-ownership-and-uncertain-writes.md).
 
@@ -42,6 +47,40 @@ other controllers cannot claim the new template. Check Services, controllers
 including scaled-zero peers, ReplicaSets and Pods. Refuse incomplete, stale or
 ambiguous inventories. Preserve unrelated metadata. Never require widening or
 narrowing an existing compatible Service just to match the Deployment.
+
+### Keep the selector stable and update user labels (#458)
+
+For routine Adopt, omit `properties.selector` to keep the compatible live
+selector. Declare it explicitly when its exact value matters. Never silently
+adjust an explicit mismatch. For ordinary UPDATE, preserve the installed
+selector. Add, change or remove user labels through a new Application
+revision and the existing Plan, Commit and Execute path. A label required
+by the selector must remain on the Pod template. Preserve unrelated metadata
+and the Deployment UID. A Pod template change can trigger a rollout.
+
+Check the effective template against other controllers and Services at
+planning and again before writing. Refuse changes that break an intended
+route or select foreign Pods. Never recreate a Deployment for a label edit.
+
+For a proven immutable Deployment selector mismatch, return the optional
+typed `PlanningReply.reason` value `immutableSelectorMismatch`. Preserve
+`PlanInputUnavailable` for Adopt and `UnsupportedShape` for UPDATE. Omit
+the reason on success, missing evidence and unrelated failures. The CLI
+should explain how to correct the declaration and plan again. For Adopt,
+omit the selector or match the existing one. For UPDATE, keep the installed
+selector and put additional metadata in `labels`. Do not expose raw inputs
+or require a recovery command.
+
+### Removing a legacy selector key on Adopt (#459)
+
+Suppose a Deployment selects `app=orders,tier=backend` and both Services
+select only `app=orders`. Removing `tier` from `labels` alone cannot remove
+it from the selector. To drop that requirement, explicitly request
+`app=orders` and review the same-name replacement below. Verify that the
+broader selector excludes other workloads. If a Service still requires
+`tier=backend`, retain that Pod label or resolve the route separately before
+removing it. Show the resulting Pod labels and expected downtime before
+consent. Neither a mismatch nor a new revision authorizes deletion.
 
 ### Make the effective target inspectable before deletion
 

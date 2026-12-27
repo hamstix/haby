@@ -1,6 +1,14 @@
 {
   "type": "object",
   "properties": {
+    "labels": {
+      "description": "Deployment and Pod labels. Merge selector pairs, rejecting conflicts and more than 64 distinct keys.",
+      "$ref": "#/$defs/workloadLabels"
+    },
+    "selector": {
+      "description": "Immutable equality selector. Also supplies Deployment and Pod labels. Extra labels do not widen this selector.",
+      "$ref": "#/$defs/workloadLabels"
+    },
     "image": {
       "$ref": "#/$defs/image"
     },
@@ -299,6 +307,26 @@
   ],
   "additionalProperties": false,
   "$defs": {
+    "workloadLabels": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 64,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 253,
+        "pattern": "^([a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)*/)?[a-zA-Z0-9]([a-zA-Z0-9._-]{0,61}[a-zA-Z0-9])?$",
+        "not": {
+          "enum": ["haby.dev/owner", "haby.dev/managed-workload", "haby.dev/write-operation", "haby.dev/target-generation"]
+        }
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63,
+        "pattern": "^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$"
+      }
+    },
     "key": {
       "type": "object",
       "properties": {

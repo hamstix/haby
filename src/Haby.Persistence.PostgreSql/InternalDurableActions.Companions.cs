@@ -119,6 +119,20 @@ internal sealed partial class InternalDurableActions
             var current = await InternalGenerationAuthority.RequireStageReadAsync(db, source, token);
             await RequireRetainedPublicationAuthorityAsync(db, current, token);
             companions = await ReadConfirmedCompanionsAsync(db, current, token);
+            if (companions is not null)
+            {
+                var scopes = new Dictionary<Guid, WorkloadCompanionScope>();
+                for (var index = 0; index < companions.Count; index++)
+                {
+                    var (action, receipt) = companions[index];
+                    if (!scopes.TryGetValue(action.Context.ManagedIdentity, out var scope))
+                    {
+                        scope = (await WithServiceScopeAsync(db, action, token, current, complete: true)).Context.CompanionScope!;
+                        scopes.Add(action.Context.ManagedIdentity, scope);
+                    }
+                    companions[index] = (action with { Context = action.Context with { CompanionScope = scope } }, receipt);
+                }
+            }
         }
         if (companions is null) return false;
         var remaining = maximumCalls;

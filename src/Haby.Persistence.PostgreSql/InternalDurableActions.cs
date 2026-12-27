@@ -198,6 +198,11 @@ internal sealed partial class InternalDurableActions(
             if (!loaded.Handler.ObservationRecovery) return new(InternalActionOutcome.NotConfirmed, "manual-recovery-required");
             if (DeploymentExecutionScope.Current is not null && loaded.Operation.State == nameof(DurableOperationState.Dispatching))
             {
+                if (loaded.Context.CompanionUpdate is not null)
+                {
+                    await using var db = await contexts.CreateDbContextAsync(token);
+                    loaded = await WithServiceScopeAsync(db, loaded, token);
+                }
                 var seen = await loaded.Handler.ObserveAsync(loaded.Context, loaded.Intent.Payload, token);
                 return seen.Outcome == InternalActionOutcome.Confirmed
                     ? await PublishAsync(key, loaded, seen, true, token, actor, reuse, observeMarkedAttempt: true)
@@ -209,6 +214,7 @@ internal sealed partial class InternalDurableActions(
                 await DurableAggregateCompletion.LockAsync(db, loaded.Intent.DeploymentId, token);
                 loaded = await LoadAsync(db, key, token);
                 if (loaded.Operation.State == nameof(DurableOperationState.Succeeded)) return await TerminalAsync(db, loaded, token);
+                loaded = await WithServiceScopeAsync(db, loaded, token);
                 if (loaded.Operation.State == nameof(DurableOperationState.Dispatching))
                     _ = await DurableOperationTransitions.RecoverAsync(db, key, Now(), token, reuse);
                 token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
@@ -241,6 +247,8 @@ internal sealed partial class InternalDurableActions(
                 await DurableAggregateCompletion.LockAsync(db, loaded.Intent.DeploymentId, token);
                 var exact = await LoadAsync(db, key, token);
                 await RequireCurrentRuntimeAsync(db, exact.Context, token);
+                if (exact.Context.CompanionUpdate is not null)
+                    loaded = loaded with { Context = (await WithServiceScopeAsync(db, exact, token)).Context };
                 if (exact.Intent.Payload != loaded.Intent.Payload || !await DurableOperationTransitions.MarkerAsync(db, key,
                     loaded.Operation.CurrentAttemptId!.Value, Now(), token, reuse)) throw new InvalidDataException("Dispatch barrier refused.");
                 fault?.Invoke(InternalActionFault.BeforeMarkerCommit);
@@ -283,6 +291,7 @@ internal sealed partial class InternalDurableActions(
         await DurableAggregateCompletion.LockAsync(db, intent.DeploymentId, token);
         var exact = await LoadAsync(db, key, token);
         await RequireCurrentRuntimeAsync(db, exact.Context, token);
+        exact = await WithServiceScopeAsync(db, exact, token);
         if (exact.Intent.Payload != intent.Payload ||
             await DurableOperationTransitions.AdmitInternalActionAsync(db, key, Now(), token, actor, reuse) is not { } admitted)
             throw new InvalidDataException("Dispatch admission refused.");
@@ -394,7 +403,11 @@ internal sealed partial class InternalDurableActions(
     private async ValueTask<InternalActionResult> TerminalAsync(DurableOperationKey key, Loaded loaded, CancellationToken token)
     {
         InternalActionResult saved;
-        await using (var db = await contexts.CreateDbContextAsync(token)) saved = await TerminalAsync(db, loaded, token);
+        await using (var db = await contexts.CreateDbContextAsync(token))
+        {
+            saved = await TerminalAsync(db, loaded, token);
+            loaded = await WithServiceScopeAsync(db, loaded, token, replay: true);
+        }
         if (loaded.Handler.EstablishesIdentity)
         {
             // A saved confirmation does not authorize replacement of a missing/replaced managed object.

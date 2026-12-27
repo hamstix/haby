@@ -677,6 +677,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                     graph = graph.WithRetirement(await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, null, selected, cancellationToken));
                 }
             }
+            catch (WorkloadUpdateRefusedException error) when (error.Reason == WorkloadUpdateRefusal.ImmutableSelectorMismatch)
+            { return new(DurablePlanStatus.PlanInputUnavailable) { UpdateRefusal = error.Reason }; }
             catch (Exception error) when (error is InvalidDataException or ArgumentException or InvalidOperationException)
             { return new(DurablePlanStatus.PlanInputUnavailable); }
         }
@@ -696,7 +698,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                         var members = inventory.Document.Members.Select(member =>
                         {
                             var index = prepared.FindIndex(item => item.Context.ManagedIdentity == member.ManagedIdentity);
-                            return index < 0 ? member : member with { CompanionUpdates = observed[index] };
+                            return index < 0 || prepared[index].Updates.Length == 0 ? member : member with { CompanionUpdates = observed[index] };
                         }).ToArray();
                         inventory = new(inventory.Document with { Members = members });
                         var currentOwner = await RebindInstalledAsync(withConnections: true);

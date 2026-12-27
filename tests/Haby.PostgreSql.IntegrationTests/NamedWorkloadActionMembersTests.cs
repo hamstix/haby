@@ -189,6 +189,30 @@ public sealed partial class DurableDeploymentPlanningTests
                 await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
                 using var channel = GrpcChannel.ForAddress(host.Urls.Single());
                 var client = OperatorTestCredentials.Client(channel);
+                if (imageAfterRetirement && !driftBeforeImage)
+                {
+                    var mismatch = manifest!.DeepClone();
+                    mismatch["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["selector"] =
+                        new JsonObject { ["app"] = "other" };
+                    var changed = await ImportUpdate(services, mismatch, "adopt-selector");
+                    foreach (var existingDeployment in new[] { false, true })
+                    {
+                        network.ShowUnmanagedDeployment(existingDeployment);
+                        var refusal = await client.CreatePlanAsync(new()
+                        {
+                            EnvironmentId = environmentKey,
+                            Reference = new() { ApplicationRecordId = changed.ApplicationRecordId.ToString(), RevisionNumber = changed.RevisionNumber.Value },
+                            Precondition = PlanningPrecondition.ExpectedAbsence,
+                            Acquisitions = new() { Workloads = new() { Mode = Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate } }
+                        });
+                        Assert.Equal(PlanningStatus.PlanInputUnavailable, refusal.Status);
+                        Assert.Null(refusal.Plan);
+                        Assert.Equal(existingDeployment, refusal.HasReason);
+                        if (existingDeployment) Assert.Equal(PlanningReason.ImmutableSelectorMismatch, refusal.Reason);
+                        Assert.Empty(network.Writes);
+                    }
+                    network.ShowUnmanagedDeployment(false);
+                }
                 var planned = await client.CreatePlanAsync(new()
                 {
                     EnvironmentId = environmentKey,
@@ -884,7 +908,11 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(CommitStatus.Committed, accepted.Status);
             var generation = new GenerationRequest { DeploymentId = request.DeploymentId, Generation = accepted.Commit.Generation };
             Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await resumed.ExecuteGenerationAsync(generation)).Status);
+            audit.Phase = "Submit";
+            audit.MinimumGeneration = 1;
             Assert.Equal("stopped", (await resumed.SubmitGenerationAsync(generation)).Outcome);
+            audit.MinimumGeneration = 0;
+            Console.WriteLine($"Membership Submit: {audit.Totals}; {audit.RowSummary}; outside={audit.Outside}.");
             await using var imageHost = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(imageHost);
             using var imageChannel = GrpcChannel.ForAddress(imageHost.Urls.Single());
@@ -967,6 +995,83 @@ public sealed partial class DurableDeploymentPlanningTests
                 row.DeploymentId == source.DeploymentId && row.Generation == source.Generation - 1);
             await Assert.ThrowsAsync<InvalidDataException>(() =>
                 PostgreSqlDurableDeploymentPlanner.CurrentCompanionObjectsAsync(exact, prior, roster, original, default));
+            await snapshot.RollbackAsync();
+
+            var expectedGeneration = imageGeneration.Generation;
+            var writes = initialEffects + 3;
+            async Task<PlanningReply> LabelPlan(string version)
+            {
+                var revision = await ImportUpdate(catalog, manifest, version);
+                var priorCount = audit.CommandsFor("Plan");
+                audit.Phase = "Plan";
+                audit.MinimumGeneration = 1;
+                var reply = await resumed.CreatePlanAsync(new()
+                {
+                    EnvironmentId = environmentKey,
+                    Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
+                    Precondition = PlanningPrecondition.ExpectedGeneration,
+                    ExpectedGeneration = expectedGeneration
+                });
+                audit.MinimumGeneration = 0;
+                Console.WriteLine($"Label Plan {version}: commands={audit.CommandsFor("Plan") - priorCount}, outside={audit.Outside}.");
+                return reply;
+            }
+            properties["selector"] = new JsonObject { ["team"] = "different" };
+            var mismatch = await LabelPlan("selector-mismatch");
+            Assert.Equal(PlanningStatus.UnsupportedShape, mismatch.Status);
+            Assert.Equal(PlanningReason.ImmutableSelectorMismatch, mismatch.Reason);
+            Assert.Null(mismatch.Plan);
+            properties.AsObject().Remove("selector");
+            properties["labels"] = new JsonObject { ["team"] = "taken" };
+            network.ForeignTeam = true;
+            var overlap = await LabelPlan("selector-conflict");
+            Assert.Equal(PlanningStatus.PlanInputUnavailable, overlap.Status);
+            Assert.False(overlap.HasReason);
+            network.ForeignTeam = false;
+            foreach (var team in new string?[] { "red", "blue", null, "taken" })
+            {
+                if (team is null) properties.AsObject().Remove("labels");
+                else properties["labels"] = new JsonObject { ["team"] = team };
+                var version = "labels-" + (team ?? "removed");
+                var labelPlan = await LabelPlan(version);
+                Assert.Equal(PlanningStatus.Planned, labelPlan.Status);
+                Assert.False(labelPlan.HasReason);
+                Assert.Empty(labelPlan.Plan.WorkloadCompanions);
+                var labelCommit = await resumed.CommitPlanAsync(new() { PlanId = labelPlan.Plan.PlanId });
+                Assert.Equal(CommitStatus.Committed, labelCommit.Status);
+                expectedGeneration = labelCommit.Commit.Generation;
+                var edit = new GenerationRequest { DeploymentId = generation.DeploymentId, Generation = expectedGeneration };
+                Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await resumed.ExecuteGenerationAsync(edit)).Status);
+                Assert.Equal(writes, network.Writes.Values.Sum());
+                network.LabelEdit = true;
+                network.ForeignTeam = team == "taken";
+                var beforeSubmit = audit.CommandsFor("Submit");
+                audit.Phase = "Submit";
+                audit.MinimumGeneration = 1;
+                var submittedLabel = await resumed.SubmitGenerationAsync(edit);
+                audit.MinimumGeneration = 0;
+                Console.WriteLine($"Label Submit {version}: commands={audit.CommandsFor("Submit") - beforeSubmit}, outside={audit.Outside}.");
+                if (team == "taken")
+                {
+                    Assert.Equal("stopped", submittedLabel.Outcome);
+                    Assert.Equal(writes, network.Writes.Values.Sum());
+                    Assert.Null(network.Team);
+                    Assert.Equal(expectedGeneration - 1, (await verify.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                    Console.WriteLine($"Cumulative membership and label observations: {audit.RowSummary}.");
+                    break;
+                }
+                Assert.True(submittedLabel.Outcome == "submitted", submittedLabel.Outcome + "/" + submittedLabel.Reason);
+                Assert.Equal(++writes, network.Writes.Values.Sum());
+                Assert.Equal(team, network.Team);
+                Assert.Equal(team, (string?)JsonNode.Parse(network.DeploymentTemplate!)!["metadata"]!["labels"]!["team"]);
+                Assert.Equal("installed-api-uid", network.DeploymentUid);
+                Assert.Equal("primary-original", network.PrimaryUid);
+                network.RetireOldImageRecipients();
+                var ready = await resumed.WaitGenerationAsync(new() { DeploymentId = edit.DeploymentId, Generation = expectedGeneration, RequestId = version });
+                Assert.True(ready.CurrentApplied, ready.Outcome + "/" + ready.CompletionReason);
+                Assert.Equal("submitted", (await resumed.SubmitGenerationAsync(edit)).Outcome);
+                Assert.Equal(writes, network.Writes.Values.Sum());
+            }
             return;
         }
         properties["services"]!["primary"]!["ports"]!["http-local"]!["port"] = 81;
@@ -1011,7 +1116,11 @@ public sealed partial class DurableDeploymentPlanningTests
             await Deliver(recovery, 2, denied: true);
             return;
         }
+        audit.Phase = "Submit";
+        audit.MinimumGeneration = 1;
         var firstUpdate = await resumed.SubmitGenerationAsync(successor);
+        audit.MinimumGeneration = 0;
+        Console.WriteLine($"Service transition Submit: {audit.Totals}; {audit.RowSummary}; outside={audit.Outside}.");
         Assert.True(firstUpdate.Outcome == "stopped" && network.Writes.Values.Sum() == initialEffects + 1, firstUpdate.Outcome + "/" + firstUpdate.Reason);
         Assert.Equal(81, network.PrimaryPort);
         Assert.Equal(template, network.DeploymentTemplate);
@@ -1115,6 +1224,16 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.True(network.HasService("metrics"));
             Assert.False(network.HasService("grpc-discovery"));
             Assert.True(network.HasService("http-discovery"));
+            // A saved CREATE cannot excuse the missing sibling while its retirement
+            // is still uncertain. Re-observe the completed member without re-sending.
+            var created = await current.ActionIntents.AsNoTracking().SingleAsync(item => item.Generation == membershipRequest.Generation &&
+                item.ActionMember == "service:metrics");
+            var createdKey = new DurableOperationKey(ApplicationDeploymentId.Parse(created.DeploymentId.ToString()),
+                DeploymentGeneration.Create(created.Generation), OperationId.Create(created.OperationId));
+            var replay = await updateHost.Services.GetRequiredService<InternalDurableActions>().ExecuteCoreAsync(createdKey, true, default);
+            Assert.Equal(InternalActionOutcome.Refused, replay.Outcome);
+            Assert.Equal("managed-object-conflict", replay.Code);
+            Assert.Equal(initialEffects + 4, network.Writes.Values.Sum());
             await using var retireHost = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
             await OperatorTestCredentials.StartWithIssuedOperatorAsync(retireHost);
             using var retireChannel = GrpcChannel.ForAddress(retireHost.Urls.Single());
@@ -1130,6 +1249,11 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.True(membershipFinal.Outcome == "submitted", membershipFinal.Outcome + "/" + membershipFinal.Reason);
             var membershipApplied = await finalClient.WaitGenerationAsync(new() { DeploymentId = membershipRequest.DeploymentId, Generation = membershipRequest.Generation, RequestId = "named-membership-retire" });
             Assert.True(membershipApplied.CurrentApplied, membershipApplied.Outcome + "/" + membershipApplied.CompletionReason);
+            // The old action no longer has dispatch authority after publication.
+            // Exact public Submit replay below must still return its saved result.
+            var expired = await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await finalHost.Services.GetRequiredService<InternalDurableActions>().ExecuteCoreAsync(createdKey, true, default));
+            Assert.Equal("Update baseline authority mismatch.", expired.Message);
             Assert.Equal(initialEffects + 5, network.Writes.Values.Sum());
             Assert.Equal(template, network.DeploymentTemplate);
             Assert.Equal("primary-original", network.PrimaryUid);
@@ -1141,6 +1265,7 @@ public sealed partial class DurableDeploymentPlanningTests
             Assert.Equal(initialEffects + 5, network.Writes.Values.Sum());
             Assert.Equal(membershipRequest.Generation, (await current.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
 
+            network.AddExtraService();
             services["extra"] = JsonNode.Parse("""{"type":"Headless","ports":{"http":{"port":5005}}}"""u8);
             var adoptionRevision = await ImportUpdate(catalogServices, manifest, "named-network-adopt-successor");
             var adoptionRequest = new CreatePlanRequest
@@ -1367,7 +1492,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 """u8)!.AsObject(),
             [Core + "/installed-api-grpc-discovery"] = null,
             [Core + "/installed-api-metrics"] = null,
-            [Core + "/installed-api-extra"] = JsonNode.Parse("""{"apiVersion":"v1","kind":"Service","metadata":{"name":"installed-api-extra","namespace":"test","uid":"extra-original","resourceVersion":"1"},"spec":{"clusterIP":"None","clusterIPs":["None"],"selector":{"app":"installed"},"ports":[{"name":"http","port":5005,"targetPort":"http"}]}}"""u8)!.AsObject(),
+            [Core + "/installed-api-extra"] = null,
             [Apps + "/installed-api"] = null,
             [Ingresses + "/installed-api-external"] = null,
             [Ingresses + "/installed-api-fresh"] = null,
@@ -1416,6 +1541,14 @@ public sealed partial class DurableDeploymentPlanningTests
         private JsonNode? olderImageTemplate;
         internal int ExpectedImageUpdates { get; init; } = 1;
         private bool keepOldImageRecipients;
+        internal void ShowUnmanagedDeployment(bool present) => objects[Apps + "/installed-api"] = !present ? null : JsonNode.Parse("""
+            {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"installed-api","namespace":"test","uid":"unmanaged","resourceVersion":"1"},
+             "spec":{"replicas":0,"selector":{"matchLabels":{"app":"installed"}},
+              "template":{"metadata":{"labels":{"app":"installed"}},"spec":{"containers":[{"name":"app","image":"registry.example/app:v1"}]}}}}
+            """u8)!.AsObject();
+        internal bool ForeignTeam { get; set; }
+        internal bool LabelEdit { get; set; }
+        internal string? Team => (string?)objects[Apps + "/installed-api"]!["metadata"]!["labels"]!["team"];
         internal string? DeploymentUid => (string?)objects[Apps + "/installed-api"]?["metadata"]?["uid"];
         internal void SetDeploymentUid(string uid) => objects[Apps + "/installed-api"]!["metadata"]!["uid"] = uid;
         internal void SetDeploymentImage(string image) => objects[Apps + "/installed-api"]!["spec"]!["template"]!["spec"]!["containers"]![0]!["image"] = image;
@@ -1436,6 +1569,7 @@ public sealed partial class DurableDeploymentPlanningTests
         internal string? PrimaryAddress => (string?)objects[Core + "/installed-api-primary"]?["spec"]?["clusterIP"];
         internal void ChangePrimaryPort(int number) => objects[Core + "/installed-api-primary"]!["spec"]!["ports"]![0]!["port"] = number;
         internal string? ExtraUid => (string?)objects[Core + "/installed-api-extra"]?["metadata"]?["uid"];
+        internal void AddExtraService() => objects[Core + "/installed-api-extra"] = JsonNode.Parse("""{"apiVersion":"v1","kind":"Service","metadata":{"name":"installed-api-extra","namespace":"test","uid":"extra-original","resourceVersion":"1"},"spec":{"clusterIP":"None","clusterIPs":["None"],"selector":{"app":"installed"},"ports":[{"name":"http","port":5005,"targetPort":"http"}]}}"""u8)!.AsObject();
         internal void SetExtraForeign(bool value) => objects[Core + "/installed-api-extra"]!["metadata"]!["labels"] = value ? new JsonObject { ["haby.dev/owner"] = "foreign" } : null;
         internal bool HasService(string key) => objects[Core + "/installed-api-" + key] is not null;
         internal string? TelemetryProtocol => (string?)objects[Core + "/installed-api-primary"]!["spec"]!["ports"]!.AsArray().Single(item => (string?)item!["name"] == "telemetry")!["protocol"];
@@ -1537,9 +1671,11 @@ public sealed partial class DurableDeploymentPlanningTests
                 await context.Response.WriteAsync(current?.ToJsonString() ?? """{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}""");
                 return true;
             }
-            if (HttpMethods.IsGet(context.Request.Method) && path == Ingresses)
+            if (HttpMethods.IsGet(context.Request.Method) && path is Ingresses or Core)
             {
-                var items = new JsonArray(objects.Where(item => item.Key.StartsWith(Ingresses + "/", StringComparison.Ordinal) && item.Value is not null).Select(item => item.Value!.DeepClone()).ToArray());
+                var items = new JsonArray(objects.Where(item => item.Key.StartsWith(path + "/", StringComparison.Ordinal) && item.Value is not null).Select(item => item.Value!.DeepClone()).ToArray());
+                if (path == Core && ForeignTeam)
+                    items.Add(JsonNode.Parse("""{"metadata":{"namespace":"test","name":"foreign","uid":"foreign-uid"},"spec":{"selector":{"team":"taken"}}}"""u8));
                 await context.Response.WriteAsync(new JsonObject { ["metadata"] = new JsonObject { ["resourceVersion"] = "5" }, ["items"] = items }.ToJsonString());
                 return true;
             }
@@ -1560,7 +1696,7 @@ public sealed partial class DurableDeploymentPlanningTests
                 using var input = new StreamReader(context.Request.Body);
                 var patch = JsonNode.Parse(await input.ReadToEndAsync())!.AsArray();
                 var ports = deployment["spec"]!["template"]!["spec"]!["containers"]![0]!["ports"]!.AsArray();
-                Assert.Equal(6 + 3 * ports.Count, patch.Count);
+                Assert.Equal((LabelEdit ? 7 : 6) + 3 * ports.Count, patch.Count);
                 Assert.Equal("/metadata/uid", (string?)patch[0]!["path"]);
                 Assert.Equal((string?)deployment["metadata"]!["uid"], (string?)patch[0]!["value"]);
                 Assert.Equal("/metadata/resourceVersion", (string?)patch[1]!["path"]);
@@ -1570,13 +1706,27 @@ public sealed partial class DurableDeploymentPlanningTests
                 previousImageTemplate = deployment["spec"]!["template"]!.DeepClone();
                 keepOldImageRecipients = true;
                 var container = deployment["spec"]!["template"]!["spec"]!["containers"]![0]!;
-                var imageIndex = 3;
-                Assert.Equal("/spec/template/spec/containers/0/image", (string?)patch[imageIndex]!["path"]);
-                Assert.Equal(ExpectedUpdatedImage, (string?)patch[imageIndex]!["value"]);
-                container["image"] = patch[imageIndex]!["value"]!.DeepClone();
-                foreach (var operation in patch.Skip(imageIndex + 1))
+                if (!LabelEdit)
+                {
+                    Assert.Equal("/spec/template/spec/containers/0/image", (string?)patch[3]!["path"]);
+                    Assert.Equal(ExpectedUpdatedImage, (string?)patch[3]!["value"]);
+                    container["image"] = patch[3]!["value"]!.DeepClone();
+                }
+                foreach (var operation in patch.Skip(LabelEdit ? 3 : 4))
                 {
                     var pathParts = ((string)operation!["path"]!).Split('/');
+                    if (LabelEdit && pathParts[^1] == "team")
+                    {
+                        Assert.Contains((string?)operation["path"], new[] { "/metadata/labels/team", "/spec/template/metadata/labels/team" });
+                        var labels = (pathParts[1] == "spec" ? deployment["spec"]!["template"]! : deployment)["metadata"]!["labels"]!.AsObject();
+                        if ((string?)operation["op"] == "remove") Assert.True(labels.Remove("team"));
+                        else
+                        {
+                            Assert.Equal(labels.ContainsKey("team") ? "replace" : "add", (string?)operation["op"]);
+                            labels["team"] = operation["value"]!.DeepClone();
+                        }
+                        continue;
+                    }
                     if (pathParts[1] == "spec")
                     {
                         Assert.Equal(new[] { "", "spec", "template", "spec", "containers", "0", "ports" }, pathParts.Take(7));
@@ -1592,7 +1742,7 @@ public sealed partial class DurableDeploymentPlanningTests
                     Assert.Contains(annotation, new[] { DeploymentIntents.OperationKey, DeploymentIntents.GenerationKey });
                     deployment["metadata"]!["annotations"]![annotation] = operation["value"]!.DeepClone();
                 }
-                Assert.InRange(Writes[path], 1, ExpectedImageUpdates);
+                Assert.InRange(Writes[path], 1, LabelEdit ? 4 : ExpectedImageUpdates);
                 Writes[path]++;
                 deployment["metadata"]!["resourceVersion"] = Writes[path].ToString(System.Globalization.CultureInfo.InvariantCulture);
                 deployment["metadata"]!["generation"] = Writes[path];

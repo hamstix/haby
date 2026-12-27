@@ -646,12 +646,17 @@ message AcquisitionModeRefusal {
   string resource_id = 1;
   bool reference_available = 2;
 }
+enum PlanningReason {
+  PLANNING_REASON_UNSPECIFIED = 0;
+  PLANNING_REASON_IMMUTABLE_SELECTOR_MISMATCH = 1;
+}
 message PlanningReply {
   PlanningStatus status = 1;
   reserved 2; // Obsolete ChangeSet reply.
   DurablePlanSummary plan = 3;
   repeated string configuration_error_codes = 4;
   AcquisitionModeRefusal acquisition_mode_refusal = 5;
+  optional PlanningReason reason = 6;
 }
 
 // No caller-supplied actor or implicit Plan selection.

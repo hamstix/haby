@@ -18,11 +18,12 @@ Strings are ordinal, without trimming, expansion, templating or conversion.
 | Location | Fields, types and bounds | Required, defaults and semantics |
 | --- | --- | --- |
 | Core Workload | type, providerRef, placementRef, properties | Exact type kubernetes.workload/v1alpha1; providerRef required; placementRef optional local ID; obsolete profile refuses. |
-| Workload properties | image, containerName, nameOverride, ports, env, probes, volumes, mounts, services, ingresses, routes, configuration, overrides | image required; containerName defaults app; other fields optional; one Deployment/main container only. |
+| Workload properties | image, containerName, nameOverride, labels, selector, ports, env, probes, volumes, mounts, services, ingresses, routes, configuration, overrides | image required; containerName defaults app; other fields optional; one Deployment/main container only. |
 | image composed | name (1..128 lower-case repository path), tag (1..128), tagFrom | name and exactly one of tag or tagFrom=applicationVersion. No repository alias. |
 | image complete | reference (1..512) | Exclusive with name/tag/tagFrom; explicit registry/path and tag or sha256 digest required. |
 | containerName | DNS label, 1..63 | Independent of image and object name; future managed rename refuses. |
 | nameOverride | DNS subdomain, 1..253 | Replaces applicationId-componentId-workloadId completely; no truncation/hash/random fallback. Validate every selected kind separately. |
+| Workload properties.labels and properties.selector | optional equality maps | Each supplied map contains 1..64 unique keys with nonempty string values. The union contains at most 64 distinct keys. |
 | Workload properties.ports / Placement spec.ports | map, 0..32 named entries | Names 1..15 lower-case labels starting with a letter, without adjacent hyphens; each port has containerPort integer 1..65535 and optional protocol TCP/UDP (default TCP). |
 | env | map, 0..128 variable names | Name [A-Za-z_][A-Za-z0-9_]*, max 128. Each value is exactly one of value string (0..4096), configMapKey or secretKey. |
 | key reference | name, key, optional | Existing DNS-subdomain name; key 1..253 [A-Za-z0-9._-], excluding dot, dot-dot and every leading double dot; optional boolean defaults false. No ownership or envFrom. |
@@ -57,6 +58,51 @@ Strings are ordinal, without trimming, expansion, templating or conversion.
 | memory | positive integer with optional Ki/Mi/Gi/Ti suffix | <= 1 PiB exact bytes; no decimal/double rounding. |
 | service/headlessService | enabled boolean | Default disabled independently; if enabled use all effective named ports, service port equals containerPort. Ordinary Service is ClusterIP. Both may coexist. |
 | ingress | enabled, className, domain, tlsSecret | enabled required; disabled forbids other fields. Enabled requires className DNS-subdomain and domain DNS hostname; optional existing TLS Secret. Whole policy replacement. Requires ordinary Service and nonempty valid routes; host = hostLabel.domain. No wildcard/template/annotations/shared routing. |
+
+## Workload labels and selection (#458)
+
+To select Pods with a single label, set these Workload properties.
+
+```json
+{
+  "image": {"reference": "registry.example/orders:v1"},
+  "selector": {"app": "orders"},
+  "labels": {"example.org/team": "shipping"}
+}
+```
+
+The Deployment and its Pod template get both user labels. The Deployment and
+new companion Services select only `app=orders`. Omit `labels` to apply just
+the selector pairs alongside ownership metadata. Repeating an identical pair
+in both maps counts once. Different values for the same key refuse admission.
+With only `labels` or neither map, fresh Deployments use the generated pair
+and adoption retains the compatible existing immutable selector.
+
+Keys are at most 253 characters including any lowercase DNS prefix and slash.
+The key name after the optional prefix and each value are 1..63 characters,
+start and end with ASCII letters or digits, and may also contain dots,
+underscores and hyphens internally. Both maps reserve exactly `haby.dev/owner`,
+`haby.dev/managed-workload`, `haby.dev/write-operation` and
+`haby.dev/target-generation`. Haby sets the first two as labels on managed
+objects and the canonical Pod template. Adding them during adoption triggers
+a rollout even when the image stays the same. Labels alone never establish
+ownership or authorize configuration delivery.
+
+For routine Adopt, omit `selector` to preserve the compatible live selector.
+If you declare it, match the installed Deployment selector exactly. For
+ordinary UPDATE, keep the selector unchanged and edit only `labels` in a new
+Application revision. Run the existing Plan, Commit and Execute flow. Adding,
+changing or removing a declared label updates both metadata maps in place
+and may roll the Pods. The Deployment keeps its UID, unrelated metadata
+and any Pod labels required by its selector. A conflicting existing label,
+a broken Service route or an overlapping peer stops the change. Plan and
+the pre-write check both evaluate the resulting template.
+
+For a proven Deployment selector mismatch, `plan create` returns the JSON
+reason `immutableSelectorMismatch` with `planInputUnavailable` for Adopt or
+`unsupportedShape` for UPDATE. Correct the declaration and plan again.
+Other failures, including incomplete discovery, do not imply a selector
+mismatch. Neither operation recreates the Deployment.
 
 ## Named network objects (#423)
 
@@ -95,13 +141,19 @@ Named object's default physical name is the resolved Deployment name followed by
 required physical name in the same Placement namespace. It confers no ownership
 or permission. Each name is validated independently and collisions refuse.
 
-Create and explicit AdoptOrCreate use exact named observations. A compatible
-non-identical Service selector requires complete bounded namespace evidence and
-permissions to list Deployments, ReplicaSets, Pods, StatefulSets, DaemonSets,
-Jobs, CronJobs and ReplicationControllers. The intended template must satisfy the
-selector and matching Pods must belong to its Deployment through ReplicaSets.
-Competing controllers, incomplete results, denied reads and changed evidence
-refuse. Existing selectors and assigned Service network identity are preserved.
+Create and explicit AdoptOrCreate use exact named observations. When you
+supply labels or a selector, retain an existing Deployment selector, or
+change named network objects on an existing Deployment, grant
+permission to list Services, Deployments, ReplicaSets, Pods, StatefulSets,
+DaemonSets, Jobs, CronJobs and ReplicationControllers in the namespace.
+This includes Workloads without Services. Each list must be complete within
+512 entries and 4 MiB. Every Service selector must match the intended Pod
+template. Haby checks both directions, including other planned Workloads,
+controllers at zero replicas and existing Services that would select these
+Pods. A matching Pod must belong to the Deployment through its ReplicaSet.
+A name or ownership label alone cannot establish identity. Missing, denied,
+ambiguous or stale evidence stops the operation. Existing selectors and
+assigned Service network identity are preserved.
 NodePort remains limited to the previous singleton adoption contract; named
 Services support ClusterIP and headless only.
 

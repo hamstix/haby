@@ -7,6 +7,34 @@ namespace Haby.Cli.Tests;
 public sealed class CliPlanningPresentationTests
 {
     [Fact]
+    public void Immutable_selector_reason_is_optional_and_exclusive_to_proven_planning_refusals()
+    {
+        foreach (var status in new[] { PlanningStatus.PlanInputUnavailable, PlanningStatus.UnsupportedShape })
+        {
+            var reply = PlanningReply.Parser.ParseFrom(new byte[] { 48, 1 });
+            reply.Status = status;
+            using var json = new StringWriter();
+            using var text = new StringWriter();
+            Assert.Equal(1, new CliJsonPresenter(json).PrintPlanning("plan create", reply));
+            Assert.Equal(1, new CliTextPresenter(text).PrintPlanning("plan create", reply));
+            Assert.Contains("immutableSelectorMismatch", json.ToString());
+            Assert.Contains(status == PlanningStatus.PlanInputUnavailable ? "omit" : "labels", text.ToString());
+            Assert.Contains("plan again", text.ToString());
+            reply.Status = PlanningStatus.Planned;
+            Assert.Throws<InvalidDataException>(() => PlanningPresentation.Exit("plan create", reply));
+        }
+        foreach (var reason in new byte[] { 0, 2 })
+        {
+            var unknown = PlanningReply.Parser.ParseFrom(new byte[] { 48, reason });
+            unknown.Status = PlanningStatus.UnsupportedShape;
+            Assert.Throws<InvalidDataException>(() => PlanningPresentation.Exit("plan create", unknown));
+        }
+        using var generic = new StringWriter();
+        new CliJsonPresenter(generic).PrintPlanning("plan create", new() { Status = PlanningStatus.UnsupportedShape });
+        Assert.DoesNotContain("\"reason\"", generic.ToString());
+    }
+
+    [Fact]
     public void Current_secret_reference_refusal_has_safe_text_generated_JSON_and_rejection_exit()
     {
         var reply = new PlanningReply

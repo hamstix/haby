@@ -38,7 +38,7 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
         "haby.kubernetes.adoption-takeover-intent/v1", "haby.kubernetes.adoption-takeover-receipt/v1");
     public bool ObservationRecovery => true;
     public string AdoptionEffectRole => role;
-    public int CompanionObservationCalls(InternalActionContext context) => 11 + (context.CompanionUpdate?.Dependencies?.Length ?? 0);
+    public int CompanionObservationCalls(InternalActionContext context) => 12 + (context.CompanionUpdate?.Dependencies?.Length ?? 0);
 
     public InternalManagedTarget ManagedTarget(InternalActionContext context) => RuntimeIdentityCodec.Target(InternalDeploymentAction.Resolve(context));
 
@@ -157,6 +157,7 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
                     target.Action == AdoptionObjectAction.Adopt && target.Uid is not { Length: > 0 and <= 128 };
             }))
             throw new InvalidDataException("Frozen adoption object roster differs.");
+        KubernetesAdoptionPlanning.ValidateSelection(workload, baseline);
         KubernetesAdoptionPlanning.ValidateNamedProof(workload, baseline);
         return baseline;
     }
@@ -239,7 +240,7 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
             var configuration = new KubernetesProviderConfigurationCodec().DecodeTyped(context.Configuration.PayloadJson);
             using var access = fixture is null
                 ? await KubernetesClientFactory.CreateAccess(context.Provider.Environment, configuration, secrets, budget.Token,
-                    handlers: baseline.NamedServices is null ? [] : [new BoundedRecipientResponse(NamedServiceExclusivity.MaximumResponseBytes)])
+                    handlers: [new BoundedRecipientResponse(NamedServiceExclusivity.MaximumResponseBytes)])
                 : await fixture(budget.Token);
             var client = access.Client;
             var (metadata, network) = role switch
@@ -285,7 +286,8 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
                     throw new InvalidDataException("Required creation name occupied.");
                 }
                 catch (HttpOperationException error) when (error.Response?.StatusCode == HttpStatusCode.NotFound) { }
-                await KubernetesAdoptionObjects.RequireExclusivityAsync(client, baseline, budget.Token);
+                await KubernetesAdoptionObjects.RequireExclusivityAsync(client, baseline, budget.Token,
+                    receipts: context.AdoptionReceipts, effect: intent);
                 budget.Token.ThrowIfCancellationRequested();
                 dispatched = true;
                 var created = await create();
@@ -295,7 +297,10 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
             {
                 var current = await read();
                 var network = validate(current);
-                await KubernetesAdoptionObjects.RequireExclusivityAsync(client, baseline, budget.Token);
+                if (observe && !KubernetesAdoptionOwnership.Confirmed(current.Metadata, scope, target.Name,
+                    target.Uid ?? current.Metadata.Uid, intent.Ownership)) return (current.Metadata, network);
+                await KubernetesAdoptionObjects.RequireExclusivityAsync(client, baseline, budget.Token,
+                    receipts: context.AdoptionReceipts, effect: intent, current: current.Metadata);
                 if (observe) return (current.Metadata, network);
                 var ops = KubernetesAdoptionOwnership.Takeover(current.Metadata, scope, target.Name, target.Uid!, intent.Ownership);
                 budget.Token.ThrowIfCancellationRequested();
@@ -338,8 +343,8 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
                 new(delta.Deployment.Owner, delta.Deployment.ManagedWorkload, delta.Deployment.TargetGeneration, delta.Deployment.Operation)))
                 throw new InvalidDataException("Retained Deployment identity changed.");
             DeploymentObjects.Matches(DeploymentObjects.Read(deployment), delta.Deployment.Projection);
-            var exclusive = delta.Action == NamedNetworkAction.Create ? delta.Proof.NamedServices?.SingleOrDefault(item => item.Role == target.Role)?.ExclusiveSelector : delta.Prior?.ExclusiveSelector;
-            if (exclusive is not null) await NamedServiceExclusivity.RequireAsync(client, deployment, [exclusive], budget.Token);
+            if (!observe || role != "service")
+                await NamedNetworkChanges.RequireServicesAsync(client, deployment, delta.Deployment, context.CompanionScope, budget.Token);
             if (role == "service")
                 return await TransitionAsync(() => client.CoreV1.ReadNamespacedServiceAsync(target.Name, scope, cancellationToken: budget.Token),
                     () => client.CoreV1.CreateNamespacedServiceAsync(BuildService(intent, target), scope, cancellationToken: budget.Token),
@@ -348,8 +353,6 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
             if (role == "ingress" && !retiring)
             {
                 var dependencies = intent.Dependencies ?? throw new InvalidDataException("Ingress Service dependencies unavailable.");
-                var selectors = dependencies.Where(item => item.ExclusiveSelector is not null).Select(item => (IReadOnlyDictionary<string, string>)item.ExclusiveSelector!).ToArray();
-                await NamedServiceExclusivity.RequireAsync(client, deployment, selectors, budget.Token);
                 foreach (var dependency in dependencies)
                 {
                     var service = await client.CoreV1.ReadNamespacedServiceAsync(dependency.Declaration.Name, scope, cancellationToken: budget.Token);
@@ -374,6 +377,8 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
                 T? current;
                 try { current = await read(); }
                 catch (HttpOperationException error) when (error.Response?.StatusCode == HttpStatusCode.NotFound) { current = null; }
+                if (observe && role == "service")
+                    await NamedNetworkChanges.RequireServicesAsync(client, deployment, delta.Deployment, context.CompanionScope, budget.Token, intent, current?.Metadata.Uid);
                 if (observe && retiring && current is null) return Confirmed(target.Uid!, null, true);
                 if (current is null)
                 {
@@ -498,8 +503,8 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
                 if (!KubernetesAdoptionOwnership.Confirmed(deployment.Metadata, scope, update.Deployment.Name, update.Deployment.Uid, deploymentOwner))
                     throw new InvalidDataException("Retained Deployment identity changed.");
                 DeploymentObjects.Matches(DeploymentObjects.Read(deployment), update.Deployment.Projection);
-                if (update.ExclusiveSelector is { } exclusive)
-                    await NamedServiceExclusivity.RequireAsync(client, deployment, [exclusive], budget.Token);
+                await NamedNetworkChanges.RequireServicesAsync(client, deployment, update.Deployment, context.CompanionScope, budget.Token,
+                    observe ? intent : null, update.Uid);
                 var existing = await client.CoreV1.ReadNamespacedServiceAsync(update.Name, scope, cancellationToken: budget.Token);
                 var owner = observe ? intent.Ownership : update.PreviousOwnership;
                 if (!KubernetesAdoptionOwnership.Confirmed(existing.Metadata, scope, update.Name, update.Uid, owner))
@@ -592,7 +597,7 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
     };
 
     internal static Dictionary<string, string> Selector(KubernetesAdoptionProof proof, AdoptionOwnership ownership) =>
-        proof.SelectorLabels is { } labels
+        (proof.Selection?.Selector ?? proof.SelectorLabels) is { } labels
             ? new(labels, StringComparer.Ordinal)
             : new(StringComparer.Ordinal)
             {

@@ -4,32 +4,79 @@ using k8s.Models;
 
 namespace Haby.Kubernetes;
 
-/// <summary>Bounded namespace evidence for a Service whose selector differs from its Deployment.</summary>
+internal sealed record SelectionService(string Name, string Uid, string? ResourceVersion, IReadOnlyDictionary<string, string> Selector,
+    AdoptionOwnership? Ownership = null, bool PendingAdopt = false);
+
+/// <summary>Prove both selection directions against a bounded namespace inventory.</summary>
 internal static class NamedServiceExclusivity
 {
     internal const int MaximumObjects = 512;
     internal const int MaximumResponseBytes = 4 * 1024 * 1024;
 
+    private sealed class Snapshot(IDictionary<string, string> labels, IReadOnlyList<IReadOnlyDictionary<string, string>> selectors)
+        : IWorkloadSelectionSnapshot
+    {
+        internal IDictionary<string, string> Labels { get; } = labels;
+        internal IReadOnlyList<IReadOnlyDictionary<string, string>> Selectors { get; } = selectors;
+
+        public void RequireDisjoint(IWorkloadSelectionSnapshot peer)
+        {
+            if (peer is not Snapshot other || Selectors.Any(selector => Matches(other.Labels, selector))) Refuse();
+        }
+    }
+
+    internal static async Task<IWorkloadSelectionSnapshot> RequireTargetAsync(k8s.Kubernetes client, KubernetesAdoptionProof proof, V1Deployment? deployment,
+        IReadOnlyList<SelectionService> services, AdoptionOwnership? ownership, CancellationToken token, IReadinessReadAdmission? admission = null)
+    {
+        var effective = deployment?.Spec.Template.Metadata.Labels?.ToDictionary(StringComparer.Ordinal) ?? new(StringComparer.Ordinal);
+        var selectors = new List<IReadOnlyDictionary<string, string>>();
+        if ((proof.Selection?.Selector ?? proof.SelectorLabels) is { } primary)
+        {
+            selectors.Add(primary);
+            foreach (var (key, value) in primary) Add(key, value);
+        }
+        if (proof.Selection is { } selection)
+            foreach (var (key, value) in selection.Labels) Add(key, value);
+        if (ownership is not null)
+        {
+            Add(DeploymentIntents.OwnerKey, ownership.Owner.ToString("N"));
+            Add(DeploymentIntents.ManagedKey, ownership.Managed.ToString("N"));
+            if (selectors.Count == 0) selectors.Add(InternalAdoptionTakeoverAction.Selector(proof, ownership));
+        }
+        foreach (var service in proof.NamedServices ?? [])
+            if (service.ExclusiveSelector is { } distinct) selectors.Add(distinct);
+        if (proof.Selection is not null || proof.SelectorLabels is not null)
+            await RequireAsync(client, proof.Namespace, proof.Objects.Single(item => item.Role == "deployment").Name, deployment,
+                selectors, token, admission, services, effective);
+        return new Snapshot(effective, selectors);
+
+        void Add(string key, string value)
+        {
+            if (effective.TryGetValue(key, out var current) && current != value) Refuse();
+            effective[key] = value;
+        }
+    }
+
     internal static Task RequireAsync(k8s.Kubernetes client, V1Deployment deployment,
-        IReadOnlyList<IReadOnlyDictionary<string, string>> selectors, CancellationToken token, IReadinessReadAdmission? admission = null) =>
-        RequireAsync(client, deployment.Metadata.NamespaceProperty, deployment.Metadata.Name, deployment, selectors, token, admission);
+        IReadOnlyList<IReadOnlyDictionary<string, string>> selectors, CancellationToken token, IReadinessReadAdmission? admission = null,
+        IReadOnlyList<SelectionService>? services = null, IDictionary<string, string>? effective = null) =>
+        RequireAsync(client, deployment.Metadata.NamespaceProperty, deployment.Metadata.Name, deployment, selectors, token, admission, services ?? [], effective);
 
     internal static Task RequireVacantAsync(k8s.Kubernetes client, string scope, string name,
-        IReadOnlyList<IReadOnlyDictionary<string, string>> selectors, CancellationToken token, IReadinessReadAdmission? admission = null) =>
-        RequireAsync(client, scope, name, null, selectors, token, admission);
+        IReadOnlyList<IReadOnlyDictionary<string, string>> selectors, CancellationToken token, IReadinessReadAdmission? admission = null,
+        IReadOnlyList<SelectionService>? services = null, IDictionary<string, string>? effective = null) =>
+        RequireAsync(client, scope, name, null, selectors, token, admission, services ?? [], effective);
 
     private static async Task RequireAsync(k8s.Kubernetes client, string scope, string name, V1Deployment? deployment,
-        IReadOnlyList<IReadOnlyDictionary<string, string>> selectors, CancellationToken token, IReadinessReadAdmission? admission)
+        IReadOnlyList<IReadOnlyDictionary<string, string>> selectors, CancellationToken token, IReadinessReadAdmission? admission,
+        IReadOnlyList<SelectionService> services, IDictionary<string, string>? effective)
     {
-        if (selectors.Count == 0) return;
+        if (selectors.Count == 0 && effective is null) return;
         if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(scope) || selectors.Any(selector => selector.Count == 0)) Refuse();
         var uid = deployment?.Metadata.Uid;
-        if (deployment is not null)
-        {
-            var labels = deployment.Spec.Template.Metadata.Labels;
-            if (string.IsNullOrEmpty(uid) || string.IsNullOrEmpty(deployment.Metadata.ResourceVersion) || labels is null ||
-                selectors.Any(selector => !Matches(labels, selector))) Refuse();
-        }
+        if (deployment is not null && (string.IsNullOrEmpty(uid) || string.IsNullOrEmpty(deployment.Metadata.ResourceVersion))) Refuse();
+        var labels = effective ?? deployment?.Spec.Template.Metadata.Labels ?? selectors.First().ToDictionary(StringComparer.Ordinal);
+        if (labels.Count == 0 || selectors.Any(selector => !Matches(labels, selector))) Refuse();
 
         var deployments = await KubernetesAdoptionObjects.ReadDependencyAsync(ct => client.AppsV1.ListNamespacedDeploymentAsync(scope, limit: MaximumObjects, cancellationToken: ct), admission, token);
         var sets = await KubernetesAdoptionObjects.ReadDependencyAsync(ct => client.AppsV1.ListNamespacedReplicaSetAsync(scope, limit: MaximumObjects, cancellationToken: ct), admission, token);
@@ -39,25 +86,44 @@ internal static class NamedServiceExclusivity
         var jobs = await KubernetesAdoptionObjects.ReadDependencyAsync(ct => client.BatchV1.ListNamespacedJobAsync(scope, limit: MaximumObjects, cancellationToken: ct), admission, token);
         var cron = await KubernetesAdoptionObjects.ReadDependencyAsync(ct => client.BatchV1.ListNamespacedCronJobAsync(scope, limit: MaximumObjects, cancellationToken: ct), admission, token);
         var replication = await KubernetesAdoptionObjects.ReadDependencyAsync(ct => client.CoreV1.ListNamespacedReplicationControllerAsync(scope, limit: MaximumObjects, cancellationToken: ct), admission, token);
+        var network = await KubernetesAdoptionObjects.ReadDependencyAsync(ct => client.CoreV1.ListNamespacedServiceAsync(scope, limit: MaximumObjects, cancellationToken: ct), admission, token);
+        Complete(network.Metadata, network.Items);
+        foreach (var expected in services)
+        {
+            var service = network.Items.SingleOrDefault(item => item.Metadata.Name == expected.Name);
+            if (service is null || service.Metadata.Uid != expected.Uid || service.Metadata.DeletionTimestamp is not null ||
+                expected.Ownership is { } owner && !KubernetesAdoptionOwnership.Confirmed(service.Metadata, scope, expected.Name, expected.Uid, owner) ||
+                expected.ResourceVersion is not null && service.Metadata.ResourceVersion != expected.ResourceVersion ||
+                service.Spec?.Selector is not { } actual || actual.Count != expected.Selector.Count || !Matches(actual, expected.Selector))
+                Refuse();
+            if (expected.PendingAdopt)
+                _ = KubernetesAdoptionPlanning.Identity(service.Metadata, scope, expected.Name, "service", "", "Service");
+        }
+        foreach (var service in network.Items)
+            if (service.Spec is null || service.Spec.Selector is { Count: > 0 } selected &&
+                selected.All(pair => labels.TryGetValue(pair.Key, out var value) && pair.Value == value) &&
+                !services.Any(expected => expected.Uid == service.Metadata.Uid && expected.Name == service.Metadata.Name)) Refuse();
+
         Complete(deployments.Metadata, deployments.Items); Complete(sets.Metadata, sets.Items); Complete(pods.Metadata, pods.Items);
         Complete(stateful.Metadata, stateful.Items); Complete(daemons.Metadata, daemons.Items); Complete(jobs.Metadata, jobs.Items);
         Complete(cron.Metadata, cron.Items); Complete(replication.Metadata, replication.Items);
         var target = deployments.Items.SingleOrDefault(item => item.Metadata.Name == name);
         if (deployment is null ? target is not null : target is null || target.Metadata.Uid != uid ||
             target.Metadata.Generation != deployment.Metadata.Generation || target.Metadata.ResourceVersion != deployment.Metadata.ResourceVersion) Refuse();
-        if (deployments.Items.Any(item => item.Metadata.Uid != uid && Selected(item.Spec?.Template?.Metadata?.Labels)) ||
-            stateful.Items.Any(item => Selected(item.Spec?.Template?.Metadata?.Labels)) ||
-            daemons.Items.Any(item => Selected(item.Spec?.Template?.Metadata?.Labels)) ||
-            jobs.Items.Any(item => Selected(item.Spec?.Template?.Metadata?.Labels)) ||
-            cron.Items.Any(item => Selected(item.Spec?.JobTemplate?.Spec?.Template?.Metadata?.Labels)) ||
-            replication.Items.Any(item => Selected(item.Spec?.Template?.Metadata?.Labels))) Refuse();
+        if (deployments.Items.Any(item => item.Metadata.Uid != uid && Overlaps(item.Spec?.Template, item.Spec?.Selector)) ||
+            stateful.Items.Any(item => Overlaps(item.Spec?.Template, item.Spec?.Selector)) ||
+            daemons.Items.Any(item => Overlaps(item.Spec?.Template, item.Spec?.Selector)) ||
+            jobs.Items.Any(item => Overlaps(item.Spec?.Template, item.Spec?.Selector)) ||
+            cron.Items.Any(item => Selected(item.Spec?.JobTemplate?.Spec?.Template?.Metadata?.Labels) ||
+                item.Spec?.JobTemplate?.Spec?.Selector is { } selector && Claims(selector, labels)) ||
+            replication.Items.Any(item => Overlaps(item.Spec?.Template, new V1LabelSelector { MatchLabels = item.Spec?.Selector }))) Refuse();
         var owned = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var set in sets.Items)
         {
             var parent = Parent(set.Metadata);
             var targetOwner = deployment is not null && parent is { ApiVersion: "apps/v1", Kind: "Deployment" } && parent.Uid == uid && parent.Name == name;
             if (targetOwner) owned.Add(set.Metadata.Uid, set.Metadata.Name);
-            else if (Selected(set.Spec?.Template?.Metadata?.Labels)) Refuse();
+            else if (set.Metadata.Labels is { } objectLabels && Selected(objectLabels) || Overlaps(set.Spec?.Template, set.Spec?.Selector)) Refuse();
         }
         // An unlabeled Pod cannot satisfy a nonempty equality selector.
         foreach (var pod in pods.Items.Where(item => item.Metadata.Labels is { } labels && Selected(labels)))
@@ -72,6 +138,9 @@ internal static class NamedServiceExclusivity
         }
         catch (k8s.Autorest.HttpOperationException error) when (deployment is null && error.Response?.StatusCode == System.Net.HttpStatusCode.NotFound) { }
 
+        bool Overlaps(V1PodTemplateSpec? template, V1LabelSelector? selector) =>
+            Selected(template?.Metadata?.Labels) || Claims(selector, labels);
+
         bool Selected(IDictionary<string, string>? candidate)
         {
             if (candidate is null) Refuse();
@@ -82,8 +151,31 @@ internal static class NamedServiceExclusivity
             if (metadata is null || string.IsNullOrEmpty(metadata.ResourceVersion) || !string.IsNullOrEmpty(metadata.ContinueProperty) ||
                 metadata.RemainingItemCount is not (null or 0) || items is null || items.Count > MaximumObjects ||
                 items.Any(item => item.Metadata is not { } m || m.NamespaceProperty != scope || string.IsNullOrEmpty(m.Uid) || string.IsNullOrEmpty(m.Name)) ||
+                items.Select(item => item.Metadata.Name).Distinct(StringComparer.Ordinal).Count() != items.Count ||
                 items.Select(item => item.Metadata.Uid).Distinct(StringComparer.Ordinal).Count() != items.Count) Refuse();
         }
+    }
+
+    private static bool Claims(V1LabelSelector? selector, IDictionary<string, string> labels)
+    {
+        if (selector is null || (selector.MatchLabels?.Count ?? 0) + (selector.MatchExpressions?.Count ?? 0) is 0 or > 64) Refuse();
+        var matches = selector.MatchLabels?.All(pair => labels.TryGetValue(pair.Key, out var value) && value == pair.Value) ?? true;
+        foreach (var term in selector.MatchExpressions ?? [])
+        {
+            if (term is null || string.IsNullOrEmpty(term.Key)) Refuse();
+            var present = labels.TryGetValue(term.Key, out var value);
+            // A Plan has no managed identity yet, but both ownership keys will be present.
+            var guaranteed = present || term.Key is DeploymentIntents.OwnerKey or DeploymentIntents.ManagedKey;
+            matches &= term.OperatorProperty switch
+            {
+                "In" when term.Values is { Count: > 0 and <= 64 } => present && term.Values.Contains(value!),
+                "NotIn" when term.Values is { Count: > 0 and <= 64 } => !present || !term.Values.Contains(value!),
+                "Exists" when term.Values is null or { Count: 0 } => guaranteed,
+                "DoesNotExist" when term.Values is null or { Count: 0 } => !guaranteed,
+                _ => throw new InvalidDataException("Controller selector unavailable.")
+            };
+        }
+        return matches;
     }
 
     private static bool Matches(IDictionary<string, string> labels, IReadOnlyDictionary<string, string> selector) =>

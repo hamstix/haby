@@ -34,6 +34,7 @@ internal static class DeploymentImageUpdate
             var next = InternalDeploymentAction.Resolve(target, targetVersion, workload);
             var intent = DeploymentIntents.Decode(intentJson);
             var receipt = DeploymentIntents.DecodeReceipt(receiptJson);
+            var unsupported = false;
             if (previous.ReferenceRemovals is { Count: > 0 } removals)
             {
                 if (old.ImageReference != next.ImageReference ||
@@ -49,11 +50,12 @@ internal static class DeploymentImageUpdate
             else if (!(old.Declaration.Services is not null && next.Declaration.Services is not null && old.ImageReference == next.ImageReference &&
                 WorkloadUpdateInputs.SameApartFromNamedNetwork(previous.Inputs, target)) &&
                 !WorkloadUpdateInputs.Same(comparison, target) &&
+                (old.ImageReference != next.ImageReference || !WorkloadUpdateInputs.SameApartFromLabels(comparison, target)) &&
                 (previous.ApplicationVersion != targetVersion || old.ImageReference != next.ImageReference ||
                  !WorkloadUpdateInputs.ParameterConfigurationChanged(previous.Inputs, target) &&
                  !WorkloadUpdateInputs.ProfileConfigurationChanged(previous.Inputs, target) &&
                  !WorkloadUpdateInputs.ResourceConnectionInputsChanged(previous.Inputs, target)))
-                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+                unsupported = true;
             DeploymentIntents.ValidatePreparation(next, previous.Adoption is not null || previous.RetainedAdoption is not null);
             // Reconstruct the accepted old managed projection with its original bootstrap.
             // No target revision IDs or generation-specific runtime authority are invented.
@@ -78,6 +80,11 @@ internal static class DeploymentImageUpdate
                 receipt.ManagedWorkload != intent.ManagedWorkload || receipt.TargetGeneration != intent.TargetGeneration ||
                 receipt.Operation != intent.Operation || receipt.StopReference != intent.StopReference || DeploymentIntents.Encode(intent with { Target = receipt.Projection }) != intentJson)
                 throw new InvalidDataException("Original Deployment proof mismatch.");
+            if (next.Declaration.Selection?.Selector is { } requested &&
+                (receipt.Projection.AdoptedSelector is { } hash ? KubernetesAdoptionPlanning.SelectorHash(requested) != hash :
+                    receipt.Projection.Selection?.Selector is not { } installed || !requested.SequenceEqual(installed)))
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.ImmutableSelectorMismatch);
+            if (unsupported) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             var classification = old.ImageReference != next.ImageReference ? "ImageChanged" : "UnchangedImage";
             var maintenance = previous.MaintenanceTarget;
             if (maintenance is not null && (!maintenance.Valid || maintenance.Uid != receipt.Uid))

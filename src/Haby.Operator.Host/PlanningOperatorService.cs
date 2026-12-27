@@ -260,6 +260,8 @@ public sealed partial class ManifestOperatorService
                 await deploymentAdmission.FindPlanAsync(result.Plan.Id, token)
                     ?? throw new InvalidOperationException("Committed Plan was not found."), token)
         };
+        if (result.UpdateRefusal == WorkloadUpdateRefusal.ImmutableSelectorMismatch)
+            reply.Reason = PlanningReason.ImmutableSelectorMismatch;
         if (result.AcquisitionRefusal is { } refusal)
             reply.AcquisitionModeRefusal = new() { ResourceId = refusal.Resource.Value, ReferenceAvailable = refusal.ReferenceAvailable };
         if (result.ConfigurationReport is { } report)

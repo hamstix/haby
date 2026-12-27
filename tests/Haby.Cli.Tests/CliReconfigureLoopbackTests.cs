@@ -129,6 +129,14 @@ public sealed partial class CliLoopbackTests
                 using (var json = JsonDocument.Parse(retained.Output))
                     Assert.Equal(2, json.RootElement.GetProperty("data"u8).GetProperty("retainedWorkloads"u8).GetInt32());
 
+                var mismatch = await Invoke("selector-mismatch");
+                Assert.Equal(CliApplication.Rejected, mismatch.Exit);
+                Assert.Equal(["plan"], registry.Calls);
+                using (var json = JsonDocument.Parse(mismatch.Output))
+                    Assert.Equal("immutableSelectorMismatch", json.RootElement.GetProperty("data"u8).GetProperty("reason"u8).GetString());
+                var invalidReason = await Invoke("invalid-reason");
+                Assert.Equal(CliApplication.TransportError, invalidReason.Exit);
+                Assert.Equal(["plan"], registry.Calls);
                 var pending = await Invoke("pending");
                 Assert.Equal(1, pending.Exit);
                 Assert.Equal(["plan"], registry.Calls);
@@ -201,8 +209,13 @@ public sealed partial class CliLoopbackTests
                 Assert.True(Assert.Single(request.Acquisitions.ProtectedInputs).Material.Span.SequenceEqual("private-renewal-input"u8));
             }
             else Assert.Null(request.Acquisitions);
+            if (Scenario == "selector-mismatch") return Task.FromResult(new PlanningReply
+            {
+                Status = PlanningStatus.UnsupportedShape,
+                Reason = PlanningReason.ImmutableSelectorMismatch
+            });
             if (Scenario == "pending") return Task.FromResult(new PlanningReply { Status = PlanningStatus.DeploymentPending });
-            return Task.FromResult(new PlanningReply
+            var reply = new PlanningReply
             {
                 Status = PlanningStatus.Planned,
                 Plan = new()
@@ -213,7 +226,9 @@ public sealed partial class CliLoopbackTests
                     Precondition = PlanningPrecondition.ExpectedGeneration,
                     ExpectedGeneration = 6
                 }
-            });
+            };
+            if (Scenario == "invalid-reason") reply.Reason = PlanningReason.ImmutableSelectorMismatch;
+            return Task.FromResult(reply);
         }
 
         public override Task<CommitReply> CommitPlan(PlanRequest request, ServerCallContext context)

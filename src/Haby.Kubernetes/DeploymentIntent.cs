@@ -19,7 +19,8 @@ public sealed record DeploymentProjection(string Container, string Image, int Re
     ImmutableSortedDictionary<string, string> NodeSelector, ImmutableArray<string> ImagePullSecrets, ImmutableSortedDictionary<string, ContainerPort> Ports, Probes Probes, DeploymentRuntime? Runtime = null, ResourceRequirements? Resources = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdoptedSelector = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdoptedAccount = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DeploymentPodInputs? PodInputs = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DeploymentPodInputs? PodInputs = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkloadSelection? Selection = null);
 public sealed record DeploymentRuntime(string ServiceAccount, string ServiceAccountUid, string Audience, string Bootstrap);
 public sealed record DeploymentIntent(int Format, KubernetesBinding Binding, string Component, string Workload,
     string Placement, int PlacementRevision, string Namespace, string Name, Guid Owner, Guid ManagedWorkload,
@@ -113,7 +114,7 @@ public static class DeploymentIntents
         return new DeploymentProjection(d.ContainerName, workload.ImageReference, s.Replicas ?? 1, strategy.Type,
             Bound(strategy.MaxSurge), Bound(strategy.MaxUnavailable), s.MinReadySeconds ?? 0, s.RolloutSeconds ?? 600,
             p.Declaration.NodeSelector.ToImmutableSortedDictionary(StringComparer.Ordinal), p.Declaration.ImagePullSecrets.Order(StringComparer.Ordinal).ToImmutableArray(), workload.Ports.ToImmutableSortedDictionary(StringComparer.Ordinal), workload.Probes, Resources: s.Resources,
-            PodInputs: DeploymentPodInputs.From(d));
+            PodInputs: DeploymentPodInputs.From(d), Selection: d.Selection);
     }
 
     // Validates every supported effective field while deliberately granting no write intent.
@@ -186,6 +187,9 @@ public static class DeploymentIntents
             Text(i.ExpectedUid!, 128); Projection(i.LastConfirmed, i.AdoptsObject || i.PreviousSuspended);
             Need(JsonNode.DeepEquals(DeploymentPodInputs.Declaration(i.LastConfirmed.PodInputs),
                 DeploymentPodInputs.Declaration(i.Target.PodInputs)), "immutable-pod-inputs");
+            if (i.Target.AdoptedSelector is null)
+                Need((i.LastConfirmed.Selection?.Selector?.AsEnumerable() ?? []).SequenceEqual(i.Target.Selection?.Selector?.AsEnumerable() ?? []),
+                    "immutable-selector");
             Need(i.LastConfirmed.Container == i.Target.Container && i.LastConfirmed.AdoptedSelector == i.Target.AdoptedSelector &&
                 (i.AdoptsObject || i.LastConfirmed.AdoptedAccount == i.Target.AdoptedAccount), "immutable-container");
             Need(i.AdoptsObject || (i.LastConfirmed.Runtime is null) == (i.Target.Runtime is null), "immutable-runtime-mode");
@@ -227,6 +231,8 @@ public static class DeploymentIntents
     internal static void Projection(DeploymentProjection p, bool adoptionBaseline = false)
     {
         Need(p is not null && p.NodeSelector is not null && !p.ImagePullSecrets.IsDefault, "projection");
+        if (p.Selection?.Selector is { } requested && p.AdoptedSelector is not null)
+            Need(KubernetesAdoptionPlanning.SelectorHash(requested) == p.AdoptedSelector, "immutable-selector");
         Need(p.NodeSelector.Count <= 256 && p.ImagePullSecrets.Length <= 256, "projection-size");
         DeploymentResources.Validate(p.Resources);
         Name(p.Container); Text(p.Image, 512); Need(!p.Image.Any(char.IsWhiteSpace), "image");

@@ -34,12 +34,18 @@ internal sealed record CliIntendedActionTarget(string Name);
 internal sealed record CliAcquisitionModeRefusal(string ResourceId, bool ReferenceAvailable);
 internal sealed record CliPlanningData(CliPlan? Plan)
 {
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Reason { get; init; }
     public string[] ConfigurationErrorCodes { get; init; } = [];
     public CliAcquisitionModeRefusal? AcquisitionModeRefusal { get; init; }
 }
 
 internal static partial class PlanningPresentation
 {
+    internal const string SelectorReason = "immutableSelectorMismatch";
+    internal const string UpdateAdvice = "Immutable Deployment selector mismatch. Keep the installed selector, put additional metadata in properties.labels and plan again.";
+    internal const string AdoptAdvice = "Immutable Deployment selector mismatch. For Adopt, omit properties.selector or match the existing selector and plan again.";
+
     internal static string Outcome(PlanningStatus status) => status switch
     {
         PlanningStatus.Created => "created",
@@ -70,6 +76,9 @@ internal static partial class PlanningPresentation
     internal static int Exit(string command, PlanningReply reply)
     {
         _ = Outcome(reply.Status);
+        if (reply.HasReason && (command != "plan create" || reply.Reason != PlanningReason.ImmutableSelectorMismatch || reply.Plan is not null ||
+            reply.Status is not (PlanningStatus.PlanInputUnavailable or PlanningStatus.UnsupportedShape)))
+            throw new InvalidDataException("Invalid planning refusal metadata.");
         if (reply.Status == PlanningStatus.ConfigurationRefused && reply.Plan is not null)
             throw new InvalidDataException("Configuration refusal contains forbidden content.");
         if (reply.ConfigurationErrorCodes.Count > 100 ||
@@ -123,6 +132,7 @@ internal static partial class PlanningPresentation
             RequiresSeparateWorkloadAdvance = plan.RequiresSeparateWorkloadAdvance
         })
     {
+        Reason = reply.HasReason ? SelectorReason : null,
         ConfigurationErrorCodes = reply.ConfigurationErrorCodes.ToArray(),
         AcquisitionModeRefusal = reply.AcquisitionModeRefusal is { } refusal ? new(refusal.ResourceId, refusal.ReferenceAvailable) : null
     };
@@ -205,6 +215,9 @@ internal sealed partial class CliTextPresenter
         var exit = PlanningPresentation.Exit(command, reply);
         var data = PlanningPresentation.Data(reply);
         _output.WriteLine(PlanningPresentation.Outcome(reply.Status));
+        if (data.Reason is not null)
+            _output.WriteLine(reply.Status == PlanningStatus.PlanInputUnavailable
+                ? PlanningPresentation.AdoptAdvice : PlanningPresentation.UpdateAdvice);
         foreach (var code in data.ConfigurationErrorCodes) _output.WriteLine(code);
         if (data.AcquisitionModeRefusal is { } refusal)
             _output.WriteLine($"Provision is unavailable for Resource {refusal.ResourceId}.{(refusal.ReferenceAvailable ? " Explicit Reference is registered; its own validation still applies." : "")}");

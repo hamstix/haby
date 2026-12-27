@@ -29,7 +29,8 @@ internal sealed record KubernetesAdoptionProof(int Version, string Component, st
     ImmutableSortedDictionary<string, string>? SelectorLabels, AdoptionRoute[] Routes,
     string? IngressClass, string? TlsSecret, string[] Documents, string[] Changes, bool PodTemplateRollout, bool HeadlessSelectsExistingPods,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NamedServiceProof[]? NamedServices = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NamedIngressProof[]? NamedIngresses = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NamedIngressProof[]? NamedIngresses = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkloadSelection? Selection = null);
 
 [JsonSourceGenerationOptions(UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow)]
 [JsonSerializable(typeof(KubernetesAdoptionProof))]
@@ -111,13 +112,15 @@ internal static class KubernetesAdoptionPlanning
             var member = new WorkloadAdoptionMember(target.Input.Component.Value, target.Input.Id.Value,
                 Guid.Parse(target.Provider.Instance.ToString()), target.Provider.Configuration.Value, scope, objects);
             var exclusive = named ? ExclusiveSelectors(deployment, services) : new Dictionary<string, ImmutableSortedDictionary<string, string>>(StringComparer.Ordinal);
-            if (exclusive.Count != 0)
-                await NamedServiceExclusivity.RequireAsync(client, deployment!, exclusive.Values.Cast<IReadOnlyDictionary<string, string>>().ToArray(), token);
-            if (named && deployment is null && services.Values.FirstOrDefault(item => item is not null)?.Spec.Selector is { } vacant)
-                await NamedServiceExclusivity.RequireVacantAsync(client, scope, name, [vacant.ToImmutableSortedDictionary(StringComparer.Ordinal)], token);
             var proof = Project(target, member, deployment, service, ingress,
                 serviceAccount is not null, headless, services, ingresses, exclusive, preimage);
-            return new(member, new(Format, JsonSerializer.Serialize(proof, AdoptionProofJson.Default.KubernetesAdoptionProof)));
+            var known = services.Values.Append(service).Append(headless).OfType<V1Service>().Select(item =>
+                new SelectionService(item.Metadata.Name, item.Metadata.Uid, item.Metadata.ResourceVersion,
+                    item.Spec.Selector.ToImmutableSortedDictionary(StringComparer.Ordinal))).ToArray();
+            var snapshot = await NamedServiceExclusivity.RequireTargetAsync(client, proof, deployment, known, null, token);
+            var json = JsonSerializer.Serialize(proof, AdoptionProofJson.Default.KubernetesAdoptionProof);
+            if (json.Length > 32768) throw new InvalidDataException("Workload acquisition proof exceeds its limit.");
+            return new(member, new(Format, json), snapshot);
         }
         catch (HttpOperationException) { throw new InvalidDataException("Required Workload observation unavailable."); }
         catch (HttpRequestException) { throw new InvalidDataException("Workload Provider observation unavailable."); }
@@ -178,6 +181,14 @@ internal static class KubernetesAdoptionPlanning
                 !exclusiveSelectors!.TryGetValue(pair.Key, out var saved) || !pair.Value.SequenceEqual(saved)))
                 throw new InvalidDataException("Service selector exclusivity unavailable.");
         }
+        if (labels is not null && workload.Declaration.Selection is { } selection)
+        {
+            if (selection.Selector is { } requested && !requested.SequenceEqual(labels))
+                throw deployment is null ? new InvalidDataException("Existing Service selector differs.") :
+                    new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.ImmutableSelectorMismatch);
+            if (selection.Labels.Any(pair => labels.TryGetValue(pair.Key, out var value) && value != pair.Value))
+                throw new InvalidDataException("Declared labels conflict with the immutable selector.");
+        }
         var hash = labels is null ? null : SelectorHash(labels);
         var projected = DeploymentIntents.ProjectionFor(workload);
         var documents = workload.Declaration.Documents.Select(x => x.Value).Order(StringComparer.Ordinal).ToArray();
@@ -207,8 +218,7 @@ internal static class KubernetesAdoptionPlanning
                 MaxSurge = previous.MaxSurge,
                 MaxUnavailable = previous.MaxUnavailable
             };
-            if (preimage is null) DeploymentObjects.Matches(body, baseline);
-            else DeploymentObjects.MatchesUnmanagedAdoption(body, baseline);
+            DeploymentObjects.MatchesUnmanagedAdoption(body, baseline, wireProbes: preimage is not null);
         }
 
         var next = TargetDeployment(projected, documents.Length != 0 ? name + "-runtime" : previous?.Account ?? "default", hash);
@@ -242,8 +252,24 @@ internal static class KubernetesAdoptionPlanning
         return new(2, request.Component, request.Workload, binding, ns, workload.Placement.Declaration.Reference.Name.Value,
             workload.Placement.Declaration.Reference.Revision, objects, previous, next,
             serviceProof, headlessProof, labels, routes, workload.Settings.Ingress!.ClassName, workload.Settings.Ingress.TlsSecret,
-            documents, changes.ToArray(), previous is null || previous.Image != next.Image || previous.Account != next.Account || documents.Length > 0,
-            (named ? workload.Services.Any(item => item.Headless) : workload.Settings.HeadlessService == true) && deployment is not null, namedServiceProof, namedIngressProof);
+            // Even unchanged containers roll out when the canonical Pod template gains ownership labels.
+            documents, changes.ToArray(), true,
+            (named ? workload.Services.Any(item => item.Headless) : workload.Settings.HeadlessService == true) && deployment is not null, namedServiceProof, namedIngressProof, workload.Declaration.Selection);
+    }
+
+    internal static void ValidateSelection(EffectiveWorkload workload, KubernetesAdoptionProof proof)
+    {
+        var declared = workload.Declaration.Selection;
+        var saved = proof.Selection;
+        if ((declared is null) != (saved is null) ||
+            declared is not null && (!declared.Labels.SequenceEqual(saved!.Labels) ||
+                !(declared.Selector?.AsEnumerable() ?? []).SequenceEqual(saved.Selector?.AsEnumerable() ?? [])) ||
+            (proof.SelectorLabels is null) != (proof.Target.Selector is null) ||
+            proof.SelectorLabels is { } inherited && (inherited.Count is 0 or > 64 ||
+                inherited.Keys.Any(DeploymentIntents.Reserved.Contains) || SelectorHash(inherited) != proof.Target.Selector ||
+                saved?.Labels.Any(pair => inherited.TryGetValue(pair.Key, out var value) && value != pair.Value) == true ||
+                saved?.Selector is { } requested && !requested.SequenceEqual(inherited.OrderBy(pair => pair.Key, StringComparer.Ordinal))))
+            throw new InvalidDataException("Frozen Workload selection differs.");
     }
 
     internal static void ValidateNamedProof(EffectiveWorkload workload, KubernetesAdoptionProof proof)

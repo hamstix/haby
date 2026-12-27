@@ -43,7 +43,7 @@ internal static class AdoptionDefaultingCases
             proof.Objects.Single(x => x.Role == "service").Uid != originalService.Metadata.Uid ||
             proof.Objects.Single(x => x.Role == "ingress").Uid != originalIngress.Metadata.Uid ||
             proof.Service?.Addresses.Single() != originalService.Spec.ClusterIP || proof.Baseline?.Strategy != "RollingUpdate" ||
-            proof.Baseline?.MaxSurge != "25%" || proof.Routes.Single().Port != "web" || proof.PodTemplateRollout ||
+            proof.Baseline?.MaxSurge != "25%" || proof.Routes.Single().Port != "web" || !proof.PodTemplateRollout ||
             (await client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: token)).Metadata.Generation != originalDeployment.Metadata.Generation)
             throw new InvalidDataException("Adoption defaulting or read-only replay assertion failed.");
         Console.WriteLine("PASS adoption real API defaulting, exact identities and read-only replay");
@@ -97,7 +97,12 @@ internal static class AdoptionDefaultingCases
         var ordinary = await client.CoreV1.ReadNamespacedServiceAsync(name, scope, cancellationToken: token);
         var headless = await client.CoreV1.ReadNamespacedServiceAsync(name + "-headless", scope, cancellationToken: token);
         var stableIngress = await client.NetworkingV1.ReadNamespacedIngressAsync(name, scope, cancellationToken: token);
-        if (final.Metadata.Uid != originalDeployment.Metadata.Uid || ordinary.Metadata.Uid != originalService.Metadata.Uid ||
+        var expectedTemplate = JsonNode.Parse(KubernetesJson.Serialize(originalDeployment.Spec.Template))!;
+        var labels = expectedTemplate["metadata"]!["labels"]!;
+        labels[DeploymentIntents.OwnerKey] = Guid.Parse(deploymentId.ToString()).ToString("N");
+        labels[DeploymentIntents.ManagedKey] = managed.ToString("N");
+        if (!JsonNode.DeepEquals(JsonNode.Parse(KubernetesJson.Serialize(final.Spec.Template)), expectedTemplate) ||
+            final.Metadata.Uid != originalDeployment.Metadata.Uid || ordinary.Metadata.Uid != originalService.Metadata.Uid ||
             ordinary.Spec.ClusterIP != originalService.Spec.ClusterIP || stableIngress.Metadata.Uid != originalIngress.Metadata.Uid ||
             ordinary.Metadata.Annotations["external"] != "preserve" || headless.Spec.ClusterIP != "None" ||
             final.Spec.Template.Spec.ServiceAccountName != originalDeployment.Spec.Template.Spec.ServiceAccountName ||
@@ -118,8 +123,105 @@ internal static class AdoptionDefaultingCases
         }
     }
 
+    private static async Task AppOnlyAsync(Kubernetes client, Uri endpoint, string directory, string scope, bool adopt, CancellationToken token)
+    {
+        var name = adopt ? "selected-adopt" : "selected-create";
+        var properties = JsonNode.Parse("""
+            {"nameOverride":"selection-name","selector":{"app":"selection-name"},"labels":{"team":"orders"},
+             "image":{"reference":"registry.k8s.io/pause:3.10"},"ports":{"web":{"containerPort":8080}},
+             "services":{"primary":{"type":"ClusterIP","ports":{"web":{"port":80}}},
+                         "discovery":{"type":"Headless","ports":{"web":{"port":8080}}}}}
+            """.Replace("selection-name", name, StringComparison.Ordinal))!.AsObject();
+        var (workload, inputs, placement) = Target(scope, properties);
+        V1Deployment? original = null;
+        var existing = new Dictionary<string, V1Service>(StringComparer.Ordinal);
+        if (adopt)
+        {
+            original = await client.AppsV1.CreateNamespacedDeploymentAsync(KubernetesJson.Deserialize<V1Deployment>("""
+                {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"selection-name","labels":{"external":"keep"}},
+                 "spec":{"replicas":0,"selector":{"matchLabels":{"app":"selection-name"}},
+                 "template":{"metadata":{"labels":{"app":"selection-name","external":"keep"}},
+                 "spec":{"containers":[{"name":"app","image":"registry.k8s.io/pause:3.10","ports":[{"name":"web","containerPort":8080}]}]}}}}
+                """.Replace("selection-name", name, StringComparison.Ordinal)), scope, cancellationToken: token);
+            foreach (var service in workload.Services)
+                existing.Add(service.Name, await client.CoreV1.CreateNamespacedServiceAsync(new V1Service
+                {
+                    Metadata = new() { Name = service.Name, Labels = new Dictionary<string, string> { ["external"] = "keep" } },
+                    Spec = new()
+                    {
+                        ClusterIP = service.Headless ? "None" : null,
+                        Selector = new Dictionary<string, string> { ["app"] = name },
+                        Ports = [new() { Name = "web", Port = service.Ports["web"].Number, TargetPort = "web" }]
+                    }
+                }, scope, cancellationToken: token));
+        }
+        if (original is not null)
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                var ready = await client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: token);
+                if (ready.Metadata.Uid != original.Metadata.Uid || ready.Metadata.Generation != original.Metadata.Generation)
+                    throw new InvalidDataException("Unmanaged Deployment changed.");
+                if (ready.Metadata.Generation is > 0 && ready.Status?.ObservedGeneration == ready.Metadata.Generation) break;
+                if (attempt == 39) throw new InvalidDataException("Initial Deployment generation was not observed.");
+                await Task.Delay(TimeSpan.FromMilliseconds(250), token);
+            }
+        }
+        var observed = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, workload,
+            adopt ? WorkloadAcquisitionMode.AdoptOrCreate : WorkloadAcquisitionMode.Create, token);
+        if (observed.Member.Objects.Any(item => item.Action != (adopt ? AdoptionObjectAction.Adopt : AdoptionObjectAction.Create)))
+            throw new InvalidDataException("Selection acquisition mode differs.");
+        var selected = inputs with { Acquisitions = new([], new([observed.Member])) };
+        var connection = new KubernetesProviderConfigurationCodec().Encode(new(endpoint, null, new(SecretId.New(), SecretVersionId.New()), null, null));
+        var owner = ApplicationDeploymentId.New();
+        var managed = Guid.NewGuid();
+        var installation = Guid.NewGuid();
+        var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
+        ValueTask<KernelClient> Fresh(CancellationToken _) => ValueTask.FromResult(new KernelClient(ClientFactory.Create(endpoint, directory)));
+        foreach (var service in observed.Member.Objects.Where(item => item.Role.StartsWith("service:", StringComparison.Ordinal)))
+            await Confirm(service.Role, new InternalAdoptionTakeoverAction(null!, "service", Fresh));
+        await Confirm("target", new InternalDeploymentAction(null!, value => new(value.Binding, Fresh), adoption: true));
+        var live = await client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: token);
+        if (!AppOnly(live.Spec.Selector.MatchLabels) || live.Spec.Selector.MatchExpressions is { Count: > 0 } ||
+            original is not null && live.Metadata.Uid != original.Metadata.Uid)
+            throw new InvalidDataException("Deployment selector or identity differs.");
+        foreach (var labels in new[] { live.Metadata.Labels, live.Spec.Template.Metadata.Labels })
+            if (labels["app"] != name || labels["team"] != "orders" || labels.ContainsKey("tier") ||
+                labels[DeploymentIntents.OwnerKey] != Guid.Parse(owner.ToString()).ToString("N") ||
+                labels[DeploymentIntents.ManagedKey] != managed.ToString("N") || adopt && labels["external"] != "keep")
+                throw new InvalidDataException("Selection labels or ownership differ.");
+        foreach (var service in workload.Services)
+        {
+            var actual = await client.CoreV1.ReadNamespacedServiceAsync(service.Name, scope, cancellationToken: token);
+            var saved = System.Text.Json.JsonSerializer.Deserialize(receipts["service:" + service.Key], AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt);
+            if (saved is null || saved.Uid != actual.Metadata.Uid ||
+                actual.Metadata.Labels[DeploymentIntents.OwnerKey] != Guid.Parse(owner.ToString()).ToString("N") ||
+                actual.Metadata.Labels[DeploymentIntents.ManagedKey] != managed.ToString("N") ||
+                !AppOnly(actual.Spec.Selector) || service.Headless != (actual.Spec.ClusterIP == "None") ||
+                actual.Spec.Ports.Single().Port != service.Ports["web"].Number || adopt && (actual.Metadata.Uid != existing[service.Name].Metadata.Uid ||
+                    actual.Spec.ClusterIP != existing[service.Name].Spec.ClusterIP || actual.Metadata.Labels["external"] != "keep"))
+                throw new InvalidDataException("Service selection or identity differs.");
+        }
+        Console.WriteLine($"PASS app-only selector {name} with owned template and both Service types");
+
+        bool AppOnly(IDictionary<string, string> labels) => labels.Count == 1 && labels["app"] == name;
+        async Task Confirm(string role, IInternalActionHandler handler)
+        {
+            var context = new InternalActionContext(new(owner, DeploymentGeneration.Create(1), OperationId.Create(WorkloadAdoptionAction.Request(workload.Input, role))),
+                selected, workload.Input, workload.Provider, connection, "1", Guid.NewGuid(), managed, placement, installation,
+                Adoption: observed.Proof, AdoptionReceipts: receipts) { ActionMember = WorkloadAdoptionAction.Member(role) };
+            var intent = handler.Prepare(context);
+            var result = await handler.ExecuteAsync(context, intent, token);
+            if (result.Outcome != InternalActionOutcome.Confirmed || result.Receipt is null || !handler.ValidateReceipt(context, intent, result.Receipt, false))
+                throw new InvalidDataException("App-only confirmation failed: " + role + "/" + result.Code);
+            receipts.Add(role, result.Receipt);
+        }
+    }
+
     internal static async Task NamedNetwork(Kubernetes client, Uri endpoint, string directory, string scope, CancellationToken token)
     {
+        await AppOnlyAsync(client, endpoint, directory, scope, false, token);
+        await AppOnlyAsync(client, endpoint, directory, scope, true, token);
         const string prefix = "named-preview";
         var properties = JsonNode.Parse("""
             {"nameOverride":"named-preview","image":{"reference":"registry.k8s.io/pause:3.10"},
@@ -217,14 +319,15 @@ internal static class AdoptionDefaultingCases
         var (successor, desired, _) = Target(scope, properties, inputs);
         var updates = NamedNetworkChanges.CaptureServiceUpdates(deploymentContext, adopted, "1", desired, "1", receipts["target"], objects)
             ?? throw new InvalidDataException("Network update unavailable.");
-        updates = await NamedNetworkChanges.ObserveAsync(client, successor, updates, WorkloadAcquisitionMode.Create, token);
+        updates = await NamedNetworkChanges.ObserveAsync(client, successor, updates, WorkloadAcquisitionMode.Create, objects.ToArray(), token);
         if (updates.Length != 2 || updates[0].Member != "service:primary" || updates[1].Member != "service:web-discovery" ||
             updates[1].Transition != WorkloadCompanionTransition.Retire) throw new InvalidDataException("Named update roster differs.");
         foreach (var update in updates)
         {
             var context = new InternalActionContext(new(deploymentId, DeploymentGeneration.Create(2), OperationId.Create(WorkloadAdoptionAction.Request(successor.Input, update.Member))),
                 desired, successor.Input, successor.Provider, configuration, "1", Guid.NewGuid(), managed, placement, installation)
-            { ActionMember = update.Member, CompanionUpdate = update };
+            { ActionMember = update.Member, CompanionUpdate = update,
+                CompanionScope = new(objects.ToArray(), updates.SkipWhile(item => item.Member != update.Member).ToArray()) };
             var handler = new InternalAdoptionTakeoverAction(null!, WorkloadAdoptionAction.Kind(update.Member), Fresh);
             var action = handler.Prepare(context);
             var result = await handler.ExecuteAsync(context, action, token);
@@ -233,6 +336,12 @@ internal static class AdoptionDefaultingCases
             var recovered = await handler.ObserveAsync(context, action, token);
             if (recovered.Outcome != InternalActionOutcome.Confirmed || recovered.Receipt is null || !handler.ValidateReceipt(context, action, recovered.Receipt, true))
                 throw new InvalidDataException("Named transition read-only replay failed.");
+            var confirmedObject = handler.ObjectConfirmation(context, action, result.Receipt)
+                ?? throw new InvalidDataException("Confirmed network transition missing.");
+            objects.RemoveAll(item => item.Role == confirmedObject.Role);
+            if (update.Transition != WorkloadCompanionTransition.Retire)
+                objects.Add(new(managed, confirmedObject.Role, confirmedObject.Contract, confirmedObject.Format,
+                    confirmedObject.Payload, 2, context.Key.OperationId.Value));
         }
         var final = await client.AppsV1.ReadNamespacedDeploymentAsync(prefix, scope, cancellationToken: token);
         var changed = await client.CoreV1.ReadNamespacedServiceAsync(prefix + "-primary", scope, cancellationToken: token);
