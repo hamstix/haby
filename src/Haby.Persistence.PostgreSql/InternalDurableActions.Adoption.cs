@@ -123,8 +123,19 @@ internal sealed partial class InternalDurableActions
                 receipts.Add(dependency.Role, original.Receipt);
             }
         if (role == "target" && WorkloadAdoptionAction.Replaces(member))
-            receipts.Add(WorkloadAdoptionAction.Delete, (await RequireAdoptionReceiptAsync(db, source,
-                (ProviderInput.Workload)context.Subject, WorkloadAdoptionAction.Delete, token, historical)).Receipt);
+        {
+            var (removal, receipt) = await RequireAdoptionReceiptAsync(db, source,
+                (ProviderInput.Workload)context.Subject, WorkloadAdoptionAction.Delete, token, historical);
+            if (historical)
+            {
+                if (removal.Handler.AdoptionEffectRole != WorkloadAdoptionAction.Delete || removal.Context.Subject != context.Subject ||
+                    removal.Context.ManagedIdentity != context.ManagedIdentity || removal.Context.Key.DeploymentId != context.Key.DeploymentId ||
+                    removal.Context.Key.Generation != context.Key.Generation || string.IsNullOrWhiteSpace(receipt))
+                    throw new InvalidDataException("Replacement deletion proof unavailable.");
+                context = context with { ReplacementDeleteOperation = removal.Context.Key.OperationId };
+            }
+            receipts.Add(WorkloadAdoptionAction.Delete, receipt);
+        }
         return context with { AdoptionReceipts = receipts };
     }
 

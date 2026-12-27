@@ -1818,11 +1818,65 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.True(resumed.Outcome == "submitted", resumed.Stage + "/" + resumed.Reason);
         Assert.Equal([.. prefix, "c:target", "d:replacement-delete", "d:target", "e:replacement-delete", "e:target", "f:target", "g:target"], effects);
         Assert.Equal("submitted", (await SubmitAsync("third")).Outcome);
+        await using (var restarted = Services(scenario.Connection, scenario.Time, internalActions: true, workloadHandlers: handlers))
+        {
+            var contexts = restarted.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            var configuration = ConfigurationPreparation(restarted).Preparation;
+            var actions = new InternalDurableActions(contexts, handlers, restarted.GetServices<IProviderConfigurationCodec>(),
+                restarted.GetServices<IExternalOperationOutputContract>(), restarted.GetRequiredService<DurableActionAdmission>(),
+                restarted.GetRequiredService<DurableOperationSerialization>(), scenario.Time, null, configuration);
+            var observer = new PostgreSqlOperatorRolloutObservation(contexts, configuration, actions, new(), scenario.Time,
+                InternalDeploymentAction.Create, new IdentityFixture().Contract.Action);
+            var ready = await observer.WaitAsync(deployment, generation, "replacement-ready", "third", null, null, default);
+            Assert.True(ready.CurrentReady && ready.CurrentApplied && ready.AppliedGeneration == 1 && ready.Retirement is not null,
+                $"{ready.Outcome}/{ready.CurrentReady}/{ready.CurrentApplied}/{ready.CompletionReason}");
+            var replay = await observer.WaitAsync(deployment, generation, "replacement-ready", "third", null, null, default);
+            Assert.True(replay.Replayed && replay.OriginalRequestApplied && !replay.CurrentApplied);
+            Assert.Equal(ready.Retirement, replay.Retirement);
+        }
         Assert.Equal(26, effects.Count);
         await using var verify = InternalServices(scenario.Connection, scenario.Time);
         await using var db = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
         Assert.Equal(26, await db.ActionIntents.CountAsync());
         Assert.Equal(26, await db.DurableOperationAttempts.CountAsync());
+        var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync();
+        var completion = await InitialRetirementCompletion.RequireProofAsync(db, source, default);
+        Assert.Equal(1, (await db.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+        var removals = await db.ActionIntents.AsNoTracking().Where(row => row.ActionContract == "fixture.adopt-replacement-delete/v1")
+            .OrderBy(row => row.Component).ToArrayAsync();
+        Assert.Equal(new[] { "api", "b", "c", "d", "e" }, removals.Select(item => item.Component));
+        var peer = await db.OperationOutputs.AsNoTracking().SingleAsync(row => row.OperationId == removals[1].OperationId && row.Key == "receipt");
+        foreach (var missing in new[] { false, true })
+        {
+            var receipt = db.OperationOutputs.Where(row => row.OperationId == removals[0].OperationId && row.Key == "receipt");
+            Assert.NotEqual(peer.Payload, (await receipt.AsNoTracking().SingleAsync()).Payload);
+            Task<int> Damage() => missing ? receipt.ExecuteDeleteAsync() :
+                receipt.ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Payload, peer.Payload));
+            await RequireImmutableAsync(db, Damage);
+            await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            await db.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+            Assert.Equal(1, await Damage());
+            await db.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = origin");
+            await Assert.ThrowsAsync<InvalidDataException>(() => InitialRetirementCompletion.RequireProofAsync(db, source, default));
+            await transaction.RollbackAsync();
+        }
+        // An unplanned deletion for the Adopt peer cannot be added to the sealed action inventory.
+        await using (var fault = await verify.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+        {
+            Assert.Matches("^haby_plan_[a-f0-9]{32}$", fault.Database.GetDbConnection().Database);
+            var extra = removals[0];
+            extra.Component = "f";
+            extra.OperationId = extra.RequestId = "unexpected-removal";
+            extra.Marker = Guid.NewGuid();
+            await using var transaction = await fault.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            await fault.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = replica");
+            fault.ActionIntents.Add(extra);
+            Assert.Equal(1, await fault.SaveChangesAsync());
+            await fault.Database.ExecuteSqlRawAsync("SET LOCAL session_replication_role = origin");
+            await Assert.ThrowsAsync<InvalidDataException>(() => InitialRetirementCompletion.RequireProofAsync(fault, source, default));
+            await transaction.RollbackAsync();
+        }
+        Assert.Equal(completion.Id, (await InitialRetirementCompletion.RequireProofAsync(db, source, default)).Id);
         Assert.All(await db.DurableOperations.AsNoTracking().ToArrayAsync(), operation =>
         {
             Assert.Equal(1, operation.AttemptNumber);

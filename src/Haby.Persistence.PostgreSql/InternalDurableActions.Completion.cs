@@ -37,6 +37,14 @@ internal sealed partial class InternalDurableActions
             {
                 var subject = (ProviderInput.Workload)member.Loaded.Context.Subject;
                 var (target, _) = adoption.RequireMember(subject);
+                if (WorkloadAdoptionAction.Replaces(target))
+                {
+                    // Removal is a terminal prerequisite of the new Deployment, never a second owned object.
+                    if (member.Loaded.Context.ReplacementDeleteOperation is not { } removal ||
+                        string.IsNullOrWhiteSpace(member.Loaded.Context.AdoptionReceipts?.GetValueOrDefault(WorkloadAdoptionAction.Delete)) ||
+                        !expectedActions.Add(removal.Value))
+                        return result with { CompletionReason = "inventory-conflict" };
+                }
                 foreach (var dependency in target.Objects.Where(x => WorkloadAdoptionAction.IsDependency(x.Role)))
                 {
 

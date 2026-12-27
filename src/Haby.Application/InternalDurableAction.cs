@@ -12,6 +12,8 @@ internal sealed record InternalActionContext(DurableOperationKey Key, DurablePla
 {
     internal string? PlacementAssignment { get; init; }
     internal bool ReplacementCandidate { get; init; }
+    // Paired with the verified deletion receipt only during historical target reconstruction.
+    internal OperationId? ReplacementDeleteOperation { get; init; }
     internal ConfirmedWorkloadFact? ConfirmedFact { get; init; }
     internal string ActionMember { get; init; } = "";
     internal WorkloadCompanionUpdate? CompanionUpdate { get; init; }
