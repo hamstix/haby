@@ -1290,7 +1290,7 @@ if($IsLinux){
             'nodes-refused'='node-query'; 'nodes-stalled'='node-query'
             'nodes-malformed'='node-response-decode'; 'node-not-ready'='node-ready-condition'
         }
-        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','staged-missing-operator-update','migration-old-image-unready','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order'))){
+        foreach($operation in (@($readinessFailures.Keys)+@('none','inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address','harness-failure','harness-invalid','harness-oversized','harness-recorded-failure-success','staged-failure','staged-missing-receipt','staged-missing-operator-update','replacement-good','replacement-missing','replacement-extra','replacement-failed','migration-old-image-unready','migration-child-failure','migration-direct','migration-observed','migration-observation-refused','migration-prerequisite-failure','migration-wait-failure','migration-wait-duplicate','migration-wait-no-reply','migration-missing-receipt','migration-repeated-cleanup','migration-oversized','migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order'))){
             $state=@{Name='';Private='';Removed=$false;Volumes=$true;NetworkInspected=$false;ReadinessInspects=0;HarnessStarted=$false;DirectStarted=$false;UnexpectedImagePreparation=$false}
             $runner={param($file,$arguments,$seconds)
                 $result=[pscustomobject]@{ExitCode=0;Output='';Error='';ElapsedMilliseconds=42L}
@@ -1350,6 +1350,20 @@ if($IsLinux){
                         }
                         if($operation -ceq 'migration-oversized'){$result.Output+='x'*1048577}
                         $result.Error='protected-migration-sentinel'
+                    }elseif($arguments[0] -ceq 'run' -and '--staged-replacement' -cin $arguments){
+                        if($seconds -ne 240){throw 'Replacement child bound changed'}
+                        $result.Output=@(
+                            'Q459 fresh startup settings mounts and both routes verified'
+                            'Q459 replacement committed exact scoped approval'
+                            'Q459 interrupted after deletion and resumed without duplicate writes'
+                            'Q459 replacement startup settings mounts and both routes verified'
+                            'Q459 Deployment changed Services and storage retained'
+                            'Q459 namespaces claims and volumes absent'
+                            'Q459 owned catalog cleanup verified'
+                        ) -join "`n"
+                        if($operation -ceq 'replacement-missing'){$result.Output=$result.Output.Replace('Q459 owned catalog cleanup verified','')}
+                        if($operation -ceq 'replacement-extra'){$result.Output+="`nQ459 protected-child-sentinel"}
+                        if($operation -ceq 'replacement-failed'){$result.ExitCode=1}
                     }elseif($arguments[0] -ceq 'run' -and '--staged-acquisition' -cin $arguments){
                         if($seconds -ne 320){throw 'Staged child bound changed'}
                         $result.Output="Q320 staged profile 75000 265 315 320`nQ320 staged submit-window InitialSubmit Returned 19000 242000`nQ320 staged submit-window OrdinarySubmit Returned 31000 198000`nPASS staged protected observation, restart, exact Kubernetes submit, authenticated startup, retirement and Applied"
@@ -1422,6 +1436,7 @@ if($IsLinux){
                 $operation -cnotin @('migration-direct-fails-clean','migration-direct-peer-stop','migration-direct-unknown-exit','migration-direct-out-of-order')){
                 @{AdoptionMigration='direct'}
             }else{@{}}
+            if($operation -clike 'replacement-*'){$migration.StagedAcquisition=$true}
             if($readinessFailures.Contains($operation)){$migration.ReadinessTimeoutSeconds=if($operation -ceq 'readyz-container-exited'){8}else{1}}
             try{& (Join-Path $fixture 'scripts/run-kubernetes-qualification.ps1') -Runtime docker -ConfiguredDeployment -CommandRunner $runner -EvidencePath $evidence @migration|Out-Null}catch{$caught=$true}
             $lines=@(Get-Content -LiteralPath $evidence)
@@ -1459,7 +1474,10 @@ if($IsLinux){
                 'PASS migration-direct-owned-catalog-cleanup' -cnotin $lines)){
                 throw 'Old-image readiness failure evidence differed'
             }
-            if($caught -ne ($operation -cnotin @('none','migration-direct','migration-observed')) -or !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private) -or $lines -match 'protected-.*-sentinel'){throw 'Configured bridge or cleanup control failed'}
+            if($operation -clike 'replacement-*' -and ($state.DirectStarted -or
+                ($operation -ceq 'replacement-good') -ne ('Harness: PASS' -cin $lines) -or
+                ($operation -ceq 'replacement-good') -ne ('Q459 owned catalog cleanup verified' -cin $lines))){throw 'Replacement receipt or isolation differs'}
+            if($caught -ne ($operation -cnotin @('none','migration-direct','migration-observed','replacement-good')) -or !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private) -or $lines -match 'protected-.*-sentinel'){throw 'Configured bridge or cleanup control failed'}
             if($operation -cin @('inspect-bridge-gateway','validate-bridge-gateway','write-bridge-address') -and
                 ('Stage: harness-start' -cin $lines -or ('Copy failure: operation='+$operation) -cnotin $lines)){throw 'Configured primary failure lost'}
             if($operation -ceq 'harness-failure' -and ('Diagnostic workload: configured C07 failed' -cnotin $lines -or

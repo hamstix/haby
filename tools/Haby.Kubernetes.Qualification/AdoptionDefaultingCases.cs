@@ -392,7 +392,8 @@ internal static class AdoptionDefaultingCases
         }
     }
 
-    private static (EffectiveWorkload Workload, DurablePlanningInputs Inputs, PlacementDeclaration Placement) Target(string scope, JsonObject? named = null, DurablePlanningInputs? previous = null)
+    internal static (EffectiveWorkload Workload, DurablePlanningInputs Inputs, PlacementDeclaration Placement) Target(
+        string scope, JsonObject? named = null, DurablePlanningInputs? previous = null, Action<JsonNode>? configure = null)
     {
         var envelope = JsonNode.Parse("""
             {"applicationVersion":"1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"fixture"},
@@ -402,6 +403,7 @@ internal static class AdoptionDefaultingCases
              }}}}}}}}
             """u8)!;
         if (named is not null) envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"] = named.DeepClone();
+        configure?.Invoke(envelope);
         var candidate = ManifestCandidatePipeline.Prepare(Encoding.UTF8.GetBytes(envelope.ToJsonString()), new([], [KubernetesContract.Definition], [], []));
         var declaration = (candidate as ManifestCandidateResult.Valid)?.Candidate.Declaration ?? throw new InvalidDataException("Adoption fixture declaration invalid.");
         var environment = previous?.Environment ?? EnvironmentRecordId.New();
@@ -416,7 +418,11 @@ internal static class AdoptionDefaultingCases
             ["apiVersion"] = "haby.dev/v1alpha1",
             ["kind"] = "KubernetesPlacement",
             ["metadata"] = new JsonObject { ["name"] = "standard", ["revision"] = 1 },
-            ["spec"] = new JsonObject
+            ["spec"] = configure is not null ? new JsonObject
+            {
+                ["namespace"] = scope,
+                ["runtimeConfiguration"] = JsonNode.Parse("""{"endpoint":"https://configuration.example/","tls":{"mode":"system"}}"""u8)
+            } : new JsonObject
             {
                 ["namespace"] = scope,
                 ["service"] = new JsonObject { ["enabled"] = named is null },
