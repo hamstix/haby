@@ -37,16 +37,87 @@ internal static class ConfiguredUpdateRetirement
         V1Pod pod;
         try { pod = await admin.CoreV1.ReadNamespacedPodAsync(held.Metadata.Name, ns, cancellationToken: token); }
         catch (HttpOperationException error) when (error.Response.StatusCode == HttpStatusCode.NotFound) { Console.WriteLine(ConfiguredRetirementDiagnostics.Finalizer(false)); return; }
-        if (pod.Metadata.Uid != held.Metadata.Uid) throw new InvalidOperationException("Held recipient replacement refused.");
-        var index = pod.Metadata.Finalizers?.IndexOf(Hold) ?? -1;
-        Console.WriteLine(ConfiguredRetirementDiagnostics.Finalizer(index >= 0));
-        if (index < 0) return;
-        var patch = new JsonArray(
-            new JsonObject { ["op"] = "test", ["path"] = "/metadata/uid", ["value"] = held.Metadata.Uid },
-            new JsonObject { ["op"] = "test", ["path"] = "/metadata/resourceVersion", ["value"] = pod.Metadata.ResourceVersion },
-            new JsonObject { ["op"] = "test", ["path"] = "/metadata/finalizers/" + index, ["value"] = Hold },
-            new JsonObject { ["op"] = "remove", ["path"] = "/metadata/finalizers/" + index });
-        await admin.CoreV1.PatchNamespacedPodAsync(new(patch.ToJsonString(), V1Patch.PatchType.JsonPatch), held.Metadata.Name, ns, cancellationToken: token);
+        var owner = held.Metadata.OwnerReferences.Single(x => x.Controller == true);
+        int RequireIndex(bool initial)
+        {
+            var current = pod.Metadata.OwnerReferences?.SingleOrDefault(x => x.Controller == true);
+            if (string.IsNullOrWhiteSpace(held.Metadata.Uid) || pod.Metadata.Uid != held.Metadata.Uid ||
+                pod.Metadata.NamespaceProperty != ns || pod.Metadata.Name != held.Metadata.Name || string.IsNullOrWhiteSpace(pod.Metadata.ResourceVersion) ||
+                owner.ApiVersion != "apps/v1" || owner.Kind != "ReplicaSet" || string.IsNullOrWhiteSpace(owner.Uid) ||
+                string.IsNullOrWhiteSpace(owner.Name) || current?.ApiVersion != owner.ApiVersion || current.Kind != owner.Kind ||
+                current.Uid != owner.Uid || current.Name != owner.Name)
+                throw new InvalidOperationException("Held recipient replacement refused.");
+            var index = pod.Metadata.Finalizers?.IndexOf(Hold) ?? -1;
+            if (index < 0 && initial) return index;
+            if (index < 0 || pod.Metadata.Finalizers!.Count(value => value == Hold) != 1)
+                throw new InvalidOperationException("Held recipient finalizer unavailable.");
+            return index;
+        }
+
+        var index = RequireIndex(initial: true);
+        if (index < 0) { Console.WriteLine(ConfiguredRetirementDiagnostics.Finalizer(false)); return; }
+        var phase = "First";
+        var outcome = "Unknown";
+        try
+        {
+            await PatchAsync();
+        }
+        catch (HttpOperationException error) when (RejectedVersion(error, held.Metadata))
+        {
+            outcome = "RejectedVersion";
+            token.ThrowIfCancellationRequested();
+            var version = pod.Metadata.ResourceVersion;
+            pod = await admin.CoreV1.ReadNamespacedPodAsync(held.Metadata.Name, ns, cancellationToken: token);
+            if (pod.Metadata.ResourceVersion == version) throw;
+            index = RequireIndex(initial: false);
+            phase = "AfterVersionRejection";
+            await PatchAsync();
+        }
+        finally
+        {
+            Console.WriteLine(ConfiguredRetirementDiagnostics.Finalizer(true) + " ReleasePatch " + phase + " " + outcome);
+        }
+
+        async Task PatchAsync()
+        {
+            var patch = new JsonArray(
+                new JsonObject { ["op"] = "test", ["path"] = "/metadata/uid", ["value"] = held.Metadata.Uid },
+                new JsonObject { ["op"] = "test", ["path"] = "/metadata/resourceVersion", ["value"] = pod.Metadata.ResourceVersion },
+                new JsonObject { ["op"] = "test", ["path"] = "/metadata/finalizers/" + index, ["value"] = Hold },
+                new JsonObject { ["op"] = "remove", ["path"] = "/metadata/finalizers/" + index });
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                await admin.CoreV1.PatchNamespacedPodAsync(new(patch.ToJsonString(), V1Patch.PatchType.JsonPatch), held.Metadata.Name, ns, cancellationToken: token);
+                outcome = "Returned";
+            }
+            catch (Exception error)
+            {
+                outcome = error is HttpOperationException api ? (int?)api.Response?.StatusCode switch
+                {
+                    403 => "HTTP403",
+                    404 => "HTTP404",
+                    409 => "HTTP409",
+                    422 => "HTTP422",
+                    _ => "Api"
+                } : ConfiguredRetirementDiagnostics.Category(error);
+                throw;
+            }
+        }
+    }
+
+    private static bool RejectedVersion(HttpOperationException error, V1ObjectMeta pod)
+    {
+        if (!DeploymentKernel.IsResourceVersionTestRejection(error)) return false;
+        using var status = System.Text.Json.JsonDocument.Parse(error.Response.Content, new() { AllowDuplicateProperties = false });
+        var root = status.RootElement;
+        var details = root.GetProperty("details"u8);
+        return root.GetProperty("apiVersion"u8).GetString() == "v1" && root.GetProperty("kind"u8).GetString() == "Status" &&
+            root.GetProperty("status"u8).GetString() == "Failure" &&
+            (!details.TryGetProperty("kind"u8, out var kind) || kind.GetString() is "pods" or "Pod" or "patch" or "Patch") &&
+            (!details.TryGetProperty("name"u8, out var name) || name.GetString() == pod.Name || name.GetString() == "") &&
+            (!details.TryGetProperty("uid"u8, out var uid) || uid.GetString() == pod.Uid || uid.GetString() == "") &&
+            (!details.TryGetProperty("group"u8, out var group) || group.GetString() == "");
     }
     internal static async Task CompleteAsync(Kubernetes admin, IDbContextFactory<ManifestCatalogDbContext> contexts,
         Func<InternalDurableActions> actions, DurablePlanCommit accepted, DeploymentReceipt prior, RuntimeBootstrap target, DeploymentIntent targetIntent,

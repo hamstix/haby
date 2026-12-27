@@ -29,6 +29,7 @@ if (args is ["--configured-reporting-controls"])
 if (args is ["--configured-operator-controls"])
 {
     ReplacementAcceptance.VerifyShape();
+    await ConfiguredReleaseControls.Run();
     await ConfiguredOperatorClientControls.Run();
     await DirectMigrationContinuationControls.Run();
     await DirectMigrationObservationControls.Run();

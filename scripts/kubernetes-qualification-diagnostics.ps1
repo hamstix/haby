@@ -572,7 +572,12 @@ function Read-QualificationWorkloadEvidence([string]$Mode,[string]$Output,[strin
                         $parts[8] -cin @('true','false') -and $parts[9] -cin @('Canceled','Api','Data','Timeout','Condition','Unknown')
                 }elseif($phase -cin @('WaitThrew','Primary','ReleaseCleanup','NamespaceCleanup','NamespaceOwnership','NamespaceDelete','NamespaceAbsence','DrainCleanup','HeldReadThrew','Unknown')){
                     $shape=$parts.Count -eq 5 -and $parts[4] -cin @('Canceled','Api','Data','Timeout','Condition','Unknown')
-                }elseif($phase -ceq 'OwnedFinalizer'){$shape=$parts.Count -eq 5 -and $parts[4] -cin @('true','false','unknown')}
+                }elseif($phase -ceq 'OwnedFinalizer'){
+                    $shape=($parts.Count -eq 5 -and $parts[4] -cin @('true','false','unknown')) -or
+                        ($parts.Count -eq 8 -and $parts[4] -ceq 'true' -and $parts[5] -ceq 'ReleasePatch' -and
+                         $parts[6] -cin @('First','AfterVersionRejection') -and
+                         $parts[7] -cin @('Returned','RejectedVersion','HTTP403','HTTP404','HTTP409','HTTP422','Api','Canceled','Data','Timeout','Condition','Unknown'))
+                }
                 elseif($phase -ceq 'Condition'){$shape=$parts.Count -eq 6 -and $parts[4] -cin @('U09Ready','U09NotApplied','U09OldRecipients','U09HeldUid','U09Terminating','U11Ready','U11Applied','U11Generation','Unknown') -and $parts[5] -cin @('true','false')}
                 if(!$shape){return $invalid}
                 if($phase -cin @('WaitThrew','Primary','ReleaseCleanup','NamespaceCleanup','NamespaceOwnership','NamespaceDelete','NamespaceAbsence','RecipientWaitExpired','DrainOwnershipRefused','DrainExhausted','DrainCleanup','DrainCall','HeldReadThrew','MembersOverflow') -or ($phase -ceq 'Condition' -and $parts[5] -ceq 'false')){$hasFailure=$true}
