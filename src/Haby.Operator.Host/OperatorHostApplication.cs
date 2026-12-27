@@ -219,6 +219,7 @@ public static class OperatorHostApplication
         foreach (var role in new[] { "service", "ingress" })
             builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalAdoptionTakeoverAction(p.GetRequiredService<ISecretStore>(), role));
         builder.Services.AddSingleton<IInternalActionHandler>(s => new InternalAdoptionTakeoverAction(s.GetRequiredService<ISecretStore>(), "headless"));
+        builder.Services.AddSingleton<IInternalActionHandler, InternalReplacementDelete>();
         builder.Services.AddSingleton<InternalWorkloadConfiguration>(p => new(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<PostgreSqlDurableDeploymentPlanner>(), p.GetRequiredService<PostgreSqlConfigurationDocumentStore>(),

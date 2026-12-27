@@ -10,6 +10,8 @@ internal sealed record InternalActionContext(DurableOperationKey Key, DurablePla
     InternalPreparedRuntime? Runtime = null, InternalUpdatePreparation? Update = null, DurableActionPayload? Adoption = null, IReadOnlyDictionary<string, string>? AdoptionReceipts = null,
     WorkloadAdoptionMember? RetainedAdoption = null)
 {
+    internal string? PlacementAssignment { get; init; }
+    internal bool ReplacementCandidate { get; init; }
     internal ConfirmedWorkloadFact? ConfirmedFact { get; init; }
     internal string ActionMember { get; init; } = "";
     internal WorkloadCompanionUpdate? CompanionUpdate { get; init; }

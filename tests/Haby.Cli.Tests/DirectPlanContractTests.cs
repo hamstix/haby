@@ -17,7 +17,8 @@ public sealed class DirectPlanContractTests
         var resolve = Assert.Single(methods, method => method.Name == "ResolveApplicationTarget");
         Assert.Equal(["environment_id", "application_id", "purpose"], resolve.InputType.Fields.InFieldNumberOrder().Select(field => field.Name));
         var commit = Assert.Single(methods, method => method.Name == "CommitPlan");
-        Assert.Equal("plan_id", Assert.Single(commit.InputType.Fields.InFieldNumberOrder()).Name);
+        Assert.Equal(["plan_id", "replacement_approval"], commit.InputType.Fields.InFieldNumberOrder().Select(field => field.Name));
+        Assert.NotNull(DurablePlanSummary.Descriptor.FindFieldByName("replacement_approval"));
         Assert.Null(commit.OutputType.FindFieldByName("actual_generation"));
         Assert.All(new[] { DurablePlanSummary.Descriptor, DurableCommitSummary.Descriptor, DesiredGenerationSummary.Descriptor,
             CorrectivePlanReview.Descriptor }, summary => Assert.DoesNotContain(summary.Fields.InFieldNumberOrder(),
@@ -50,6 +51,29 @@ public sealed class DirectPlanContractTests
         Assert.Equal("installed-api", preview.GetProperty("Objects")[0].GetProperty("Name").GetString());
         Assert.Contains("configuration-bootstrap", text.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("no Provider preflight", text.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Replacement_candidates_require_distinct_exact_subjects_and_explicit_adoption()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            const string item = """{"component":"orders","workload":"api"}""";
+            foreach (var list in new[] { "[]", "[null]", $"[{item},{item}]", """[{"component":"orders"}]""",
+                """[{"component":"orders","workload":"*"}]""", "[" + string.Join(',', Enumerable.Range(1, 33).Select(i => item.Replace("api", $"api{i}"))) + "]" })
+            {
+                await File.WriteAllTextAsync(path, $$"""{"workloads":{"mode":"adopt-or-create","replaceDeployments":{{list}} } }""");
+                await Assert.ThrowsAsync<InvalidDataException>(() => CliResourceAcquisitions.ReadDirectAsync(path, default));
+            }
+            await File.WriteAllTextAsync(path, $$"""{"workloads":{"mode":"create","replaceDeployments":[{{item}}] } }""");
+            await Assert.ThrowsAsync<InvalidDataException>(() => CliResourceAcquisitions.ReadDirectAsync(path, default));
+            await File.WriteAllTextAsync(path, $$"""{"workloads":{"mode":"adopt-or-create","replaceDeployments":[{{item}}] } }""");
+            var result = await CliResourceAcquisitions.ReadDirectAsync(path, default);
+            var candidate = Assert.Single(result.Workloads.ReplaceDeployments);
+            Assert.Equal(("orders", "api"), (candidate.Component, candidate.Workload));
+        }
+        finally { File.Delete(path); }
     }
 
     [Theory]

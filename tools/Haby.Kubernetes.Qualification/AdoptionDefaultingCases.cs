@@ -123,26 +123,33 @@ internal static class AdoptionDefaultingCases
         }
     }
 
-    private static async Task AppOnlyAsync(Kubernetes client, Uri endpoint, string directory, string scope, bool adopt, CancellationToken token)
+    private static async Task AppOnlyAsync(Kubernetes client, Uri endpoint, string directory, string scope, bool adopt, CancellationToken token, bool replace = false)
     {
-        var name = adopt ? "selected-adopt" : "selected-create";
+        var name = replace ? "selected-replace" : adopt ? "selected-adopt" : "selected-create";
         var properties = JsonNode.Parse("""
             {"nameOverride":"selection-name","selector":{"app":"selection-name"},"labels":{"team":"orders"},
              "image":{"reference":"registry.k8s.io/pause:3.10"},"ports":{"web":{"containerPort":8080}},
              "services":{"primary":{"type":"ClusterIP","ports":{"web":{"port":80}}},
                          "discovery":{"type":"Headless","ports":{"web":{"port":8080}}}}}
             """.Replace("selection-name", name, StringComparison.Ordinal))!.AsObject();
+        if (replace) properties["labels"]!["external"] = "keep";
         var (workload, inputs, placement) = Target(scope, properties);
         V1Deployment? original = null;
         var existing = new Dictionary<string, V1Service>(StringComparer.Ordinal);
         if (adopt)
         {
-            original = await client.AppsV1.CreateNamespacedDeploymentAsync(KubernetesJson.Deserialize<V1Deployment>("""
+            var source = KubernetesJson.Deserialize<V1Deployment>("""
                 {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"selection-name","labels":{"external":"keep"}},
                  "spec":{"replicas":0,"selector":{"matchLabels":{"app":"selection-name"}},
                  "template":{"metadata":{"labels":{"app":"selection-name","external":"keep"}},
                  "spec":{"containers":[{"name":"app","image":"registry.k8s.io/pause:3.10","ports":[{"name":"web","containerPort":8080}]}]}}}}
-                """.Replace("selection-name", name, StringComparison.Ordinal)), scope, cancellationToken: token);
+                """.Replace("selection-name", name, StringComparison.Ordinal));
+            if (replace)
+            {
+                source.Spec.Selector.MatchLabels["tier"] = "backend";
+                source.Spec.Template.Metadata.Labels["tier"] = "backend";
+            }
+            original = await client.AppsV1.CreateNamespacedDeploymentAsync(source, scope, cancellationToken: token);
             foreach (var service in workload.Services)
                 existing.Add(service.Name, await client.CoreV1.CreateNamespacedServiceAsync(new V1Service
                 {
@@ -168,8 +175,10 @@ internal static class AdoptionDefaultingCases
             }
         }
         var observed = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, workload,
-            adopt ? WorkloadAcquisitionMode.AdoptOrCreate : WorkloadAcquisitionMode.Create, token);
-        if (observed.Member.Objects.Any(item => item.Action != (adopt ? AdoptionObjectAction.Adopt : AdoptionObjectAction.Create)))
+            adopt ? WorkloadAcquisitionMode.AdoptOrCreate : WorkloadAcquisitionMode.Create, token,
+            replace ? new(endpoint.AbsoluteUri, "environment") : null);
+        if (observed.Member.Objects.Any(item => item.Action != (replace && item.Role == "deployment" ? AdoptionObjectAction.Replace :
+            adopt ? AdoptionObjectAction.Adopt : AdoptionObjectAction.Create)))
             throw new InvalidDataException("Selection acquisition mode differs.");
         var selected = inputs with { Acquisitions = new([], new([observed.Member])) };
         var connection = new KubernetesProviderConfigurationCodec().Encode(new(endpoint, null, new(SecretId.New(), SecretVersionId.New()), null, null));
@@ -180,10 +189,18 @@ internal static class AdoptionDefaultingCases
         ValueTask<KernelClient> Fresh(CancellationToken _) => ValueTask.FromResult(new KernelClient(ClientFactory.Create(endpoint, directory)));
         foreach (var service in observed.Member.Objects.Where(item => item.Role.StartsWith("service:", StringComparison.Ordinal)))
             await Confirm(service.Role, new InternalAdoptionTakeoverAction(null!, "service", Fresh));
+        if (replace)
+        {
+            await Confirm(WorkloadAdoptionAction.Delete, new InternalReplacementDelete(null!, Fresh));
+            if ((await client.AppsV1.ListNamespacedDeploymentAsync(scope, cancellationToken: token)).Items.Any(item =>
+                item.Metadata.Name == name || item.Metadata.Uid == original!.Metadata.Uid))
+                throw new InvalidDataException("Replacement vacancy not observed.");
+        }
         await Confirm("target", new InternalDeploymentAction(null!, value => new(value.Binding, Fresh), adoption: true));
         var live = await client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: token);
         if (!AppOnly(live.Spec.Selector.MatchLabels) || live.Spec.Selector.MatchExpressions is { Count: > 0 } ||
-            original is not null && live.Metadata.Uid != original.Metadata.Uid)
+            original is not null && (live.Metadata.Uid != original.Metadata.Uid) != replace ||
+            DeploymentIntents.DecodeReceipt(receipts["target"]).Uid != live.Metadata.Uid)
             throw new InvalidDataException("Deployment selector or identity differs.");
         foreach (var labels in new[] { live.Metadata.Labels, live.Spec.Template.Metadata.Labels })
             if (labels["app"] != name || labels["team"] != "orders" || labels.ContainsKey("tier") ||
@@ -222,6 +239,7 @@ internal static class AdoptionDefaultingCases
     {
         await AppOnlyAsync(client, endpoint, directory, scope, false, token);
         await AppOnlyAsync(client, endpoint, directory, scope, true, token);
+        await AppOnlyAsync(client, endpoint, directory, scope, true, token, replace: true);
         const string prefix = "named-preview";
         var properties = JsonNode.Parse("""
             {"nameOverride":"named-preview","image":{"reference":"registry.k8s.io/pause:3.10"},

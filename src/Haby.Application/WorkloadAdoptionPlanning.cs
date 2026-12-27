@@ -3,7 +3,7 @@ using Haby.Domain;
 namespace Haby.Application;
 
 public enum WorkloadAcquisitionMode { Create = 1, AdoptOrCreate = 2 }
-public enum AdoptionObjectAction { Adopt = 1, Create = 2, Update = 3 }
+public enum AdoptionObjectAction { Adopt = 1, Create = 2, Update = 3, Replace = 4 }
 public sealed record AdoptionObjectIntent(string Role, AdoptionObjectAction Action);
 public sealed record WorkloadAdoptionMember(string Component, string Workload, Guid Provider, long Configuration,
     string Scope, AdoptionObjectIntent[] Objects);
@@ -11,6 +11,9 @@ public sealed record WorkloadAdoptionMember(string Component, string Workload, G
 public sealed class WorkloadAdoptionIntent : IEquatable<WorkloadAdoptionIntent>
 {
     private readonly WorkloadAdoptionMember[] members;
+    internal bool RequiresReplacement => members.Any(m => m.Objects.Any(o => o.Action == AdoptionObjectAction.Replace));
+    internal ProviderInput.Workload[] Replacements => members.Where(m => m.Objects.Any(o => o.Action == AdoptionObjectAction.Replace))
+        .Select(m => new ProviderInput.Workload(ManifestLocalId.Create(m.Component), ManifestLocalId.Create(m.Workload))).ToArray();
     internal bool RequiresDependencies => members.Any(member => member.Objects.Any(item =>
         item.Action != AdoptionObjectAction.Create || item.Role is not ("deployment" or "service-account")));
 
@@ -27,7 +30,8 @@ public sealed class WorkloadAdoptionIntent : IEquatable<WorkloadAdoptionIntent>
             if (member.Provider == Guid.Empty || member.Configuration <= 0 ||
                 member.Scope is not { Length: > 0 and <= 63 } || member.Scope.Any(c => !(char.IsAsciiLetterOrDigit(c) || c == '-')) ||
                 member.Objects is not { Length: > 0 and <= 16 } ||
-                member.Objects.Any(x => !Enum.IsDefined(x.Action) || !WorkloadAdoptionAction.ValidRole(x.Role)) ||
+                member.Objects.Any(x => !Enum.IsDefined(x.Action) || !WorkloadAdoptionAction.ValidRole(x.Role) ||
+                    x.Action == AdoptionObjectAction.Replace && x.Role != "deployment") ||
                 member.Objects.Select(x => x.Role).Distinct(StringComparer.Ordinal).Count() != member.Objects.Length)
                 throw new ArgumentException("Invalid Workload adoption member.");
         }
@@ -35,6 +39,9 @@ public sealed class WorkloadAdoptionIntent : IEquatable<WorkloadAdoptionIntent>
             throw new ArgumentException("Duplicate Workload adoption member.");
         this.members = members.OrderBy(x => x.Component, StringComparer.Ordinal).ThenBy(x => x.Workload, StringComparer.Ordinal)
             .Select(x => x with { Objects = x.Objects.OrderBy(o => o.Role, StringComparer.Ordinal).ToArray() }).ToArray();
+        if (RequiresReplacement && this.members.Any(m => !m.Objects.Any(o => o.Role == "deployment") ||
+            m.Objects.Any(o => o.Action == AdoptionObjectAction.Update)))
+            throw new ArgumentException("Replacement requires exact initial Workload actions.");
     }
     internal (WorkloadAdoptionMember Member, int Ordinal) RequireMember(ProviderInput subject)
     {
@@ -57,11 +64,14 @@ public sealed class WorkloadAdoptionIntent : IEquatable<WorkloadAdoptionIntent>
 
 internal static class WorkloadAdoptionAction
 {
+    internal const string Delete = "replacement-delete";
+    internal static bool Replaces(WorkloadAdoptionMember member) =>
+        member.Objects.Any(item => item.Role == "deployment" && item.Action == AdoptionObjectAction.Replace);
     internal static bool IsDependency(string role) => role != "deployment";
     internal static string Kind(string role) => role.Split(':', 2)[0];
     internal static IEnumerable<AdoptionObjectIntent> CreatedDependencies(WorkloadAdoptionMember member, string role)
     {
-        if (role == "target")
+        if (role is "target" or Delete)
             return member.Objects.Where(item => item.Action == AdoptionObjectAction.Create && IsDependency(item.Role));
         if (Kind(role) is not ("service" or "headless" or "ingress")) return [];
         if (member.Objects.SingleOrDefault(item => item.Role == role)?.Action != AdoptionObjectAction.Create)
@@ -75,7 +85,7 @@ internal static class WorkloadAdoptionAction
     internal static string Member(string role) => role.Contains(':') ? role : "";
     internal static bool ValidRole(string role)
     {
-        if (role is not { Length: > 0 and <= 80 }) return false;
+        if (role is "target" or Delete || role is not { Length: > 0 and <= 80 }) return false;
         var parts = role.Split(':');
         return parts.Length == 1 ? role.Length <= 32 && role.All(c => char.IsAsciiLetterLower(c) || c == '-') :
             parts.Length == 2 && parts[0] is { Length: > 0 and <= 16 } kind && kind.All(c => char.IsAsciiLetterLower(c) || c == '-') && parts[1] is { Length: > 0 and <= 63 } key &&
@@ -108,6 +118,14 @@ internal sealed record ObservedWorkloadAcquisition(WorkloadAdoptionMember Member
         Selection.RequireDisjoint(peer.Selection);
         peer.Selection.RequireDisjoint(Selection);
     }
+}
+
+// Only validated, terminal journal outcomes for this exact subject and invocation.
+internal sealed record ReplacementProgress(InternalActionContext Context, IReadOnlyDictionary<string, string> Receipts);
+
+internal interface IReplacementObserver
+{
+    ValueTask<ObservedWorkloadAcquisition> ObserveProgressAsync(ReplacementProgress progress, CancellationToken token);
 }
 
 internal interface IInternalWorkloadAdoptionPlanner

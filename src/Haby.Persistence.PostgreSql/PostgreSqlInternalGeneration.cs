@@ -58,12 +58,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     }
 
     internal static Guid? SelectPlacement(IEnumerable<PlacementSelectionRow> rows, string application, string component, string? selector)
-    {
-        var selected = selector is not null ? rows.SingleOrDefault(x => x.TargetKind == "named" && x.Selector == selector) :
+        => SelectPlacementSource(rows, application, component, selector)?.RevisionId;
+
+    private static PlacementSelectionRow? SelectPlacementSource(IEnumerable<PlacementSelectionRow> rows, string application,
+        string component, string? selector) =>
+        selector is not null ? rows.SingleOrDefault(x => x.TargetKind == "named" && x.Selector == selector) :
             rows.SingleOrDefault(x => x.TargetKind == "component" && x.ApplicationId == application && x.ComponentRef == component) ??
             rows.SingleOrDefault(x => x.TargetKind == "application" && x.ApplicationId == application) ?? rows.SingleOrDefault(x => x.TargetKind == "environment");
-        return selected?.RevisionId;
-    }
+
 
     internal async Task<bool> ValidateInternalProvidersAsync(ManifestCatalogDbContext db, DurablePlanningInputs inputs, CancellationToken token)
     {

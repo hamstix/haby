@@ -44,10 +44,17 @@ public enum DurablePlanStatus
     DeploymentPending, NoAppliedDeployment
 }
 
+internal sealed record ReplacementInputDifference(ProviderInput.Workload Subject, string Container, string Field, string Category);
+internal sealed class ReplacementInputRefusedException(ReplacementInputDifference difference) : ArgumentException("Replacement input differs.")
+{
+    internal ReplacementInputDifference Difference { get; } = difference;
+}
+
 internal sealed record AcquisitionModeRefusal(ManifestLocalId Resource, bool ReferenceAvailable);
 
 public sealed record DurablePlanResult(DurablePlanStatus Status, DurablePlan? Plan = null, ProfileExpansionResult? ConfigurationReport = null)
 {
+    internal ReplacementInputDifference? ReplacementInput { get; init; }
     internal WorkloadUpdateRefusal? UpdateRefusal { get; init; }
     internal AcquisitionModeRefusal? AcquisitionRefusal { get; init; }
 }

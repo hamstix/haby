@@ -41,6 +41,7 @@ internal interface IWorkloadSubmissionSteps
 {
     ValueTask<WorkloadSubmissionStep> InspectAsync(CancellationToken token);
     ValueTask<WorkloadSubmissionStep> RecoverAsync(CancellationToken token);
+    ValueTask<WorkloadSubmissionStep> ValidateReplacementsAsync(WorkloadSubmissionStage stage, CancellationToken token);
     ValueTask<WorkloadSubmissionStep> PrepareAsync(WorkloadSubmissionStage stage, CancellationToken token);
     ValueTask<WorkloadSubmissionProgress> ReadAsync(CancellationToken token);
 }
@@ -66,6 +67,12 @@ internal sealed class SubmitWorkloadGeneration(IWorkloadSubmissionSteps steps)
             foreach (var next in Enum.GetValues<WorkloadSubmissionStage>())
             {
                 stage = next.ToString(); token.ThrowIfCancellationRequested();
+                if (next is WorkloadSubmissionStage.Documents or WorkloadSubmissionStage.Deployment)
+                {
+                    result = await steps.ValidateReplacementsAsync(next, token);
+                    if (result.Reason is not null) return await Stop(result);
+                    token.ThrowIfCancellationRequested();
+                }
                 result = await steps.PrepareAsync(next, token);
                 if (result.Reason is not null) return await Stop(result);
             }

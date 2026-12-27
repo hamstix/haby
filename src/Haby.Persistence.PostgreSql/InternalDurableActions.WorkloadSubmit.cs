@@ -141,6 +141,12 @@ internal sealed partial class InternalDurableActions
             var receipt = await ReadSubmitDependencyAsync(db, source, submission, subject, dependency.Role, adopted, token, dependencySource);
             receipts.Add(dependency.Role, receipt);
         }
+        if (role == "target" && WorkloadAdoptionAction.Replaces(selected))
+        {
+            var removed = await ReadSubmitDependencyAsync(db, source, submission, subject, WorkloadAdoptionAction.Delete,
+                new Dictionary<string, string>(receipts), token, dependencySource);
+            receipts.Add(WorkloadAdoptionAction.Delete, removed);
+        }
         return receipts;
     }
 

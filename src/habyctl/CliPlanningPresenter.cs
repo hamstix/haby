@@ -32,10 +32,13 @@ internal sealed record CliIntendedAction(string Kind, string ResourceId, string 
     CliIntendedActionTarget Target);
 internal sealed record CliIntendedActionTarget(string Name);
 internal sealed record CliAcquisitionModeRefusal(string ResourceId, bool ReferenceAvailable);
+internal sealed record CliReplacementInput(string Component, string Workload, string Container, string Field, string Category);
 internal sealed record CliPlanningData(CliPlan? Plan)
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? Reason { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public CliReplacementInput? ReplacementInput { get; init; }
     public string[] ConfigurationErrorCodes { get; init; } = [];
     public CliAcquisitionModeRefusal? AcquisitionModeRefusal { get; init; }
 }
@@ -76,6 +79,17 @@ internal static partial class PlanningPresentation
     internal static int Exit(string command, PlanningReply reply)
     {
         _ = Outcome(reply.Status);
+        if (reply.Plan is { HasReplacementApproval: true } plan && !CliCommandContext.ValidReplacement(plan))
+            throw new InvalidDataException("Replacement disclosure unavailable.");
+        if (reply.ReplacementInput is { } input &&
+            (command != "plan create" || reply.Status != PlanningStatus.PlanInputUnavailable || reply.HasReason || reply.Plan is not null ||
+            !ProfilePresentation.ValidVariant(input.Component) || !ProfilePresentation.ValidVariant(input.Workload) ||
+            input.Container.Length is < 1 or > 63 || input.Container.Any(c => !char.IsAsciiLetterLower(c) && !char.IsAsciiDigit(c) && c != '-') ||
+            input.Field is not ("containers" or "initContainers" or "ephemeralContainers" or "envFrom" or "volumeDevices" or
+                "env" or "volumes" or "volumeMounts" or "template" or "pod-settings" or "container-settings" or
+                "pull-credentials" or "imagePullPolicy" or "resources") ||
+            input.Category is not ("count" or "entry" or "mode" or "changed" or "unsupported")))
+            throw new InvalidDataException("Invalid replacement input difference.");
         if (reply.HasReason && (command != "plan create" || reply.Reason != PlanningReason.ImmutableSelectorMismatch || reply.Plan is not null ||
             reply.Status is not (PlanningStatus.PlanInputUnavailable or PlanningStatus.UnsupportedShape)))
             throw new InvalidDataException("Invalid planning refusal metadata.");
@@ -122,7 +136,7 @@ internal static partial class PlanningPresentation
             RetainedResources = Reuse(plan.RetainedResources),
             RetiringReferences = plan.RetiringReferences.Count == 0 ? null : Reuse(plan.RetiringReferences),
             Correction = Correction(plan.Correction),
-            WorkloadAcquisitions = WorkloadAcquisitions(plan.WorkloadAdoption),
+            WorkloadAcquisitions = WorkloadAcquisitions(plan.WorkloadAdoption, plan.HasReplacementApproval),
             WorkloadCompanions = plan.WorkloadCompanions.Count == 0 ? null : plan.WorkloadCompanions.Select(Companion).ToArray(),
             ApplicationExports = plan.ApplicationExports.Count == 0 ? null : plan.ApplicationExports.Select(export =>
                 ProfilePresentation.ValidProfileId(export.OwnerApplicationId) && ProfilePresentation.ValidProfileId(export.ExportId) &&
@@ -133,11 +147,13 @@ internal static partial class PlanningPresentation
         })
     {
         Reason = reply.HasReason ? SelectorReason : null,
+        ReplacementInput = reply.ReplacementInput is { } difference
+            ? new(difference.Component, difference.Workload, difference.Container, difference.Field, difference.Category) : null,
         ConfigurationErrorCodes = reply.ConfigurationErrorCodes.ToArray(),
         AcquisitionModeRefusal = reply.AcquisitionModeRefusal is { } refusal ? new(refusal.ResourceId, refusal.ReferenceAvailable) : null
     };
 
-    private static CliWorkloadAcquisition[]? WorkloadAcquisitions(IReadOnlyCollection<AcquisitionPayload> payloads)
+    private static CliWorkloadAcquisition[]? WorkloadAcquisitions(IReadOnlyCollection<AcquisitionPayload> payloads, bool replacement)
     {
         if (payloads.Count == 0) return null;
         if (payloads.Count > 32) throw new InvalidDataException("Too many Workload acquisition previews.");
@@ -148,9 +164,15 @@ internal static partial class PlanningPresentation
                 throw new InvalidDataException("Invalid Workload acquisition preview.");
             try
             {
-                using var document = JsonDocument.Parse(payload.Json);
+                using var document = JsonDocument.Parse(payload.Json, new JsonDocumentOptions { AllowDuplicateProperties = false });
                 if (document.RootElement.ValueKind != JsonValueKind.Object)
                     throw new InvalidDataException("Invalid Workload acquisition preview.");
+                if (!replacement && payload.Format == "haby.kubernetes.adoption-plan/v2" &&
+                    (document.RootElement.TryGetProperty("Replacement", out _) ||
+                    document.RootElement.TryGetProperty("Objects", out var roles) && roles.ValueKind == JsonValueKind.Array &&
+                    roles.EnumerateArray().Any(item => item.ValueKind == JsonValueKind.Object && item.TryGetProperty("Action", out var action) &&
+                        action.ValueKind == JsonValueKind.Number && action.TryGetInt32(out var value) && value == 4)))
+                    throw new InvalidDataException("Replacement approval binding missing.");
                 return new CliWorkloadAcquisition(payload.Format, document.RootElement.Clone());
             }
             catch (JsonException)
@@ -215,6 +237,8 @@ internal sealed partial class CliTextPresenter
         var exit = PlanningPresentation.Exit(command, reply);
         var data = PlanningPresentation.Data(reply);
         _output.WriteLine(PlanningPresentation.Outcome(reply.Status));
+        if (data.ReplacementInput is { } difference)
+            _output.WriteLine($"Replacement refused for {difference.Component}/{difference.Workload} at {difference.Container}.{difference.Field} ({difference.Category}). Preserve the Pod inputs and plan again.");
         if (data.Reason is not null)
             _output.WriteLine(reply.Status == PlanningStatus.PlanInputUnavailable
                 ? PlanningPresentation.AdoptAdvice : PlanningPresentation.UpdateAdvice);
@@ -241,12 +265,32 @@ internal sealed partial class CliTextPresenter
             PrintWorkloadReview(plan.WorkloadDescription);
             if (plan.WorkloadAcquisitions is { } acquisitions)
                 foreach (var acquisition in acquisitions)
+                {
+                    if (reply.Plan!.HasReplacementApproval)
+                    {
+                        var preview = acquisition.Preview;
+                        var subject = preview.GetProperty("Component").GetString() + "/" + preview.GetProperty("Workload").GetString();
+                        foreach (var item in preview.GetProperty("Objects").EnumerateArray())
+                        {
+                            var change = item.GetProperty("Action").GetInt32() switch
+                            {
+                                1 => "Take management of",
+                                2 => "Create",
+                                4 => "Replace with downtime and a new UID",
+                                _ => throw new InvalidDataException()
+                            };
+                            _output.WriteLine($"{subject}  {change}  {item.GetProperty("Role")}  {preview.GetProperty("Namespace")}/{item.GetProperty("Name")}  UID {item.GetProperty("Uid")}");
+                        }
+                    }
                     _output.WriteLine($"Workload acquisition ({acquisition.Format}): {acquisition.Preview}");
+                }
             if (plan.WorkloadCompanions is { } companions)
                 foreach (var companion in companions)
                     _output.WriteLine($"Workload companion: {companion.Component}/{companion.Workload}/{companion.Member}; action: {companion.Action}; name: {companion.TargetName}; identity: {companion.TargetIdentity}; {(companion.Action == "Retire" ? "physical deletion" : "")}");
             if (plan.Correction is { } correction) PrintCorrection(correction);
-            if (plan.RequiresSeparateWorkloadAdvance)
+            if (reply.Plan!.HasReplacementApproval)
+                _output.WriteLine("Execute submits this accepted set. Inspect any interruption before resuming the same target.");
+            else if (plan.RequiresSeparateWorkloadAdvance)
                 _output.WriteLine("Execute proves ResourcesReady. Workload advance requires a separate authorized Submit for this exact generation.");
             foreach (var provider in plan.ProviderInputs) PrintProviderInput(provider);
             _output.WriteLine(plan.WorkloadAcquisitions is null && plan.WorkloadCompanions is null

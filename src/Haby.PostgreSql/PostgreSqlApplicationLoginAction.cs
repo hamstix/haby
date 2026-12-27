@@ -77,6 +77,7 @@ public sealed class PostgreSqlApplicationLoginAction(IDurableOperationJournal jo
         catch (Exception) { return new(DurableExecutionOutcome.InputUnavailable, operation); }
 
         var begin = await journal.TryBeginAttemptAsync(key, clock.GetUtcNow(), cancellationToken);
+        if (begin is DurableBeginAttemptResult.InputUnavailable refused) return new(DurableExecutionOutcome.InputUnavailable, refused.Operation);
         if (begin is not DurableBeginAttemptResult.Started started) return await ObserveAsync(key);
         var attempt = started.AttemptId;
         try

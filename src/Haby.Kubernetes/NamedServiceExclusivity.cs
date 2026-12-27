@@ -28,7 +28,8 @@ internal static class NamedServiceExclusivity
     internal static async Task<IWorkloadSelectionSnapshot> RequireTargetAsync(k8s.Kubernetes client, KubernetesAdoptionProof proof, V1Deployment? deployment,
         IReadOnlyList<SelectionService> services, AdoptionOwnership? ownership, CancellationToken token, IReadinessReadAdmission? admission = null)
     {
-        var effective = deployment?.Spec.Template.Metadata.Labels?.ToDictionary(StringComparer.Ordinal) ?? new(StringComparer.Ordinal);
+        var effective = proof.Replacement is null && deployment?.Spec.Template.Metadata.Labels is { } existing
+            ? existing.ToDictionary(StringComparer.Ordinal) : new Dictionary<string, string>(StringComparer.Ordinal);
         var selectors = new List<IReadOnlyDictionary<string, string>>();
         if ((proof.Selection?.Selector ?? proof.SelectorLabels) is { } primary)
         {
@@ -43,11 +44,13 @@ internal static class NamedServiceExclusivity
             Add(DeploymentIntents.ManagedKey, ownership.Managed.ToString("N"));
             if (selectors.Count == 0) selectors.Add(InternalAdoptionTakeoverAction.Selector(proof, ownership));
         }
+        if (proof.Service?.ReplacementSelector is { } ordinary) selectors.Add(ordinary);
+        if (proof.Headless?.ReplacementSelector is { } headless) selectors.Add(headless);
         foreach (var service in proof.NamedServices ?? [])
             if (service.ExclusiveSelector is { } distinct) selectors.Add(distinct);
         if (proof.Selection is not null || proof.SelectorLabels is not null)
             await RequireAsync(client, proof.Namespace, proof.Objects.Single(item => item.Role == "deployment").Name, deployment,
-                selectors, token, admission, services, effective);
+                selectors, token, admission, services, effective, proof.Replacement is not null ? proof : null);
         return new Snapshot(effective, selectors);
 
         void Add(string key, string value)
@@ -69,10 +72,11 @@ internal static class NamedServiceExclusivity
 
     private static async Task RequireAsync(k8s.Kubernetes client, string scope, string name, V1Deployment? deployment,
         IReadOnlyList<IReadOnlyDictionary<string, string>> selectors, CancellationToken token, IReadinessReadAdmission? admission,
-        IReadOnlyList<SelectionService> services, IDictionary<string, string>? effective)
+        IReadOnlyList<SelectionService> services, IDictionary<string, string>? effective, KubernetesAdoptionProof? replacement = null)
     {
         if (selectors.Count == 0 && effective is null) return;
         if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(scope) || selectors.Any(selector => selector.Count == 0)) Refuse();
+        var retired = deployment is null ? replacement : null;
         var uid = deployment?.Metadata.Uid;
         if (deployment is not null && (string.IsNullOrEmpty(uid) || string.IsNullOrEmpty(deployment.Metadata.ResourceVersion))) Refuse();
         var labels = effective ?? deployment?.Spec.Template.Metadata.Labels ?? selectors.First().ToDictionary(StringComparer.Ordinal);
@@ -117,19 +121,26 @@ internal static class NamedServiceExclusivity
             cron.Items.Any(item => Selected(item.Spec?.JobTemplate?.Spec?.Template?.Metadata?.Labels) ||
                 item.Spec?.JobTemplate?.Spec?.Selector is { } selector && Claims(selector, labels)) ||
             replication.Items.Any(item => Overlaps(item.Spec?.Template, new V1LabelSelector { MatchLabels = item.Spec?.Selector }))) Refuse();
+        var retiredUid = retired?.Objects.Single(item => item.Role == "deployment").Uid;
+        if (retired is not null && string.IsNullOrEmpty(retiredUid)) Refuse();
         var owned = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var set in sets.Items)
         {
             var parent = Parent(set.Metadata);
+            if (retiredUid is not null && set.Metadata.OwnerReferences?.Any(owner => owner.Uid == retiredUid) == true) Refuse();
             var targetOwner = deployment is not null && parent is { ApiVersion: "apps/v1", Kind: "Deployment" } && parent.Uid == uid && parent.Name == name;
             if (targetOwner) owned.Add(set.Metadata.Uid, set.Metadata.Name);
             else if (set.Metadata.Labels is { } objectLabels && Selected(objectLabels) || Overlaps(set.Spec?.Template, set.Spec?.Selector)) Refuse();
         }
-        // An unlabeled Pod cannot satisfy a nonempty equality selector.
-        foreach (var pod in pods.Items.Where(item => item.Metadata.Labels is { } labels && Selected(labels)))
+        foreach (var pod in pods.Items)
         {
+            var selected = pod.Metadata.Labels is { } podLabels && Selected(podLabels);
+            if (!selected && replacement is null) continue;
             var parent = Parent(pod.Metadata);
-            if (parent is not { ApiVersion: "apps/v1", Kind: "ReplicaSet" } || !owned.TryGetValue(parent.Uid, out var set) || set != parent.Name) Refuse();
+            var own = parent is { ApiVersion: "apps/v1", Kind: "ReplicaSet" } && owned.TryGetValue(parent.Uid, out var set) && set == parent.Name;
+            if (selected && !own) Refuse();
+            if (own && replacement is not null)
+                DeploymentPodInputs.RequireObservedPod(deployment!.Spec.Template.Spec, pod.Spec);
         }
         try
         {
@@ -144,7 +155,8 @@ internal static class NamedServiceExclusivity
         bool Selected(IDictionary<string, string>? candidate)
         {
             if (candidate is null) Refuse();
-            return selectors.Any(selector => Matches(candidate!, selector));
+            return selectors.Any(selector => Matches(candidate!, selector)) ||
+                retired?.Replacement is { } previous && Matches(candidate!, previous.OldSelector);
         }
         void Complete<T>(V1ListMeta metadata, IList<T> items) where T : IMetadata<V1ObjectMeta>
         {

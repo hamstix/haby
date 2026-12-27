@@ -11,8 +11,10 @@ internal static class PlanningCommands
         group.SetAction(_ => context.MissingSubcommand());
         group.Subcommands.Add(CreateDirect(context));
         var accepted = new Argument<string>("plan-id-or-application");
-        var commit = new Command("commit", "Accept an exact Plan ID or review and confirm a Plan by Application name.") { accepted };
-        commit.SetAction((parse, token) => context.CommitApplicationAsync(parse.GetRequiredValue(accepted), token));
+        var replacement = new Option<bool>("--accept-replacement")
+        { Description = "Accept the exact Plan ID's replacements, downtime and management handoffs." };
+        var commit = new Command("commit", "Accept an exact Plan ID or review and confirm a Plan by Application name.") { accepted, replacement };
+        commit.SetAction((parse, token) => context.CommitApplicationAsync(parse.GetRequiredValue(accepted), parse.GetValue(replacement), token));
         group.Subcommands.Add(commit);
         group.Subcommands.Add(ForPlan("get", context, (client, request, ct) => client.GetPlanAsync(request, ct)));
         group.Subcommands.Add(ForPlan("check", context, (client, request, ct) => client.CheckPlanAsync(request, ct)));

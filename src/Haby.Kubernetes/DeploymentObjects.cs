@@ -14,14 +14,15 @@ internal static class DeploymentObjects
     // The SDK's IntOrString serializes "8080" as 8080. Keep wire types for the adopted
     // main container's probes and ports, without changing SDK handling of other fields.
     internal static async Task<(V1Deployment Deployment, JsonObject Preimage)> ReadAdoptionAsync(k8s.Kubernetes client,
-        string name, string scope, string container, CancellationToken token)
+        string name, string scope, string container, CancellationToken token, bool fullPreimage = false)
     {
         using var response = await client.CustomObjects.GetNamespacedCustomObjectWithHttpMessagesAsync<System.Text.Json.JsonElement>(
             "apps", "v1", scope, "deployments", name, cancellationToken: token);
         var json = response.Body.GetRawText();
         var deployment = KubernetesJson.Deserialize<V1Deployment>(json);
-        var body = Read(deployment);
         var wire = JsonNode.Parse(json, documentOptions: new() { AllowDuplicateProperties = false });
+        if (fullPreimage) return (deployment, wire!.AsObject());
+        var body = Read(deployment);
         var raw = At(wire!, "spec", "template", "spec", "containers") as JsonArray;
         var containers = At(body, "spec", "template", "spec", "containers") as JsonArray;
         Need(raw is not null && containers is not null && raw.Count == containers.Count, "container-identity");

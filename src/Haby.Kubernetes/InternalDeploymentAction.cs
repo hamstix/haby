@@ -9,17 +9,47 @@ namespace Haby.Kubernetes;
 /// <summary>Internal exact CREATE or bounded same-identity UPDATE adapter. The UPDATE
 /// registration requires catalog-verified original inputs and generation authority.</summary>
 internal sealed class InternalDeploymentAction(ISecretStore secrets,
-    Func<KubernetesConnection, DeploymentKernel>? fixtureKernel = null, bool update = false, Action<DeploymentRecipientDiagnostic>? recipientDiagnostic = null, bool adoption = false) : IInternalActionHandler, IInternalReadinessHandler, IInternalWorkloadUpdatePlanner, IInternalRecipientObserver, IInternalWorkloadCorrectionPlanner, IInternalWorkloadAdoptionPlanner, IInternalWorkloadMaintenance
+    Func<KubernetesConnection, DeploymentKernel>? fixtureKernel = null, bool update = false, Action<DeploymentRecipientDiagnostic>? recipientDiagnostic = null, bool adoption = false) : IInternalActionHandler, IInternalReadinessHandler, IInternalWorkloadUpdatePlanner, IInternalRecipientObserver, IInternalWorkloadCorrectionPlanner, IInternalWorkloadAdoptionPlanner, IInternalWorkloadMaintenance, IReplacementObserver
 {
+    public async ValueTask<ObservedWorkloadAcquisition> ObserveProgressAsync(ReplacementProgress progress, CancellationToken token)
+    {
+        if (update || adoption) throw new InvalidDataException("Replacement observation unavailable.");
+        var context = progress.Context;
+        var configuration = new KubernetesProviderConfigurationCodec().DecodeTyped(context.Configuration.PayloadJson);
+        using var access = await KubernetesClientFactory.CreateAccess(context.Provider.Environment, configuration, secrets, token,
+            handlers: [new BoundedRecipientResponse(NamedServiceExclusivity.MaximumResponseBytes)]);
+        return await ReplacementPreflight.ObserveProgressAsync(access.Client, progress, token);
+    }
+
     public async ValueTask<ObservedWorkloadAcquisition> ObserveAcquisitionAsync(InternalActionContext context,
         WorkloadAcquisitionMode mode, CancellationToken token)
     {
         if (update || adoption) throw new InvalidDataException("Workload acquisition planning capability unavailable.");
         var effective = Resolve(context);
         var configuration = new KubernetesProviderConfigurationCodec().DecodeTyped(context.Configuration.PayloadJson);
+        ReplacementTarget? target = null;
+        if (context.ReplacementCandidate)
+        {
+            if (mode != WorkloadAcquisitionMode.AdoptOrCreate || configuration.Tls.Mode == KubernetesTlsMode.Insecure)
+                throw new InvalidDataException("Verified replacement target required.");
+            // Assignment is review provenance only. Catalog authority separately pins the effective revision.
+            var source = context.Adoption is null ? context.PlacementAssignment :
+                KubernetesAdoptionObjects.Decode(context.Adoption).Replacement?.Target.Assignment;
+            target = new(configuration.Endpoint.AbsoluteUri, source ?? throw new InvalidDataException("Missing reviewed Placement."));
+        }
         using var access = await KubernetesClientFactory.CreateAccess(context.Provider.Environment, configuration, secrets, token,
             handlers: [new BoundedRecipientResponse(NamedServiceExclusivity.MaximumResponseBytes)]);
-        return await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(access.Client, effective, mode, token);
+        try { return await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(access.Client, effective, mode, token, target); }
+        catch (InvalidDataException error) when (target is not null && error.InnerException is WorkloadContractException refusal)
+        {
+            var parts = refusal.Code.Split('.');
+            if (parts.Length is < 2 or > 3 || parts[0] != "replacement" ||
+                parts[1] is not ("containers" or "initContainers" or "ephemeralContainers" or "envFrom" or "volumeDevices" or
+                    "env" or "volumes" or "volumeMounts" or "template" or "pod-settings" or "container-settings" or
+                    "pull-credentials" or "imagePullPolicy" or "resources")) throw;
+            var category = parts.Length == 3 && parts[2] is "count" or "entry" or "mode" or "changed" ? parts[2] : "unsupported";
+            throw new ReplacementInputRefusedException(new(effective.Input, effective.Declaration.ContainerName, parts[1], category));
+        }
     }
 
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt) =>
@@ -124,11 +154,15 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public bool ValidateObservation(string intent, string receipt, RolloutObservation observation) => DeploymentReadiness.Validate(intent, receipt, observation);
     public async ValueTask<RolloutObservation> ReadinessAsync(InternalActionContext context, string intent, string receipt, CancellationToken token) =>
         await Kernel(context).ReadinessAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), token,
-            verifyAdoption: VerifyAdoption(context));
+            verifyAdoption: VerifyAdoption(context), replacement: Recreates(context));
     public async ValueTask<RolloutObservation> ReadinessAsync(InternalActionContext context, string intent, string receipt,
         IReadinessReadAdmission admission, CancellationToken token) =>
         await Kernel(context).ReadinessAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), token, admission,
-            VerifyAdoption(context, admission));
+            VerifyAdoption(context, admission), Recreates(context));
+
+    private static bool Recreates(InternalActionContext context) =>
+        context.Adoption is not null && context.AdoptionReceipts?.ContainsKey(WorkloadAdoptionAction.Delete) == true;
+
     internal Func<k8s.Kubernetes, CancellationToken, Task>? VerifyAdoption(InternalActionContext context, IReadinessReadAdmission? admission = null)
     {
         var original = context;
@@ -144,7 +178,12 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         }
         if (context.Update?.CurrentCompanions is not null)
             return (client, ct) => KubernetesAdoptionObjects.ConfirmCurrentDependenciesAsync(client, context, original, ct, admission);
-        return (client, ct) => KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, original, ct, admission);
+        return async (client, ct) =>
+        {
+            if (Recreates(context))
+                await ReplacementPreflight.VerifyRecoveryAsync(client, context, admission, ct);
+            await KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, original, ct, admission);
+        };
     }
     public InternalManagedTarget ManagedTarget(InternalActionContext context) => RuntimeIdentityCodec.Target(Resolve(context));
     public string Prepare(InternalActionContext context)
@@ -198,6 +237,22 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
             proof.Objects.Any(x => x.Role == "service-account") &&
                 runtime?.ServiceAccount != proof.Target.Account)
             throw new InvalidDataException("Adoption target proof differs.");
+        if (original.Action == AdoptionObjectAction.Replace)
+        {
+            if (context.AdoptionReceipts is null || !context.AdoptionReceipts.TryGetValue(WorkloadAdoptionAction.Delete, out var receipt))
+                throw new InvalidDataException("Confirmed replacement deletion required.");
+            var removed = System.Text.Json.JsonSerializer.Deserialize(receipt, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt);
+            var owner = Guid.Parse(context.Key.DeploymentId.ToString());
+            if (removed is not { Retired: true, Network: null, Intent: { Version: 1, Role: WorkloadAdoptionAction.Delete } } ||
+                removed.Uid != original.Uid || removed.Intent.Ownership.Owner != owner || removed.Intent.Ownership.Managed != context.ManagedIdentity ||
+                removed.Intent.Ownership.Generation != context.Key.Generation.Value || removed.Intent.Ownership.Operation == Guid.Empty ||
+                removed.Intent.Ownership.Operation == context.Marker ||
+                System.Text.Json.JsonSerializer.Serialize(removed.Intent.Baseline, AdoptionProofJson.Default.KubernetesAdoptionProof) !=
+                System.Text.Json.JsonSerializer.Serialize(proof, AdoptionProofJson.Default.KubernetesAdoptionProof))
+                throw new InvalidDataException("Confirmed replacement deletion differs.");
+            return DeploymentIntents.PrepareWithSelection(workload, owner, context.ManagedIdentity,
+                context.Key.Generation.Value, context.Marker, null, runtime, null, acquisition: proof);
+        }
         if (original.Uid is null)
         {
             if (proof.Baseline is not null) throw new InvalidDataException("Unexpected Deployment adoption baseline.");
@@ -336,6 +391,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
                 result.ManagedWorkload == intent.ManagedWorkload && result.TargetGeneration == intent.TargetGeneration && result.Operation == intent.Operation && result.StopReference == intent.StopReference &&
                 result.Source == (observation ? ConfirmationSource.Observation : ConfirmationSource.Response) &&
                 (intent.ExpectedUid is null || result.Uid == intent.ExpectedUid) &&
+                (context.AdoptionReceipts?.ContainsKey(WorkloadAdoptionAction.Delete) != true ||
+                    InternalAdoptionTakeoverAction.Proof(context).Objects.Single(x => x.Role == "deployment").Uid != result.Uid) &&
                 DeploymentIntents.Encode(intent with { Target = result.Projection }) == payload;
         }
         catch (Exception error) when (error is ArgumentException or InvalidDataException) { return false; }
@@ -382,13 +439,22 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public async ValueTask<InternalActionResult> ExecuteAsync(InternalActionContext context, string payload, CancellationToken token)
     {
         if (!Validate(context, payload)) return new(InternalActionOutcome.Refused, "intent-invalid");
-        return Result(await Kernel(context).ExecuteAsync(DeploymentIntents.Decode(payload),
-            VerifyAdoption(context), token));
+        var check = VerifyAdoption(context);
+        if (Recreates(context))
+        {
+            var proof = InternalAdoptionTakeoverAction.Proof(context);
+            check = async (client, ct) =>
+            {
+                await ReplacementPreflight.RecheckAsync(client, context, proof, false, ct);
+                await KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, context, ct, requireVacancy: true);
+            };
+        }
+        return Result(await Kernel(context).ExecuteAsync(DeploymentIntents.Decode(payload), check, token, Recreates(context)));
     }
     public async ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token)
     {
         if (!Validate(context, payload)) return new(InternalActionOutcome.Refused, "intent-invalid");
         return Result(await Kernel(context).ObserveAsync(DeploymentIntents.Decode(payload),
-            VerifyAdoption(context), token));
+            VerifyAdoption(context), token, Recreates(context)));
     }
 }

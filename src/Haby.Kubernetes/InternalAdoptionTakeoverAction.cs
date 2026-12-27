@@ -140,7 +140,14 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
         var member = intent.Members.Single(x => x.Component == subject.Component.Value && x.Workload == subject.Id.Value);
         var baseline = KubernetesAdoptionObjects.Decode(frozen);
         var workload = InternalDeploymentAction.Resolve(context);
-        KubernetesAdoptionPlanning.ValidateRequest(workload, member);
+        var replacing = member.Objects.Any(item => item.Action == AdoptionObjectAction.Replace);
+        KubernetesAdoptionPlanning.ValidateRequest(workload, member, replacement: replacing);
+        if (replacing != (baseline.Replacement is not null) ||
+            replacing && (baseline.Baseline is null || baseline.Baseline.Selector != KubernetesAdoptionPlanning.SelectorHash(baseline.Replacement!.OldSelector) ||
+                baseline.Target.Selector is null || baseline.Target.Selector == baseline.Baseline.Selector ||
+                baseline.Replacement.Alias != workload.Provider.Alias.Value || baseline.Replacement.NamespaceUid is not { Length: > 0 and <= 128 } ||
+                baseline.Replacement.ResourceVersion is not { Length: > 0 and <= 128 }))
+            throw new InvalidDataException("Frozen replacement identity unavailable.");
         if (baseline.Component != member.Component || baseline.Workload != member.Workload ||
             baseline.Namespace != member.Scope || baseline.Placement != workload.Placement.Declaration.Reference.Name.Value ||
             baseline.PlacementRevision != workload.Placement.Declaration.Reference.Revision || baseline.Provider != new KubernetesBinding(context.Provider.Environment.ToString(),
@@ -154,7 +161,8 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
                 return target is null || (target.Group, target.Kind, target.Name) != (item.Group, item.Kind, item.Name) ||
                     target.Action != member.Objects.Single(x => x.Role == role).Action ||
                     target.Action == AdoptionObjectAction.Create && target.Uid is not null ||
-                    target.Action == AdoptionObjectAction.Adopt && target.Uid is not { Length: > 0 and <= 128 };
+                    target.Action is AdoptionObjectAction.Adopt or AdoptionObjectAction.Replace &&
+                        (target.Uid is not { Length: > 0 and <= 128 } uid || uid.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'));
             }))
             throw new InvalidDataException("Frozen adoption object roster differs.");
         KubernetesAdoptionPlanning.ValidateSelection(workload, baseline);

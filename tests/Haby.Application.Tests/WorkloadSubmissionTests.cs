@@ -22,6 +22,90 @@ public sealed class WorkloadSubmissionTests
         Assert.Equal(failure, steps.Calls.Last());
     }
     [Fact]
+    public void Replacement_is_an_exact_deployment_subset_and_preserves_every_sibling_action()
+    {
+        const AdoptionObjectAction replacement = AdoptionObjectAction.Replace;
+        var provider = Guid.NewGuid();
+        var members = Enumerable.Range(1, 7).Select(i => new WorkloadAdoptionMember("worker", $"api{i}", provider, 1, "orders",
+            [new("service", AdoptionObjectAction.Adopt), new("deployment", i <= 5 ? replacement :
+                i == 6 ? AdoptionObjectAction.Adopt : AdoptionObjectAction.Create)])).Reverse().ToArray();
+        var plan = new WorkloadAdoptionIntent(members);
+        var encoded = ResourceAcquisitionIntentCodec.Encode(new ResourceAcquisitionIntent([], plan));
+        var frozen = ResourceAcquisitionIntentCodec.Decode(encoded).WorkloadAdoption!;
+        members[0].Objects[1] = new("deployment", replacement);
+        Assert.Equal(plan, frozen);
+        Assert.True(frozen.RequiresReplacement);
+        var graph = new DurableOperationGraph([]).WithAdoption(
+            frozen.Members.Select(m => new DurableActionPayload("fixture/v1", m.Workload)), new([], frozen));
+        var id = Haby.Domain.DeploymentPlanId.New();
+        var approval = graph.ReplacementApproval(id, "first");
+        Assert.NotNull(approval);
+        Assert.NotEqual(approval, graph.ReplacementApproval(id, "changed"));
+        var reordered = new DurableOperationGraph([]).WithAdoption(graph.AdoptionProof.Reverse(), new([], frozen));
+        Assert.NotEqual(approval, reordered.ReplacementApproval(id, "first"));
+        Assert.NotEqual(approval, graph.ReplacementApproval(Haby.Domain.DeploymentPlanId.New(), "first"));
+        Assert.Null(new DurableOperationGraph([]).ReplacementApproval(id, "first"));
+        var json = System.Text.Json.Nodes.JsonNode.Parse(DurableOperationGraphCodec.Encode(graph))!.AsObject();
+        Assert.Equal(frozen, DurableOperationGraphCodec.Decode(json.ToJsonString()).Acquisitions.WorkloadAdoption);
+        json.Remove(json.Single(x => x.Key.Equals("Adoption", StringComparison.OrdinalIgnoreCase)).Key);
+        Assert.Throws<InvalidDataException>(() => DurableOperationGraphCodec.Decode(json.ToJsonString()));
+        Assert.Equal(new[] { "api1", "api2", "api3", "api4", "api5" },
+            frozen.Members.Where(m => m.Objects.Any(o => o.Action == replacement)).Select(m => m.Workload));
+        Assert.All(frozen.Members, m => Assert.Contains(new AdoptionObjectIntent("service", AdoptionObjectAction.Adopt), m.Objects));
+        Assert.Throws<ArgumentException>(() => new WorkloadAdoptionIntent([members[0], members[0]]));
+        Assert.Throws<ArgumentException>(() => new WorkloadAdoptionIntent([members[0] with { Objects = [new("service", replacement)] }]));
+        Assert.Throws<ArgumentException>(() => new WorkloadAdoptionIntent([members[0], members[1] with
+            { Objects = [new("deployment", AdoptionObjectAction.Update)] }]));
+    }
+
+    [Fact]
+    public async Task Unsafe_fifth_replacement_blocks_the_first_write_and_dependency_drift_blocks_the_first_delete()
+    {
+        foreach (var unsafeAt in new[] { WorkloadSubmissionStage.Documents, WorkloadSubmissionStage.Deployment })
+        {
+            var steps = new ReplacementSteps(unsafeAt);
+            var result = await new SubmitWorkloadGeneration(steps).ExecuteAsync(default);
+            Assert.Equal(0, steps.Deletes);
+            Assert.Equal(unsafeAt == WorkloadSubmissionStage.Documents ? 0 : 3, steps.DependencyWrites);
+            Assert.Equal(unsafeAt == WorkloadSubmissionStage.Documents ? 5 : 10, steps.Observed.Count);
+            Assert.Equal("worker/api5", steps.Observed.Last());
+            Assert.Equal("worker/api5", result.Subject);
+            Assert.Equal("stopped", result.Outcome);
+            Assert.Equal("replacement-proof-unavailable", result.Reason);
+        }
+    }
+
+    private sealed class ReplacementSteps(WorkloadSubmissionStage unsafeAt) : IWorkloadSubmissionSteps
+    {
+        private readonly WorkloadSubmissionMember[] members = Enumerable.Range(1, 5).Select(i =>
+            new WorkloadSubmissionMember("worker", $"api{i}", "pending", "pending", "pending", "notAttempted", "pending")).ToArray();
+        public List<string> Observed { get; } = [];
+        public int DependencyWrites { get; private set; }
+        public int Deletes { get; private set; }
+        public ValueTask<WorkloadSubmissionStep> InspectAsync(CancellationToken token) => ValueTask.FromResult(new WorkloadSubmissionStep());
+        public ValueTask<WorkloadSubmissionStep> RecoverAsync(CancellationToken token) => ValueTask.FromResult(new WorkloadSubmissionStep());
+        public ValueTask<WorkloadSubmissionStep> ValidateReplacementsAsync(WorkloadSubmissionStage stage, CancellationToken token)
+        {
+            foreach (var member in members)
+            {
+                var subject = $"{member.Component}/{member.Workload}";
+                Observed.Add(subject);
+                if (stage == unsafeAt && member.Workload == "api5")
+                    return ValueTask.FromResult(new WorkloadSubmissionStep("replacement-proof-unavailable", subject));
+            }
+            return ValueTask.FromResult(new WorkloadSubmissionStep());
+        }
+        public ValueTask<WorkloadSubmissionStep> PrepareAsync(WorkloadSubmissionStage stage, CancellationToken token)
+        {
+            if (stage == WorkloadSubmissionStage.Deployment) Deletes += members.Length;
+            else DependencyWrites++;
+            return ValueTask.FromResult(new WorkloadSubmissionStep());
+        }
+        public ValueTask<WorkloadSubmissionProgress> ReadAsync(CancellationToken token) => ValueTask.FromResult(new WorkloadSubmissionProgress(
+            Guid.NewGuid().ToString(), 1, 1, null, "notSubmitted", null, null, members));
+    }
+
+    [Fact]
     public async Task Complete_historical_submission_skips_all_new_preparation_even_if_current_rights_are_revoked()
     {
         var steps = new Steps(null, true);
@@ -75,6 +159,8 @@ public sealed class WorkloadSubmissionTests
     private sealed class PublicationBoundarySteps(CancellationTokenSource? cancellation, bool insidePublication) : IWorkloadSubmissionSteps
     {
         public List<string> Calls { get; } = [];
+        public ValueTask<WorkloadSubmissionStep> ValidateReplacementsAsync(WorkloadSubmissionStage stage, CancellationToken token) =>
+            ValueTask.FromResult(new WorkloadSubmissionStep());
         public ValueTask<WorkloadSubmissionStep> InspectAsync(CancellationToken token) { Calls.Add("Inspection"); return ValueTask.FromResult(new WorkloadSubmissionStep()); }
         public ValueTask<WorkloadSubmissionStep> RecoverAsync(CancellationToken token) { Calls.Add("Recovery"); return ValueTask.FromResult(new WorkloadSubmissionStep()); }
         public ValueTask<WorkloadSubmissionStep> PrepareAsync(WorkloadSubmissionStage stage, CancellationToken token)
@@ -96,6 +182,8 @@ public sealed class WorkloadSubmissionTests
             if (stage == "Documents") cancel?.Cancel();
             return ValueTask.FromResult(stage == failure ? new WorkloadSubmissionStep("blocked", "api/main") : new());
         }
+        public ValueTask<WorkloadSubmissionStep> ValidateReplacementsAsync(WorkloadSubmissionStage stage, CancellationToken token) =>
+            ValueTask.FromResult(new WorkloadSubmissionStep());
         public ValueTask<WorkloadSubmissionStep> InspectAsync(CancellationToken token) => Call("Inspection");
         public ValueTask<WorkloadSubmissionStep> RecoverAsync(CancellationToken token) => Call("Recovery");
         public ValueTask<WorkloadSubmissionStep> PrepareAsync(WorkloadSubmissionStage stage, CancellationToken token) => Call(stage.ToString());

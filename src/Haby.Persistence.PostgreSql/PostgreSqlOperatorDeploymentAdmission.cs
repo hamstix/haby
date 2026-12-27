@@ -74,9 +74,9 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
         DeploymentPrecondition? precondition, ResourceAcquisitionIntent? acquisitions,
         IReadOnlyList<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)> groups,
         bool supersede, string actor, CancellationToken token,
-        WorkloadAcquisitionMode? workloadMode = null) =>
+        WorkloadAcquisitionMode? workloadMode = null, IReadOnlyList<ProviderInput.Workload>? replacements = null) =>
         planner.CreateDirectPlanAsync(environment, revision, precondition, actor, handlers, token, requestedAcquisitions: acquisitions, preparedImports: groups,
-            workloadMode: workloadMode, supersede: supersede);
+            workloadMode: workloadMode, replacements: replacements, supersede: supersede);
 
     async ValueTask<DurablePlanResult> IOperatorDeploymentAdmission.CreateInstalledPlanAsync(EnvironmentRecordId environment,
         ApplicationId application, string actor, CancellationToken token, InstalledCredentialSelection? replacement, ReconfigurePlanExpectation? expectation)
@@ -127,19 +127,20 @@ internal sealed class PostgreSqlOperatorDeploymentAdmission(
         ManifestRevisionRef reference, DeploymentPrecondition precondition, ResourceAcquisitionIntent acquisitions,
         IReadOnlySet<ManifestLocalId> importMembers, Func<ManifestRevision, CancellationToken, ValueTask<DurablePlanStatus>> prepare,
         IReadOnlyList<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)> groups,
-        string actor, CancellationToken token, WorkloadAcquisitionMode? workloadMode)
+        string actor, CancellationToken token, WorkloadAcquisitionMode? workloadMode,
+        IReadOnlyList<ProviderInput.Workload>? replacements)
     {
         var (revision, configuration, refusal) = await planner.PrevalidateDirectAcquisitionAsync(environment, reference, importMembers, token);
         if (refusal is not null) return refusal;
         var status = await prepare(revision!, token);
         if (status != DurablePlanStatus.Planned) return new(status);
         return await planner.CreateDirectPlanAsync(environment, reference, precondition, actor, handlers, token,
-            requestedAcquisitions: acquisitions, preparedImports: groups, workloadMode: workloadMode,
+            requestedAcquisitions: acquisitions, preparedImports: groups, workloadMode: workloadMode, replacements: replacements,
             importConfiguration: configuration);
     }
 
-    public ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token) =>
-        committer.CommitDirectPlanAsync(plan, actor, token, handlers);
+    public ValueTask<DurableCommitResult> CommitPlanAsync(DeploymentPlanId plan, string actor, CancellationToken token, string? replacementApproval = null) =>
+        committer.CommitDirectPlanAsync(plan, actor, token, handlers, replacementApproval: replacementApproval);
 
     public ValueTask<DurablePlanCurrentStatus> CheckPlanAsync(DeploymentPlanId plan, CancellationToken token) =>
         planner.CheckOperatorPlanAsync(plan, handlers, token);
@@ -378,8 +379,11 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             }
             if (adoption is not null)
             {
-                var prepared = await PrepareAdoptionObservationsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token);
-                var observed = await ObserveAdoptionAsync(prepared, WorkloadAcquisitionMode.AdoptOrCreate, token);
+                var prepared = await PrepareAdoptionObservationsAsync(db, inputs, revision.ApplicationVersion.Value, handlers, token, adoption.Replacements, plan.Graph);
+                // The immutable inputs are captured. Do not retain catalog locks across replacement preflight.
+                // Commit independently relocks and revalidates the pins and exact approved fingerprint.
+                if (adoption.RequiresReplacement) await transaction.RollbackAsync(token);
+                var observed = await ObserveAdoptionAsync(prepared, WorkloadAcquisitionMode.AdoptOrCreate, token, adoption.Replacements);
                 return new WorkloadAdoptionIntent(observed.Select(x => x.Member).ToArray()).Equals(adoption) &&
                     observed.Select(x => x.Proof).SequenceEqual(plan.Graph.AdoptionProof) && DurableOperationGraphCodec.Fingerprint(inputs, plan.Graph) == row.Fingerprint
                     ? DurablePlanCurrentStatus.Current : DurablePlanCurrentStatus.PlanStale;

@@ -42,6 +42,72 @@ public sealed class PreparationTests
         Assert.Empty(i.Target.Ports); Assert.Equal(new Probes(null, null, null), i.Target.Probes);
     }
     [Fact]
+    public void Replacement_would_lose_inputs_that_an_in_place_patch_preserves()
+    {
+        var workload = Resolve("""
+            {"image":{"reference":"registry.example/app:v1"},
+             "env":{"MODE":{"value":"ordinary"},"PASSWORD":{"secretKey":{"name":"existing-secret","key":"password"}}},
+             "volumes":{"data":{"persistentVolumeClaim":{"name":"orders-data"}},"settings":{"configMap":{"name":"existing-settings"}}},
+             "mounts":[{"volume":"settings","mountPath":"/etc/app/config","subPath":"config"},
+                       {"volume":"data","mountPath":"/var/data"}]}
+            """);
+        var intent = DeploymentIntents.Prepare(workload, Guid.NewGuid(), Guid.NewGuid(), 1, Guid.NewGuid());
+        var body = DeploymentObjects.Read(DeploymentObjects.Create(intent));
+        var pod = body["spec"]!["template"]!["spec"]!.AsObject();
+        var main = pod["containers"]![0]!;
+        var env = main["env"]!.AsArray();
+        var volumes = pod["volumes"]!.AsArray();
+        var mounts = main["volumeMounts"]!.AsArray();
+        volumes[1]!["configMap"]!["defaultMode"] = 420;
+        void RequireInputs() => DeploymentPodInputs.RequireReplacementInputs(pod, intent.Target);
+        RequireInputs();
+        var undeclared = intent.Target with { PodInputs = null };
+        var clean = new JsonObject { ["containers"] = new JsonArray(new JsonObject { ["name"] = "app" }) };
+        DeploymentPodInputs.RequireReplacementInputs(clean, undeclared);
+        Assert.Throws<WorkloadContractException>(() => DeploymentPodInputs.RequireReplacementInputs(pod, undeclared));
+        Assert.Throws<WorkloadContractException>(() => DeploymentPodInputs.RequireReplacementInputs(clean, intent.Target));
+
+        void Refuse(Action mutate)
+        {
+            var original = pod.DeepClone().AsObject();
+            mutate();
+            var before = pod.ToJsonString();
+            var failure = Assert.Throws<WorkloadContractException>(RequireInputs);
+            Assert.StartsWith("replacement.", failure.Code, StringComparison.Ordinal);
+            Assert.DoesNotContain("private-example", failure.Message, StringComparison.Ordinal);
+            Assert.Equal(before, pod.ToJsonString());
+            pod = original;
+            main = pod["containers"]![0]!;
+            env = main["env"]!.AsArray();
+            volumes = pod["volumes"]!.AsArray();
+            mounts = main["volumeMounts"]!.AsArray();
+        }
+
+        Refuse(() => env.Add(new JsonObject { ["name"] = "FOREIGN", ["value"] = "private-example" }));
+        Refuse(() => env[0]!["secret"] = new JsonObject { ["defaultMode"] = "private-example" });
+        Refuse(() => env.RemoveAt(0));
+        Refuse(() => env[0]!["value"] = "changed");
+        Refuse(() => env[1]!["valueFrom"]!["secretKeyRef"]!["key"] = "other");
+        Refuse(() => env[1]!["valueFrom"]!["secretKeyRef"]!["optional"] = true);
+        Refuse(() => { var first = env[0]; env.RemoveAt(0); env.Add(first); });
+        Refuse(() => volumes[0]!["persistentVolumeClaim"]!["claimName"] = "other");
+        Refuse(() => volumes[1]!["configMap"]!["defaultMode"] = 384);
+        Refuse(() => volumes[1]!["configMap"]!["defaultMode"] = "private-example");
+        Refuse(() => volumes[0]!["name"] = 42);
+        Refuse(() => main["name"] = 42);
+        Refuse(() => volumes.RemoveAt(1));
+        Refuse(() => volumes.Add(JsonNode.Parse("""{"name":"scratch","emptyDir":{}}"""u8)));
+        Refuse(() => mounts[0]!["subPath"] = "other");
+        Refuse(() => mounts[0]!["readOnly"] = false);
+        Refuse(() => mounts.RemoveAt(0));
+        Refuse(() => main["envFrom"] = JsonNode.Parse("""[{"secretRef":{"name":"other"}}]"""u8));
+        Refuse(() => main["volumeDevices"] = JsonNode.Parse("""[{"name":"data","devicePath":"/dev/data"}]"""u8));
+        Refuse(() => pod["containers"]!.AsArray().Add(new JsonObject { ["name"] = "sidecar" }));
+        Refuse(() => pod["initContainers"] = new JsonArray(new JsonObject { ["name"] = "initialize" }));
+        Refuse(() => pod["ephemeralContainers"] = new JsonArray(new JsonObject { ["name"] = "inspect" }));
+    }
+
+    [Fact]
     public void Declared_pod_inputs_roundtrip_without_referencing_live_values_or_other_objects()
     {
         var workload = Resolve("""

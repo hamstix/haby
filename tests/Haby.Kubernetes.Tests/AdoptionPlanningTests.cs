@@ -70,6 +70,476 @@ public sealed class AdoptionPlanningTests
     }
 
     [Fact]
+    public async Task Ordinary_adoption_refuses_legacy_tier_removal_without_writing_any_object()
+    {
+        var workload = PreparationTests.Resolve("""
+            {"image":{"reference":"registry.example/app:v1"},"nameOverride":"installed-api",
+             "selector":{"app":"orders"},"ports":{"web":{"containerPort":8080}}}
+            """, """{"namespace":"test","service":{"enabled":true},"headlessService":{"enabled":true}}""");
+        var old = Deployment();
+        old.Spec.Selector.MatchLabels["app"] = "orders";
+        old.Spec.Selector.MatchLabels["tier"] = "backend";
+        old.Spec.Template.Metadata.Labels = new Dictionary<string, string>(old.Spec.Selector.MatchLabels);
+        old.Spec.Template.Spec.Containers.RemoveAt(1);
+        old.Spec.Template.Spec.Containers[0].Env = null;
+        var deployment = DeploymentObjects.Read(old);
+        var pristine = deployment.DeepClone();
+        var service = Service();
+        service.Spec.Selector["app"] = "orders";
+        service.Spec.Ports[0].Port = 8080;
+        var ordinary = JsonNode.Parse(KubernetesJson.Serialize(service))!.AsObject();
+        service.Metadata.Name += "-headless";
+        service.Metadata.Uid = "original-headless";
+        service.Spec.ClusterIP = "None";
+        service.Spec.ClusterIPs = ["None"];
+        var headless = JsonNode.Parse(KubernetesJson.Serialize(service))!.AsObject();
+        var scenario = "";
+        var deploymentReads = 0;
+        var api = new KernelTests.FakeApi((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/deployments/installed-api", StringComparison.Ordinal) &&
+                ++deploymentReads == 2 && scenario == "stale")
+            {
+                var changed = deployment.DeepClone().AsObject();
+                changed["metadata"]!["resourceVersion"] = "2";
+                return KernelTests.Reply(200, changed);
+            }
+            if (request.RequestUri.AbsolutePath.EndsWith("/services", StringComparison.Ordinal))
+            {
+                if (scenario == "forbidden") return KernelTests.Reply(403);
+                if (scenario == "overlap")
+                {
+                    var other = ordinary.DeepClone().AsObject();
+                    other["metadata"]!["name"] = "foreign";
+                    other["metadata"]!["uid"] = "foreign";
+                    return Inventory(request, deployment, ordinary, headless, other)!;
+                }
+            }
+            var inventory = Inventory(request, deployment, ordinary, headless);
+            if (inventory is not null) return inventory;
+            var path = request.RequestUri!.AbsolutePath;
+            return path.EndsWith("/deployments/installed-api", StringComparison.Ordinal) ? KernelTests.Reply(200, deployment) :
+                path.EndsWith("/services/installed-api", StringComparison.Ordinal) ? KernelTests.Reply(200, ordinary) :
+                path.EndsWith("/services/installed-api-headless", StringComparison.Ordinal) ? KernelTests.Reply(200, headless) :
+                KernelTests.Reply(404);
+        });
+        using var client = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api);
+        foreach (var fault in new[] { "missing-port", "missing-main", "duplicate-main", "forbidden", "overlap", "stale", "broken-port", "missing-version", "foreign", "tier", "compatible" })
+        {
+            scenario = fault;
+            deployment = pristine.DeepClone().AsObject();
+            var containers = deployment["spec"]!["template"]!["spec"]!["containers"]!.AsArray();
+            if (fault == "missing-port") containers[0]!.AsObject().Remove("ports");
+            if (fault == "missing-main") containers[0]!["name"] = "other";
+            if (fault == "duplicate-main") containers.Add(containers[0]!.DeepClone());
+            var original = deployment.ToJsonString();
+            deploymentReads = 0;
+            api.Methods.Clear();
+            headless["spec"]!["ports"]![0]!["targetPort"] = fault == "broken-port" ? "missing" : "web";
+            headless["metadata"]!["resourceVersion"] = fault == "missing-version" ? null : "3";
+            headless["metadata"]!["labels"] = fault == "foreign" ? new JsonObject { [DeploymentIntents.OwnerKey] = "foreign" } : null;
+            headless["spec"]!["selector"] = fault == "tier" ? new JsonObject { ["tier"] = "backend" } : new JsonObject { ["app"] = "orders" };
+            var error = await Record.ExceptionAsync(() => KubernetesAdoptionPlanning.ObserveAcquisitionAsync(
+                client, workload, WorkloadAcquisitionMode.AdoptOrCreate, default));
+            Assert.NotEmpty(api.Methods);
+            Assert.All(api.Methods, method => Assert.Equal("GET", method));
+            Assert.Equal(original, deployment.ToJsonString());
+            if (fault == "compatible")
+                Assert.Equal(WorkloadUpdateRefusal.ImmutableSelectorMismatch, Assert.IsType<WorkloadUpdateRefusedException>(error).Reason);
+            else Assert.IsType<InvalidDataException>(error);
+            if (fault is "compatible" or "stale") Assert.Equal(2, deploymentReads);
+        }
+    }
+
+    [Fact]
+    public async Task Replacement_preflight_authenticates_the_namespace_and_pins_real_handoffs_without_secret_reads()
+    {
+        var workload = PreparationTests.Resolve("""
+            {"image":{"reference":"registry.example/app:v1"},"nameOverride":"installed-api",
+             "selector":{"app":"orders"},"ports":{"web":{"containerPort":8080}},
+             "env":{"TOKEN":{"secretKey":{"name":"existing","key":"token"}}},
+             "volumes":{"data":{"persistentVolumeClaim":{"name":"orders-data"}}},
+             "mounts":[{"volume":"data","mountPath":"/var/data"}]}
+            """, """{"namespace":"test","service":{"enabled":true},"headlessService":{"enabled":true}}""", out var manifest);
+        var old = JsonNode.Parse("""
+            {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"installed-api","namespace":"test","uid":"original","resourceVersion":"42"},
+             "spec":{"selector":{"matchLabels":{"app":"orders","tier":"backend"}},
+              "template":{"metadata":{"labels":{"app":"orders","tier":"backend"}},
+               "spec":{"containers":[{"name":"app","image":"registry.example/app:v1","ports":[{"name":"web","containerPort":8080}],
+                  "env":[{"name":"TOKEN","valueFrom":{"secretKeyRef":{"name":"existing","key":"token"}}}],
+                  "volumeMounts":[{"name":"data","mountPath":"/var/data"}]}],
+                  "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"orders-data"}}]}}}}
+            """u8)!.AsObject();
+        var service = Service();
+        service.Spec.Selector["app"] = "orders";
+        service.Spec.Ports[0].Port = 8080;
+        var ordinary = JsonNode.Parse(KubernetesJson.Serialize(service))!.AsObject();
+        service.Metadata.Name += "-headless";
+        service.Metadata.Uid = "original-headless";
+        service.Spec.ClusterIP = "None";
+        service.Spec.ClusterIPs = ["None"];
+        var headless = JsonNode.Parse(KubernetesJson.Serialize(service))!.AsObject();
+        foreach (var fault in new[] { "safe", "injected", "token-path", "host-network", "anonymous", "denied", "namespace", "hpa", "extra", "tier", "unmodeled", "missing", "foreign", "overlap" })
+        {
+            var deployment = old.DeepClone().AsObject();
+            var main = deployment["spec"]!["template"]!["spec"]!["containers"]![0]!;
+            if (fault == "extra") main["env"]!.AsArray().Add(new JsonObject { ["name"] = "OTHER", ["value"] = "synthetic-private" });
+            if (fault == "unmodeled") main["unknownWireField"] = "synthetic-private";
+            if (fault == "missing") main.AsObject().Remove("env");
+            if (fault == "foreign") deployment["metadata"]!["labels"] = new JsonObject { [DeploymentIntents.OwnerKey] = "foreign" };
+            headless["spec"]!["selector"] = fault == "tier" ? new JsonObject { ["tier"] = "backend" } : new JsonObject { ["app"] = "orders" };
+            var original = deployment.ToJsonString();
+            var writes = 0;
+            var reads = new List<string>();
+            var gone = false;
+            var remnant = "";
+            var namespaceChanged = false;
+            var claimChanged = false;
+            var readOnly = false;
+            JsonObject? recreated = null;
+            HttpResponseMessage Reply(HttpRequestMessage request, int _)
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                if (request.Method == HttpMethod.Post && path.EndsWith("/deployments", StringComparison.Ordinal))
+                {
+                    writes++;
+                    Assert.True(gone);
+                    Assert.Null(recreated);
+                    recreated = JsonNode.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!.AsObject();
+                    var metadata = recreated["metadata"]!;
+                    metadata["uid"] = "new-uid";
+                    metadata["resourceVersion"] = "45";
+                    metadata["generation"] = 1;
+                    recreated["spec"]!["template"]!["spec"]!["containers"]![0]!["env"]!.AsArray()
+                        .Add(new JsonObject { ["name"] = "OTHER", ["value"] = "synthetic-private" });
+                    return KernelTests.Reply(201, recreated);
+                }
+                if (request.Method == HttpMethod.Delete)
+                {
+                    writes++;
+                    Assert.Equal("/apis/apps/v1/namespaces/test/deployments/installed-api", path);
+                    var command = JsonNode.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!;
+                    Assert.Equal("Foreground", (string?)command["propagationPolicy"]);
+                    Assert.Equal("original", (string?)command["preconditions"]!["uid"]);
+                    Assert.Equal("42", (string?)command["preconditions"]!["resourceVersion"]);
+                    gone = true;
+                    throw new HttpRequestException("Acknowledgement lost.");
+                }
+                if (request.Method == HttpMethod.Post && path.EndsWith("/selfsubjectreviews", StringComparison.Ordinal))
+                    return KernelTests.Reply(201, new JsonObject
+                    {
+                        ["status"] = new JsonObject
+                        {
+                            ["userInfo"] =
+                        new JsonObject { ["username"] = fault == "anonymous" ? "system:anonymous" : "operator" }
+                        }
+                    });
+                if (request.Method == HttpMethod.Post && path.EndsWith("/selfsubjectaccessreviews", StringComparison.Ordinal))
+                    return KernelTests.Reply(201, new JsonObject { ["status"] = new JsonObject { ["allowed"] = fault != "denied" && !readOnly } });
+                if (request.Method != HttpMethod.Get) writes++;
+                reads.Add(path);
+                if (path == "/api/v1/namespaces/test/persistentvolumeclaims/orders-data")
+                {
+                    var claim = JsonNode.Parse("""
+                        {"metadata":{"namespace":"test","name":"orders-data","resourceVersion":"28","uid":"original-claim"},
+                         "spec":{"volumeName":"existing-data"},"status":{"phase":"Bound"}}
+                        """u8)!;
+                    if (claimChanged) claim["metadata"]!["uid"] = "other-claim";
+                    return KernelTests.Reply(200, claim.AsObject());
+                }
+                if (path == "/api/v1/namespaces/test") return KernelTests.Reply(200, new JsonObject
+                {
+                    ["metadata"] = new JsonObject { ["name"] = "test", ["uid"] = fault == "namespace" ? null : namespaceChanged ? "recreated" : "ns-uid" },
+                    ["status"] = new JsonObject { ["phase"] = "Active" }
+                });
+                if (path.EndsWith("/horizontalpodautoscalers", StringComparison.Ordinal))
+                    return KernelTests.Reply(200, new JsonObject
+                    {
+                        ["metadata"] = new JsonObject { ["resourceVersion"] = "11" },
+                        ["items"] = fault == "hpa" ? new JsonArray(new JsonObject()) : new JsonArray()
+                    });
+                if (!gone && fault is "safe" or "injected" or "token-path" or "host-network" && (path.EndsWith("/replicasets", StringComparison.Ordinal) ||
+                    path.EndsWith("/pods", StringComparison.Ordinal)))
+                {
+                    var set = path.EndsWith("/replicasets", StringComparison.Ordinal);
+                    var member = deployment["spec"]!["template"]!.DeepClone();
+                    var metadata = member["metadata"]!;
+                    metadata["name"] = set ? "owned-rs" : "owned-pod";
+                    metadata["uid"] = set ? "owned-rs" : "owned-pod";
+                    metadata["namespace"] = "test";
+                    metadata["ownerReferences"] = new JsonArray(new JsonObject
+                    {
+                        ["apiVersion"] = "apps/v1",
+                        ["kind"] = set ? "Deployment" : "ReplicaSet",
+                        ["name"] = set ? "installed-api" : "owned-rs",
+                        ["uid"] = set ? "original" : "owned-rs",
+                        ["controller"] = true
+                    });
+                    if (set) member["spec"] = deployment["spec"]!.DeepClone();
+                    else if (fault == "host-network") member["spec"]!["hostNetwork"] = true;
+                    else if (fault is "safe" or "token-path")
+                    {
+                        var projection = JsonNode.Parse("""
+                            {"defaultMode":420,"sources":[{"serviceAccountToken":{"expirationSeconds":3607,"path":"token"}},
+                            {"configMap":{"name":"kube-root-ca.crt","items":[{"key":"ca.crt","path":"ca.crt"}]}},
+                            {"downwardAPI":{"items":[{"path":"namespace","fieldRef":{"apiVersion":"v1","fieldPath":"metadata.namespace"}}]}}]}
+                            """u8)!;
+                        if (fault == "token-path") projection["sources"]![1]!["configMap"]!["items"]![0]!["path"] = "elsewhere";
+                        member["spec"]!["enableServiceLinks"] = true;
+                        member["spec"]!["volumes"]!.AsArray().Add(new JsonObject { ["name"] = "kube-api-access-abcde", ["projected"] = projection });
+                        member["spec"]!["containers"]![0]!["volumeMounts"]!.AsArray().Add(JsonNode.Parse("""
+                            {"name":"kube-api-access-abcde","readOnly":true,"mountPath":"/var/run/secrets/kubernetes.io/serviceaccount"}
+                            """u8));
+                    }
+                    else if (fault == "injected")
+                        member["spec"]!["containers"]!.AsArray().Add(new JsonObject { ["name"] = "extra", ["image"] = "other" });
+                    return KernelTests.Reply(200, new JsonObject
+                    {
+                        ["metadata"] = new JsonObject { ["resourceVersion"] = "12" },
+                        ["items"] = new JsonArray(member)
+                    });
+                }
+                if (remnant != "" && path.EndsWith("/" + remnant, StringComparison.Ordinal))
+                {
+                    var item = JsonNode.Parse("""
+                        {"metadata":{"name":"leftover","namespace":"test","uid":"old-child","labels":{"previous":"yes"}},
+                         "spec":{"selector":{"matchLabels":{"previous":"yes"}},"template":{"metadata":{"labels":{"previous":"yes"}}}}}
+                        """u8)!;
+                    if (remnant == "replicasets")
+                    {
+                        item["metadata"]!["ownerReferences"] = JsonNode.Parse("""
+                            [{"apiVersion":"apps/v1","kind":"Deployment","uid":"original","name":"installed-api","controller":true}]
+                            """u8);
+                    }
+                    else item.AsObject().Remove("spec");
+                    return KernelTests.Reply(200, new JsonObject
+                    {
+                        ["metadata"] = new JsonObject { ["resourceVersion"] = "12" },
+                        ["items"] = new JsonArray(item)
+                    });
+                }
+                if (fault == "overlap" && path.EndsWith("/services", StringComparison.Ordinal))
+                {
+                    var other = ordinary.DeepClone().AsObject();
+                    other["metadata"]!["name"] = "foreign";
+                    other["metadata"]!["uid"] = "foreign";
+                    return Inventory(request, deployment, ordinary, headless, other)!;
+                }
+                return Inventory(request, gone ? recreated : deployment, ordinary, headless) ??
+                    (path.EndsWith("/deployments/installed-api", StringComparison.Ordinal) ? gone ? recreated is null ? KernelTests.Reply(404) : KernelTests.Reply(200, recreated) : KernelTests.Reply(200, deployment) :
+                     path.EndsWith("/services/installed-api", StringComparison.Ordinal) ? KernelTests.Reply(200, ordinary) :
+                     path.EndsWith("/services/installed-api-headless", StringComparison.Ordinal) ? KernelTests.Reply(200, headless) : KernelTests.Reply(404));
+            }
+            k8s.Kubernetes Connect() => new(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, new KernelTests.FakeApi(Reply));
+            using var client = Connect();
+            Task<ObservedWorkloadAcquisition> Observe() => KubernetesAdoptionPlanning.ObserveAcquisitionAsync(
+                client, workload, WorkloadAcquisitionMode.AdoptOrCreate, default, new("https://fixture.invalid/", "component"));
+            if (fault == "safe")
+            {
+                var result = await Observe();
+                Assert.Contains("ns-uid", result.Proof.Json);
+                Assert.Contains("original-headless", result.Proof.Json);
+                Assert.Contains("original-service", result.Proof.Json);
+                Assert.Contains("42", result.Proof.Json);
+                Assert.Contains("secret", result.Proof.Json, StringComparison.OrdinalIgnoreCase);
+                Assert.Equal(AdoptionObjectAction.Replace, result.Member.Objects.Single(o => o.Role == "deployment").Action);
+                var proof = KubernetesAdoptionObjects.Decode(result.Proof);
+                var owner = new AdoptionOwnership(Guid.CreateVersion7(), Guid.NewGuid(), 1, Guid.NewGuid());
+                var takeover = new AdoptionTakeoverIntent(1, "service", proof, owner);
+                await KubernetesAdoptionObjects.RequireExclusivityAsync(client, proof, default, effect: takeover);
+                deployment["metadata"]!["resourceVersion"] = "43";
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    KubernetesAdoptionObjects.RequireExclusivityAsync(client, proof, default, effect: takeover));
+                deployment["metadata"]!["resourceVersion"] = "42";
+                var placement = new KubernetesPlacementCodec().Decode("""
+                    {"apiVersion":"haby.dev/v1alpha1","kind":"KubernetesPlacement","metadata":{"name":"standard","revision":1},
+                     "spec":{"namespace":"test","service":{"enabled":true},"headlessService":{"enabled":true}}}
+                    """u8.ToArray());
+                var provider = workload.Provider with { Placement = InternalPlacementInput.Encode(Guid.NewGuid(), placement) };
+                var revision = ManifestRevisionRef.Create(ApplicationRecordId.New(), ManifestRevisionNumber.Create(1));
+                var scopes = ConfigurationPlanningSnapshot.Targets(manifest).Select(target => new ConfigurationPlanningScope(target, null, new(target, [])));
+                var inputs = new DurablePlanningInputs(provider.Environment, EnvironmentId.Create("test"), revision,
+                    new ExactProviderResolutionSet(manifest, provider.Environment, [provider]))
+                {
+                    Acquisitions = new([], new([result.Member])),
+                    Configuration = ConfigurationPlanningSnapshot.Prepare(revision, manifest, scopes, []).Snapshot
+                };
+                var configuration = new KubernetesProviderConfigurationCodec().Encode(new(new Uri("https://fixture.invalid"),
+                    null, new(SecretId.New(), SecretVersionId.New()), null, null));
+                var receipts = new Dictionary<string, string>();
+                var context = new InternalActionContext(new(ApplicationDeploymentId.Parse(owner.Owner.ToString()), DeploymentGeneration.Create(1),
+                    OperationId.Create("replacement-target")), inputs, workload.Input, provider, configuration, "1.0.0", Guid.NewGuid(), owner.Managed,
+                    placement, Adoption: result.Proof, AdoptionReceipts: receipts);
+                DeploymentIntent Recreate() => InternalDeploymentAction.AdoptionIntent(context, workload, null);
+                Assert.Throws<InvalidDataException>(() => Recreate());
+                var removed = new AdoptionTakeoverReceipt(new AdoptionTakeoverIntent(1, "replacement-delete", proof, owner),
+                    "original", ConfirmationSource.Observation, Retired: true);
+                string Receipt(AdoptionTakeoverReceipt value) => JsonSerializer.Serialize(value, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt);
+                receipts.Add("replacement-delete", Receipt(removed with { Uid = "foreign" }));
+                Assert.Throws<InvalidDataException>(() => Recreate());
+                receipts["replacement-delete"] = Receipt(removed);
+                var recreate = Recreate();
+                Assert.Null(recreate.ExpectedUid);
+                Assert.Equal("orders", Assert.Single(recreate.CreateSelector!).Value);
+                Assert.False(recreate.AdoptsObject);
+
+                receipts.Clear();
+                foreach (var (role, current, network) in new[] { ("service", ordinary, proof.Service), ("headless", headless, proof.Headless) })
+                {
+                    var binding = owner with { Operation = Guid.NewGuid() };
+                    current["metadata"]!["labels"] = new JsonObject
+                    {
+                        [DeploymentIntents.OwnerKey] = owner.Owner.ToString("N"),
+                        [DeploymentIntents.ManagedKey] = owner.Managed.ToString("N")
+                    };
+                    current["metadata"]!["annotations"] = new JsonObject
+                    {
+                        [DeploymentIntents.OperationKey] = binding.Operation.ToString("N"),
+                        [DeploymentIntents.GenerationKey] = "1"
+                    };
+                    receipts[role] = Receipt(new(new(1, role, proof, binding),
+                        current["metadata"]!["uid"]!.GetValue<string>(), ConfirmationSource.Response, network));
+                }
+                var deleting = context with { Marker = owner.Operation };
+                var deletion = new InternalReplacementDelete(null!, _ => ValueTask.FromResult(new KernelClient(Connect())));
+                var payload = deletion.Prepare(deleting);
+                Assert.False(deletion.Validate(deleting with { Marker = Guid.Empty },
+                    payload.Replace(owner.Operation.ToString(), Guid.Empty.ToString(), StringComparison.Ordinal)));
+                Assert.Equal(result.Proof, (await ReplacementPreflight.ObserveProgressAsync(client, new(deleting, receipts), default)).Proof);
+                deployment["metadata"]!["resourceVersion"] = "43";
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    ReplacementPreflight.ObserveProgressAsync(client, new(deleting, receipts), default));
+                Assert.Equal(InternalActionOutcome.Refused, (await deletion.ExecuteAsync(deleting, payload, default)).Outcome);
+                Assert.Equal(0, writes);
+                deployment["metadata"]!["resourceVersion"] = "42";
+                Assert.Equal(InternalActionOutcome.Uncertain, (await deletion.ExecuteAsync(deleting, payload, default)).Outcome);
+                Assert.Equal(1, writes);
+                readOnly = true;
+                remnant = "replicasets";
+                Assert.Equal(InternalActionOutcome.NotConfirmed, (await deletion.ObserveAsync(deleting, payload, default)).Outcome);
+                remnant = "";
+                var confirmed = await deletion.ObserveAsync(deleting, payload, default);
+                Assert.Equal(InternalActionOutcome.Confirmed, confirmed.Outcome);
+                Assert.True(deletion.ValidateReceipt(deleting, payload, confirmed.Receipt!, true));
+                Assert.Equal(1, writes);
+                receipts.Add(WorkloadAdoptionAction.Delete, confirmed.Receipt!);
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    ReplacementPreflight.ObserveProgressAsync(client, new(deleting, receipts), default));
+                readOnly = false;
+                Assert.Equal(result.Proof, (await ReplacementPreflight.ObserveProgressAsync(client, new(deleting, receipts), default)).Proof);
+                Assert.Null(Recreate().ExpectedUid);
+                var disjoint = proof with
+                {
+                    Replacement = proof.Replacement! with
+                    {
+                        OldSelector = proof.Replacement.OldSelector.Clear().Add("previous", "yes")
+                    }
+                };
+                remnant = "pods";
+                await Assert.ThrowsAsync<InvalidDataException>(() => KubernetesAdoptionObjects.RequireExclusivityAsync(client,
+                    disjoint, default, createdDeployment: owner, receipts: receipts, requireVacancy: true));
+                remnant = "";
+                var verify = new InternalDeploymentAction(null!, adoption: true).VerifyAdoption(context)!;
+                await verify(client, default);
+                namespaceChanged = true;
+                await Assert.ThrowsAsync<InvalidDataException>(() => verify(client, default));
+                namespaceChanged = false;
+                var creator = new InternalDeploymentAction(null!, connection =>
+                    new(connection.Binding, _ => ValueTask.FromResult(new KernelClient(Connect()))), adoption: true);
+                var createIntent = creator.Prepare(context);
+                var admitted = await creator.ExecuteAsync(context, createIntent, default);
+                Assert.Equal(InternalActionOutcome.Uncertain, admitted.Outcome);
+                Assert.NotNull(recreated);
+                Assert.NotEqual(InternalActionOutcome.Confirmed, (await creator.ObserveAsync(context, createIntent, default)).Outcome);
+                recreated["spec"]!["template"]!["spec"]!["containers"]![0]!["env"]!.AsArray().RemoveAt(1);
+                claimChanged = true;
+                Assert.NotEqual(InternalActionOutcome.Confirmed, (await creator.ObserveAsync(context, createIntent, default)).Outcome);
+                claimChanged = false;
+                var observed = await creator.ObserveAsync(context, createIntent, default);
+                Assert.Equal(InternalActionOutcome.Confirmed, observed.Outcome);
+                Assert.True(creator.ValidateReceipt(context, createIntent, observed.Receipt!, true));
+                Assert.Equal("new-uid", DeploymentIntents.DecodeReceipt(observed.Receipt!).Uid);
+                readOnly = true;
+                receipts["target"] = observed.Receipt!;
+                Assert.Equal(result.Proof, (await ReplacementPreflight.ObserveProgressAsync(client, new(context, receipts), default)).Proof);
+            }
+            else
+            {
+                var refused = await Assert.ThrowsAsync<InvalidDataException>(Observe);
+                Assert.DoesNotContain("synthetic-private", refused.Message);
+            }
+            Assert.DoesNotContain(reads, path => path.Contains("secrets") || path.Contains("kube-system"));
+            Assert.Equal(fault == "safe" ? 2 : 0, writes);
+            Assert.Equal(original, deployment.ToJsonString());
+            ordinary["metadata"]!.AsObject().Remove("labels");
+            ordinary["metadata"]!.AsObject().Remove("annotations");
+            headless["metadata"]!.AsObject().Remove("labels");
+            headless["metadata"]!.AsObject().Remove("annotations");
+        }
+    }
+
+    [Fact]
+    public void Replacement_projects_new_selector_and_preserves_exact_routes_but_cannot_drop_inputs()
+    {
+        var workload = PreparationTests.Resolve("""
+            {"image":{"reference":"registry.example/app:v1"},"nameOverride":"installed-api",
+             "selector":{"app":"orders"},"ports":{"web":{"containerPort":8080}}}
+            """, """{"namespace":"test","service":{"enabled":true},"headlessService":{"enabled":true}}""");
+        var request = Request(workload) with
+        {
+            Objects = [new("deployment", AdoptionObjectAction.Replace), new("service", AdoptionObjectAction.Adopt),
+                new("headless", AdoptionObjectAction.Adopt)]
+        };
+        var service = Service();
+        service.Spec.Selector["app"] = "orders";
+        service.Spec.Ports[0].Port = 8080;
+        var headless = KubernetesJson.Deserialize<V1Service>(KubernetesJson.Serialize(service));
+        headless.Metadata.Name += "-headless";
+        headless.Metadata.Uid = "original-headless";
+        headless.Spec.ClusterIP = "None";
+        headless.Spec.ClusterIPs = ["None"];
+        var old = Deployment();
+        old.Spec.Selector.MatchLabels["app"] = "orders";
+        old.Spec.Selector.MatchLabels["tier"] = "backend";
+        old.Spec.Template.Metadata.Labels = new Dictionary<string, string>(old.Spec.Selector.MatchLabels);
+        old.Spec.Template.Spec.Containers.RemoveAt(1);
+        var main = old.Spec.Template.Spec.Containers[0];
+        main.Env = null;
+        KubernetesAdoptionProof Project() => KubernetesAdoptionPlanning.Project(workload, request, old, service, null, false, headless);
+        var proof = Project();
+        Assert.Equal("orders", Assert.Single(proof.SelectorLabels!).Value);
+        Assert.NotEqual(proof.Baseline!.Selector, proof.Target.Selector);
+        Assert.Equal(AdoptionObjectAction.Replace, proof.Objects.Single(o => o.Uid == "original-deployment").Action);
+        Assert.Equal("original-service", proof.Objects.Single(o => o.Role == "service").Uid);
+        Assert.Equal("original-headless", proof.Objects.Single(o => o.Role == "headless").Uid);
+        Assert.Equal("10.43.1.5", Assert.Single(proof.Service!.Addresses));
+        Assert.Equal("None", Assert.Single(proof.Headless!.Addresses));
+        Assert.Equal("web", Assert.Single(proof.Service.Ports).Target);
+        headless.Spec.Selector["tier"] = "backend";
+        Assert.Throws<InvalidDataException>(() => Project());
+        var retained = PreparationTests.Resolve("""
+            {"image":{"reference":"registry.example/app:v1"},"nameOverride":"installed-api",
+             "selector":{"app":"orders"},"labels":{"tier":"backend"},"ports":{"web":{"containerPort":8080}}}
+            """, """{"namespace":"test","service":{"enabled":true},"headlessService":{"enabled":true}}""");
+        var retainedRequest = Request(retained) with { Objects = request.Objects };
+        var pinned = KubernetesAdoptionPlanning.Project(retained, retainedRequest, old, service, null, false, headless);
+        var headlessTarget = pinned.Objects.Single(item => item.Role == "headless");
+        var ownership = new AdoptionOwnership(Guid.NewGuid(), Guid.NewGuid(), 1, Guid.NewGuid());
+        _ = KubernetesAdoptionObjects.ServiceBaseline(headless, retained, pinned, headlessTarget, ownership);
+        headless.Spec.Selector.Remove("tier");
+        Assert.Throws<InvalidDataException>(() =>
+            KubernetesAdoptionObjects.ServiceBaseline(headless, retained, pinned, headlessTarget, ownership));
+        main.Env = Deployment().Spec.Template.Spec.Containers[0].Env;
+        Assert.Throws<WorkloadContractException>(() => Project());
+        main.Env = null;
+        main.Command = ["other"];
+        Assert.Throws<WorkloadContractException>(() => Project());
+        main.Command = null;
+        old.Spec.Selector.MatchLabels.Remove("tier");
+        Assert.Throws<InvalidDataException>(() => Project());
+    }
+
+    [Fact]
     public async Task Adopt_or_create_derives_exact_named_objects_without_an_operator_roster()
     {
         var target = Target(true);

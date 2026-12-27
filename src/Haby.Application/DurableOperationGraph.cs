@@ -101,6 +101,20 @@ public sealed class DurableOperationGraph : IEquatable<DurableOperationGraph>
         return new(Nodes, ReusedResources, Baseline, RetainedResources)
         { Acquisitions = acquisition, ObservationGroups = ObservationGroups, Retirement = Retirement, AdoptionProof = Array.AsReadOnly(items) };
     }
+    internal string? ReplacementApproval(DeploymentPlanId plan, string fingerprint)
+    {
+        if (Acquisitions.WorkloadAdoption is not { RequiresReplacement: true } roster) return null;
+        RequireReplacementProof(roster);
+        return ReplacementConsent.Bind(plan.ToString(), fingerprint, AdoptionProof.Select(p => (p.Format, p.Json)));
+    }
+
+    internal void RequireReplacementProof(WorkloadAdoptionIntent roster)
+    {
+        if (AdoptionProof.Count != roster.Members.Length || Baseline is not null || WorkloadUpdate is not null ||
+            Retirement?.Document is { Shape: not "Initial" })
+            throw new InvalidDataException("Replacement requires exact initial adoption proof.");
+    }
+
     internal InitialRetirementInventory? Retirement { get; private init; }
     internal WorkloadUpdateInventory? WorkloadUpdate { get; private init; }
     internal WorkloadIncompleteSupersession? IncompleteSupersession => WorkloadUpdate?.Document.SupersededIncomplete;
@@ -218,6 +232,7 @@ public static class DurableOperationGraphCodec
     public static string Encode(DurableOperationGraph graph)
     {
         graph.ValidateObservationGroups();
+        if (graph.Acquisitions.WorkloadAdoption is { RequiresReplacement: true } roster) graph.RequireReplacementProof(roster);
         return JsonSerializer.Serialize(new GraphDocument(9,
         graph.Nodes.Select(EncodeNode).ToArray(),
         graph.ReusedResources.Count == 0 ? null : graph.ReusedResources.Select(r => new ReuseDocument(r.Resource.Value, r.ManagementId, r.SourceGeneration, r.EvidenceFingerprint, r.Reintroduced)).ToArray(),
@@ -252,6 +267,8 @@ public static class DurableOperationGraphCodec
                 if (document.Retirement is { } initialRetirement) graph = graph.WithRetirement(new(initialRetirement));
                 return graph.WithAdoption(adoption);
             }
+            if (graph.Acquisitions.WorkloadAdoption is { RequiresReplacement: true })
+                throw new InvalidDataException("Missing replacement proof.");
             return
                 document.WorkloadUpdate is { } update ? graph.WithWorkloadUpdate(new(update)) :
                 document.Retirement is { } retirement ? graph.WithRetirement(new(retirement)) : graph;

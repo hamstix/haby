@@ -14,7 +14,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
     TimeProvider clock, DurableOperationSerialization serialization) : IDurableDesiredStateCommitter
 {
     internal async ValueTask<DurableCommitResult> CommitDirectPlanAsync(DeploymentPlanId planId, string actor, CancellationToken token,
-        IReadOnlyList<IInternalActionHandler>? handlers = null, bool internalComposition = false)
+        IReadOnlyList<IInternalActionHandler>? handlers = null, bool internalComposition = false, string? replacementApproval = null)
     {
         ArgumentNullException.ThrowIfNull(planId);
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);
@@ -33,7 +33,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             if (plan.InternalEffects && mode == DeploymentAdmissionMode.ResourceOnly)
                 return new DurableCommitResult.UnsupportedShape();
             if (clock.GetUtcNow() >= plan.ExpiresAt &&
-                await CommitCoreAsync(planId, actor, mode, token, handlers, conflictOnly: true) is { } expired)
+                await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, conflictOnly: true) is { } expired)
                 return expired;
             deployment = await db.ApplicationDeployments.AsNoTracking()
                 .Where(x => x.EnvironmentRecordId == plan.EnvironmentRecordId && x.ApplicationRecordId == plan.ApplicationRecordId)
@@ -42,21 +42,31 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             try
             {
                 var frozenGraph = DurableOperationGraphCodec.Decode(plan.GraphJson);
+                if (frozenGraph.Acquisitions.WorkloadAdoption is { RequiresReplacement: true })
+                {
+                    if (mode != DeploymentAdmissionMode.Operator || frozenGraph.ReplacementApproval(planId, plan.Fingerprint) != replacementApproval)
+                        return new DurableCommitResult.UnsupportedShape();
+                    var status = await planner.CheckOperatorPlanAsync(planId, handlers!, token);
+                    if (status != DurablePlanCurrentStatus.Current)
+                        return await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, conflictOnly: true)
+                            ?? (status == DurablePlanCurrentStatus.PlanStale ? new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged)
+                                : new DurableCommitResult.PlanInputUnavailable());
+                }
                 if (RetainedWorkloadObservation.Required(frozenGraph))
                     observed = await planner.ObserveRetainedWorkloadsAsync(plan.Inputs(), frozenGraph, handlers ?? [], token);
             }
             catch (InvalidDataException)
             {
-                return await CommitCoreAsync(planId, actor, mode, token, handlers, conflictOnly: true)
+                return await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, conflictOnly: true)
                     ?? new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
             }
         }
         if (deployment is null)
-            return (await CommitCoreAsync(planId, actor, mode, token, handlers, observed: observed))!;
-        if (active && await CommitCoreAsync(planId, actor, mode, token, handlers, conflictOnly: true) is { } refused)
+            return (await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, observed: observed))!;
+        if (active && await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, conflictOnly: true) is { } refused)
             return refused;
         return await serialization.RunDeploymentAsync(ApplicationDeploymentId.Parse(deployment.Value.ToString()),
-            async () => (await CommitCoreAsync(planId, actor, mode, token, handlers, observed: observed))!, token);
+            async () => (await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, observed: observed))!, token);
     }
 
     private static async Task<DurableCommitResult?> ReplayDirectPlanAsync(ManifestCatalogDbContext db, DurablePlanRow plan, CancellationToken token)
@@ -92,7 +102,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         catch (InvalidDataException) { return false; }
     }
 
-    private async ValueTask<DurableCommitResult?> CommitCoreAsync(DeploymentPlanId planId, string actorId, DeploymentAdmissionMode mode, CancellationToken cancellationToken, IReadOnlyList<IInternalActionHandler>? handlers = null,
+    private async ValueTask<DurableCommitResult?> CommitCoreAsync(DeploymentPlanId planId, string actorId, DeploymentAdmissionMode mode, CancellationToken cancellationToken,
+        string? replacementApproval, IReadOnlyList<IInternalActionHandler>? handlers = null,
         bool conflictOnly = false, RetainedWorkloadObservation? observed = null)
     {
         ArgumentNullException.ThrowIfNull(planId);
@@ -124,6 +135,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         try
         {
             var proposal = PostgreSqlDurableDeploymentPlanner.ToPlan(plan);
+            if (proposal.Graph.ReplacementApproval(proposal.Id, proposal.Fingerprint) != replacementApproval)
+                return new DurableCommitResult.UnsupportedShape();
             change = PostgreSqlDurableDeploymentPlanner.DirectPlanProposal(proposal);
             proposedUpdate = proposal.Graph.WorkloadUpdate?.Document;
         }

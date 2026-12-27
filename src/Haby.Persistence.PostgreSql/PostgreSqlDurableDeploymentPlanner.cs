@@ -163,10 +163,16 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         IReadOnlyList<(PreparedResourceAcquisitionGroup Binding, SecretMaterial? Material)>? preparedImports = null,
         DeploymentAdmissionMode mode = DeploymentAdmissionMode.Operator,
         WorkloadAcquisitionMode? workloadMode = null, DirectAcquisitionConfiguration? importConfiguration = null,
-        InstalledCredentialReplacement? replacement = null, ReconfigurePlanExpectation? expectation = null, bool supersede = false)
+        InstalledCredentialReplacement? replacement = null, ReconfigurePlanExpectation? expectation = null, bool supersede = false,
+        IReadOnlyList<ProviderInput.Workload>? replacements = null)
     {
         ValidateActor(actor);
         token.ThrowIfCancellationRequested();
+        var candidatesToReplace = replacements?.ToArray() ?? [];
+        if (candidatesToReplace.Length > 0 && (candidatesToReplace.Length > 32 ||
+            candidatesToReplace.Distinct().Count() != candidatesToReplace.Length || mode != DeploymentAdmissionMode.Operator ||
+            precondition is not DeploymentPrecondition.ExpectedAbsence || workloadMode != WorkloadAcquisitionMode.AdoptOrCreate))
+            return new(DurablePlanStatus.InvalidInput);
         if ((supersede ? precondition is not null || correctiveDeployment is not null || mode != DeploymentAdmissionMode.Operator ||
                 requestedAcquisitions is not null || workloadMode is not null || preparedImports is { Count: > 0 } ||
                 replacement is not null || expectation is not null || importConfiguration is not null :
@@ -290,7 +296,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 return new(DurablePlanStatus.InvalidInput);
             }
             if (proposal is null) return new(DurablePlanStatus.PlanInputUnavailable);
-            var result = await CapturePlanAsync(db, proposal, actor, mode, handlers, workloadMode, ObserveOutsideTransactionAsync,
+            var result = await CapturePlanAsync(db, proposal, actor, mode, handlers, workloadMode, candidatesToReplace, ObserveOutsideTransactionAsync,
                 VerifyRefreshOutsideTransactionAsync, ObserveCompanionsOutsideTransactionAsync, ObserveRetainedOutsideTransactionAsync, token, importConfiguration, replacement is null ? null : (replacement, replacementReference!), expectation);
             if (result.Status != DurablePlanStatus.Planned) return result;
             if (replacement is not null)
@@ -345,7 +351,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
 
         Task<ObservedWorkloadAcquisition[]> ObserveOutsideTransactionAsync(AdoptionObservation[] prepared,
             WorkloadAcquisitionMode selection, CancellationToken cancellationToken) =>
-            OutsideTransactionAsync(() => ObserveAdoptionAsync(prepared, selection, cancellationToken), cancellationToken);
+            OutsideTransactionAsync(() => ObserveAdoptionAsync(prepared, selection, cancellationToken, candidatesToReplace), cancellationToken);
 
         Task<ResourceReuseValidationStatus> VerifyRefreshOutsideTransactionAsync(
             IReadOnlyList<PostgreSqlReuseVerificationScopes.Original> prepared, CancellationToken cancellationToken) =>
@@ -412,7 +418,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
 
     private async Task<DurablePlanResult> CapturePlanAsync(ManifestCatalogDbContext context, DeploymentPlanningProposal row,
         string actorId, DeploymentAdmissionMode mode, IReadOnlyList<IInternalActionHandler> handlers,
-        WorkloadAcquisitionMode? workloadMode,
+        WorkloadAcquisitionMode? workloadMode, ProviderInput.Workload[] replacements,
         Func<AdoptionObservation[], WorkloadAcquisitionMode, CancellationToken, Task<ObservedWorkloadAcquisition[]>> observe,
         Func<IReadOnlyList<PostgreSqlReuseVerificationScopes.Original>, CancellationToken, Task<ResourceReuseValidationStatus>> verifyRefresh,
         Func<CompanionPlanningObservation[], DurablePlanningInputs, string, WorkloadAcquisitionMode, CancellationToken, Task<WorkloadCompanionUpdate[][]>> observeCompanions,
@@ -633,7 +639,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
         {
             try
             {
-                var prepared = await PrepareAdoptionObservationsAsync(context, inputs, revision.ApplicationVersion.Value, handlers, cancellationToken);
+                var prepared = await PrepareAdoptionObservationsAsync(context, inputs, revision.ApplicationVersion.Value, handlers, cancellationToken, replacements);
                 var observed = await observe(prepared, workloadMode ?? WorkloadAcquisitionMode.Create, cancellationToken);
 
                 // Recheck the catalog pins in the new write transaction, in the original lock order.
@@ -677,6 +683,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                     graph = graph.WithRetirement(await InitialRetirementAuthority.CaptureAsync(context, inputs, graph, null, selected, cancellationToken));
                 }
             }
+            catch (ReplacementInputRefusedException error) when (replacements.Contains(error.Difference.Subject))
+            { return new(DurablePlanStatus.PlanInputUnavailable) { ReplacementInput = error.Difference }; }
             catch (WorkloadUpdateRefusedException error) when (error.Reason == WorkloadUpdateRefusal.ImmutableSelectorMismatch)
             { return new(DurablePlanStatus.PlanInputUnavailable) { UpdateRefusal = error.Reason }; }
             catch (Exception error) when (error is InvalidDataException or ArgumentException or InvalidOperationException)

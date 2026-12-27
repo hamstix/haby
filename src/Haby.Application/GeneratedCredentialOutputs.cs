@@ -115,6 +115,7 @@ public sealed class GeneratedCredentialAction(DurableActionAdmissionKey admissio
         var input = await outputs.FindInputAsync(operation.Key, cancellationToken);
         if (input is null || !Supports(operation.Node)) return new(DurableExecutionOutcome.InputUnavailable, operation);
         var begin = await journal.TryBeginAttemptAsync(operation.Key, clock.GetUtcNow(), cancellationToken);
+        if (begin is DurableBeginAttemptResult.InputUnavailable refused) return new(DurableExecutionOutcome.InputUnavailable, refused.Operation);
         if (begin is not DurableBeginAttemptResult.Started started)
         {
             var saved = await journal.FindAsync(operation.Key, cancellationToken);

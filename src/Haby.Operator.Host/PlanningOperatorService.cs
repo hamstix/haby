@@ -91,6 +91,7 @@ public sealed partial class ManifestOperatorService
             }
             else return Result(PlanningStatus.InvalidRequest);
             ResourceAcquisitionIntent? acquisitions = null;
+            ProviderInput.Workload[]? replacements = null;
             Haby.Application.WorkloadAcquisitionMode? workloadMode = null;
             if (request.Acquisitions is { } supplied)
             {
@@ -105,6 +106,15 @@ public sealed partial class ManifestOperatorService
                     Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate => Haby.Application.WorkloadAcquisitionMode.AdoptOrCreate,
                     _ => throw new ArgumentException("Invalid Workload acquisition mode.")
                 };
+                if (supplied.Workloads is { ReplaceDeployments.Count: > 0 } candidates)
+                {
+                    if (workloadMode != Haby.Application.WorkloadAcquisitionMode.AdoptOrCreate ||
+                        precondition is not DeploymentPrecondition.ExpectedAbsence || candidates.ReplaceDeployments.Count > 32)
+                        return Result(PlanningStatus.InvalidRequest);
+                    replacements = candidates.ReplaceDeployments.Select(item => new ProviderInput.Workload(
+                        ManifestLocalId.Create(item.Component), ManifestLocalId.Create(item.Workload))).ToArray();
+                    if (replacements.Distinct().Count() != replacements.Length) return Result(PlanningStatus.InvalidRequest);
+                }
                 acquisitions = new(supplied.Provisions.Select(x => new ResourceAcquisitionRequest(ManifestLocalId.Create(x), ResourceAcquisitionMode.Provision))
                     .Concat(supplied.References.Select(x => new ResourceAcquisitionRequest(ManifestLocalId.Create(x.Resource),
                         ResourceAcquisitionMode.Reference, Payload(x.Input))
@@ -141,7 +151,7 @@ public sealed partial class ManifestOperatorService
                         return Result(unsupported.Mode == ResourceAcquisitionMode.Adopt ? PlanningStatus.AdoptNotSupported : PlanningStatus.ReferenceNotSupported);
                     var importMembers = prepared.SelectMany(x => x.Request.SelectedResources!).ToHashSet();
                     var importPlan = await deploymentAdmission.CreateDirectPreparedAcquisitionPlanAsync(environment, revision, precondition!, acquisitions,
-                        importMembers, PrepareAsync, groups, Actor, token, workloadMode);
+                        importMembers, PrepareAsync, groups, Actor, token, workloadMode, replacements);
                     return await PlanReplyAsync(importPlan, token);
                 }
 
@@ -167,7 +177,7 @@ public sealed partial class ManifestOperatorService
             if (workloadMode is not null && acquisitions is { Resources.Count: 0 } && groups.Count == 0)
                 acquisitions = null;
             var result = await deploymentAdmission.CreateDirectPlanAsync(environment, revision, precondition, acquisitions, groups,
-                request.Supersede, Actor, token, workloadMode);
+                request.Supersede, Actor, token, workloadMode, replacements);
             return await PlanReplyAsync(result, token);
         }
         catch (Exception error) when (error is ArgumentException or InvalidDataException)
@@ -223,6 +233,10 @@ public sealed partial class ManifestOperatorService
             Workloads = supplied.Workloads
         };
         if (!known.Equals(supplied)) return false;
+        if (supplied.Workloads is { } workloads && (workloads.ReplaceDeployments.Count > 32 ||
+            !workloads.Equals(new PlanWorkloads { Mode = workloads.Mode, ReplaceDeployments = { workloads.ReplaceDeployments } }) ||
+            workloads.ReplaceDeployments.Any(item => !item.Equals(new ReplacementCandidate
+            { Component = item.Component, Workload = item.Workload })))) return false;
         foreach (var group in supplied.ReferenceGroups.Concat(supplied.AdoptGroups))
         {
             var closed = new PlanAcquisitionGroup { Resources = { group.Resources }, Input = group.Input };
@@ -260,6 +274,15 @@ public sealed partial class ManifestOperatorService
                 await deploymentAdmission.FindPlanAsync(result.Plan.Id, token)
                     ?? throw new InvalidOperationException("Committed Plan was not found."), token)
         };
+        if (result.ReplacementInput is { } difference)
+            reply.ReplacementInput = new()
+            {
+                Component = difference.Subject.Component.Value,
+                Workload = difference.Subject.Id.Value,
+                Container = difference.Container,
+                Field = difference.Field,
+                Category = difference.Category
+            };
         if (result.UpdateRefusal == WorkloadUpdateRefusal.ImmutableSelectorMismatch)
             reply.Reason = PlanningReason.ImmutableSelectorMismatch;
         if (result.AcquisitionRefusal is { } refusal)
@@ -278,6 +301,7 @@ public sealed partial class ManifestOperatorService
     private async Task<PlanningReply> ReadPlan(PlanRequest request, ServerCallContext context)
     {
         context.CancellationToken.ThrowIfCancellationRequested();
+        if (request.HasReplacementApproval) return Result(PlanningStatus.InvalidRequest);
         DeploymentPlanId id;
         try { id = DeploymentPlanId.Parse(request.PlanId); }
         catch (ArgumentException) { return Result(PlanningStatus.InvalidRequest); }
@@ -384,6 +408,8 @@ public sealed partial class ManifestOperatorService
             { PermissionId = item.Permission.ToString(), BindingId = item.Binding.ToString(), RevisionId = item.Revision.ToString(), Revoked = false }));
             result.Correction = review;
         }
+        if (value.Graph.ReplacementApproval(value.Id, value.Fingerprint) is { } approval)
+            result.ReplacementApproval = approval;
         result.WorkloadAdoption.AddRange(value.Graph.AdoptionProof.Select(x => new AcquisitionPayload { Format = x.Format, Json = x.Json }));
         result.ProviderInputs.AddRange(ProviderInputSummaries(value.Inputs));
         result.Operations.AddRange(OperationSummaries(value.Graph));

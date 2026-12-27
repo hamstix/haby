@@ -70,6 +70,7 @@ internal sealed partial class CliCommandContext
                 error.WriteLine("Secret input requires 1..65,536 bytes; redirected input requires --stdin.");
                 return Report("blocked", "invalid-protected-input", CliApplication.UsageError, suppressOutput: true);
             }
+            if (proposed.ReplacementInput is not null) return Report("blocked", "invalid-reply", CliApplication.TransportError);
             if (proposed.HasReason)
             {
                 try { _ = PlanningPresentation.Exit("plan create", proposed); }
@@ -79,7 +80,7 @@ internal sealed partial class CliCommandContext
             if (proposed.Status != PlanningStatus.Planned)
                 return Report(proposed.Status == PlanningStatus.DeploymentPending ? "pending" : batch && proposed.Status == PlanningStatus.PlanStale ? "stale" : "blocked", PlanningPresentation.Outcome(proposed.Status));
             var plan = proposed.Plan;
-            if (plan is null || plan.EnvironmentId != environment || !ExactId(plan.PlanId) ||
+            if (plan is null || plan.HasReplacementApproval || plan.EnvironmentId != environment || !ExactId(plan.PlanId) ||
                 plan.Precondition != PlanningPrecondition.ExpectedGeneration || !plan.HasExpectedGeneration || plan.ExpectedGeneration < 1 ||
                 expectation is not null && (plan.ExpectedGeneration != expectation.AppliedGeneration || !expectation.Revision.Equals(plan.Reference)) ||
                 plan.Reference is not { RevisionNumber: > 0 } revision || !ExactId(revision.ApplicationRecordId))
@@ -138,7 +139,8 @@ internal sealed partial class CliCommandContext
             var submitExit = SubmissionPresentation.Exit(submitted);
             if (submitExit != CliApplication.Success)
                 return Report(submitted.RequiresInspection ? "unknown" : "blocked",
-                    submitted.Reason == "adoption-manager-handoff-required" ? submitted.Reason : submitted.Outcome, submitExit);
+                    submitted.Reason is "adoption-manager-handoff-required" or "replacement-vacancy-unconfirmed" or
+                        "replacement-proof-unavailable" or "dispatch-pending" ? submitted.Reason : submitted.Outcome, submitExit);
             if (submitted.Progress is not { } workloads || workloads.DeploymentId != target.DeploymentId ||
                 workloads.Generation != target.Generation || workloads.DesiredGeneration != target.Generation ||
                 selected is not null && workloads.ResourcesReadyId != checkpoint ||
@@ -287,6 +289,8 @@ internal sealed partial class CliTextPresenter
     {
         _output.WriteLine($"{result.Application} in {result.Environment} {result.Status} ({result.Reason})");
         if (result.Reason == PlanningPresentation.SelectorReason) _output.WriteLine(PlanningPresentation.UpdateAdvice);
+        if (result.Reason is "replacement-vacancy-unconfirmed" or "replacement-proof-unavailable" or "dispatch-pending")
+            _output.WriteLine("Inspect the generation, operation and live ownership before resuming the same target with execute. Never repeat an uncertain deletion.");
         if (result.AffectedWorkloads.Length > 0) _output.WriteLine(string.Join(", ", result.AffectedWorkloads));
         if (result.DeploymentId is not null) _output.WriteLine($"Deployment {result.DeploymentId}, generation {result.Generation}");
         else if (result.PlanId is not null) _output.WriteLine($"Plan {result.PlanId}");

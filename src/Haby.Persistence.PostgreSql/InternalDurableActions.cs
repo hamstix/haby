@@ -106,6 +106,8 @@ internal sealed partial class InternalDurableActions(
             return new(old, null, null, null);
         }
         var acceptedGraph = submission?.Graph ?? DurableOperationGraphCodec.Decode(generation.GraphJson);
+        if (submission is null && acceptedGraph.Acquisitions.WorkloadAdoption is { RequiresReplacement: true })
+            throw new InvalidDataException("Replacement actions require the accepted submission.");
         var targetActions = handlers.Where(h => h is IInternalReadinessHandler).Select(h => h.Contract.Action).ToArray();
         if ((acceptedGraph.WorkloadUpdate is not null) &&
             await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment && x.Generation == generation.Generation &&
@@ -223,6 +225,8 @@ internal sealed partial class InternalDurableActions(
             var observed = await loaded.Handler.ObserveAsync(loaded.Context, loaded.Intent.Payload, token);
             return await PublishAsync(key, loaded, observed, true, token, actor, reuse);
         }
+        if (loaded.Context.Inputs.Acquisitions.WorkloadAdoption is { RequiresReplacement: true })
+            return new(InternalActionOutcome.Refused, "replacement-submission-required");
         if (loaded.Operation.State is not (nameof(DurableOperationState.Pending) or nameof(DurableOperationState.Preparing))) return new(InternalActionOutcome.Refused, "terminal-failure");
         if (DeploymentExecutionScope.Current is not null)
         {

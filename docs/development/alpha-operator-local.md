@@ -505,7 +505,10 @@ confirming a safe handoff. Inspect any uncertain external operation first.
 
 Name-based approval lists up to 32 unexpired, uncommitted candidates for
 the current deployment precondition. If there are several, enter the exact
-Plan ID. Review the selected Plan and type `yes` to accept. The Host checks
+Plan ID. For ordinary approval review the selected Plan and type `yes`.
+[Explicit Deployment replacement](../architecture/kubernetes-workload-placement-v1alpha1.md#explicit-replacement-during-initial-adoption-459)
+instead requires `accept replacement` or the reviewed Plan ID with
+`--accept-replacement`. The Host checks
 the Plan again at Commit. Commit records Desired and does not execute it.
 For unattended approval, JSON output, or more than 32 candidates, check and
 commit the exact Plan ID. A hyphenated UUID argument to `plan commit` always
@@ -516,8 +519,10 @@ It prints the version, Environment, deployment ID, generation and Plan ID to
 stderr before advancing that exact target. The command can run Resource
 actions, submit Workloads and observe readiness and retirement through
 Applied. It returns without new effects for an already Applied target.
-Manager handoff for adoption still needs explicit consent through the
-supported Submit RPC. The CLI grants no such consent.
+For ordinary adoption, manager handoff still requires explicit consent
+through the supported Submit RPC. For an approved replacement Plan, the
+exact handoffs in that Plan are already accepted at Commit. No second
+handoff prompt or local receipt is needed.
 
 After a lost Commit reply, use `plan commit <same-plan-id>` to reconcile it.
 After an execution interruption, inspect `deployment generation get <deployment-id> <generation>`.

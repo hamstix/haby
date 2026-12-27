@@ -49,6 +49,10 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (adoption is not null)
             {
                 var (member, index) = adoption.RequireMember(subject);
+                if (WorkloadAdoptionAction.Replaces(member))
+                    _ = WorkloadAdoptionAction.Require(handlers.Where(x => !x.UpdatesObject && x.Contract.Subject == contract &&
+                        x.Contract.ProviderKind == instance.ProviderKindId && x.Contract.Configuration == revision.ConfigurationShapeId &&
+                        x.Contract.Implementation == exact.Implementation.Value), WorkloadAdoptionAction.Delete);
                 foreach (var item in member.Objects.Where(x => WorkloadAdoptionAction.IsDependency(x.Role)))
                 {
                     _ = WorkloadAdoptionAction.Require(handlers.Where(x => !x.UpdatesObject && x.Contract.Subject == contract &&
@@ -167,7 +171,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     private sealed record AdoptionObservation(IInternalWorkloadAdoptionPlanner Planner, InternalActionContext Context);
 
     private async Task<AdoptionObservation[]> PrepareAdoptionObservationsAsync(ManifestCatalogDbContext db,
-        DurablePlanningInputs inputs, string applicationVersion, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token)
+        DurablePlanningInputs inputs, string applicationVersion, IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token,
+        ProviderInput.Workload[] replacements, DurableOperationGraph? reviewed = null)
     {
         var subjects = inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>().OrderBy(x => x.Component.Value, StringComparer.Ordinal)
             .ThenBy(x => x.Id.Value, StringComparer.Ordinal).ToArray();
@@ -196,14 +201,62 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var key = new DurableOperationKey(ApplicationDeploymentId.New(), DeploymentGeneration.Create(1), OperationId.Create("adoption-preview"));
             var context = new InternalActionContext(key, inputs, subject, exact, PreparedConfiguration(instance.ProviderKindId, revision),
                 applicationVersion, Guid.Empty, Guid.Empty, InternalPlacementInput.Decode(exact.Placement).Declaration);
+            if (replacements.Contains(subject))
+            {
+                if (reviewed is not null)
+                {
+                    var (_, ordinal) = reviewed.Acquisitions.WorkloadAdoption!.RequireMember(subject);
+                    context = context with { Adoption = reviewed.AdoptionProof[ordinal] };
+                }
+                else
+                {
+                    var manifest = inputs.Providers.Declaration;
+                    var selector = manifest.Spec.Components[subject.Component].Workloads[subject.Id].PlacementRef?.Value;
+                    var rows = await db.PlacementSelections.AsNoTracking().Where(x => x.EnvironmentRecordId == environment &&
+                        x.ProviderAlias == exact.Alias.Value).ToArrayAsync(token);
+                    var source = SelectPlacementSource(rows, manifest.ApplicationId.Value, subject.Component.Value, selector);
+                    if (source is null || source.RevisionId != InternalPlacementInput.Decode(exact.Placement).Id)
+                        throw new InvalidDataException("Replacement Placement unavailable.");
+                    context = context with { PlacementAssignment = source.TargetKind };
+                }
+            }
             prepared.Add(new(planner, context));
         }
         return prepared.ToArray();
     }
 
-    private static async Task<ObservedWorkloadAcquisition[]> ObserveAdoptionAsync(AdoptionObservation[] prepared,
-        WorkloadAcquisitionMode mode, CancellationToken token)
+    internal async Task<bool> CheckReplacementAsync(DeploymentGenerationRow source,
+        IReadOnlyList<IInternalActionHandler> handlers, CancellationToken token,
+        IReadOnlyDictionary<ProviderInput.Workload, ReplacementProgress>? progress = null)
     {
+        try
+        {
+            var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+            if (graph.Acquisitions.WorkloadAdoption is not { RequiresReplacement: true } roster) return false;
+            AdoptionObservation[] prepared;
+            await using (var db = await contexts.CreateDbContextAsync(token))
+            {
+                await using var tx = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
+                var inputs = (await InternalGenerationAuthority.RequireStageAsync(db, source, token)).Inputs();
+                if (!await ValidateInternalProvidersAsync(db, inputs, token)) return false;
+                var version = await db.Revisions.AsNoTracking().Where(r => r.ApplicationRecordId == source.ApplicationRecordId &&
+                    r.LocalRevisionNumber == source.RevisionNumber).Select(r => r.ApplicationVersion).SingleAsync(token);
+                prepared = await PrepareAdoptionObservationsAsync(db, inputs, version, handlers, token, roster.Replacements, graph);
+            }
+            var observed = await ObserveAdoptionAsync(prepared, WorkloadAcquisitionMode.AdoptOrCreate, token, roster.Replacements, progress);
+            return new WorkloadAdoptionIntent(observed.Select(x => x.Member).ToArray()).Equals(roster) &&
+                observed.Select(x => x.Proof).SequenceEqual(graph.AdoptionProof);
+        }
+        catch (ReplacementInputRefusedException) { return false; }
+        catch (InvalidDataException) { return false; }
+    }
+
+    private static async Task<ObservedWorkloadAcquisition[]> ObserveAdoptionAsync(AdoptionObservation[] prepared,
+        WorkloadAcquisitionMode mode, CancellationToken token, ProviderInput.Workload[] replacements,
+        IReadOnlyDictionary<ProviderInput.Workload, ReplacementProgress>? progress = null)
+    {
+        if (replacements.Any(subject => !prepared.Any(item => item.Context.Subject == subject)))
+            throw new InvalidDataException("Replacement subject is outside the adoption set.");
         var result = new ObservedWorkloadAcquisition[prepared.Length];
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(20));
@@ -212,7 +265,18 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             for (var index = 0; index < prepared.Length; index++)
             {
                 var observation = prepared[index];
-                result[index] = await observation.Planner.ObserveAcquisitionAsync(observation.Context, mode, budget.Token);
+                var selected = replacements.Any(subject => subject == observation.Context.Subject);
+                if (progress is not null && progress.TryGetValue((ProviderInput.Workload)observation.Context.Subject, out var saved))
+                {
+                    if (observation.Planner is not IReplacementObserver observer ||
+                        saved.Context.Configuration.PayloadJson != observation.Context.Configuration.PayloadJson)
+                        throw new InvalidDataException("Exact replacement observation unavailable.");
+                    result[index] = await observer.ObserveProgressAsync(saved, budget.Token);
+                }
+                else result[index] = await observation.Planner.ObserveAcquisitionAsync(
+                    observation.Context with { ReplacementCandidate = selected }, mode, budget.Token);
+                if (selected != result[index].Member.Objects.Any(item => item.Action == AdoptionObjectAction.Replace))
+                    throw new InvalidDataException("Replacement subset differs.");
                 for (var peer = 0; peer < index; peer++)
                 {
                     budget.Token.ThrowIfCancellationRequested();

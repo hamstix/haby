@@ -14,7 +14,11 @@ public sealed partial class ManifestOperatorService
         DeploymentPlanId plan;
         try { plan = DeploymentPlanId.Parse(request.PlanId); }
         catch (ArgumentException) { return CommitResult(CommitStatus.InvalidRequest); }
-        var result = await deploymentAdmission.CommitPlanAsync(plan, Actor, token);
+        var known = new PlanRequest { PlanId = request.PlanId };
+        if (request.HasReplacementApproval) known.ReplacementApproval = request.ReplacementApproval;
+        if (!request.Equals(known)) return CommitResult(CommitStatus.InvalidRequest);
+        var result = await deploymentAdmission.CommitPlanAsync(plan, Actor, token,
+            request.HasReplacementApproval ? request.ReplacementApproval : null);
         return result is DurableCommitResult.Committed committed
             ? await CommitSnapshotAsync(committed.Commit, CommitStatus.Committed, token)
             : result is DurableCommitResult.PlanStale stale

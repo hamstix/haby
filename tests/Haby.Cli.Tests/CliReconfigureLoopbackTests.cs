@@ -276,6 +276,12 @@ public sealed partial class CliLoopbackTests
             Calls.Add("submit");
             Assert.Equal(Deployment, request.DeploymentId);
             Assert.Equal(7, request.Generation);
+            if (Scenario == "interrupted") return Task.FromResult(new WorkloadSubmissionReply
+            {
+                Outcome = "stopped",
+                RequiresInspection = true,
+                Reason = "replacement-vacancy-unconfirmed"
+            });
             if (Scenario == "lost") throw new RpcException(new Status(StatusCode.Unavailable, "private-transport-detail"));
             return Task.FromResult(new WorkloadSubmissionReply { Outcome = "submitted", Progress = SubmittedProgress() });
         }
