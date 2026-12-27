@@ -35,6 +35,51 @@ public sealed class WorkloadSubmissionTests
         members[0].Objects[1] = new("deployment", replacement);
         Assert.Equal(plan, frozen);
         Assert.True(frozen.RequiresReplacement);
+        Assert.Null(WorkloadAdoptionIntent.HandoffRefusal(frozen, false, false));
+        Assert.Equal("unsupported-shape", WorkloadAdoptionIntent.HandoffRefusal(frozen, false, true));
+        Assert.Equal("unsupported-shape", WorkloadAdoptionIntent.HandoffRefusal(frozen, true, false));
+
+        var fresh = members[0] with
+        {
+            Objects = [new("deployment", AdoptionObjectAction.Create), new("service-account", AdoptionObjectAction.Create),
+                new("service", AdoptionObjectAction.Create), new("headless", AdoptionObjectAction.Create)]
+        };
+        var created = new WorkloadAdoptionIntent([fresh]);
+        Assert.True(created.RequiresDependencies);
+        var subject = new ProviderInput.Workload(Haby.Domain.ManifestLocalId.Create(fresh.Component),
+            Haby.Domain.ManifestLocalId.Create(fresh.Workload));
+        Assert.True(created.CoversInitialSubjects([subject], 1));
+        Assert.False(created.CoversInitialSubjects([subject], 0));
+        Assert.False(created.CoversInitialSubjects([], 1));
+        Assert.False(created.CoversInitialSubjects([new(subject.Component, Haby.Domain.ManifestLocalId.Create("peer"))], 1));
+        Assert.Null(WorkloadAdoptionIntent.HandoffRefusal(created, false, false));
+        Assert.Equal("unsupported-shape", WorkloadAdoptionIntent.HandoffRefusal(created, false, true));
+        foreach (var role in new[] { "deployment", "service", "headless" })
+        {
+            var other = fresh with
+            {
+                Workload = "peer",
+                Objects = fresh.Objects.Select(item =>
+                    item.Role == role ? item with { Action = AdoptionObjectAction.Adopt } : item).ToArray()
+            };
+            var mixed = new WorkloadAdoptionIntent([fresh, other]);
+            Assert.Equal("adoption-manager-handoff-required", WorkloadAdoptionIntent.HandoffRefusal(mixed, false, false));
+            Assert.Null(WorkloadAdoptionIntent.HandoffRefusal(mixed, false, true));
+        }
+        foreach (var invalid in new AdoptionObjectIntent[][]
+        {
+            [new("service", AdoptionObjectAction.Create)],
+            [new("deployment", AdoptionObjectAction.Update), new("service", AdoptionObjectAction.Adopt)]
+        })
+        {
+            var malformed = new WorkloadAdoptionIntent([fresh with { Objects = invalid }]);
+            Assert.Equal("unsupported-shape", WorkloadAdoptionIntent.HandoffRefusal(malformed, false, false));
+            Assert.Equal("unsupported-shape", WorkloadAdoptionIntent.HandoffRefusal(malformed, false, true));
+        }
+        Assert.Null(WorkloadAdoptionIntent.HandoffRefusal(null, false, false));
+        Assert.Equal("unsupported-shape", WorkloadAdoptionIntent.HandoffRefusal(null, false, true));
+        Assert.Equal("adoption-manager-handoff-required", WorkloadAdoptionIntent.HandoffRefusal(null, true, false));
+        Assert.Null(WorkloadAdoptionIntent.HandoffRefusal(null, true, true));
         var graph = new DurableOperationGraph([]).WithAdoption(
             frozen.Members.Select(m => new DurableActionPayload("fixture/v1", m.Workload)), new([], frozen));
         var id = Haby.Domain.DeploymentPlanId.New();

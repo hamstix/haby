@@ -124,12 +124,8 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 owner.DeploymentAction, owner.Identity.ActionContract, deployment, generation, token);
             if (inspection.Reason is not null) return new(inspection.Reason);
             adoption = inspection.Adoption;
-            if (adoption is { RequiresReplacement: true })
-            {
-                if (handoff || inspection.CompanionHandoff) return new("unsupported-shape");
-            }
-            else if ((adoption is not null || inspection.CompanionHandoff) && !handoff) return new("adoption-manager-handoff-required");
-            if (adoption is null && !inspection.CompanionHandoff && handoff) return new("unsupported-shape");
+            if (WorkloadAdoptionIntent.HandoffRefusal(adoption, inspection.CompanionHandoff, handoff) is { } refusal)
+                return new(refusal);
             accepted = inspection.Accepted!; subjects = inspection.Subjects; companionSubjects = inspection.CompanionSubjects ?? [];
             return new();
         }

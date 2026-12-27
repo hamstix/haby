@@ -519,7 +519,9 @@ It prints the version, Environment, deployment ID, generation and Plan ID to
 stderr before advancing that exact target. The command can run Resource
 actions, submit Workloads and observe readiness and retirement through
 Applied. It returns without new effects for an already Applied target.
-For ordinary adoption, manager handoff still requires explicit consent
+When all selected objects are new, including Services and headless Services,
+run `execute orders` without a manager handoff. For ordinary adoption of
+any existing object, manager handoff still requires explicit consent
 through the supported Submit RPC. For an approved replacement Plan, the
 exact handoffs in that Plan are already accepted at Commit. No second
 handoff prompt or local receipt is needed.

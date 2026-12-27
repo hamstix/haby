@@ -17,6 +17,26 @@ public sealed class WorkloadAdoptionIntent : IEquatable<WorkloadAdoptionIntent>
     internal bool RequiresDependencies => members.Any(member => member.Objects.Any(item =>
         item.Action != AdoptionObjectAction.Create || item.Role is not ("deployment" or "service-account")));
 
+    internal bool CoversInitialSubjects(ProviderInput.Workload[] subjects, int proofCount) =>
+        members.Length == proofCount && members.Length == subjects.Length &&
+        !members.Where((member, index) => member.Component != subjects[index].Component.Value ||
+            member.Workload != subjects[index].Id.Value || !member.Objects.Any(item => item.Role == "deployment")).Any();
+
+    internal static string? HandoffRefusal(WorkloadAdoptionIntent? intent, bool companionHandoff, bool requested)
+    {
+        if (intent is { RequiresReplacement: true })
+            return requested || companionHandoff ? "unsupported-shape" : null;
+        if (intent is not null && intent.members.Any(member => !member.Objects.Any(item => item.Role == "deployment") ||
+            member.Objects.Any(item => item.Action is not (AdoptionObjectAction.Create or AdoptionObjectAction.Adopt))))
+            return "unsupported-shape";
+
+        // Creating dependencies requires preparation, but transfers no existing object to Haby.
+        var required = companionHandoff || intent?.members.Any(member =>
+            member.Objects.Any(item => item.Action == AdoptionObjectAction.Adopt)) == true;
+        if (required == requested) return null;
+        return required ? "adoption-manager-handoff-required" : "unsupported-shape";
+    }
+
     public WorkloadAdoptionMember[] Members => members.Select(x => x with { Objects = x.Objects.ToArray() }).ToArray();
 
     public WorkloadAdoptionIntent(WorkloadAdoptionMember[] members)
