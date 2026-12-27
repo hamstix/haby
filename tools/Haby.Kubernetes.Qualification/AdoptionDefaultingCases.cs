@@ -14,6 +14,7 @@ internal static class AdoptionDefaultingCases
     {
         const string name = "adoption-preview";
         var (target, inputs, placement) = Target(scope);
+        Console.WriteLine("API completed adoption-target");
         // Arrange in the existing run-owned namespace. No Pods are needed to
         // exercise server-side defaulting, allocation and immutable identities.
         var deployment = KubernetesJson.Deserialize<V1Deployment>("""
@@ -33,10 +34,15 @@ internal static class AdoptionDefaultingCases
              ]}}]}}
             """);
         var originalDeployment = await client.AppsV1.CreateNamespacedDeploymentAsync(deployment, scope, cancellationToken: token);
+        Console.WriteLine("API completed adoption-deployment");
         var originalService = await client.CoreV1.CreateNamespacedServiceAsync(service, scope, cancellationToken: token);
+        Console.WriteLine("API completed adoption-service");
         var originalIngress = await client.NetworkingV1.CreateNamespacedIngressAsync(ingress, scope, cancellationToken: token);
+        Console.WriteLine("API completed adoption-ingress");
         var observed = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, target, WorkloadAcquisitionMode.AdoptOrCreate, token);
+        Console.WriteLine("API completed adoption-observation");
         var replay = await KubernetesAdoptionPlanning.ObserveAcquisitionAsync(client, target, WorkloadAcquisitionMode.AdoptOrCreate, token);
+        Console.WriteLine("API completed adoption-replay");
         var proof = System.Text.Json.JsonSerializer.Deserialize(observed.Proof.Json, AdoptionProofJson.Default.KubernetesAdoptionProof);
         if (proof is null || replay.Proof != observed.Proof || !replay.Member.Objects.SequenceEqual(observed.Member.Objects) ||
             proof.Objects.Single(x => x.Role == "deployment").Uid != originalDeployment.Metadata.Uid ||

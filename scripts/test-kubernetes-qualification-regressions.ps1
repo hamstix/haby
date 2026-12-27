@@ -893,7 +893,21 @@ foreach($scenario in $scenarios){
                 }
                 if($scenario -eq 'harness-nonzero'){
                     $result.ExitCode=17
-                    $result.Output="PASS named network mixed acquisition and exact assigned IP headless identity and route`nPASS named network conditional update and adopted Service retirement retain Deployment template protected-raw-harness-sentinel"
+                    $result.Output=@(
+                        'PASS F invalid bearer: HTTP 401'
+                        'PASS provider-P01-exact-bearer-identity'
+                        'FAIL provider-P02-bearer-access-only-fixture-TLS'
+                        'PASS provider-P03-exact-mtls-identity protected-raw-harness-sentinel'
+                        'API completed adoption-service'
+                        'API completed adoption-ingress protected-raw-harness-sentinel'
+                        'API failure http 403'
+                        'API failure http 451'
+                        'API failure protected-raw-harness-sentinel 403'
+                        'PASS cleanup ownership'
+                        'PASS namespace absence observed after UID DELETE'
+                        'PASS named network mixed acquisition and exact assigned IP headless identity and route'
+                        'PASS named network conditional update and adopted Service retirement retain Deployment template protected-raw-harness-sentinel'
+                    ) -join "`n"
                     $result.Error='protected-raw-harness-sentinel'
                 }
                 if($scenario -eq 'stock-marker'){$result.ExitCode=1;$result.Error='FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'}
@@ -983,6 +997,11 @@ foreach($scenario in $scenarios){
         if($harnessCalls.Count -ne 1 -or 'Harness exit code: 17' -cnotin $lines -or
             'Harness command elapsed origin: before-process-start-through-output-drain; prebuilt-output' -cnotin $lines -or
             'Diagnostic rehearsal: named-acquired' -cnotin $lines -or 'Diagnostic rehearsal: named-updated' -cin $lines -or
+            'Diagnostic rehearsal: invalid-bearer' -cnotin $lines -or 'Diagnostic rehearsal: provider-P01' -cnotin $lines -or
+            'Diagnostic rehearsal: provider-P02-refused' -cnotin $lines -or 'Diagnostic rehearsal: provider-P03' -cin $lines -or
+            'Diagnostic rehearsal: adoption-service' -cnotin $lines -or 'Diagnostic rehearsal: adoption-ingress' -cin $lines -or
+            'Diagnostic rehearsal: cleanup-owner' -cnotin $lines -or 'Diagnostic rehearsal: namespace-absent' -cnotin $lines -or
+            (@($lines -cmatch '^Diagnostic API failure:') -join '|') -cne 'Diagnostic API failure: http 403' -or
             'Harness: FAIL' -cnotin $lines -or $lines -match 'protected-raw-harness-sentinel' -or
             !$state.Removed -or $state.Volumes -or (Test-Path -LiteralPath $state.Private)){throw 'Nonzero harness exposed output or lost cleanup'}
     }elseif($scenario -in @('success','elapsed-missing','elapsed-malformed','elapsed-out-of-range','harness-timeout')){
