@@ -40,6 +40,29 @@ internal sealed partial class InternalDurableActions
         }
     }
 
+    // Retained members are absent from the write selection. Check the full
+    // held roster against its Applied predecessor before submission and at closure.
+    internal async Task RequireUpdateMaintenanceAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        DurableOperationGraph graph, CancellationToken token)
+    {
+        var document = graph.WorkloadUpdate!.Document;
+        var starts = new Dictionary<Guid, int>();
+        await RequireMaintenanceBaselinesAsync(db, source.DeploymentId, document.BaselineGeneration, document.Members, token, starts);
+        if (starts.Count == 0) return;
+        var inputs = source.Inputs();
+        foreach (var member in document.Members)
+        {
+            if (member.Maintenance is not { StopReference: not null } hold) continue;
+            var subject = new ProviderInput.Workload(ManifestLocalId.Create(member.Component), ManifestLocalId.Create(member.Workload));
+            var provider = await SubmissionProviderAsync(db, inputs.Providers.Entries[subject], token);
+            var contract = inputs.Providers.Declaration.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
+            if (SubmissionDeploymentHandler(graph, subject, string.Empty, h => MatchesSubmission(h, contract, provider)) is not IInternalWorkloadUpdatePlanner planner ||
+                !starts.TryGetValue(member.ManagedIdentity, out var previous) ||
+                member.StartReplicas != (planner.SupersedingReplicas(member.Delta, hold)?.Target ?? previous))
+                throw new InvalidDataException("Stopped Workload Start target differs.");
+        }
+    }
+
     private IInternalActionHandler IdentitySubmissionHandler(string action, Func<IInternalActionHandler, bool> matches)
     {
         var candidates = handlers.Where(h => matches(h) && h.EstablishesIdentity && h.Contract.Action == action).ToArray();

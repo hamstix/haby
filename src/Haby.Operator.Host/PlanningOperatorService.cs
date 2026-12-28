@@ -327,7 +327,7 @@ public sealed partial class ManifestOperatorService
     private async Task<DurablePlanSummary> PlanSummaryAsync(DurablePlan plan, CancellationToken cancellationToken)
     {
         var summary = Summary(plan);
-        summary.WorkloadDescription = await WorkloadSummaryAsync(plan.Inputs, cancellationToken);
+        summary.WorkloadDescription = await WorkloadSummaryAsync(plan.Inputs, plan.Graph, cancellationToken);
         var description = await descriptions.ExecuteAsync(plan, cancellationToken);
         summary.IntendedWork = new PlanDescription
         {

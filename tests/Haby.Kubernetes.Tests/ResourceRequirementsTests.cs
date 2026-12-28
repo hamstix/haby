@@ -309,6 +309,7 @@ public sealed class ResourceRequirementsTests
                 var index = key == "-" ? list.Count : int.Parse(key, System.Globalization.CultureInfo.InvariantCulture);
                 if (op == "test") Assert.True(JsonNode.DeepEquals(list[index], value));
                 else if (op == "remove") list.RemoveAt(index);
+                else if (op == "replace") list[index] = value;
                 else { Assert.Equal("add", op); list.Insert(index, value); }
             }
             else if (op == "test") Assert.True(JsonNode.DeepEquals(parent[key], value));

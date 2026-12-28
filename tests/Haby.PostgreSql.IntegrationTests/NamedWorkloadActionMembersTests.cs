@@ -1695,8 +1695,13 @@ public sealed partial class DurableDeploymentPlanningTests
             {
                 using var input = new StreamReader(context.Request.Body);
                 var patch = JsonNode.Parse(await input.ReadToEndAsync())!.AsArray();
-                var ports = deployment["spec"]!["template"]!["spec"]!["containers"]![0]!["ports"]!.AsArray();
-                Assert.Equal((LabelEdit ? 7 : 6) + 3 * ports.Count, patch.Count);
+                var container = deployment["spec"]!["template"]!["spec"]!["containers"]![0]!;
+                var originalPorts = container["ports"]!.DeepClone();
+                Assert.Equal(LabelEdit ? 7 : 6, patch.Count);
+                var paths = patch.Select(op => op!["path"]!.GetValue<string>()).ToArray();
+                Assert.Distinct(paths);
+                Assert.DoesNotContain(paths, path => path.StartsWith("/spec/template/spec/containers/0/ports", StringComparison.Ordinal));
+                Assert.All(patch.Take(3), op => Assert.Equal("test", (string?)op!["op"]));
                 Assert.Equal("/metadata/uid", (string?)patch[0]!["path"]);
                 Assert.Equal((string?)deployment["metadata"]!["uid"], (string?)patch[0]!["value"]);
                 Assert.Equal("/metadata/resourceVersion", (string?)patch[1]!["path"]);
@@ -1705,9 +1710,10 @@ public sealed partial class DurableDeploymentPlanningTests
                 if (previousImageTemplate is not null) olderImageTemplate = previousImageTemplate;
                 previousImageTemplate = deployment["spec"]!["template"]!.DeepClone();
                 keepOldImageRecipients = true;
-                var container = deployment["spec"]!["template"]!["spec"]!["containers"]![0]!;
+                Assert.True(JsonNode.DeepEquals(container["name"], patch[2]!["value"]));
                 if (!LabelEdit)
                 {
+                    Assert.Equal("add", (string?)patch[3]!["op"]);
                     Assert.Equal("/spec/template/spec/containers/0/image", (string?)patch[3]!["path"]);
                     Assert.Equal(ExpectedUpdatedImage, (string?)patch[3]!["value"]);
                     container["image"] = patch[3]!["value"]!.DeepClone();
@@ -1727,21 +1733,15 @@ public sealed partial class DurableDeploymentPlanningTests
                         }
                         continue;
                     }
-                    if (pathParts[1] == "spec")
-                    {
-                        Assert.Equal(new[] { "", "spec", "template", "spec", "containers", "0", "ports" }, pathParts.Take(7));
-                        var port = ports[int.Parse(pathParts[7], System.Globalization.CultureInfo.InvariantCulture)]!;
-                        Assert.Contains(pathParts[8], new[] { "name", "containerPort", "protocol" });
-                        Assert.Equal(pathParts[8] == "name" ? "test" : "add", (string?)operation["op"]);
-                        Assert.True(JsonNode.DeepEquals(port[pathParts[8]], operation["value"]));
-                        continue;
-                    }
+                    Assert.Equal("add", (string?)operation["op"]);
+                    Assert.Equal(4, pathParts.Length);
                     Assert.Equal("metadata", pathParts[1]);
                     Assert.Equal("annotations", pathParts[2]);
                     var annotation = pathParts[3].Replace("~1", "/", StringComparison.Ordinal);
                     Assert.Contains(annotation, new[] { DeploymentIntents.OperationKey, DeploymentIntents.GenerationKey });
                     deployment["metadata"]!["annotations"]![annotation] = operation["value"]!.DeepClone();
                 }
+                Assert.True(JsonNode.DeepEquals(originalPorts, container["ports"]));
                 Assert.InRange(Writes[path], 1, LabelEdit ? 4 : ExpectedImageUpdates);
                 Writes[path]++;
                 deployment["metadata"]!["resourceVersion"] = Writes[path].ToString(System.Globalization.CultureInfo.InvariantCulture);

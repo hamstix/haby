@@ -326,9 +326,12 @@ internal static class DeploymentObjects
                 else Add("add", parent + "/" + field + "/-", value);
             }
         }
+        DeploymentPodInputs.PatchEnvironment(containers[index]!, old.PodInputs, target.PodInputs, $"/spec/template/spec/containers/{index}/env", Add);
         if (old.Image != target.Image) Add("add", $"/spec/template/spec/containers/{index}/image", JsonValue.Create(target.Image));
-        DeploymentResources.Patch(containers[index]!, old.Resources, target.Resources, $"/spec/template/spec/containers/{index}/resources", Add);
-        DeploymentPortsAndProbes.Patch(containers[index]!, old, target, $"/spec/template/spec/containers/{index}", Add);
+        if (i.AdoptsObject || old.Resources != target.Resources)
+            DeploymentResources.Patch(containers[index]!, old.Resources, target.Resources, $"/spec/template/spec/containers/{index}/resources", i.AdoptsObject, Add);
+        if (i.AdoptsObject || old.Probes != target.Probes || !old.Ports.SequenceEqual(target.Ports))
+            DeploymentPortsAndProbes.Patch(containers[index]!, old, target, $"/spec/template/spec/containers/{index}", i.AdoptsObject, Add);
         if (old.Replicas != target.Replicas) Add("add", "/spec/replicas", JsonValue.Create(target.Replicas));
         if (old.MinReadySeconds != target.MinReadySeconds) Add("add", "/spec/minReadySeconds", JsonValue.Create(target.MinReadySeconds));
         if (old.ProgressDeadlineSeconds != target.ProgressDeadlineSeconds) Add("add", "/spec/progressDeadlineSeconds", JsonValue.Create(target.ProgressDeadlineSeconds));
@@ -408,6 +411,7 @@ internal static class DeploymentObjects
             foreach (var key in before.Labels.Keys.Where(key => intent.Target.Selection?.Labels.ContainsKey(key) != true))
                 Need(At(obj, "metadata", "labels", key) is null && (At(obj, "spec", "selector", "matchLabels", key) is not null ||
                     At(obj, "spec", "template", "metadata", "labels", key) is null), "removed-label-present");
+        DeploymentPodInputs.RemovedEnvironment(main, previous.PodInputs, intent.Target.PodInputs);
         DeploymentResources.Removed(main, previous.Resources, intent.Target.Resources);
         DeploymentPortsAndProbes.Removed(main, previous, intent.Target);
         var nodes = At(obj, "spec", "template", "spec", "nodeSelector")?.AsObject();

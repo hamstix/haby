@@ -16,6 +16,28 @@ internal sealed record DeploymentImageUpdateDocument(int Version, string Classif
 internal static class DeploymentImageUpdate
 {
     internal const string Format = "haby.kubernetes.deployment-image-update/v1";
+    // UpdateReceipt reconstructs and compares the entire frozen delta before preparation.
+    internal static bool SupersedesScale(InternalUpdatePreparation? update) =>
+        update is { Correction: null, Replacement: null, Maintenance: { StopReference: null, EffectiveReplicas: > 0 } scale } &&
+        SupersedingReplicas(update.Delta, scale) is not null;
+
+    internal static CorrectiveReplicaDelta? SupersedingReplicas(DurableActionPayload payload, WorkloadMaintenanceBaseline scale)
+    {
+        if (payload.Format == Format &&
+            JsonSerializer.Deserialize(payload.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument) is { Version: 1 } delta &&
+            delta.Maintenance == scale && delta.Uid == scale.Uid &&
+            (delta.Replicas is null || CorrectiveReplicaDelta.IsValid(delta.Replicas.Previous, delta.Replicas.Target)))
+            return delta.Replicas;
+        if (scale.StopReference is not null) throw new InvalidDataException("Stopped Deployment delta differs.");
+        return null;
+    }
+
+    internal static string Classify(string previousImage, string targetImage, CorrectiveReplicaDelta? replicas,
+        CorrectiveMinReadySecondsDelta? minReady, CorrectiveRolloutSecondsDelta? rollout) =>
+        previousImage != targetImage ? "ImageChanged" :
+        replicas is not null ? "ReplicaChanged" : minReady is not null ? "MinReadySecondsChanged" :
+        rollout is not null ? "RolloutSecondsChanged" : "UnchangedImage";
+
     internal static DeploymentImageUpdateDocument Capture(InternalActionContext previous,
         DurablePlanningInputs target, string targetVersion, string intentJson, string receiptJson, int remaining = 256,
         DurablePlanningInputs? applied = null)
@@ -50,7 +72,7 @@ internal static class DeploymentImageUpdate
             else if (!(old.Declaration.Services is not null && next.Declaration.Services is not null && old.ImageReference == next.ImageReference &&
                 WorkloadUpdateInputs.SameApartFromNamedNetwork(previous.Inputs, target)) &&
                 !WorkloadUpdateInputs.Same(comparison, target) &&
-                (old.ImageReference != next.ImageReference || !WorkloadUpdateInputs.SameApartFromLabels(comparison, target)) &&
+                !WorkloadUpdateInputs.SameApartFromDeploymentSettings(comparison, target) &&
                 (previous.ApplicationVersion != targetVersion || old.ImageReference != next.ImageReference ||
                  !WorkloadUpdateInputs.ParameterConfigurationChanged(previous.Inputs, target) &&
                  !WorkloadUpdateInputs.ProfileConfigurationChanged(previous.Inputs, target) &&
@@ -71,7 +93,8 @@ internal static class DeploymentImageUpdate
                     ? InternalDeploymentAction.AdoptionIntent(previous, old, receipt.Projection.Runtime)
                     : DeploymentIntents.PrepareWithSelection(old, intent.Owner, intent.ManagedWorkload,
                         intent.TargetGeneration, intent.Operation, previousReceipt, receipt.Projection.Runtime,
-                        InternalDeploymentAction.SelectedDocumentDelta(previous), retainedDependencies: previous.RetainedAdoption is not null, maintenance: previous.Update?.Maintenance);
+                        InternalDeploymentAction.SelectedDocumentDelta(previous), retainedDependencies: previous.RetainedAdoption is not null, maintenance: previous.Update?.Maintenance,
+                        supersedesScale: SupersedesScale(previous.Update));
                 if (DeploymentIntents.Encode(expected) != intentJson) throw new InvalidDataException("Original Deployment proof mismatch.");
             }
             if (intent.Owner.ToString() != previous.Key.DeploymentId.ToString() || intent.TargetGeneration != previous.Key.Generation.Value ||
@@ -85,11 +108,23 @@ internal static class DeploymentImageUpdate
                     receipt.Projection.Selection?.Selector is not { } installed || !requested.SequenceEqual(installed)))
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.ImmutableSelectorMismatch);
             if (unsupported) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
-            var classification = old.ImageReference != next.ImageReference ? "ImageChanged" : "UnchangedImage";
+            // Legacy Services expose every declared port. Named Services retain their
+            // own public port and follow the same target name and protocol.
+            if (old.Declaration.Services is null && old.Services.Length != 0 &&
+                    (old.Ports.Count != next.Ports.Count || old.Ports.Any(pair => next.Ports.GetValueOrDefault(pair.Key) != pair.Value)) ||
+                old.Declaration.Services is not null && old.Services.Any(service => service.Ports.Values.Any(port =>
+                    next.Ports.TryGetValue(port.TargetPort, out var updated) && updated.Protocol != old.Ports[port.TargetPort].Protocol)))
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+            var replicas = CaptureReplicas(old, next);
+            var minReady = CaptureMinReadySeconds(old, next);
+            var rollout = CaptureRolloutSeconds(old, next);
+            var classification = Classify(old.ImageReference, next.ImageReference, replicas, minReady, rollout);
             var maintenance = previous.MaintenanceTarget;
+            if (maintenance is { StopReference: null, EffectiveReplicas: 0 } && replicas is not null)
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
             if (maintenance is not null && (!maintenance.Valid || maintenance.Uid != receipt.Uid))
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
-            return new(1, classification, old.ImageReference, next.ImageReference, receipt.Uid, intentJson, receiptJson, Maintenance: maintenance);
+            return new(1, classification, old.ImageReference, next.ImageReference, receipt.Uid, intentJson, receiptJson, replicas, minReady, rollout, maintenance);
         }
         catch (Exception exception) when (exception is WorkloadContractException or JsonException) { throw new InvalidDataException("Deployment update shape or proof refused."); }
     }
@@ -162,9 +197,7 @@ internal static class DeploymentImageUpdate
             rollout is not null && (!CorrectiveRolloutSecondsDelta.IsValid(rollout.Previous, rollout.Target) ||
                 rollout.Previous <= before.MinReadySeconds || rollout.Target <= after.MinReadySeconds))
             throw new InvalidDataException("Corrective physical scalar delta differs.");
-        var classification = before.Image != after.Image ? "ImageChanged" :
-            replicas is not null ? "ReplicaChanged" : minReady is not null ? "MinReadySecondsChanged" :
-            rollout is not null ? "RolloutSecondsChanged" : "UnchangedImage";
+        var classification = Classify(before.Image, after.Image, replicas, minReady, rollout);
         var delta = Payload(new(1, classification, before.Image, after.Image, receipt.Uid, physical.Intent, physical.Receipt, replicas, minReady, rollout, maintenance));
         var owned = before.Runtime is null && intent.ExpectedUid is null && !intent.AdoptsObject && !adoptedTarget ? null :
             new InternalObjectConfirmation("deployment", "haby.kubernetes.deployment-receipt/v4", 4, physical.Receipt, receipt.Uid);
@@ -183,9 +216,22 @@ internal static class DeploymentImageUpdate
             AdoptedSelector = intent.Target.AdoptedSelector,
             AdoptedAccount = intent.Target.AdoptedAccount
         };
+        if (DeploymentResources.Same(expectedTarget.Resources, intent.Target.Resources))
+            expectedTarget = expectedTarget with { Resources = intent.Target.Resources };
         // Only the transition that wrote this action authenticates its replica
         // override. A later Stop, Start or Scale changes the next target.
-        if (intent.StopReference != fact.Maintenance?.StopReference) return false;
+        if (intent.StopReference != fact.Maintenance?.StopReference ||
+            fact.WrittenScaleSuperseded && fact.Maintenance is not { EffectiveReplicas: > 0, StopReference: null }) return false;
+        if (fact.RetainedReplicas is { } bridge)
+        {
+            if (fact.RetainedScale is not { } retained || !retained.Valid ||
+                retained.Request != bridge.Request || retained.Generation < intent.TargetGeneration &&
+                (fact.WrittenScaleSuperseded || retained != fact.Maintenance) ||
+                retained.Uid != DeploymentIntents.DecodeReceipt(receiptJson).Uid || retained.StopReference is null && retained.EffectiveReplicas != expectedTarget.Replicas)
+                return false;
+            expectedTarget = expectedTarget with { Replicas = bridge.OriginalDeclared };
+        }
+        else if (fact.RetainedScale is not null) return false;
         if (fact.Maintenance is { } maintenance)
         {
             var receipt = DeploymentIntents.DecodeReceipt(receiptJson);
@@ -193,9 +239,9 @@ internal static class DeploymentImageUpdate
             if (!maintenance.Valid || maintenance.Generation >= intent.TargetGeneration ||
                 (count == 0) != (maintenance.StopReference is not null) || intent.PreviousSuspended != (count == 0) ||
                 intent.AdoptsObject || intent.ExpectedUid != maintenance.Uid || intent.LastConfirmed?.Replicas != count ||
-                intent.Target.Replicas != count || receipt.Uid != maintenance.Uid || receipt.StopReference != maintenance.StopReference ||
+                count == 0 && intent.Target.Replicas != 0 || receipt.Uid != maintenance.Uid || receipt.StopReference != maintenance.StopReference ||
                 DeploymentIntents.Encode(intent with { Target = receipt.Projection }) != intentJson) return false;
-            expectedTarget = expectedTarget with { Replicas = count };
+            if (!fact.WrittenScaleSuperseded) expectedTarget = expectedTarget with { Replicas = count };
         }
         return intent.Owner.ToString() == context.Key.DeploymentId.ToString() && intent.TargetGeneration == context.Key.Generation.Value &&
             intent.Operation == context.Marker && intent.ManagedWorkload == context.ManagedIdentity &&

@@ -11,6 +11,8 @@ internal interface IInternalWorkloadUpdatePlanner
     DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt);
     DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt, DurablePlanningInputs? applied) =>
         applied is null ? CaptureUpdate(previous, target, targetVersion, intent, receipt) : throw new InvalidDataException("Retained companion baseline unavailable.");
+    CorrectiveReplicaDelta? SupersedingReplicas(DurableActionPayload delta, WorkloadMaintenanceBaseline scale) => null;
+    bool SameDeploymentSettings(InternalActionContext previous, DurablePlanningInputs target, string targetVersion) => false;
     bool CanRetainDelivery(InternalActionContext previous, DurablePlanningInputs target, string targetVersion,
         string receipt, InternalPreparedRuntime runtime) => false;
     bool ChangesLabels(InternalActionContext deployment, DurablePlanningInputs target, string targetVersion) => false;
@@ -44,6 +46,10 @@ internal sealed record WorkloadUpdateMember(string Component, string Workload, G
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? OriginGeneration { get; init; }
 
+    // Only when neither the direct Applied baseline nor a correction pins the retained writer.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RetainedOriginFingerprint { get; init; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public WorkloadConfirmedExisting? ConfirmedExisting { get; init; }
 
@@ -55,11 +61,25 @@ internal sealed record WorkloadUpdateMember(string Component, string Workload, G
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public WorkloadMaintenanceBaseline? Maintenance { get; init; }
 
+    // Only the protected Applied member can change the next explicit Start.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? StartReplicas { get; init; }
+
     // Only the request that authorized the original physical write, independent
     // of the current target above. Retaining delivery alone never carries it.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? RetainedMaintenanceRequest { get; init; }
+
+    // Only the original write can establish that it superseded its preimage's scale.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool WrittenScaleSuperseded { get; init; }
+
+    // A changed declaration can already match live replicas. Preserve the link
+    // to that separate observation without changing the prior action's receipt.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public RetainedReplicaDeclaration? RetainedReplicas { get; init; }
 }
+internal sealed record RetainedReplicaDeclaration(Guid Request, int OriginalDeclared);
 internal enum WorkloadCompanionTransition { Update, Acquire, Retire }
 internal sealed record WorkloadCompanionUpdate(string Member, WorkloadUpdateObject? Previous, DurableActionPayload Delta)
 {
@@ -177,7 +197,14 @@ internal sealed class WorkloadUpdateInventory
             document.Members.Any(x => x.ManagedIdentity == Guid.Empty || x.Attempt == Guid.Empty || x.Delta is null || x.PrepareDocuments is null ||
                 (x.RetainsDeployment || x.RetainsDelivery) && x.PrepareDocuments.Length != 0 ||
                 x.RetainsDeployment && x.RetainsDelivery ||
+                (x.RetainsDeployment && x.OriginGeneration is not null && x.ConfirmedExisting is null
+                    ? !ValidFingerprint(x.RetainedOriginFingerprint!) : x.RetainedOriginFingerprint is not null) ||
+                x.WrittenScaleSuperseded && (x.RetainsDeployment ? x.RetainedMaintenanceRequest is null :
+                    x.Maintenance is not { StopReference: null, EffectiveReplicas: > 0 } || document.ReplacedDesiredGeneration is not null) ||
+                x.RetainedReplicas is { } bridge && (!x.RetainsDeployment || bridge.Request == Guid.Empty || bridge.OriginalDeclared is < 1 or > 10000) ||
                 x.RetainedMaintenanceRequest is { } request && (request == Guid.Empty || !x.RetainsDeployment) ||
+                (x.StartReplicas is not null) != (x.Maintenance?.StopReference is not null) ||
+                x.StartReplicas is < 0 or > 10000 ||
                 x.Maintenance is { } maintenance && (!maintenance.Valid || document.Applied is not { Kind: WorkloadAppliedBaselineKind.Workload } || maintenance.Generation > document.BaselineGeneration) ||
                 x.CurrentCompanions is { } current && (x.RetainsDeployment || current.Length > 16 ||
                     current.Any(item => item.ManagedIdentity != x.ManagedIdentity || item.Retired || !item.Role.StartsWith("adopted-", StringComparison.Ordinal) ||

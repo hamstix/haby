@@ -36,7 +36,7 @@ internal static class ConfiguredDeploymentCases
             (!progress.HasAppliedGeneration || progress.AppliedGeneration < request.Generation);
     }
 
-    internal static async Task Run(Kubernetes admin, Uri api, string directory, ConfiguredLifecycle lifetime, PostgreSqlFixture? fixture = null, bool focusedUpdate = false, bool historyOnly = false, bool documentOnly = false, bool replacementOnly = false)
+    internal static async Task Run(Kubernetes admin, Uri api, string directory, ConfiguredLifecycle lifetime, PostgreSqlFixture? fixture = null, bool focusedUpdate = false, bool historyOnly = false, bool documentOnly = false, bool replacementOnly = false, bool settingsOnly = false)
     {
         var token = lifetime.Functional.Token;
         var hostAddress = IPAddress.Parse((await File.ReadAllTextAsync(Path.Combine(directory, "pod-host-address"), token)).Trim());
@@ -93,6 +93,13 @@ internal static class ConfiguredDeploymentCases
                     (scope, exact, cancellation) => KubernetesClientFactory.CreateFixture(new(new(scope.ToString(), binding.InstanceId.ToString(), binding.RevisionNumber.Value,
                         KubernetesProviderConfigurationCodec.Implementation), exact.Endpoint, exact.ServerCaPem, exact.BearerToken, exact.ClientCertificate, exact.ClientPrivateKey), store, [], cancellation))
                     .CheckTypedAsync(new(environment, binding.InstanceId, binding.RevisionNumber), configuration, ct);
+            if (settingsOnly)
+            {
+                await new ReplacementAcceptance(admin, directory, image, lifetime, postgres, delivery, certificatePath, port)
+                    .RunSettingsAsync(Configuration, Preflight, ConfigurationJson(delivery));
+                lifetime.Functional.Complete();
+                return;
+            }
             if (replacementOnly)
             {
                 await new ReplacementAcceptance(admin, directory, image, lifetime, postgres, delivery, certificatePath, port)

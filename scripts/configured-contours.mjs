@@ -29,6 +29,16 @@ const member = mode => `contours/${mode}.txt`;
 const check = (condition, name) => { if (!condition) throw new Error(`Invalid configured contour: ${name}.`); };
 const count = (lines, expected) => lines.filter(line => line === expected).length;
 
+const settingsReceipts = [
+  'Q422 adopted Deployment and Service verified',
+  'Q422 original Pod delivery verified',
+  'Q422 Plan and Commit verified in-place delivery reuse',
+  'Q422 lost PATCH reply recovered after restart with one write',
+  'Q422 distinct retained and new Pods verified unchanged delivery',
+  'Q422 Applied with unchanged Deployment template and Service',
+  'Q422 namespace and owned catalog cleanup verified',
+];
+
 const replacementReceipts = [
   'Q459 fresh startup settings mounts and both routes verified',
   'Q459 replacement committed exact scoped approval',
@@ -64,6 +74,12 @@ export function verifyConfiguredContours(files, plan, source, runId, attempt) {
       count(lines, 'Run-owned private directory removed.') === 1 &&
       lines.filter(line => /^Run-owned container and [0-9]+ anonymous volumes absent\.$/.test(line)).length === 1 &&
       !lines.some(line => /^(?:FAIL |Harness: FAIL|Failure:|.*cleanup: FAIL|.*stop: FAIL|Evidence write: FAIL)/.test(line)), mode);
+    const settings = directTarget && mode === 'update' ? settingsReceipts : [];
+    const cleanup = lines.indexOf('PASS configured-owned-catalog-cleanup');
+    check(lines.filter(line => line.startsWith('Q422')).join('\n') === settings.join('\n') &&
+      (!settings.length || lines.findIndex(line => line.startsWith('PASS configured-U12-')) < cleanup) &&
+      settings.every(line => cleanup < lines.indexOf(line) && lines.indexOf('Diagnostic workload: valid') < lines.indexOf(line) &&
+        lines.indexOf(line) < lines.indexOf('Harness: PASS')), mode);
     const expectedReplacement = directTarget && mode === 'staged' ? replacementReceipts : [];
     check(lines.filter(line => line.startsWith('Q459')).join('\n') === expectedReplacement.join('\n') &&
       expectedReplacement.every(line => lines.indexOf('Staged harness exit code: 0') < lines.indexOf(line) &&

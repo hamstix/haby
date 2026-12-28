@@ -55,6 +55,45 @@ public sealed record DeploymentPodInputs(ImmutableSortedDictionary<string, Envir
             if (values.Length > 0) location[field] = new JsonArray(values);
     }
 
+    internal static void PatchEnvironment(JsonNode main, DeploymentPodInputs? before, DeploymentPodInputs? after,
+        string path, Action<string, string, JsonNode?> add)
+    {
+        var old = before?.Environment ?? ImmutableSortedDictionary<string, EnvironmentValue>.Empty;
+        var target = after?.Environment ?? ImmutableSortedDictionary<string, EnvironmentValue>.Empty;
+        if (old.SequenceEqual(target)) return;
+        var entries = EnvironmentEntries(main);
+        var indexes = Enumerable.Range(0, entries.Count).ToDictionary(n => String(entries[n]!, "name")!, StringComparer.Ordinal);
+        var added = target.Keys.Except(old.Keys, StringComparer.Ordinal).ToArray();
+        Need(!added.Any(indexes.ContainsKey), "env-collision");
+        foreach (var (key, value) in old)
+        {
+            if (target.TryGetValue(key, out var replacement) && replacement == value) continue;
+            var entry = $"{path}/{indexes[key]}";
+            add("test", entry + "/name", JsonValue.Create(key));
+            if (replacement is not null) add("replace", entry, EnvironmentEntry(key, replacement));
+        }
+        foreach (var index in old.Keys.Except(target.Keys, StringComparer.Ordinal).Select(key => indexes[key]).OrderDescending())
+            add("remove", $"{path}/{index}", null);
+        if (main["env"] is null && added.Length != 0) add("add", path, new JsonArray());
+        foreach (var key in added) add("add", path + "/-", EnvironmentEntry(key, target[key]));
+    }
+
+    internal static void RemovedEnvironment(JsonNode main, DeploymentPodInputs? before, DeploymentPodInputs? after)
+    {
+        if (before is null) return;
+        foreach (var key in before.Environment.Keys.Except(after?.Environment.Keys ?? [], StringComparer.Ordinal))
+            Need(!EnvironmentEntries(main).Any(item => String(item!, "name") == key), "removed-env-present");
+    }
+
+    private static JsonArray EnvironmentEntries(JsonNode main)
+    {
+        Need(main["env"] is null or JsonArray, "env-shape");
+        var entries = main["env"]?.AsArray() ?? [];
+        Need(entries.All(entry => entry is JsonObject && !string.IsNullOrEmpty(String(entry, "name"))) &&
+            entries.Select(entry => String(entry!, "name")).Distinct(StringComparer.Ordinal).Count() == entries.Count, "env-identity");
+        return entries;
+    }
+
     internal static void Matches(JsonNode pod, JsonNode container, DeploymentPodInputs inputs)
     {
         foreach (var (location, field, key, values) in Entries(pod, container, inputs))

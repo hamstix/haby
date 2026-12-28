@@ -14,6 +14,46 @@ namespace Haby.Kubernetes.Tests;
 public sealed class ConfiguredUpdateTests
 {
     [Fact]
+    public void Scalar_update_never_rewrites_unchanged_owned_container_fields()
+    {
+        var original = ConfiguredDeploymentTests.Intent();
+        var prior = original with
+        {
+            Target = original.Target with
+            {
+                Resources = new(new("500m", "128Mi"), new("1", "256Mi")),
+                Ports = original.Target.Ports.SetItem("web", new(8080, "TCP")),
+                Probes = new(null, null, new("web", null, null, 0, 10, 1, 1, 3))
+            }
+        };
+        var current = KernelTests.Object(prior);
+        var next = prior with
+        {
+            ExpectedUid = "saved-uid",
+            LastConfirmed = prior.Target,
+            TargetGeneration = 2,
+            Operation = Guid.NewGuid(),
+            Target = prior.Target with { Replicas = 2 }
+        };
+        var patch = DeploymentObjects.Patch(current, next);
+        var writes = patch.Where(x => x!["op"]!.GetValue<string>() != "test").Select(x => x!["path"]!.GetValue<string>());
+        Assert.Equal(["/spec/replicas"], writes.Where(path => path.StartsWith("/spec/", StringComparison.Ordinal)));
+        var changed = next with
+        {
+            Target = next.Target with
+            {
+                Resources = new(new("750m", "128Mi"), new("1", "256Mi")),
+                Probes = new(null, null, next.Target.Probes.Readiness! with { TimeoutSeconds = 2 })
+            }
+        };
+        var edits = DeploymentObjects.Patch(current, changed).Where(op => op!["op"]!.GetValue<string>() != "test")
+            .Select(op => op!["path"]!.GetValue<string>()).Where(path => path.StartsWith("/spec/template/", StringComparison.Ordinal));
+        Assert.Equal(["/spec/template/spec/containers/0/resources/requests/cpu", "/spec/template/spec/containers/0/readinessProbe"], edits);
+        current["spec"]!["template"]!["spec"]!["containers"]![0]!["ports"]![0]!["containerPort"] = 9000;
+        Assert.Throws<Haby.Kubernetes.Contracts.WorkloadContractException>(() => DeploymentObjects.Patch(current, next));
+    }
+
+    [Fact]
     public async Task Configured_patch_sdk_wire_preserves_test_values_and_server_compatible_bootstrap_encoding()
     {
         var previous = ConfiguredDeploymentTests.Intent();

@@ -44,6 +44,30 @@ internal static class DirectMigrationObservationControls
         if (PostgreSqlPairImportTests.MigrationWaitEvidence(wait, "") != "return other other 1 1 1 missing multiple none")
             throw new InvalidOperationException("Migration Wait multiple-member fallback differs.");
         Console.WriteLine("PASS configured migration Wait producer controls: 3 deterministic cases");
+        var request = new GenerationWaitRequest { Generation = 1, RequestId = "initial" };
+        var conflict = new GenerationReadinessReply
+        {
+            Outcome = "observed",
+            Stop = "Complete",
+            RequestId = request.RequestId,
+            SubmittedId = "submitted",
+            Total = 1,
+            Members = { new GenerationReadinessMember { Subject = "Workload/worker/main", Outcome = "Conflict", Code = "owned-state-conflict" } }
+        };
+        if (!PostgreSqlPairImportTests.LaterConflict(request, conflict, "submitted") ||
+            PostgreSqlPairImportTests.LaterConflict(request, conflict, "other"))
+            throw new InvalidOperationException("Migration snapshot checkpoint differs.");
+        foreach (var change in new Action<GenerationReadinessReply>[]
+        {
+            r => r.Replayed = true, r => r.RequestId = "other", r => r.Members[0].Temporary = true,
+            r => r.Members[0].Code = "other", r => r.Members[0].Subject = "other", r => r.Members.Add(r.Members[0].Clone())
+        })
+        {
+            var other = conflict.Clone();
+            change(other);
+            if (PostgreSqlPairImportTests.LaterConflict(request, other, "submitted"))
+                throw new InvalidOperationException("Migration snapshot trigger broadened.");
+        }
         CheckMigrationCompletion();
         CheckOldImageReadiness();
         CheckPureStagedLifecycle();

@@ -190,6 +190,23 @@ public sealed partial class CliLoopbackTests
         Assert.Throws<InvalidDataException>(() => GenerationCompletionWire.NextAction("unknown"));
         foreach (var reason in RetirementReasons)
             Assert.Throws<InvalidDataException>(() => GenerationCompletionWire.Validate(true, false, true, true, Guid.NewGuid().ToString("D"), 7, reason));
+        var stopped = new GenerationReadinessReply
+        {
+            Outcome = "observed",
+            Stop = "Complete",
+            SubmittedId = value.SubmittedId,
+            SavedReadyId = value.SavedReadyId,
+            CurrentApplied = true,
+            OriginalRequestApplied = true,
+            AppliedGeneration = 3,
+            RetirementCompleted = true,
+            RetirementId = Guid.NewGuid().ToString(),
+            CompletionReason = "applied-suspended"
+        };
+        Assert.Throws<InvalidDataException>(() => ObservationPresentation.Exit(false, stopped));
+        Assert.Contains("Applied Start target", GenerationCompletionWire.NextAction("applied-suspended"));
+        stopped.RetainedWorkloads = 1;
+        Assert.Equal(CliApplication.Success, ObservationPresentation.Exit(false, stopped));
         value.Total = 1; value.Replayed = true;
         Assert.Throws<InvalidDataException>(() => ObservationPresentation.Exit(false, value));
     }

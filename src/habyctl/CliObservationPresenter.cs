@@ -21,7 +21,7 @@ internal static class ObservationPresentation
             value.Members.Select(x => x.Subject).Distinct(StringComparer.Ordinal).Count() != value.Members.Count ||
             value.Members.Any(x => x.Budget is not ("Active" or "Expired") || x.Outcome is not ("Ready" or "Suspended" or "Pending" or "Conflict" or "Unavailable" or "Refused" or "NotSubmitted" or "NotObserved") ||
                 x.Code.Length is < 1 or > 128 || x.Code.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '.')) || x.Temporary && x.Outcome != "Unavailable") ||
-            value.CompletionReason == "applied-suspended" && (!value.Members.Any(member => member.Outcome == "Suspended") || value.Members.Any(member => member.Outcome is not ("Ready" or "Suspended") || !member.HasAttemptId || !member.HasDeadlineUtc)) ||
+            value.CompletionReason == "applied-suspended" && (value.RetainedWorkloads == 0 && !value.Members.Any(member => member.Outcome == "Suspended") || value.Members.Any(member => member.Outcome is not ("Ready" or "Suspended") || !member.HasAttemptId || !member.HasDeadlineUtc)) ||
             value.CompletionReason == "applied-with-inactive-workload" && (value.RetainedWorkloads == 0 || value.Members.Any(member => member.Outcome is not ("Ready" or "Suspended") || !member.HasAttemptId || !member.HasDeadlineUtc)) ||
             value.Replayed && value.CurrentReady || value.CurrentReady && (value.Members.Count + value.RetainedWorkloads == 0 ||
                 value.Members.Any(x => x.Outcome != "Ready" || !x.HasAttemptId || !x.HasDeadlineUtc)))

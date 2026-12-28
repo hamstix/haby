@@ -29,7 +29,7 @@ internal interface IInternalWorkloadMaintenance
     ValueTask<WorkloadMaintenanceResult> ExecuteMaintenanceAsync(InternalActionContext origin, string intent, string receipt,
         WorkloadMaintenanceEffect effect, CancellationToken token);
     ValueTask<WorkloadMaintenanceResult> ObserveMaintenanceAsync(InternalActionContext origin, string intent, string receipt,
-        WorkloadMaintenanceEffect effect, CancellationToken token);
+        WorkloadMaintenanceEffect effect, CancellationToken token, IReadinessReadAdmission? dependencyReads = null);
 }
 
 internal sealed record WorkloadMaintenanceSelection(EnvironmentId Environment, Haby.Domain.ApplicationId Application, ManifestLocalId? Component,

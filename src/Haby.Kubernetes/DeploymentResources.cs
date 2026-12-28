@@ -47,6 +47,18 @@ internal static class DeploymentResources
         return dimension == "cpu" ? quantities?.Cpu : quantities?.Memory;
     }
 
+    internal static bool Same(ResourceRequirements? previous, ResourceRequirements? target)
+    {
+        foreach (var group in Groups)
+            foreach (var dimension in Dimensions)
+            {
+                var old = Input(previous, group, dimension);
+                var next = Input(target, group, dimension);
+                if (old != next && (old is null || !Equivalent(old, next))) return false;
+            }
+        return true;
+    }
+
     private static JsonObject? Observed(JsonNode main)
     {
         Need(main["resources"] is null or JsonObject, "resource-shape");
@@ -97,7 +109,7 @@ internal static class DeploymentResources
     }
 
     internal static void Patch(JsonNode main, ResourceRequirements? previous, ResourceRequirements? target,
-        string path, Action<string, string, JsonNode?> add)
+        string path, bool adopting, Action<string, string, JsonNode?> add)
     {
         var observed = Observed(main);
         if (observed is null && target is not null) add("add", path, new JsonObject());
@@ -115,6 +127,7 @@ internal static class DeploymentResources
                 Need(old is not null || next is null || !present, "resource-collision");
                 if (group == "requests" && old is null && next is null && present && Input(target, "limits", dimension) is { } limit)
                     Need(live is JsonValue text && text.TryGetValue<string>(out var quantity) && Equivalent(limit, quantity), "resource-collision");
+                if (!adopting && old is not null && next is not null && Equivalent(old, next)) continue;
                 var leaf = path + "/" + group + "/" + dimension;
                 if (Input(target, group, dimension) is { } value) add("add", leaf, JsonValue.Create(value));
                 else if (old is not null && live is not null) add("remove", leaf, null);

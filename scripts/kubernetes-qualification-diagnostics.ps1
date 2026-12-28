@@ -1,4 +1,26 @@
 # This channel accepts only fixed progress IDs and bounded monotonic managed elapsed milliseconds.
+function Assert-SettingsEvidence($result,[Collections.Generic.List[string]]$record) {
+    $expected=@(
+        'Q422 adopted Deployment and Service verified'
+        'Q422 original Pod delivery verified'
+        'Q422 Plan and Commit verified in-place delivery reuse'
+        'Q422 lost PATCH reply recovered after restart with one write'
+        'Q422 distinct retained and new Pods verified unchanged delivery'
+        'Q422 Applied with unchanged Deployment template and Service'
+        'Q422 namespace and owned catalog cleanup verified'
+    )
+    if($result.Output -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($result.Output) -gt 1048576){
+        throw 'Settings evidence unavailable.'
+    }
+    $lines=@($result.Output -split "\r?\n" | Where-Object { $_ -clike 'Q422*' })
+    if($result.ExitCode -isnot [int] -or $result.ExitCode -ne 0 -or ($lines -join "`n") -cne ($expected -join "`n")){
+        $phase=@($lines -cmatch '^Q422 failure (Setup|Baseline|Adopt|Wait|Identity|Delivery|Plan|Commit|Patch|Resume|Cleanup) (Cancelled|Rpc|Api|Transport|Proof|Other)$')
+        if($phase.Count -eq 1){$record.Add($phase[0])}
+        throw 'Settings qualification incomplete.'
+    }
+    foreach($line in $expected){$record.Add($line)}
+}
+
 function Get-QualificationJournalPath([string]$PrivateDirectory) {
     $directory=[IO.Path]::GetFullPath($PrivateDirectory)
     $parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)

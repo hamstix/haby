@@ -46,6 +46,17 @@ internal sealed partial class InternalDurableActions
         }
     }
 
+    private sealed class DependencyReads(int remaining) : IReadinessReadAdmission
+    {
+        internal int Remaining => remaining;
+        public ValueTask<RolloutObservation> RunAsync(Func<CancellationToken, ValueTask<RolloutObservation>> read, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (Interlocked.Decrement(ref remaining) < 0) throw new RolloutBatchExhaustedException();
+            return read(token);
+        }
+    }
+
     private async Task<RolloutResult> CompleteUpdateAsync(ObservationCall call, RolloutResult result,
         RolloutOptions rollout, RecipientObservationOptions options, CancellationToken token)
     {
@@ -79,16 +90,25 @@ internal sealed partial class InternalDurableActions
             observations.Add(new(member.Subject, observed));
         }
         var inactive = UpdateRetirementCompletion.InactiveRetainedWorkloads(source);
-        foreach (var member in inactive)
+        var matchedScales = graph.WorkloadUpdate!.Document.Members.Where(member => member.RetainsDeployment &&
+            (member.Maintenance?.StopReference is not null ||
+                member.Maintenance is { StopReference: null, EffectiveReplicas: > 0 } scale && member.RetainedReplicas?.Request == scale.Request));
+        foreach (var member in inactive.Concat(matchedScales))
         {
-            const int inactiveObservationCalls = 7;
-            if (remainingCalls < inactiveObservationCalls)
+            const int maintenanceObservationCalls = 7;
+            if (remainingCalls < maintenanceObservationCalls)
                 return await CloseUpdateAsync(result with { Ready = false, CompletionReason = "recipient-evidence-incomplete" });
-            remainingCalls -= inactiveObservationCalls;
+            var admission = new DependencyReads(remainingCalls - maintenanceObservationCalls);
             using var read = CancellationTokenSource.CreateLinkedTokenSource(token);
             read.CancelAfter(TimeSpan.FromMilliseconds(rollout.ReadTimeoutMilliseconds));
-            if (!await VerifyInactiveRetainedWorkloadAsync(source, member, read.Token))
-                return await CloseUpdateAsync(result with { Ready = false, CompletionReason = "recipient-evidence-incomplete" });
+            try
+            {
+                if (!await VerifyRetainedMaintenanceAsync(source, member, admission, read.Token))
+                    return await CloseUpdateAsync(result with { Ready = false, CompletionReason = "recipient-evidence-incomplete" });
+            }
+            catch (RolloutBatchExhaustedException)
+            { return await CloseUpdateAsync(result with { Ready = false, CompletionReason = "recipient-evidence-incomplete" }); }
+            remainingCalls = admission.Remaining;
         }
         var appliedReason = inactive.Length == 0 ? "applied" : "applied-with-inactive-workload";
         if (!await ObserveConfirmedCompanionsAsync(source, remainingCalls, rollout.ReadTimeoutMilliseconds, token))
@@ -199,6 +219,7 @@ internal sealed partial class InternalDurableActions
             }
             var json = JsonSerializer.Serialize(proof, InitialCompletionMetadata.Default.InitialCompletionProof);
             if (System.Text.Encoding.UTF8.GetByteCount(json) > 2097152) throw new InvalidDataException("Update completion exceeds checkpoint bound.");
+            await ReleaseSupersededScalesAsync(db, current, graph.WorkloadUpdate!.Document, token);
             var appliedMemberCount = await AppliedMemberFacts.PublishAsync(db, source, owner.AppliedGeneration, current.Members.Select(member => member.Origin).ToArray(), token);
             db.GenerationStageCheckpoints.Add(new()
             {
@@ -255,6 +276,44 @@ internal sealed partial class InternalDurableActions
 
     private sealed record RevokeTarget(WorkloadUpdatePublication Publication, RuntimeConfigurationPermissionRow Permission, RuntimeIdentityBindingRow Binding, bool Retired);
 
+    // The verified historical Scale stays on the frozen write as its preimage.
+    // Only the successful Applied transaction retires its authority over future targets.
+    private static async Task ReleaseSupersededScalesAsync(ManifestCatalogDbContext db, SubmittedSet current,
+        WorkloadUpdateDocument document, CancellationToken token)
+    {
+        if (document.SupersededIncomplete is not null || document.ReplacedDesiredGeneration is not null) return;
+        var superseded = document.Members.Where(item => item.RetainsDeployment &&
+                item.Maintenance is { StopReference: null, EffectiveReplicas: > 0 } scale && item.RetainedReplicas?.Request == scale.Request)
+            .ToDictionary(item => item.ManagedIdentity, item => item.Maintenance!);
+        foreach (var member in current.Members)
+        {
+            var loaded = member.Loaded;
+            if (loaded.Context.Update is not { Maintenance: { StopReference: null, EffectiveReplicas: > 0 } scale } update ||
+                loaded.Handler is not IInternalWorkloadUpdatePlanner adapter) continue;
+            var id = loaded.Context.ManagedIdentity;
+            var frozen = document.Members.Single(item => item.ManagedIdentity == id);
+            if (frozen.WrittenScaleSuperseded != (adapter.SupersedingReplicas(update.Delta, scale) is not null))
+                throw new InvalidDataException("Replica override decision differs.");
+            if (!frozen.WrittenScaleSuperseded) continue;
+            if (frozen.RetainsDeployment || frozen.Maintenance != scale || frozen.Delta != update.Delta || !superseded.TryAdd(id, scale))
+                throw new InvalidDataException("Replica override proof differs.");
+        }
+        if (document.Members.Any(member => !member.RetainsDeployment && member.WrittenScaleSuperseded &&
+            !superseded.ContainsKey(member.ManagedIdentity)))
+            throw new InvalidDataException("Superseding replica write is missing.");
+        if (superseded.Count == 0) return;
+        var ids = superseded.Keys.ToArray();
+        var rows = await db.WorkloadMaintenanceMembers.Where(row => row.DeploymentId == current.Source.DeploymentId &&
+            ids.Contains(row.ManagedWorkloadId) && row.CurrentReplicaBaseline && !row.ActiveHold && row.State == "Completed").ToArrayAsync(token);
+        foreach (var row in rows)
+        {
+            if (!superseded.Remove(row.ManagedWorkloadId, out var scale) || row.RequestId != scale.Request || row.Uid != scale.Uid)
+                throw new InvalidDataException("Current replica override differs.");
+            row.CurrentReplicaBaseline = false;
+        }
+        if (superseded.Count != 0) throw new InvalidDataException("Current replica override is missing.");
+    }
+
     private async Task<(SubmittedSet Set, RevokeTarget? Target)> RequireUpdateClosureAsync(ManifestCatalogDbContext db, ObservationCall call,
         CancellationToken token, ResourceReuseValidationResult verification, WorkloadUpdatePublication? selected = null)
     {
@@ -268,7 +327,8 @@ internal sealed partial class InternalDurableActions
         if (owner.AppliedGeneration != source.Generation)
         {
             await RequireReuseTransitionAsync(db, source.DeploymentId, source.Generation, token, verification);
-            var frozen = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members;
+            var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+            var frozen = graph.WorkloadUpdate?.Document.Members;
             if (inventory.PriorApplied is null)
             {
                 // A superseded initial submission may have confirmed actions but
@@ -278,7 +338,11 @@ internal sealed partial class InternalDurableActions
                     throw new InvalidDataException("Unexpected maintenance before first Applied.");
             }
             else if (frozen is not null)
-                await RequireMaintenanceBaselinesAsync(db, owner.Id, inventory.PriorApplied.Value, frozen, token);
+            {
+                if (frozen.Any(member => member.Maintenance?.StopReference is not null))
+                    await RequireUpdateMaintenanceAsync(db, source, graph, token);
+                else await RequireMaintenanceBaselinesAsync(db, owner.Id, inventory.PriorApplied.Value, frozen, token);
+            }
         }
         Trace(UpdateCompletionStage.CaptureSubmitted);
         var set = await CaptureLockedUpdateAsync(db, source, token);

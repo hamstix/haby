@@ -36,12 +36,37 @@ public sealed class WorkloadUpdateInventoryTests
         var member = document.Members[0];
         var retained = member with { RetainsDeployment = true, PrepareDocuments = [], OriginGeneration = 1 };
         var later = document with { Applied = document.Applied! with { Generation = 2 }, TargetGeneration = 3, Members = [retained] };
+        Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(later));
+        var original = "v6:" + new string('C', 64);
+        retained = retained with { RetainedOriginFingerprint = original };
+        later = later with { Members = [retained] };
+        foreach (var invalid in new[]
+        {
+            retained with { RetainedOriginFingerprint = "v6:bad" },
+            retained with { OriginGeneration = null },
+            retained with { RetainsDeployment = false }
+        })
+            Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(later with { Members = [invalid] }));
+        var hold = new WorkloadMaintenanceBaseline(Guid.NewGuid(), Guid.NewGuid(), "uid", 1, 0);
+        var suspended = retained with { Maintenance = hold, StartReplicas = 4 };
+        var frozen = new WorkloadUpdateInventory(later with { Members = [suspended] });
+        Assert.Equal(4, Assert.Single(frozen.Document.Members).StartReplicas);
+        foreach (var invalid in new[]
+        {
+            suspended with { Maintenance = null },
+            suspended with { StartReplicas = null },
+            suspended with { StartReplicas = -1 },
+            suspended with { StartReplicas = 10001 },
+            suspended with { Maintenance = hold with { StopReference = null } }
+        })
+            Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(later with { Members = [invalid] }));
         var laterBaseline = new ResourceReuseBaseline(baseline.Deployment, 2, document.Fingerprint);
         var retainedGraph = new DurableOperationGraph([], baseline: laterBaseline).WithWorkloadUpdate(new(later));
         var retainedRoundTrip = DurableOperationGraphCodec.Decode(DurableOperationGraphCodec.Encode(retainedGraph));
         var retainedMember = Assert.Single(retainedRoundTrip.WorkloadUpdate!.Document.Members);
         Assert.True(retainedMember.RetainsDeployment);
         Assert.Equal(1, retainedMember.OriginGeneration);
+        Assert.Equal(original, retainedMember.RetainedOriginFingerprint);
         Assert.Empty(retainedMember.PrepareDocuments);
         Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(later with
         { Members = [retained with { PrepareDocuments = ["settings"] }] }));

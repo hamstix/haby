@@ -274,6 +274,12 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         elseif($count -gt 1){$record.Add("Migration $Mode wait ${step} entry: repeated")}
         if($count -eq 1 -and $results.Count -eq 1 -and $results[0] -cmatch ("^$prefix(return (observed|invalidRequest|notFound|unsupportedShape|unknown|conflict|refused|canceled|deadline|unavailable|other) (Complete|CallLimit|RequestDeadline|Canceled|Interrupted|none|other) [01] [01] [01] (match|different|missing) (Ready|Pending|Conflict|Unavailable|Refused|NotSubmitted|NotObserved|none|multiple|other) (ready|rollout-pending|status-invalid|progress-deadline|owned-state-conflict|input-invalid|object-absent|api-access-denied|api-rejected|observation-unavailable|none|other)|no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled))$")){
             $record.Add($results[0].Replace('Q331 migration wait ', "Migration $Mode wait ", [StringComparison]::Ordinal))
+            if($exit -cne 0 -and $results[0] -ceq 'Q331 migration wait initial return observed Complete 0 0 0 match Conflict owned-state-conflict'){
+                $later=@($lines | Where-Object { $_.StartsWith('Q331 migration later ', [StringComparison]::Ordinal) })
+                if($later.Count -eq 1 -and $later[0] -cmatch '^Q331 migration later ((Identity|Generation|Marker|Ownership|Projection|Unknown) Unknown|(Stable|Changed) (Unknown|Absent|Unscheduled|UnscheduledCpu|UnscheduledMemory|UnscheduledCpuMemory|Waiting|WaitingCreating|WaitingInitializing|WaitingConfiguration|WaitingStartError|WaitingCrashLoop(?:Oom|Signal|ExitZero|ExitOne|ExitOther)?|ImagePull|RunningUnready|Ready|Exited|Terminating))$'){
+                    $record.Add($later[0].Replace('Q331 migration later ', "Migration $Mode later ", [StringComparison]::Ordinal))
+                }
+            }
         }else{
             $status=if($results.Count -eq 0){'missing'}elseif($results.Count -gt 1){'repeated'}else{'invalid'}
             $record.Add("Migration $Mode wait ${step}: $status")
@@ -500,10 +506,14 @@ try {
         $ids=@($updates | ForEach-Object {$_.Substring(16,3)})
         $expected=@(1..12 | ForEach-Object {'U{0:d2}' -f $_})
         if(($ids -join ' ') -cne ($expected -join ' ') -or
+            $record.IndexOf($updates[-1]) -ge $record.IndexOf('PASS configured-owned-catalog-cleanup') -or
             @($workloadEvidence.Records | Where-Object {$_ -cmatch '^Diagnostic workload: configured retirement FinalWaitRemaining '}).Count -ne 1 -or
             @($workloadEvidence.Records | Where-Object {$_ -ceq 'PASS configured-owned-catalog-cleanup'}).Count -ne 1){
             throw 'Focused UPDATE proof or owned cleanup is incomplete.'
         }
+        $reason='settings-acceptance'
+        $settings=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private,'--update-settings') 240
+        Assert-SettingsEvidence $settings $record
     }
     if($ConfiguredDeployment -and !$AdoptionMigration -and !$ConfiguredUpdateDiagnostic -and !$ConfiguredHistory -and !$ConfiguredDocument -and !$StagedAcquisition){
         $reason='staged-acquisition'
