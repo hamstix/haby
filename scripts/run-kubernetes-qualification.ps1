@@ -274,6 +274,12 @@ function Assert-MigrationEvidence([string]$Mode,$Result) {
         elseif($count -gt 1){$record.Add("Migration $Mode wait ${step} entry: repeated")}
         if($count -eq 1 -and $results.Count -eq 1 -and $results[0] -cmatch ("^$prefix(return (observed|invalidRequest|notFound|unsupportedShape|unknown|conflict|refused|canceled|deadline|unavailable|other) (Complete|CallLimit|RequestDeadline|Canceled|Interrupted|none|other) [01] [01] [01] (match|different|missing) (Ready|Pending|Conflict|Unavailable|Refused|NotSubmitted|NotObserved|none|multiple|other) (ready|rollout-pending|status-invalid|progress-deadline|owned-state-conflict|input-invalid|object-absent|api-access-denied|api-rejected|observation-unavailable|none|other)|no-reply (rpc-cancelled|rpc-deadline|rpc-failed|caller-cancelled))$")){
             $record.Add($results[0].Replace('Q331 migration wait ', "Migration $Mode wait ", [StringComparison]::Ordinal))
+            if($exit -cne 0 -and $results[0] -ceq 'Q331 migration wait initial return observed Complete 0 0 0 match Conflict owned-state-conflict'){
+                $later=@($lines | Where-Object { $_.StartsWith('Q331 migration later ', [StringComparison]::Ordinal) })
+                if($later.Count -eq 1 -and $later[0] -cmatch '^Q331 migration later ((Identity|Generation|Marker|Ownership|Projection|Unknown) Unknown|(Stable|Changed) (Unknown|Absent|Unscheduled|UnscheduledCpu|UnscheduledMemory|UnscheduledCpuMemory|Waiting|WaitingCreating|WaitingInitializing|WaitingConfiguration|WaitingStartError|WaitingCrashLoop(?:Oom|Signal|ExitZero|ExitOne|ExitOther)?|ImagePull|RunningUnready|Ready|Exited|Terminating))$'){
+                    $record.Add($later[0].Replace('Q331 migration later ', "Migration $Mode later ", [StringComparison]::Ordinal))
+                }
+            }
         }else{
             $status=if($results.Count -eq 0){'missing'}elseif($results.Count -gt 1){'repeated'}else{'invalid'}
             $record.Add("Migration $Mode wait ${step}: $status")

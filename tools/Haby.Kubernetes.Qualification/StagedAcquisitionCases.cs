@@ -246,6 +246,17 @@ internal static class StagedAcquisitionCases
                 {
                     Adoption = adoption,
                     PendingMigrationReadiness = () => pendingMigration = true,
+                    ObserveLater = baseline is null ? null : async evidence =>
+                    {
+                        var target = baseline.Deployment.Metadata.Name;
+                        var state = await MigrationLater.CaptureAsync(lifetime, baseline.Deployment, image, evidence,
+                            ct => admin.AppsV1.ReadNamespacedDeploymentAsync(target, name, cancellationToken: ct),
+                            ct => admin.AppsV1.ListNamespacedReplicaSetAsync(name, labelSelector: "app=" + target,
+                                limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct),
+                            ct => admin.CoreV1.ListNamespacedPodAsync(name, labelSelector: "app=" + target,
+                                limit: ConfiguredCorrectivePodSnapshot.Limit, cancellationToken: ct));
+                        Console.WriteLine("Q331 migration later " + state);
+                    },
                     OperatorCli = !adoption ? RunOperatorCli : null,
                     OrdinaryUpdateImage = ordinaryUpdateImage,
                     StagedPhase = !adoption ? phase => stagedPhase = phase : null,

@@ -43,6 +43,7 @@ public sealed partial class PostgreSqlPairImportTests
     {
         internal bool Adoption { get; init; }
         internal Action? PendingMigrationReadiness { get; init; }
+        internal Func<Func<CancellationToken, Task<(Haby.Kubernetes.DeploymentIntent, Haby.Kubernetes.DeploymentReceipt)>>, Task>? ObserveLater { get; init; }
         internal Func<Uri, string, string[], bool, CancellationToken, Task<JsonDocument>>? OperatorCli { get; init; }
         internal string? OrdinaryUpdateImage { get; init; }
         internal Action<StagedOperatorPhase>? StagedPhase { get; init; }
@@ -715,6 +716,12 @@ public sealed partial class PostgreSqlPairImportTests
                             };
                         }
                         NotePendingMigration(cluster, ready, observedSubmittedId ?? submitted.Progress.SubmittedId);
+                        if (cluster.Adoption && cluster.ObserveLater is { } observe &&
+                            LaterConflict(initialWait, ready, observedSubmittedId ?? submitted.Progress.SubmittedId))
+                        {
+                            try { await observe(ct => ReadMigrationActionAsync(catalog, initialWait, submitted.Progress, ct)); }
+                            catch (Exception) { } // Diagnostic failure must not mask the original assertion.
+                        }
                         if (cluster.Adoption)
                             Assert.True(HasExactMigrationCompletion(ready, observedSubmittedId ?? submitted.Progress.SubmittedId, generation.Generation));
                         Assert.True(ready.CurrentReady);
@@ -903,6 +910,33 @@ public sealed partial class PostgreSqlPairImportTests
 
     internal static string StagedObservationHostOption() =>
         FormattableString.Invariant($"--Haby:WorkloadObservation:RequestMilliseconds={StagedSuccessorWaitMilliseconds}");
+
+    internal static bool LaterConflict(GenerationWaitRequest request, GenerationReadinessReply reply, string submittedId) =>
+        request.Generation == 1 && request.RequestId.Length != 0 && reply.RequestId == request.RequestId &&
+        submittedId.Length != 0 && reply.SubmittedId == submittedId && reply is
+        {
+            Outcome: "observed", Stop: "Complete", Replayed: false, CurrentApplied: false, CurrentReady: false,
+            OriginalRequestReady: false, OriginalRequestApplied: false, RetirementCompleted: false, Total: 1,
+            Members: [{ Subject: "Workload/worker/main", Temporary: false, Outcome: "Conflict", Code: "owned-state-conflict" }]
+        };
+
+    private static async Task<(Haby.Kubernetes.DeploymentIntent, Haby.Kubernetes.DeploymentReceipt)> ReadMigrationActionAsync(
+        string catalog, GenerationWaitRequest request, Haby.Operator.Contracts.WorkloadSubmissionProgress progress, CancellationToken token)
+    {
+        if (progress.DeploymentId != request.DeploymentId || progress.Generation != request.Generation ||
+            progress.Members is not [{ Component: "worker", Workload: "main", OperationId: { Length: > 0 } operation }])
+            throw new InvalidDataException("Migration member unavailable.");
+        var id = Guid.Parse(request.DeploymentId);
+        await using var db = new ManifestCatalogDbContext(new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(catalog).Options);
+        var action = (await AppliedMemberFacts.ReadSelectedActionsAsync(db, id, [(request.Generation, operation)], token))
+            [(request.Generation, operation)];
+        var intent = Haby.Kubernetes.DeploymentIntents.Decode(action.Intent.Payload);
+        if (action.Intent is not { Component: "worker", LocalId: "main", ActionContract: Haby.Kubernetes.InternalDeploymentAction.AdoptedDeploy } ||
+            intent is not { Component: "worker", Workload: "main", TargetGeneration: 1, AdoptsObject: true } ||
+            intent.Owner != id || intent.ManagedWorkload != action.Intent.ManagedIdentity || intent.Operation != action.Intent.Marker)
+            throw new InvalidDataException("Migration action differs.");
+        return (intent, Haby.Kubernetes.DeploymentIntents.DecodeReceipt(action.Output.Payload));
+    }
 
     private static void NotePendingMigration(StagedWorkloadCluster cluster, GenerationReadinessReply reply, string submittedId)
     {

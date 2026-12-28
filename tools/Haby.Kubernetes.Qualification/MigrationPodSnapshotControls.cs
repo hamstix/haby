@@ -1,4 +1,7 @@
+using System.Collections.Immutable;
 using Haby.Configuration.Contracts;
+using Haby.Domain;
+using Haby.Kubernetes;
 using k8s.Models;
 
 internal static class MigrationPodSnapshotControls
@@ -20,6 +23,7 @@ internal static class MigrationPodSnapshotControls
         };
         var sets = new V1ReplicaSetList { Metadata = new() { ResourceVersion = "1" }, Items = [set] };
         var pods = new V1PodList { Metadata = new() { ResourceVersion = "2" }, Items = [pod] };
+        await VerifyLater(baseline, sets, pods);
         var testClock = new ManualClock();
         using var lifetime = new ConfiguredLifecycle(clock: testClock, report: _ => { });
         testClock.Advance(TimeSpan.FromSeconds(150));
@@ -228,6 +232,83 @@ internal static class MigrationPodSnapshotControls
             if (MigrationPodSnapshot.Classify(baseline, "target-image", false, sets, pods) != expected.ToString())
                 throw new InvalidOperationException("Migration snapshot classification differed.");
         }
+    }
+
+    private static async Task VerifyLater(V1Deployment baseline, V1ReplicaSetList sets, V1PodList pods)
+    {
+        const string image = "registry.example/app:v2";
+        sets = k8s.KubernetesJson.Deserialize<V1ReplicaSetList>(k8s.KubernetesJson.Serialize(sets));
+        pods = k8s.KubernetesJson.Deserialize<V1PodList>(k8s.KubernetesJson.Serialize(pods));
+        sets.Items.Single().Spec.Template.Spec.Containers.Single().Image = image;
+        pods.Items.Single().Spec.Containers.Single().Image = image;
+        var intent = new DeploymentIntent(4, new(EnvironmentRecordId.New().ToString(), ProviderInstanceId.New().ToString(), 1, "haby.kubernetes/v1"),
+            "worker", "main", "standard", 1, "test", "deployment", Guid.NewGuid(), Guid.NewGuid(), 1, Guid.NewGuid(),
+            new("configured-consumer", image, 1, "RollingUpdate", "25%", "25%", 0, 600,
+                ImmutableSortedDictionary<string, string>.Empty, [], ImmutableSortedDictionary<string, Haby.Kubernetes.Contracts.ContainerPort>.Empty,
+                new(null, null, null)), null, null);
+        var subject = DeploymentObjects.Create(intent);
+        subject.Metadata.Uid = baseline.Metadata.Uid;
+        subject.Metadata.ResourceVersion = "1";
+        subject.Metadata.Generation = 2;
+        subject.Spec.Selector.MatchLabels = new Dictionary<string, string> { ["app"] = "deployment" };
+        subject.Spec.Template.Metadata.Labels["app"] = "deployment";
+        subject.Spec.Template.Spec.ServiceAccountName = "deployment-runtime";
+        var adopted = intent.Target with
+        {
+            AdoptedSelector = KubernetesAdoptionPlanning.SelectorHash(subject.Spec.Selector.MatchLabels),
+            AdoptedAccount = "deployment-runtime"
+        };
+        intent = intent with { Target = adopted, AdoptsObject = true, ExpectedUid = baseline.Metadata.Uid, LastConfirmed = adopted };
+        var receipt = DeploymentObjects.Receipt(DeploymentObjects.Read(subject), intent, ConfirmationSource.Response);
+        foreach (var (fault, expected) in new[]
+        {
+            ("stable", "Stable UnscheduledCpu"), ("advance", "Changed UnscheduledCpu"), ("generation", "Generation Unknown"),
+            ("wrong-origin", "Unknown Unknown"), ("wrong-marker", "Unknown Unknown"),
+            ("marker", "Marker Unknown"), ("projection", "Projection Unknown"), ("owner", "Ownership Unknown"),
+            ("uid", "Identity Unknown"), ("chain", "Stable Unknown"), ("partial", "Stable Unknown"),
+            ("timeout", "Unknown Unknown"), ("canceled", "Unknown Unknown"), ("failure", "Unknown Unknown")
+        })
+        {
+            var clock = new ManualClock();
+            using var lifetime = new ConfiguredLifecycle(clock: clock, report: _ => { });
+            if (fault == "canceled") clock.Advance(TimeSpan.FromSeconds(150));
+            var reads = 0;
+            var result = await MigrationLater.CaptureAsync(lifetime, baseline, image,
+                ct =>
+                {
+                    reads++;
+                    return Task.FromResult((fault == "wrong-origin" ? intent with { ExpectedUid = "foreign" } : intent,
+                        fault == "wrong-marker" ? receipt with { Operation = Guid.NewGuid() } : receipt));
+                },
+                ct =>
+                {
+                    reads++;
+                    if (fault == "timeout") clock.Advance(TimeSpan.FromSeconds(1));
+                    if (fault == "failure") throw new InvalidDataException("protected-failure");
+                    var value = k8s.KubernetesJson.Deserialize<V1Deployment>(k8s.KubernetesJson.Serialize(subject));
+                    if (reads == 5)
+                    {
+                        if (fault == "advance") value.Metadata.ResourceVersion = "2";
+                        if (fault == "uid") value.Metadata.Uid = "foreign";
+                        if (fault == "generation") value.Metadata.Generation = 3;
+                        if (fault == "marker") value.Metadata.Annotations.Clear();
+                        if (fault == "owner") value.Metadata.Labels.Clear();
+                        if (fault == "projection") value.Spec.Replicas = 2;
+                    }
+                    return Task.FromResult(value);
+                },
+                ct => { reads++; return Task.FromResult(fault == "chain" ? new V1ReplicaSetList { Metadata = sets.Metadata, Items = [] } : sets); },
+                ct => { reads++; return Task.FromResult(fault == "partial" ? new V1PodList { Metadata = new() { ContinueProperty = "private" }, Items = [] } : pods); });
+            if (result != expected || reads != (fault switch
+            {
+                "canceled" => 0,
+                "wrong-origin" or "wrong-marker" => 1,
+                "timeout" or "failure" => 2,
+                _ => 5
+            }))
+                throw new InvalidOperationException("Later conflict snapshot differed: " + fault);
+        }
+        Console.WriteLine("PASS configured later conflict snapshot controls");
     }
 
     private static V1ObjectMeta Meta(string name, string uid, V1OwnerReference? owner = null) =>
