@@ -63,6 +63,8 @@ internal static class AppliedMemberFacts
             return (Member: member, Current: current, Retained: retained, Key: key);
         }).ToArray();
         var keys = primary.Select(item => item.Key).Concat(objects.Values.Select(obj => (obj.Generation, obj.Operation))).Distinct().ToArray();
+        var transition = graph.WorkloadUpdate?.Document;
+        var changedMembers = transition?.Members.ToDictionary(member => member.ManagedIdentity);
         var terminalActions = await ReadSelectedActionsAsync(db, source.DeploymentId, keys, token);
         foreach (var item in primary)
         {
@@ -76,14 +78,17 @@ internal static class AppliedMemberFacts
                     current.ReceiptHash != ResourcesReadyCheckpointCodec.Hash(action.Output.Payload))
                     throw new InvalidDataException("Submitted primary fact differs.");
             }
-            else RequireFact(item.Retained!, action);
+            else
+            {
+                RequireFact(item.Retained!, action);
+                if (transition is not null)
+                    RequireRetainedOrigin(transition, changedMembers!.GetValueOrDefault(member.Id), action);
+            }
             objects.Add((member.Id, PrimaryRole), new(member.Id, PrimaryRole, action.Intent.Generation, action.Intent.OperationId, action.Output.Contract, 0, action.Output.Payload));
         }
         if (!managed.Select(row => row.Id).ToHashSet().SetEquals(objects.Keys.Select(key => key.ManagedWorkloadId)) || objects.Count is < 1 or > 1536)
             throw new InvalidDataException("Applied member roster differs from the accepted target.");
         var facts = new List<AppliedMemberFactRow>();
-        var transition = graph.WorkloadUpdate?.Document;
-        var changedMembers = transition?.Members.ToDictionary(member => member.ManagedIdentity);
         var retainedObjects = graph.HasIncompleteSupersession ? transition!.RetainedObjects.ToDictionary(item => (item.ManagedIdentity, item.Role)) : null;
         foreach (var obj in objects.Values)
         {
@@ -270,6 +275,23 @@ internal static class AppliedMemberFacts
             actual.Contract != confirmation.Contract || actual.Format != confirmation.Format || actual.Payload != confirmation.Payload)
             throw new InvalidDataException("Corrective physical object evidence differs.");
     }
+    internal static void RequireRetainedOrigin(WorkloadUpdateDocument update, WorkloadUpdateMember? member, CompletedActionEvidence action)
+    {
+        if (member is not { RetainsDeployment: true })
+            throw new InvalidDataException("Retained Workload member required.");
+        var intent = action.Intent;
+        var expected = member.ConfirmedExisting is { } confirmed
+            ? confirmed.OriginFingerprint ?? update.SupersededIncomplete?.CheckpointFingerprint
+            : member.OriginGeneration is null ? update.Fingerprint : member.RetainedOriginFingerprint;
+        if (expected is null || intent.InputFingerprint != expected || intent.DeploymentId != update.Deployment ||
+            (member.OriginGeneration ?? update.BaselineGeneration) != intent.Generation ||
+            member.ManagedIdentity != intent.ManagedIdentity || member.Component != intent.Component || member.Workload != intent.LocalId ||
+            member.Operation != intent.OperationId || intent.OperationId != "effect-" + intent.RequestId ||
+            member.Attempt != action.Attempt.AttemptId || member.Observation != action.Confirmation?.Id ||
+            update.Applied is { } prior && prior.Generation == intent.Generation && prior.Fingerprint != intent.InputFingerprint)
+            throw new InvalidDataException("Retained action origin differs.");
+    }
+
     internal static async Task<ConfirmedWorkloadFact> PrimaryFactAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         DurableOperationKey key, CompletedActionEvidence action, WorkloadUpdateDocument? applied, CancellationToken token)
     {
@@ -287,13 +309,10 @@ internal static class AppliedMemberFacts
         var maintenance = member?.Maintenance;
         if (retained)
         {
-            if (member!.Operation != intent.OperationId || member.Attempt != action.Attempt.AttemptId ||
-                member.Observation != action.Confirmation?.Id || (member.OriginGeneration ?? applied!.BaselineGeneration) != intent.Generation ||
-                applied!.Applied is { } prior && prior.Generation == intent.Generation && prior.Fingerprint != intent.InputFingerprint)
-                throw new InvalidDataException("Retained action origin differs.");
-            if (member.ConfirmedExisting is { } confirmed)
+            RequireRetainedOrigin(applied!, member, action);
+            if (member!.ConfirmedExisting is { } confirmed)
             {
-                var incomplete = applied.SupersededIncomplete ?? throw new InvalidDataException("Incomplete source required.");
+                var incomplete = applied!.SupersededIncomplete ?? throw new InvalidDataException("Incomplete source required.");
                 RequireConfirmedExisting(source, source.Inputs(), member, intent.Generation,
                     confirmed.OriginFingerprint ?? incomplete.CheckpointFingerprint, action.Output.Contract, action);
             }
@@ -303,7 +322,19 @@ internal static class AppliedMemberFacts
         else if (maintenance is not null &&
             await InternalDurableActions.ReadWrittenMaintenanceAsync(db, intent, maintenance.Request, token) != maintenance)
             throw new InvalidDataException("Written Workload maintenance authority differs.");
-        return new(key, intent.ManagedIdentity, intent.Marker, intent.Payload, action.Output.Payload) { Maintenance = maintenance };
+        // A later physical writer may already have incorporated the same
+        // request. Otherwise verify its link directly to the retained action.
+        WorkloadMaintenanceBaseline? retainedScale = null;
+        if (member?.RetainedReplicas is { } bridge)
+            retainedScale = bridge.Request == maintenance?.Request && !member.WrittenScaleSuperseded ? maintenance
+                : await InternalDurableActions.ReadRetainedScaleAsync(db, intent, bridge.Request, source.Generation, token);
+        return new(key, intent.ManagedIdentity, intent.Marker, intent.Payload, action.Output.Payload)
+        {
+            Maintenance = maintenance,
+            WrittenScaleSuperseded = member?.WrittenScaleSuperseded ?? false,
+            RetainedReplicas = member?.RetainedReplicas,
+            RetainedScale = retainedScale
+        };
     }
 
     internal static void RequireFact(AppliedMemberFactRow fact, CompletedActionEvidence action)

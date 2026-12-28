@@ -28,6 +28,9 @@ internal sealed record WorkloadCompanionScope(WorkloadUpdateObject[] Current, Wo
 // Constructed from an exact, protected Applied or submitted member fact, after terminal evidence validation.
 internal sealed record ConfirmedWorkloadFact(DurableOperationKey Operation, Guid ManagedIdentity, Guid Marker, string Intent, string Receipt)
 {
+    internal bool WrittenScaleSuperseded { get; init; }
+    internal RetainedReplicaDeclaration? RetainedReplicas { get; init; }
+    internal WorkloadMaintenanceBaseline? RetainedScale { get; init; }
     internal WorkloadUpdateObject[]? CurrentCompanions { get; init; }
     internal WorkloadMaintenanceBaseline? Maintenance { get; init; }
 }

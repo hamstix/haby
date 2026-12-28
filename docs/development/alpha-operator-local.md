@@ -863,12 +863,19 @@ habyctl scale orders --component worker --replicas 5
 ```
 
 Stop saves the live desired replica count and an exact stop reference. While held,
-perform ordinary Plan, Commit, Execute, Submit and Wait for image or configuration
-updates. The generation can be Applied with a verified Suspended Workload at zero.
+perform ordinary Plan, Commit, Execute, Submit and Wait for supported updates. The generation can be Applied with a verified Suspended Workload at zero.
 No Pods or configuration delivery are claimed for that Workload. Sequence external
-maintenance separately, then explicitly Start the current Applied generation to
-restore the saved count. Start at an original count of zero releases the hold and
-leaves zero replicas. To target an exact hold for automation, pass both `--stop-ref`
+maintenance separately, then explicitly Start the current Applied generation.
+The Start target defaults to the saved count. Changing the declared replica
+count while stopped sets a new Start target only when the update is Applied.
+Plan shows the verified zero and proposed Start target. A count-only change
+leaves the Deployment untouched. Unchanged declarations preserve the target.
+
+For example, declare three replicas, Scale to two and Stop. An image update
+still declaring three leaves the Start target at two. Apply a declaration of
+four to make Start restore four. Stop still reports the original two and the
+same reference. Starting with a target of zero releases the hold at zero.
+To target an exact hold for automation, pass both `--stop-ref`
 and `--expected-generation` to Start.
 
 Scale changes live desired replicas without changing the manifest or republishing

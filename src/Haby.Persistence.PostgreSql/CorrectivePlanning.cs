@@ -389,6 +389,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                     confirmedMembers[index] = member with
                     {
                         RetainsDeployment = retainsDeployment,
+                        WrittenScaleSuperseded = retainsDeployment && candidate.Context.ConfirmedFact!.WrittenScaleSuperseded,
+                        RetainedReplicas = retainsDeployment ? candidate.Context.ConfirmedFact!.RetainedReplicas : null,
                         RetainedMaintenanceRequest = retainsDeployment ? candidate.Context.ConfirmedFact!.Maintenance?.Request : null,
                         RetainsDelivery = retainsDelivery && !retainsDeployment,
                         PrepareDocuments = []

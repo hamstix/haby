@@ -32,8 +32,8 @@ public sealed class DeploymentImageUpdateTests
             Properties(root)["labels"] = new JsonObject { ["kind"] = "object", ["members"] = new JsonObject { ["team"] = Value("orders") } };
             Properties(root)["image"]!["members"]!["reference"] = Value("registry.example/app:v2");
         });
-        Assert.Equal(WorkloadUpdateRefusal.InputChanged, Assert.Throws<WorkloadUpdateRefusedException>(() =>
-            DeploymentImageUpdate.Capture(original, mixed, "v2", DeploymentIntents.Encode(created), DeploymentIntents.Encode(receipt))).Reason);
+        Assert.Equal("ImageChanged", DeploymentImageUpdate.Capture(original, mixed, "v2",
+            DeploymentIntents.Encode(created), DeploymentIntents.Encode(receipt)).Classification);
         Assert.Equal(receipt.Uid, Capture("labels").Uid);
         Assert.False(WorkloadUpdateInputs.Same(original.Inputs, Change("labels"), correctiveSettings: true));
     }
@@ -259,6 +259,147 @@ public sealed class DeploymentImageUpdateTests
     }
 
     [Fact]
+    public void Frozen_deployment_review_distinguishes_template_scalar_and_incomplete_evidence()
+    {
+        var current = InternalDeploymentPlacementTests.Contexts(false)[0];
+        var before = InternalDeploymentAction.Resolve(current);
+        var intent = DeploymentIntents.Prepare(before, Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker);
+        var target = Target(current, root => Properties(root)["overrides"] = new JsonObject
+        {
+            ["kind"] = "object",
+            ["members"] = new JsonObject { ["minReadySeconds"] = new JsonObject { ["kind"] = "number", ["value"] = "2" } }
+        });
+        var subject = (ProviderInput.Workload)current.Subject;
+        var after = InternalDeploymentAction.Resolve(target, current.ApplicationVersion, subject);
+        DeploymentImageUpdateDocument Capture(DurablePlanningInputs inputs) =>
+            DeploymentImageUpdate.Capture(current, inputs, current.ApplicationVersion, DeploymentIntents.Encode(intent), DeploymentIntents.Encode(Receipt(intent)));
+        var delta = Capture(target);
+        var member = new WorkloadUpdateMember(intent.Component, intent.Workload, intent.ManagedWorkload,
+            "deployment", 1, "target", current.Key.OperationId.Value, Guid.NewGuid(), null, DeploymentImageUpdate.Payload(delta), []);
+        var update = new WorkloadUpdateDocument(2, intent.Owner, intent.TargetGeneration + 1,
+            new(intent.TargetGeneration, Guid.NewGuid(), new string('A', 64), Guid.NewGuid(), new string('B', 64), WorkloadAppliedBaselineKind.Workload),
+            [member], [], [], [], []);
+        WorkloadUpdateReview Review(WorkloadUpdateMember item) => KubernetesWorkloadPlanDescriber.Review(after, update with { Members = [item] }, item);
+        Assert.Equal(new WorkloadUpdateReview(DeploymentChange.PatchInPlace, null), Review(member));
+        Assert.Throws<InvalidDataException>(() => Review(member with { RetainsDeployment = true }));
+        Assert.Throws<InvalidDataException>(() => Review(member with { Delta = DeploymentImageUpdate.Payload(delta with { Version = 2 }) }));
+        Assert.Throws<InvalidDataException>(() => Review(member with { Delta = DeploymentImageUpdate.Payload(delta with { Uid = "foreign" }) }));
+        Assert.Throws<InvalidDataException>(() => Review(member with
+        {
+            Delta = DeploymentImageUpdate.Payload(delta with { MinReadySeconds = null, Classification = "UnchangedImage" })
+        }));
+        Assert.Throws<InvalidDataException>(() => KubernetesWorkloadPlanDescriber.Review(after,
+            update with { RetainedBindings = [new(Guid.NewGuid(), member.ManagedIdentity, Guid.NewGuid(), "unexpected", 1, "payload")] }, member));
+        var template = Target(current, root => Properties(root)["labels"] = new JsonObject
+        {
+            ["kind"] = "object",
+            ["members"] = new JsonObject { ["team"] = Value("orders") }
+        });
+        var changed = member with { Delta = DeploymentImageUpdate.Payload(Capture(template)) };
+        Assert.Equal(new WorkloadUpdateReview(DeploymentChange.TemplateRollout, null), KubernetesWorkloadPlanDescriber.Review(
+            InternalDeploymentAction.Resolve(template, current.ApplicationVersion, subject), update with { Members = [changed] }, changed));
+    }
+
+    [Fact]
+    public void Ordinary_scale_keeps_the_configured_template_and_patches_only_the_replica_scalar_and_markers()
+    {
+        var current = InternalDeploymentPlacementTests.Contexts(false, configured: true)[0];
+        var target = Target(current, root => Properties(root)["overrides"] = new JsonObject
+        {
+            ["kind"] = "object",
+            ["members"] = new JsonObject { ["replicas"] = new JsonObject { ["kind"] = "number", ["value"] = "2" } }
+        });
+        var before = InternalDeploymentAction.Resolve(current);
+        var after = InternalDeploymentAction.Resolve(target, current.ApplicationVersion, (ProviderInput.Workload)current.Subject);
+        Assert.Equal(1, before.Settings.Replicas);
+        Assert.Equal(2, after.Settings.Replicas);
+        var bootstrap = new RuntimeBootstrap(1, Guid.CreateVersion7().ToString("D"),
+            ImmutableSortedDictionary<string, string>.Empty.Add("settings", Guid.CreateVersion7().ToString("D")),
+            RuntimeBootstrap.TokenPath, before.Placement.Declaration.RuntimeConfiguration!);
+        var runtime = new DeploymentRuntime(before.Objects.Single(x => x.Kind == "ServiceAccount").Name, "account-uid",
+            $"urn:haby:{Guid.CreateVersion7():D}:{before.Provider.Instance}", RuntimeBootstrapCodec.Encode(bootstrap));
+        var original = DeploymentIntents.Prepare(before, Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker, runtime: runtime);
+        var receipt = Receipt(original);
+        var frozen = DeploymentImageUpdate.Capture(current, target, current.ApplicationVersion,
+            DeploymentIntents.Encode(original), DeploymentIntents.Encode(receipt));
+        Assert.Equal(receipt.Uid, frozen.Uid);
+        Assert.Equal(frozen.PreviousImage, frozen.TargetImage);
+        Assert.Equal("ReplicaChanged", frozen.Classification);
+        Assert.Equal(new CorrectiveReplicaDelta(1, 2), frozen.Replicas);
+        Assert.Null(frozen.Maintenance);
+        var member = new WorkloadUpdateMember(original.Component, original.Workload, original.ManagedWorkload,
+            "deployment", 1, "target", current.Key.OperationId.Value, Guid.NewGuid(), null, DeploymentImageUpdate.Payload(frozen), ["settings"]);
+        var binding = new WorkloadUpdateBinding(Guid.Parse(bootstrap.BindingId), member.ManagedIdentity, Guid.NewGuid(), "binding", 1, "payload");
+        var publication = new WorkloadUpdatePublication(Guid.NewGuid(), binding.Id, Guid.Parse(bootstrap.Documents["settings"]),
+            Guid.NewGuid(), binding.Token, "request", Guid.NewGuid(), new string('A', 64));
+        var prepare = new WorkloadUpdateDocument(2, original.Owner, original.TargetGeneration + 1,
+            new(original.TargetGeneration, Guid.NewGuid(), new string('A', 64), Guid.NewGuid(), new string('B', 64), WorkloadAppliedBaselineKind.Workload),
+            [member], [], [binding], [], [publication]);
+        WorkloadUpdateReview Review(WorkloadUpdateDocument update) =>
+            KubernetesWorkloadPlanDescriber.Review(after, update, Assert.Single(update.Members));
+        Assert.Equal(new WorkloadUpdateReview(DeploymentChange.TemplateRollout, DeliveryChange.Prepare), Review(prepare));
+        var reuse = prepare with
+        {
+            Members = [member with { PrepareDocuments = [], RetainsDelivery = true }],
+            RetainedPublications = [publication],
+            ObsoletePublications = []
+        };
+        Assert.Equal(new WorkloadUpdateReview(DeploymentChange.PatchInPlace, DeliveryChange.Reuse), Review(reuse));
+        Assert.Throws<InvalidDataException>(() => Review(prepare with { ObsoletePublications = [] }));
+        Assert.Throws<InvalidDataException>(() => Review(reuse with { RetainedPublications = [publication with { Revision = Guid.NewGuid() }] }));
+        Assert.Throws<InvalidDataException>(() => Review(reuse with { RetainedPublications = [publication with { BindingToken = Guid.NewGuid() }] }));
+        Assert.Throws<InvalidDataException>(() => Review(reuse with { RetainedPublications = [publication with { Permission = Guid.Empty }] }));
+        var held = new WorkloadMaintenanceBaseline(Guid.NewGuid(), Guid.NewGuid(), receipt.Uid, original.TargetGeneration, 0);
+        var heldDelta = DeploymentImageUpdate.Payload(frozen with { Maintenance = held });
+        var stopped = member with { Maintenance = held, StartReplicas = 2, Delta = heldDelta, PrepareDocuments = [], RetainsDeployment = true };
+        Assert.Equal(new WorkloadUpdateReview(DeploymentChange.NoChange, DeliveryChange.Reuse, 2), Review(reuse with { Members = [stopped] }));
+        foreach (var invalid in new[] { stopped with { StartReplicas = null }, stopped with { StartReplicas = 3 },
+            stopped with { Maintenance = held with { Request = Guid.NewGuid() } } })
+            Assert.Throws<InvalidDataException>(() => Review(reuse with { Members = [invalid] }));
+        Assert.Throws<InvalidDataException>(() => DeploymentImageUpdate.SupersedingReplicas(heldDelta, held with { Request = Guid.NewGuid() }));
+        var scale = new WorkloadMaintenanceBaseline(Guid.NewGuid(), null, receipt.Uid, original.TargetGeneration, 3);
+        var scaled = current with { MaintenanceTarget = scale };
+        var superseding = DeploymentImageUpdate.Capture(scaled, target, current.ApplicationVersion,
+            DeploymentIntents.Encode(original), DeploymentIntents.Encode(receipt));
+        Assert.Equal(scale, superseding.Maintenance);
+        Assert.Equal(new CorrectiveReplicaDelta(1, 2), superseding.Replicas);
+        var adjusted = DeploymentIntents.PrepareWithSelection(after, original.Owner, original.ManagedWorkload,
+            original.TargetGeneration + 1, Guid.NewGuid(), receipt, runtime, null, maintenance: scale, supersedesScale: true);
+        var adjustedKey = current.Key with { Generation = DeploymentGeneration.Create(adjusted.TargetGeneration) };
+        var fact = new ConfirmedWorkloadFact(adjustedKey, current.ManagedIdentity, adjusted.Operation, DeploymentIntents.Encode(adjusted),
+            DeploymentIntents.Encode(Receipt(adjusted)))
+        { Maintenance = scale };
+        bool Matches(ConfirmedWorkloadFact proof) => DeploymentImageUpdate.MatchesConfirmedFact(
+            current with { Key = adjustedKey, Marker = adjusted.Operation, Inputs = target, ConfirmedFact = proof },
+            proof.Intent, proof.Receipt, after);
+        Assert.False(Matches(fact));
+        Assert.True(Matches(fact with { WrittenScaleSuperseded = true }));
+        var forged = adjusted with { Target = adjusted.Target with { Replicas = 3 } };
+        Assert.False(Matches(fact with
+        {
+            WrittenScaleSuperseded = true,
+            Intent = DeploymentIntents.Encode(forged),
+            Receipt = DeploymentIntents.Encode(Receipt(forged))
+        }));
+        Assert.Throws<WorkloadUpdateRefusedException>(() => DeploymentImageUpdate.Capture(
+            scaled with { MaintenanceTarget = scale with { Uid = "foreign" } }, target, current.ApplicationVersion,
+            DeploymentIntents.Encode(original), DeploymentIntents.Encode(receipt)));
+        var next = DeploymentIntents.Prepare(after, original.Owner, original.ManagedWorkload,
+            original.TargetGeneration + 1, Guid.NewGuid(), receipt, runtime);
+        Assert.Equal(receipt.Uid, next.ExpectedUid);
+        Assert.Equal(original.Target.Runtime, next.Target.Runtime);
+        var patch = DeploymentObjects.Patch(KernelTests.Object(original, receipt.Uid), next);
+        Assert.Equal(new[] { "/metadata/uid", "/metadata/resourceVersion" }, patch.Take(2).Select(item => item!["path"]!.GetValue<string>()));
+        var fields = patch.Where(item => item!["op"]!.GetValue<string>() != "test" &&
+            !item["path"]!.GetValue<string>().StartsWith("/metadata/annotations/", StringComparison.Ordinal));
+        var scalar = Assert.Single(fields)!;
+        Assert.Equal("/spec/replicas", scalar["path"]!.GetValue<string>());
+        Assert.Equal(2, scalar["value"]!.GetValue<int>());
+    }
+
+    [Fact]
     public void Corrective_capture_accepts_supported_replica_change_with_same_image_and_identity()
     {
         var current = InternalDeploymentPlacementTests.Contexts(false)[0];
@@ -310,8 +451,103 @@ public sealed class DeploymentImageUpdateTests
             physical with { ManagedIdentity = Guid.NewGuid() }));
         Assert.Throws<InvalidDataException>(() => adapter.CapturePhysicalCorrection(undispatched, successor, current.ApplicationVersion,
             physical with { Receipt = DeploymentIntents.Encode(Receipt(intent) with { Operation = Guid.NewGuid() }) }));
-        Assert.Throws<WorkloadUpdateRefusedException>(() =>
-            adapter.CaptureUpdate(current, successor, current.ApplicationVersion, intentJson, receiptJson));
+        var ordinary = adapter.CaptureUpdate(current, successor, current.ApplicationVersion, intentJson, receiptJson);
+        Assert.Equal(update.Replicas, JsonSerializer.Deserialize(ordinary.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.Replicas);
+    }
+
+    [Fact]
+    public void Ordinary_template_update_preserves_unowned_environment_and_proves_key_removal()
+    {
+        static JsonObject Map(params (string Name, JsonNode Value)[] pairs) => new()
+        {
+            ["kind"] = "object",
+            ["members"] = new JsonObject(pairs.Select(pair => KeyValuePair.Create<string, JsonNode?>(pair.Name, pair.Value)))
+        };
+        static JsonObject Number(string text) => new() { ["kind"] = "number", ["value"] = text };
+        var current = InternalDeploymentPlacementTests.Contexts(false)[0];
+        current = current with
+        {
+            Inputs = Target(current, root => Properties(root)["env"] = Map(
+            ("MODE", Map(("value", Value("first")))), ("REMOVE", Map(("value", Value("previous"))))))
+        };
+        var target = Target(current, root =>
+        {
+            var properties = Properties(root);
+            properties["image"]!["members"]!["reference"] = Value("registry.example/app:v2");
+            properties["env"] = Map(("MODE", Map(("configMapKey", Map(("name", Value("settings")), ("key", Value("mode")))))),
+                ("NEW", Map(("secretKey", Map(("name", Value("reference")), ("key", Value("value")))))));
+            properties["ports"] = Map(("web", Map(("containerPort", Number("8080")))));
+            properties["probes"] = Map(("readiness", Map(("tcpSocket", Map(("port", Value("web")))))));
+            properties["overrides"] = Map(("replicas", Number("2")), ("resources", Map(
+                ("requests", Map(("cpu", Value("250m")), ("memory", Value("32Mi")))))));
+        }, revisionNumber: 3);
+        var spelled = current with { Inputs = target };
+        var equivalent = Target(spelled, root =>
+        {
+            var values = Properties(root)["overrides"]!["members"]!["resources"]!["members"]!["requests"]!["members"]!;
+            values["cpu"] = Value("0.25");
+            values["memory"] = Value("32768Ki");
+        }, revisionNumber: 4);
+        var adapter = new InternalDeploymentAction(null!);
+        Assert.True(adapter.SameDeploymentSettings(spelled, equivalent, current.ApplicationVersion));
+        Assert.False(adapter.SameDeploymentSettings(current, equivalent, current.ApplicationVersion));
+        var original = DeploymentIntents.Prepare(InternalDeploymentAction.Resolve(current), Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker);
+        var receipt = Receipt(original);
+        var next = InternalDeploymentAction.Resolve(target, "v2", (ProviderInput.Workload)current.Subject);
+        var delta = DeploymentImageUpdate.Capture(current, target, "v2", DeploymentIntents.Encode(original), DeploymentIntents.Encode(receipt));
+        Assert.Equal("ImageChanged", delta.Classification);
+        var update = DeploymentIntents.Prepare(next, original.Owner, original.ManagedWorkload,
+            original.TargetGeneration + 1, Guid.NewGuid(), receipt);
+        var live = KernelTests.Object(original, receipt.Uid);
+        var env = live["spec"]!["template"]!["spec"]!["containers"]![0]!["env"]!.AsArray();
+        env.Insert(0, new JsonObject { ["name"] = "INJECTED", ["value"] = "preserved" });
+        var foreign = env[0]!.DeepClone();
+        env[0]!["name"] = "NEW";
+        Assert.Throws<Haby.Kubernetes.Contracts.WorkloadContractException>(() => DeploymentObjects.Patch(live, update));
+        env[0] = foreign.DeepClone();
+        var removed = env[2]!.DeepClone();
+        var patch = DeploymentObjects.Patch(live, update);
+        ResourceRequirementsTests.Apply(live, patch);
+        Assert.True(JsonNode.DeepEquals(foreign, env[0]));
+        Assert.Equal(receipt.Uid, DeploymentObjects.Receipt(live, update, ConfirmationSource.Observation).Uid);
+        Assert.Equal(3, env.Count);
+        Assert.Equal("settings", env[1]!["valueFrom"]!["configMapKeyRef"]!["name"]!.GetValue<string>());
+        Assert.Equal("reference", env[2]!["valueFrom"]!["secretKeyRef"]!["name"]!.GetValue<string>());
+        env.Add(removed);
+        Assert.Throws<Haby.Kubernetes.Contracts.WorkloadContractException>(() => DeploymentObjects.Receipt(live, update, ConfirmationSource.Observation));
+    }
+
+    [Fact]
+    public void Ordinary_policy_edits_share_one_conditional_patch_without_a_template_rollout()
+    {
+        var current = InternalDeploymentPlacementTests.Contexts(false)[0];
+        var target = Target(current, root => Properties(root)["overrides"] = new JsonObject
+        {
+            ["kind"] = "object",
+            ["members"] = new JsonObject
+            {
+                ["minReadySeconds"] = new JsonObject { ["kind"] = "number", ["value"] = "3" },
+                ["rolloutSeconds"] = new JsonObject { ["kind"] = "number", ["value"] = "90" },
+                ["strategy"] = new JsonObject { ["kind"] = "object", ["members"] = new JsonObject { ["type"] = Value("Recreate") } }
+            }
+        });
+        var before = InternalDeploymentAction.Resolve(current);
+        var after = InternalDeploymentAction.Resolve(target, current.ApplicationVersion, (ProviderInput.Workload)current.Subject);
+        var intent = DeploymentIntents.Prepare(before, Guid.Parse(current.Key.DeploymentId.ToString()),
+            current.ManagedIdentity, current.Key.Generation.Value, current.Marker);
+        var receipt = Receipt(intent);
+        var delta = DeploymentImageUpdate.Capture(current, target, current.ApplicationVersion,
+            DeploymentIntents.Encode(intent), DeploymentIntents.Encode(receipt));
+        Assert.Equal(new CorrectiveMinReadySecondsDelta(0, 3), delta.MinReadySeconds);
+        Assert.Equal(new CorrectiveRolloutSecondsDelta(600, 90), delta.RolloutSeconds);
+        var update = DeploymentIntents.Prepare(after, intent.Owner, intent.ManagedWorkload,
+            intent.TargetGeneration + 1, Guid.NewGuid(), receipt);
+        var patch = DeploymentObjects.Patch(KernelTests.Object(intent, receipt.Uid), update);
+        var edits = patch.Where(item => item!["op"]!.GetValue<string>() != "test")
+            .Select(item => item!["path"]!.GetValue<string>()).Where(path => path.StartsWith("/spec/", StringComparison.Ordinal));
+        Assert.Equal(new[] { "/spec/minReadySeconds", "/spec/progressDeadlineSeconds", "/spec/strategy/type", "/spec/strategy/rollingUpdate" }, edits);
+        Assert.Equal(receipt.Uid, update.ExpectedUid);
     }
 
     [Fact]
@@ -349,8 +585,8 @@ public sealed class DeploymentImageUpdateTests
         var update = JsonSerializer.Deserialize(delta.Delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
         Assert.Equal(captured.MinReadySeconds, update.MinReadySeconds);
         Assert.Equal("original-uid", update.Uid);
-        Assert.Throws<WorkloadUpdateRefusedException>(() =>
-            adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
+        var ordinary = adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson);
+        Assert.Equal(captured.MinReadySeconds, JsonSerializer.Deserialize(ordinary.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.MinReadySeconds);
         Assert.Null(planner.CaptureCorrection(target, current.ApplicationVersion, target, current.ApplicationVersion, subject).MinReadySeconds);
         Assert.Throws<InvalidDataException>(() =>
             planner.CaptureCorrection(current.Inputs, current.ApplicationVersion, Setting("1", changeContainer: true), current.ApplicationVersion, subject));
@@ -392,8 +628,8 @@ public sealed class DeploymentImageUpdateTests
         var update = JsonSerializer.Deserialize(delta.Delta.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!;
         Assert.Equal(captured.RolloutSeconds, update.RolloutSeconds);
         Assert.Equal("original-uid", update.Uid);
-        Assert.Throws<WorkloadUpdateRefusedException>(() =>
-            adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson));
+        var ordinary = adapter.CaptureUpdate(current, target, current.ApplicationVersion, intentJson, receiptJson);
+        Assert.Equal(captured.RolloutSeconds, JsonSerializer.Deserialize(ordinary.Json, DeploymentUpdateMetadata.Default.DeploymentImageUpdateDocument)!.RolloutSeconds);
         Assert.Null(planner.CaptureCorrection(target, current.ApplicationVersion, target, current.ApplicationVersion, subject).RolloutSeconds);
         Assert.Throws<Haby.Kubernetes.Contracts.WorkloadContractException>(() => planner.CaptureCorrection(current.Inputs, current.ApplicationVersion,
             Setting("10", minReady: "10"), current.ApplicationVersion, subject));

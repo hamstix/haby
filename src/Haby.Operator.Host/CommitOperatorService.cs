@@ -55,7 +55,20 @@ public sealed partial class ManifestOperatorService
         // Project the exact accepted graph, never current aliases or a newly calculated Plan.
         var generation = await committer.FindGenerationAsync(saved.DeploymentId, saved.Generation, cancellationToken)
             ?? throw new InvalidOperationException("Committed desired generation was not found.");
-        return new CommitReply { Status = status, Commit = Summary(saved), DesiredGeneration = await GenerationSummaryAsync(generation, cancellationToken), WorkloadStage = await StageSummaryAsync(generation, cancellationToken) };
+        // A no-op Plan can reference a generation written by another Plan. Its
+        // review must not describe the historical rollout as a new effect.
+        var review = generation.Graph;
+        if (saved.PlanId != generation.PlanId && generation.Inputs.Providers.Entries.Keys.Any(x => x is ProviderInput.Workload))
+        {
+            var alias = await deploymentAdmission.FindPlanAsync(saved.PlanId, cancellationToken);
+            if (alias?.Id != saved.PlanId || alias.Graph.WorkloadUpdate?.Document is not { } update ||
+                update.Deployment.ToString() != saved.DeploymentId.ToString() || update.TargetGeneration != saved.Generation.Value ||
+                update.BaselineGeneration != saved.Generation.Value || update.Plan != Guid.Parse(generation.PlanId.ToString()) ||
+                update.Fingerprint != DurableOperationGraphCodec.Fingerprint(generation.Inputs, generation.Graph))
+                throw new InvalidDataException("Committed Workload Plan review unavailable.");
+            review = alias.Graph;
+        }
+        return new CommitReply { Status = status, Commit = Summary(saved), DesiredGeneration = await GenerationSummaryAsync(generation, cancellationToken, review), WorkloadStage = await StageSummaryAsync(generation, cancellationToken) };
     }
 
     public override async Task<CommitReply> GetGeneration(GenerationRequest request, ServerCallContext context)
@@ -120,7 +133,8 @@ public sealed partial class ManifestOperatorService
         return result;
     }
 
-    private async Task<DesiredGenerationSummary> GenerationSummaryAsync(DurableDesiredGeneration value, CancellationToken token)
+    private async Task<DesiredGenerationSummary> GenerationSummaryAsync(DurableDesiredGeneration value, CancellationToken token,
+        DurableOperationGraph? review = null)
     {
         var summary = new DesiredGenerationSummary
         {
@@ -134,7 +148,7 @@ public sealed partial class ManifestOperatorService
             EnvironmentId = value.Inputs.EnvironmentKey.Value,
             Reference = Reference(value.Inputs.Revision),
         };
-        summary.WorkloadDescription = await WorkloadSummaryAsync(value.Inputs, token);
+        summary.WorkloadDescription = await WorkloadSummaryAsync(value.Inputs, review ?? value.Graph, token);
         summary.ProviderInputs.AddRange(ProviderInputSummaries(value.Inputs));
         summary.Operations.AddRange(OperationSummaries(value.Graph));
         var names = descriptions.Targets(value.Inputs, value.Graph);

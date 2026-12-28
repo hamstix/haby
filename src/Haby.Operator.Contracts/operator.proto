@@ -560,9 +560,24 @@ message PlannedOperationSummary {
   string action_contract = 3;
   repeated string dependencies = 4;
 }
+enum WorkloadDeploymentEffect {
+  WORKLOAD_DEPLOYMENT_EFFECT_UNSPECIFIED = 0;
+  WORKLOAD_DEPLOYMENT_EFFECT_NO_CHANGE = 1;
+  WORKLOAD_DEPLOYMENT_EFFECT_PATCH_IN_PLACE = 2;
+  WORKLOAD_DEPLOYMENT_EFFECT_TEMPLATE_ROLLOUT = 3;
+}
+enum WorkloadDeliveryEffect {
+  WORKLOAD_DELIVERY_EFFECT_UNSPECIFIED = 0;
+  WORKLOAD_DELIVERY_EFFECT_REUSE = 1;
+  WORKLOAD_DELIVERY_EFFECT_PREPARE = 2;
+}
 message WorkloadReviewItem {
   string component_id = 1; string workload_id = 2; string contract = 3;
   string target_name = 4; string image_reference = 5; repeated string documents = 6;
+  optional WorkloadDeploymentEffect deployment_effect = 7;
+  optional WorkloadDeliveryEffect delivery_effect = 8;
+  optional int32 live_replicas = 9;
+  optional int32 start_replicas = 10;
 }
 message WorkloadReview { string status = 1; repeated WorkloadReviewItem items = 2; }
 message DurablePlanSummary {

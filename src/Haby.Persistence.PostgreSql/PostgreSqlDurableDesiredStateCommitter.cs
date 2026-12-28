@@ -75,11 +75,28 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         if (receipt is null) return null;
         var accepted = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == receipt.DeploymentId &&
             x.Generation == receipt.Generation, token);
-        if (accepted is null || !MatchesDirectReceipt(plan, receipt, accepted)) return new DurableCommitResult.PlanInputUnavailable();
+        if (accepted is null || !MatchesReceipt(plan, receipt, accepted, replay: true)) return new DurableCommitResult.PlanInputUnavailable();
         return new DurableCommitResult.Committed(ToCommit(receipt));
     }
 
-    internal static bool MatchesDirectReceipt(DurablePlanRow plan, DeploymentPlanCommitRow receipt, DeploymentGenerationRow accepted)
+    // Initial acquisition governs the original effects. A no-op Plan can refer to their
+    // exact completed generation without acquiring that authority a second time.
+    private static bool SameWorkloadGeneration(DurablePlanRow plan, DurableOperationGraph graph, DeploymentGenerationRow accepted) =>
+        plan.InternalEffects && accepted.InternalEffects && plan.DirectExpectedGeneration == accepted.Generation &&
+        graph.Acquisitions.WorkloadAdoption is null && graph.AdoptionProof.Count == 0 &&
+        graph.WorkloadUpdate?.Document is
+        {
+            Applied: { Kind: WorkloadAppliedBaselineKind.Workload } applied,
+            ReplacedDesiredGeneration: null, SupersededIncomplete: null
+        } update &&
+        update.Deployment == accepted.DeploymentId && update.TargetGeneration == accepted.Generation &&
+        applied.Generation == accepted.Generation && applied.Plan == accepted.PlanId && applied.Fingerprint == accepted.Fingerprint &&
+        accepted.Inputs().Acquisitions.Resources.SequenceEqual(graph.Acquisitions.Resources);
+
+    internal static bool MatchesDirectReceipt(DurablePlanRow plan, DeploymentPlanCommitRow receipt, DeploymentGenerationRow accepted) =>
+        MatchesReceipt(plan, receipt, accepted, replay: false);
+
+    private static bool MatchesReceipt(DurablePlanRow plan, DeploymentPlanCommitRow receipt, DeploymentGenerationRow accepted, bool replay)
     {
         if (plan.SnapshotFormatVersion != DurableInputStorage.Version || receipt.PlanId != plan.Id ||
             accepted.DeploymentId != receipt.DeploymentId || accepted.Generation != receipt.Generation ||
@@ -91,13 +108,14 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         if (accepted.PlanId == plan.Id)
             return accepted.ActorId == receipt.ActorId && accepted.AcceptedAt == receipt.CommittedAt &&
                 accepted.GraphJson == plan.GraphJson && accepted.Fingerprint == plan.Fingerprint;
-        if (plan.InternalEffects || plan.DirectExpectedGeneration != receipt.Generation) return false;
+        if (plan.InternalEffects && !replay || plan.DirectExpectedGeneration != receipt.Generation) return false;
         try
         {
             var graph = DurableOperationGraphCodec.Decode(plan.GraphJson);
             return graph.Nodes.Count == 0 && graph.Baseline is { } baseline &&
                 baseline.Deployment.ToString() == receipt.DeploymentId.ToString() && baseline.Generation == receipt.Generation &&
-                baseline.Fingerprint == accepted.Fingerprint;
+                baseline.Fingerprint == accepted.Fingerprint &&
+                (!plan.InternalEffects || SameWorkloadGeneration(plan, graph, accepted) && plan.Inputs().Acquisitions.Equals(graph.Acquisitions));
         }
         catch (InvalidDataException) { return false; }
     }
@@ -368,7 +386,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             var previous = await context.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == actual.Id && x.Generation == actual.DesiredGeneration, cancellationToken);
             unchanged = replaced is null && correctiveIntent is null && previous.RevisionNumber == plan.RevisionNumber && previous.ConfigurationJson == plan.ConfigurationJson &&
                 previous.Inputs().Providers.Equals(inputs.Providers) &&
-                graph.Nodes.Count == 0 && previous.Inputs().Acquisitions.Equals(inputs.Acquisitions);
+                graph.Nodes.Count == 0 && (previous.Inputs().Acquisitions.Equals(inputs.Acquisitions) ||
+                    SameWorkloadGeneration(plan, graph, previous));
             if (unchanged) generation = actual.DesiredGeneration;
             else
             {

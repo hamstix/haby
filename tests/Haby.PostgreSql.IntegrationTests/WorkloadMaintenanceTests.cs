@@ -20,6 +20,569 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class DurableDeploymentPlanningTests
 {
+    private async Task<(InternalScenario Scenario, JsonNode Manifest)> ConfiguredScaleBaselineAsync(
+        MaintenanceDeploymentFixture cluster, WorkloadPlanAbsenceFixture kubernetes, int? declared = null)
+    {
+        JsonNode? manifest = null;
+        var scenario = await InternalScenarioAsync(initialOnly: true, suppliedConfiguration: kubernetes.ConfigureAsync,
+            actualKubernetesProbe: kubernetes.CheckFixtureBindingAsync, configureManifest: envelope =>
+            {
+                cluster.Application = envelope["manifest"]!["metadata"]!["id"]!.GetValue<string>();
+                ConfiguredDocuments(envelope);
+                if (declared.HasValue)
+                    envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["overrides"] = new JsonObject { ["replicas"] = declared.Value };
+                manifest = envelope.DeepClone();
+            }, acceptGeneration: async (services, environment, revision) =>
+            {
+                await using var db = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+                await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + db.Database.GetConnectionString(), "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+                await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+                using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+                var client = OperatorTestCredentials.Client(channel);
+                var accepted = await PlanCommitSubmitAsync(client, new()
+                {
+                    EnvironmentId = "initial",
+                    Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
+                    Precondition = PlanningPrecondition.ExpectedAbsence
+                });
+                var applied = await client.WaitGenerationAsync(new() { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation, RequestId = "configured-initial" });
+                Assert.True(applied.CurrentApplied && applied.CurrentReady, applied.Outcome + "/" + applied.CompletionReason);
+                return new(DeploymentPlanId.Parse(accepted.Commit.PlanId), ApplicationDeploymentId.Parse(accepted.Commit.DeploymentId),
+                    DeploymentGeneration.Create(accepted.Commit.Generation), DateTimeOffset.Parse(accepted.Commit.CommittedAtUtc), accepted.Commit.TechnicalActorId);
+            });
+        return (scenario, manifest!);
+    }
+
+    [Fact]
+    public Task Direct_held_count_change_requires_verified_quiescence_and_preserves_the_physical_origin() =>
+        VerifyHeldDeclarationAsync([3], 4);
+
+    [Fact]
+    public Task Changed_declaration_while_stopped_takes_effect_only_on_explicit_Start() =>
+        VerifyHeldDeclarationAsync([2, 3, 4], 4);
+
+    [Fact]
+    public Task Unchanged_declaration_while_stopped_preserves_the_Scale_target() =>
+        VerifyHeldDeclarationAsync([2], 2);
+
+    [Fact]
+    public Task Combined_count_and_image_edit_preserves_the_new_Start_target_through_later_updates() =>
+        VerifyHeldDeclarationAsync([6, 7], 6);
+
+    private async Task VerifyHeldDeclarationAsync(int[] edits, int target)
+    {
+        var cluster = new MaintenanceDeploymentFixture();
+        await using var kubernetes = new WorkloadPlanAbsenceFixture(cluster.HandleAsync);
+        await kubernetes.StartAsync();
+        var (scenario, manifest) = await ConfiguredScaleBaselineAsync(cluster, kubernetes, 3);
+        var uid = cluster.Uid("api");
+        var generation = scenario.Commit.Generation.Value;
+        var deployment = scenario.Commit.DeploymentId.ToString();
+        await using var importer = InternalServices(scenario.Connection, scenario.Time);
+        var properties = manifest["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
+        WorkloadMaintenanceRequest Request(WorkloadMaintenanceAction action) => new()
+        {
+            Environment = "initial",
+            ApplicationId = cluster.Application,
+            Component = "api",
+            Action = action,
+            RequestId = Guid.NewGuid().ToString("D")
+        };
+        var reference = "";
+        var direct = edits is [3];
+        foreach (var version in edits.Append(0))
+        {
+            await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+            await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+            var client = OperatorTestCredentials.Client(channel);
+            if (reference.Length == 0)
+            {
+                Assert.Equal(3, cluster.Replicas("api"));
+                var scale = Request(WorkloadMaintenanceAction.Scale);
+                scale.Replicas = 2;
+                Assert.Equal("completed", (await client.MaintainWorkloadsAsync(scale)).Status);
+                Assert.Equal(2, cluster.Replicas("api"));
+            }
+            var stop = await client.MaintainWorkloadsAsync(Request(WorkloadMaintenanceAction.Stop));
+            Assert.Equal("completed", stop.Status);
+            var held = Assert.Single(stop.Members);
+            Assert.Equal(2, held.SavedReplicas);
+            if (reference.Length == 0) reference = held.StopReference;
+            Assert.Equal(reference, held.StopReference);
+            Assert.Equal(0, cluster.Replicas("api"));
+            var writes = cluster.PatchRequests;
+            if (version == 0)
+            {
+                var start = Request(WorkloadMaintenanceAction.Start);
+                start.ExpectedGeneration = generation;
+                start.StopReference = reference;
+                if (direct)
+                {
+                    cluster.DropPatchReply = true;
+                    Assert.Equal("pending", (await client.MaintainWorkloadsAsync(start)).Status);
+                    Assert.Equal(writes + 1, cluster.PatchRequests);
+                    cluster.DropPatchReply = false;
+                    await host.StopAsync();
+                    await using var recovery = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+                    await OperatorTestCredentials.StartWithIssuedOperatorAsync(recovery);
+                    using var restored = GrpcChannel.ForAddress(recovery.Urls.Single());
+                    var recovered = OperatorTestCredentials.Client(restored);
+                    await StartAndUpdateAsync(recovered);
+                }
+                else await StartAndUpdateAsync(client);
+                break;
+
+                async Task StartAndUpdateAsync(ManifestOperator.ManifestOperatorClient client)
+                {
+                    Assert.Equal("completed", (await client.MaintainWorkloadsAsync(start)).Status);
+                    Assert.Equal("completed", (await client.MaintainWorkloadsAsync(start)).Status);
+                    Assert.Equal("submitted", (await client.SubmitGenerationAsync(new() { DeploymentId = deployment, Generation = generation })).Outcome);
+                    Assert.Equal(target, cluster.Replicas("api"));
+                    Assert.Equal(writes + 1, cluster.PatchRequests);
+                    properties["image"]!["reference"] = "registry.example/app:resumed";
+                    var resumed = await ImportUpdate(importer, manifest, "held-resumed");
+                    await PlanCommitSubmitAsync(client, new()
+                    {
+                        EnvironmentId = "initial",
+                        Reference = new() { ApplicationRecordId = resumed.ApplicationRecordId.ToString(), RevisionNumber = resumed.RevisionNumber.Value },
+                        Precondition = PlanningPrecondition.ExpectedGeneration,
+                        ExpectedGeneration = generation
+                    }, deployment, ++generation);
+                    var ready = await client.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = generation, RequestId = "held-resumed" });
+                    Assert.True(ready.CurrentApplied && ready.CurrentReady, ready.Outcome + "/" + ready.CompletionReason);
+                    Assert.Equal(target, cluster.Replicas("api"));
+                    Assert.Equal(writes + 2, cluster.PatchRequests);
+                }
+            }
+            if (version is 3 or 6) properties["overrides"]!["replicas"] = target;
+            if (version != 3) properties["image"]!["reference"] = $"registry.example/app:v{version}";
+            var revision = await ImportUpdate(importer, manifest, $"held-v{version}");
+            var proposal = new CreatePlanRequest
+            {
+                EnvironmentId = "initial",
+                Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
+                Precondition = PlanningPrecondition.ExpectedGeneration,
+                ExpectedGeneration = generation
+            };
+            if (direct)
+            {
+                cluster.HpaTarget = "api";
+                var conflict = await client.CreatePlanAsync(proposal);
+                Assert.Equal(PlanningStatus.PlanInputUnavailable, conflict.Status);
+                Assert.Null(conflict.Plan);
+                Assert.Equal(writes, cluster.PatchRequests);
+                cluster.HpaTarget = null;
+            }
+            var commit = await PlanCommitSubmitAsync(client, proposal, deployment, ++generation);
+            var review = (await client.GetPlanAsync(new() { PlanId = commit.Commit.PlanId })).Plan.WorkloadDescription;
+            Assert.Equal("available", review.Status);
+            var proposed = Assert.Single(review.Items);
+            Assert.True(proposed.HasLiveReplicas && proposed.HasStartReplicas);
+            Assert.Equal(0, proposed.LiveReplicas);
+            Assert.Equal(version == 2 ? 2 : target, proposed.StartReplicas);
+            Assert.Equal(version == 3 ? WorkloadDeploymentEffect.NoChange : WorkloadDeploymentEffect.TemplateRollout, proposed.DeploymentEffect);
+            Assert.Equal(review, commit.DesiredGeneration.WorkloadDescription);
+            if (direct)
+            {
+                await using var catalog = await host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+                var accepted = await catalog.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == generation);
+                var graph = DurableOperationGraphCodec.Decode(accepted.GraphJson);
+                var document = graph.WorkloadUpdate!.Document;
+                var member = Assert.Single(document.Members);
+                var actions = host.Services.GetRequiredService<InternalDurableActions>();
+                await actions.RequireUpdateMaintenanceAsync(catalog, accepted, graph, default);
+                foreach (var invalid in new[] { member with { StartReplicas = 5 }, member with { Maintenance = member.Maintenance! with { Request = Guid.NewGuid() } } })
+                {
+                    var substituted = graph.WithWorkloadUpdate(new(document with { Members = [invalid] }));
+                    await Assert.ThrowsAsync<InvalidDataException>(() => actions.RequireUpdateMaintenanceAsync(catalog, accepted, substituted, default));
+                }
+                cluster.HpaTarget = "api";
+                var blocked = await client.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = generation, RequestId = "held-hpa" });
+                Assert.False(blocked.CurrentApplied);
+                Assert.Equal("recipient-evidence-incomplete", blocked.CompletionReason);
+                Assert.Equal(generation - 1, (await catalog.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                Assert.Equal(writes, cluster.PatchRequests);
+                cluster.HpaTarget = null;
+            }
+            var applied = await client.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = generation, RequestId = $"held-v{version}" });
+            Assert.True(applied.CurrentApplied && !applied.CurrentReady, applied.Outcome + "/" + applied.CompletionReason);
+            Assert.Equal("applied-suspended", applied.CompletionReason);
+            if (version == 3) Assert.Equal(1, applied.RetainedWorkloads);
+            else Assert.Contains(applied.Members, row => row.Outcome == "Suspended");
+            Assert.Equal(uid, cluster.Uid("api"));
+            Assert.Equal(0, cluster.Replicas("api"));
+            Assert.Equal(writes + (version == 3 ? 0 : 1), cluster.PatchRequests);
+        }
+    }
+
+    [Fact]
+    public async Task Declared_replica_edit_equal_to_manual_scale_retains_the_original_action_across_later_scale()
+    {
+        var cluster = new MaintenanceDeploymentFixture();
+        await using var kubernetes = new WorkloadPlanAbsenceFixture(cluster.HandleAsync);
+        await kubernetes.StartAsync();
+        var (scenario, manifest) = await ConfiguredScaleBaselineAsync(cluster, kubernetes);
+        var uid = cluster.Uid("api");
+        var generation = scenario.Commit.Generation.Value;
+        var deployment = scenario.Commit.DeploymentId.ToString();
+        await using var importer = InternalServices(scenario.Connection, scenario.Time);
+        var contexts = importer.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        var properties = manifest["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
+        var scale = new WorkloadMaintenanceRequest
+        {
+            Environment = "initial",
+            ApplicationId = cluster.Application,
+            Component = "api",
+            Action = WorkloadMaintenanceAction.Scale,
+            Replicas = 3,
+            RequestId = Guid.NewGuid().ToString("D")
+        };
+        foreach (var generationStep in new[] { 1, 2 })
+        {
+            await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+            await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+            var client = OperatorTestCredentials.Client(channel);
+            if (generationStep == 2)
+            {
+                scale.RequestId = Guid.NewGuid().ToString("D");
+                scale.Replicas = 5;
+            }
+            Assert.Equal("completed", (await client.MaintainWorkloadsAsync(scale)).Status);
+            Assert.Equal(scale.Replicas, cluster.Replicas("api"));
+            if (generationStep == 1)
+                properties["overrides"] = new JsonObject { ["replicas"] = 3 };
+            else
+                properties["image"]!["reference"] = "registry.example/app:v2";
+            var revision = await ImportUpdate(importer, manifest, $"same-v{generationStep}");
+            await PlanCommitSubmitAsync(client, new()
+            {
+                EnvironmentId = "initial",
+                Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
+                Precondition = PlanningPrecondition.ExpectedGeneration,
+                ExpectedGeneration = generation
+            }, deployment, ++generation);
+            if (generationStep == 1)
+            {
+                cluster.ExternalReplicas(2);
+                var drift = await client.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = generation, RequestId = "scale-drift" });
+                Assert.False(drift.CurrentApplied);
+                Assert.Equal("recipient-evidence-incomplete", drift.CompletionReason);
+                await using var stopped = await contexts.CreateDbContextAsync();
+                Assert.True((await stopped.WorkloadMaintenanceMembers.AsNoTracking().SingleAsync()).CurrentReplicaBaseline);
+                Assert.Equal(generation - 1, (await stopped.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                Assert.Equal(1, cluster.PatchRequests);
+                cluster.ExternalReplicas(3);
+            }
+            var ready = await client.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = generation, RequestId = $"same-v{generationStep}" });
+            Assert.True(ready.CurrentApplied && ready.CurrentReady, ready.Outcome + "/" + ready.CompletionReason);
+            Assert.Equal(uid, cluster.Uid("api"));
+            Assert.Equal(scale.Replicas, cluster.Replicas("api"));
+            if (generationStep == 1)
+            {
+                var reread = await client.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = generation, RequestId = "fresh-same" });
+                Assert.True(reread.CurrentApplied && reread.CurrentReady, "fresh/" + reread.Outcome + "/" + reread.CompletionReason);
+            }
+            Assert.Equal(generationStep == 1 ? 1 : 3, cluster.PatchRequests);
+            await using var db = await contexts.CreateDbContextAsync();
+            var active = await db.WorkloadMaintenanceMembers.AsNoTracking().Where(row => row.CurrentReplicaBaseline).ToArrayAsync();
+            if (generationStep == 1) Assert.Empty(active);
+            else Assert.Equal(Guid.Parse(scale.RequestId), Assert.Single(active).RequestId);
+        }
+
+        // The last physical write already incorporated Scale(5). Its earlier
+        // request names another operation, so verify this writer's own receipt.
+        await using var restarted = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+        await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
+        using var recovery = GrpcChannel.ForAddress(restarted.Urls.Single());
+        var resumed = OperatorTestCredentials.Client(recovery);
+        properties["overrides"]!["replicas"] = 5;
+        foreach (var step in new[] { "declared-five", "retain-first", "image-three", "retain-second", "retain-again" })
+        {
+            if (step == "image-three") properties["image"]!["reference"] = "registry.example/app:v3";
+            if (step is "retain-first" or "retain-again") properties["overrides"]!["minReadySeconds"] = 0;
+            if (step == "retain-second") properties["overrides"]!.AsObject().Remove("minReadySeconds");
+            var revision = await ImportUpdate(importer, manifest, step);
+            await PlanCommitSubmitAsync(resumed, new()
+            {
+                EnvironmentId = "initial",
+                Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
+                Precondition = PlanningPrecondition.ExpectedGeneration,
+                ExpectedGeneration = generation
+            }, deployment, ++generation);
+            if (step == "declared-five")
+            {
+                cluster.HpaTarget = "api";
+                var denied = await resumed.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = generation, RequestId = "hpa" });
+                Assert.False(denied.CurrentApplied);
+                Assert.Equal("recipient-evidence-incomplete", denied.CompletionReason);
+                Assert.Equal(3, cluster.PatchRequests);
+                cluster.HpaTarget = null;
+            }
+            var ready = await resumed.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = generation, RequestId = step });
+            Assert.True(ready.CurrentApplied && ready.CurrentReady, step + "/" + ready.Outcome + "/" + ready.CompletionReason);
+            Assert.Equal(uid, cluster.Uid("api"));
+            Assert.Equal(5, cluster.Replicas("api"));
+            Assert.Equal(generation < 6 ? 3 : 4, cluster.PatchRequests);
+            await using var db = await contexts.CreateDbContextAsync();
+            Assert.False(await db.WorkloadMaintenanceMembers.AnyAsync(row => row.CurrentReplicaBaseline));
+            var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == generation);
+            var member = Assert.Single(DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate!.Document.Members);
+            Assert.Equal(step != "image-three", member.RetainsDeployment);
+            // G5 retains the G3 writer. G6 replaces it, G7 uses its immediate
+            // baseline and G8 must carry only the G6 fingerprint.
+            var writer = generation < 6 ? 3L : 6L;
+            var expected = generation == writer + 2 ? await db.DeploymentGenerations.AsNoTracking()
+                .Where(row => row.Generation == writer).Select(row => row.Fingerprint).SingleAsync() : null;
+            Assert.Equal(expected, member.RetainedOriginFingerprint);
+            Assert.Equal(writer, (await db.AppliedMemberFacts.AsNoTracking().SingleAsync(row =>
+                row.Generation == generation && row.Role == AppliedMemberFacts.PrimaryRole)).FactGeneration);
+        }
+    }
+
+    [Fact]
+    public async Task Declared_replica_edit_supersedes_manual_scale_only_when_Applied()
+    {
+        var cluster = new MaintenanceDeploymentFixture();
+        await using var kubernetes = new WorkloadPlanAbsenceFixture(cluster.HandleAsync);
+        await kubernetes.StartAsync();
+        var (scenario, manifest) = await ConfiguredScaleBaselineAsync(cluster, kubernetes);
+        var uid = cluster.Uid("api");
+        var generation = scenario.Commit.Generation.Value;
+        var deployment = scenario.Commit.DeploymentId.ToString();
+        await using var importer = InternalServices(scenario.Connection, scenario.Time);
+        var contexts = importer.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        var properties = manifest["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
+        var scale = new WorkloadMaintenanceRequest
+        {
+            Environment = "initial",
+            ApplicationId = cluster.Application,
+            Component = "api",
+            Action = WorkloadMaintenanceAction.Scale,
+            Replicas = 3,
+            RequestId = Guid.NewGuid().ToString("D")
+        };
+        async Task AssertBaselineAsync(bool active)
+        {
+            await using var db = await contexts.CreateDbContextAsync();
+            var member = await db.WorkloadMaintenanceMembers.AsNoTracking().SingleAsync();
+            Assert.Equal(Guid.Parse(scale.RequestId), member.RequestId);
+            Assert.Equal("Completed", member.State);
+            Assert.Equal(active, member.CurrentReplicaBaseline);
+            Assert.False(member.ActiveHold);
+        }
+        foreach (var version in new[] { 2, 3, 4 })
+        {
+            await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+            await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
+            using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+            var client = OperatorTestCredentials.Client(channel);
+            if (version == 2)
+            {
+                Assert.Equal("completed", (await client.MaintainWorkloadsAsync(scale)).Status);
+                Assert.Equal(3, cluster.Replicas("api"));
+            }
+            if (version == 3)
+                properties["overrides"] = new JsonObject { ["replicas"] = 4, ["minReadySeconds"] = 2 };
+            var image = $"registry.example/app:v{version}";
+            properties["image"]!["reference"] = image;
+            var revision = await ImportUpdate(importer, manifest, $"declared-v{version}");
+            var commit = await PlanCommitSubmitAsync(client, new()
+            {
+                EnvironmentId = "initial",
+                Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
+                Precondition = PlanningPrecondition.ExpectedGeneration,
+                ExpectedGeneration = generation
+            }, deployment, ++generation);
+            var proposed = (await client.GetPlanAsync(new() { PlanId = commit.Commit.PlanId })).Plan.WorkloadDescription;
+            Assert.Equal("available", proposed.Status);
+            var effects = Assert.Single(proposed.Items);
+            Assert.Equal(WorkloadDeploymentEffect.TemplateRollout, effects.DeploymentEffect);
+            Assert.Equal(WorkloadDeliveryEffect.Reuse, effects.DeliveryEffect);
+            Assert.Equal(proposed, commit.DesiredGeneration.WorkloadDescription);
+            await AssertBaselineAsync(version < 4);
+            var target = new GenerationRequest { DeploymentId = deployment, Generation = commit.Commit.Generation };
+            Assert.Equal("submitted", (await client.SubmitGenerationAsync(target)).Outcome);
+            var ready = await client.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = generation, RequestId = $"declared-v{version}" });
+            Assert.True(ready.CurrentApplied && ready.CurrentReady, ready.Outcome + "/" + ready.CompletionReason);
+            await AssertBaselineAsync(version == 2);
+            Assert.Equal(uid, cluster.Uid("api"));
+            Assert.Equal(image, cluster.Image("api"));
+            Assert.Equal(version == 2 ? 3 : 4, cluster.Replicas("api"));
+            Assert.Equal(version == 2 ? 0 : 2, cluster.MinReadySeconds("api"));
+            Assert.Equal(version, cluster.PatchRequests);
+            Assert.Equal(version, cluster.Patches);
+        }
+    }
+
+    [Fact]
+    public async Task Declared_replica_change_reuses_exact_runtime_delivery_for_existing_and_new_Pods()
+    {
+        var cluster = new MaintenanceDeploymentFixture();
+        await using var kubernetes = new WorkloadPlanAbsenceFixture(cluster.HandleAsync);
+        await kubernetes.StartAsync();
+        var (scenario, manifest) = await ConfiguredScaleBaselineAsync(cluster, kubernetes);
+        await using var restarted = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+        await OperatorTestCredentials.StartWithIssuedOperatorAsync(restarted);
+        using var recovery = GrpcChannel.ForAddress(restarted.Urls.Single());
+        var client = OperatorTestCredentials.Client(recovery);
+        var delivery = new ConfigurationDelivery.ConfigurationDeliveryClient(recovery);
+        var contexts = restarted.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        await using var before = await contexts.CreateDbContextAsync();
+        var binding = await before.RuntimeIdentityBindings.AsNoTracking().SingleAsync();
+        var account = RuntimeIdentityCodec.Receipt((await before.OwnedObjects.AsNoTracking().SingleAsync(row => row.Role == RuntimeIdentityCodec.Role)).Payload);
+        var permission = await before.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+        Assert.Equal("Published", permission.Status);
+        Assert.Equal(binding.Id, permission.BindingId);
+        Assert.Equal((await before.ConfigurationDocuments.AsNoTracking().SingleAsync()).Id, permission.RevisionId);
+        var uid = cluster.Uid("api");
+        var template = cluster.Template("api");
+        Assert.Equal(1, cluster.Replicas("api"));
+        var originalPod = cluster.PodName("api", 0);
+        async Task ReadAsync(int pod)
+        {
+            var name = cluster.PodName("api", pod);
+            var token = WorkloadPlanAbsenceFixture.ProjectedToken + "-" + pod;
+            kubernetes.ExpectTokenReview(binding.Audience, account.Intent.Namespace, account.Intent.Name, account.Uid, token, name);
+            var headers = new Metadata { { "authorization", "Bearer " + token } };
+            var result = await delivery.DeliverRuntimeAsync(new() { BindingId = binding.Id.ToString("D"), RevisionId = permission.RevisionId.ToString("D") }, headers);
+            using var document = JsonDocument.Parse(result.Json.Memory);
+            Assert.Equal("frozen", document.RootElement.GetProperty("Mode"u8).GetString());
+        }
+        await ReadAsync(0);
+        var unchanged = await client.CreatePlanAsync(new() { EnvironmentId = "initial", InstalledApplicationId = cluster.Application });
+        Assert.Equal(PlanningStatus.Planned, unchanged.Status);
+        static WorkloadReviewItem Review(WorkloadReview review, WorkloadDeploymentEffect effect)
+        {
+            Assert.Equal("available", review.Status);
+            var item = Assert.Single(review.Items);
+            Assert.Equal(effect, item.DeploymentEffect);
+            Assert.Equal(WorkloadDeliveryEffect.Reuse, item.DeliveryEffect);
+            return item;
+        }
+        var noChange = Review(unchanged.Plan.WorkloadDescription, WorkloadDeploymentEffect.NoChange);
+        var unchangedCommit = await client.CommitPlanAsync(new() { PlanId = unchanged.Plan.PlanId });
+        Assert.Equal(CommitStatus.Committed, unchangedCommit.Status);
+        Assert.Equal(noChange, Review(unchangedCommit.DesiredGeneration.WorkloadDescription, WorkloadDeploymentEffect.NoChange));
+        Assert.Equal(scenario.Commit.Generation.Value, unchangedCommit.Commit.Generation);
+        Assert.Equal(unchangedCommit, await client.CommitPlanAsync(new() { PlanId = unchanged.Plan.PlanId }));
+        Assert.Equal(0, cluster.Patches);
+        await using var importer = InternalServices(scenario.Connection, scenario.Time);
+        var deployment = scenario.Commit.DeploymentId.ToString();
+        var generation = scenario.Commit.Generation.Value;
+        var properties = manifest!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
+        properties["overrides"] = new JsonObject { ["replicas"] = 1 };
+        var equivalent = await ImportUpdate(importer, manifest, "explicit-default");
+        await PlanCommitSubmitAsync(client, new()
+        {
+            EnvironmentId = "initial",
+            Reference = new() { ApplicationRecordId = equivalent.ApplicationRecordId.ToString(), RevisionNumber = equivalent.RevisionNumber.Value },
+            Precondition = PlanningPrecondition.ExpectedGeneration,
+            ExpectedGeneration = generation
+        }, deployment, ++generation);
+        var retained = await client.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = generation, RequestId = "same-count" });
+        Assert.True(retained.CurrentApplied && retained.CurrentReady, retained.Outcome + "/" + retained.CompletionReason);
+        Assert.Equal(0, cluster.Patches);
+        properties["overrides"] = new JsonObject { ["replicas"] = 2 };
+        var revision = await ImportUpdate(importer, manifest, "declared-scale");
+        var plan = await client.CreatePlanAsync(new()
+        {
+            EnvironmentId = "initial",
+            Reference = new() { ApplicationRecordId = revision.ApplicationRecordId.ToString(), RevisionNumber = revision.RevisionNumber.Value },
+            Precondition = PlanningPrecondition.ExpectedGeneration,
+            ExpectedGeneration = generation
+        });
+        Assert.Equal(PlanningStatus.Planned, plan.Status);
+        var commit = await client.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId });
+        Assert.Equal(CommitStatus.Committed, commit.Status);
+        Assert.Equal(generation + 1, commit.Commit.Generation);
+        var patch = Review(plan.Plan.WorkloadDescription, WorkloadDeploymentEffect.PatchInPlace);
+        Assert.Equal(patch, Review(commit.DesiredGeneration.WorkloadDescription, WorkloadDeploymentEffect.PatchInPlace));
+        Assert.Equal(patch, Review((await client.GetPlanAsync(new() { PlanId = plan.Plan.PlanId })).Plan.WorkloadDescription, WorkloadDeploymentEffect.PatchInPlace));
+        var target = new GenerationRequest { DeploymentId = deployment, Generation = commit.Commit.Generation };
+        Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await client.ExecuteGenerationAsync(target)).Status);
+        cluster.DropPatchReply = true;
+        var stopped = await client.SubmitGenerationAsync(target);
+        Assert.Equal("stopped", stopped.Outcome);
+        Assert.Equal("dispatch-uncertain", stopped.Reason);
+        Assert.Equal(1, cluster.Patches);
+        await restarted.StopAsync();
+        await using var resumed = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+        await OperatorTestCredentials.StartWithIssuedOperatorAsync(resumed);
+        using var reconnected = GrpcChannel.ForAddress(resumed.Urls.Single());
+        client = OperatorTestCredentials.Client(reconnected);
+        delivery = new ConfigurationDelivery.ConfigurationDeliveryClient(reconnected);
+        contexts = resumed.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+        var recovered = await client.SubmitGenerationAsync(target);
+        Assert.True(recovered.Outcome == "submitted", recovered.Outcome + "/" + recovered.Reason);
+        var wait = await client.WaitGenerationAsync(new() { DeploymentId = deployment, Generation = commit.Commit.Generation, RequestId = "declared-scale" });
+        Assert.True(wait.CurrentApplied && wait.CurrentReady, wait.Outcome + "/" + wait.CompletionReason);
+        Assert.Equal(2, cluster.Replicas("api"));
+        Assert.Equal(uid, cluster.Uid("api"));
+        Assert.True(JsonNode.DeepEquals(template, cluster.Template("api")));
+        Assert.Equal(originalPod, cluster.PodName("api", 0));
+        Assert.NotEqual(originalPod, cluster.PodName("api", 1));
+        await ReadAsync(0);
+        await ReadAsync(1);
+        kubernetes.AssertTokenReviewed(3);
+        var alias = await client.CreatePlanAsync(new() { EnvironmentId = "initial", InstalledApplicationId = cluster.Application });
+        Assert.Equal(PlanningStatus.Planned, alias.Status);
+        var aliasReview = Review(alias.Plan.WorkloadDescription, WorkloadDeploymentEffect.NoChange);
+        var acceptedAlias = await client.CommitPlanAsync(new() { PlanId = alias.Plan.PlanId });
+        Assert.Equal(target.Generation, acceptedAlias.Commit.Generation);
+        Assert.Equal(aliasReview, Review(acceptedAlias.DesiredGeneration.WorkloadDescription, WorkloadDeploymentEffect.NoChange));
+        Assert.Equal(patch, Review((await client.GetGenerationAsync(target)).DesiredGeneration.WorkloadDescription, WorkloadDeploymentEffect.PatchInPlace));
+        Assert.Equal(unchangedCommit.Commit, (await client.CommitPlanAsync(new() { PlanId = unchanged.Plan.PlanId })).Commit);
+        await using var after = await contexts.CreateDbContextAsync();
+        var accepted = await after.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == target.Generation);
+        var inventory = DurableOperationGraphCodec.Decode(accepted.GraphJson).WorkloadUpdate!.Document;
+        var member = Assert.Single(inventory.Members);
+        Assert.False(member.RetainsDeployment);
+        Assert.True(member.RetainsDelivery);
+        Assert.Empty(member.PrepareDocuments);
+        Assert.Empty(inventory.ObsoletePublications);
+        Assert.Equal(permission.Id, Assert.Single(inventory.RetainedPublications).Permission);
+        var published = await after.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+        Assert.Equal(permission.Id, published.Id);
+        Assert.Equal(permission.ConcurrencyToken, published.ConcurrencyToken);
+        Assert.Equal(permission.RevisionId, (await after.ConfigurationDocuments.AsNoTracking().SingleAsync()).Id);
+        Assert.Equal(binding.Id, (await after.RuntimeIdentityBindings.AsNoTracking().SingleAsync()).Id);
+        Assert.Equal(1, cluster.Patches);
+        Assert.Equal(1, cluster.PatchRequests);
+
+        // A later scale cannot rely on permission that was revoked after planning.
+        properties["overrides"] = new JsonObject { ["replicas"] = 3 };
+        var proposed = await ImportUpdate(importer, manifest, "revoked-scale");
+        var blocked = await client.CreatePlanAsync(new()
+        {
+            EnvironmentId = "initial",
+            Reference = new() { ApplicationRecordId = proposed.ApplicationRecordId.ToString(), RevisionNumber = proposed.RevisionNumber.Value },
+            Precondition = PlanningPrecondition.ExpectedGeneration,
+            ExpectedGeneration = target.Generation
+        });
+        Assert.Equal(PlanningStatus.Planned, blocked.Status);
+        var original = InternalRuntimePublication.ReadReceipt(await after.RuntimePublicationReceipts.AsNoTracking()
+            .SingleAsync(row => row.RequestKey == published.LastRequest));
+        var revoked = await resumed.Services.GetRequiredService<InternalRuntimePublication>().ApplyAsync(original.Request with
+        {
+            Key = "declared-scale-revocation",
+            Operation = RuntimePublicationOperation.RevokePermission,
+            ExpectedToken = published.ConcurrencyToken,
+            Origin = null
+        }, default);
+        Assert.Equal(RuntimePublicationOutcome.Revoked, revoked.Receipt.Outcome);
+        var refusal = await client.CommitPlanAsync(new() { PlanId = blocked.Plan.PlanId });
+        Assert.Equal(CommitStatus.PlanStale, refusal.Status);
+        Assert.Equal(CommitPlanStaleReason.FrozenInputsChanged, refusal.StaleReason);
+        Assert.Null(refusal.Commit);
+        await using var verify = await contexts.CreateDbContextAsync();
+        var owner = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
+        Assert.Equal(target.Generation, owner.DesiredGeneration);
+        Assert.Equal(target.Generation, owner.AppliedGeneration);
+        Assert.Equal(1, cluster.PatchRequests);
+    }
+
     [Fact]
     public async Task Public_maintenance_preserves_live_replica_count_and_waits_for_terminating_recipients()
     {
@@ -113,6 +676,12 @@ public sealed partial class DurableDeploymentPlanningTests
                 proposal = new() { EnvironmentId = "initial", InstalledApplicationId = cluster.Application };
             }
             var committed = await PlanCommitSubmitAsync(resumed, proposal, scenario.Commit.DeploymentId.ToString(), ++generation);
+            var review = (await resumed.GetPlanAsync(new() { PlanId = committed.Commit.PlanId })).Plan.WorkloadDescription;
+            Assert.Equal("available", review.Status);
+            Assert.Equal(review, committed.DesiredGeneration.WorkloadDescription);
+            var api = Assert.Single(review.Items, item => item.ComponentId == "api");
+            Assert.Equal(WorkloadDeploymentEffect.TemplateRollout, api.DeploymentEffect);
+            Assert.Equal(index == 2 ? WorkloadDeliveryEffect.Reuse : WorkloadDeliveryEffect.Prepare, api.DeliveryEffect);
             var target = new GenerationRequest { DeploymentId = committed.Commit.DeploymentId, Generation = generation };
             var applied = await resumed.WaitGenerationAsync(new() { DeploymentId = target.DeploymentId, Generation = generation, RequestId = $"suspended-update-{index}" });
             Assert.True(applied.CurrentApplied, applied.Outcome + "/" + applied.CompletionReason + "/" + string.Join(",", applied.Members.Select(row => row.Outcome + "/" + row.Code)));
@@ -353,15 +922,53 @@ public sealed partial class DurableDeploymentPlanningTests
         Assert.Equal(beforeBatch + 2, cluster.Patches);
         Assert.Equal(documentCount, await final.ConfigurationDocuments.AsNoTracking().CountAsync());
 
-        // The worker is retained from the previous action. Even though its original
-        // generation must not be reconstructed, the terminal request must still match.
+        // All changes were confined to api. The worker keeps the exact initial
+        // physical action without reconstructing the original generation.
         var worker = await final.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.Component == "worker");
         var retained = await final.AppliedMemberFacts.AsNoTracking().SingleAsync(row => row.Generation == generation &&
             row.ManagedWorkloadId == worker.Id && row.Role == AppliedMemberFacts.PrimaryRole);
-        Assert.Equal(generation - 1, retained.FactGeneration);
+        var firstWorker = await final.AppliedMemberFacts.AsNoTracking().SingleAsync(row =>
+            row.Generation == scenario.Commit.Generation.Value && row.ManagedWorkloadId == worker.Id &&
+            row.Role == AppliedMemberFacts.PrimaryRole);
+        var peers = await final.AppliedMemberFacts.AsNoTracking().Where(row => row.ManagedWorkloadId == worker.Id &&
+            row.Role == AppliedMemberFacts.PrimaryRole).OrderBy(row => row.Generation).ToArrayAsync();
+        Assert.Equal(Enumerable.Range(1, (int)generation).Select(value => (long)value), peers.Select(row => row.Generation));
+        Assert.All(peers, row =>
+        {
+            Assert.Equal(scenario.Commit.Generation.Value, row.FactGeneration);
+            Assert.Equal(firstWorker.OperationId, row.OperationId);
+            Assert.Equal(firstWorker.AttemptId, row.AttemptId);
+            Assert.Equal(firstWorker.ConfirmationId, row.ConfirmationId);
+        });
+        Assert.False(await final.ActionIntents.AsNoTracking().AnyAsync(row => row.Generation > 1 &&
+            row.Component == "worker" && row.ActionContract == InternalDeploymentAction.Update));
         IQueryable<DurableActionIntentRow> RetainedIntent(ManifestCatalogDbContext db) => db.ActionIntents.Where(row =>
             row.DeploymentId == retained.DeploymentId && row.Generation == retained.FactGeneration && row.OperationId == retained.OperationId);
+        var beforeDamage = cluster.PatchRequests;
         var originalFingerprint = await RetainedIntent(final).AsNoTracking().Select(row => row.InputFingerprint).SingleAsync();
+        var graphs = await final.DeploymentGenerations.AsNoTracking().OrderBy(row => row.Generation).ToArrayAsync();
+        Assert.Equal(graphs[0].Fingerprint, originalFingerprint);
+        foreach (var successor in graphs.Skip(1))
+        {
+            var update = DurableOperationGraphCodec.Decode(successor.GraphJson).WorkloadUpdate!.Document;
+            var savedWorker = update.Members.Single(row => row.ManagedIdentity == worker.Id);
+            Assert.True(savedWorker.RetainsDeployment);
+            Assert.Equal(successor.Generation == 2 ? null : originalFingerprint, savedWorker.RetainedOriginFingerprint);
+        }
+        var latest = DurableOperationGraphCodec.Decode(graphs[^1].GraphJson).WorkloadUpdate!.Document;
+        var saved = latest.Members.Single(row => row.ManagedIdentity == worker.Id);
+        var terminal = await AppliedMemberFacts.ReadActionAsync(final, retained.DeploymentId, retained.FactGeneration,
+            retained.OperationId, worker.Id, retained.OutputContract, default);
+        AppliedMemberFacts.RequireRetainedOrigin(latest, saved, terminal);
+        foreach (var damaged in new[]
+        {
+            saved with { RetainedOriginFingerprint = null },
+            saved with { RetainedOriginFingerprint = graphs[^1].Fingerprint },
+            saved with { OriginGeneration = 2 },
+            saved with { Operation = "foreign" },
+            saved with { Attempt = Guid.NewGuid() }
+        })
+            Assert.Throws<InvalidDataException>(() => AppliedMemberFacts.RequireRetainedOrigin(latest, damaged, terminal));
         var foreignFingerprint = await final.DeploymentGenerations.AsNoTracking().Where(row => row.Generation == generation)
             .Select(row => row.Fingerprint).SingleAsync();
         Assert.NotEqual(originalFingerprint, foreignFingerprint);
@@ -370,12 +977,14 @@ public sealed partial class DurableDeploymentPlanningTests
         scaleZero.RequestId = Guid.NewGuid().ToString("D");
         Assert.Equal("unavailable", (await resumed.MaintainWorkloadsAsync(scaleZero)).Status);
         Assert.Equal(beforeBatch + 2, cluster.Patches);
+        Assert.Equal(beforeDamage, cluster.PatchRequests);
         Assert.False(await final.WorkloadMaintenanceRequests.AsNoTracking().AnyAsync(row => row.Id == Guid.Parse(scaleZero.RequestId)));
         await CorruptImmutableAsync(scenario, db => RetainedIntent(db).ExecuteUpdateAsync(set =>
             set.SetProperty(row => row.InputFingerprint, originalFingerprint).SetProperty(row => row.RequestId, "different-request")));
         scaleZero.RequestId = Guid.NewGuid().ToString("D");
         Assert.Equal("unavailable", (await resumed.MaintainWorkloadsAsync(scaleZero)).Status);
         Assert.Equal(beforeBatch + 2, cluster.Patches);
+        Assert.Equal(beforeDamage, cluster.PatchRequests);
         Assert.False(await final.WorkloadMaintenanceRequests.AsNoTracking().AnyAsync(row => row.Id == Guid.Parse(scaleZero.RequestId)));
     }
 
@@ -603,7 +1212,7 @@ public sealed partial class DurableDeploymentPlanningTests
         string? deployment = null, long? generation = null)
     {
         var planned = await client.CreatePlanAsync(proposal);
-        Assert.Equal(PlanningStatus.Planned, planned.Status);
+        Assert.True(planned.Status == PlanningStatus.Planned, $"Generation {generation}: {planned.Status}");
         var committed = await client.CommitPlanAsync(new() { PlanId = planned.Plan.PlanId });
         Assert.Equal(CommitStatus.Committed, committed.Status);
         if (deployment is not null) Assert.Equal(deployment, committed.Commit.DeploymentId);
@@ -672,6 +1281,8 @@ public sealed partial class DurableDeploymentPlanningTests
         private readonly Dictionary<string, JsonObject> objects = new(StringComparer.Ordinal);
         internal string Application { get; set; } = "";
         internal bool KeepTerminating { get; set; }
+        internal bool DropPatchReply { get; set; }
+        internal int PatchRequests { get; private set; }
         internal bool KeepInactiveTerminating { get; set; }
         internal string? HpaTarget { get; set; }
         internal int Patches { get; private set; }
@@ -683,6 +1294,7 @@ public sealed partial class DurableDeploymentPlanningTests
             return Application + "-" + component + "-main-pod-" + (marker is null ? "" : marker[..8] + "-") + ordinal;
         }
         internal JsonNode Template(string component) => objects[Application + "-" + component + "-main"]["spec"]!["template"]!.DeepClone();
+        internal int MinReadySeconds(string component) => objects[Application + "-" + component + "-main"]["spec"]!["minReadySeconds"]?.GetValue<int>() ?? 0;
         internal int Replicas(string component) => objects[Application + "-" + component + "-main"]["spec"]!["replicas"]!.GetValue<int>();
         internal void ExternalReplicas(int count, string component = "api")
         {
@@ -759,6 +1371,7 @@ public sealed partial class DurableDeploymentPlanningTests
             }
             if (named is not null && HttpMethods.IsPatch(context.Request.Method) && objects.TryGetValue(named, out var current))
             {
+                PatchRequests++;
                 var patch = (await JsonNode.ParseAsync(context.Request.Body))!.AsArray();
                 foreach (var operation in patch)
                 {
@@ -779,7 +1392,9 @@ public sealed partial class DurableDeploymentPlanningTests
                     else if (verb == "remove") Assert.True(target.AsObject().Remove(field));
                     else { Assert.Contains(verb, new[] { "add", "replace" }); target[field] = operation["value"]!.DeepClone(); }
                 }
-                Patches++; Advance(current); await context.Response.WriteAsync(current.ToJsonString()); return true;
+                Patches++; Advance(current);
+                if (DropPatchReply) { context.Abort(); return true; }
+                await context.Response.WriteAsync(current.ToJsonString()); return true;
             }
             if (!HttpMethods.IsGet(context.Request.Method)) return false;
             var list = new JsonArray();

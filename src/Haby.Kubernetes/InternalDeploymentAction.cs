@@ -56,6 +56,23 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         CaptureUpdate(previous, target, targetVersion, intent, receipt, null);
     public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt, DurablePlanningInputs? applied) =>
         DeploymentImageUpdate.Payload(DeploymentImageUpdate.Capture(previous, target, targetVersion, intent, receipt, applied: applied));
+    public CorrectiveReplicaDelta? SupersedingReplicas(DurableActionPayload delta, WorkloadMaintenanceBaseline scale) =>
+        DeploymentImageUpdate.SupersedingReplicas(delta, scale);
+
+    public bool SameDeploymentSettings(InternalActionContext previous, DurablePlanningInputs target, string targetVersion)
+    {
+        if (previous.Subject is not ProviderInput.Workload subject ||
+            !WorkloadUpdateInputs.SameApartFromDeploymentSettings(previous.Inputs, target)) return false;
+        var before = DeploymentIntents.ProjectionFor(Resolve(previous));
+        var after = DeploymentIntents.ProjectionFor(Resolve(target, targetVersion, subject));
+        if (previous.MaintenanceTarget?.StopReference is not null) before = before with { Replicas = after.Replicas };
+        if (before.Replicas != after.Replicas && previous.MaintenanceTarget is { StopReference: null, EffectiveReplicas: > 0 } scale)
+            before = before with { Replicas = scale.EffectiveReplicas };
+        return DeploymentResources.Same(before.Resources, after.Resources) &&
+            System.Text.Json.JsonSerializer.Serialize(before, KernelJson.Default.DeploymentProjection) ==
+            System.Text.Json.JsonSerializer.Serialize(after with { Resources = before.Resources }, KernelJson.Default.DeploymentProjection);
+    }
+
     public bool CanRetainDelivery(InternalActionContext previous, DurablePlanningInputs target, string targetVersion,
         string receipt, InternalPreparedRuntime runtime)
     {
@@ -197,7 +214,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         else if (context.Update is not null) throw new InvalidDataException("CREATE cannot consume update authority.");
         return DeploymentIntents.Encode(DeploymentIntents.PrepareWithSelection(workload, Guid.Parse(context.Key.DeploymentId.ToString()),
             context.ManagedIdentity, context.Key.Generation.Value, context.Marker, previous, runtime, SelectedDocumentDelta(context), retainedDependencies: context.RetainedAdoption is not null ||
-                context.Update?.Original.Inputs.Acquisitions.WorkloadDependencies is not null, maintenance: context.Update?.Maintenance));
+                context.Update?.Original.Inputs.Acquisitions.WorkloadDependencies is not null, maintenance: context.Update?.Maintenance,
+                supersedesScale: DeploymentImageUpdate.SupersedesScale(context.Update)));
     }
 
     internal static DeploymentRuntime? PrepareRuntime(InternalActionContext context, EffectiveWorkload workload)
@@ -307,6 +325,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         if (captured != authority.Delta || authority.Original.ManagedIdentity != context.ManagedIdentity ||
             authority.Original.Key.DeploymentId != context.Key.DeploymentId || !generationMatches)
             throw new InvalidDataException("Frozen update delta mismatch.");
+        if (authority.Original.ConfirmedFact?.RetainedScale is { StopReference: null } retained)
+            previous = previous with { Projection = previous.Projection with { Replicas = retained.EffectiveReplicas } };
         return previous;
     }
     public InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt)
@@ -415,8 +435,13 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
         ValidateMaintenanceOrigin(origin, intent, receipt) ? await Kernel(origin).ExecuteMaintenanceAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), effect, token, VerifyAdoption(origin)) : new(WorkloadMaintenanceOutcome.Conflict, "maintenance-origin-unavailable");
 
     public async ValueTask<WorkloadMaintenanceResult> ObserveMaintenanceAsync(InternalActionContext origin, string intent, string receipt,
-        WorkloadMaintenanceEffect effect, CancellationToken token) =>
-        ValidateMaintenanceOrigin(origin, intent, receipt) ? await Kernel(origin).ObserveMaintenanceAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt), effect, token, VerifyAdoption(origin)) : new(WorkloadMaintenanceOutcome.Conflict, "maintenance-origin-unavailable");
+        WorkloadMaintenanceEffect effect, CancellationToken token, IReadinessReadAdmission? dependencyReads = null) =>
+        ValidateMaintenanceOrigin(origin, intent, receipt)
+            ? await Kernel(origin).ObserveMaintenanceAsync(DeploymentIntents.Decode(intent), DeploymentIntents.DecodeReceipt(receipt),
+                effect, token, VerifyAdoption(origin, dependencyReads),
+                origin.ConfirmedFact is { WrittenScaleSuperseded: false, Maintenance: { } written } &&
+                    written.Request == effect.Request ? written : null)
+            : new(WorkloadMaintenanceOutcome.Conflict, "maintenance-origin-unavailable");
 
     private DeploymentKernel Kernel(InternalActionContext context)
     {

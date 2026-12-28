@@ -43,7 +43,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         return rows.ToDictionary(row => (row.Deployment, row.Generation, row.Operation));
     }
 
-    private sealed record CompanionPlanningObservation(IInternalWorkloadUpdatePlanner Adapter, InternalActionContext Context, WorkloadCompanionUpdate[] Updates);
+    private sealed record CompanionPlanningObservation(IInternalWorkloadUpdatePlanner Adapter, InternalActionContext Context, WorkloadCompanionUpdate[] Updates,
+        WorkloadMaintenanceBaseline? Stop = null, bool CheckLabels = false);
 
     internal Task<WorkloadUpdateInventory> CaptureWorkloadUpdateAsync(ManifestCatalogDbContext db,
         ApplicationDeploymentRow owner, DurablePlanningInputs inputs, DurableOperationGraph graph,
@@ -115,7 +116,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         var retainedAcquisition = FrozenWorkloadDependencies(managed);
         var appliedVersion = await db.Revisions.AsNoTracking().Where(row => row.ApplicationRecordId == source.ApplicationRecordId &&
             row.LocalRevisionNumber == source.RevisionNumber).Select(row => row.ApplicationVersion).SingleAsync(token);
-        var maintenance = await InternalDurableActions.CaptureMaintenanceBaselinesAsync(db, owner.Id, source.Generation, token);
+        var starts = new Dictionary<Guid, int>();
+        var maintenance = await InternalDurableActions.CaptureMaintenanceBaselinesAsync(db, owner.Id, source.Generation, token, starts: starts);
 
         var objects = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == owner.Id)
             .OrderBy(x => x.ManagedWorkloadId).ThenBy(x => x.Role).ToArrayAsync(token);
@@ -179,7 +181,8 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 MaintenanceTarget = maintenance.GetValueOrDefault(stable.Id)
             }, inputs, version, intent.Payload, output.Payload, named && fact.FactGeneration != source.Generation ? previous : null);
             var labelsChanged = adapter.ChangesLabels(oldContext, inputs, version);
-            if (named || labelsChanged)
+            var held = maintenance.GetValueOrDefault(stable.Id)?.StopReference is not null;
+            if (named || labelsChanged || held && observe is not null)
                 currentCompanions ??= await CurrentCompanionObjectsAsync(db, source, roster, originalObjects, token);
             var frozenCompanions = graph.WorkloadUpdate?.Document.Members.Single(item => item.ManagedIdentity == stable.Id).CompanionUpdates;
             var companions = adapter.CaptureCompanionUpdates(oldContext, previous, appliedVersion, inputs, version, output.Payload, currentCompanions ?? originalObjects, frozenCompanions);
@@ -208,7 +211,15 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                     if (labelsChanged) oldContext = oldContext with { Runtime = runtime };
                 }
             }
-            if (labelsChanged && observe is not null)
+            // A new manifest revision may merely spell an existing default explicitly.
+            // Retain its exact action only after any runtime publication has also been revalidated.
+            if (!retained && replacedDesired is null &&
+                (prepareDocuments.Count == 0 || retainDelivery) && adapter.SameDeploymentSettings(oldContext with { MaintenanceTarget = maintenance.GetValueOrDefault(stable.Id) }, inputs, version))
+            {
+                retained = true;
+                retainDelivery = false;
+            }
+            if ((labelsChanged || held) && observe is not null)
             {
                 if (companions is not null) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
                 var projected = named
@@ -219,16 +230,30 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                         !item.Retired && item.Role.StartsWith("adopted-", StringComparison.Ordinal))
                         .ToDictionary(item => item.Role[8..], item => item.Payload, StringComparer.Ordinal)
                     };
-                observe.Add(new(adapter, projected, []));
+                observe.Add(new(adapter, projected, [], held ? maintenance[stable.Id] : null, labelsChanged));
             }
+            var scale = maintenance.GetValueOrDefault(stable.Id);
+            var change = scale is { StopReference: null, EffectiveReplicas: > 0 } ? adapter.SupersedingReplicas(delta, scale) : null;
+            if (change is not null && (replacedDesired is not null || retained && change.Target != scale!.EffectiveReplicas))
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+            var retainedReplicas = retained ? oldContext.ConfirmedFact!.RetainedReplicas : null;
+            var heldChange = scale?.StopReference is not null ? adapter.SupersedingReplicas(delta, scale) : null;
+            if (heldChange is not null && replacedDesired is not null)
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+            if (retained && (change ?? heldChange) is { } changed)
+                retainedReplicas = new(scale!.Request, retainedReplicas?.OriginalDeclared ?? changed.Previous);
             members.Add(new(stable.Component, stable.Workload, stable.Id, stable.TargetContract, stable.TargetFormat,
                 stable.TargetPayload, intent.OperationId, action.Attempt.AttemptId, observation?.Id, delta,
                 equivalent || retained || retainDelivery ? [] : prepareDocuments.Select(x => x.Value).Order(StringComparer.Ordinal).ToArray())
             {
                 RetainsDeployment = retained,
+                RetainedOriginFingerprint = retained && intent.Generation < source.Generation ? intent.InputFingerprint : null,
+                WrittenScaleSuperseded = retained ? oldContext.ConfirmedFact!.WrittenScaleSuperseded : change is not null,
+                RetainedReplicas = retainedReplicas,
                 RetainedMaintenanceRequest = retained ? oldContext.ConfirmedFact!.Maintenance?.Request : null,
                 RetainsDelivery = retainDelivery,
-                Maintenance = maintenance.GetValueOrDefault(stable.Id),
+                Maintenance = scale,
+                StartReplicas = scale?.StopReference is not null ? heldChange?.Target ?? starts[stable.Id] : null,
                 CompanionUpdates = companions,
                 CurrentCompanions = named && !retained ? LiveCompanions(currentCompanions!, stable.Id) : null,
                 OriginGeneration = intent.Generation == source.Generation ? null : intent.Generation

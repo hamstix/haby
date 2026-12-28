@@ -117,7 +117,8 @@ internal sealed partial class InternalDurableActions
         db.WorkloadMaintenanceMembers.AsNoTracking().AnyAsync(row => row.DeploymentId == deployment &&
             (row.State == "Accepted" || row.State == "Prepared" || row.State == "Dispatched"), token);
 
-    internal static async Task<Dictionary<Guid, WorkloadMaintenanceBaseline>> CaptureMaintenanceBaselinesAsync(ManifestCatalogDbContext db, Guid deployment, long generation, CancellationToken token, bool allowPending = false)
+    internal static async Task<Dictionary<Guid, WorkloadMaintenanceBaseline>> CaptureMaintenanceBaselinesAsync(ManifestCatalogDbContext db, Guid deployment, long generation, CancellationToken token, bool allowPending = false,
+        Dictionary<Guid, int>? starts = null)
     {
         if (!allowPending && await HasPendingMaintenanceAsync(db, deployment, token))
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.BaselineUnavailable);
@@ -138,6 +139,13 @@ internal sealed partial class InternalDurableActions
             {
                 if (member.ActiveHold) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
                 continue;
+            }
+            if (member.ActiveHold && starts is not null)
+            {
+                var target = item.Request.Generation == generation ? member.SavedReplicas :
+                    update?.Members.Single(value => value.ManagedIdentity == member.ManagedWorkloadId).StartReplicas;
+                if (target is not (>= 0 and <= 10000) || !starts.TryAdd(member.ManagedWorkloadId, target.Value))
+                    throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
             }
             if (!result.TryAdd(member.ManagedWorkloadId, baseline)) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
         }
@@ -161,6 +169,23 @@ internal sealed partial class InternalDurableActions
         return baseline;
     }
 
+    internal static async Task<WorkloadMaintenanceBaseline> ReadRetainedScaleAsync(ManifestCatalogDbContext db,
+        DurableActionIntentRow intent, Guid requestId, long retainedGeneration, CancellationToken token)
+    {
+        var row = await (from member in db.WorkloadMaintenanceMembers.AsNoTracking()
+                         join request in db.WorkloadMaintenanceRequests.AsNoTracking() on member.RequestId equals request.Id
+                         where member.RequestId == requestId && member.ManagedWorkloadId == intent.ManagedIdentity &&
+                               member.DeploymentId == intent.DeploymentId && member.OriginGeneration == intent.Generation &&
+                               member.OriginOperation == intent.OperationId && request.Generation < retainedGeneration &&
+                               (request.Component == null || request.Component == intent.Component) &&
+                               (request.Workload == null || request.Workload == intent.LocalId)
+                         select new { Member = member, Request = request }).SingleOrDefaultAsync(token);
+        if (row is null || CompletedMaintenance(row.Request, row.Member) is not { } baseline ||
+            baseline is { StopReference: null, EffectiveReplicas: 0 })
+            throw new InvalidDataException("Retained replica declaration origin differs.");
+        return baseline;
+    }
+
     private static WorkloadMaintenanceBaseline? CompletedMaintenance(WorkloadMaintenanceRequestRow request, WorkloadMaintenanceMemberRow member)
     {
         if (request.DeploymentId != member.DeploymentId || request.Id != member.RequestId ||
@@ -174,7 +199,7 @@ internal sealed partial class InternalDurableActions
             JsonSerializer.Deserialize(member.Effect, MaintenanceMetadata.Default.WorkloadMaintenanceEffect) is not { Before: { } before } effect ||
             effect.Request != member.RequestId || effect.Kind != kind || before.Uid != member.Uid || effect.TargetReplicas != observed.Replicas ||
             kind == WorkloadMaintenanceKind.Stop && (member.StopReference is null || member.SavedReplicas != before.Replicas || observed.Replicas != 0) ||
-            kind == WorkloadMaintenanceKind.Start && (member.StopReference is null || member.SavedReplicas != observed.Replicas || before.Replicas != 0 ||
+            kind == WorkloadMaintenanceKind.Start && (member.StopReference is null || member.SavedReplicas is not (>= 0 and <= 10000) || before.Replicas != 0 ||
                 request.ExpectedStopReference is { } stop && stop != member.StopReference) ||
             kind == WorkloadMaintenanceKind.Scale && (request.TargetReplicas != observed.Replicas || observed.Replicas <= 0) ||
             kind == WorkloadMaintenanceKind.Restart && (before.Replicas != observed.Replicas || observed.Replicas <= 0)) return null;
@@ -184,10 +209,10 @@ internal sealed partial class InternalDurableActions
     }
 
     internal static async Task RequireMaintenanceBaselinesAsync(ManifestCatalogDbContext db, Guid deployment, long applied,
-        WorkloadUpdateMember[] members, CancellationToken token)
+        WorkloadUpdateMember[] members, CancellationToken token, Dictionary<Guid, int>? starts = null)
     {
         Dictionary<Guid, WorkloadMaintenanceBaseline> current;
-        try { current = await CaptureMaintenanceBaselinesAsync(db, deployment, applied, token); }
+        try { current = await CaptureMaintenanceBaselinesAsync(db, deployment, applied, token, starts: starts); }
         catch (WorkloadUpdateRefusedException) { throw new InvalidDataException("Workload maintenance authority unavailable."); }
         if (current.Count != members.Count(member => member.Maintenance is not null) ||
             members.Any(member => member.Maintenance != current.GetValueOrDefault(member.ManagedIdentity)))
@@ -283,23 +308,36 @@ internal sealed partial class InternalDurableActions
         return result;
     }
 
-    private async Task<bool> VerifyInactiveRetainedWorkloadAsync(DeploymentGenerationRow source, WorkloadUpdateMember member, CancellationToken token)
+    private async Task<bool> VerifyRetainedMaintenanceAsync(DeploymentGenerationRow source, WorkloadUpdateMember member,
+        IReadinessReadAdmission admission, CancellationToken token)
     {
-        if (!member.RetainsDeployment || member.Maintenance is not { StopReference: null, EffectiveReplicas: 0 } baseline) return false;
+        if (!member.RetainsDeployment || member.Maintenance is not { } baseline ||
+            baseline.EffectiveReplicas > 0 && member.RetainedReplicas?.Request != baseline.Request) return false;
         await using var db = await contexts.CreateDbContextAsync(token);
         var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(row => row.Id == source.DeploymentId, token);
-        if (owner.DesiredGeneration != source.Generation || owner.AppliedGeneration is not { } applied ||
-            (await CaptureMaintenanceBaselinesAsync(db, owner.Id, applied, token)).GetValueOrDefault(member.ManagedIdentity) != baseline) return false;
+        if (owner.DesiredGeneration != source.Generation || owner.AppliedGeneration is not { } applied) return false;
+        var retired = applied == source.Generation && baseline.EffectiveReplicas > 0;
+        var active = (await CaptureMaintenanceBaselinesAsync(db, owner.Id, applied, token)).GetValueOrDefault(member.ManagedIdentity);
+        if (retired ? active is not null : active != baseline) return false;
         var saved = await db.WorkloadMaintenanceMembers.AsNoTracking().SingleOrDefaultAsync(row => row.RequestId == baseline.Request &&
-            row.ManagedWorkloadId == member.ManagedIdentity && row.CurrentReplicaBaseline && !row.ActiveHold && row.State == "Completed", token);
+            row.ManagedWorkloadId == member.ManagedIdentity && row.CurrentReplicaBaseline != retired && row.ActiveHold == (baseline.StopReference != null) && row.State == "Completed", token);
         if (saved?.Effect is null || JsonSerializer.Deserialize(saved.Effect, MaintenanceMetadata.Default.WorkloadMaintenanceEffect) is not
-            { Kind: WorkloadMaintenanceKind.Start, TargetReplicas: 0, RequiresWrite: false } effect || effect.Request != baseline.Request ||
+            { } effect || effect.Request != baseline.Request || effect.TargetReplicas != baseline.EffectiveReplicas ||
+            baseline.StopReference is not null && effect.Kind != WorkloadMaintenanceKind.Stop ||
+            baseline is { StopReference: null, EffectiveReplicas: 0 } && effect is not { Kind: WorkloadMaintenanceKind.Start, RequiresWrite: false } ||
             effect.Before.Uid != baseline.Uid) return false;
         var origin = await CurrentMaintenanceOriginAsync(db, owner.Id, member.ManagedIdentity, token);
-        if (origin.Loaded.Intent.Generation != saved.OriginGeneration || origin.Loaded.Intent.OperationId != saved.OriginOperation ||
-            origin.Loaded.Intent.OperationId != member.Operation) return false;
-        var observed = await origin.Adapter.ObserveMaintenanceAsync(origin.Loaded.Context, origin.Loaded.Intent.Payload, origin.Receipt, effect, token);
-        return observed is { Outcome: WorkloadMaintenanceOutcome.Completed, Observation: { Replicas: 0 } snapshot, Recipients: not null } && snapshot.Uid == baseline.Uid;
+        if (origin.Loaded.Intent.OperationId != member.Operation ||
+            retired && origin.Loaded.Context.ConfirmedFact?.RetainedScale != baseline) return false;
+        // An intervening image write may have incorporated this very scale.
+        // Its confirmed template, not the pre-image of the old Scale, is current.
+        var incorporated = origin.Loaded.Context.ConfirmedFact is
+        { WrittenScaleSuperseded: false, Maintenance: { } written } && written == baseline;
+        if (!incorporated && (origin.Loaded.Intent.Generation != saved.OriginGeneration || origin.Loaded.Intent.OperationId != saved.OriginOperation))
+            return false;
+        var observed = await origin.Adapter.ObserveMaintenanceAsync(origin.Loaded.Context, origin.Loaded.Intent.Payload, origin.Receipt, effect, token, admission);
+        return observed is { Outcome: WorkloadMaintenanceOutcome.Completed, Observation: { } snapshot, Recipients: not null } &&
+            snapshot.Replicas == baseline.EffectiveReplicas && snapshot.Uid == baseline.Uid;
     }
     private async Task AdvanceMaintenanceAsync(WorkloadMaintenanceRequestRow request, Guid managed, CancellationToken token)
     {
@@ -338,7 +376,8 @@ internal sealed partial class InternalDurableActions
             await using var tx = await db.Database.BeginTransactionAsync(token);
             var (row, currentOrigin) = await ValidateMaintenanceCurrentAsync(db, request, managed, token);
             if (row.State != "Accepted") return;
-            var baseline = (await CaptureMaintenanceBaselinesAsync(db, request.DeploymentId, request.Generation, token, allowPending: true)).GetValueOrDefault(managed);
+            var starts = new Dictionary<Guid, int>();
+            var baseline = (await CaptureMaintenanceBaselinesAsync(db, request.DeploymentId, request.Generation, token, allowPending: true, starts: starts)).GetValueOrDefault(managed);
             if (before is null || baseline is not null && (baseline.Uid != before.Uid || baseline.EffectiveReplicas != before.Replicas) || kind == WorkloadMaintenanceKind.Start && (row.Uid != before.Uid || before.Replicas != 0) ||
                 kind == WorkloadMaintenanceKind.Restart && before.Replicas == 0)
             {
@@ -350,7 +389,7 @@ internal sealed partial class InternalDurableActions
                 row.StopReference = Guid.CreateVersion7(); row.SavedReplicas = before.Replicas; row.ActiveHold = true;
             }
             row.Uid = before.Uid;
-            var replicas = kind == WorkloadMaintenanceKind.Stop ? 0 : kind == WorkloadMaintenanceKind.Start ? row.SavedReplicas!.Value : kind == WorkloadMaintenanceKind.Scale ? request.TargetReplicas!.Value : before.Replicas;
+            var replicas = kind == WorkloadMaintenanceKind.Stop ? 0 : kind == WorkloadMaintenanceKind.Start ? starts[managed] : kind == WorkloadMaintenanceKind.Scale ? request.TargetReplicas!.Value : before.Replicas;
             row.Effect = JsonSerializer.Serialize(currentOrigin.Adapter.PrepareMaintenance(currentOrigin.Loaded.Context, currentOrigin.Loaded.Intent.Payload, currentOrigin.Receipt,
                 request.Id, kind, before, replicas), MaintenanceMetadata.Default.WorkloadMaintenanceEffect);
             row.State = "Prepared"; row.Code = "maintenance-prepared";
@@ -432,6 +471,15 @@ internal sealed partial class InternalDurableActions
         if (EffectiveKind(request) == WorkloadMaintenanceKind.Start && !await db.WorkloadMaintenanceMembers.AsNoTracking().AnyAsync(row =>
                 row.ManagedWorkloadId == managed && row.ActiveHold && row.State == "Completed" && row.StopReference == member.StopReference && row.Uid == member.Uid && row.SavedReplicas == member.SavedReplicas, token))
             throw new InvalidDataException("Active stop changed.");
+        if (EffectiveKind(request) == WorkloadMaintenanceKind.Start && member.Effect is { } stored)
+        {
+            var starts = new Dictionary<Guid, int>();
+            var baseline = (await CaptureMaintenanceBaselinesAsync(db, request.DeploymentId, request.Generation, token, allowPending: true, starts: starts)).GetValueOrDefault(managed);
+            if (baseline?.StopReference != member.StopReference || baseline?.Uid != member.Uid ||
+                !starts.TryGetValue(managed, out var target) ||
+                JsonSerializer.Deserialize(stored, MaintenanceMetadata.Default.WorkloadMaintenanceEffect)?.TargetReplicas != target)
+                throw new InvalidDataException("Applied Start target differs.");
+        }
         return (member, origin);
     }
 

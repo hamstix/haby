@@ -112,7 +112,7 @@ Workload regardless of how many Services expose it.
    Persist a stop reference bound to the installation, Component, Workload,
    Deployment UID and origin generation. Wait for old instances to terminate.
    Repeated Stop and recovery preserve the original count and reference.
-2. Each serialized image or configuration update preserves the original
+2. Each serialized update preserves the original
    stop reference and saved count. Record the Workload as `Suspended`
    only after verifying the active hold, the same Deployment UID, the
    target Pod template, zero desired and actual replicas, and the absence
@@ -129,10 +129,10 @@ Workload regardless of how many Services expose it.
    the original Stop. Haby owns the count and recovery of each operation.
    The caller owns release order, session recovery and the decision to start.
 4. `habyctl start orders --component worker` resolves that active stop.
-   Validate the same incarnation and current expected generation. Restore the
-   saved count once on the updated Deployment. For a positive count, wait for
-   the updated Pods to become ready with the current authorized configuration.
-   If the saved count was zero, release the hold at zero without claiming
+   Validate the same incarnation and current expected generation. Apply the
+   current Start target once. It defaults to the count saved by Stop. For a
+   positive target, wait for the updated Pods to become ready with the current
+   authorized configuration. At zero, release the hold without claiming
    readiness or delivery. Replaying Start never triggers another restart.
 
 Refuse missing or ambiguous evidence, competing writes, replacement, unexpected
@@ -140,6 +140,24 @@ scale drift and conflicting autoscaling. Resolve pending or uncertain operations
 before Start. Refuse Restart while held. Outside a hold, `habyctl restart orders`
 preserves image, configuration and scale, and waits for replacement readiness.
 Reconcile an uncertain request before treating a repeat as a new restart.
+
+#### Change the declared count while stopped (#422)
+
+Accept a replica change during an active Stop. Keep the Deployment at zero
+and preserve the original Stop reference and saved count. Show the live zero
+and the proposed Start target in Plan. A count-only change needs no Kubernetes
+write while held.
+
+Compare successive manifest declarations. Once the update is Applied, a
+changed count becomes the target for the next explicit Start and supersedes
+any earlier Scale. An unchanged declaration preserves the current Start
+target across updates, repeated Stop and Host recovery. A pending or failed
+update cannot replace that target. Verify it from current protected state.
+
+For example, declare three, Scale to two and Stop. An image update that still
+declares three leaves the Start target at two. Changing the declaration to
+four keeps the Deployment at zero until Start restores four. A later update
+that still declares four preserves that target.
 
 #### Selective updates with an inactive Workload
 

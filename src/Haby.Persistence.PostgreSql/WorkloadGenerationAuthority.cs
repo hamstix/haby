@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore;
 namespace Haby.Persistence.PostgreSql;
 
 // Catalog-only inspection shared by submission and public observation. No effect preparation.
-internal sealed record WorkloadGenerationInspection(DurablePlanCommit? Accepted, ProviderInput.Workload[] Subjects, string? Reason = null, WorkloadAdoptionIntent? Adoption = null, ProviderInput.Workload[]? CompanionSubjects = null, bool CompanionHandoff = false);
+internal sealed record WorkloadGenerationInspection(DurablePlanCommit? Accepted, ProviderInput.Workload[] Subjects, string? Reason = null, WorkloadAdoptionIntent? Adoption = null, ProviderInput.Workload[]? CompanionSubjects = null, bool CompanionHandoff = false, bool RetainedStop = false);
 internal static class WorkloadGenerationAuthority
 {
     internal static async ValueTask<WorkloadGenerationInspection> InspectAsync(
@@ -29,6 +29,8 @@ internal static class WorkloadGenerationAuthority
         if (!completedRead && (DeploymentExecutionScope.Current is not null || InternalResourceStage.IsInitialObservedAcquisition(source.Inputs(), graph)) &&
             await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true) is null)
             return new(null, [], "resources-not-ready");
+        if (!completedRead && graph.WorkloadUpdate?.Document.Members.Any(member => member.Maintenance?.StopReference is not null) == true)
+            await actions.RequireUpdateMaintenanceAsync(db, source, graph, token);
         var selection = await configuration.SelectAsync(db, source, token);
         await actions.RequireSubmissionSupportAsync(db, source, selection, deploymentAction, identityAction, token);
         var subjects = selection.Keys.OrderBy(x => x.Component.Value, StringComparer.Ordinal).ThenBy(x => x.Id.Value, StringComparer.Ordinal).ToArray();
@@ -54,6 +56,7 @@ internal static class WorkloadGenerationAuthority
             companionSubjects.Add(subject);
         }
         return new(accepted, subjects, Adoption: graph.Acquisitions.WorkloadDependencies, CompanionSubjects: companionSubjects.ToArray(),
+            RetainedStop: graph.WorkloadUpdate?.Document.Members.Any(member => member.RetainsDeployment && member.Maintenance?.StopReference is not null) == true,
             CompanionHandoff: graph.WorkloadUpdate?.Document.Members.Any(member => member.CompanionUpdates?.Any(item => item.RequiresHandoff) == true) == true);
     }
 }

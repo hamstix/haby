@@ -56,7 +56,8 @@ public static class DeploymentIntents
 
     internal static DeploymentIntent PrepareWithSelection(EffectiveWorkload workload, Guid owner, Guid managedWorkload,
         long generation, Guid operation, DeploymentReceipt? previous, DeploymentRuntime? runtime, CorrectiveSelectionDelta? selection,
-        KubernetesAdoptionProof? acquisition = null, bool retainedDependencies = false, WorkloadMaintenanceBaseline? maintenance = null)
+        KubernetesAdoptionProof? acquisition = null, bool retainedDependencies = false, WorkloadMaintenanceBaseline? maintenance = null,
+        bool supersedesScale = false)
     {
         ValidatePreparation(workload, acquisition is not null || retainedDependencies);
         Need(workload.Declaration.Documents.IsEmpty == (runtime is null), "runtime-preparation-required");
@@ -84,11 +85,12 @@ public static class DeploymentIntents
                 previous.Owner == owner && previous.ManagedWorkload == managedWorkload && previous.Projection.Container == target.Container,
                 "immutable-identity");
         }
+        Need(!supersedesScale || maintenance is { StopReference: null, EffectiveReplicas: > 0 }, "maintenance-baseline");
         if (maintenance is not null)
         {
             Need(maintenance.Valid && previous is not null && previous.Uid == maintenance.Uid && maintenance.Generation < generation &&
                 (maintenance.EffectiveReplicas > 0 || maintenance.StopReference is not null), "maintenance-baseline");
-            target = target with { Replicas = maintenance.EffectiveReplicas };
+            if (!supersedesScale) target = target with { Replicas = maintenance.EffectiveReplicas };
         }
         var baseline = previous is null || maintenance is null ? previous?.Projection : previous.Projection with { Replicas = maintenance.EffectiveReplicas };
         var intent = new DeploymentIntent(4, binding, workload.Input.Component.Value, workload.Input.Id.Value,
@@ -185,8 +187,12 @@ public static class DeploymentIntents
         if (i.LastConfirmed is not null)
         {
             Text(i.ExpectedUid!, 128); Projection(i.LastConfirmed, i.AdoptsObject || i.PreviousSuspended);
-            Need(JsonNode.DeepEquals(DeploymentPodInputs.Declaration(i.LastConfirmed.PodInputs),
-                DeploymentPodInputs.Declaration(i.Target.PodInputs)), "immutable-pod-inputs");
+            var before = i.LastConfirmed.PodInputs;
+            var after = i.Target.PodInputs;
+            Need((before?.Volumes.AsEnumerable() ?? []).SequenceEqual(after?.Volumes.AsEnumerable() ?? []) &&
+                (before?.Mounts.AsEnumerable() ?? []).SequenceEqual(after?.Mounts.AsEnumerable() ?? []) &&
+                (!i.AdoptsObject || (before?.Environment.AsEnumerable() ?? []).SequenceEqual(after?.Environment.AsEnumerable() ?? [])),
+                "immutable-pod-inputs");
             if (i.Target.AdoptedSelector is null)
                 Need((i.LastConfirmed.Selection?.Selector?.AsEnumerable() ?? []).SequenceEqual(i.Target.Selection?.Selector?.AsEnumerable() ?? []),
                     "immutable-selector");

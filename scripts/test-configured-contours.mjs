@@ -134,9 +134,43 @@ const replacementReceipts = [
   'Q459 owned catalog cleanup verified',
 ];
 
+const settingsReceipts = [
+  'Q422 adopted Deployment and Service verified',
+  'Q422 original Pod delivery verified',
+  'Q422 Plan and Commit verified in-place delivery reuse',
+  'Q422 lost PATCH reply recovered after restart with one write',
+  'Q422 distinct retained and new Pods verified unchanged delivery',
+  'Q422 Applied with unchanged Deployment template and Service',
+  'Q422 namespace and owned catalog cleanup verified',
+];
+
+test('settings proof requires exact ordered receipts after update cleanup and before success', () => {
+  const block = settingsReceipts.join('\n');
+  for (const [mode, before, after] of [
+    ...settingsReceipts.flatMap(line => ['', line + '\n' + line, 'Q422 unknown'].map(change => ['update', line, change])),
+    ['update', block, [...settingsReceipts].reverse().join('\n')],
+    ['update', block + '\nHarness: PASS', 'Harness: PASS\n' + block],
+    ['update', cleanup[1], block + '\n' + cleanup[1]],
+    ['update', caseById.get('U12'), ''],
+    ['history', 'Harness: PASS', block + '\nHarness: PASS']
+  ]) {
+    const members = directTargetFixture();
+    const key = `contours/${mode}.txt`;
+    const content = members.get(key).toString();
+    assert.ok(content.includes(before));
+    const original = before === cleanup[1] ? content.replace(block, '') : content;
+    const changed = original.replace(before, after);
+    members.set(key, Buffer.from(before === caseById.get('U12') ? changed.replace('Harness: PASS', before + '\nHarness: PASS') : changed));
+    assert.throws(() => verifyConfiguredContours(members, directTargetPlan, source, runId, attempt), /Invalid configured contour/);
+  }
+});
+
 function directTargetFixture() {
   const members = fixture(true);
   members.delete('contours/previous.txt');
+  const updateKey = 'contours/update.txt';
+  members.set(updateKey, Buffer.from(members.get(updateKey).toString().replace('Harness: PASS',
+    [...settingsReceipts, 'Harness: PASS'].join('\n'))));
   const stagedKey = 'contours/staged.txt';
   members.set(stagedKey, Buffer.from(members.get(stagedKey).toString().replace('Harness: PASS',
     [...replacementReceipts, 'Harness: PASS'].join('\n'))));

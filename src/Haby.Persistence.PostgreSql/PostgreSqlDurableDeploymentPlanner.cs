@@ -369,7 +369,16 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner(
                 for (var index = 0; index < prepared.Length; index++)
                 {
                     var item = prepared[index];
-                    try { result[index] = await item.Adapter.ObserveCompanionUpdatesAsync(item.Context, inputs, version, item.Updates, selection, budget.Token); }
+                    try
+                    {
+                        if (item.Stop is { } stop && (item.Adapter is not IInternalWorkloadMaintenance maintenance ||
+                            item.Context.ConfirmedFact is not { } fact ||
+                            await maintenance.CaptureMaintenanceAsync(item.Context, fact.Intent, fact.Receipt, budget.Token) is not { Replicas: 0 } snapshot ||
+                            snapshot.Uid != stop.Uid))
+                            throw new InvalidDataException("Stopped Workload observation differs.");
+                        result[index] = item.Stop is not null && !item.CheckLabels ? [] :
+                            await item.Adapter.ObserveCompanionUpdatesAsync(item.Context, inputs, version, item.Updates, selection, budget.Token);
+                    }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { throw new InvalidDataException("Companion observation budget expired."); }
                 }
                 return result;

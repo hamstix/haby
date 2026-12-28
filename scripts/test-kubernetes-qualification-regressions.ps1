@@ -5,6 +5,34 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-evidence.ps1')
 . (Join-Path $PSScriptRoot 'kubernetes-qualification-diagnostics.ps1')
 & (Join-Path $PSScriptRoot 'test-k28-diagnostics.ps1')
+$settingsProof=@(
+        'Q422 adopted Deployment and Service verified'
+        'Q422 original Pod delivery verified'
+        'Q422 Plan and Commit verified in-place delivery reuse'
+        'Q422 lost PATCH reply recovered after restart with one write'
+        'Q422 distinct retained and new Pods verified unchanged delivery'
+        'Q422 Applied with unchanged Deployment template and Service'
+        'Q422 namespace and owned catalog cleanup verified'
+)
+foreach($mutation in @('valid','missing','duplicate','extra','unknown','reversed','oversized','exit','phase')){
+    $result=[pscustomobject]@{Output=($settingsProof -join "`n");ExitCode=0}
+    switch($mutation){
+        'missing' {$result.Output=$settingsProof[1..6] -join "`n"}
+        'duplicate' {$result.Output+="`n"+$settingsProof[6]}
+        'extra' {$result.Output+="`nQ422 protected-child-sentinel"}
+        'unknown' {$result.Output=$result.Output.Replace($settingsProof[0],'Q422 unknown')}
+        'reversed' {$result.Output=$settingsProof[6..0] -join "`n"}
+        'oversized' {$result.Output+='x'*1048576}
+        'exit' {$result.ExitCode=1}
+        'phase' {$result.Output+="`nQ422 failure Delivery Api";$result.ExitCode=1}
+    }
+    $proof=[Collections.Generic.List[string]]::new()
+    $caught=$false
+    try { Assert-SettingsEvidence $result $proof } catch { $caught=$true }
+    if(($mutation -ceq 'valid') -eq $caught -or ($proof -join "`n") -cne $(if($mutation -ceq 'valid'){$result.Output}elseif($mutation -ceq 'phase'){'Q422 failure Delivery Api'}else{''})){
+        throw 'Settings evidence classification differs.'
+    }
+}
 $probeRefusals=[ordered]@{
     'Error response from daemon: container 0123456789ab is not running'='container-unavailable'
     'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'='runtime-unavailable'

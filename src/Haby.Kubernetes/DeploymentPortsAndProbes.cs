@@ -105,7 +105,7 @@ internal static class DeploymentPortsAndProbes
     private static void Default(JsonObject obj, string name, int value)
     { if (!obj.ContainsKey(name)) obj[name] = value; }
 
-    internal static void Patch(JsonNode main, DeploymentProjection old, DeploymentProjection target, string path, Action<string, string, JsonNode?> add)
+    internal static void Patch(JsonNode main, DeploymentProjection old, DeploymentProjection target, string path, bool adopting, Action<string, string, JsonNode?> add)
     {
         var ports = Ports(main);
         foreach (var name in target.Ports.Keys.Except(old.Ports.Keys, StringComparer.Ordinal))
@@ -117,8 +117,10 @@ internal static class DeploymentPortsAndProbes
         {
             var name = String(ports[n]!, "name")!;
             if (!target.Ports.TryGetValue(name, out var next)) continue;
-            add("add", $"{path}/ports/{n}/containerPort", JsonValue.Create(next.Number));
-            add("add", $"{path}/ports/{n}/protocol", JsonValue.Create(next.Protocol));
+            if (adopting || next.Number != old.Ports[name].Number)
+                add("add", $"{path}/ports/{n}/containerPort", JsonValue.Create(next.Number));
+            if (adopting || next.Protocol != old.Ports[name].Protocol)
+                add("add", $"{path}/ports/{n}/protocol", JsonValue.Create(next.Protocol));
         }
         foreach (var n in owned.Where(n => !target.Ports.ContainsKey(String(ports[n]!, "name")!)).OrderDescending())
             add("remove", $"{path}/ports/{n}", null);
@@ -127,6 +129,7 @@ internal static class DeploymentPortsAndProbes
             add("add", path + "/ports/-", PortJson(name, target.Ports[name]));
         foreach (var ((slot, previous), (_, next)) in Slots(old.Probes).Zip(Slots(target.Probes)))
         {
+            if (!adopting && previous == next) continue;
             if (previous is null && next is not null) Need(!main.AsObject().ContainsKey(slot), "probe-collision");
             if (next is not null) add("add", path + "/" + slot, ProbeJson(next));
             else if (previous is not null) add("remove", path + "/" + slot, null);

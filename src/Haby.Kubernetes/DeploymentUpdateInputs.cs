@@ -20,9 +20,9 @@ internal static partial class WorkloadUpdateInputs
             Semantic(Snapshot(target), correctiveSettings);
     }
 
-    internal static bool SameApartFromLabels(DurablePlanningInputs previous, DurablePlanningInputs target) =>
+    internal static bool SameApartFromDeploymentSettings(DurablePlanningInputs previous, DurablePlanningInputs target) =>
         SameProviders(previous, target) && previous.Acquisitions.Resources.SequenceEqual(target.Acquisitions.Resources) &&
-        Semantic(Snapshot(previous), false, labelsOnly: true) == Semantic(Snapshot(target), false, labelsOnly: true);
+        Semantic(Snapshot(previous), false, ordinarySettings: true) == Semantic(Snapshot(target), false, ordinarySettings: true);
 
     internal static bool SameApartFromNamedNetwork(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
@@ -363,7 +363,7 @@ internal static partial class WorkloadUpdateInputs
 
     private static InvalidDataException InvalidDocumentDelta() => new("Unsupported corrective delta refused.");
 
-    private static string Semantic(JsonObject root, bool correctiveSettings, bool labelsOnly = false)
+    private static string Semantic(JsonObject root, bool correctiveSettings, bool ordinarySettings = false)
     {
         var manifest = root["manifest"]!;
         foreach (var component in manifest["spec"]!["components"]!.AsObject())
@@ -371,12 +371,24 @@ internal static partial class WorkloadUpdateInputs
                 foreach (var workload in workloads)
                 {
                     var properties = workload.Value!["properties"]!["members"]!.AsObject();
-                    properties.Remove(labelsOnly ? "labels" : "image");
-                    if (correctiveSettings && properties["overrides"]?["members"] is JsonObject overrides)
+                    properties.Remove("image");
+                    if (ordinarySettings)
+                    {
+                        properties.Remove("labels");
+                        properties.Remove("env");
+                        properties.Remove("ports");
+                        properties.Remove("probes");
+                    }
+                    if ((correctiveSettings || ordinarySettings) && properties["overrides"]?["members"] is JsonObject overrides)
                     {
                         overrides.Remove("replicas");
                         overrides.Remove("minReadySeconds");
                         overrides.Remove("rolloutSeconds");
+                        if (ordinarySettings)
+                        {
+                            overrides.Remove("strategy");
+                            overrides.Remove("resources");
+                        }
                         if (overrides.Count == 0) properties.Remove("overrides");
                     }
                 }

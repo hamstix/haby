@@ -500,10 +500,14 @@ try {
         $ids=@($updates | ForEach-Object {$_.Substring(16,3)})
         $expected=@(1..12 | ForEach-Object {'U{0:d2}' -f $_})
         if(($ids -join ' ') -cne ($expected -join ' ') -or
+            $record.IndexOf($updates[-1]) -ge $record.IndexOf('PASS configured-owned-catalog-cleanup') -or
             @($workloadEvidence.Records | Where-Object {$_ -cmatch '^Diagnostic workload: configured retirement FinalWaitRemaining '}).Count -ne 1 -or
             @($workloadEvidence.Records | Where-Object {$_ -ceq 'PASS configured-owned-catalog-cleanup'}).Count -ne 1){
             throw 'Focused UPDATE proof or owned cleanup is incomplete.'
         }
+        $reason='settings-acceptance'
+        $settings=Call 'dotnet' @('run','--project','tools/Haby.Kubernetes.Qualification','--no-build','--no-restore','-c','Debug','--','https://127.0.0.1:16443',$private,'--update-settings') 240
+        Assert-SettingsEvidence $settings $record
     }
     if($ConfiguredDeployment -and !$AdoptionMigration -and !$ConfiguredUpdateDiagnostic -and !$ConfiguredHistory -and !$ConfiguredDocument -and !$StagedAcquisition){
         $reason='staged-acquisition'

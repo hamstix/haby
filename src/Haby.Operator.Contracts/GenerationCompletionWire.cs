@@ -19,7 +19,7 @@ public static class GenerationCompletionWire
     {
         "applied" => "Use a new wait request for fresh readiness; replay is historical.",
         "applied-with-inactive-workload" => "Unheld inactive Workloads remain at zero. Use explicit positive scale to start them; held Workloads require start.",
-        "applied-suspended" => "Suspended Workloads are at zero. Use explicit start to restore their saved replica counts.",
+        "applied-suspended" => "Check the current hold and Applied Start target before explicit start. A zero target releases the hold at zero. Replay is historical.",
         "not-ready" => "Inspect unfinished readiness; explicitly renew an expired observation attempt if needed.",
         "inventory-conflict" => "Inspect accepted inventory; nonempty retirement is unsupported by this build.",
         "prerequisite-incomplete" => "Inspect exact prerequisite evidence; completion cannot prepare or repair it.",

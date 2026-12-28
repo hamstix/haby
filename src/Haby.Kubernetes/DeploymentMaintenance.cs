@@ -171,8 +171,20 @@ public sealed partial class DeploymentKernel
     }
 
     internal async ValueTask<WorkloadMaintenanceResult> ObserveMaintenanceAsync(DeploymentIntent origin, DeploymentReceipt receipt,
-        WorkloadMaintenanceEffect effect, CancellationToken token, Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption = null)
+        WorkloadMaintenanceEffect effect, CancellationToken token, Func<k8s.Kubernetes, CancellationToken, Task>? verifyAdoption = null,
+        WorkloadMaintenanceBaseline? incorporated = null)
     {
+        bool Matches(JsonObject current)
+        {
+            if (incorporated is null) return DeploymentMaintenance.MatchesEffect(current, origin, receipt, effect);
+            // An intervening confirmed write incorporated this request. Verify the
+            // writer's exact target instead of requiring a superseded template hash.
+            return incorporated.Valid && incorporated.StopReference == receipt.StopReference && incorporated.Request == effect.Request &&
+                incorporated.Generation < origin.TargetGeneration && incorporated.Uid == receipt.Uid &&
+                incorporated.EffectiveReplicas == effect.TargetReplicas && receipt.Projection.Replicas == effect.TargetReplicas &&
+                DeploymentMaintenance.Capture(current, origin, receipt).Replicas == effect.TargetReplicas;
+        }
+
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(10));
         try
@@ -183,7 +195,7 @@ public sealed partial class DeploymentKernel
             var current = await ReadMaintenanceTargetAsync(lease.Client, origin, bounds, budget.Token, verifyAdoption);
             if (current is null) return new(WorkloadMaintenanceOutcome.Conflict, "maintenance-authority-unavailable");
             var observed = DeploymentMaintenance.Capture(current, origin, receipt);
-            if (!DeploymentMaintenance.MatchesEffect(current, origin, receipt, effect))
+            if (!Matches(current))
                 return new(observed == effect.Before ? WorkloadMaintenanceOutcome.NotConfirmed : WorkloadMaintenanceOutcome.Conflict, "maintenance-effect-not-confirmed");
             if (effect.TargetReplicas == 0 ? !DeploymentMaintenance.IsQuiescent(current, observed) :
                 DeploymentReadiness.EvaluateStatus(current, receipt, effect.TargetReplicas).Outcome != RolloutOutcome.Ready)
@@ -191,10 +203,10 @@ public sealed partial class DeploymentKernel
             using var sets = await lease.Client.AppsV1.ListNamespacedReplicaSetWithHttpMessagesAsync(origin.Namespace, limit: bounds.MaximumObjects, cancellationToken: budget.Token);
             using var pods = await lease.Client.CoreV1.ListNamespacedPodWithHttpMessagesAsync(origin.Namespace, limit: bounds.MaximumObjects, cancellationToken: budget.Token);
             var recipients = DeploymentRecipients.Evaluate(origin, receipt, sets.Body, pods.Body, bounds,
-                restartMarker: effect.Kind == WorkloadMaintenanceKind.Restart ? effect.Request.ToString("N") : null);
+                restartMarker: incorporated is null && effect.Kind == WorkloadMaintenanceKind.Restart ? effect.Request.ToString("N") : null);
             var absent = effect.TargetReplicas == 0 ? DeploymentRecipients.AllOwnedAbsent(origin, receipt, recipients) : recipients.Absent;
             var after = await Read(lease.Client, origin, budget.Token);
-            if (after is null || !DeploymentMaintenance.MatchesEffect(after, origin, receipt, effect) ||
+            if (after is null || !Matches(after) ||
                 DeploymentMaintenance.Capture(after, origin, receipt).Generation != observed.Generation ||
                 !await NoAutoscaler(lease.Client, origin, bounds, budget.Token)) return new(WorkloadMaintenanceOutcome.Conflict, "maintenance-target-changed");
             if (!absent || (effect.TargetReplicas == 0 ? !DeploymentMaintenance.IsQuiescent(after, observed) :

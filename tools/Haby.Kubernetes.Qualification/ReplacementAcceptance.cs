@@ -15,7 +15,7 @@ using k8s.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
-// Runs only in the staged fixture's disposable single-node cluster, in its own child process.
+// Disposable configured single-node fixture. Each acceptance mode runs in a separate process.
 internal sealed partial class ReplacementAcceptance(Kubernetes admin, string directory, string image,
     ConfiguredLifecycle lifetime, PostgreSqlFixture postgres, RuntimeConfiguration delivery, string certificate, int port)
 {
@@ -119,6 +119,17 @@ internal sealed partial class ReplacementAcceptance(Kubernetes admin, string dir
                 null, false, replace ? headless : null);
             Require(proof.Objects.Length == 4 && workload.Declaration.Documents.Length == 2);
         }
+        (workload, _, _) = AdoptionDefaultingCases.Target(scope, new JsonObject { ["image"] = new JsonObject() },
+            configure: envelope => ConfigureSettings(envelope, "registry.example/consumer:v1"));
+        deployment = SettingsDeployment();
+        deployment.Metadata.NamespaceProperty = scope;
+        deployment.Metadata.Uid = Guid.NewGuid().ToString();
+        deployment.Metadata.ResourceVersion = "1";
+        var settings = workload.Objects.Select(item => KubernetesAdoptionPlanning.Role(workload, item))
+            .Select(role => new AdoptionObjectIntent(role, role == "service-account" ? AdoptionObjectAction.Create : AdoptionObjectAction.Adopt)).ToArray();
+        var adopted = new WorkloadAdoptionMember("api", "main", Guid.Parse(workload.Provider.Instance.ToString()),
+            workload.Provider.Configuration.Value, scope, settings);
+        Require(KubernetesAdoptionPlanning.Project(workload, adopted, deployment, service, null, false, headless).Objects.Length == 4);
     }
 
     private static void Configure(JsonNode envelope, string image)
@@ -148,7 +159,7 @@ internal sealed partial class ReplacementAcceptance(Kubernetes admin, string dir
         DurableDeploymentPlanningTests.ApplyPortsAndProbes(properties);
     }
 
-    private async Task<DurablePlanCommit> CommitAsync(ServiceProvider composition, ManifestRevisionRef revision, bool replace)
+    private async Task<DurablePlanCommit> CommitAsync(ServiceProvider composition, ManifestRevisionRef revision, bool replace, bool adopt = false)
     {
         var factory = composition.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
         await using var catalog = await factory.CreateDbContextAsync(token);
@@ -166,7 +177,7 @@ internal sealed partial class ReplacementAcceptance(Kubernetes admin, string dir
             {
                 Workloads = new()
                 {
-                    Mode = replace ? Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate :
+                    Mode = replace || adopt ? Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate :
                 Haby.Operator.Contracts.WorkloadAcquisitionMode.Create
                 }
             }
@@ -262,9 +273,16 @@ internal sealed partial class ReplacementAcceptance(Kubernetes admin, string dir
         Require(result.CurrentReady && result.CurrentApplied && result.AppliedGeneration == 1 && result.RetirementCompleted);
         phase = "Delivery";
         var pod = await ActivePodAsync(storage.Scope);
+        await VerifyPodDeliveryAsync(storage.Scope, pod, channel, token);
+        storage.DeliveredPod = pod.Metadata.Uid;
+        await host.StopAsync(token);
+    }
+
+    private async Task VerifyPodDeliveryAsync(string scope, V1Pod pod, Grpc.Net.Client.GrpcChannel channel, CancellationToken token)
+    {
         var container = pod.Spec.Containers.Single();
         Require(container.Image == image);
-        using (var stream = await admin.CoreV1.ReadNamespacedPodLogAsync(pod.Metadata.Name, storage.Scope,
+        using (var stream = await admin.CoreV1.ReadNamespacedPodLogAsync(pod.Metadata.Name, scope,
             container: Container, cancellationToken: token))
             Require(await ConfiguredFreshDelivery.ReadMarkerAsync(stream, token));
         var bootstrap = RuntimeBootstrapCodec.Decode(container.Env.Single(item => item.Name == RuntimeBootstrap.Variable).Value);
@@ -279,7 +297,7 @@ internal sealed partial class ReplacementAcceptance(Kubernetes admin, string dir
                 ExpirationSeconds = 600,
                 BoundObjectRef = new() { ApiVersion = "v1", Kind = "Pod", Name = pod.Metadata.Name, Uid = pod.Metadata.Uid }
             }
-        }, pod.Spec.ServiceAccountName, storage.Scope, cancellationToken: token);
+        }, pod.Spec.ServiceAccountName, scope, cancellationToken: token);
         var consumer = new ConfigurationDelivery.ConfigurationDeliveryClient(channel);
         foreach (var document in new[] { "settings", "other" })
         {
@@ -294,8 +312,6 @@ internal sealed partial class ReplacementAcceptance(Kubernetes admin, string dir
                 json.RootElement.GetProperty("Mode"u8).GetString() == "frozen" :
                 !json.RootElement.EnumerateObject().Any());
         }
-        storage.DeliveredPod = pod.Metadata.Uid;
-        await host.StopAsync(token);
     }
 
     private async Task RequireJournalAsync(IDbContextFactory<ManifestCatalogDbContext> contexts, GenerationRequest request,

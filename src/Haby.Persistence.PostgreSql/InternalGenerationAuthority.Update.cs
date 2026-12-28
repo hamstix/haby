@@ -131,6 +131,12 @@ internal static partial class InternalGenerationAuthority
                 ? carried.OriginGeneration ?? baselineUpdate!.BaselineGeneration : baseline.Generation;
             var origin = member.OriginGeneration ?? baseline.Generation;
             var written = carried is { RetainsDeployment: true } ? carried.RetainedMaintenanceRequest : carried?.Maintenance?.Request;
+            var bridge = carried?.RetainedReplicas;
+            if (member.RetainsDeployment && (member.WrittenScaleSuperseded != (carried?.WrittenScaleSuperseded ?? false) ||
+                member.RetainedReplicas != bridge && (member.RetainedReplicas is not { } changed ||
+                    member.Maintenance is not { } scale || scale is { StopReference: null, EffectiveReplicas: 0 } || changed.Request != scale.Request ||
+                    bridge is not null && bridge.OriginalDeclared != changed.OriginalDeclared)))
+                throw new InvalidDataException("Retained replica authority differs.");
             if (origin != expectedOrigin || member.RetainsDeployment && member.RetainedMaintenanceRequest != written ||
                 carried is { RetainsDeployment: true } &&
                 (carried.Operation != member.Operation || carried.Attempt != member.Attempt || carried.Observation != member.Observation))
@@ -140,6 +146,12 @@ internal static partial class InternalGenerationAuthority
                 !actions.TryGetValue((member.ManagedIdentity, AppliedMemberFacts.PrimaryRole), out var action) ||
                 action.Intent.Component != member.Component || action.Intent.LocalId != member.Workload)
                 throw new InvalidDataException("Update original action proof mismatch.");
+            if (carried is { RetainsDeployment: true })
+                AppliedMemberFacts.RequireRetainedOrigin(baselineUpdate!, carried, action);
+            else if (action.Intent.InputFingerprint != baseline.Fingerprint)
+                throw new InvalidDataException("Update writer fingerprint differs.");
+            if (member.RetainsDeployment)
+                AppliedMemberFacts.RequireRetainedOrigin(update, member, action);
         }
         var objects = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == source.DeploymentId).ToArrayAsync(token);
         if (update.RetainedObjects.Any(x => !objects.Any(o => o.ManagedWorkloadId == x.ManagedIdentity && o.Role == x.Role &&
