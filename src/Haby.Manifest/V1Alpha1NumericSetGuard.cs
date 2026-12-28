@@ -3,10 +3,9 @@ using System.Text.Json;
 namespace Haby.Manifest;
 
 /// <summary>
-/// Completes the v1alpha1 schema's numeric uniqueItems assertion. Corvus 5.7.7
-/// treats negative and positive zero as distinct array items, while the
-/// manifest contract compares numbers by exact mathematical value.
-/// Call only after the checked-in schema has accepted the manifest shape.
+/// Identifies numeric uniqueItems violations by parameter path, independently
+/// of the schema validator. The manifest contract compares numbers by exact
+/// mathematical value, including negative and positive zero.
 /// </summary>
 public static class V1Alpha1NumericSetGuard
 {

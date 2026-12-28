@@ -888,7 +888,7 @@ public static class DiagnosticWriterControls
 $launcher=Join-Path $PSScriptRoot 'run-kubernetes-qualification.ps1'
 foreach($runtime in @('wslc','docker')){
 $workloadScenarios=@('workload-safe-failure','workload-secret-failure','workload-invalid-failure','workload-oversized-failure','workload-invalid-success','workload-recorded-failure-success')
-$scenarios=if($WorkloadEvidenceOnly){$workloadScenarios}else{@('success','elapsed-missing','elapsed-malformed','elapsed-out-of-range','build-failure','harness-nonzero','stock-marker','build-timeout','inspect-failure','stop-failure','remove-failure','foreign','evidence-failure','partial-launch','absent-launch','readiness-deadline','acl-failure','copy-failure','copy-ca-failure','copy-certificate-failure','copy-key-failure','copy-managed-failure','copy-invalid-exit','copy-primary-cleanup-failure','copy-timeout','harness-timeout','journal-invalid','journal-invalid-primary','journal-partial','journal-partial-primary','journal-partial-timeout')+$workloadScenarios}
+$scenarios=if($WorkloadEvidenceOnly){$workloadScenarios}else{@('success','elapsed-missing','elapsed-malformed','elapsed-out-of-range','build-failure','harness-nonzero','stock-marker','stock-obsolete','stock-duplicate','stock-mixed','build-timeout','inspect-failure','stop-failure','remove-failure','foreign','evidence-failure','partial-launch','absent-launch','readiness-deadline','acl-failure','copy-failure','copy-ca-failure','copy-certificate-failure','copy-key-failure','copy-managed-failure','copy-invalid-exit','copy-primary-cleanup-failure','copy-timeout','harness-timeout','journal-invalid','journal-invalid-primary','journal-partial','journal-partial-primary','journal-partial-timeout')+$workloadScenarios}
 foreach($scenario in $scenarios){
     $state=@{Name='';Private='';Removed=$false;Volumes=$true;Created=$false;Calls=@();TimedCalls=@();CopyCalls=0}
     $syntheticTimeout=$null
@@ -938,7 +938,13 @@ foreach($scenario in $scenarios){
                     ) -join "`n"
                     $result.Error='protected-raw-harness-sentinel'
                 }
-                if($scenario -eq 'stock-marker'){$result.ExitCode=1;$result.Error='FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'}
+                if($scenario -like 'stock-*'){
+                    $result.ExitCode=1
+                    $result.Error='EXPECTED stock SslCaCerts rejected mismatched server name after trusted request.'
+                    if($scenario -eq 'stock-obsolete'){$result.Error='FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'}
+                    if($scenario -eq 'stock-duplicate'){$result.Error+="`n"+$result.Error}
+                    if($scenario -eq 'stock-mixed'){$result.Output='FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'}
+                }
                 if($scenario -eq 'elapsed-missing'){$result.PSObject.Properties.Remove('ElapsedMilliseconds')}
                 if($scenario -eq 'elapsed-malformed'){$result.ElapsedMilliseconds='protected-raw-sentinel'}
                 if($scenario -eq 'elapsed-out-of-range'){$result.ElapsedMilliseconds=3600001L}
@@ -949,7 +955,7 @@ foreach($scenario in $scenarios){
                 if($scenario -in @('harness-timeout','journal-partial-timeout')){throw $syntheticTimeout}
                 if($scenario -cin @('journal-invalid-primary','journal-partial-primary')){$result.ExitCode=17}
             }
-            if($scenario -cnotin $workloadScenarios -and !($scenario -ceq 'harness-nonzero' -and $arguments[0] -ceq 'run')){$result.Output='synthetic-sdk/harness'};return $result
+            if($scenario -cnotin $workloadScenarios -and !(($scenario -ceq 'harness-nonzero' -or $scenario -like 'stock-*') -and $arguments[0] -ceq 'run')){$result.Output='synthetic-sdk/harness'};return $result
         }
         switch($arguments[0]){
             '--version' {$result.Output='synthetic-runtime'}
@@ -981,7 +987,7 @@ foreach($scenario in $scenarios){
     if($scenario -eq 'evidence-failure'){$evidence=((Get-Process -Id $PID).Path+[IO.Path]::DirectorySeparatorChar+[Guid]::NewGuid().ToString('N'))}
     $caught=$false
     $diagnosticMode=$scenario -in @('harness-timeout','journal-invalid','journal-invalid-primary','journal-partial','journal-partial-primary','journal-partial-timeout')
-    try{& $launcher -Runtime $runtime -CommandRunner $runner -CommandTimeoutSeconds 1 -ReadinessTimeoutSeconds 1 -EvidencePath $evidence -DurableActions:$diagnosticMode -ProbeStockTls:($scenario -eq 'stock-marker') -DeploymentKernel:($scenario -cin $workloadScenarios) | Out-Null}catch{$caught=$true}
+    try{& $launcher -Runtime $runtime -CommandRunner $runner -CommandTimeoutSeconds 1 -ReadinessTimeoutSeconds 1 -EvidencePath $evidence -DurableActions:$diagnosticMode -ProbeStockTls:($scenario -like 'stock-*') -DeploymentKernel:($scenario -cin $workloadScenarios) | Out-Null}catch{$caught=$true}
     if($scenario -cin $workloadScenarios){
         $safeLines=@(Get-Content $evidence)
         if(!$caught -or 'Harness: FAIL' -cnotin $safeLines -or 'Run-owned private directory removed.' -cnotin $safeLines -or
@@ -1015,9 +1021,10 @@ foreach($scenario in $scenarios){
         if($scenario -eq 'build-timeout' -and 'Diagnostic process: command-deadline; elapsed-ms=180001' -cnotin $lines){throw 'Build timeout attribution lost'}
         if($scenario -eq 'build-failure' -and 'Build exit code: 17' -cnotin $lines){throw 'Build nonzero exit lost'}
         if($scenario -eq 'build-timeout' -and 'Build exit code: unavailable' -cnotin $lines){throw 'Build timeout invented an exit code'}
-    }elseif($scenario -eq 'stock-marker'){
+    }elseif($scenario -like 'stock-*'){
         $lines=@(Get-Content $evidence)
-        if($harnessCalls.Count -ne 1 -or 'FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.' -cnotin $lines -or
+        $expected=if($scenario -eq 'stock-marker'){'EXPECTED stock SslCaCerts rejected mismatched server name after trusted request.'}else{''}
+        if($harnessCalls.Count -ne 1 -or (($lines -match 'stock SslCaCerts') -join '|') -cne $expected -or
             'Harness exit code: 1' -cnotin $lines -or 'Harness: FAIL' -cnotin $lines -or !$state.Removed -or $state.Volumes -or
             (Test-Path -LiteralPath $state.Private)){throw 'Stock probe marker or cleanup lost'}
     }elseif($scenario -eq 'harness-nonzero'){

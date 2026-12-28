@@ -11,7 +11,16 @@ function Assert-QualificationScenario {
     $failures=@($lines | Where-Object {$_ -like 'Failure: *'})
     switch($Scenario){
         'success' {if($sequence -ne $full -or $failures.Count -ne 0 -or 'Harness: PASS' -notin $lines){throw 'Successful harness path not proven'}}
-        'stock' {if($sequence -ne $full -or $failures.Count -ne 1 -or $failures[0] -ne 'Failure: stage=harness; reason=nonzero; category=RuntimeException' -or !($lines -match '^FAIL stock SslCaCerts accepted mismatched server name')){throw 'Stock probe path not proven'}}
+        'stock' {
+            $markers=@($lines -match 'stock SslCaCerts|^FAIL |^EXPECTED ')
+            if($sequence -cne $full -or $failures.Count -ne 1 -or
+                $failures[0] -cne 'Failure: stage=harness; reason=nonzero; category=RuntimeException' -or
+                ($lines -match '^Harness exit code: ') -join '|' -cne 'Harness exit code: 1' -or
+                ($lines -match '^Harness: ') -join '|' -cne 'Harness: FAIL' -or
+                $markers.Count -ne 1 -or $markers[0] -cne 'EXPECTED stock SslCaCerts rejected mismatched server name after trusted request.'){
+                throw 'Stock probe path not proven'
+            }
+        }
         'port-collision' {if(!$ListenerArranged -or $sequence -ne 'Stage: launch-start' -or $failures.Count -ne 1 -or $failures[0] -ne 'Failure: stage=launch; reason=nonzero; category=RuntimeException'){throw 'Arranged launch refusal not proven'}}
         'readiness-failure' {
             $budget=@($lines | Where-Object {$_ -match '^Readiness budget seconds: [0-9]+$'})

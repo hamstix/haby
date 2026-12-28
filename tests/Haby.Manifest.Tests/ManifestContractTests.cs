@@ -317,7 +317,7 @@ public sealed class ManifestContractTests
     {
         const string input = """{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"example"},"spec":{"parameters":{"ratio":{"type":"number","allowedValues":[-0,0]},"count":{"type":"integer","allowedValues":[-0,0]}}}}""";
         var bytes = Encoding.UTF8.GetBytes(input);
-        Assert.True(Schema.Validate(bytes)); // Corvus 5.7.7 misses this uniqueItems case.
+        Assert.False(Schema.Validate(bytes)); // The pinned validator now rejects this uniqueItems violation itself.
         using var document = JsonDocument.Parse(bytes);
         var paths = V1Alpha1NumericSetGuard.FindDuplicatePaths(document.RootElement);
         Assert.Equal(["/spec/parameters/ratio/allowedValues", "/spec/parameters/count/allowedValues"], paths);

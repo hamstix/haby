@@ -174,14 +174,19 @@ Exact local nupkg SHA-256 (nuspec and packaged-license inspection, not repositor
 | Fractions 7.3.0 | c2be08d668f5aab5e30f667775c6bbd0e05ed78cd93466a00cb5bdffcc50b425 |
 | YamlDotNet 16.3.0 | e068bcc1243c46c8bfdfe2f27a026bfff03cde7c67d9f37c2cdd70bd24a9dfd4 |
 
-Reproduce the stock TLS defect explicitly (expected nonzero, no capability admission):
+Check stock TLS with the current 21.0.41 client (expected nonzero, no capability admission).
 
 ```powershell
 ./scripts/run-kubernetes-qualification.ps1 -ProbeStockTls -EvidencePath .artifacts/stock-tls-negative.txt
 ```
 
-Normal execution never selects this stock custom-CA path. The distinct failing
-probe remains available so the diagnosis is reproducible rather than only a comment.
+Normal execution never selects this stock custom-CA path. The negative probe
+first reads the server version with the trusted name. Under the same 15-second
+deadline it then changes only the TLS server name. Evidence requires a secure
+connection error with an authentication exception on the second request,
+the exact rejection marker, exit code 1 and successful cleanup. Acceptance,
+an unrelated failure or missing proof fails the rehearsal. The 19.0.2 finding
+above describes the original client.
 The scripted launch-failure control is synthetic and proves failure propagation /
 sanitized report retention / private-directory cleanup, not any Kubernetes behavior.
 Request surface (all names/namespaces are generated or fixed within the owned namespace):

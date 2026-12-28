@@ -48,7 +48,7 @@ credential checks retain their existing payload presence/length and material
 validation. Only the Kubernetes adapter resolves exact Provider administrative
 credentials for TokenReview; this grants no application-material access.
 
-The pinned KubernetesClient 19.0.2 uses the existing connection factory: explicit
+The pinned KubernetesClient 21.0.41 uses the existing connection factory: explicit
 HTTPS, exact Environment-owned ProviderAdministrator SecretRefs, strict hostname,
 chain/server-auth validation, Online certificate revocation and no redirects.
 Disposable fixture certificates use only the existing friend-only fixture seam;

@@ -142,18 +142,32 @@ try
     {
         var roots = new X509Certificate2Collection();
         roots.ImportFromPemFile(Path.Combine(directory, "ca.crt"));
-        using var stock = new Kubernetes(new KubernetesClientConfiguration
+        Kubernetes Stock(string serverName) => new(new KubernetesClientConfiguration
         {
             Host = endpoint.AbsoluteUri,
             SslCaCerts = roots,
-            TlsServerName = "wrong.haby-qualification.invalid",
+            TlsServerName = serverName,
             ClientCertificateFilePath = Path.Combine(directory, "admin.crt"),
             ClientKeyFilePath = Path.Combine(directory, "admin.key"),
             HttpClientTimeout = TimeSpan.FromSeconds(10),
         });
         using var stockDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        await stock.Version.GetCodeAsync(stockDeadline.Token);
-        Console.Error.WriteLine("FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.");
+        using var trusted = Stock(endpoint.Host);
+        var trustedVersion = await trusted.Version.GetCodeAsync(stockDeadline.Token);
+        if (string.IsNullOrWhiteSpace(trustedVersion?.GitVersion)) return 1;
+        using var wrongName = Stock("wrong.haby-qualification.invalid");
+        try
+        {
+            await wrongName.Version.GetCodeAsync(stockDeadline.Token);
+        }
+        catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.SecureConnectionError &&
+            error.InnerException is System.Security.Authentication.AuthenticationException)
+        {
+            stockDeadline.Token.ThrowIfCancellationRequested();
+            Console.Error.WriteLine("EXPECTED stock SslCaCerts rejected mismatched server name after trusted request.");
+            return 1;
+        }
+        Console.Error.WriteLine("FAIL stock TLS mismatched server name was accepted.");
         return 1;
     }
     using var client = ClientFactory.Create(endpoint, directory);
