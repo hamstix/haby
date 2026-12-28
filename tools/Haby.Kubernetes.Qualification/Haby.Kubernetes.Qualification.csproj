@@ -6,7 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../tests/DeploymentReplacementObservation.cs" Link="DeploymentReplacementObservation.cs" />
-    <PackageReference Include="KubernetesClient" Version="[19.0.2]" />
+    <PackageReference Include="KubernetesClient" Version="[21.0.41]" />
     <ProjectReference Include="../../src/Haby.Kubernetes/Haby.Kubernetes.csproj" />
     <ProjectReference Include="../../src/Haby.Cli/Haby.Cli.csproj" />
     <ProjectReference Include="../../tests/Haby.PostgreSql.IntegrationTests/Haby.PostgreSql.IntegrationTests.csproj" />

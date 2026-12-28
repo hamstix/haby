@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "package": "ghcr.io/hamstix/haby-runtime-consumer",
+  "inputKey": "e4905f2c623437c1e8529ffda659b9a20d20f98285772c5c8f7ddee4c48384dc",
+  "digest": "sha256:358923020e7baf9a82dbd6f34decf4573adf4660ae85e7ac9e593cfb2461ed10",
+  "builtSource": "c001ce451b8cbc7f8d3719faba9780b1862085d7",
+  "publisherSource": "c001ce451b8cbc7f8d3719faba9780b1862085d7",
+  "publisherRunId": 52306373640,
+  "proofArtifactSha256": "5ff26aef948bfda4493b77fce76ec7ff1c062d5d677912387acbcc99e116bbf6"
+}

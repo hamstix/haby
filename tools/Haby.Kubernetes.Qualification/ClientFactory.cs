@@ -19,8 +19,7 @@ internal static class ClientFactory
         {
             Host = endpoint.AbsoluteUri,
             TlsServerName = tlsName,
-            // 19.0.2's SslCaCerts callback ignores a simultaneous hostname mismatch.
-            // Leave it unset and install an explicit, strict custom-root policy.
+            // Keep the explicit fixture trust policy. A trusted chain must also match the server name.
             FirstMessageHandlerSetup = handler =>
             {
                 handler.AllowAutoRedirect = false;

@@ -62,7 +62,10 @@ function Get-HabyConsumerImageInputs([string]$Root){
     foreach($property in $central.SelectNodes('//PropertyGroup/*')){if($property.Name -cne 'ManagePackageVersionsCentrally'){throw 'Unsupported central package property.'}}
     foreach($item in $central.SelectNodes('//ItemGroup/*')){if($item.Name -cne 'PackageVersion'){throw 'Unsupported central package item.'}}
     $effective='<Project><PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup><ItemGroup>'
-    foreach($name in $packages){$versions=@($central.SelectNodes('//PackageVersion')|Where-Object Include -CEQ $name);if($versions.Count -ne 1 -or $versions[0].Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$'){throw 'One exact consumer package version required.'};$effective+='<PackageVersion Include="'+$name+'" Version="'+$versions[0].Version+'" />'}
+    # The SDK records these versions as CentralTransitive metadata in the client and consumer locks.
+    # They are required for locked restore but are not allowed as direct project references.
+    $lockMetadata=@('Microsoft.Extensions.DependencyInjection.Abstractions','Microsoft.Extensions.Logging.Abstractions')
+    foreach($name in $packages+$lockMetadata){$versions=@($central.SelectNodes('//PackageVersion')|Where-Object Include -CEQ $name);if($versions.Count -ne 1 -or $versions[0].Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$'){throw 'One exact consumer package version required.'};$effective+='<PackageVersion Include="'+$name+'" Version="'+$versions[0].Version+'" />'}
     $files['Directory.Packages.props']=$effective+'</ItemGroup></Project>'
     [xml]$nuget=[IO.File]::ReadAllText((Join-Path $Root 'examples/Haby.RuntimeStartup.Consumer/NuGet.Config'))
     $sources=@($nuget.configuration.packageSources.add)

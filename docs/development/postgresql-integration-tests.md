@@ -151,11 +151,12 @@ Use this mode only with the helper's disposable PostgreSQL container.
 
 ## Dependency review for Slice 12
 
-The provider uses [Npgsql 10.0.3](https://www.nuget.org/packages/Npgsql/10.0.3)
-under the PostgreSQL license. Its .NET 10 dependency is
-`Microsoft.Extensions.Logging.Abstractions` (resolved as 10.0.0, MIT). The
-separate test project uses [Testcontainers.PostgreSql 4.16.0](https://www.nuget.org/packages/Testcontainers.PostgreSql/)
-under MIT; it depends on Testcontainers 4.16.0 (MIT). The resolved container
+The provider uses [Npgsql 11.0.0](https://www.nuget.org/packages/Npgsql/11.0.0)
+under the PostgreSQL license. Its .NET 10 dependencies include
+`Microsoft.Extensions.Logging.Abstractions` and
+`Microsoft.Extensions.DependencyInjection.Abstractions` (MIT). The separate
+test project uses [Testcontainers.PostgreSql 4.17.0](https://www.nuget.org/packages/Testcontainers.PostgreSql/4.17.0)
+and Testcontainers 4.17.0 (MIT). The resolved container
 dependency tree includes Docker.DotNet.Enhanced and its Handler.Abstractions,
 LegacyHttp, NativeHttp, NPipe, Unix and X509 packages (all 4.3.3, MIT),
 SSH.NET 2026.0.0 (MIT), BouncyCastle.Cryptography 2.7.0 (MIT), and
@@ -208,10 +209,10 @@ stored snapshot and warning failures, and startup migration failure. The
 solution's `Haby.Persistence.PostgreSql.Tests` project checks snapshot codec
 round-trip and corrupt input without PostgreSQL.
 
-The runtime packages are `Microsoft.EntityFrameworkCore` 10.0.13 (MIT),
-`Microsoft.EntityFrameworkCore.Relational` 10.0.13 (MIT), and
-`Npgsql.EntityFrameworkCore.PostgreSQL` 10.0.3 (PostgreSQL license) for catalog
-persistence. `Microsoft.EntityFrameworkCore.Design` 10.0.13 (MIT) is a private
+The runtime packages are `Microsoft.EntityFrameworkCore` 10.0.16 (MIT),
+`Microsoft.EntityFrameworkCore.Relational` 10.0.16 (MIT), and
+`Npgsql.EntityFrameworkCore.PostgreSQL` 10.0.4 (PostgreSQL license) for catalog
+persistence. `Microsoft.EntityFrameworkCore.Design` 10.0.16 (MIT) is a private
 design-time dependency for migrations. The initial migration is checked in.
 The existing Npgsql and Testcontainers packages are reused; no new container
 or network transport dependency is introduced. See the catalog project's README

@@ -52,10 +52,32 @@ try{
         if((Get-HabyConsumerImageInputs $copy).key -ceq $inputs.key){throw 'Changed client/contract/proto reused old image identity.'}
         [IO.File]::WriteAllText($inputPath,$originalInput)
     }
-    [IO.File]::WriteAllText($central,$original.Replace('Version="2.84.0"','Version="2.84.1"'))
-    if((Get-HabyConsumerImageInputs $copy).key -ceq $inputs.key){throw 'Relevant package version reused old image identity.'}
-    [IO.File]::WriteAllText($central,$original)
     $project=Join-Path $copy 'examples/Haby.RuntimeStartup.Consumer/Haby.RuntimeStartup.Consumer.csproj';$projectText=[IO.File]::ReadAllText($project)
+    $metadata=@('Microsoft.Extensions.DependencyInjection.Abstractions','Microsoft.Extensions.Logging.Abstractions')
+    foreach($name in @('Grpc.Net.Client')+$metadata){
+        $changed=[xml]$original
+        $entry=$changed.SelectSingleNode("/Project/ItemGroup/PackageVersion[@Include='$name']")
+        if(!$entry){throw "Missing consumer lock input $name."}
+        $version=[version]$entry.Version
+        $entry.Version="$($version.Major).$($version.Minor).$($version.Build + 1)"
+        [IO.File]::WriteAllText($central,$changed.OuterXml)
+        if((Get-HabyConsumerImageInputs $copy).key -ceq $inputs.key){throw 'Relevant package version reused old image identity.'}
+        $group=$entry.ParentNode
+        $null=$group.RemoveChild($entry)
+        foreach($count in 0,2){
+            if($count -eq 2){$null=$group.AppendChild($entry);$null=$group.AppendChild($entry.CloneNode($true))}
+            [IO.File]::WriteAllText($central,$changed.OuterXml)
+            $refused=$false;try{Get-HabyConsumerImageInputs $copy|Out-Null}catch{$refused=$_.Exception.Message -ceq 'One exact consumer package version required.'}
+            if(!$refused){throw 'Missing or duplicate consumer version accepted.'}
+        }
+        [IO.File]::WriteAllText($central,$original)
+        if($name -cin $metadata){
+            [IO.File]::WriteAllText($project,$projectText.Replace('</Project>',('<ItemGroup><PackageReference Include="'+$name+'" /></ItemGroup></Project>')))
+            $refused=$false;try{Get-HabyConsumerImageInputs $copy|Out-Null}catch{$refused=$_.Exception.Message -ceq 'Unsupported consumer package reference.'}
+            if(!$refused){throw 'Transitive metadata admitted a new direct dependency.'}
+            [IO.File]::WriteAllText($project,$projectText)
+        }
+    }
     [IO.File]::WriteAllText($project,$projectText.Replace('</Project>','<Import Project="unreviewed.props" /></Project>'))
     $refused=$false;try{Get-HabyConsumerImageInputs $copy|Out-Null}catch{$refused=$true};if(!$refused){throw 'Unknown build import accepted.'}
     foreach($entry in $inputs.files.Keys){if($entry -match '(?:^\.git/|Host/|PostgreSql/|(?:^|/)(?:bin|obj)/|\.pfx$|\.key$|\.docker/)'){throw 'Private/unrelated build context input.'}}

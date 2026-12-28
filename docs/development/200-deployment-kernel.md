@@ -89,7 +89,7 @@ intent/dispatch linkage.
 
 ## Transport and evidence boundary
 
-Use exactly KubernetesClient 19.0.2 behind this adapter. Explicit HTTPS and either
+Use exactly KubernetesClient 21.0.41 behind this adapter. Explicit HTTPS and either
 bearer or mTLS exact SecretRefs resolve through the scoped secret store. No
 kubeconfig, ambient context, exec auth or redirect is used. The
 [explicit Provider TLS policy](261-kubernetes-provider-tls.md) preserves Online

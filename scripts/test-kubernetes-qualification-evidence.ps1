@@ -6,6 +6,29 @@ $cleanup=@('Run-owned container and 4 anonymous volumes absent.','Run-owned priv
 $ready=@('Readiness budget seconds: 3','Readiness elapsed milliseconds: 3001','Stage: launch-start','Stage: launch-complete','Stage: readiness-start','Stage: readiness-probe','Stage: readiness-probe','Failure: stage=readiness; reason=deadline; category=TimeoutException')
 $port=@('Stage: launch-start','Failure: stage=launch; reason=nonzero; category=RuntimeException')
 try {
+    $stockMarker='EXPECTED stock SslCaCerts rejected mismatched server name after trusted request.'
+    $obsolete='FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'
+    $stock=@('Stage: launch-start','Stage: launch-complete','Stage: readiness-start','Stage: readiness-probe',
+        'Stage: readiness-complete','Stage: copy-start','Stage: copy-complete','Stage: harness-start',
+        'Harness exit code: 1','Harness: FAIL','Failure: stage=harness; reason=nonzero; category=RuntimeException')
+    foreach($case in @('obsolete','mixed','duplicate','unrelated','malformed','success','wrong-exit','valid')){
+        $events=$stock
+        $markers=switch($case){
+            'obsolete' {$obsolete}
+            'mixed' {$obsolete;$stockMarker}
+            'duplicate' {$stockMarker;$stockMarker}
+            'unrelated' {'FAIL transport'}
+            'malformed' {$stockMarker+' extra'}
+            'success' {$events=$stock+@('Harness: PASS');$stockMarker}
+            'wrong-exit' {$events=$stock -replace 'exit code: 1','exit code: 2';$stockMarker}
+            'valid' {$stockMarker}
+        }
+        ($identity+$events+@($markers)+$cleanup) | Set-Content $path
+        $accepted=$true
+        try {Assert-QualificationScenario $path fresh stock $true $false}catch{$accepted=$false}
+        if($accepted -ne ($case -eq 'valid')){throw "Incorrect stock evidence decision: $case"}
+        Write-Output "PASS stock $case (synthetic)"
+    }
     foreach($scenario in @('port-collision','readiness-failure')){
         $events=if($scenario -eq 'port-collision'){$port}else{$ready}
         ($identity+$events+$cleanup) | Set-Content $path

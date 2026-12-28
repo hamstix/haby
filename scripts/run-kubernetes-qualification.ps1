@@ -433,9 +433,10 @@ try {
         if($workloadEvidence.Status -cne 'valid' -or $workloadEvidence.HasFailure){$failed=$true}
     }
     if($result.ExitCode -ne 0 -and !$AdoptionMigration -and !$StagedAcquisition){
-        if($ProbeStockTls -and $result.ExitCode -eq 1 -and $result.Error.Trim() -ceq
-            'FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.'){
-            $record.Add('FAIL stock SslCaCerts accepted mismatched server name; stock path is unqualified.')
+        if($ProbeStockTls -and $result.ExitCode -eq 1 -and $result.Output -is [string] -and
+            $result.Output.Length -eq 0 -and $result.Error.TrimEnd("`r","`n") -ceq
+            'EXPECTED stock SslCaCerts rejected mismatched server name after trusted request.'){
+            $record.Add('EXPECTED stock SslCaCerts rejected mismatched server name after trusted request.')
         }
         if(!$ProbeStockTls -and !$DeploymentKernel -and !$DurableActions -and !$ConfiguredDeployment -and
             $result.Output -is [string] -and [Text.Encoding]::UTF8.GetByteCount($result.Output) -le 1048576){

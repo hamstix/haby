@@ -566,10 +566,10 @@ restored .NET 10 package graph (`Corvus.Text.Json.Validator`, `Corvus.Text.Json`
 and `NodaTime`) declares Apache-2.0 for every binary package. A .NET 10 compile
 spike confirmed offline
 evaluation, safe instance/schema paths and the accepted high-precision cases.
-Corvus treats `-0` and `0` as distinct under `uniqueItems`.
-Haby therefore applies exact-number equality to the v1alpha1 integer and number
-parameter `allowedValues` arrays at the schema-validation boundary; the
-checked-in schema and input JSON remain unchanged. The decision covered:
+Corvus 5.7.7 treated `-0` and `0` as distinct under `uniqueItems`. Version
+5.8.18 rejects this duplicate. Haby also checks exact-number equality in
+v1alpha1 integer and number parameter `allowedValues` arrays to identify both
+parameter paths without changing the schema or input JSON. The decision covered:
 
 - full Draft 2020-12 support;
 - deterministic access to keyword and instance paths;
