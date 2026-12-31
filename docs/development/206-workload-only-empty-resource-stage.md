@@ -73,8 +73,11 @@ After a committed marker, interruption or lost response permits observation only
 Restart and current-build catalog restore retain the same empty proof and intent.
 Exact owner/operation/projection observation can confirm the original CREATE while
 retaining the original Uncertain attempt. Absence, foreign evidence or an unavailable
-API does not authorize adoption or another write. Terminal replay returns the
-saved receipt without contacting Kubernetes.
+API does not authorize adoption or another write. Re-executing the confirmed internal
+Deployment action checks the live UID, ownership and projection before
+returning the saved receipt. The plain Create case uses one named GET.
+A replacement under the same name is refused. Replaying a catalog receipt
+alone does not verify the current Kubernetes object.
 
 Persistence tests cover initial acceptance, concurrency/idempotency, public
 shortcuts, whole-shape refusal, exact support, stale/frozen selection, retention,
